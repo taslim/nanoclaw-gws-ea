@@ -121,7 +121,7 @@ function supportedPlatform(platform: NodeJS.Platform): Prerequisites['platform']
 const MINIMUM_NODE_MAJOR = 24;
 
 /** GWS-EA is built and tested on Node.js 24 only. */
-function assertSupportedNode(node: Pick<NodeJS.Process, 'version'>): void {
+export function assertSupportedNode(node: Pick<NodeJS.Process, 'version'>): void {
   const major = Number(/^v(\d+)\./u.exec(node.version)?.[1]);
   if (major >= MINIMUM_NODE_MAJOR) return;
   throw new GwsEaError(
