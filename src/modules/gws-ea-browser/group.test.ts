@@ -82,7 +82,8 @@ describe('sealed browser group, access, and destination policy', () => {
     );
     fs.mkdirSync(`${ROOT}/browser`, { recursive: true, mode: 0o700 });
     process.env.GWS_EA_BROWSER_ROOT = `${ROOT}/browser`;
-    gateway.createDefault('main', 'main');
+    const main = gateway.createDefault('main', 'main');
+    main.secrets.push(MODEL_SECRET.id, APP_SECRET.id);
 
     const id = await ensureBrowserGroup();
     expect(await ensureBrowserGroup()).toBe(id);
@@ -109,13 +110,17 @@ describe('sealed browser group, access, and destination policy', () => {
     await expect(admit()).resolves.toBeUndefined();
 
     gateway.agents.get(id)!.secrets.push(APP_SECRET.id);
-    expect(await browserGroupDrift(id)).toEqual(['its gateway secret assignments are not model-only']);
-    await expect(admit()).rejects.toThrow('browser may not start: its gateway secret assignments are not model-only');
+    expect(await browserGroupDrift(id)).toEqual(['its gateway secret grants are not model-only']);
+    await expect(admit()).rejects.toThrow('browser may not start: its gateway secret grants are not model-only');
     gateway.agents.get(id)!.secretMode = 'all';
-    await expect(admit()).rejects.toThrow('its gateway secret mode is not selective');
+    await expect(admit()).rejects.toThrow('its gateway secret mode is all');
+    gateway.agents.get(id)!.secretMode = 'selective';
     await reconcileSealedGateway(id, BROWSER_NAME);
     await expect(admit()).resolves.toBeUndefined();
-    expect(gateway.agents.get('main')).toMatchObject({ secretMode: 'all', secrets: [] });
+    expect(gateway.agents.get('main')).toMatchObject({
+      secretMode: 'selective',
+      secrets: [MODEL_SECRET.id, APP_SECRET.id],
+    });
     expect(gateway.injected('main', APP_SECRET.hostPattern)).toEqual([APP_SECRET.id]);
 
     await updateContainerConfigJson(id, 'capabilities', [
