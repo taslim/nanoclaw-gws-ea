@@ -272,6 +272,35 @@ describe('asking the principal for consent', () => {
     expect(await notices()).toHaveLength(1);
   });
 
+  it('compacts an oversized cross-origin URL without truncating the standing-consent wording', async () => {
+    const { cardQuestionTooLong } = await import('../../channels/ask-question.js');
+    const fittingWording = `I agree to the partner marketing terms: ${'Clause detail. '.repeat(100)}END-OF-TERMS`;
+    const crossOrigin = `https://widget.partner-forms.example/${'embed/'.repeat(80)}`;
+    const id = await stop(fittingWording, job.id, 'join.example', crossOrigin);
+    expect(await ask(id, 'consent-long-origin')).toMatchObject({ status: 'awaiting_principal', stop_id: id });
+    const [approval] = await approvals();
+    expect(approval).toBeDefined();
+    expect(cardQuestionTooLong(approval.title, approval.question)).toBeUndefined();
+    expect(approval.question).toContain(fittingWording);
+    expect(approval.question).toContain('Form from "https://widget.partner-forms.example/');
+    expect(approval.question).toContain('until you ask me to stop');
+    expect(approval.question.endsWith(`\n\n${ERRAND_ORIGIN_LINE}`)).toBe(true);
+  });
+
+  it('refuses standing-consent wording that exceeds the 2,000-character card limit instead of truncating it', async () => {
+    const hugeWording = `I agree to the partner marketing terms: ${'Clause \u202Etext. '.repeat(220)}`;
+    const crossOrigin = `https://widget.partner-forms.example/${'embed/'.repeat(60)}`;
+    const id = await stop(hugeWording, job.id, 'join.example', crossOrigin);
+    expect(await ask(id, 'consent-huge')).toMatchObject({
+      status: 'refused',
+      reason: 'wording_too_long',
+      stop_id: id,
+    });
+    expect(await approvals()).toEqual([]);
+    expect(await grants()).toEqual([]);
+    expect(await stopStatus(id)).toBe('open');
+  });
+
   it.each([
     ['rejects it', 'rejected', 'leaves this box unticked', async () => click((await approvals())[0], 'reject')],
     [

@@ -18,6 +18,7 @@ import {
   detachBrowserWatchCards,
   watchDigest,
 } from './watch-state.js';
+import { cardQuestionTooLong } from '../../channels/ask-question.js';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval } from '../../db/sessions.js';
@@ -449,22 +450,26 @@ export async function createBrowserWatch(
     return { status: 'refused', reason: 'principal_unavailable' };
   }
   const clock = await loadPrincipalClock();
+  const title = watchCardTitle();
   const question = renderWatchCard(
     watch,
     prepared.venueTimeZone ?? clock(bounds.windows[0]?.start ?? bounds.until),
     clock,
   );
-  const approvalId = await requestApproval({
-    session: context.session,
-    agentName: 'browser',
-    action: APPROVAL_ACTION,
-    payload: approvalPayload,
-    title: watchCardTitle(),
-    question,
-    approverUserId: decision.approverUserId,
-    expiresAt: bounds.until,
-    originLine: ERRAND_ORIGIN_LINE,
-  });
+  const tooLong = cardQuestionTooLong(title, `${question}\n\n${ERRAND_ORIGIN_LINE}`);
+  const approvalId = tooLong
+    ? null
+    : await requestApproval({
+        session: context.session,
+        agentName: 'browser',
+        action: APPROVAL_ACTION,
+        payload: approvalPayload,
+        title,
+        question,
+        approverUserId: decision.approverUserId,
+        expiresAt: bounds.until,
+        originLine: ERRAND_ORIGIN_LINE,
+      });
   if (approvalId) {
     const approval = await getPendingApproval(approvalId);
     await db.run(
@@ -478,7 +483,12 @@ export async function createBrowserWatch(
       "UPDATE gws_ea_browser_watches SET status = 'cancelled' WHERE id = ? AND status = 'awaiting_principal'",
       id,
     );
-  return { status: approvalId ? 'awaiting_principal' : 'refused', watch_id: id, ...(approvalId ? marked : {}) };
+  return {
+    status: approvalId ? 'awaiting_principal' : 'refused',
+    ...(tooLong ? { reason: 'card_too_long' } : {}),
+    watch_id: id,
+    ...(approvalId ? marked : {}),
+  };
 }
 /**
  * Marks a region watch's region again after the host could not find it, from a fresh observation, at the address of

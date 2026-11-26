@@ -10,6 +10,7 @@
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { getDomain } from 'tldts';
 
+import { cardQuestionTooLong } from '../../channels/ask-question.js';
 import { answeredGuard, answeringAction, forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import { isUniqueViolation } from '../../db/errors.js';
@@ -24,7 +25,7 @@ import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-prof
 import { browserAvailability } from './availability.js';
 import { hasBrowserAccess } from './access.js';
 import { browserDelegateGuard } from './cancel.js';
-import { siteCard, ERRAND_ORIGIN_LINE, SELLER_TEXT_LIMIT } from './cards.js';
+import { browserCardBudget, ERRAND_ORIGIN_LINE, fitQuoted, SELLER_TEXT_LIMIT, siteCard } from './cards.js';
 import {
   getConsentStop,
   liveConsentGrants,
@@ -89,13 +90,30 @@ function siteKey(raw: string): string {
   }
 }
 
-function consentQuestion(stop: ConsentStop): string {
-  return [
-    quoted(stop.wording, 2000),
-    // A form another site serves inside this one, such as a booking widget, is named by its own address.
-    ...(siteKey(stop.origin) !== stop.site ? [`Form from ${quoted(stop.origin, SELLER_TEXT_LIMIT)}`] : []),
-    'If you approve, I’ll agree each time I see these exact words here until you ask me to stop. If the wording changes, I’ll ask again.',
-  ].join('\n');
+const CONSENT_FOOTER =
+  'If you approve, I’ll agree each time I see these exact words here until you ask me to stop. If the wording changes, I’ll ask again.';
+
+export function consentCard(stop: ConsentStop): { title: string; question: string } {
+  // Never truncate standing-consent wording; approving grants consent to these exact words.
+  const fullWording = quoted(stop.wording, Math.max(2000, stop.wording.length));
+  const crossOrigin = siteKey(stop.origin) !== stop.site;
+  // A form another site serves inside this one, such as a booking widget, is named by its own address.
+  const fullOrigin = crossOrigin ? `Form from ${quoted(stop.origin, SELLER_TEXT_LIMIT)}` : undefined;
+  const build = (originLine?: string) =>
+    siteCard(
+      stop.site,
+      `Agree to this on ${stop.site}?`,
+      'Agree to these terms?',
+      [fullWording, ...(originLine ? [originLine] : []), CONSENT_FOOTER].join('\n'),
+    );
+  const full = build(fullOrigin);
+  const budget = browserCardBudget(full.title);
+  if (!crossOrigin || full.question.length <= budget) return full;
+  // Compact only an oversized cross-origin URL when the full wording still fits.
+  const prefix = 'Form from ';
+  const originSpace = budget - build().question.length - 1 - prefix.length;
+  if (originSpace < 16) return full;
+  return build(`${prefix}${fitQuoted(stop.origin, originSpace)}`);
 }
 
 /** to: browser */
@@ -147,6 +165,10 @@ export async function executeConsentRequest(
     payload: approval,
   });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
+  const card = consentCard(stop);
+  if (cardQuestionTooLong(card.title, `${card.question}\n\n${ERRAND_ORIGIN_LINE}`)) {
+    return { status: 'refused', reason: 'wording_too_long', stop_id: stop.id };
+  }
   // The card another request is posting for this stop answers this one too: its note reaches the job either way.
   if (creatingConsentCards.has(stop.id)) return { status: 'awaiting_principal', stop_id: stop.id };
   creatingConsentCards.add(stop.id);
@@ -165,7 +187,7 @@ export async function executeConsentRequest(
       agentName: 'browser',
       action: CONSENT_APPROVAL,
       payload: approval,
-      ...siteCard(stop.site, `Agree to this on ${stop.site}?`, 'Agree to these terms?', consentQuestion(stop)),
+      ...card,
       approverUserId: decision.approverUserId,
       expiresAt: new Date(Date.now() + CONSENT_CARD_LIFE_MS).toISOString(),
       originLine: ERRAND_ORIGIN_LINE,
