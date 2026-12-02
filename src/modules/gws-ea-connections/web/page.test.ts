@@ -47,6 +47,7 @@ import {
 import { ConnectionOperations, type ConnectionsListing } from '../operations.js';
 import type { OperatorCredentials } from '../operator.js';
 import { createConnectionsPageHandler } from './page.js';
+import { toolTitle } from './view.js';
 import { startAppRelay, stopAppRelay, type AppRelay } from '../relay.js';
 import { toolLabelsHash, type ConnectionApp, type ConnectionsStore, type PinnedAppTool } from '../store.js';
 
@@ -3982,6 +3983,101 @@ describe('tool approvals review and held-call details', () => {
         expect(pageErrors).toEqual([]);
 
         await context.close();
+      } finally {
+        await browser.close();
+      }
+    },
+    30_000,
+  );
+});
+
+describe('tool titles', () => {
+  it('takes only the catalog’s own words, so a tool named like an Object property reads as its name', () => {
+    const entry = { toolTitles: { search_recipes: 'Find recipes' } };
+    expect(toolTitle(entry, 'search_recipes')).toBe('Find recipes');
+    expect(toolTitle(entry, 'constructor')).toBe('Constructor');
+    expect(toolTitle(entry, 'toString')).toBe('To string');
+  });
+
+  it.skipIf(!chromePath)(
+    'redraws a title the app changes while its actions are checked, even after the page was swapped mid-redraw',
+    async () => {
+      serve(recipesServer);
+      await post('/connections/add', { url: RECIPES, name: 'Bistro' });
+      let app = await onlyApp();
+      await post('/connections/connect', { id: app.id, version: String(app.version) });
+      app = await onlyApp();
+      const pin = (title?: string) =>
+        store.pinTools(app.id, {
+          instructions: null,
+          tools: [{ name: 'alpha_tool', ...(title ? { title } : {}), inputSchema: { type: 'object', properties: {} } }],
+        });
+      await pin();
+
+      const browser = await chromium.launch({ executablePath: chromePath, headless: true });
+      try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        let holdRedraw = false;
+        let redrawHeld: () => void = () => {};
+        const heldRedraw = new Promise<void>((resolve) => {
+          redrawHeld = resolve;
+        });
+        await context.route(`https://${HOST}/**`, async (route) => {
+          const sent = route.request();
+          const url = new URL(sent.url());
+          if (holdRedraw && sent.resourceType() === 'fetch' && url.pathname === `/connections/app/${app.id}`) {
+            // Never answered: the page this redraw belongs to is replaced before it would land.
+            redrawHeld();
+            return;
+          }
+          const headers = await sent.allHeaders();
+          const forwarded = Object.fromEntries(
+            ['accept', 'content-type', 'origin', 'sec-fetch-site'].flatMap((name) =>
+              headers[name] ? [[name, headers[name]]] : [],
+            ),
+          );
+          const reply = await request(
+            `${url.pathname}${url.search}`,
+            sent.method(),
+            forwarded,
+            sent.postData() ?? undefined,
+          );
+          await route.fulfill({
+            status: reply.status,
+            headers: Object.fromEntries(
+              Object.entries(reply.headers).flatMap(([name, value]) =>
+                CONNECTION_HEADERS.has(name) || value === undefined
+                  ? []
+                  : [[name, Array.isArray(value) ? value.join(', ') : value]],
+              ),
+            ),
+            body: reply.body,
+          });
+        });
+
+        const page = await context.newPage();
+        page.setDefaultTimeout(8000);
+        const pageErrors: string[] = [];
+        page.on('pageerror', (error) => pageErrors.push(error.message));
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
+        const title = page.locator('[data-tool-row="alpha_tool"] .tool-name');
+        await expect.poll(() => title.textContent()).toBe('Alpha tool');
+
+        // The poll sees a new definition under the same name, and the row takes the app's new title.
+        await pin('Look up alpha');
+        await expect.poll(() => title.textContent(), { timeout: 8000 }).toBe('Look up alpha');
+
+        // A redraw is still out when a rename replaces the page; the new page's own redraw is not held up by it.
+        holdRedraw = true;
+        await pin('Check alpha');
+        await heldRedraw;
+        holdRedraw = false;
+        await page.evaluate("document.querySelector('#rename-dialog input[name=name]').value = 'Bistro two'");
+        await page.evaluate("document.querySelector('#rename-dialog form').requestSubmit()");
+        await page.getByRole('heading', { name: 'Bistro two', level: 1 }).waitFor();
+        await pin('Find alpha');
+        await expect.poll(() => title.textContent(), { timeout: 8000 }).toBe('Find alpha');
+        expect(pageErrors).toEqual([]);
       } finally {
         await browser.close();
       }

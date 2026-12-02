@@ -138,8 +138,7 @@ export function humanizeToolName(name: string): string {
   return words
     .map((word, index) => {
       const lower = word.toLowerCase();
-      const acronym = ACRONYMS[lower];
-      if (acronym) return acronym;
+      if (Object.hasOwn(ACRONYMS, lower)) return ACRONYMS[lower];
       if (index === 0) return `${lower.slice(0, 1).toUpperCase()}${lower.slice(1)}`;
       return lower;
     })
@@ -153,7 +152,9 @@ export function toolTitle(
   definition?: Pick<ToolDefinition, 'title' | 'annotations'>,
 ): string {
   const own = definition?.title?.trim() || definition?.annotations?.title?.trim();
-  return own || entry?.toolTitles?.[name] || humanizeToolName(name);
+  // Tool names are the app's, so one may be named like an Object property; only own keys are words for it.
+  const catalog = entry?.toolTitles && Object.hasOwn(entry.toolTitles, name) ? entry.toolTitles[name] : undefined;
+  return own || catalog || humanizeToolName(name);
 }
 
 function firstSentence(text: string): string {

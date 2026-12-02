@@ -19,7 +19,8 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   let reconcileGeneration = 0;
   let deviceTimer;
   let deviceGeneration = 0;
-  let refreshing = false;
+  // The page whose tools are being fetched, so a page swapped out mid-fetch never holds up its replacement.
+  let refreshing;
   // Review stays locked from a redraw's request until its rows are on the page, so the review never covers an
   // action the principal has not seen.
   let redrawPending = false;
@@ -189,8 +190,8 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   async function refreshToolsBody(root) {
     redrawPending = true;
     syncReviewLock(root);
-    if (refreshing) { redrawAgain = true; return; }
-    refreshing = true;
+    if (refreshing === root) { redrawAgain = true; return; }
+    refreshing = root;
     redrawAgain = false;
     clearTimeout(redrawTimer);
     const startedEpoch = mutationEpoch;
@@ -232,7 +233,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     } catch {
       // Retried below.
     } finally {
-      refreshing = false;
+      if (refreshing === root) refreshing = undefined;
       if (root.isConnected && redrawPending) {
         if (redrawAgain) void refreshToolsBody(root);
         else if (drawn) {
@@ -264,8 +265,9 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     if (payload.pinned && body) {
       const rows = new Map([...body.querySelectorAll('[data-tool-row]')].map(row => [row.dataset.toolRow, row]));
       const present = new Set(tools.map(tool => tool.name));
+      // A changed definition can change the row's title and wording, which only the server draws.
       const changedSet = Boolean(body.querySelector('.skeleton-row')) || rows.size !== tools.length ||
-        tools.some(tool => !rows.has(tool.name));
+        tools.some(tool => rows.get(tool.name)?.dataset.toolHash !== tool.definitionHash);
       if (wasPolling && !stillChecking) root.dataset.toolsRegroup = 'true';
       for (const name of [...uncertainTools]) {
         if (!present.has(name)) uncertainTools.delete(name);
@@ -566,6 +568,9 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     inFlightToggles.clear();
     uncertainTools.clear();
     needsPostToggleSync = false;
+    redrawPending = false;
+    redrawAgain = false;
+    clearTimeout(redrawTimer);
     mutationEpoch += 1;
     cancelReconciliation();
     startToolsPolling();
