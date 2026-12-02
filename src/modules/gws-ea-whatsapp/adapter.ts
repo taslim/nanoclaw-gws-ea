@@ -331,6 +331,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     });
     socket = current;
     let currentLoggedOut = false;
+    let connectionEpoch = 0;
     pairable = { socket: current, announced: pairingAnnounced(current) };
     const answers = createAnswers({
       state,
@@ -421,6 +422,9 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     listen(current, 'connection.update', async (update) => {
       contacts.connection(update);
       if (update.connection === 'open') {
+        const epoch = ++connectionEpoch;
+        const isStale = (): boolean =>
+          stopped || unlinking || socket !== current || currentLoggedOut || connectionEpoch !== epoch;
         failures = 0;
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
@@ -431,7 +435,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
           : current.user?.id
             ? await resolvePerson(current, index, current.user.id)
             : undefined;
-        if (stopped || unlinking || socket !== current || currentLoggedOut) return;
+        if (isStale()) return;
         if (link?.number && account?.phoneJid !== `${link.number.slice(1)}@s.whatsapp.net`) {
           socket = undefined;
           discardInbound = true;
@@ -442,20 +446,12 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         }
         let opened = false;
         const updated = await updateWhatsAppLink(options.directory, (stored) => {
-          if (
-            !stored ||
-            stored.state === 'needs-relink' ||
-            stopped ||
-            unlinking ||
-            socket !== current ||
-            currentLoggedOut
-          )
-            return stored;
+          if (!stored || stored.state === 'needs-relink' || isStale()) return stored;
           opened = true;
           return { ...stored, state: 'connected', ...(account ? { account } : {}), error: undefined };
         });
+        if (!opened || isStale()) return;
         if (updated) link = updated;
-        if (!opened) return;
         connected = true;
         await contacts.notify();
         await observeWhatsAppConnection(update, link);
@@ -464,6 +460,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         index.prune(now());
         scheduleReplay();
       } else if (update.connection === 'close') {
+        connectionEpoch++;
         connected = false;
         if (unlinking) return;
         const error = update.lastDisconnect?.error;
