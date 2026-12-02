@@ -184,7 +184,7 @@ function loginForm(row?: LoginRow): string {
     }),
   ];
   const actions = renderActionBar(
-    `${renderButton({ label: editing ? 'Save changes' : 'Add login', variant: 'primary', pendingLabel: 'Saving…' })}${renderButton({ label: 'Cancel', variant: 'secondary', href: destination })}`,
+    `${renderButton({ label: editing ? 'Save changes' : 'Add login', variant: 'primary', pendingLabel: 'Saving…' })}${renderButton({ label: 'Cancel', variant: 'secondary', href: destination, attributes: { class: 'button button-secondary form-cancel' } })}`,
   );
   return `${back}${renderPageHeader({ title: editing ? 'Edit login' : 'Add login' })}<form class="login-form" method="post" action="/logins/${editing ? 'update' : 'add'}" data-send data-track-changes>${row ? hiddenItem(row) : ''}${fields.join('')}${actions}</form>`;
 }

@@ -256,10 +256,10 @@ main > #outcome:first-child { margin-top: 0; }
 * + .section { margin-top: 48px; }
 
 /* The fused stack: rows on one soft surface, parted by hairline gaps, rounded only at the outer corners */
-.stack, .list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.stack > *, .list > * { border-radius: 6px; background: var(--fill); }
-.stack > :first-child, .list > :first-child { border-top-left-radius: 20px; border-top-right-radius: 20px; }
-.stack > :last-child, .list > :last-child { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
+.stack { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.stack > * { border-radius: 6px; background: var(--fill); }
+.stack > :first-child { border-top-left-radius: 20px; border-top-right-radius: 20px; }
+.stack > :last-child { border-bottom-left-radius: 20px; border-bottom-right-radius: 20px; }
 .row {
   position: relative;
   display: flex;
@@ -269,7 +269,7 @@ main > #outcome:first-child { margin-top: 0; }
   padding: 10px 16px;
   color: inherit;
 }
-.stack > * > .row, .list > * > .row { border-radius: inherit; }
+.stack > * > .row { border-radius: inherit; }
 a.row, .row-link { transition: background-color .15s ease, transform .14s var(--ease-out); }
 a.row:active { transform: scale(.99); }
 .row-link { display: flex; flex: 1; align-items: center; gap: 14px; min-width: 0; align-self: stretch; color: inherit; }
@@ -491,7 +491,7 @@ input:focus, textarea:focus, select:focus { outline: none; background: var(--sur
 input[aria-invalid="true"], textarea[aria-invalid="true"] { box-shadow: inset 0 0 0 1px var(--danger), 0 0 0 3px var(--danger-soft); }
 
 /* The view's own actions: after the content on a desktop, pinned within thumb reach on a phone */
-.action-bar, .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 32px; }
+.action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 32px; }
 
 /* A quiet line of fact */
 .notice { display: flex; gap: 10px; padding: 14px 16px; border-radius: 14px; background: var(--fill); color: var(--muted); font-size: 14px; line-height: 1.5; }
@@ -506,13 +506,6 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { box-shadow: inset 0 
 .empty-icon .icon { width: 22px; height: 22px; }
 .empty-state h2 + * { margin-top: -4px; }
 
-/* A switch, for on and off settings */
-.switch { display: inline-flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 4px 6px 10px; border: 0; border-radius: 12px; background: transparent; color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; }
-.switch[aria-checked="true"] { color: var(--text); }
-.switch-track { position: relative; display: inline-flex; align-items: center; flex-shrink: 0; width: 42px; height: 24px; padding: 2px; border-radius: 999px; background: var(--fill-strong); transition: background-color .2s ease; }
-.switch[aria-checked="true"] .switch-track { background: var(--ink); }
-.switch-thumb { width: 20px; height: 20px; border-radius: 50%; background: var(--surface); box-shadow: var(--shadow-thumb); transition: transform .25s var(--ease-out); }
-.switch[aria-checked="true"] .switch-thumb { background: var(--ink-text); transform: translateX(18px); }
 
 /* Menus: a dropdown on a desktop, a sheet on a phone */
 .menu { position: relative; display: inline-block; }
@@ -675,7 +668,7 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   .field label { font-size: 15px; }
   input:not([type="checkbox"], [type="radio"], [type="hidden"]), textarea, select { min-height: 50px; border-radius: 14px; font-size: 16px; }
 
-  .action-bar, .form-actions {
+  .action-bar {
     position: fixed;
     z-index: 18;
     left: 0;
@@ -686,8 +679,10 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
     padding: 20px 16px 12px;
     background: linear-gradient(to bottom, transparent, var(--page) 20px);
   }
-  .action-bar .button, .form-actions .button { flex: 1 1 0; min-height: 52px; padding-inline: 12px; border-radius: 16px; white-space: normal; text-align: center; }
-  main:has(.action-bar, .form-actions) { padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 112px); }
+  .action-bar .button { flex: 1 1 0; min-height: 52px; padding-inline: 12px; border-radius: 16px; white-space: normal; text-align: center; }
+  main:has(.action-bar) { padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 112px); }
+  /* A form's back link already leaves it, so its Cancel would only take half of the bar from Save. */
+  .form-cancel { display: none; }
 
   .empty-state { padding: 48px 20px; }
 
@@ -762,6 +757,6 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
 }
 @media (prefers-contrast: more) {
   :root { --muted: var(--text); --line: var(--line-strong); }
-  .stack > *, .list > *, .kv-row, .card, .notice, .empty-state, input, textarea { box-shadow: inset 0 0 0 1px var(--line-strong); }
+  .stack > *, .kv-row, .card, .notice, .empty-state, input, textarea { box-shadow: inset 0 0 0 1px var(--line-strong); }
 }
 `;

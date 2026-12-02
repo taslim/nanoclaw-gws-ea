@@ -149,7 +149,7 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
             const spec = details(data);
             await store.create(spec);
             view = { kind: 'list' };
-            outcome = 'Login added';
+            outcome = 'Login added.';
           } else if (route === '/logins/update') {
             if (
               Object.keys(data).some(
@@ -163,7 +163,7 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
             const changes = changedDetails(data);
             await store.update(handle, version, changes);
             view = { kind: 'detail', handle };
-            outcome = 'Changes saved';
+            outcome = 'Changes saved.';
           } else {
             if (keys !== 'handle,version') throw new InvalidSubmission();
             view = { kind: 'detail', handle: stringField(data, 'handle') };

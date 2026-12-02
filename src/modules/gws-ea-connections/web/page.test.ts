@@ -1650,7 +1650,7 @@ describe('the catalog on the page', () => {
     serve((incoming) => (incoming.host === 'api.chowdeck.com' ? { status: 503 } : undefined));
     const reply = await catalogConnect('chowdeck');
     expect(reply.status).toBe(400);
-    expect(JSON.parse(reply.body)).toEqual({ error: 'The app didn’t respond. Try again in a little while.' });
+    expect(JSON.parse(reply.body)).toEqual({ error: 'The app didn’t respond. Try again in a few minutes.' });
     expect(await store.apps()).toEqual([]);
   });
 
@@ -3435,7 +3435,7 @@ describe('tool approvals review and held-call details', () => {
         await expect.poll(() => statusAttempts, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
+          .toContain('Couldn’t confirm that change. Reload the page before changing it again.');
         expect(await option('alpha_tool', 'ask_first').isDisabled()).toBe(true);
         expect(await alphaDesc.textContent()).toBe('Unconfirmed');
         expect(await reviewButton.isDisabled()).toBe(true);
@@ -3762,7 +3762,7 @@ describe('tool approvals review and held-call details', () => {
         await expect.poll(() => reconcileFailCount, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
+          .toContain('Couldn’t confirm that change. Reload the page before changing it again.');
         expect(await option('alpha_tool', 'just_do').isDisabled()).toBe(true);
         expect(await desc('alpha_tool').textContent()).toBe('Unconfirmed');
         expect(pageErrors).toEqual([]);
@@ -3977,7 +3977,7 @@ describe('tool approvals review and held-call details', () => {
         await expect.poll(() => postRebuildFailCount, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
+          .toContain('Couldn’t confirm that change. Reload the page before changing it again.');
         expect(await visibleAlpha.isDisabled()).toBe(true);
         expect(await page.locator('[data-tool-row="alpha_tool"] [data-tool-desc]').textContent()).toBe('Unconfirmed');
         expect(pageErrors).toEqual([]);

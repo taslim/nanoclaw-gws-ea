@@ -72,7 +72,7 @@ function pageTile({ mount, summary }: HomePage): string {
     ? `<span class="page-tile-apps">${apps.map((app) => renderAppIcon({ ...app, size: 32 })).join('')}</span>`
     : '';
   const line = summary?.line.trim();
-  return `<a class="page-tile${cluster ? ' has-apps' : ''}" href="${escapeHtml(mount.path)}" data-navigation>${renderIconTile(mount.icon ?? 'apps')}${cluster}<span class="page-tile-text"><span class="page-tile-title">${escapeHtml(mount.title)}</span>${line ? `<span class="page-tile-line">${escapeHtml(line)}</span>` : ''}</span>${icon('arrow', 'page-tile-chevron')}</a>`;
+  return `<a class="page-tile" href="${escapeHtml(mount.path)}" data-navigation>${renderIconTile(mount.icon ?? 'apps')}${cluster}<span class="page-tile-text"><span class="page-tile-title">${escapeHtml(mount.title)}</span>${line ? `<span class="page-tile-line">${escapeHtml(line)}</span>` : ''}</span>${icon('arrow', 'page-tile-chevron')}</a>`;
 }
 
 function homeContent(assistantName: string, pages: readonly HomePage[]): string {
@@ -113,27 +113,24 @@ const HOME_STYLE = `
 .page-tile {
   --tile-surface: var(--fill);
   position: relative;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: "icon chevron" "text text";
-  align-content: space-between;
-  gap: 40px 16px;
-  min-height: 184px;
-  padding: 24px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 96px;
+  padding: 20px 24px;
   border-radius: 20px;
   background: var(--tile-surface);
   transition: background-color .15s ease, transform .14s var(--ease-out);
 }
 .page-tile:active { transform: scale(.99); }
-.page-tile > .icon-tile, .page-tile-apps { grid-area: icon; justify-self: start; }
-.page-tile.has-apps > .icon-tile { display: none; }
-.page-tile-apps { display: flex; padding-left: 3px; }
+/* Every tile leads with its page's icon so the titles line up; a page's apps trail its words. */
+.page-tile-apps { display: flex; order: 1; padding-left: 3px; }
 .page-tile-apps .app-icon { box-shadow: 0 0 0 3px var(--tile-surface); transition: box-shadow .15s ease; }
 .page-tile-apps .app-icon + .app-icon { margin-left: -6px; }
-.page-tile-text { grid-area: text; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.page-tile-title { font: var(--t-card); font-size: 20px; letter-spacing: -.02em; }
+.page-tile-text { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.page-tile-title { font: var(--t-card); letter-spacing: -.015em; }
 .page-tile-line { color: var(--muted); font-size: 14px; line-height: 1.4; font-variant-numeric: tabular-nums; }
-.page-tile-chevron { grid-area: chevron; width: 18px; height: 18px; color: var(--faint); transition: transform .2s var(--ease-out), color .15s ease; }
+.page-tile-chevron { flex-shrink: 0; order: 2; width: 18px; height: 18px; color: var(--faint); transition: transform .2s var(--ease-out), color .15s ease; }
 @media (hover: hover) and (pointer: fine) {
   .attention-item:hover { box-shadow: var(--shadow-pop); }
   .page-tile:hover { --tile-surface: var(--fill-hover); }
@@ -162,10 +159,9 @@ const HOME_STYLE = `
   .attention-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .attention-action { display: none; }
   .attention-chevron { display: block; }
-  .page-tile { display: flex; align-items: center; gap: 14px; min-height: 64px; padding: 12px 16px; }
-  .page-tile.has-apps > .icon-tile { display: grid; }
+  .page-tile { gap: 14px; min-height: 64px; padding: 12px 16px; }
   .page-tile-apps { display: none; }
-  .page-tile-text { flex: 1; gap: 1px; }
+  .page-tile-text { gap: 1px; }
   .page-tile-title { font: var(--t-row); letter-spacing: -.01em; }
   .page-tile-chevron { width: 16px; height: 16px; }
 }

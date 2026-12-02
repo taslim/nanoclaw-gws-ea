@@ -101,7 +101,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
         credentials: 'same-origin', cache: 'no-store',
       });
       if (response.status === 404) {
-        kit.message('That didn’t go through. Reload and try again.', true);
+        kit.message('That didn’t go through. Reload the page and try again.', true);
         return;
       }
       const data = await response.json();
@@ -117,7 +117,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
       }
       kit.message(typeof data.error === 'string' ? data.error : 'Couldn’t open sign-in. Try again.', response.status === 409);
     } catch {
-      kit.message('Couldn’t open sign-in. Reload and try again.', true);
+      kit.message('Couldn’t open sign-in. Reload the page and try again.', true);
     } finally {
       signingIn = false;
       document.querySelector('main').removeAttribute('aria-busy');
@@ -401,7 +401,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
             node.hidden = false;
           }
         }
-        kit.message('Couldn’t confirm the saved state. Reload the page before changing what it can do again.', true);
+        kit.message('Couldn’t confirm that change. Reload the page before changing it again.', true);
       }
     })();
   }
@@ -524,11 +524,11 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
         else applyRowDescription(liveRow, prevDescHidden ? '' : prevDescText, false);
       }
       const errBody = await response.json().catch(() => null);
-      const errText = errBody && typeof errBody.error === 'string' ? errBody.error : 'Couldn’t save that change. Reload and try again.';
+      const errText = errBody && typeof errBody.error === 'string' ? errBody.error : 'Couldn’t save that change. Reload the page and try again.';
       if (root.isConnected) kit.message(errText, response.status === 409 || response.status >= 500);
     } catch {
       markUncertain();
-      if (root.isConnected) kit.message('Couldn’t save that change. Reload and try again.', true);
+      if (root.isConnected) kit.message('Couldn’t save that change. Reload the page and try again.', true);
     } finally {
       inFlightToggles.delete(toolName);
       mutationEpoch += 1;

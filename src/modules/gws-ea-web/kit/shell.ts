@@ -164,16 +164,6 @@ export function renderCopyIconButton(sourceId: string, label: string, attributes
   return `<button class="button icon-button copy-icon" type="button" data-copy-from="${escapeHtml(sourceId)}" aria-label="${escapeHtml(label)}"${attributesHtml}>${icon('copy', 'copy-idle')}${icon('check', 'copy-done')}</button>`;
 }
 
-export function renderSwitch(options: {
-  readonly checked: boolean;
-  readonly label: string;
-  readonly stateText: string;
-  readonly name?: string;
-}): string {
-  const dataName = options.name ? ` data-switch-name="${escapeHtml(options.name)}"` : '';
-  return `<button class="switch" type="submit" role="switch" aria-checked="${options.checked ? 'true' : 'false'}" aria-label="${escapeHtml(options.label)}"${dataName}><span class="switch-state">${escapeHtml(options.stateText)}</span><span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span></button>`;
-}
-
 export type ButtonVariant = 'primary' | 'secondary' | 'quiet' | 'danger';
 /** `row` sits inside a row; `large` is a phone's main action. */
 export type ButtonSize = 'row' | 'default' | 'large';

@@ -552,7 +552,7 @@ it('keeps the successful save outcome if reading the displayed list fails', asyn
   expect(response.status).toBe(503);
   expect(response.headers['x-page-saved']).toBe('true');
   expect(response.headers['x-page-location']).toBe('/logins');
-  expect(response.body).toMatch(/<p id="outcome" role="status"[^>]*>Login added<\/p>/u);
+  expect(response.body).toMatch(/<p id="outcome" role="status"[^>]*>Login added\.<\/p>/u);
   expect(response.body).toContain('<h2>Saved logins can’t be opened right now</h2>');
   expect(response.body.match(/Ask your operator\./gu)).toHaveLength(1);
   expect(response.body).not.toContain(SECRET);
@@ -718,7 +718,7 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
         true,
       );
       await page.getByRole('button', { name: 'Add login', exact: true }).click();
-      await page.getByText('Login added', { exact: true }).waitFor();
+      await page.getByText('Login added.', { exact: true }).waitFor();
       expect(actions).toEqual([{ path: '/logins/add', contentType: 'application/json' }]);
       expect(await page.locator('input[type=password]').count()).toBe(0);
       const [saved] = await fixture.store.all();
@@ -730,11 +730,15 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.locator('[data-login-row]').click();
       await page.getByRole('link', { name: 'Edit', exact: true }).click();
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Unsaved change');
+      // A phone leaves the form by its back link, so its Cancel would only crowd Save; a wider screen keeps Cancel.
+      const cancel = page.getByRole('link', { name: 'Cancel', exact: true });
+      expect(await cancel.isVisible()).toBe(width >= 720);
+      const leave = width >= 720 ? cancel : page.locator('main .back-link');
       page.once('dialog', async (confirmation) => {
         expect(confirmation.type()).toBe('beforeunload');
         await confirmation.dismiss();
       });
-      await page.getByRole('link', { name: 'Cancel', exact: true }).click();
+      await leave.click();
       expect(await page.getByRole('textbox', { name: 'Label', exact: true }).inputValue()).toBe('Unsaved change');
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Personal');
       await page.emulateMedia({ colorScheme: 'dark' });
@@ -744,10 +748,10 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.getByRole('button', { name: 'Save changes', exact: true }).click();
       await started;
       const savingPath = new URL(page.url()).pathname;
-      await page.getByRole('link', { name: 'Cancel', exact: true }).click({ force: true });
+      await leave.click({ force: true });
       expect(new URL(page.url()).pathname).toBe(savingPath);
       releaseSave();
-      await page.getByText('Changes saved', { exact: true }).waitFor();
+      await page.getByText('Changes saved.', { exact: true }).waitFor();
       expect(actions[1]).toEqual({ path: '/logins/update', contentType: 'application/json' });
       expect(await fixture.store.secret(saved.id, 'password', SITE)).toBe('browser-replacement-password');
       await page.getByRole('main').getByRole('button', { name: 'Remove', exact: true }).click();
@@ -821,7 +825,7 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
         await page.getByLabel('New password', { exact: true }).fill('saved-before-display-failed');
         await page.getByRole('button', { name: 'Save changes', exact: true }).click();
         await page.getByRole('heading', { name: 'Saved logins can’t be opened right now', exact: true }).waitFor();
-        expect(await page.locator('#outcome').textContent()).toBe('Changes saved');
+        expect(await page.locator('#outcome').textContent()).toBe('Changes saved.');
         expect(await page.getByRole('button', { name: 'Save changes', exact: true }).count()).toBe(0);
         expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
           'saved-before-display-failed',

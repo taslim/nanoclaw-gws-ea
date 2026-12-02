@@ -141,10 +141,10 @@ function outcomeMessage(code: ListOutcome, assistant: string): string {
   }
 }
 
-const CHANGED = 'This app changed in another tab. Reload and try again.';
+const CHANGED = 'This app changed in another tab. Reload the page and try again.';
 const STORE_UNAVAILABLE = 'Apps can’t be loaded right now. Ask your operator.';
 const UNREACHABLE = 'The app didn’t respond. Check the address and try again.';
-const CATALOG_UNREACHABLE = 'The app didn’t respond. Try again in a little while.';
+const CATALOG_UNREACHABLE = 'The app didn’t respond. Try again in a few minutes.';
 const UNSUPPORTED = 'This app’s sign-in method isn’t supported.';
 const HOST_IN_USE = 'Another app already uses this address. Remove it first.';
 const CLIENT_UNAVAILABLE = 'Can’t sign in to this app right now. Try again in a few minutes.';

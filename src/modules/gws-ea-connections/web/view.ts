@@ -1294,7 +1294,6 @@ const STYLE = `
   .copy-field { flex-wrap: wrap; padding: 12px; }
   .copy-field code { flex-basis: 100%; padding: 2px 4px 0; }
   .copy-field .button { flex: 1; }
-  .form-cancel { display: none; }
 
   .held-summary { font-size: 18px; }
   .held-main .action-bar { flex-direction: row-reverse; }

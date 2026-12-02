@@ -148,8 +148,7 @@ it('draws the apps a page names on its tile', async () => {
       ],
     }),
   });
-  const tile =
-    /<a class="page-tile has-apps" href="\/apps"[^]*?<\/a>/u.exec((await request(PRINCIPAL)).body)?.[0] ?? '';
+  const tile = /<a class="page-tile" href="\/apps"[^]*?<\/a>/u.exec((await request(PRINCIPAL)).body)?.[0] ?? '';
   expect(tile.match(/class="app-icon app-icon-32/gu)).toHaveLength(4);
   expect(tile).toContain('<span class="app-icon app-icon-32 app-icon-initial" aria-hidden="true">L</span>');
   expect(tile).toContain(
