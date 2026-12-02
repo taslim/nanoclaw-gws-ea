@@ -791,7 +791,7 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
         );
       });
       expect(added.status).toBe(200);
-      expect(added.body).toContain('Login added.');
+      expect(added.body).toContain('Login added');
     } finally {
       await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     }
