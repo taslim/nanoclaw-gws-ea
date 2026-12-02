@@ -89,6 +89,56 @@ describe('durable WhatsApp outbound rows', () => {
     expect(h.socket().sends).toEqual([]);
   });
 
+  it('refuses unaccepted sends immediately when needs-relink, cleans pending state, and tailors wording to principal vs chat sessions', async () => {
+    await h.writeLink({
+      schema_version: 1,
+      state: 'needs-relink',
+      number: '+15550000000',
+      principal: { lid: '12000', phoneJid: '447700900123@s.whatsapp.net' },
+      outage: { id: 'out-1', at: '2026-10-18T11:00:00.000Z' },
+    });
+    const adapter = await h.start({}, false);
+    await expect(adapter.deliver('team@g.us', null, msg('group-during-outage'))).rejects.toMatchObject({
+      guardId: 'gws-ea-whatsapp:needs-relink',
+      reason: expect.stringMatching(/logged out since Oct 18, 2026[\s\S]*Do not retry[\s\S]*tell_main/u),
+    });
+    await expect(adapter.deliver('12000@lid', null, msg('principal-during-outage'))).rejects.toMatchObject({
+      guardId: 'gws-ea-whatsapp:needs-relink',
+      reason: expect.stringMatching(/logged out since Oct 18, 2026[\s\S]*Google Chat[\s\S]*whatsapp_link/u),
+    });
+    const disk = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
+    expect(disk.pending('group-during-outage')).toBeUndefined();
+    expect(disk.pending('principal-during-outage')).toBeUndefined();
+    disk.close();
+  });
+
+  it('still returns an already-accepted row id if WhatsApp logged out before markDelivered completed', async () => {
+    const adapter = await h.start();
+    const handedId = await adapter.deliver('team@g.us', null, msg('accepted-before-logout'));
+    await h.writeLink({
+      schema_version: 1,
+      state: 'needs-relink',
+      number: '+15550000000',
+      outage: { id: 'out-2', at: '2026-10-18T12:01:00.000Z' },
+    });
+    expect(await adapter.deliver('team@g.us', null, msg('accepted-before-logout'))).toBe(handedId);
+    expect(h.socket().sends).toHaveLength(1);
+  });
+
+  it('keeps holding queued sends with ChannelNotConnectedError while active pairing is in progress', async () => {
+    await h.writeLink({
+      schema_version: 1,
+      state: 'linking',
+      number: '+15550000000',
+      outage: { id: 'out-3', at: '2026-10-18T11:00:00.000Z' },
+      pairing: { expiresAt: h.now.value + 180_000, previousState: 'needs-relink' },
+    });
+    const adapter = await h.start({}, false);
+    await expect(adapter.deliver('team@g.us', null, msg('held-while-linking'))).rejects.toBeInstanceOf(
+      ChannelNotConnectedError,
+    );
+  });
+
   it('does not treat an invalid original row timestamp as a fresh host send', async () => {
     const adapter = await h.start();
     await expect(

@@ -248,6 +248,15 @@ export class WhatsAppIndex {
     const row = this.db.prepare('SELECT * FROM pending_sends WHERE row_id=?').get(rowId) as SendRow | undefined;
     return sendRecord(row);
   }
+  /** Lookup an existing send receipt without requiring a live account identity. */
+  recordedSend(rowId: string): PendingSend | undefined {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM pending_sends WHERE row_id=? UNION ALL SELECT * FROM completed_sends WHERE row_id=? LIMIT 1',
+      )
+      .get(rowId, rowId) as SendRow | undefined;
+    return sendRecord(row);
+  }
   prepare(rowId: string, chat: string, messageId: string, at: number): PendingSend {
     const account = this.account();
     this.db

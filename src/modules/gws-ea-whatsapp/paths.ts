@@ -14,6 +14,19 @@ export interface WhatsAppPerson {
   readonly phoneJid?: string;
 }
 
+export interface WhatsAppOutage {
+  readonly id: string;
+  readonly at?: string;
+  /** Legacy flag written by the old host-direct Google Chat notice path. */
+  readonly notified?: boolean;
+}
+
+export interface WhatsAppPrincipalNumberChange {
+  readonly at: string;
+  readonly verifiedAt: string;
+  readonly phoneJid?: string;
+}
+
 export interface WhatsAppLink {
   readonly schema_version: 1;
   readonly state: 'linking' | 'connected' | 'needs-relink';
@@ -22,11 +35,29 @@ export interface WhatsAppLink {
   readonly pairing?: { readonly expiresAt: number; readonly previousState: 'needs-relink' | null };
   readonly binding?: { readonly code: string; readonly expiresAt: number; readonly notified?: boolean };
   readonly profilePending?: boolean;
-  readonly outage?: { readonly id: string; readonly notified?: boolean };
+  readonly outage?: WhatsAppOutage;
+  /** Outage id whose recovery note to main is still owed after a re-link opens. */
+  readonly reconnectedNoticeId?: string;
+  /** Durable record (outside snapshots) that the bound principal's WhatsApp number changed. */
+  readonly principalNumberChanged?: WhatsAppPrincipalNumberChange;
   readonly account?: WhatsAppPerson;
   readonly principal?: WhatsAppPerson;
   readonly principalVerifiedAt?: string;
   readonly error?: { readonly message: string; readonly at: string };
+}
+
+/** When the active logout happened, falling back to legacy `error.at` for pre-existing link files. */
+export function outageAt(link: WhatsAppLink | undefined): string | undefined {
+  return link?.outage?.at ?? link?.error?.at;
+}
+
+/** True when the bound principal's phone number changed for the current proof epoch. */
+export function isWhatsAppPrincipalUnavailable(link: WhatsAppLink | undefined): boolean {
+  return (
+    link?.principalNumberChanged !== undefined &&
+    link.principalVerifiedAt !== undefined &&
+    link.principalNumberChanged.verifiedAt === link.principalVerifiedAt
+  );
 }
 
 export function whatsappDirectory(): string | undefined {
@@ -65,7 +96,7 @@ export function ensureWhatsAppDirectory(directory: string): void {
 
 export function privateDatabaseFile(
   directory: string,
-  name: 'auth.sqlite' | 'messages.sqlite' | 'contacts.sqlite' | 'notices.sqlite',
+  name: 'auth.sqlite' | 'messages.sqlite' | 'contacts.sqlite',
 ): string {
   ensureWhatsAppDirectory(directory);
   const file = path.join(directory, name);
@@ -93,6 +124,10 @@ function person(value: unknown): value is WhatsAppPerson {
     (value.phoneJid === undefined ||
       (typeof value.phoneJid === 'string' && /^\d+@s\.whatsapp\.net$/u.test(value.phoneJid)))
   );
+}
+
+function isIsoTimestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 }
 
 export async function readWhatsAppLink(directory: string): Promise<WhatsAppLink | undefined> {
@@ -127,13 +162,20 @@ export async function readWhatsAppLink(directory: string): Promise<WhatsAppLink 
     (value.outage !== undefined &&
       (!isRecord(value.outage) ||
         typeof value.outage.id !== 'string' ||
+        (value.outage.at !== undefined && !isIsoTimestamp(value.outage.at)) ||
         (value.outage.notified !== undefined && typeof value.outage.notified !== 'boolean'))) ||
+    (value.reconnectedNoticeId !== undefined &&
+      (typeof value.reconnectedNoticeId !== 'string' || value.reconnectedNoticeId.length === 0)) ||
+    (value.principalNumberChanged !== undefined &&
+      (!isRecord(value.principalNumberChanged) ||
+        !isIsoTimestamp(value.principalNumberChanged.at) ||
+        !isIsoTimestamp(value.principalNumberChanged.verifiedAt) ||
+        (value.principalNumberChanged.phoneJid !== undefined &&
+          (typeof value.principalNumberChanged.phoneJid !== 'string' ||
+            !/^\d+@s\.whatsapp\.net$/u.test(value.principalNumberChanged.phoneJid))))) ||
     (value.account !== undefined && !person(value.account)) ||
     (value.principal !== undefined && !person(value.principal)) ||
-    (value.principalVerifiedAt !== undefined &&
-      (typeof value.principalVerifiedAt !== 'string' ||
-        !Number.isFinite(Date.parse(value.principalVerifiedAt)) ||
-        new Date(value.principalVerifiedAt).toISOString() !== value.principalVerifiedAt)) ||
+    (value.principalVerifiedAt !== undefined && !isIsoTimestamp(value.principalVerifiedAt)) ||
     (value.error !== undefined &&
       (!isRecord(value.error) || typeof value.error.message !== 'string' || typeof value.error.at !== 'string'))
   ) {
@@ -142,7 +184,47 @@ export async function readWhatsAppLink(directory: string): Promise<WhatsAppLink 
   return value as unknown as WhatsAppLink;
 }
 
+const linkWriteTails = new Map<string, Promise<void>>();
+
+function serializeLinkMutation<T>(directory: string, work: () => Promise<T>): Promise<T> {
+  const key = path.resolve(assertWhatsAppDirectory(directory));
+  const previous = linkWriteTails.get(key) ?? Promise.resolve();
+  const run = previous.then(work);
+  const tail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  linkWriteTails.set(key, tail);
+  void tail.finally(() => {
+    if (linkWriteTails.get(key) === tail) linkWriteTails.delete(key);
+  });
+  return run;
+}
+
 export async function writeWhatsAppLink(directory: string, link: WhatsAppLink): Promise<void> {
-  ensureWhatsAppDirectory(directory);
-  await writePrivateTextFile(path.join(directory, 'link.json'), JSON.stringify(link));
+  await serializeLinkMutation(directory, async () => {
+    ensureWhatsAppDirectory(directory);
+    await writePrivateTextFile(path.join(directory, 'link.json'), JSON.stringify(link));
+  });
+}
+
+/** Atomically serializes a read-modify-write of link.json within this process. Returning current or undefined is a no-op. */
+export async function updateWhatsAppLink(
+  directory: string,
+  update: (current: WhatsAppLink | undefined) => WhatsAppLink | undefined,
+): Promise<WhatsAppLink | undefined> {
+  return await serializeLinkMutation(directory, async () => {
+    const current = await readWhatsAppLink(directory);
+    const next = update(current);
+    if (next === undefined || next === current) return current;
+    ensureWhatsAppDirectory(directory);
+    await writePrivateTextFile(path.join(directory, 'link.json'), JSON.stringify(next));
+    return next;
+  });
+}
+
+export async function removeWhatsAppLink(directory: string): Promise<void> {
+  await serializeLinkMutation(directory, async () => {
+    await fs.promises.rm(path.join(directory, 'link.json'), { force: true });
+  });
 }

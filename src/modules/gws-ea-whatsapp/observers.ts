@@ -18,14 +18,7 @@ export type WhatsAppGroupEvent =
   | { readonly type: 'groups.upsert'; readonly value: BaileysEventMap['groups.upsert'] }
   | { readonly type: 'groups.update'; readonly value: BaileysEventMap['groups.update'] }
   | { readonly type: 'group-participants.update'; readonly value: BaileysEventMap['group-participants.update'] };
-export interface WhatsAppLinkNotice {
-  readonly id: string;
-  readonly kind: 'needs-relink' | 'principal-number-changed';
-  readonly text: string;
-  readonly link: WhatsAppLink;
-}
 export interface WhatsAppObserver {
-  readonly onLinkNotice?: (notice: WhatsAppLinkNotice) => Promise<boolean>;
   readonly onMembership?: (event: WhatsAppMembershipEvent) => Promise<void>;
   /** Return `consume` only once the effect is complete: a consumed message is marked routed and never replayed. */
   readonly onMessage?: (received: WhatsAppReceived) => Promise<'consume' | 'hold' | 'route'>;
@@ -62,11 +55,4 @@ export async function observeWhatsAppConnection(
 
 export async function observeWhatsAppMembership(event: WhatsAppMembershipEvent): Promise<void> {
   for (const observer of observers) await observer.onMembership?.(event);
-}
-
-/** True when any observer accepted the notice, so the caller may mark it delivered. */
-export async function observeWhatsAppLinkNotice(notice: WhatsAppLinkNotice): Promise<boolean> {
-  let accepted = false;
-  for (const observer of observers) if (observer.onLinkNotice && (await observer.onLinkNotice(notice))) accepted = true;
-  return accepted;
 }

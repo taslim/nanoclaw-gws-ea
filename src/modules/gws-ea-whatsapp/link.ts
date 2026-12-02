@@ -1,5 +1,5 @@
 /** Pairing and principal proof are host-owned; credentials and binding codes never enter a group conversation. */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isErrno } from '../../community-portal/errors.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -13,26 +13,35 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { resolveControlPlanePaths, type ControlPlanePaths } from '../../gws-ea/paths.js';
 import { claimInstanceWhatsApp } from '../../gws-ea/registry.js';
 import { log } from '../../log.js';
-import { onHostShutdown } from '../../host-lifecycle.js';
+import { onHostShutdown, onHostStart } from '../../host-lifecycle.js';
 import { bindWhatsAppPrincipal, removeWhatsAppPrincipalBinding } from '../gws-ea-profile/bind.js';
-import { getGwsEaProfile, getMainAgentGroupId, listVerifiedPrincipalUsers } from '../gws-ea-profile/db.js';
+import {
+  assertMainCaller,
+  getGwsEaProfile,
+  getMainAgentGroupId,
+  listVerifiedPrincipalUsers,
+} from '../gws-ea-profile/db.js';
 import { requirePrincipalDirectMessage } from '../gws-ea-profile/marks.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import { registerChatLifecycleTask } from '../gws-ea-chats/lifecycle-tasks.js';
 import type { WhatsAppAdapter } from './adapter.js';
+import { registerWhatsAppObserver, type WhatsAppReceived } from './observers.js';
 import {
-  observeWhatsAppLinkNotice,
-  registerWhatsAppObserver,
-  type WhatsAppReceived,
-  type WhatsAppLinkNotice,
-} from './observers.js';
-import {
+  isWhatsAppPrincipalUnavailable,
+  outageAt,
   readWhatsAppLink,
-  writeWhatsAppLink,
+  removeWhatsAppLink,
+  updateWhatsAppLink,
   whatsappDirectory,
   type WhatsAppLink,
   type WhatsAppPerson,
 } from './paths.js';
+import {
+  outageNoteText,
+  principalNumberChangedNoteText,
+  principalTimezoneForWhatsApp,
+  reconnectedNoteText,
+} from './status.js';
 
 export const PAIRING_WINDOW_MS = 180_000;
 const BINDING_WINDOW_MS = 30 * 60_000;
@@ -89,6 +98,153 @@ function status(record: WhatsAppLink | undefined): WhatsAppLinkStatus {
     : { state: 'unlinked' };
 }
 
+export interface MainWhatsAppStatus {
+  readonly state: 'unlinked' | WhatsAppLink['state'];
+  readonly connected: boolean;
+  readonly number?: string;
+  readonly bindingPending?: boolean;
+  readonly loggedOutAt?: string;
+  readonly principalNumberChanged?: boolean;
+  readonly principalNumberChangedAt?: string;
+  readonly error?: { readonly message: string; readonly at: string };
+}
+
+function bindingFingerprint(record: WhatsAppLink): string {
+  return createHash('sha256')
+    .update(record.principalVerifiedAt ?? record.principal?.phoneJid ?? '')
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function isoTimestamp(value: string | undefined): string | undefined {
+  return value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
+}
+
+async function ensureOutageRecord(directory: string, record: WhatsAppLink): Promise<WhatsAppLink> {
+  if (record.outage) return record;
+  const updated = await updateWhatsAppLink(directory, (current) => {
+    if (!current || current.state !== 'needs-relink' || current.outage) return current;
+    const at = isoTimestamp(current.error?.at);
+    return {
+      ...current,
+      outage: { id: randomBytes(12).toString('hex'), ...(at ? { at } : {}) },
+    };
+  });
+  return updated ?? record;
+}
+
+async function deliverOutageNote(
+  directory: string,
+  record: WhatsAppLink,
+  syncedNoteIds?: Set<string>,
+): Promise<boolean> {
+  const withOutage = await ensureOutageRecord(directory, record);
+  if (withOutage.state !== 'needs-relink' || !withOutage.outage) return false;
+  const id = `whatsapp-link:outage:${withOutage.outage.id}`;
+  if (syncedNoteIds?.has(id)) return true;
+  const legacyAlreadyNotified = withOutage.outage.notified === true;
+  const timezone = await principalTimezoneForWhatsApp(outageAt(withOutage));
+  const latest = await readWhatsAppLink(directory);
+  if (!latest || latest.state !== 'needs-relink' || latest.pairing || latest.outage?.id !== withOutage.outage.id)
+    return false;
+  const result = await writeNoteForMain({
+    id,
+    timestamp: outageAt(latest) ?? new Date().toISOString(),
+    text: outageNoteText(latest, legacyAlreadyNotified, timezone),
+    wake: !legacyAlreadyNotified,
+  });
+  if (result === 'written' || result === 'already-written') {
+    syncedNoteIds?.add(id);
+    return true;
+  }
+  log.warn('WhatsApp outage note remains pending: principal conversation unavailable', {
+    outageId: withOutage.outage.id,
+    result,
+  });
+  return false;
+}
+
+async function deliverPrincipalNumberChangedNote(record: WhatsAppLink, syncedNoteIds?: Set<string>): Promise<boolean> {
+  if (!record.principal || !isWhatsAppPrincipalUnavailable(record) || !record.principalNumberChanged) return false;
+  const id = `whatsapp-link:number-changed:${record.principal.lid}:${bindingFingerprint(record)}`;
+  if (syncedNoteIds?.has(id)) return true;
+  const result = await writeNoteForMain({
+    id,
+    timestamp: record.principalNumberChanged.at,
+    text: principalNumberChangedNoteText(record),
+    wake: true,
+  });
+  if (result === 'written' || result === 'already-written') {
+    syncedNoteIds?.add(id);
+    return true;
+  }
+  log.warn('WhatsApp changed-number note remains pending: principal conversation unavailable', {
+    lid: record.principal.lid,
+    result,
+  });
+  return false;
+}
+
+async function deliverReconnectedNote(
+  directory: string,
+  record: WhatsAppLink,
+  syncedNoteIds?: Set<string>,
+): Promise<WhatsAppLink> {
+  const noticeId = record.reconnectedNoticeId;
+  if (!noticeId || record.state !== 'connected') return record;
+  const id = `whatsapp-link:reconnected:${noticeId}`;
+  const result = await writeNoteForMain({
+    id,
+    timestamp: new Date().toISOString(),
+    text: reconnectedNoteText(record),
+    wake: true,
+  });
+  if (result !== 'written' && result !== 'already-written') {
+    log.warn('WhatsApp reconnected note remains pending: principal conversation unavailable', {
+      noticeId,
+      result,
+    });
+    return record;
+  }
+  syncedNoteIds?.add(id);
+  const updated = await updateWhatsAppLink(directory, (current) => {
+    if (!current || current.reconnectedNoticeId !== noticeId) return current;
+    const { reconnectedNoticeId: _cleared, ...ready } = current;
+    return ready;
+  });
+  return updated ?? record;
+}
+
+/** Idempotently syncs any active WhatsApp link status notes to main's session. */
+export async function syncWhatsAppMainNotes(directory: string, syncedNoteIds?: Set<string>): Promise<void> {
+  let record = await readWhatsAppLink(directory);
+  if (!record) return;
+  if (record.state === 'needs-relink' && !record.pairing) await deliverOutageNote(directory, record, syncedNoteIds);
+  if (isWhatsAppPrincipalUnavailable(record)) await deliverPrincipalNumberChangedNote(record, syncedNoteIds);
+  if (record.state === 'connected' && record.reconnectedNoticeId)
+    record = await deliverReconnectedNote(directory, record, syncedNoteIds);
+}
+
+/** Live WhatsApp link and connection status for canonical main (`ncl whatsapp status`). */
+export async function readMainWhatsAppStatus(): Promise<MainWhatsAppStatus> {
+  const directory = whatsappDirectory();
+  const record = directory ? await readWhatsAppLink(directory) : undefined;
+  if (!record) return { state: 'unlinked', connected: false };
+  const loggedOutAt = record.state === 'needs-relink' ? outageAt(record) : undefined;
+  const numberChanged = isWhatsAppPrincipalUnavailable(record);
+  return {
+    state: record.state,
+    connected: record.state === 'connected' && transport()?.isConnected() === true,
+    ...(record.number ? { number: record.number } : {}),
+    ...(record.binding ? { bindingPending: true } : {}),
+    ...(loggedOutAt ? { loggedOutAt } : {}),
+    ...(numberChanged
+      ? { principalNumberChanged: true, principalNumberChangedAt: record.principalNumberChanged?.at }
+      : {}),
+    ...(record.state !== 'connected' && record.error ? { error: record.error } : {}),
+  };
+}
+
 export class WhatsAppLinking {
   private readonly unregister: () => void;
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -96,6 +252,7 @@ export class WhatsAppLinking {
   private pairingDeadline: number | undefined;
   private tail: Promise<unknown> = Promise.resolve();
   private adapterStateTail: Promise<unknown> = Promise.resolve();
+  private readonly syncedNoteIds = new Set<string>();
   constructor(readonly options: WhatsAppLinkingOptions) {
     if (options.directory !== path.join(options.paths.instanceRoot(options.instanceId), 'secrets', 'whatsapp'))
       throw new Error('WhatsApp account state is not this assistant’s secrets directory');
@@ -111,6 +268,7 @@ export class WhatsAppLinking {
     this.unregister();
     if (runtime === this) runtime = undefined;
     if (this.timer) clearTimeout(this.timer);
+    this.syncedNoteIds.clear();
   }
   private serialize<T>(work: () => Promise<T>): Promise<T> {
     const run = this.tail.then(work);
@@ -135,8 +293,11 @@ export class WhatsAppLinking {
     if (result !== 'written' && result !== 'already-written')
       throw new Error('The principal’s conversation is unavailable for the WhatsApp linking note');
   }
-  private notice(notice: WhatsAppLinkNotice): Promise<boolean> {
-    return observeWhatsAppLinkNotice(notice);
+  syncMainNotes(options: { readonly force?: boolean } = {}): Promise<void> {
+    return this.serializeAdapterState(async () => {
+      if (options.force) this.syncedNoteIds.clear();
+      await syncWhatsAppMainNotes(this.options.directory, this.syncedNoteIds);
+    });
   }
   private arm(expiresAt: number, end: PairingEnd = 'deadline'): void {
     if (this.timer) clearTimeout(this.timer);
@@ -165,7 +326,8 @@ export class WhatsAppLinking {
         await removeWhatsAppPrincipalBinding(principal.user_id.slice('whatsapp:'.length));
     }
     if (record?.principal && record.principalVerifiedAt) await this.completeBinding(record);
-    if (record?.state === 'needs-relink' && !record.pairing) await this.connection('close');
+    if (record?.state === 'needs-relink' && !record.pairing && !record.outage)
+      await ensureOutageRecord(this.options.directory, record);
     if (!record?.pairing) return;
     if (record.pairing.expiresAt <= Date.now()) await this.expire('deadline');
     else if (this.pairingDeadline !== record.pairing.expiresAt) await this.expire('closed');
@@ -207,8 +369,12 @@ export class WhatsAppLinking {
       );
       if (previous?.state === 'connected') {
         if (!previous.principal && previous.binding && previous.binding.expiresAt <= Date.now()) {
-          const { binding: _binding, ...unbound } = previous;
-          await writeWhatsAppLink(this.options.directory, { ...unbound, profilePending: true });
+          await updateWhatsAppLink(this.options.directory, (current) => {
+            if (!current || current.state !== 'connected' || current.principal || !current.binding) return current;
+            if (current.binding.expiresAt > Date.now()) return current;
+            const { binding: _binding, ...unbound } = current;
+            return { ...unbound, profilePending: true };
+          });
         }
         await this.serializeAdapterState(() => this.finishConnectedSetup());
         return status(await readWhatsAppLink(this.options.directory));
@@ -225,16 +391,23 @@ export class WhatsAppLinking {
       await claimInstanceWhatsApp(this.options.paths, this.options.instanceId, number);
       const expiresAt = Date.now() + PAIRING_WINDOW_MS;
       this.pairingDeadline = expiresAt;
-      await writeWhatsAppLink(this.options.directory, {
-        schema_version: 1,
-        state: 'linking',
-        number,
-        principalNumber,
-        ...(previous?.account ? { account: previous.account } : {}),
-        ...(previous?.principal ? { principal: previous.principal } : {}),
-        ...(previous?.principalVerifiedAt ? { principalVerifiedAt: previous.principalVerifiedAt } : {}),
-        ...(previous?.outage ? { outage: previous.outage } : {}),
-        pairing: { expiresAt, previousState: previous ? 'needs-relink' : null },
+      await updateWhatsAppLink(this.options.directory, (current) => {
+        const legacyOutageAt = current?.outage && !current.outage.at ? isoTimestamp(current.error?.at) : undefined;
+        const outage = current?.outage
+          ? { ...current.outage, ...(legacyOutageAt ? { at: legacyOutageAt } : {}) }
+          : undefined;
+        return {
+          schema_version: 1,
+          state: 'linking',
+          number,
+          principalNumber,
+          ...(current?.account ? { account: current.account } : {}),
+          ...(current?.principal ? { principal: current.principal } : {}),
+          ...(current?.principalVerifiedAt ? { principalVerifiedAt: current.principalVerifiedAt } : {}),
+          ...(outage ? { outage } : {}),
+          ...(current?.principalNumberChanged ? { principalNumberChanged: current.principalNumberChanged } : {}),
+          pairing: { expiresAt, previousState: current ? 'needs-relink' : null },
+        };
       });
       this.arm(expiresAt);
       try {
@@ -255,32 +428,49 @@ export class WhatsAppLinking {
   private async finishConnectedSetup(): Promise<void> {
     let record = await readWhatsAppLink(this.options.directory);
     if (record?.state !== 'connected' || !transport()?.isConnected()) return;
+    if (record.reconnectedNoticeId)
+      record = await deliverReconnectedNote(this.options.directory, record, this.syncedNoteIds);
     const profilePending = record.profilePending || (!record.principal && !record.binding);
     if (profilePending) {
       await this.setOwnProfile();
-      record = await readWhatsAppLink(this.options.directory);
-      if (record?.state !== 'connected' || !transport()?.isConnected()) return;
-      const { profilePending: _pending, ...ready } = record;
-      await writeWhatsAppLink(this.options.directory, ready);
-      record = ready;
+      const updated = await updateWhatsAppLink(this.options.directory, (current) => {
+        if (current?.state !== 'connected' || !transport()?.isConnected()) return current;
+        if (!current.profilePending) return current;
+        const { profilePending: _pending, ...ready } = current;
+        return ready;
+      });
+      if (updated?.state !== 'connected' || !transport()?.isConnected()) return;
+      record = updated;
       if (record.principal) await transport()?.releaseHeldPrincipal(record.principal.lid);
     }
     if (!record.principal && (!record.binding?.notified || (profilePending && record.binding.expiresAt <= Date.now())))
-      await this.issueBinding(record);
+      await this.issueBinding();
   }
-  private async issueBinding(record: WhatsAppLink): Promise<void> {
-    const binding = (record.binding && record.binding.expiresAt > Date.now() ? record.binding : undefined) ?? {
-      code: `EA-${randomBytes(4).toString('hex').toUpperCase()}`,
-      expiresAt: Date.now() + BINDING_WINDOW_MS,
-    };
-    if (binding !== record.binding) await writeWhatsAppLink(this.options.directory, { ...record, binding });
+  private async issueBinding(): Promise<void> {
+    let activeBinding: NonNullable<WhatsAppLink['binding']> | undefined;
+    const current = await updateWhatsAppLink(this.options.directory, (existing) => {
+      if (!existing || existing.state !== 'connected' || existing.principal) return existing;
+      if (existing.binding && existing.binding.expiresAt > Date.now()) {
+        activeBinding = existing.binding;
+        return existing;
+      }
+      activeBinding = {
+        code: `EA-${randomBytes(4).toString('hex').toUpperCase()}`,
+        expiresAt: Date.now() + BINDING_WINDOW_MS,
+      };
+      return { ...existing, binding: activeBinding };
+    });
+    if (!current || !activeBinding) return;
+    const binding = activeBinding;
     await this.note(
       `bind:${binding.code}`,
-      `WhatsApp is connected as ${record.number}. Give the principal this binding code: ${binding.code}. Ask them to send it to ${record.number} from their own WhatsApp number, ${record.principalNumber}, within 30 minutes. No message has been sent to that number.`,
+      `WhatsApp is connected as ${current.number}. Give the principal this binding code: ${binding.code}. Ask them to send it to ${current.number} from their own WhatsApp number, ${current.principalNumber}, within 30 minutes. No message has been sent to that number.`,
     );
-    const current = await readWhatsAppLink(this.options.directory);
-    if (current?.binding?.code === binding.code)
-      await writeWhatsAppLink(this.options.directory, { ...current, binding: { ...binding, notified: true } });
+    await updateWhatsAppLink(this.options.directory, (existing) =>
+      existing?.binding?.code === binding.code
+        ? { ...existing, binding: { ...existing.binding, notified: true } }
+        : existing,
+    );
   }
   private async setOwnProfile(): Promise<void> {
     const profile = await getGwsEaProfile();
@@ -290,52 +480,71 @@ export class WhatsAppLinking {
     await adapter.setProfile(profile.assistant_display_name, 'Personal assistant');
   }
   private async connection(connection: 'open' | 'close' | 'connecting' | undefined): Promise<void> {
+    if (connection === 'open') {
+      const updated = await updateWhatsAppLink(this.options.directory, (current) => {
+        if (!current) return current;
+        this.pairingDeadline = undefined;
+        if (this.timer) clearTimeout(this.timer);
+        this.timer = undefined;
+        if (current.number && current.account?.phoneJid !== `${current.number.slice(1)}@s.whatsapp.net`)
+          throw new Error('The connected WhatsApp account does not match its admitted number.');
+        const { pairing: _pairing, outage: _outage, error: _error, ...connected } = current;
+        const reconnectedNoticeId =
+          current.outage && current.principal ? current.outage.id : current.reconnectedNoticeId;
+        return {
+          ...connected,
+          state: 'connected',
+          profilePending: true,
+          ...(reconnectedNoticeId ? { reconnectedNoticeId } : {}),
+        };
+      });
+      if (updated) await this.finishConnectedSetup();
+      return;
+    }
     const record = await readWhatsAppLink(this.options.directory);
     if (!record) return;
-    if (connection === 'open') {
-      this.pairingDeadline = undefined;
-      if (this.timer) clearTimeout(this.timer);
-      this.timer = undefined;
-      if (record.number && record.account?.phoneJid !== `${record.number.slice(1)}@s.whatsapp.net`)
-        throw new Error('The connected WhatsApp account does not match its admitted number.');
-      const { pairing: _pairing, outage: _outage, ...connected } = record;
-      await writeWhatsAppLink(this.options.directory, { ...connected, state: 'connected', profilePending: true });
-      await this.finishConnectedSetup();
-    } else if (connection === 'close' && record.pairing) {
+    if (connection === 'close' && record.pairing) {
       // Do not teardown inside the transport's own awaited event: teardown waits for this event.
       this.arm(Date.now(), 'closed');
     } else if (connection === 'close' && record.state === 'needs-relink') {
-      const outage = record.outage ?? { id: randomBytes(12).toString('hex') };
-      await writeWhatsAppLink(this.options.directory, { ...record, outage });
-      if (!outage.notified) {
-        const accepted = await this.notice({
-          id: `outage:${outage.id}`,
-          kind: 'needs-relink',
-          link: record,
-          text: 'WhatsApp has disconnected. Tell the principal once in their Google Chat conversation, and ask them to reply when ready to re-link. Request a fresh pairing code only after they reply.',
-        });
-        if (accepted)
-          await writeWhatsAppLink(this.options.directory, { ...record, outage: { ...outage, notified: true } });
-      }
+      await deliverOutageNote(this.options.directory, record, this.syncedNoteIds);
     }
   }
   private async receive(received: WhatsAppReceived): Promise<'consume' | 'hold' | 'route'> {
     if (received.isGroup || !received.person) return 'route';
+    const person = received.person;
     const record = await readWhatsAppLink(this.options.directory);
     if (!record) return 'route';
-    if (record.principal?.lid === received.person.lid) {
-      if (record.principal.phoneJid !== received.person.phoneJid) {
-        await this.notice({
-          id: `number-changed:${record.principal.lid}`,
-          kind: 'principal-number-changed',
-          link: record,
-          text: 'The principal’s WhatsApp phone number changed. Their messages are held out of the assistant’s conversation. Ask them in Google Chat to unlink WhatsApp and link the new numbers with a fresh binding proof. A re-link cannot change the bound principal.',
+    if (record.principal?.lid === person.lid) {
+      if (record.principal.phoneJid !== person.phoneJid) {
+        // Persist before notifying main so principalContact() routes the note to Google Chat immediately.
+        const updated = await updateWhatsAppLink(this.options.directory, (current) => {
+          if (
+            !current ||
+            current.principal?.lid !== person.lid ||
+            isWhatsAppPrincipalUnavailable(current) ||
+            !current.principalVerifiedAt
+          )
+            return current;
+          return {
+            ...current,
+            principalNumberChanged: {
+              at: new Date().toISOString(),
+              verifiedAt: current.principalVerifiedAt,
+              ...(person.phoneJid ? { phoneJid: person.phoneJid } : {}),
+            },
+          };
         });
+        if (updated) await deliverPrincipalNumberChangedNote(updated, this.syncedNoteIds);
+        return 'consume';
+      }
+      if (isWhatsAppPrincipalUnavailable(record)) {
+        await deliverPrincipalNumberChangedNote(record, this.syncedNoteIds);
         return 'consume';
       }
       if (record.binding && record.principalVerifiedAt) {
         await this.completeBinding(record);
-        await transport()?.releaseHeldPrincipal(received.person.lid);
+        await transport()?.releaseHeldPrincipal(person.lid);
         return containsBindingCode(received.content.text, record.binding.code) ? 'consume' : 'route';
       }
       return 'route';
@@ -343,30 +552,36 @@ export class WhatsAppLinking {
     if (
       record.principal ||
       !record.principalNumber ||
-      received.person.phoneJid !== `${record.principalNumber.slice(1)}@s.whatsapp.net`
+      person.phoneJid !== `${record.principalNumber.slice(1)}@s.whatsapp.net`
     )
       return 'route';
     const binding = record.binding;
     const carriesCode = binding && containsBindingCode(received.content.text, binding.code);
     if (!binding || binding.expiresAt <= Date.now() || received.content.forwarded || !carriesCode) return 'hold';
     const verifiedAt = new Date().toISOString();
-    const verified = {
-      ...record,
-      principal: received.person,
-      principalVerifiedAt: verifiedAt,
-    };
     // Persist authenticated proof before central state, so a failed binding retries without asking the person again.
-    await writeWhatsAppLink(this.options.directory, verified);
+    const verified = await updateWhatsAppLink(this.options.directory, (current) => {
+      if (!current || current.principal || current.binding?.code !== binding.code) return current;
+      return {
+        ...current,
+        principal: person,
+        principalVerifiedAt: verifiedAt,
+      };
+    });
+    if (!verified || verified.principal?.lid !== person.lid) return 'consume';
     await this.completeBinding(verified);
-    await transport()?.releaseHeldPrincipal(received.person.lid);
+    await transport()?.releaseHeldPrincipal(person.lid);
     return 'consume';
   }
   private async completeBinding(record: WhatsAppLink): Promise<void> {
     if (!record.principal || !record.principalVerifiedAt) return;
     await bindWhatsAppPrincipal(record.principal, record.principalVerifiedAt);
     if (record.binding) {
-      const { binding: _binding, ...bound } = record;
-      await writeWhatsAppLink(this.options.directory, bound);
+      await updateWhatsAppLink(this.options.directory, (current) => {
+        if (!current?.binding || current.principalVerifiedAt !== record.principalVerifiedAt) return current;
+        const { binding: _binding, ...bound } = current;
+        return bound;
+      });
     }
   }
   private async discardPending(record: WhatsAppLink): Promise<void> {
@@ -415,8 +630,11 @@ export class WhatsAppLinking {
     }
     if (authenticated) {
       // rc14 can emit authenticated pairing credentials before its required socket restart, without an open event.
-      const { pairing: _pairing, ...paired } = record;
-      await writeWhatsAppLink(this.options.directory, { ...paired, state: 'connected' });
+      await updateWhatsAppLink(this.options.directory, (current) => {
+        if (!current) return current;
+        const { pairing: _pairing, ...paired } = current;
+        return { ...paired, state: 'connected' };
+      });
       // Factory reconciliation has an outer startup in flight; only runtime expiry replaces an existing adapter.
       if (hadAdapter) await startChannelAdapter('whatsapp');
       return;
@@ -424,10 +642,14 @@ export class WhatsAppLinking {
     await this.discardPending(record);
     if (!logoutProven) await fs.rm(authFile, { force: true });
     if (record.pairing.previousState) {
-      const { pairing: _pairing, binding: _binding, ...previous } = record;
-      await writeWhatsAppLink(this.options.directory, { ...previous, state: record.pairing.previousState });
+      const previousState = record.pairing.previousState;
+      await updateWhatsAppLink(this.options.directory, (current) => {
+        if (!current) return current;
+        const { pairing: _pairing, binding: _binding, ...previous } = current;
+        return { ...previous, state: previousState };
+      });
     } else {
-      await fs.rm(path.join(this.options.directory, 'link.json'), { force: true });
+      await removeWhatsAppLink(this.options.directory);
       await claimInstanceWhatsApp(this.options.paths, this.options.instanceId, undefined);
     }
     if (end !== 'failed') await this.note(`${end}:${record.pairing.expiresAt}`, PAIRING_END_NOTES[end]);
@@ -449,17 +671,28 @@ export class WhatsAppLinking {
       if (record) await this.discardPending(record);
       if (record?.principal) await removeWhatsAppPrincipalBinding(record.principal.lid);
       // Keep the native proof until both the durable link and its exclusive claim are gone.
-      await fs.rm(path.join(this.options.directory, 'link.json'), { force: true });
+      await removeWhatsAppLink(this.options.directory);
       await claimInstanceWhatsApp(this.options.paths, this.options.instanceId, undefined);
       await fs.rm(path.join(this.options.directory, 'auth.sqlite'), { force: true });
+      this.syncedNoteIds.clear();
       return { state: 'unlinked' };
     });
   }
 }
 
 let runtime: WhatsAppLinking | undefined;
+onHostStart(async () => {
+  const directory = whatsappDirectory();
+  if (!directory) return;
+  if (runtime) await runtime.syncMainNotes({ force: true });
+  else await syncWhatsAppMainNotes(directory);
+});
 registerChatLifecycleTask('gws-ea-whatsapp:link', async () => {
-  await runtime?.resumeConnectedSetup();
+  try {
+    await runtime?.resumeConnectedSetup();
+  } finally {
+    await runtime?.syncMainNotes();
+  }
 });
 onHostShutdown(() => {
   runtime?.close();
@@ -515,6 +748,21 @@ registerDeliveryAction(
   }),
   answeredGuard(linkGuard),
 );
+register({
+  name: 'whatsapp-status',
+  resource: 'whatsapp',
+  description: 'Read live WhatsApp link and connection status.',
+  access: 'open',
+  parseArgs(raw) {
+    const unknown = Object.keys(raw);
+    if (unknown.length > 0) throw new Error(`Unknown WhatsApp status option: --${unknown[0].replace(/_/gu, '-')}`);
+    return undefined;
+  },
+  handler: async (_args, ctx) => {
+    await assertMainCaller(ctx, 'WhatsApp status');
+    return readMainWhatsAppStatus();
+  },
+});
 for (const operation of ['link', 'unlink', 'status'] as const)
   register({
     name: `gws-ea-whatsapp-${operation}`,

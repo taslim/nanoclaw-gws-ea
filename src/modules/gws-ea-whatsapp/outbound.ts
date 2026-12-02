@@ -9,11 +9,12 @@ import { indexPostedRequest } from '../../channels/answers.js';
 import { OutboundRefusedError } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { whatsappStatusCode, type WhatsAppContacts, type WhatsAppOutreachRequest } from './contacts.js';
-import type { WhatsAppPerson } from './paths.js';
+import { outageAt, type WhatsAppLink, type WhatsAppPerson } from './paths.js';
 import type { SqliteStateAdapter } from '../../state-sqlite.js';
 import type { WhatsAppSocket } from './adapter.js';
 import { formatWhatsApp } from './format.js';
 import type { WhatsAppIndex } from './index-store.js';
+import { principalTimezoneForWhatsApp, whatsAppNeedsRelinkOutboundReason } from './status.js';
 
 const HELD_SEND_LIMIT_MS = 4 * 60 * 60 * 1000;
 /** Baileys rc14 messages-send.js spreads caller options after generateMessageIDV2 and relays fullMsg.key.id. */
@@ -67,11 +68,14 @@ function words(content: Record<string, unknown>): string {
   return '';
 }
 
+export type WhatsAppDirectSendDecision = 'allowed' | 'principal-unbound' | 'principal-number-changed';
+
 export interface WhatsAppOutboundOptions {
   readonly index: WhatsAppIndex;
   readonly contacts: WhatsAppContacts;
   readonly resolvePerson: (jid: string) => Promise<WhatsAppPerson | undefined>;
-  readonly directSendAllowed: (person: WhatsAppPerson) => Promise<boolean>;
+  readonly directSendAllowed: (person: WhatsAppPerson) => Promise<WhatsAppDirectSendDecision>;
+  readonly link: () => Promise<WhatsAppLink | undefined>;
   readonly state: SqliteStateAdapter;
   readonly socket: () => WhatsAppSocket | undefined;
   readonly connected: () => boolean;
@@ -94,8 +98,31 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
     const messageId = whatsappMessageId(key);
     const originalTime = message.timestamp === undefined ? options.now() : Date.parse(message.timestamp);
     if (!Number.isFinite(originalTime)) throw new Error('WhatsApp outbound row has an invalid original timestamp');
+    const existing = options.index.recordedSend(key);
+    if (existing?.accepted) {
+      if (rowId === undefined) options.index.complete(key);
+      return existing.messageId;
+    }
+    const currentLink = await options.link();
+    if (currentLink?.state === 'needs-relink') {
+      options.index.complete(key);
+      const isPrincipalDirectMessage =
+        currentLink.principal?.lid !== undefined && platformId === `${currentLink.principal.lid}@lid`;
+      throw new OutboundRefusedError(
+        'gws-ea-whatsapp:needs-relink',
+        whatsAppNeedsRelinkOutboundReason(
+          currentLink,
+          isPrincipalDirectMessage,
+          await principalTimezoneForWhatsApp(outageAt(currentLink)),
+        ),
+      );
+    }
     const pending = options.index.prepare(key, platformId, messageId, originalTime);
-    if (!pending.accepted && options.now() - pending.createdAt > HELD_SEND_LIMIT_MS) {
+    if (pending.accepted) {
+      if (rowId === undefined) options.index.complete(key);
+      return pending.messageId;
+    }
+    if (options.now() - pending.createdAt > HELD_SEND_LIMIT_MS) {
       options.index.complete(key);
       throw new OutboundRefusedError(
         'gws-ea-whatsapp:stale',
@@ -103,14 +130,9 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
       );
     }
     const canonicalLid = /^(\d+)@lid$/u.exec(platformId)?.[1];
-    if (canonicalLid && !pending.accepted)
-      admittedRequest ??= options.contacts.claimDM(canonicalLid, key, pending.createdAt);
+    if (canonicalLid) admittedRequest ??= options.contacts.claimDM(canonicalLid, key, pending.createdAt);
     const socket = options.socket();
     if (!socket || !options.connected()) throw new ChannelNotConnectedError();
-    if (pending.accepted) {
-      if (rowId === undefined) options.index.complete(key);
-      return pending.messageId;
-    }
     const isHostRequest =
       (content.type === 'ask_question' && content.fromAgent !== true) ||
       (content.operation === 'edit' && typeof content.questionId === 'string');
@@ -188,7 +210,15 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
       if (!platformId.endsWith('@g.us') && !person)
         throw new Error('WhatsApp first contact requires a resolved recipient');
       if (person) {
-        if (!(await options.directSendAllowed(person)))
+        const directSend = await options.directSendAllowed(person);
+        if (directSend === 'principal-number-changed') {
+          options.index.complete(key);
+          throw new OutboundRefusedError(
+            'gws-ea-whatsapp:principal-number-changed',
+            'The principal’s WhatsApp phone number changed, so WhatsApp cannot be used for them. Reply in Google Chat instead; changing the bound WhatsApp number requires their operator to unlink WhatsApp first and complete a fresh binding.',
+          );
+        }
+        if (directSend !== 'allowed')
           throw new OutboundRefusedError(
             'gws-ea-whatsapp:principal-unbound',
             'The principal must send the binding code from their own WhatsApp before the assistant can write to them.',

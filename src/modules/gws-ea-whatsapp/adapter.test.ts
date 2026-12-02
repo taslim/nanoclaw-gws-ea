@@ -180,7 +180,7 @@ describe('WhatsApp transport lifecycle', () => {
     await adapter.teardown();
   });
 
-  it('clears auth on logout, keeps a needs-relink adapter, and holds its sends after restart', async () => {
+  it('clears auth on logout, persists outage state, keeps a needs-relink adapter, and refuses sends immediately after restart', async () => {
     let adapter = create();
     await adapter.setup(setup());
     await adapter.reconnect();
@@ -192,7 +192,9 @@ describe('WhatsApp transport lifecycle', () => {
         date: new Date(),
       },
     });
-    expect((await readWhatsAppLink(directory))?.state).toBe('needs-relink');
+    const saved = await readWhatsAppLink(directory);
+    expect(saved?.state).toBe('needs-relink');
+    expect(saved?.outage).toEqual({ id: expect.any(String), at: '2026-10-18T12:00:00.000Z' });
     await adapter.teardown();
     adapter = create();
     await adapter.setup(setup());
@@ -200,7 +202,91 @@ describe('WhatsApp transport lifecycle', () => {
     expect(sockets).toHaveLength(1);
     await expect(
       adapter.deliver('12000@lid', null, { kind: 'chat', content: { text: 'Hi' }, deliveryId: 'row' }),
-    ).rejects.toBeInstanceOf(ChannelNotConnectedError);
+    ).rejects.toMatchObject({
+      guardId: 'gws-ea-whatsapp:needs-relink',
+      reason: expect.stringContaining('logged out since Oct 18, 2026'),
+    });
+    await adapter.teardown();
+  });
+
+  it('does not let a stale open completion overwrite a concurrent logged-out close', async () => {
+    const adapter = create();
+    await adapter.setup(setup());
+    await adapter.reconnect();
+    await sockets[0].emit('creds.update', { registered: true });
+    let enteredResolve!: () => void;
+    const resolveEntered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const originalStore = sockets[0].signalRepository.lidMapping.storeLIDPNMappings;
+    sockets[0].signalRepository.lidMapping.storeLIDPNMappings = async (pairs) => {
+      enteredResolve();
+      await resolveGate;
+      await originalStore(pairs);
+    };
+
+    const pendingOpen = sockets[0].emit('connection.update', { connection: 'open' });
+    await resolveEntered;
+    await sockets[0].emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: {
+        error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+        date: new Date(),
+      },
+    });
+    releaseResolve();
+    await pendingOpen;
+
+    expect(adapter.isConnected()).toBe(false);
+    const saved = await readWhatsAppLink(directory);
+    expect(saved?.state).toBe('needs-relink');
+    expect(saved?.outage).toEqual({ id: expect.any(String), at: '2026-10-18T12:00:00.000Z' });
+    await expect(
+      adapter.deliver('12000@lid', null, { kind: 'chat', content: { text: 'Hi' }, deliveryId: 'stale-open-row' }),
+    ).rejects.toMatchObject({ guardId: 'gws-ea-whatsapp:needs-relink' });
+    await adapter.teardown();
+  });
+
+  it('does not set connected back to true if a logged-out close arrives while open is writing link.json', async () => {
+    const adapter = create();
+    await adapter.setup(setup());
+    await adapter.reconnect();
+    await sockets[0].emit('creds.update', { registered: true });
+    let pendingClose: Promise<void> | undefined;
+    const originalMkdir = fs.mkdirSync;
+    const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation((...args) => {
+      const result = originalMkdir(...args);
+      if (!pendingClose && args[0] === directory) {
+        pendingClose = sockets[0].emit('connection.update', {
+          connection: 'close',
+          lastDisconnect: {
+            error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+            date: new Date(),
+          },
+        });
+      }
+      return result;
+    });
+
+    try {
+      await sockets[0].emit('connection.update', { connection: 'open' });
+      await pendingClose;
+    } finally {
+      mkdirSpy.mockRestore();
+    }
+
+    expect(pendingClose).toBeDefined();
+    expect(adapter.isConnected()).toBe(false);
+    const saved = await readWhatsAppLink(directory);
+    expect(saved?.state).toBe('needs-relink');
+    expect(saved?.outage).toEqual({ id: expect.any(String), at: '2026-10-18T12:00:00.000Z' });
+    await expect(
+      adapter.deliver('12000@lid', null, { kind: 'chat', content: { text: 'Hi' }, deliveryId: 'stale-open-write-row' }),
+    ).rejects.toMatchObject({ guardId: 'gws-ea-whatsapp:needs-relink' });
     await adapter.teardown();
   });
 });
