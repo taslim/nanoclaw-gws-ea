@@ -31,7 +31,6 @@ if (!principalPages().some(({ name }) => name === 'connections'))
     path: '/connections',
     methods: ['GET', 'POST'],
     title: 'Connections',
-    status: async () => '',
     linkGuard: defineGuardedAction({ action: 'test.artifact-links-connections', decide: () => DENY('test') }),
     handler: () => (_request, response) => response.end(),
   });

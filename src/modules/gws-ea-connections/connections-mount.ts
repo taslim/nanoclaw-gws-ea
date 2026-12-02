@@ -1,15 +1,29 @@
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
-import type { PrincipalPageMount, PrincipalSubpathLinkContext, PublicMount } from '../gws-ea-web/mounts.js';
+import { isAppLogoId, type AppMark } from '../gws-ea-web/kit/app-logos.js';
+import type {
+  AttentionItem,
+  PageSummary,
+  PrincipalPageMount,
+  PrincipalSubpathLinkContext,
+  PublicMount,
+} from '../gws-ea-web/mounts.js';
 import { hostOf } from './admit.js';
 import type { OperatorServer } from './apply.js';
 import { catalogEntryFor, isConfirmedByApp, type AvailableCatalogEntry } from './catalog.js';
 import { createClientDocumentHandler } from './client-document.js';
-import { isLiveHeldCallView } from './held-calls.js';
+import { isLiveHeldCallView, resolvePrincipalZoneAt } from './held-calls.js';
 import { CLIENT_DOCUMENT_PATH } from './oauth.js';
 import { readListing, type ConnectionsListing } from './operations.js';
 import { createConnectionsPageHandler } from './page.js';
-import { ConnectionsStoreError, getConnectionsStore, type AppStatus, type ToolLabel } from './store.js';
+import { humanizeToolName } from './page-view.js';
+import {
+  ConnectionsStoreError,
+  getConnectionsStore,
+  type AppStatus,
+  type ConnectionApp,
+  type ToolLabel,
+} from './store.js';
 
 const HELD_LINK_PATH = /^\/connections\/held\/([A-Za-z0-9_-]{4,128})$/u;
 
@@ -31,24 +45,84 @@ async function currentListing(includeAvailability = true): Promise<ConnectionsLi
   }
 }
 
-function count(n: number, one: string, many: string): string {
-  return `${n} ${n === 1 ? one : many}`;
+function appMark(app: Pick<ConnectionApp, 'name' | 'catalogId' | 'transport' | 'host'>): AppMark {
+  const id = catalogEntryFor(app)?.id;
+  return { name: app.name, ...(id && isAppLogoId(id) ? { logo: id } : {}) };
 }
 
-/** What needs the principal comes first: pending approvals, then reconnecting, then review, then healthy count. */
-export async function connectionsStatus(read: () => Promise<ConnectionsListing> = currentListing): Promise<string> {
+function operatorMark(server: OperatorServer): AppMark {
+  const entry = catalogEntryFor({ catalogId: null, transport: 'remote', host: hostOf(server.url) ?? '' });
+  return entry && isAppLogoId(entry.id) ? { name: entry.name, logo: entry.id } : { name: server.key };
+}
+
+/** The principal's own apps, then the operator's; what needs the principal is on Home's Needs you instead. */
+export async function connectionsSummary(
+  read: () => Promise<ConnectionsListing> = currentListing,
+): Promise<PageSummary> {
   const listing = await read();
-  if (!listing.canChange) return 'Unavailable';
-  const pending = listing.pendingApprovals?.length ?? 0;
-  if (pending) return count(pending, 'approval waiting', 'approvals waiting');
-  const reconnect = listing.apps.filter((app) => app.status === 'needs_reconnecting').length;
-  if (reconnect) return count(reconnect, 'app needs reconnecting', 'apps need reconnecting');
-  const needsReview = listing.apps.filter(
-    (app) => app.status === 'connected' && listing.pins?.[app.id]?.needsReview === true,
-  ).length;
-  if (needsReview) return count(needsReview, 'app needs review', 'apps need review');
-  const connected = listing.apps.filter((app) => app.status === 'connected').length + listing.operators.length;
-  return connected ? count(connected, 'app connected', 'apps connected') : 'No apps yet';
+  const apps = [
+    ...listing.apps.filter((app) => app.status !== 'not_connected').map(appMark),
+    ...listing.operators.map(operatorMark),
+  ];
+  if (!listing.canChange) return { line: 'Unavailable', apps };
+  return { line: apps.length === 0 ? 'No apps yet' : apps.length === 1 ? '1 app' : `${apps.length} apps`, apps };
+}
+
+function expiryText(expiresAt: string, timeZone: string, now: number): string {
+  const day = (instant: number): string => new Date(instant).toLocaleDateString('en-CA', { timeZone });
+  const at = Date.parse(expiresAt);
+  const time = new Date(at).toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit' });
+  if (day(at) === day(now)) return time;
+  return `${new Date(at).toLocaleDateString('en-US', { timeZone, month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+function appPath(app: Pick<ConnectionApp, 'id'>, view: 'connect' | 'tools'): `/${string}` {
+  return `/connections/app/${encodeURIComponent(app.id)}/${view}`;
+}
+
+/**
+ * Held requests first, since each expires; then apps to reconnect, then apps whose actions changed and need
+ * review. Read without the Keychain, because every page's navigation asks for this.
+ */
+export async function connectionsAttention(
+  read: () => Promise<ConnectionsListing> = () => currentListing(false),
+  zoneAt: (instant: string) => Promise<string> = resolvePrincipalZoneAt,
+  now: () => number = Date.now,
+): Promise<readonly AttentionItem[]> {
+  const listing = await read();
+  const apps = new Map(listing.apps.map((app) => [app.id, app]));
+  const held = await Promise.all(
+    (listing.pendingApprovals ?? []).map(async ({ viewId, payload }): Promise<AttentionItem> => {
+      const app = apps.get(payload.appId);
+      return {
+        title: humanizeToolName(payload.toolName),
+        detail: `${payload.appName} · Expires ${expiryText(payload.expiresAt, await zoneAt(payload.expiresAt), now())}`,
+        href: `/connections/held/${encodeURIComponent(viewId)}`,
+        action: 'Review',
+        app: app ? appMark(app) : { name: payload.appName },
+        urgent: true,
+      };
+    }),
+  );
+  const reconnect = listing.apps
+    .filter((app) => app.status === 'needs_reconnecting')
+    .map((app): AttentionItem => ({
+      title: app.name,
+      detail: 'Needs reconnecting',
+      href: appPath(app, 'connect'),
+      action: 'Reconnect',
+      app: appMark(app),
+    }));
+  const review = listing.apps
+    .filter((app) => app.status === 'connected' && listing.pins?.[app.id]?.needsReview === true)
+    .map((app): AttentionItem => ({
+      title: app.name,
+      detail: 'Needs review',
+      href: appPath(app, 'tools'),
+      action: 'Review',
+      app: appMark(app),
+    }));
+  return [...held, ...reconnect, ...review];
 }
 
 export interface ConnectionToolFact {
@@ -151,7 +225,8 @@ export const connectionsWebMount: PrincipalPageMount = {
   methods: ['GET', 'HEAD', 'POST'],
   title: 'Connections',
   icon: 'plug',
-  status: () => connectionsStatus(),
+  summary: () => connectionsSummary(),
+  attention: () => connectionsAttention(),
   linkGuard: connectionsPageGuard,
   linkFacts: () => connectionsLinkFacts(),
   allowSubpathLink: allowConnectionsSubpathLink,

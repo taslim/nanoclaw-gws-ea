@@ -40,7 +40,6 @@ registerWebMount({
   path: '/connections',
   methods: ['GET'],
   title: 'Connections',
-  status: async () => '',
   linkGuard: defineGuardedAction({
     action: 'test.page-link-connections',
     decide: ({ actor }) =>

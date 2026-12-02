@@ -3,6 +3,7 @@ import type { GuardedAction } from '../../guard/index.js';
 import { WEB_PUBLIC_PATHS } from '../../gws-ea/web-cloudflare.js';
 import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
 import type { WebIdentity } from './access.js';
+import type { AppMark } from './kit/app-logos.js';
 import type { IconName } from './kit/html.js';
 import type { WebPolicyFile } from './policy.js';
 
@@ -23,6 +24,28 @@ export interface PrincipalSubpathLinkContext {
   readonly terminalCardEdit?: boolean;
 }
 
+/** What a page shows on its Home tile. */
+export interface PageSummary {
+  /** One short line under the page's name, such as a count. */
+  readonly line: string;
+  /** Apps the tile shows, most relevant first. */
+  readonly apps?: readonly AppMark[];
+}
+
+/** Something on a page that needs the principal, listed on Home under Needs you. */
+export interface AttentionItem {
+  /** The action waiting for an answer, in words, or the name of the thing that needs fixing. */
+  readonly title: string;
+  /** One short line of context, such as the app and when a request expires. */
+  readonly detail: string;
+  readonly href: WebMountPath;
+  /** The verb on the item's one button. */
+  readonly action: string;
+  readonly app?: AppMark;
+  /** Time-bound, so its button is the main one. */
+  readonly urgent?: boolean;
+}
+
 /** Served only after the web module has verified the principal, on every request. */
 export interface PrincipalPageMount extends WebMountBase {
   readonly audience: 'principal';
@@ -30,8 +53,10 @@ export interface PrincipalPageMount extends WebMountBase {
   readonly title: string;
   /** Marks the page in the phone's tab bar. */
   readonly icon?: IconName;
-  /** A rejection leaves the page listed without a summary. */
-  readonly status: () => Promise<string>;
+  /** A rejection or a late answer leaves the page listed with only its title. */
+  readonly summary?: () => Promise<PageSummary>;
+  /** A rejection or a late answer counts as nothing needing the principal. */
+  readonly attention?: () => Promise<readonly AttentionItem[]>;
   /** Decides which agents may obtain this page's link. */
   readonly linkGuard: GuardedAction;
   /** Returned beside the link, so they must never carry a credential. */
@@ -59,6 +84,37 @@ export interface PublicMount extends WebMountBase {
 }
 
 export type WebMount = PrincipalPageMount | ArtifactReadersMount | PublicMount;
+
+/** A slow page's facts must not hold back the page that shows them. */
+export const PAGE_FACTS_WAIT_MS = 3000;
+
+/** Undefined when `read` fails or has not answered within `waitMs`. */
+export async function withinWait<T>(
+  read: () => Promise<T>,
+  waitMs: number = PAGE_FACTS_WAIT_MS,
+): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), waitMs);
+  });
+  /* eslint-disable no-catch-all/no-catch-all -- One page's failing facts must never break the page that shows them. */
+  try {
+    return await Promise.race([read(), late]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+export async function pageAttention(
+  page: PrincipalPageMount,
+  waitMs: number = PAGE_FACTS_WAIT_MS,
+): Promise<readonly AttentionItem[]> {
+  const { attention } = page;
+  return attention ? ((await withinWait(() => attention(), waitMs)) ?? []) : [];
+}
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
 const PATH = /^(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)+$/u;

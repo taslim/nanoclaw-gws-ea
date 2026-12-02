@@ -11,21 +11,23 @@ import { PAGE_LOCATION_HEADER, PAGE_SAVED_HEADER } from './headers.js';
  * opens the `role="menu"` it controls, operated by arrow keys, Home, End and Escape. A `data-copy-from`
  * control copies the named element's text and reports the result in the shell's live region.
  *
+ * A `data-segmented` radio group's options are submit buttons: choosing one sends its form with that option's
+ * value, arrow keys move to the other option and choose it, and the chosen option sends nothing. The thumb
+ * moves to the pressed option while the change is in flight and settles on the answer.
+ *
  * On a phone, menus and the confirmation dialog are bottom sheets: a tap outside, Cancel or a downward drag on
- * the sheet's grab area slides one away, while a key or a chosen item closes it at once. The page's heading
- * moves into the app bar once it scrolls under it.
+ * the sheet's grab area slides one away, while a key or a chosen item closes it at once.
  */
 const KIT_SCRIPT = String.raw`
   let busy = false;
   let pendingForm;
+  let pendingSubmitter;
   const openers = new WeakMap();
   const confirmDialog = document.getElementById('confirm-dialog');
   const announcer = document.getElementById('announcer');
   const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])';
   const phone = matchMedia('(max-width: 719px)');
   const calm = matchMedia('(prefers-reduced-motion: reduce)');
-  const appbar = document.querySelector('.shell');
-  const appbarTitle = document.querySelector('.appbar-title');
   function focusables(root) {
     return [...root.querySelectorAll(FOCUSABLE)].filter(element => !element.disabled && element.getClientRects().length > 0);
   }
@@ -118,38 +120,27 @@ const KIT_SCRIPT = String.raw`
     if (!dialog.open || dialog.dataset.closing !== undefined) return;
     if (slide) { slideAway(dialog, () => closeDialog(dialog)); return; }
     dialog.close();
-    if (dialog === confirmDialog) pendingForm = undefined;
+    if (dialog === confirmDialog) { pendingForm = undefined; pendingSubmitter = undefined; }
     const opener = openers.get(dialog);
     openers.delete(dialog);
     const active = document.activeElement;
     if (opener?.isConnected && (!active || active === document.body || dialog.contains(active))) opener.focus();
   }
-  // The heading's text follows it into the app bar, which shows it only once the heading has scrolled beneath.
-  let titleWatch;
-  function watchTitle() {
-    titleWatch?.disconnect();
-    delete appbar.dataset.condensed;
-    const heading = document.querySelector('main h1');
-    appbarTitle.textContent = heading?.textContent ?? '';
-    if (!heading || !('IntersectionObserver' in window)) return;
-    titleWatch = new IntersectionObserver(([entry]) => {
-      if (entry.isIntersecting) delete appbar.dataset.condensed;
-      else appbar.dataset.condensed = '';
-    }, { rootMargin: '-60px 0px 0px 0px' });
-    titleWatch.observe(heading);
-  }
-  watchTitle();
+  // The pressed button's name and value are sent with the form, so a choice of several buttons posts the one chosen.
   async function send(form, options = {}) {
     if (busy) return;
     busy = true;
-    const data = Object.fromEntries(new FormData(form));
+    const submit = options.submitter ?? form.querySelector('button[type="submit"]');
+    const data = Object.fromEntries(new FormData(form, submit?.form === form && submit.name ? submit : null));
     form.querySelectorAll('input[data-omit-unchanged]').forEach(input => {
       if (input.value === input.defaultValue.replace(/[\r\n]/g, '')) delete data[input.name];
     });
     const controls = [...document.querySelectorAll('button, input')].filter(control => !control.disabled);
-    const submit = form.querySelector('button[type="submit"]');
-    const updateLabel = options.pendingLabel !== false && Boolean(submit);
+    // A button that holds its pending label beside its label swaps which shows; an older one has its text replaced.
+    const stacked = Boolean(submit?.querySelector('[data-button-label]')) || Boolean(submit?.closest('[data-segmented]'));
+    const updateLabel = options.pendingLabel !== false && Boolean(submit) && !stacked;
     const label = updateLabel ? submit.textContent : '';
+    if (submit) submit.dataset.pending = '';
     if (updateLabel) submit.textContent = submit.dataset.pendingLabel || 'Saving…';
     controls.forEach(control => { control.disabled = true; });
     const links = [...document.querySelectorAll('a[data-navigation]')];
@@ -180,7 +171,6 @@ const KIT_SCRIPT = String.raw`
         document.title = page.title;
         const locationHeader = response.headers.get('${PAGE_LOCATION_HEADER}');
         if (locationHeader) history.replaceState(null, '', locationHeader);
-        watchTitle();
         document.dispatchEvent(new CustomEvent('kit:swap'));
       };
       if (!options.keepScroll && document.startViewTransition && !calm.matches) await document.startViewTransition(swap).updateCallbackDone;
@@ -197,6 +187,7 @@ const KIT_SCRIPT = String.raw`
       message('That change couldn’t be confirmed. Reload the page to check it before trying again.', true);
     } finally {
       busy = false;
+      if (submit) delete submit.dataset.pending;
       if (updateLabel) submit.textContent = label;
       document.querySelector('main').removeAttribute('aria-busy');
       links.forEach(link => { link.removeAttribute('aria-disabled'); });
@@ -221,8 +212,10 @@ const KIT_SCRIPT = String.raw`
     if (!(form instanceof HTMLFormElement) || !form.hasAttribute('data-send')) return;
     event.preventDefault();
     if (busy) return;
-    if (form.dataset.confirmMessage === undefined) { void send(form); return; }
+    if (event.submitter?.closest('[data-segmented]') && event.submitter.getAttribute('aria-checked') === 'true') return;
+    if (form.dataset.confirmMessage === undefined) { void send(form, { submitter: event.submitter }); return; }
     pendingForm = form;
+    pendingSubmitter = event.submitter;
     document.getElementById('confirm-heading').textContent = form.dataset.confirmTitle;
     document.getElementById('confirm-description').textContent = form.dataset.confirmMessage;
     const action = document.getElementById('confirm-action');
@@ -231,8 +224,9 @@ const KIT_SCRIPT = String.raw`
   });
   document.getElementById('confirm-action').addEventListener('click', () => {
     const form = pendingForm;
+    const submitter = pendingSubmitter;
     closeDialog(confirmDialog);
-    if (form) void send(form);
+    if (form) void send(form, { submitter });
   });
   // Escape closes through the kit too, so every close returns focus at once. The close event cannot do it:
   // it may arrive late enough to find the dialog open again.
@@ -279,6 +273,18 @@ const KIT_SCRIPT = String.raw`
       return;
     }
     if (!(event.target instanceof Element)) return;
+    const option = event.target.closest('[data-segmented] [role="radio"]');
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (option && step) {
+      event.preventDefault();
+      if (busy) return;
+      const options = [...option.closest('[data-segmented]').querySelectorAll('[role="radio"]')].filter(item => !item.disabled);
+      const next = options[(options.indexOf(option) + step + options.length) % options.length];
+      if (!next || next === option) return;
+      next.focus();
+      next.click();
+      return;
+    }
     const menuButton = event.target.closest('[data-menu-button]');
     if (menuButton && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault();

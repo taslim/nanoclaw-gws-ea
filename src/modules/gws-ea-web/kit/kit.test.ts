@@ -23,10 +23,18 @@ import {
   readShell,
   readSubmission,
   refuse,
+  renderAppIcon,
+  renderButton,
   renderCopyButton,
+  renderField,
+  renderKeyValues,
   renderMenu,
+  renderPageHeader,
   renderPageHeading,
   renderPrincipalPage,
+  renderRow,
+  renderSegmented,
+  renderStack,
   renderSwitch,
   sameOriginJson,
   sendJson,
@@ -52,14 +60,19 @@ afterEach(async () => {
   server = undefined;
 });
 
-function page(name: string, mountPath: WebMountPath, title: string): PrincipalPageMount {
+function page(
+  name: string,
+  mountPath: WebMountPath,
+  title: string,
+  attention?: PrincipalPageMount['attention'],
+): PrincipalPageMount {
   return {
     name,
     audience: 'principal',
     path: mountPath,
     methods: ['GET'],
     title,
-    status: async () => '',
+    ...(attention ? { attention } : {}),
     linkGuard,
     handler: () => () => undefined,
   };
@@ -108,7 +121,17 @@ function sample(nonce: string): string {
           '<button type="button" role="menuitem" tabindex="-1">Rename</button>',
           '<form method="post" action="/logins/remove" data-send data-confirm-title="Delete?" data-confirm-action="Delete" data-confirm-message="Delete it?"><button type="submit" role="menuitem" tabindex="-1">Delete</button></form>',
         ],
-      )}<code id="redirect-uri">https://${HOST}/callback</code>${renderCopyButton('redirect-uri', 'Copy redirect URI')}`,
+      )}<code id="redirect-uri">https://${HOST}/callback</code>${renderCopyButton('redirect-uri', 'Copy redirect URI')}<form method="post" action="/logins/choice" data-send><input type="hidden" name="tool" value="send">${renderSegmented(
+        {
+          label: 'Send money',
+          name: 'label',
+          value: 'ask_first',
+          options: [
+            { value: 'ask_first', label: 'Ask first' },
+            { value: 'just_do', label: 'Just do it' },
+          ],
+        },
+      )}</form>`,
     },
     nonce,
   );
@@ -216,7 +239,38 @@ it('puts the outcome under the page title, or first when the page has no title, 
 it('draws the shell with the escaped assistant name and the current page marked', () => {
   const html = sample('nonce-value');
   expect(html).toContain(
+    '<a class="shell-name" href="/" data-navigation><span class="shell-mark" aria-hidden="true">J</span><span>Juno &lt;Hale&gt;</span></a>',
+  );
+  expect(
+    renderPrincipalPage(
+      {
+        shell: { ...shell, pages: [shell.pages[1]] },
+        page: '/logins',
+        title: 'T',
+        view: 'v',
+        outcome: '',
+        error: false,
+        content: '',
+      },
+      'n',
+    ),
+  ).toContain(
     '<p class="shell-name"><span class="shell-mark" aria-hidden="true">J</span><span>Juno &lt;Hale&gt;</span></p>',
+  );
+  const counted = renderPrincipalPage(
+    {
+      shell: { ...shell, pages: [shell.pages[0], { ...shell.pages[1], attention: 1 }] },
+      page: '/',
+      title: 'T',
+      view: 'v',
+      outcome: '',
+      error: false,
+      content: '',
+    },
+    'n',
+  );
+  expect(counted).toContain(
+    '<span>Logins</span><span class="nav-count"><span aria-hidden="true">1</span><span class="sr-only">, 1 needs you</span></span></a>',
   );
   expect(html).toMatch(/<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u);
   expect(html).toMatch(
@@ -233,6 +287,152 @@ it('draws the shell with the escaped assistant name and the current page marked'
   expect(toggle).toContain('aria-label="Ask first for &lt;send&gt;"');
   expect(toggle).toContain('data-switch-name="send"');
   expect(toggle).toContain('>Ask first</span>');
+});
+
+it('draws buttons whose pending label shares the label’s space, and links drawn as buttons', () => {
+  expect(
+    renderButton({
+      label: 'Add <login>',
+      variant: 'primary',
+      pendingLabel: 'Adding…',
+      attributes: { id: 'add', 'data-x': true },
+    }),
+  ).toBe(
+    '<button class="button button-primary" id="add" data-x type="submit" data-pending-label="Adding…"><span class="button-text"><span data-button-label>Add &lt;login&gt;</span><span data-button-pending>Adding…</span></span></button>',
+  );
+  expect(renderButton({ label: 'Review', variant: 'secondary', size: 'row', href: '/connections/held/a?b"' })).toBe(
+    '<a class="button button-secondary button-row" href="/connections/held/a?b&quot;" data-navigation><span>Review</span></a>',
+  );
+  expect(renderButton({ label: 'Cancel', variant: 'quiet', type: 'button', ariaLabel: 'Cancel adding' })).toBe(
+    '<button class="button button-quiet" aria-label="Cancel adding" type="button"><span>Cancel</span></button>',
+  );
+});
+
+it('draws a two-option choice as a radio group whose options post their own values', () => {
+  const choice = renderSegmented({
+    label: 'Send <money>',
+    name: 'label',
+    value: 'just_do',
+    options: [
+      { value: 'ask_first', label: 'Ask first' },
+      { value: 'just_do', label: 'Just do it' },
+    ],
+    attributes: { 'data-tool': 'send' },
+  });
+  expect(choice).toMatch(
+    /^<div class="segmented" role="radiogroup" aria-label="Send &lt;money&gt;" data-segmented data-tool="send">/u,
+  );
+  expect(choice).toContain(
+    '<button class="segmented-option" type="submit" role="radio" name="label" value="ask_first" aria-checked="false" tabindex="-1">Ask first</button>',
+  );
+  expect(choice).toContain(
+    '<button class="segmented-option" type="submit" role="radio" name="label" value="just_do" aria-checked="true" tabindex="0">Just do it</button>',
+  );
+  const unknown = renderSegmented({
+    label: 'Send',
+    name: 'label',
+    value: undefined,
+    options: [
+      { value: 'ask_first', label: 'Ask first' },
+      { value: 'just_do', label: 'Just do it' },
+    ],
+  });
+  expect(unknown.match(/aria-checked="true"/gu)).toBeNull();
+  expect(unknown.match(/tabindex="0"/gu)).toHaveLength(1);
+});
+
+it('draws an app’s own logo, or a neutral initial tile for an app without one, sized and hidden from assistive technology', () => {
+  const logo = renderAppIcon({ name: 'Notion', logo: 'notion', size: 48 });
+  expect(logo).toMatch(
+    /^<span class="app-icon app-icon-48" data-light aria-hidden="true"><svg width="48" height="48" aria-hidden="true" focusable="false" xmlns=/u,
+  );
+  expect(logo).not.toContain('rx=');
+  expect(renderAppIcon({ name: 'Link', logo: 'link', size: 32 })).not.toContain('data-light');
+  expect(renderAppIcon({ name: ' ledgerly <x>', size: 40 })).toBe(
+    '<span class="app-icon app-icon-40 app-icon-initial" aria-hidden="true">L</span>',
+  );
+});
+
+it('draws rows that link as a whole, or link beside their own control, in one stack', () => {
+  const linked = renderRow({ title: 'Notion <n>', sub: 'Notes and docs', href: '/connections/app/n' });
+  expect(linked).toMatch(
+    /^<li><a class="row" href="\/connections\/app\/n" data-navigation><span class="row-main"><span class="row-title">Notion &lt;n&gt;<\/span><span class="row-sub">Notes and docs<\/span><\/span><svg class="icon row-chevron"/u,
+  );
+  const controlled = renderRow({
+    title: 'Ledgerly',
+    lead: renderAppIcon({ name: 'Ledgerly', size: 40 }),
+    href: '/connections/app/l',
+    trailing: '<button>Reconnect</button>',
+    attributes: { 'data-app': 'l' },
+  });
+  expect(controlled).toMatch(
+    /^<li class="row" data-app="l"><a class="row-link" href="\/connections\/app\/l" data-navigation><span class="row-lead">/u,
+  );
+  expect(controlled).toMatch(/<\/a><button>Reconnect<\/button><\/li>$/u);
+  expect(renderRow({ title: 'Static' })).toBe(
+    '<li class="row"><span class="row-main"><span class="row-title">Static</span></span></li>',
+  );
+  expect(renderStack([linked], 'Your apps')).toMatch(/^<ul class="stack" aria-label="Your apps"><li>/u);
+});
+
+it('draws headers, key and value pairs and fields with their contracts', () => {
+  const header = renderPageHeader({
+    title: 'Notion',
+    app: { name: 'Notion', logo: 'notion' },
+    status: { label: 'Needs reconnecting', tone: 'warning' },
+    actions: '<button id="menu">More</button>',
+  });
+  expect(header).toContain('<div class="page-heading"><div class="page-title"><span class="app-icon app-icon-64"');
+  expect(header).toContain(
+    '<h1>Notion</h1><div class="page-metadata"><span class="badge badge-warning">Needs reconnecting</span></div>',
+  );
+  expect(header).toMatch(/<\/div><\/div><button id="menu">More<\/button><\/div><!--outcome-->$/u);
+  expect(renderPageHeader({ title: 'Wren', display: true })).toContain('<h1 class="display">Wren</h1>');
+  expect(
+    renderKeyValues([
+      { label: 'Username', value: 'juno@example.test', id: 'username', action: '<button>Copy</button>' },
+      { label: 'Raw', value: '{"a":1}', mono: true },
+    ]),
+  ).toBe(
+    '<dl class="kv"><div class="kv-row"><dt>Username</dt><dd id="username">juno@example.test</dd><div class="kv-action"><button>Copy</button></div></div><div class="kv-row"><dt>Raw</dt><dd class="mono">{&quot;a&quot;:1}</dd></div></dl>',
+  );
+  expect(
+    renderField({
+      id: 'site',
+      label: 'Website',
+      control: '<input id="site">',
+      optional: true,
+      error: 'Enter <a> site',
+    }),
+  ).toBe(
+    '<div class="field"><label for="site">Website <span class="optional" aria-hidden="true">Optional</span></label><input id="site"><p class="field-error" id="site-error">Enter &lt;a&gt; site</p></div>',
+  );
+});
+
+it('counts what needs the principal on each page for the navigation, ignoring a page that fails to say', async () => {
+  await runMigrations(await initTestDb());
+  try {
+    const item = { title: 'Send', detail: 'Link', href: '/apps/held/1' as const, action: 'Review' };
+    const pages = [
+      page('home', '/', 'Home'),
+      page('apps', '/apps', 'Apps', async () => [item, item]),
+      page('logins', '/logins', 'Logins', async () => {
+        throw new Error('unreadable');
+      }),
+    ];
+    expect((await readShell(pages)).pages).toEqual([
+      { title: 'Home', path: '/' },
+      { title: 'Apps', path: '/apps', attention: 2 },
+      { title: 'Logins', path: '/logins' },
+    ]);
+    expect((await readShell(pages, new Map([['/logins', 3]]))).pages.map(({ attention }) => attention)).toEqual([
+      undefined,
+      undefined,
+      3,
+    ]);
+  } finally {
+    await closeDb();
+  }
 });
 
 it('reads the assistant name and lists home first, then pages in registration order', async () => {
@@ -272,8 +472,12 @@ it.skipIf(!chromePath).each([320, 1200])(
       const context = await browser.newContext({ viewport: { width, height: 800 } });
       await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: `https://${HOST}` });
       const sent: string[] = [];
+      const bodies: unknown[] = [];
       await context.route(`https://${HOST}/**`, async (route) => {
-        if (route.request().method() === 'POST') sent.push(new URL(route.request().url()).pathname);
+        if (route.request().method() === 'POST') {
+          sent.push(new URL(route.request().url()).pathname);
+          bodies.push(route.request().postDataJSON());
+        }
         const nonce = pageNonce();
         await route.fulfill({ status: 200, headers: { ...pageHeaders(nonce) }, body: sample(nonce) });
       });
@@ -286,9 +490,11 @@ it.skipIf(!chromePath).each([320, 1200])(
         );
 
       expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
+      // A phone needs 44px targets; a desktop's pointer is precise enough for compact controls.
+      const minimum = width < 720 ? 44 : 36;
       expect(
         await page.evaluate<string[]>(
-          `[...document.querySelectorAll('.shell-nav a, button')].filter(element => { const r = element.getBoundingClientRect(); return r.width > 0 && (r.width < 44 || r.height < 44); }).map(element => element.getAttribute('aria-label') || element.textContent)`,
+          `[...document.querySelectorAll('.shell-nav a, button')].filter(element => { const r = element.getBoundingClientRect(); return r.width > 0 && (r.width < ${minimum} || r.height < ${minimum}); }).map(element => element.getAttribute('aria-label') || element.textContent)`,
         ),
       ).toEqual([]);
 
@@ -343,9 +549,19 @@ it.skipIf(!chromePath).each([320, 1200])(
       expect(await page.getByRole('button', { name: 'Copy redirect URI' }).textContent()).toBe('Copied');
       expect(await page.evaluate<string>('navigator.clipboard.readText()')).toBe(`https://${HOST}/callback`);
 
+      // The chosen option sends nothing; an arrow key chooses the other one and posts its value.
+      const choice = page.getByRole('radiogroup', { name: 'Send money' });
+      await choice.getByRole('radio', { name: 'Ask first' }).click();
+      expect(sent).toEqual([]);
+      await choice.getByRole('radio', { name: 'Ask first' }).focus();
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(() => sent).toEqual(['/logins/choice']);
+      expect(bodies).toEqual([{ tool: 'send', label: 'just_do' }]);
+      await page.locator('main').waitFor();
+
       await page.locator('#remove').click();
       await page.getByRole('dialog').getByRole('button', { name: 'Remove login' }).click();
-      await expect.poll(() => sent).toEqual(['/logins/remove']);
+      await expect.poll(() => sent).toEqual(['/logins/choice', '/logins/remove']);
       await context.close();
     } finally {
       await browser.close();

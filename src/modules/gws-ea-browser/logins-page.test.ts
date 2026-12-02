@@ -177,13 +177,13 @@ it('draws the shared navigation for the principal and summarizes saved logins fo
   );
   const reader = await request('/logins', 'GET', { 'cf-access-jwt-assertion': 'reader@example.com' });
   expect(reader).toMatchObject({ status: 404, body: '' });
-  expect(await loginsWebMount.status()).toBe('No saved logins');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: 'No logins yet' });
   await login();
-  expect(await loginsWebMount.status()).toBe('1 saved login');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: '1 login' });
   await login(ALIAS);
-  expect(await loginsWebMount.status()).toBe('2 saved logins');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: '2 logins' });
   fixture.setUnavailable(true);
-  expect(await loginsWebMount.status()).toBe('Unavailable');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: 'Unavailable' });
 });
 
 it('refuses cross-site, non-JSON and oversized submissions before reading their bodies', async () => {

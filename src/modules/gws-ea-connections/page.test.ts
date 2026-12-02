@@ -30,7 +30,12 @@ import { applyMainServers, appRelayServerEntry, mainOperatorServers } from './ap
 import { catalogEntry } from './catalog.js';
 import { createClientDocumentHandler } from './client-document.js';
 import { CATALOG_POLICY_FILE_ENV } from './config.js';
-import { clientDocumentsWebMount, connectionsLinkFacts, connectionsStatus } from './connections-mount.js';
+import {
+  clientDocumentsWebMount,
+  connectionsAttention,
+  connectionsLinkFacts,
+  connectionsSummary,
+} from './connections-mount.js';
 import { canonicalArgsHash, toolDefinitionHash } from './canonical.js';
 import {
   HELD_APP_CALL_ACTION,
@@ -2134,7 +2139,7 @@ describe('operator servers', () => {
   });
 });
 
-describe('home status and link facts', () => {
+describe('home summary, attention and link facts', () => {
   const listing = (overrides: Partial<ConnectionsListing>): (() => Promise<ConnectionsListing>) => {
     return async () => ({ listed: true, canChange: true, apps: [], operators: [], ...overrides });
   };
@@ -2156,8 +2161,35 @@ describe('home status and link facts', () => {
     updatedAt: '2026-11-14T00:00:00.000Z',
   });
 
-  it('summarizes unavailable, then pending approvals, then reconnecting, then review needed, then connected apps, then none yet', async () => {
+  const reviewPin = (appId: string): NonNullable<ConnectionsListing['pins']>[string] => ({
+    appId,
+    instructions: null,
+    listHash: 'hash-1',
+    pinnedAt: '2026-11-23T12:00:00.000Z',
+    confirmedAt: '2026-11-23T12:00:00.000Z',
+    reviewedListHash: null,
+    reviewedAt: null,
+    needsReview: true,
+  });
+
+  it('counts the principal’s apps and the operator’s for the home tile, with each app’s icon', async () => {
     const operator = { key: 'ledgerly', url: 'https://app.ledgerly.example.test/mcp' };
+    const notion = { ...app('connected', 'Notion'), catalogId: 'notion' };
+    expect(
+      await connectionsSummary(listing({ apps: [notion, app('needs_reconnecting', 'Notes')], operators: [operator] })),
+    ).toEqual({
+      line: '3 apps',
+      apps: [{ name: 'Notion', logo: 'notion' }, { name: 'Notes' }, { name: 'ledgerly' }],
+    });
+    expect((await connectionsSummary(listing({ apps: [notion] }))).line).toBe('1 app');
+    expect(await connectionsSummary(listing({ apps: [app('not_connected', 'Notes')] }))).toEqual({
+      line: 'No apps yet',
+      apps: [],
+    });
+    expect((await connectionsSummary(listing({ canChange: false, apps: [notion] }))).line).toBe('Unavailable');
+  });
+
+  it('lists held requests, then apps to reconnect, then apps to review, for Needs you', async () => {
     const recipes = app('connected', 'Recipes');
     const pendingStub = (viewId: string): PendingHeldCallItem => ({
       viewId,
@@ -2196,55 +2228,61 @@ describe('home status and link facts', () => {
         expiresAt: new Date(Date.now() + 3600_000).toISOString(),
       },
     });
-    expect(
-      await connectionsStatus(
-        listing({
-          canChange: false,
-          apps: [app('needs_reconnecting', 'Notes')],
-          pendingApprovals: [pendingStub('h1')],
-        }),
-      ),
-    ).toBe('Unavailable');
-    expect(
-      await connectionsStatus(
-        listing({
-          apps: [app('needs_reconnecting', 'Notes'), recipes],
-          pendingApprovals: [pendingStub('h1')],
-        }),
-      ),
-    ).toBe('1 approval waiting');
-    expect(
-      await connectionsStatus(
-        listing({
-          apps: [recipes],
-          pendingApprovals: [pendingStub('h1'), pendingStub('h2')],
-        }),
-      ),
-    ).toBe('2 approvals waiting');
-    expect(await connectionsStatus(listing({ apps: [app('needs_reconnecting', 'Notes'), recipes] }))).toBe(
-      '1 app needs reconnecting',
+    const notes = app('needs_reconnecting', 'Notes');
+    const now = Date.parse('2026-11-24T15:00:00.000Z');
+    const stub = pendingStub('h1');
+    const held = { ...stub, payload: { ...stub.payload, expiresAt: '2026-11-24T16:30:00.000Z' } };
+    const tomorrow = {
+      ...pendingStub('h/2'),
+      payload: {
+        ...pendingStub('h/2').payload,
+        appId: 'gone',
+        appName: 'Ledgerly',
+        expiresAt: '2026-11-25T09:05:00.000Z',
+      },
+    };
+    const items = await connectionsAttention(
+      listing({
+        apps: [recipes, notes],
+        pins: { [recipes.id]: reviewPin(recipes.id) },
+        pendingApprovals: [held, tomorrow],
+      }),
+      async () => 'UTC',
+      () => now,
     );
-    expect(
-      await connectionsStatus(
-        listing({
-          apps: [recipes],
-          pins: {
-            [recipes.id]: {
-              appId: recipes.id,
-              instructions: null,
-              listHash: 'hash-1',
-              pinnedAt: '2026-11-23T12:00:00.000Z',
-              confirmedAt: '2026-11-23T12:00:00.000Z',
-              reviewedListHash: null,
-              reviewedAt: null,
-              needsReview: true,
-            },
-          },
-        }),
-      ),
-    ).toBe('1 app needs review');
-    expect(await connectionsStatus(listing({ apps: [recipes], operators: [operator] }))).toBe('2 apps connected');
-    expect(await connectionsStatus(listing({ apps: [app('not_connected', 'Notes')] }))).toBe('No apps yet');
+    expect(items).toEqual([
+      {
+        title: 'Order groceries',
+        detail: 'Recipes · Expires 4:30 PM',
+        href: '/connections/held/h1',
+        action: 'Review',
+        app: { name: 'Recipes' },
+        urgent: true,
+      },
+      {
+        title: 'Order groceries',
+        detail: 'Ledgerly · Expires Nov 25, 9:05 AM',
+        href: '/connections/held/h%2F2',
+        action: 'Review',
+        app: { name: 'Ledgerly' },
+        urgent: true,
+      },
+      {
+        title: 'Notes',
+        detail: 'Needs reconnecting',
+        href: `/connections/app/${notes.id}/connect`,
+        action: 'Reconnect',
+        app: { name: 'Notes' },
+      },
+      {
+        title: 'Recipes',
+        detail: 'Needs review',
+        href: `/connections/app/${recipes.id}/tools`,
+        action: 'Review',
+        app: { name: 'Recipes' },
+      },
+    ]);
+    expect(await connectionsAttention(listing({ apps: [recipes] }))).toEqual([]);
   });
 
   it('gives main each app’s name, key, host, origin and status, never an address', async () => {

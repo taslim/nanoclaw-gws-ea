@@ -58,7 +58,6 @@ function mount(
     ? {
         methods: ['GET', 'HEAD', 'POST'],
         title: 'Page',
-        status: async () => 'ready',
         linkGuard,
         handler,
         ...overrides,

@@ -34,7 +34,6 @@ function page(name: string, mountPath: WebMountPath): PrincipalPageMount {
     path: mountPath,
     methods: ['GET'],
     title: name,
-    status: async () => '',
     linkGuard,
     handler,
   };
