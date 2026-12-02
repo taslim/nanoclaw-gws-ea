@@ -4071,6 +4071,12 @@ describe('tool titles', () => {
         holdRedraw = true;
         await pin('Check alpha');
         await heldRedraw;
+        // Until the row is drawn again it shows the old title, so it offers no choice that would save the new one.
+        const choices = page.locator('[data-tool-row="alpha_tool"] [role="radio"]');
+        await expect
+          .poll(() => choices.evaluateAll((options) => options.map((option) => option.matches(':disabled'))))
+          .toEqual([true, true]);
+        expect(await title.textContent()).toBe('Look up alpha');
         holdRedraw = false;
         await page.evaluate("document.querySelector('#rename-dialog input[name=name]').value = 'Bistro two'");
         await page.evaluate("document.querySelector('#rename-dialog form').requestSubmit()");

@@ -279,12 +279,14 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
           needsPostToggleSync = true;
           continue;
         }
+        // A new definition waits for its row to be drawn again, so a choice never saves what the page does not show.
+        if (row.dataset.toolHash !== tool.definitionHash) {
+          setRowDisabled(row, true);
+          continue;
+        }
         uncertainTools.delete(tool.name);
         setRowDisabled(row, false);
         const isChecking = tool.label === null || tool.unsettled === true;
-        row.dataset.toolHash = tool.definitionHash;
-        const hashInput = row.querySelector('input[name="definitionHash"]');
-        if (hashInput) hashInput.value = tool.definitionHash;
         applyRowVisual(row, isChecking ? 'checking' : tool.label);
         applyRowDescription(row, tool.description || '', isChecking);
       }
