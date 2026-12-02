@@ -151,11 +151,11 @@ it('reveals only through a valid current principal Access session, never a reade
     await token(PRINCIPAL, undefined, 1),
   ]) {
     const reply = await reveal(assertion, login.id, login.version);
-    expect(reply).toMatchObject({ status: 404, body: '', cache: 'no-store', nosniff: 'nosniff' });
+    expect(reply).toMatchObject({ status: 404, body: '', cache: 'no-store, no-transform', nosniff: 'nosniff' });
   }
   expect(keyReads).toBe(before);
   const reply = await reveal(valid, login.id, login.version);
-  expect(reply).toMatchObject({ status: 200, cache: 'no-store', nosniff: 'nosniff' });
+  expect(reply).toMatchObject({ status: 200, cache: 'no-store, no-transform', nosniff: 'nosniff' });
   expect(JSON.parse(reply.body)).toEqual({ password: SECRET });
   await getDb().run('DELETE FROM gws_ea_principal_addresses');
   expect(await reveal(valid, login.id, login.version)).toMatchObject({ status: 404, body: '' });
@@ -179,7 +179,7 @@ it.each(['address removed', 'policy disabled', 'token expired'] as const)(
       }
     };
     const reply = await reveal(valid, login.id, login.version);
-    expect(reply).toMatchObject({ status: 404, body: '', cache: 'no-store', nosniff: 'nosniff' });
+    expect(reply).toMatchObject({ status: 404, body: '', cache: 'no-store, no-transform', nosniff: 'nosniff' });
     expect(keyReads).toBe(before + 1);
     expect(reply.body).not.toContain(SECRET);
   },
