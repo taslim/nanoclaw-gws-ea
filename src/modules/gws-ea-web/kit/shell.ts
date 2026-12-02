@@ -159,6 +159,11 @@ export function renderCopyButton(sourceId: string, label: string): string {
   return `<button class="button button-secondary button-row" type="button" data-copy-from="${escapeHtml(sourceId)}" aria-label="${escapeHtml(label)}"><span data-copy-label>Copy</span></button>`;
 }
 
+/** The copy button as an icon, for a value in a row; a check stands in for the word while it is copied. */
+export function renderCopyIconButton(sourceId: string, label: string, attributesHtml = ''): string {
+  return `<button class="button icon-button copy-icon" type="button" data-copy-from="${escapeHtml(sourceId)}" aria-label="${escapeHtml(label)}"${attributesHtml}>${icon('copy', 'copy-idle')}${icon('check', 'copy-done')}</button>`;
+}
+
 export function renderSwitch(options: {
   readonly checked: boolean;
   readonly label: string;

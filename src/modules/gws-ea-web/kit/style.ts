@@ -358,7 +358,9 @@ button.button:disabled, .segmented-option:disabled { opacity: .5; }
 .button-text > * { grid-area: 1 / 1; text-align: center; }
 .button-text > [data-button-pending], .button[data-pending] .button-text > [data-button-label] { visibility: hidden; }
 .button[data-pending] .button-text > [data-button-pending] { visibility: visible; }
-[data-copy-from] { min-width: 76px; }
+.button-row[data-copy-from] { min-width: 76px; }
+.copy-icon .copy-done, .copy-icon[data-copied] .copy-idle { display: none; }
+.copy-icon[data-copied] .copy-done { display: block; }
 
 /* Segmented choice: two options, the chosen one on a sliding thumb */
 .segmented {
@@ -436,7 +438,10 @@ button.button:disabled, .segmented-option:disabled { opacity: .5; }
 .kv-row dt { flex: 0 0 140px; color: var(--muted); font: var(--t-secondary); font-size: 14px; }
 .kv-row dd { flex: 1; min-width: 0; font: var(--t-body); overflow-wrap: anywhere; }
 .kv-row dd.mono { font-family: var(--mono); font-size: 14px; }
-.kv-action { display: flex; flex-shrink: 0; align-items: center; gap: 8px; }
+.kv-action { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
+/* A row sits on the fill already, so its icon buttons rest bare; the icon itself carries any state. */
+.kv-action .icon-button { width: 36px; min-height: 36px; border-radius: 10px; color: var(--icon); }
+.kv-action .icon-button[aria-expanded="true"] { background: transparent; color: var(--text); }
 
 /* Disclosure */
 .disclosure > summary {
@@ -572,7 +577,7 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   .button:hover { background: var(--fill-strong-hover); }
   .button-primary:hover { background: var(--ink-hover); }
   .button-quiet:hover, .icon-button:hover { background: var(--fill); color: var(--text); }
-  .icon-button.button-secondary:hover { background: var(--fill-strong); }
+  .icon-button.button-secondary:hover, .kv-action .icon-button:hover { background: var(--fill-strong); }
   .button-danger:hover { background: color-mix(in srgb, var(--danger-soft), var(--danger) 8%); }
   .dialog-actions .button-danger:hover { background: var(--danger-solid-hover); }
   a.row:hover, .row:has(> .row-link:hover) { background: var(--fill-hover); }
@@ -655,7 +660,7 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   a.row:active, .row:has(> .row-link:active) { background: var(--fill-hover); transition: none; }
   .button { min-height: 48px; font-size: 16px; }
   .button-row { min-height: 44px; padding: 0 16px; border-radius: 14px; font-size: 15px; }
-  .icon-button { width: 44px; min-height: 44px; border-radius: 14px; }
+  .icon-button, .kv-action .icon-button { width: 44px; min-height: 44px; border-radius: 14px; }
   .segmented { height: 44px; border-radius: 13px; }
   .segmented-option { padding: 0 14px; font-size: 14px; }
   .segmented::before { border-radius: 10px; }
@@ -664,7 +669,7 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   .kv-row:has(.kv-action) { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; align-items: center; }
   .kv-row:has(.kv-action) dt { grid-column: 1; }
   .kv-row:has(.kv-action) dd { grid-column: 1; }
-  .kv-row:has(.kv-action) .kv-action { grid-column: 2; grid-row: 1 / span 2; }
+  .kv-row:has(.kv-action) .kv-action { grid-column: 2; grid-row: 1 / span 2; margin-right: -6px; }
   .kv-row dt { flex: none; font-size: 13px; }
 
   .field label { font-size: 15px; }

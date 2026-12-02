@@ -892,6 +892,11 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
         expect(await page.getByRole('button', { name: 'Copy password', exact: true }).count()).toBe(0);
         expect(await page.content()).not.toContain(password);
       };
+      const toggleAt = async (): Promise<string> => {
+        const box = await page.locator('#show-password').boundingBox();
+        return `${box?.x},${box?.y}`;
+      };
+      const concealedAt = await toggleAt();
       await show();
       await page.getByRole('button', { name: 'Hide password', exact: true }).waitFor();
       await expect.poll(() => page.locator('#password-value').textContent(), { timeout: 7000 }).toBe(password);
@@ -902,11 +907,11 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       const minimum = width < 720 ? 44 : 36;
       expect(box?.width).toBeGreaterThanOrEqual(minimum);
       expect(box?.height).toBeGreaterThanOrEqual(minimum);
-      // The shown password can be copied, and says when it hides.
+      // The shown password can be copied, and says when it hides; its controls stay where they were.
       expect(await page.getByRole('button', { name: 'Copy password', exact: true }).isVisible()).toBe(true);
-      expect(await page.locator('#password-reveal-hint').textContent()).toBe('Hides in 30s');
-      await page.clock.fastForward(10_000);
-      expect(await page.locator('#password-reveal-hint').textContent()).toBe('Hides in 20s');
+      await expect.poll(() => page.locator('#announcer').textContent()).toBe('Password shown. It hides in 30 seconds.');
+      expect(await page.locator('.kv-row:has(#password-cell)').getAttribute('data-revealed')).toBe('');
+      expect(await toggleAt()).toBe(concealedAt);
       await page.getByRole('button', { name: 'Hide password', exact: true }).click();
       await hidden();
       await show();

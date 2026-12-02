@@ -7,9 +7,8 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
   let revealGeneration = 0;
   let revealRequest;
   let revealTimer;
-  let countdownTimer;
   function setRevealButton(button, shown) {
-    button.textContent = shown ? 'Hide' : 'Show';
+    button.toggleAttribute('data-shown', shown);
     button.setAttribute('aria-label', shown ? 'Hide password' : 'Show password');
   }
   function hidePassword() {
@@ -17,9 +16,7 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
     revealRequest?.abort();
     revealRequest = undefined;
     clearTimeout(revealTimer);
-    clearInterval(countdownTimer);
     revealTimer = undefined;
-    countdownTimer = undefined;
     const value = document.getElementById('password-value');
     if (value) { value.textContent = ''; value.hidden = true; }
     const concealed = document.getElementById('password-concealed');
@@ -32,18 +29,7 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
     }
     const copy = document.querySelector('[data-copy-from="password-value"]');
     if (copy) copy.hidden = true;
-    const hint = document.getElementById('password-reveal-hint');
-    if (hint) { hint.hidden = true; hint.textContent = ''; }
-  }
-  // The time left is read from the clock, so a tab that slept shows the truth when it wakes.
-  function showCountdown(deadline) {
-    const hint = document.getElementById('password-reveal-hint');
-    const tick = () => {
-      hint.textContent = 'Hides in ' + Math.max(1, Math.ceil((deadline - Date.now()) / 1000)) + 's';
-    };
-    tick();
-    hint.hidden = false;
-    countdownTimer = setInterval(tick, 1000);
+    document.getElementById('password-cell')?.parentElement.removeAttribute('data-revealed');
   }
   async function revealPassword(button) {
     const value = document.getElementById('password-value');
@@ -82,7 +68,10 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
       if (copy) copy.hidden = false;
       button.setAttribute('aria-expanded', 'true');
       revealTimer = setTimeout(hidePassword, REVEAL_MS);
-      showCountdown(Date.now() + REVEAL_MS);
+      const row = document.getElementById('password-cell').parentElement;
+      row.style.setProperty('--reveal-ms', REVEAL_MS + 'ms');
+      row.setAttribute('data-revealed', '');
+      kit.announce('Password shown. It hides in ' + REVEAL_MS / 1000 + ' seconds.');
     } catch {
       if (generation !== revealGeneration) return;
       hidePassword();

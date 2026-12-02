@@ -6,7 +6,7 @@ import {
   renderBackLink,
   renderBadge,
   renderButton,
-  renderCopyButton,
+  renderCopyIconButton,
   renderEmptyState,
   renderField,
   renderIconTile,
@@ -122,11 +122,11 @@ function listHeading(heading: boolean): string {
 function loginDetail(row: LoginRow, words: AssistantWords): string {
   const site = displaySite(row.site);
   const editUrl = `${itemUrl(row)}/edit`;
-  const password = `<span id="password-concealed" class="concealed"><span aria-hidden="true">••••••••••••</span><span class="sr-only">Hidden</span></span><code id="password-value" hidden></code><span class="password-countdown" id="password-reveal-hint" hidden></span>`;
-  const reveal = `<button class="button button-secondary button-row" id="show-password" type="button" data-handle="${escapeHtml(row.handle)}" data-version="${row.version}" aria-controls="password-value" aria-expanded="false" aria-label="Show password">Show</button>`;
-  // The kit's copy button, offered only while the password is shown.
-  const copyPassword =
-    '<button class="button button-secondary button-row" type="button" data-copy-from="password-value" aria-label="Copy password" hidden><span data-copy-label>Copy</span></button>';
+  // Dots and the shown password share one line, so showing it never moves the row.
+  const password = `<span id="password-concealed" class="concealed"><span aria-hidden="true">••••••••••••</span><span class="sr-only">Hidden</span></span><code id="password-value" hidden></code>`;
+  const reveal = `<button class="button icon-button" id="show-password" type="button" data-handle="${escapeHtml(row.handle)}" data-version="${row.version}" aria-controls="password-value" aria-expanded="false" aria-label="Show password">${icon('eye', 'eye-open')}${icon('eye-off', 'eye-closed')}</button>`;
+  // Offered only while the password is shown.
+  const copyPassword = renderCopyIconButton('password-value', 'Copy password', ' hidden');
   const pairs: KeyValue[] = [
     { label: 'Website', value: site },
     row.username
@@ -134,10 +134,10 @@ function loginDetail(row: LoginRow, words: AssistantWords): string {
           label: 'Username',
           value: row.username,
           id: 'login-username',
-          action: renderCopyButton('login-username', 'Copy username'),
+          action: renderCopyIconButton('login-username', 'Copy username'),
         }
       : { label: 'Username', value: 'No username' },
-    { label: 'Password', value: '', valueHtml: password, action: `${copyPassword}${reveal}` },
+    { label: 'Password', value: '', valueHtml: password, id: 'password-cell', action: `${copyPassword}${reveal}` },
     ...(labelOf(row) ? [{ label: 'Label', value: labelOf(row) }] : []),
   ];
   const account = row.username ? ` as ${row.username}` : '';
@@ -146,8 +146,7 @@ function loginDetail(row: LoginRow, words: AssistantWords): string {
   return `${renderBackLink('/logins', 'Logins')}${renderPageHeader({ title: site, meta: ownerPill(row, words) })}${renderKeyValues(pairs, 'Login details')}${renderActionBar(`${renderButton({ label: 'Edit', variant: 'secondary', href: editUrl })}${remove}`)}`;
 }
 
-const EYE =
-  '<svg class="icon eye-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></svg><svg class="icon eye-closed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 16 16"/><path d="M10.6 5.6c.5-.1.9-.1 1.4-.1 6 0 9.5 6.5 9.5 6.5a16 16 0 0 1-2.9 3.7M6.7 6.7C4 8.4 2.5 12 2.5 12S6 18.5 12 18.5c2 0 3.8-.7 5.3-1.7"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+const EYE = `${icon('eye', 'eye-open')}${icon('eye-off', 'eye-closed')}`;
 
 function loginForm(row?: LoginRow): string {
   const editing = row !== undefined;
@@ -252,10 +251,18 @@ const STYLE = `
 .logins-title { font: var(--t-h1); letter-spacing: var(--t-h1-tracking); }
 .empty-note { margin-top: -12px; color: var(--muted); }
 
-.kv .concealed { color: var(--muted); letter-spacing: .14em; }
-#password-value { display: block; font: 500 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
-.password-countdown { display: block; margin-top: 2px; color: var(--muted); font: var(--t-meta); font-variant-numeric: tabular-nums; }
-.kv-row:has(#password-value) .kv-action .button, .kv-row:has(#login-username) .kv-action .button { min-width: 72px; }
+#password-concealed, #password-value { display: block; font: 500 15px/1.5 var(--mono); }
+.kv .concealed { color: var(--muted); }
+#password-value { white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+/* The time left drains along the row's foot, so the countdown takes no room. */
+.kv-row:has(#password-cell) { position: relative; overflow: hidden; }
+/* A long password wraps downward, so its controls hold the top rather than drifting to the middle. */
+.kv-row:has(#password-cell) .kv-action { align-self: flex-start; }
+.kv-row:has(#password-cell)::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; background: var(--icon); transform: scaleX(0); transform-origin: left; opacity: 0; }
+.kv-row:has(#password-cell)[data-revealed]::after { opacity: .5; animation: password-reveal var(--reveal-ms, 30000ms) linear forwards; }
+@keyframes password-reveal { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+.icon-button .eye-closed, .icon-button[data-shown] .eye-open { display: none; }
+.icon-button[data-shown] .eye-closed { display: block; }
 .action-bar > form { display: flex; }
 
 .login-form { max-width: 560px; }
@@ -304,10 +311,7 @@ const STYLE = `
   .logins-head .page-heading { margin-bottom: 20px; }
   .logins-search { margin-bottom: 16px; }
   .logins-title { font-size: 34px; }
-  #password-value { font-size: 16px; }
-  /* A shown password takes the row's full width, its actions moving up beside the label. */
-  .kv-row:has(#password-value:not([hidden])) dd { grid-column: 1 / -1; }
-  .kv-row:has(#password-value:not([hidden])) .kv-action { grid-row: 1; }
+  #password-concealed, #password-value { font-size: 16px; }
   .action-bar > form { flex: 1 1 0; }
   .password-toggle { border-radius: 0 14px 14px 0; }
   .empty-note { margin-top: -14px; }

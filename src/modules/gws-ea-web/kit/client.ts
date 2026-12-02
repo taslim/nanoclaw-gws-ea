@@ -194,18 +194,24 @@ const KIT_SCRIPT = String.raw`
       if (!uncertain) controls.forEach(control => { control.disabled = false; });
     }
   }
+  // A worded button says what happened; an icon button shows a check, and both are announced.
   async function copy(button) {
     const source = document.getElementById(button.dataset.copyFrom);
-    const label = button.querySelector('[data-copy-label]') ?? button;
+    const label = button.querySelector('[data-copy-label]');
     try {
       await navigator.clipboard.writeText(source.textContent);
-      label.textContent = 'Copied';
+      if (label) label.textContent = 'Copied';
+      else button.dataset.copied = '';
       announce('Copied.');
     } catch {
-      label.textContent = 'Couldn’t copy';
+      if (label) label.textContent = 'Couldn’t copy';
       announce('Couldn’t copy. Select the text and copy it instead.');
     }
-    setTimeout(() => { label.textContent = button.dataset.copyIdle; }, 2000);
+    clearTimeout(button.copyTimer);
+    button.copyTimer = setTimeout(() => {
+      if (label) label.textContent = button.dataset.copyIdle;
+      delete button.dataset.copied;
+    }, 2000);
   }
   document.addEventListener('submit', event => {
     const form = event.target;
@@ -257,7 +263,7 @@ const KIT_SCRIPT = String.raw`
     if (event.target.closest('[role="menuitem"]')) closeMenus(false);
     else if (!event.target.closest('[role="menu"]')) closeMenus(false, true);
     const copier = event.target.closest('[data-copy-from]');
-    if (copier) { copier.dataset.copyIdle ??= (copier.querySelector('[data-copy-label]') ?? copier).textContent; void copy(copier); return; }
+    if (copier) { copier.dataset.copyIdle ??= copier.querySelector('[data-copy-label]')?.textContent ?? ''; void copy(copier); return; }
     if (busy && event.target.closest('a[data-navigation]')) event.preventDefault();
   });
   document.addEventListener('keydown', event => {

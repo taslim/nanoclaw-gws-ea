@@ -26,6 +26,7 @@ import {
   renderAppIcon,
   renderButton,
   renderCopyButton,
+  renderCopyIconButton,
   renderField,
   renderKeyValues,
   renderMenu,
@@ -121,7 +122,7 @@ function sample(nonce: string): string {
           '<button type="button" role="menuitem" tabindex="-1">Rename</button>',
           '<form method="post" action="/logins/remove" data-send data-confirm-title="Delete?" data-confirm-action="Delete" data-confirm-message="Delete it?"><button type="submit" role="menuitem" tabindex="-1">Delete</button></form>',
         ],
-      )}<code id="redirect-uri">https://${HOST}/callback</code>${renderCopyButton('redirect-uri', 'Copy redirect URI')}<form method="post" action="/logins/choice" data-send><input type="hidden" name="tool" value="send">${renderSegmented(
+      )}<code id="redirect-uri">https://${HOST}/callback</code>${renderCopyButton('redirect-uri', 'Copy redirect URI')}${renderCopyIconButton('redirect-uri', 'Copy address')}<form method="post" action="/logins/choice" data-send><input type="hidden" name="tool" value="send">${renderSegmented(
         {
           label: 'Send money',
           name: 'label',
@@ -548,6 +549,13 @@ it.skipIf(!chromePath).each([320, 1200])(
       await expect.poll(() => page.locator('#announcer').textContent()).toBe('Copied.');
       expect(await page.getByRole('button', { name: 'Copy redirect URI' }).textContent()).toBe('Copied');
       expect(await page.evaluate<string>('navigator.clipboard.readText()')).toBe(`https://${HOST}/callback`);
+      // An icon button shows a check while copied, then its own icon again.
+      const iconCopy = page.getByRole('button', { name: 'Copy address' });
+      await iconCopy.click();
+      await expect.poll(() => iconCopy.getAttribute('data-copied')).toBe('');
+      expect(await iconCopy.locator('.copy-done').isVisible()).toBe(true);
+      await expect.poll(() => iconCopy.getAttribute('data-copied'), { timeout: 4000 }).toBeNull();
+      expect(await iconCopy.locator('.copy-idle').isVisible()).toBe(true);
 
       // The chosen option sends nothing; an arrow key chooses the other one and posts its value.
       const choice = page.getByRole('radiogroup', { name: 'Send money' });
