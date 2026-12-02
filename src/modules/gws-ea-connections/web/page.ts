@@ -1,6 +1,6 @@
 import type { RequestListener, ServerResponse } from 'node:http';
-import type { WebIdentity } from '../gws-ea-web/access.js';
-import { clientDocumentsServed } from '../gws-ea-web/index.js';
+import type { WebIdentity } from '../../gws-ea-web/access.js';
+import { clientDocumentsServed } from '../../gws-ea-web/index.js';
 import {
   handle,
   InvalidSubmission,
@@ -13,10 +13,10 @@ import {
   sameOriginJson,
   sendJson,
   sendPage,
-} from '../gws-ea-web/kit/index.js';
-import { catalogEntry, catalogEntryFor } from './catalog.js';
-import { deviceSignInView, type DeviceSignInView } from './device-sign-in.js';
-import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from './held-calls.js';
+} from '../../gws-ea-web/kit/index.js';
+import { catalogEntry, catalogEntryFor } from '../catalog.js';
+import { deviceSignInView, type DeviceSignInView } from '../device-sign-in.js';
+import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from '../held-calls.js';
 import {
   ConnectionOperations,
   readListing,
@@ -25,14 +25,14 @@ import {
   type ConnectRefusal,
   type ConnectionsListing,
   type SignInReturn,
-} from './operations.js';
-import { appRedirectUri } from './oauth.js';
+} from '../operations.js';
+import { appRedirectUri } from '../oauth.js';
 import {
   disconnectOperatorServer,
   gatewayOperatorDependencies,
   type OperatorDisconnectDependencies,
   type OperatorDisconnectOutcome,
-} from './operator.js';
+} from '../operator.js';
 import {
   appPagePath,
   appPageSubject,
@@ -48,7 +48,7 @@ import {
   type ConnectionsPageState,
   type ConnectionsView,
   type HeldCallViewData,
-} from './page-view.js';
+} from './view.js';
 import {
   APP_ID_PATTERN,
   ConnectionsStoreError,
@@ -58,7 +58,7 @@ import {
   type AppPin,
   type ConnectionApp,
   type PinnedAppTool,
-} from './store.js';
+} from '../store.js';
 
 /** Builds the operations for one request; a store that cannot be opened leaves the page listing what it can. */
 export type ConnectionsOperationsFactory = (webHostname: string) => Promise<ConnectionOperations>;

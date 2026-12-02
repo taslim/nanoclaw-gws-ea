@@ -1,4 +1,4 @@
-import { TIMEZONE } from '../../config.js';
+import { TIMEZONE } from '../../../config.js';
 import {
   escapeHtml,
   icon,
@@ -24,17 +24,17 @@ import {
   type KeyValue,
   type PageHeader,
   type Shell,
-} from '../gws-ea-web/kit/index.js';
-import { hostOf } from './admit.js';
-import type { OperatorServer } from './apply.js';
-import type { ToolDefinition } from './canonical.js';
-import { catalogEntry, catalogEntryFor, isConfirmedByApp, type CatalogEntry } from './catalog.js';
-import type { DeviceSignInFailure, DeviceSignInView } from './device-sign-in.js';
-import { escapeInvisibleChars, hasAnyInvisible } from './held-card.js';
-import type { HeldAppCallPayload, PendingHeldCallItem } from './held-calls.js';
-import type { ConnectionsListing } from './operations.js';
-import { operatorServerHost } from './operator.js';
-import { CONNECTIONS_PAGE_SCRIPT } from './page-client.js';
+} from '../../gws-ea-web/kit/index.js';
+import { hostOf } from '../admit.js';
+import type { OperatorServer } from '../apply.js';
+import type { ToolDefinition } from '../canonical.js';
+import { catalogEntry, catalogEntryFor, isConfirmedByApp, type CatalogEntry } from '../catalog.js';
+import type { DeviceSignInFailure, DeviceSignInView } from '../device-sign-in.js';
+import { escapeInvisibleChars, hasAnyInvisible } from '../held-card.js';
+import type { HeldAppCallPayload, PendingHeldCallItem } from '../held-calls.js';
+import type { ConnectionsListing } from '../operations.js';
+import { operatorServerHost } from '../operator.js';
+import { CONNECTIONS_PAGE_SCRIPT } from './client.js';
 import {
   APP_ID_PATTERN,
   NAME_MAX,
@@ -42,7 +42,7 @@ import {
   type AppPin,
   type ConnectionApp,
   type PinnedAppTool,
-} from './store.js';
+} from '../store.js';
 
 /** An app's page is named by its id, or by its catalog entry's id while the entry has no app of its own. */
 export type ConnectionsView =

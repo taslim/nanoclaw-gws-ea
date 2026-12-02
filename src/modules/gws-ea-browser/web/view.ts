@@ -15,8 +15,8 @@ import {
   renderPrincipalPage,
   type KeyValue,
   type Shell,
-} from '../gws-ea-web/kit/index.js';
-import { LOGINS_PAGE_SCRIPT } from './logins-page-client.js';
+} from '../../gws-ea-web/kit/index.js';
+import { LOGINS_PAGE_SCRIPT } from './client.js';
 
 export interface LoginRow {
   readonly handle: string;

@@ -17,7 +17,7 @@ import {
   type RetirableCatalogEntry,
 } from './catalog-retire.js';
 import { connectionsRoot } from './config.js';
-import { clientDocumentsWebMount, connectionsWebMount, operatorAsApp } from './connections-mount.js';
+import { clientDocumentsWebMount, connectionsWebMount, operatorAsApp } from './web/mount.js';
 import {
   createHoldCallHandler,
   registerHeldAppCallHandlers,

@@ -27,7 +27,7 @@ import { cancelAllDeviceSignIns, cancelDeviceSignIn } from './device-sign-in.js'
 import { recordHostCliReceipt } from './host-cli-receipt.js';
 import { isHostCliEntry, type HostCliEntry } from './host-process.js';
 import { ConnectionOperations } from './operations.js';
-import { createConnectionsPageHandler } from './page.js';
+import { createConnectionsPageHandler } from './web/page.js';
 import { createConnectionsRefresher, type RefusedApp } from './refresher.js';
 import { createAppRelay, type AppRelay } from './relay.js';
 import type { ConnectionApp, ConnectionsStore } from './store.js';

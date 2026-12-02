@@ -45,7 +45,7 @@ import {
   refIn,
   type OpenWebRequest,
 } from './open-web-native-fixture.js';
-import { createLoginsPageHandler } from './logins-page.js';
+import { createLoginsPageHandler } from './web/page.js';
 import { observePage, type BrowserSnapshotObservation } from './observe.js';
 import { deliverAction } from './testing/delivery-answer.js';
 import { siteWordingPattern } from './testing/site-wording.js';

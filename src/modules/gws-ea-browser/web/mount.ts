@@ -1,8 +1,8 @@
-import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
-import type { PageSummary, PrincipalPageMount } from '../gws-ea-web/mounts.js';
-import { hasBrowserAccess } from './access.js';
-import { getLoginStore, LoginStoreError } from './login-store.js';
-import { createLoginsPageHandler } from './logins-page.js';
+import { ALLOW, DENY, defineGuardedAction } from '../../../guard/index.js';
+import type { PageSummary, PrincipalPageMount } from '../../gws-ea-web/mounts.js';
+import { hasBrowserAccess } from '../access.js';
+import { getLoginStore, LoginStoreError } from '../login-store.js';
+import { createLoginsPageHandler } from './page.js';
 
 export const loginsPageGuard = defineGuardedAction({
   action: 'gws_ea_browser.logins_page',

@@ -1,5 +1,5 @@
 import { defaultTreeAdapter, html as htmlNamespace, parse, serialize } from 'parse5';
-import { artifactExecutableHtml, type ArtifactDocument } from './document.js';
+import { artifactExecutableHtml, type ArtifactDocument } from '../document.js';
 
 export const ARTIFACT_CONNECTION_POLICY = '(); report-to=gws-ea-artifact-isolation';
 export const ARTIFACT_MIN_CHROMIUM = 155;

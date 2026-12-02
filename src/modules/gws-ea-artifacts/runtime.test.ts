@@ -44,7 +44,7 @@ import { getArtifactRevision, listArtifacts, prepareArtifactSource, saveArtifact
 import { artifactActor, hasArtifactsAccess } from './policy.js';
 import { ArtifactsRuntime } from './runtime.js';
 import { WebRuntime, type WebRuntimeDependencies } from '../gws-ea-web/runtime.js';
-import { artifactsWebMount } from './web-mount.js';
+import { artifactsWebMount } from './web/mount.js';
 import type { WebPolicyFile } from '../gws-ea-web/policy.js';
 import type { Session } from '../../types.js';
 function createRuntime(dependencies: WebRuntimeDependencies = {}) {

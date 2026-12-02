@@ -70,7 +70,7 @@ import { registerPurchaseOutcomeDelivery } from './purchase-outcome.js';
 import { registerReservationGuaranteeDelivery } from './reservation-guarantee.js';
 import { recoverConsentOutcomes, registerConsentGrantsDelivery, requestConsentAction } from './consent-approval.js';
 import { registerDisclosureDelivery } from './disclosures.js';
-import { loginsWebMount } from './logins-mount.js';
+import { loginsWebMount } from './web/mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
 import { watchAction, listWatchesAction, cancelWatchAction, watchBookAction } from './watches.js';
 

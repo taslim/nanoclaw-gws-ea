@@ -1,5 +1,5 @@
 import type { RequestListener } from 'node:http';
-import type { WebIdentity } from '../gws-ea-web/access.js';
+import type { WebIdentity } from '../../gws-ea-web/access.js';
 import {
   handle,
   InvalidSubmission,
@@ -11,9 +11,9 @@ import {
   sameOriginJson,
   sendJson,
   sendPage,
-} from '../gws-ea-web/kit/index.js';
-import { getGwsEaProfile } from '../gws-ea-profile/db.js';
-import { credentialAttempts, type CredentialAttempts } from './credential-attempts.js';
+} from '../../gws-ea-web/kit/index.js';
+import { getGwsEaProfile } from '../../gws-ea-profile/db.js';
+import { credentialAttempts, type CredentialAttempts } from '../credential-attempts.js';
 import {
   getLoginStore,
   LoginDetailsError,
@@ -21,14 +21,8 @@ import {
   type LoginStore,
   type LoginDetails,
   type LoginChanges,
-} from './login-store.js';
-import {
-  assistantWords,
-  renderLoginsPage,
-  type AssistantWords,
-  type LoginRow,
-  type LoginsView,
-} from './logins-page-view.js';
+} from '../login-store.js';
+import { assistantWords, renderLoginsPage, type AssistantWords, type LoginRow, type LoginsView } from './view.js';
 
 interface LoginsPageOptions {
   readonly hostname: string;

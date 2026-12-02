@@ -1,7 +1,7 @@
-import type { ArtifactReadersMount } from '../gws-ea-web/mounts.js';
-import { createArtifactViewResolver } from './access.js';
-import { createArtifactViewHandler, isArtifactDocumentPath } from './server.js';
-import { artifactAdmissionEmails } from './sharing.js';
+import type { ArtifactReadersMount } from '../../gws-ea-web/mounts.js';
+import { createArtifactViewResolver } from '../access.js';
+import { createArtifactViewHandler, isArtifactDocumentPath } from './page.js';
+import { artifactAdmissionEmails } from '../sharing.js';
 
 export const artifactsWebMount: ArtifactReadersMount = {
   name: 'artifacts',

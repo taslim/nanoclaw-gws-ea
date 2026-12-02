@@ -1,6 +1,6 @@
-import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
-import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
-import { isAppLogoId, type AppMark } from '../gws-ea-web/kit/app-logos.js';
+import { ALLOW, DENY, defineGuardedAction } from '../../../guard/index.js';
+import { getMainAgentGroupId } from '../../gws-ea-profile/db.js';
+import { isAppLogoId, type AppMark } from '../../gws-ea-web/kit/app-logos.js';
 import type {
   AppPageLink,
   AttentionItem,
@@ -8,16 +8,16 @@ import type {
   PrincipalPageMount,
   PrincipalSubpathLinkContext,
   PublicMount,
-} from '../gws-ea-web/mounts.js';
-import { hostOf } from './admit.js';
-import type { OperatorServer } from './apply.js';
-import { catalogEntryFor, isConfirmedByApp, type AvailableCatalogEntry } from './catalog.js';
+} from '../../gws-ea-web/mounts.js';
+import { hostOf } from '../admit.js';
+import type { OperatorServer } from '../apply.js';
+import { catalogEntryFor, isConfirmedByApp, type AvailableCatalogEntry } from '../catalog.js';
 import { createClientDocumentHandler } from './client-document.js';
-import { isLiveHeldCallView, resolvePrincipalZoneAt } from './held-calls.js';
-import { CLIENT_DOCUMENT_PATH } from './oauth.js';
-import { readListing, type ConnectionsListing } from './operations.js';
+import { isLiveHeldCallView, resolvePrincipalZoneAt } from '../held-calls.js';
+import { CLIENT_DOCUMENT_PATH } from '../oauth.js';
+import { readListing, type ConnectionsListing } from '../operations.js';
 import { createConnectionsPageHandler } from './page.js';
-import { appPagePath, appPageSubject, expiryText, toolTitle } from './page-view.js';
+import { appPagePath, appPageSubject, expiryText, toolTitle } from './view.js';
 import {
   APP_ID_PATTERN,
   ConnectionsStoreError,
@@ -25,7 +25,7 @@ import {
   type AppStatus,
   type ConnectionApp,
   type ToolLabel,
-} from './store.js';
+} from '../store.js';
 
 const HELD_LINK_PATH = /^\/connections\/held\/([A-Za-z0-9_-]{4,128})$/u;
 const APP_LINK_PATH = new RegExp(`^/connections/app/(${APP_ID_PATTERN}|[a-z][a-z0-9-]{0,63})$`, 'u');

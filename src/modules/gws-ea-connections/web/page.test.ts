@@ -16,47 +16,47 @@ import {
   getDb,
   initTestDb,
   runMigrations,
-} from '../../db/index.js';
-import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
-import { getDeliveryAdapter } from '../../delivery.js';
-import type { GatewayCredentialRemoval } from '../../gateway-providers/credential-connection.js';
-import { log } from '../../log.js';
-import { bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
-import '../gws-ea-profile/index.js';
-import { createWebHandler } from '../gws-ea-web/server.js';
-import { upsertUser } from '../permissions/db/users.js';
-import type { AdmissionDependencies } from './admit.js';
-import { applyMainServers, appRelayServerEntry, mainOperatorServers } from './apply.js';
-import { catalogEntry } from './catalog.js';
+} from '../../../db/index.js';
+import { ensureContainerConfig, getContainerConfig, updateContainerConfigJson } from '../../../db/container-configs.js';
+import { getDeliveryAdapter } from '../../../delivery.js';
+import type { GatewayCredentialRemoval } from '../../../gateway-providers/credential-connection.js';
+import { log } from '../../../log.js';
+import { bindVerifiedPrincipalUser } from '../../gws-ea-profile/db.js';
+import '../../gws-ea-profile/index.js';
+import { createWebHandler } from '../../gws-ea-web/server.js';
+import { upsertUser } from '../../permissions/db/users.js';
+import type { AdmissionDependencies } from '../admit.js';
+import { applyMainServers, appRelayServerEntry, mainOperatorServers } from '../apply.js';
+import { catalogEntry } from '../catalog.js';
 import { createClientDocumentHandler } from './client-document.js';
-import { CATALOG_POLICY_FILE_ENV } from './config.js';
+import { CATALOG_POLICY_FILE_ENV } from '../config.js';
 import {
   clientDocumentsWebMount,
   connectionsAppPage,
   connectionsAttention,
   connectionsLinkFacts,
   connectionsSummary,
-} from './connections-mount.js';
-import { canonicalArgsHash, toolDefinitionHash } from './canonical.js';
+} from './mount.js';
+import { canonicalArgsHash, toolDefinitionHash } from '../canonical.js';
 import {
   HELD_APP_CALL_ACTION,
   registerHeldAppCallHandlers,
   type HeldAppCallPayload,
   type PendingHeldCallItem,
-} from './held-calls.js';
-import { ConnectionOperations, type ConnectionsListing } from './operations.js';
-import type { OperatorCredentials } from './operator.js';
+} from '../held-calls.js';
+import { ConnectionOperations, type ConnectionsListing } from '../operations.js';
+import type { OperatorCredentials } from '../operator.js';
 import { createConnectionsPageHandler } from './page.js';
-import { startAppRelay, stopAppRelay, type AppRelay } from './relay.js';
-import { toolLabelsHash, type ConnectionApp, type ConnectionsStore } from './store.js';
+import { startAppRelay, stopAppRelay, type AppRelay } from '../relay.js';
+import { toolLabelsHash, type ConnectionApp, type ConnectionsStore } from '../store.js';
 
 const deliveryAdapterOverride = vi.hoisted(() => ({
   active: false,
   adapter: null as ReturnType<typeof getDeliveryAdapter>,
 }));
 
-vi.mock('../../delivery.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../delivery.js')>();
+vi.mock('../../../delivery.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../delivery.js')>();
   return {
     ...actual,
     getDeliveryAdapter: () =>
@@ -70,8 +70,8 @@ import {
   type FakeEndpoints,
   type FakeHandler,
   type FakeReply,
-} from './testing/oauth-server.js';
-import { testConnectionsStore, type TestKeychain } from './testing/store.js';
+} from '../testing/oauth-server.js';
+import { testConnectionsStore, type TestKeychain } from '../testing/store.js';
 
 const HOST = 'juno.example.test';
 const PRINCIPAL = 'morgan@example.test';
