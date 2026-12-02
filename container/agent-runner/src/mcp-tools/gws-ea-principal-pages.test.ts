@@ -64,7 +64,7 @@ it('replaces the logins-only link tool in every tool module', () => {
 
 it('offers an available app once, only when an errand needs it', () => {
   const instructions = fs.readFileSync(new URL('./gws-ea-principal-pages.instructions.md', import.meta.url), 'utf8');
-  for (const rule of ['errand needs its page or an app', 'list as available', 'offer that app once'])
+  for (const rule of ['errand needs its page or an available app', 'connections facts', 'offer it once'])
     expect(instructions).toContain(rule);
   expect(instructions).not.toContain('never invite them to connect more');
 });
