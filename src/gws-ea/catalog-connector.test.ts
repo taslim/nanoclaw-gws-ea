@@ -324,6 +324,38 @@ describe('Link connector', () => {
     });
   });
 
+  it("names an older recorded version that no longer verifies and what restores it, keeping this release's readiness", async () => {
+    await installLink(paths);
+    const older = path.join(paths.configRoot, 'connectors', 'link', '1.5.0');
+    await mkdir(older, { mode: 0o700 });
+    const policy = JSON.parse(await readFile(policyFile, 'utf8')) as {
+      link: { versions: Record<string, { installationDir: string }> };
+    };
+    policy.link.versions['1.5.0'] = { installationDir: older };
+    await writeFile(policyFile, JSON.stringify(policy), { mode: 0o600 });
+
+    const checked = await cli(['connectors', 'check', 'link', '--json']);
+
+    expect(checked.code).toBe(0);
+    expectResultContract('connectors check link', checked.result);
+    expect(checked.result?.data).toMatchObject({
+      readiness: { status: 'ready', checked: true },
+      details: {
+        versions: [
+          { version: '1.5.0', pinned: false, receipt: 'invalid' },
+          { version: '1.6.0', pinned: true, receipt: 'verified' },
+        ],
+      },
+      reasons: [expect.stringContaining('Link 1.5.0, kept for assistants on a release that pins it, does not verify')],
+    });
+    expect(checked.result?.next_actions).toEqual([
+      {
+        kind: 'external',
+        instruction: expect.stringContaining('gws-ea connectors install link from a gws-ea checkout at that release'),
+      },
+    ]);
+  });
+
   it('disconnects a running assistant and leaves a stopped one to its next start, then removes the install', async () => {
     const running = await assistant();
     const stopped = await assistant();

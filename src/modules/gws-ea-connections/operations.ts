@@ -30,6 +30,7 @@ import {
   adoptApprovedSignIn,
   cancelDeviceSignIn,
   hostCliClientName,
+  hostCliCredentialsRemain,
   signOutHostCli,
   startDeviceSignIn,
   type DeviceSignInCompletion,
@@ -79,6 +80,9 @@ import {
   type PinnedAppTool,
   type ToolLabel,
 } from './store.js';
+
+/** `deferred` when the caller signs the entry out itself once every app of it is released. */
+type HostSignOut = 'now' | 'deferred';
 
 export type AddRefusal =
   | AdmissionRefusal
@@ -698,8 +702,12 @@ export class ConnectionOperations {
 
   /** Revocation is best-effort; the app stays listed, Not connected. */
   async disconnect(id: string, version: number): Promise<ConnectionApp> {
+    return this.disconnectApp(id, version, 'now');
+  }
+
+  private async disconnectApp(id: string, version: number, hostSignOut: HostSignOut): Promise<ConnectionApp> {
     return withAppLock(id, async () => {
-      const app = await this.release(await this.current(id, version));
+      const app = await this.release(await this.current(id, version), hostSignOut);
       await this.apply();
       return app;
     });
@@ -708,14 +716,16 @@ export class ConnectionOperations {
   /**
    * Under the app's lock: ends the grant before anything else, so no new call can start, then closes what it had open
    * and revokes. A host-run app's CLI child is closed before its sign-out runs, so one process uses its credentials.
+   * A caller that signs the entry out once all its apps are released defers a host-run app's sign-out to then.
    */
-  private async release(before: ConnectionApp): Promise<ConnectionApp> {
+  private async release(before: ConnectionApp, hostSignOut: HostSignOut): Promise<ConnectionApp> {
     if (before.transport === 'host_cli') cancelDeviceSignIn(before.id);
     const { app, released } = await this.store.disconnect(before.id, before.version);
     await this.notifyDisconnected(app.id);
     const entry = before.transport === 'host_cli' ? catalogEntryFor(before) : undefined;
-    if (entry && isHostCliEntry(entry)) await signOutHostCli(entry);
-    else await revokeGrant(before.issuer, released, this.oauth);
+    if (entry && isHostCliEntry(entry)) {
+      if (hostSignOut === 'now') await signOutHostCli(entry);
+    } else await revokeGrant(before.issuer, released, this.oauth);
     return app;
   }
 
@@ -750,7 +760,7 @@ export class ConnectionOperations {
   async remove(id: string, version: number): Promise<void> {
     return withAppLock(id, async () => {
       const before = await this.current(id, version);
-      const app = await this.release(before);
+      const app = await this.release(before, 'now');
       const gatewayCleaned = await this.retireGatewayAppCredentials(app.id, before.host);
       await this.store.remove(app.id, app.version, { pendingGatewayCleanup: !gatewayCleaned });
       await this.apply();
@@ -769,6 +779,8 @@ export class ConnectionOperations {
     const operators = (app: ConnectionApp): boolean => !(signsInWithOperatorClient && app.clientEntered);
     const own = async (): Promise<readonly ConnectionApp[]> =>
       (await this.store.apps()).filter((app) => catalogEntryFor(app)?.id === entryId && operators(app));
+    const connectedCount = async (): Promise<number> =>
+      (await own()).filter((app) => app.status !== 'not_connected').length;
     let retired = 0;
     if (entry && operatorDisabled(entry, await readCatalogPolicy())) {
       // Under each app's lock, so a sign-in finishing now has either connected, and is disconnected below, or never will.
@@ -789,7 +801,7 @@ export class ConnectionOperations {
       for (const app of await own()) {
         if (app.status === 'not_connected') continue;
         try {
-          await this.disconnect(app.id, app.version);
+          await this.disconnectApp(app.id, app.version, 'deferred');
         } catch (error) {
           if (!(error instanceof ConnectionsStoreError)) throw error;
           log.warn('Catalog app not retired', { appId: app.id, code: error.reason });
@@ -798,9 +810,34 @@ export class ConnectionOperations {
         retired += 1;
         await this.noteRetired(app, entry);
       }
+      const connected = await connectedCount();
+      // Signing out under an app still connected would pull credentials from its running child.
+      if (isHostCliEntry(entry) && connected === 0) {
+        const credentialsRemain = await this.retireHostCliSignIn(entry);
+        return { schemaVersion: 1, entry: entryId, retired, remaining: credentialsRemain ? 1 : 0 };
+      }
+      return { schemaVersion: 1, entry: entryId, retired, remaining: connected };
     }
-    const remaining = (await own()).filter((app) => app.status !== 'not_connected').length;
-    return { schemaVersion: 1, entry: entryId, retired, remaining };
+    return { schemaVersion: 1, entry: entryId, retired, remaining: await connectedCount() };
+  }
+
+  /**
+   * A disconnect ends the grant before it signs out, so a failed sign-out, or a host that stopped in between, leaves
+   * credentials behind an app already Not connected. Retirement deletes them whatever the apps' status says, and counts
+   * them as remaining until it can.
+   */
+  private async retireHostCliSignIn(entry: HostCliEntry): Promise<boolean> {
+    try {
+      await signOutHostCli(entry);
+      return await hostCliCredentialsRemain(entry);
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- credentials that cannot be deleted or checked are reported as remaining, never as retired */
+    } catch (error) {
+      log.warn('Host-run app credentials not deleted', {
+        entry: entry.id,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+      return true;
+    }
   }
 
   /** Main hears once, without waking, that the app's tools are gone and why; its id makes writing it again a no-op. */

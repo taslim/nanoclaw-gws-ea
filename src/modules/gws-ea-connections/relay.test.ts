@@ -1910,6 +1910,18 @@ describe('catalog rules at the relay', () => {
       'credentialType',
     ],
     ['an address that is not https', 'mpp_pay', { url: 'http://api.merchant.example.test/pay' }, 'url'],
+    [
+      'a spend request Link would not ask the principal to approve',
+      'spend-request_create',
+      { ...ALLOWED_CREATE, requestApproval: false },
+      'requestApproval',
+    ],
+    [
+      'a spend request leaving its approval request to the app default',
+      'spend-request_create',
+      Object.fromEntries(Object.entries(ALLOWED_CREATE).filter(([key]) => key !== 'requestApproval')),
+      'requestApproval',
+    ],
   ])('refuses %s before anything is stored or sent', async (_case, tool, args, argument) => {
     const app = await connectLink();
     const requestId = `req-${randomUUID()}`;
@@ -2086,6 +2098,18 @@ describe('catalog rules at the relay', () => {
         'a credentialType that no longer offers shared_payment_token',
         withProperty(recorded, 'spend-request_create', (properties) => {
           properties.credentialType = { ...properties.credentialType, enum: ['card', 'link_pay_token'] };
+        }),
+      ],
+      [
+        'spend-request_create without requestApproval',
+        withProperty(recorded, 'spend-request_create', (properties) => {
+          delete properties.requestApproval;
+        }),
+      ],
+      [
+        'a requestApproval that no longer takes a boolean',
+        withProperty(recorded, 'spend-request_create', (properties) => {
+          properties.requestApproval = { type: 'string', description: 'When to ask the principal' };
         }),
       ],
       [

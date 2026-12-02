@@ -764,6 +764,18 @@ async function inspectLink(
       actions.push(command('install', 'link'));
     }
   }
+  // Only assistants rolled back to a release that pins an older version spawn it, and only that release can install
+  // it again; readiness stays this release's, while the reason says what restores theirs.
+  const stale = link?.enabled ? versions.filter((version) => !version.pinned && version.receipt === 'invalid') : [];
+  for (const version of stale)
+    reasons.push(
+      `Link ${version.version}, kept for assistants on a release that pins it, does not verify: ${version.reason ?? 'verification failed'}`,
+    );
+  if (stale.length)
+    actions.push({
+      kind: 'external',
+      instruction: `Update the assistants on a release that pins Link ${stale.map((version) => version.version).join(' or ')} with gws-ea update --id <instance_id>, or reinstall it by running gws-ea connectors install link from a gws-ea checkout at that release.`,
+    });
   return { setup, ready, assistants: [], reasons, actions, details };
 }
 

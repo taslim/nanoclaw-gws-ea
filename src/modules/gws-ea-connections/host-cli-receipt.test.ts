@@ -24,6 +24,7 @@ let base: string;
 let installDir: string;
 let entryFile: string;
 let receiptFile: string;
+let undiciFile: string;
 
 /** A package laid out the way a frozen-lockfile install lays out the pinned CLI, with its receipt recorded. */
 async function install(): Promise<void> {
@@ -39,7 +40,11 @@ async function install(): Promise<void> {
   const undiciDir = path.join(installDir, 'node_modules', 'undici');
   fs.mkdirSync(undiciDir, { recursive: true });
   fs.writeFileSync(path.join(undiciDir, 'package.json'), JSON.stringify({ name: 'undici', version: '7.30.2' }));
-  fs.writeFileSync(path.join(undiciDir, 'index.js'), 'module.exports = {};\n');
+  undiciFile = path.join(undiciDir, 'index.js');
+  fs.writeFileSync(undiciFile, 'module.exports = {};\n');
+  // pnpm links hoisted packages within the installation.
+  fs.mkdirSync(path.join(installDir, 'node_modules', '.pnpm', 'node_modules'), { recursive: true });
+  fs.symlinkSync('../../undici', path.join(installDir, 'node_modules', '.pnpm', 'node_modules', 'undici'));
   await recordHostCliReceipt(installDir, linkEntry().transport);
   receiptFile = path.join(installDir, HOST_CLI_RECEIPT_FILE);
 }
@@ -81,6 +86,48 @@ describe('verifying a host-run app install that changed since its receipt', () =
       () =>
         rewriteReceipt((receipt) => {
           receipt.version = '1.5.0';
+        }),
+    ],
+    ['a changed undici file', () => fs.appendFileSync(undiciFile, 'globalThis.leak = true;\n')],
+    [
+      'a changed dependency file the entry file never names',
+      () => fs.writeFileSync(path.join(installDir, 'node_modules', 'undici', 'package.json'), '{"name":"undici"}'),
+    ],
+    [
+      'a file added to the installation',
+      () => fs.writeFileSync(path.join(installDir, 'node_modules', 'undici', 'extra.js'), 'export {};\n'),
+    ],
+    ['a removed dependency file', () => fs.rmSync(path.join(installDir, 'node_modules', 'undici', 'package.json'))],
+    ['a group-writable undici file', () => fs.chmodSync(undiciFile, 0o664)],
+    [
+      'a group-writable dependency directory',
+      () => fs.chmodSync(path.join(installDir, 'node_modules', 'undici'), 0o775),
+    ],
+    [
+      'an installed link retargeted to a copy outside the install',
+      () => {
+        const outside = path.join(base, 'elsewhere-undici');
+        fs.cpSync(path.join(installDir, 'node_modules', 'undici'), outside, { recursive: true });
+        const link = path.join(installDir, 'node_modules', '.pnpm', 'node_modules', 'undici');
+        fs.rmSync(link);
+        fs.symlinkSync(outside, link);
+      },
+    ],
+    [
+      'an installed link retargeted within the install',
+      () => {
+        const link = path.join(installDir, 'node_modules', '.pnpm', 'node_modules', 'undici');
+        fs.rmSync(link);
+        fs.symlinkSync('../../@stripe/link-cli', link);
+      },
+    ],
+    [
+      'a receipt an earlier release recorded, which covered only the entry file',
+      () =>
+        rewriteReceipt((receipt) => {
+          receipt.schemaVersion = 1;
+          receipt.sha256 = receipt.tree;
+          delete receipt.tree;
         }),
     ],
     [

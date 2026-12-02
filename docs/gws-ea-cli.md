@@ -215,8 +215,9 @@ apps use the same relay, tool sorting and 👍/👎 cards as any other app. A to
 the app confirms with the principal itself, such as a Link payment, runs without
 the card and shows "Asks in Link" until the principal chooses Ask first. The
 relay refuses arguments that assert approval, write files, return card numbers or
-payment tokens, request a card credential, or pay a non-HTTPS address; spend
-requests that issue a card are refused until the browser can fill one.
+payment tokens, request a card credential, create a spend request without
+Link's approval request, or pay a non-HTTPS address; spend requests that issue a
+card are refused until the browser can fill one.
 
 ```sh
 gws-ea connectors install link
@@ -228,14 +229,19 @@ gws-ea connectors uninstall link
 Installing `link` needs `pnpm` and the npm registry. It installs the Link CLI
 version this checkout pins from the committed lockfile, frozen and without
 install scripts, into `<config root>/connectors/link/<version>`, records a
-receipt, and enables Link in the host catalog policy `<config root>/catalog.json`
-that each assistant's `.env` points to. An assistant offers Link only while the
-version its release pins is installed, and verifies that version's receipt
+receipt covering every file and link installed there, and enables Link in the
+host catalog policy `<config root>/catalog.json` that each assistant's `.env`
+points to. An assistant offers Link only while the version its release pins is
+installed, and verifies that version's whole installation against its receipt
 before every start of the program. After an update pins a new version, the
 connector provisioning that follows create, resume, update, start and restart
 installs it beside the older ones, so a rolled-back assistant keeps its own; a
 failed install leaves Link pending with `gws-ea connectors install link` as the
-next action. `check` verifies each recorded version's receipt.
+next action. `check` verifies each recorded version's receipt. It is ready when
+the version this release pins verifies; an older version that does not verify
+is listed with its reason, because only assistants rolled back to a release
+that pins it spawn it, and only updating them or that release's install
+restores it.
 
 Each assistant runs its own Link process on demand and closes it after five idle
 minutes. The process gets a fixed environment, its own working directory under

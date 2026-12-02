@@ -1,7 +1,7 @@
 /**
  * The host-only command an operator uninstall sends to each running assistant: disconnect every app made from one
- * catalog entry the operator has just disabled, and say how many are still connected. The operator removes the
- * entry's host files only once every running assistant answers with none remaining.
+ * catalog entry the operator has just disabled, and say how many are still connected or still hold credentials on
+ * the host. The operator removes the entry's host files only once every running assistant answers with none remaining.
  */
 import { isRecord } from '../../gws-ea/validation.js';
 

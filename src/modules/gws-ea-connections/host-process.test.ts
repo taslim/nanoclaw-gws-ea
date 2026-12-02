@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -277,7 +277,7 @@ afterEach(async () => {
 });
 
 describe('host-run app receipts', () => {
-  it('records the bin entry, its digest and where undici resolves, and accepts the unchanged install', async () => {
+  it('records the bin entry, a digest of the whole install and where undici resolves, and accepts it unchanged', async () => {
     const { dir, entryFile } = await fakeInstall();
 
     const receipt = JSON.parse(fs.readFileSync(path.join(dir, HOST_CLI_RECEIPT_FILE), 'utf8')) as Record<
@@ -286,11 +286,11 @@ describe('host-run app receipts', () => {
     >;
 
     expect(receipt).toEqual({
-      schemaVersion: 1,
+      schemaVersion: 2,
       package: '@stripe/link-cli',
       version: '1.6.0',
       entryFile,
-      sha256: createHash('sha256').update(fs.readFileSync(entryFile)).digest('hex'),
+      tree: expect.stringMatching(/^[a-f0-9]{64}$/u),
       undici: path.join(dir, 'node_modules', 'undici', 'index.js'),
     });
     await expect(verifyHostCliReceipt(dir, linkEntry().transport)).resolves.toEqual({ entryFile });
@@ -312,7 +312,7 @@ describe('host-run apps through the relay', () => {
     );
   });
 
-  it('offers no argument the host refuses, and only a shared payment token as the credential type', async () => {
+  it('offers no argument the host refuses, only a shared payment token, and only a request Link approves', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
     const app = await connectLink();
@@ -329,12 +329,13 @@ describe('host-run apps through the relay', () => {
     const create = tools.find((tool) => tool.name === 'spend-request_create')?.definition.inputSchema;
     expect(create?.properties).toMatchObject({
       credentialType: { type: 'string', enum: ['shared_payment_token'] },
+      requestApproval: { type: 'boolean', enum: [true] },
       amount: { type: 'integer' },
     });
     expect((create?.properties as Record<string, Record<string, unknown>>).credentialType).not.toHaveProperty(
       'default',
     );
-    expect(create?.required).toContain('credentialType');
+    expect(create?.required).toEqual(expect.arrayContaining(['credentialType', 'requestApproval']));
   });
 
   it('tells main on each tool Link approves itself to mention it once and not ask again, and never names the placeholder host', async () => {
@@ -361,7 +362,12 @@ describe('host-run apps through the relay', () => {
     const app = await connectLink();
     const relay = relayWith();
     await pinAndAllow(relay, app);
-    const allowed = { credentialType: 'shared_payment_token', amount: 1200, context: 'Lunch for Juno Hale' };
+    const allowed = {
+      credentialType: 'shared_payment_token',
+      amount: 1200,
+      context: 'Lunch for Juno Hale',
+      requestApproval: true,
+    };
 
     const refused = await call(relay, app, 'spend-request_retrieve', { id: 'lsrq_123', include: ['card'] });
     const created = await call(relay, app, 'spend-request_create', allowed);
@@ -385,6 +391,7 @@ describe('host-run apps through the relay', () => {
       credentialType: 'shared_payment_token',
       amount: 1200,
       context: 'Lunch for Juno Hale',
+      requestApproval: true,
     });
     const listed = await call(relay, app, 'spend-request_list', { includeHistory: false });
 
@@ -397,7 +404,12 @@ describe('host-run apps through the relay', () => {
             text: JSON.stringify({
               ok: true,
               tool: 'spend-request_create',
-              arguments: { credentialType: 'shared_payment_token', amount: 1200, context: 'Lunch for Juno Hale' },
+              arguments: {
+                credentialType: 'shared_payment_token',
+                amount: 1200,
+                context: 'Lunch for Juno Hale',
+                requestApproval: true,
+              },
             }),
           },
         ],
@@ -409,7 +421,12 @@ describe('host-run apps through the relay', () => {
         meta: 'call_write_tool',
         arguments: {
           name: 'spend-request_create',
-          arguments: { credentialType: 'shared_payment_token', amount: 1200, context: 'Lunch for Juno Hale' },
+          arguments: {
+            credentialType: 'shared_payment_token',
+            amount: 1200,
+            context: 'Lunch for Juno Hale',
+            requestApproval: true,
+          },
         },
       },
       { meta: 'call_read_tool', arguments: { name: 'spend-request_list', arguments: { includeHistory: false } } },

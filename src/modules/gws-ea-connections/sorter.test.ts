@@ -1365,11 +1365,12 @@ describe('catalog apps whose tools the app confirms itself', () => {
     await done;
   }
 
-  it('runs the tools Link confirms in its own app without asking, despite their floor names, and sorts its other tools', async () => {
+  it('runs the tools Link confirms in its own app without asking, despite their floors, and sorts its other tools', async () => {
     const create = recordedLinkTool('spend-request_create');
     const pay = recordedLinkTool('mpp_pay');
     expect(evaluateToolFloors(create).floor).toBe(true);
-    expect(evaluateToolFloors(pay).floor).toBe(true);
+    // Its description offers "a pre-approved spend request", which the content floor reads as steering.
+    expect(evaluateToolFloors(pay)).toMatchObject({ floor: true, suspicious: true });
     const { app, pin } = await connectedLink([create, pay, recordedLinkTool('payment-methods_update')]);
 
     await sortAs(app.id, pin.listHash, {

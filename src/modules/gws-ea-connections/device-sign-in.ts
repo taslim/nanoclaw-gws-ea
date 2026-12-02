@@ -356,14 +356,28 @@ export async function signOutHostCli(entry: HostCliEntry): Promise<void> {
     }
   }
   await rm(paths.authFile, { force: true });
-  let names: string[];
+  for (const name of await pendingFiles(paths.workDir)) await rm(path.join(paths.workDir, name), { force: true });
+}
+
+async function pendingFiles(workDir: string): Promise<string[]> {
   try {
-    names = await readdir(paths.workDir);
+    return (await readdir(workDir)).filter(isPendingFile);
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return;
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
     throw error;
   }
-  for (const name of names.filter(isPendingFile)) await rm(path.join(paths.workDir, name), { force: true });
+}
+
+/** Whether credentials of the entry's sign-in, approved or still pending, are still on this host. */
+export async function hostCliCredentialsRemain(entry: HostCliEntry): Promise<boolean> {
+  let paths: ReturnType<typeof hostCliPaths>;
+  try {
+    paths = hostCliPaths(entry);
+  } catch (error) {
+    if (error instanceof HostCliUnavailableError) return false;
+    throw error;
+  }
+  return (await exists(paths.authFile)) || (await pendingFiles(paths.workDir)).length > 0;
 }
 
 export async function hostCliClientName(): Promise<string> {

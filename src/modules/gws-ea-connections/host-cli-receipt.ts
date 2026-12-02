@@ -1,10 +1,11 @@
 /**
  * What an operator install of a host-run app records, and the check each host makes before it spawns that app. The
- * receipt pins the exact file the host will run; anything that changed it since install refuses the spawn.
+ * receipt pins every file the child can load: the CLI's dependencies and undici run in it too, beside its credentials,
+ * so anything changed anywhere in the installation since install refuses the spawn.
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -14,16 +15,19 @@ import type { CatalogTransport } from './catalog.js';
 export type HostCliTransport = Extract<CatalogTransport, { readonly kind: 'host_cli' }>;
 
 export const HOST_CLI_RECEIPT_FILE = 'receipt.json';
-const RECEIPT_SCHEMA_VERSION = 1;
+const RECEIPT_SCHEMA_VERSION = 2;
 const RECEIPT_MAX_BYTES = 16 * 1024;
 const SHA256 = /^[a-f0-9]{64}$/u;
+/** Every spawn verifies the whole installation, so its files are read in parallel to keep that well under a second. */
+const DIGEST_CONCURRENCY = 16;
 
 export interface HostCliReceipt {
   readonly schemaVersion: typeof RECEIPT_SCHEMA_VERSION;
   readonly package: string;
   readonly version: string;
   readonly entryFile: string;
-  readonly sha256: string;
+  /** One digest over every path in the installation but the receipt: each file's bytes and each link's target. */
+  readonly tree: string;
   /** Where `undici` resolves from the entry file: `LINK_HTTP_PROXY` loads it and the CLI does not declare it. */
   readonly undici: string;
 }
@@ -43,6 +47,10 @@ function ownedByUs(uid: number): boolean {
   return typeof process.getuid !== 'function' || uid === process.getuid();
 }
 
+function onlyOwnerWrites(info: Stats): boolean {
+  return ownedByUs(info.uid) && (info.mode & 0o022) === 0;
+}
+
 function inside(root: string, file: string): boolean {
   return file.startsWith(`${root}${path.sep}`);
 }
@@ -50,12 +58,7 @@ function inside(root: string, file: string): boolean {
 async function physicalInstallation(installationDir: string): Promise<void> {
   if (!path.isAbsolute(installationDir)) invalid('The installation location must be absolute');
   const info = await lstat(installationDir);
-  if (
-    !info.isDirectory() ||
-    !ownedByUs(info.uid) ||
-    (info.mode & 0o022) !== 0 ||
-    (await realpath(installationDir)) !== installationDir
-  ) {
+  if (!info.isDirectory() || !onlyOwnerWrites(info) || (await realpath(installationDir)) !== installationDir) {
     invalid('The installation must be a physical canonical directory only its owner can change');
   }
 }
@@ -65,15 +68,60 @@ async function ownedFileDigest(file: string): Promise<string> {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
-    if (!info.isFile() || !ownedByUs(info.uid) || (info.mode & 0o022) !== 0) {
+    if (!info.isFile() || !onlyOwnerWrites(info)) {
       invalid('An installed file is not a regular file only its owner can change');
     }
-    const hash = createHash('sha256');
-    for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk as Buffer);
-    return hash.digest('hex');
+    return createHash('sha256')
+      .update(await handle.readFile())
+      .digest('hex');
   } finally {
     await handle.close();
   }
+}
+
+type TreeEntry = [kind: 'directory' | 'file' | 'link', relative: string, detail: string];
+
+/**
+ * Walks without following links: a link must land inside the installation, where its target is walked in its own
+ * right, so nothing outside can feed the child. Paths are sorted before hashing, so the digest is the tree's alone.
+ */
+async function installationDigest(installationDir: string): Promise<string> {
+  const entries: TreeEntry[] = [];
+  const files: { readonly entry: TreeEntry; readonly file: string }[] = [];
+  const visit = async (directory: string, relative: string): Promise<void> => {
+    const names = await readdir(directory);
+    await Promise.all(
+      names.map(async (name) => {
+        if (relative === '' && name === HOST_CLI_RECEIPT_FILE) return;
+        const file = path.join(directory, name);
+        const rel = relative === '' ? name : `${relative}/${name}`;
+        const info = await lstat(file);
+        if (info.isSymbolicLink()) {
+          if (!inside(installationDir, await realpath(file)))
+            invalid('An installed link points outside the installation');
+          entries.push(['link', rel, await readlink(file)]);
+        } else if (info.isDirectory()) {
+          if (!onlyOwnerWrites(info)) invalid('An installed directory is not one only its owner can change');
+          entries.push(['directory', rel, '']);
+          await visit(file, rel);
+        } else {
+          const entry: TreeEntry = ['file', rel, ''];
+          entries.push(entry);
+          files.push({ entry, file });
+        }
+      }),
+    );
+  };
+  await visit(installationDir, '');
+  await Promise.all(
+    Array.from({ length: DIGEST_CONCURRENCY }, async () => {
+      for (let job = files.pop(); job; job = files.pop()) job.entry[2] = await ownedFileDigest(job.file);
+    }),
+  );
+  entries.sort(([, left], [, right]) => (left < right ? -1 : left > right ? 1 : 0));
+  const hash = createHash('sha256');
+  for (const entry of entries) hash.update(`${JSON.stringify(entry)}\n`);
+  return hash.digest('hex');
 }
 
 async function resolveUndici(installationDir: string, entryFile: string): Promise<string> {
@@ -103,7 +151,7 @@ async function binEntry(installationDir: string, transport: HostCliTransport): P
   return entryFile;
 }
 
-/** Run after a frozen-lockfile install: records the file each host will spawn for this pinned version. */
+/** Run after a frozen-lockfile install: records the installation each host will spawn this pinned version from. */
 export async function recordHostCliReceipt(
   installationDir: string,
   transport: HostCliTransport,
@@ -115,11 +163,15 @@ export async function recordHostCliReceipt(
     package: transport.package,
     version: transport.version,
     entryFile,
-    sha256: await ownedFileDigest(entryFile),
     undici: await resolveUndici(installationDir, entryFile),
+    tree: await installationDigest(installationDir),
   };
   const target = path.join(installationDir, HOST_CLI_RECEIPT_FILE);
-  const staged = `${target}.${randomBytes(6).toString('hex')}.tmp`;
+  // Staged beside the installation, not in it, so a spawn verifying meanwhile never walks a half-written receipt.
+  const staged = path.join(
+    path.dirname(installationDir),
+    `.${path.basename(installationDir)}.${HOST_CLI_RECEIPT_FILE}.${randomBytes(6).toString('hex')}.tmp`,
+  );
   try {
     await writeFile(staged, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     await rename(staged, target);
@@ -130,15 +182,18 @@ export async function recordHostCliReceipt(
 }
 
 function parseReceipt(value: unknown, installationDir: string): HostCliReceipt {
+  // A receipt from another release may cover less than this one checks, so only a reinstall replaces it.
+  if (isRecord(value) && value.schemaVersion !== RECEIPT_SCHEMA_VERSION) {
+    invalid('The install receipt was recorded by another release');
+  }
   if (
     !isRecord(value) ||
-    value.schemaVersion !== RECEIPT_SCHEMA_VERSION ||
     typeof value.package !== 'string' ||
     typeof value.version !== 'string' ||
     typeof value.entryFile !== 'string' ||
-    typeof value.sha256 !== 'string' ||
+    typeof value.tree !== 'string' ||
     typeof value.undici !== 'string' ||
-    !SHA256.test(value.sha256) ||
+    !SHA256.test(value.tree) ||
     !inside(installationDir, value.entryFile) ||
     !inside(installationDir, value.undici)
   ) {
@@ -149,7 +204,7 @@ function parseReceipt(value: unknown, installationDir: string): HostCliReceipt {
     package: value.package,
     version: value.version,
     entryFile: value.entryFile,
-    sha256: value.sha256,
+    tree: value.tree,
     undici: value.undici,
   };
 }
@@ -161,7 +216,7 @@ async function readReceipt(installationDir: string): Promise<HostCliReceipt> {
   );
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > RECEIPT_MAX_BYTES || !ownedByUs(info.uid) || (info.mode & 0o022) !== 0) {
+    if (!info.isFile() || info.size > RECEIPT_MAX_BYTES || !onlyOwnerWrites(info)) {
       invalid('The install receipt is not a bounded file only its owner can change');
     }
     return parseReceipt(JSON.parse(await handle.readFile('utf8')), installationDir);
@@ -170,7 +225,10 @@ async function readReceipt(installationDir: string): Promise<HostCliReceipt> {
   }
 }
 
-/** Before every spawn: the pinned version's receipt, its entry file's bytes and its undici all still hold. */
+/**
+ * Before every spawn, read afresh rather than cached: the pinned version's receipt, every file and link in its
+ * installation, and where its undici resolves all still hold.
+ */
 export async function verifyHostCliReceipt(
   installationDir: string,
   transport: HostCliTransport,
@@ -182,7 +240,9 @@ export async function verifyHostCliReceipt(
       invalid('The install receipt is for another version');
     }
     if ((await realpath(receipt.entryFile)) !== receipt.entryFile) invalid('The entry file path is not canonical');
-    if ((await ownedFileDigest(receipt.entryFile)) !== receipt.sha256) invalid('The entry file changed since install');
+    if ((await installationDigest(installationDir)) !== receipt.tree) {
+      invalid('The installation changed since install');
+    }
     if ((await resolveUndici(installationDir, receipt.entryFile)) !== receipt.undici) {
       invalid('undici resolves elsewhere than at install');
     }

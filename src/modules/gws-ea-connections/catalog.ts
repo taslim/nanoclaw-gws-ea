@@ -33,7 +33,7 @@ export type CatalogTransport =
 export type RefusedArgumentMatch =
   | { readonly kind: 'any' }
   /** Main must pass one of these values; leaving it out is refused too, because the app's default may lie outside them. */
-  | { readonly kind: 'only'; readonly values: readonly string[] }
+  | { readonly kind: 'only'; readonly values: readonly (string | boolean)[] }
   | { readonly kind: 'non_https_url' };
 
 export interface RefusedArgument {
@@ -151,6 +151,8 @@ export const CATALOG: readonly CatalogEntry[] = [
         match: { kind: 'only', values: ['shared_payment_token'] },
       },
       { tools: ['mpp_pay'], argument: 'url', match: { kind: 'non_https_url' } },
+      // The principal approves each payment in the Link app; false creates the request without asking them.
+      { tools: ['spend-request_create'], argument: 'requestApproval', match: { kind: 'only', values: [true] } },
     ],
     prerequisite: 'link_install',
   },
@@ -184,7 +186,7 @@ export function refusedArgumentIn(
       case 'any':
         return present;
       case 'only':
-        return typeof value !== 'string' || !rule.match.values.includes(value);
+        return !rule.match.values.some((allowed) => allowed === value);
       case 'non_https_url':
         return present && !isHttpsUrl(value);
     }
@@ -211,9 +213,13 @@ export function catalogRulesMatch(entry: CatalogEntry, listing: readonly ToolDef
     return named.every((tool) => {
       const schema = tool && argumentSchema(tool, rule.argument);
       if (!schema) return false;
-      if (rule.match.kind !== 'only' || !Array.isArray(schema.enum)) return true;
+      if (rule.match.kind !== 'only') return true;
+      const { values } = rule.match;
+      // An argument the app now types otherwise could never take the values main must pass.
+      if (typeof schema.type === 'string' && !values.every((value) => typeof value === schema.type)) return false;
+      if (!Array.isArray(schema.enum)) return true;
       const listed: readonly unknown[] = schema.enum;
-      return rule.match.values.every((value) => listed.includes(value));
+      return values.every((value) => listed.includes(value));
     });
   });
 }

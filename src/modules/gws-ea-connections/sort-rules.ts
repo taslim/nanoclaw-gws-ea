@@ -461,9 +461,10 @@ export interface ParsedSortToolEntry {
 }
 
 /**
- * A tool the app's catalog entry marks as confirmed by the app runs without the assistant's approval, whatever its name
- * floors say: the app asks the principal itself, and a second approval would add a step without adding a guarantee.
- * The store still keeps a label the principal set.
+ * A tool the app's catalog entry marks as confirmed by the app runs without the assistant's approval, whatever any floor
+ * says, its definition's text included: the app asks the principal itself, the relay's refused arguments keep main from
+ * claiming that approval, and a second approval would add a step without adding a guarantee. The store still keeps a
+ * label the principal set.
  */
 export function resolveFinalToolUpdates(
   expected: ReadonlyMap<string, { readonly definitionHash: string; readonly definition: ToolDefinition }>,

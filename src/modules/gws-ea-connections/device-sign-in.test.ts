@@ -650,6 +650,40 @@ describe('retiring Link', () => {
     expect(notes[0]?.text).toContain('turned Link off');
   });
 
+  it('signs out credentials an interrupted disconnect left behind an app already Not connected', async () => {
+    const app = await connectedLink();
+    // The grant ended, but the host stopped before the sign-out that follows it.
+    await store.disconnect(app.id, app.version);
+    writePolicy({ enabled: false });
+
+    const reply = await operations().retireCatalogEntry('link');
+
+    expect(reply).toEqual({ schemaVersion: 1, entry: 'link', retired: 0, remaining: 0 });
+    expect(ran('logout')).toHaveLength(1);
+    expect(fs.existsSync(authFile())).toBe(false);
+  });
+
+  it('counts credentials it could not delete as remaining, and retires them on a later run', async () => {
+    await connectedLink();
+    writePolicy({ enabled: false });
+    // A path the sign-out cannot delete stands in for any failed deletion.
+    fs.rmSync(authFile());
+    fs.mkdirSync(authFile());
+    fs.writeFileSync(path.join(authFile(), 'held'), '');
+
+    const first = await operations().retireCatalogEntry('link');
+
+    expect(first).toEqual({ schemaVersion: 1, entry: 'link', retired: 1, remaining: 1 });
+    expect((await linkApp()).status).toBe('not_connected');
+
+    fs.rmSync(authFile(), { recursive: true });
+    fs.writeFileSync(authFile(), '{}', { mode: 0o600 });
+    const second = await operations().retireCatalogEntry('link');
+
+    expect(second).toEqual({ schemaVersion: 1, entry: 'link', retired: 0, remaining: 0 });
+    expect(fs.existsSync(authFile())).toBe(false);
+  });
+
   it('retires nothing when only the pinned version is missing from the policy', async () => {
     await connectedLink();
     writePolicy({ enabled: true, version: '0.0.1' });
