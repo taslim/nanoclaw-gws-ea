@@ -32,6 +32,7 @@ import { createClientDocumentHandler } from './client-document.js';
 import { CATALOG_POLICY_FILE_ENV } from './config.js';
 import {
   clientDocumentsWebMount,
+  connectionsAppPage,
   connectionsAttention,
   connectionsLinkFacts,
   connectionsSummary,
@@ -422,7 +423,7 @@ function callback(host: string, query: URLSearchParams, identity = PRINCIPAL): P
 }
 
 function toolsReturn(app: Pick<ConnectionApp, 'id'>): string {
-  return `/connections/app/${app.id}/tools?outcome=connected`;
+  return `/connections/app/${app.id}?outcome=connected`;
 }
 
 /** Ledgerly added from the page and signed in, as F1 runs it. */
@@ -456,12 +457,12 @@ describe('adding and connecting an OAuth app that needs a client', () => {
     expect(added.headers['x-page-saved']).toBe('true');
     const stored = await onlyApp();
     expect(stored).toMatchObject({ status: 'not_connected', auth: 'oauth', hasClient: false });
-    expect(added.headers['x-page-location']).toBe(`/connections/app/${stored.id}/connect`);
-    for (const body of [added.body, (await request(`/connections/app/${stored.id}/connect`)).body]) {
+    expect(added.headers['x-page-location']).toBe(`/connections/app/${stored.id}`);
+    for (const body of [added.body, (await request(`/connections/app/${stored.id}`)).body]) {
       expect(body).toContain(LEDGERLY_REDIRECT);
       expect(body).toContain('name="clientId"');
       expect(body).toContain('name="clientSecret"');
-      expect(body).toContain('Your operator hasn’t reviewed app.ledgerly.example.test');
+      expect(body).toContain('Only connect apps you trust.');
       expect(body).toContain('data-copy-from="redirect-uri"');
     }
 
@@ -486,7 +487,7 @@ describe('adding and connecting an OAuth app that needs a client', () => {
     expect(signInRow(connected.id)).toBeUndefined();
 
     const list = await request('/connections?outcome=connected');
-    expect(list.body).toContain('App connected. Ready from your next message.');
+    expect(list.body).toContain('Connected. Juno can use it from your next message.');
     expect(list.body).toContain('Connected');
     assertNoSentinels();
   });
@@ -512,7 +513,7 @@ describe('adding and connecting an OAuth app that needs a client', () => {
     const added = await post('/connections/add', { url: LEDGER, name: 'Ledger' });
     expect(added.status).toBe(200);
     expect(added.body).not.toContain('name="clientId"');
-    expect(added.body).toContain('>Continue to auth.example.test</button>');
+    expect(added.body).toContain('>Continue to auth.example.test</span>');
     expect(ledger.registrations).toHaveLength(1);
     expect(ledger.registrations[0]).toMatchObject({
       redirect_uris: [`https://${HOST}/connections/callback/mcp.ledger.example.test`],
@@ -576,7 +577,7 @@ describe('sign-in in Chrome', () => {
         );
         const page = await context.newPage();
         page.setDefaultTimeout(5000);
-        await page.goto(`https://${HOST}/connections/app/${added.id}/connect`);
+        await page.goto(`https://${HOST}/connections/app/${added.id}`);
         await page.getByLabel('Client ID').fill(CLIENT_ID);
         await page.getByLabel(/Client secret/u).fill(SENTINEL_SECRET);
         await page.getByRole('button', { name: 'Continue to app.ledgerly.example.test' }).click();
@@ -598,7 +599,7 @@ describe('sign-in in Chrome', () => {
   );
 
   it.skipIf(!chromePath)(
-    'connects a catalog entry from Available: straight to its sign-in, or to its Connect view when it needs details',
+    'connects a catalog entry from Apps: straight to its sign-in, or to its page when it needs details',
     async () => {
       const notion = new FakeMcpApp({
         appUrl: 'https://mcp.notion.com/mcp',
@@ -619,7 +620,7 @@ describe('sign-in in Chrome', () => {
         page.setDefaultTimeout(5000);
         await page.goto(`https://${HOST}/connections`);
         await page.getByRole('button', { name: 'Connect Granola' }).click();
-        await page.waitForURL(`https://${HOST}/connections/app/*/connect`);
+        await page.waitForURL(`https://${HOST}/connections/app/*`);
         expect(await page.getByLabel('Client ID').count()).toBe(1);
 
         await page.goto(`https://${HOST}/connections`);
@@ -660,7 +661,7 @@ describe('client details the server refuses', () => {
     );
     const cleared = await onlyApp();
     expect(cleared).toMatchObject({ status: 'not_connected', hasClient: false });
-    expect((await request(`/connections/app/${cleared.id}/connect`)).body).toContain('name="clientId"');
+    expect((await request(`/connections/app/${cleared.id}`)).body).toContain('name="clientId"');
     expect(gateway.held.size).toBe(0);
 
     const retry = await startSignIn(cleared, { clientId: CLIENT_ID, clientSecret: SENTINEL_SECRET });
@@ -685,7 +686,7 @@ describe('client details the server refuses', () => {
     expect(ledger.registrations).toHaveLength(2);
     const replaced = await onlyApp();
     expect(replaced).toMatchObject({ status: 'not_connected', hasClient: true });
-    expect((await request(`/connections/app/${replaced.id}/connect`)).body).not.toContain('name="clientId"');
+    expect((await request(`/connections/app/${replaced.id}`)).body).not.toContain('name="clientId"');
 
     const again = await startSignIn(replaced);
     expect((await callback('mcp.ledger.example.test', ledger.approve(again).query)).headers.location).toBe(
@@ -698,8 +699,8 @@ describe('client details the server refuses', () => {
     serve(app.handle);
     await post('/connections/add', { url: LEDGERLY, name: '' });
     const added = await onlyApp();
-    expect((await request(`/connections/app/${added.id}/connect`)).body).toContain(
-      '>Continue to app.ledgerly.example.test</button>',
+    expect((await request(`/connections/app/${added.id}`)).body).toContain(
+      '>Continue to app.ledgerly.example.test</span>',
     );
 
     // Between the view and the submit, the app starts naming another authorization server.
@@ -715,7 +716,7 @@ describe('client details the server refuses', () => {
 
     expect(reply.status).toBe(400);
     expect(JSON.parse(reply.body)).toEqual({
-      error: 'This app now signs in differently. Delete it, then add it again.',
+      error: 'This app now signs in differently. Remove it, then add it again.',
     });
     expect(await onlyApp()).toEqual(added);
     expect(signInRow(added.id)).toBeUndefined();
@@ -741,7 +742,7 @@ describe('client details the server refuses', () => {
     expect(returned.headers.location).toBe('/connections?outcome=client_refused');
     const cleared = await onlyApp();
     expect(cleared).toMatchObject({ status: 'not_connected', hasClient: false });
-    expect((await request(`/connections/app/${cleared.id}/connect`)).body).toContain('name="clientId"');
+    expect((await request(`/connections/app/${cleared.id}`)).body).toContain('name="clientId"');
   });
 
   it('lets the principal change client details the server rejected on its own page', async () => {
@@ -752,7 +753,7 @@ describe('client details the server refuses', () => {
     await startSignIn(await onlyApp(), { clientId: 'mistyped-client', clientSecret: SENTINEL_REFUSED });
     const stored = await onlyApp();
     expect(stored).toMatchObject({ hasClient: true, clientEntered: true });
-    const view = (await request(`/connections/app/${stored.id}/connect`)).body;
+    const view = (await request(`/connections/app/${stored.id}`)).body;
     expect(view).toContain('action="/connections/change-client"');
     expect(view).not.toContain('name="clientId"');
 
@@ -762,7 +763,7 @@ describe('client details the server refuses', () => {
 
     const changed = await post('/connections/change-client', { id: stored.id, version: String(stored.version) });
     expect(changed.status).toBe(200);
-    expect(changed.headers['x-page-location']).toBe(`/connections/app/${stored.id}/connect`);
+    expect(changed.headers['x-page-location']).toBe(`/connections/app/${stored.id}`);
     expect(changed.body).toContain('Client details cleared. Enter new ones to sign in.');
     expect(changed.body).toContain('name="clientId"');
     expect(await onlyApp()).toMatchObject({ hasClient: false, clientEntered: false });
@@ -781,9 +782,7 @@ describe('client details the server refuses', () => {
     await post('/connections/add', { url: LEDGER, name: 'Ledger' });
     const stored = await onlyApp();
     expect(stored).toMatchObject({ hasClient: true, clientEntered: false });
-    expect((await request(`/connections/app/${stored.id}/connect`)).body).not.toContain(
-      'action="/connections/change-client"',
-    );
+    expect((await request(`/connections/app/${stored.id}`)).body).not.toContain('action="/connections/change-client"');
 
     const reply = await post('/connections/change-client', { id: stored.id, version: String(stored.version) });
     expect(reply.status).toBe(409);
@@ -793,7 +792,7 @@ describe('client details the server refuses', () => {
 
 describe('apps whose server takes client documents', () => {
   const unavailable = 'Can’t sign in to this app right now. Try again in a few minutes.';
-  const assistantRefused = 'The sign-in service didn’t accept your assistant’s client. Connect again to continue.';
+  const assistantRefused = 'The sign-in service didn’t accept Juno’s client. Connect again to continue.';
 
   /** The server expires a registration's secret, so it refuses that client at the exchange. */
   function expireSecret(app: FakeMcpApp, clientId: string): void {
@@ -814,8 +813,8 @@ describe('apps whose server takes client documents', () => {
     expect(added.status).toBe(200);
     const stored = await onlyApp();
     expect(stored).toMatchObject({ auth: 'oauth', hasClient: true, clientEntered: false });
-    for (const body of [added.body, (await request(`/connections/app/${stored.id}/connect`)).body]) {
-      expect(body).toContain('>Continue to mcp.larder.example.test</button>');
+    for (const body of [added.body, (await request(`/connections/app/${stored.id}`)).body]) {
+      expect(body).toContain('>Continue to mcp.larder.example.test</span>');
       expect(body).not.toContain('name="clientId"');
     }
     expect(registrationRequests()).toEqual([]);
@@ -983,7 +982,7 @@ describe('apps whose server takes client documents', () => {
       });
       const cleared = await onlyApp();
       expect(cleared).toMatchObject({ hasClient: false, clientEntered: false });
-      expect((await request(`/connections/app/${cleared.id}/connect`)).body).toContain('name="clientId"');
+      expect((await request(`/connections/app/${cleared.id}`)).body).toContain('name="clientId"');
     });
   });
 
@@ -1038,7 +1037,7 @@ describe('apps whose server takes client documents', () => {
       );
       const cleared = await onlyApp();
       expect(cleared).toMatchObject({ status: 'not_connected', hasClient: false });
-      expect((await request(`/connections/app/${cleared.id}/connect`)).body).toContain('name="clientId"');
+      expect((await request(`/connections/app/${cleared.id}`)).body).toContain('name="clientId"');
 
       const withoutDetails = await post('/connections/sign-in', { id: cleared.id, version: String(cleared.version) });
       expect(withoutDetails.status).toBe(400);
@@ -1190,7 +1189,7 @@ describe('pasted tokens and servers without sign-in', () => {
     expect(app.status).toBe('not_connected');
     expect(gateway.held.size).toBe(0);
     expect(await store.readGrant(app.id, 1)).toBeUndefined();
-    expect((await request(`/connections/app/${app.id}/connect`)).body).toContain('name="token"');
+    expect((await request(`/connections/app/${app.id}`)).body).toContain('name="token"');
 
     await post('/connections/connect', { id: app.id, version: String(app.version), token: SENTINEL_TOKEN });
     expect((await onlyApp()).status).toBe('connected');
@@ -1219,12 +1218,12 @@ describe('pasted tokens and servers without sign-in', () => {
 describe('sign-in returns', () => {
   it('renders each outcome’s constant message once, and the script strips it from the address', async () => {
     const messages = {
-      connected: 'App connected.',
+      connected: 'Connected. Juno can use it from your next message.',
       cancelled: 'Sign-in cancelled. Nothing changed.',
       expired: 'Sign-in expired. Connect again to start over.',
       failed: 'Sign-in didn’t finish. Try connecting again.',
       client_refused: 'Client details were rejected and cleared. Connect again to enter new ones.',
-      assistant_client_refused: 'The sign-in service didn’t accept your assistant’s client. Connect again to continue.',
+      assistant_client_refused: 'The sign-in service didn’t accept Juno’s client. Connect again to continue.',
     };
     for (const [code, message] of Object.entries(messages)) {
       const reply = await request(`/connections?outcome=${code}`);
@@ -1356,7 +1355,7 @@ describe('managing apps', () => {
 
     const reply = await post('/connections/disconnect', { id: app.id, version: String(app.version) });
     expect(reply.status).toBe(200);
-    expect(reply.body).toContain('App disconnected.');
+    expect(reply.body).toContain(`${app.name} disconnected.`);
     expect(await onlyApp()).toMatchObject({ status: 'not_connected' });
     expect(gateway.held.size).toBe(0);
     expect(await store.readAccessToken(app.id, 1)).toBeUndefined();
@@ -1373,7 +1372,7 @@ describe('managing apps', () => {
 
     const reply = await post('/connections/delete', { id: app.id, version: String(app.version) });
     expect(reply.status).toBe(200);
-    expect(reply.body).toContain('App deleted.');
+    expect(reply.body).toContain(`${app.name} removed.`);
     // Revocation was asked for and refused, and the delete went ahead.
     expect(endpoints.requests.filter((incoming) => incoming.path === '/oauth/revoke')).toHaveLength(1);
     expect(ledgerly.revoked).toEqual([]);
@@ -1394,14 +1393,17 @@ describe('managing apps', () => {
     expect(await store.apps()).toEqual([]);
   });
 
-  it('asks before Delete, which also forgets entered client details, and not before Disconnect', async () => {
+  it('asks before Remove, which also forgets entered client details, and not before Disconnect', async () => {
     serve(recipesServer);
     await post('/connections/add', { url: RECIPES, name: '' });
-    const list = (await request('/connections')).body;
-    expect(list).toContain(
-      'action="/connections/delete" data-send data-confirm-title="Delete Recipes?" data-confirm-action="Delete" data-confirm-message="Your assistant will lose access, and saved sign-in and client details will be removed. You can add it again anytime."',
+    const app = await onlyApp();
+    await post('/connections/connect', { id: app.id, version: String(app.version) });
+    const page = (await request(`/connections/app/${app.id}`)).body;
+    expect(page).toContain(
+      'action="/connections/delete" data-send data-confirm-title="Remove Recipes?" data-confirm-action="Remove" data-confirm-message="Juno will lose access, and its saved sign-in and client details will be deleted. You can add it again anytime."',
     );
-    expect(list).not.toMatch(/action="\/connections\/disconnect" data-send data-confirm/u);
+    expect(page).toContain('action="/connections/disconnect" data-send>');
+    expect(page).not.toMatch(/action="\/connections\/disconnect" data-send data-confirm/u);
   });
 
   it('renames the label only: the server key and main’s entry stay', async () => {
@@ -1451,7 +1453,7 @@ describe('the add dialog', () => {
     ],
     ['not https', 'http://notes.example.test/mcp', 'The address needs to start with https://.'],
     ['an unparseable address', 'notes', 'Enter the app’s full server address'],
-    ['one of the assistant’s own services', 'https://api.anthropic.com/mcp', 'That address belongs to your assistant'],
+    ['one of the assistant’s own services', 'https://api.anthropic.com/mcp', 'That address belongs to Juno'],
     ['an operator server’s host', 'https://tasks.example.test/other', 'already uses this address'],
     ['a server that does not answer', 'https://down.example.test/mcp', 'The app didn’t respond.'],
     ['a server whose sign-in is unusable', 'https://recipes.example.test/mcp', 'sign-in method isn’t supported'],
@@ -1499,6 +1501,26 @@ function listSection(body: string, title: string): string {
   return match?.[1] ?? '';
 }
 
+/** The tool row's markup, from its opening tag to the next row or group. */
+function toolRow(body: string, tool: string): string {
+  const start = body.indexOf(`data-tool-row="${tool}"`);
+  if (start < 0) return '';
+  const end = body.indexOf('</li>', start);
+  return body.slice(start, end);
+}
+
+/** The label of the option drawn as chosen in the tool's row, if any. */
+function chosenOption(body: string, tool: string): string | undefined {
+  return /role="radio"[^>]*aria-checked="true"[^>]*>([^<]*)<\/button>/u.exec(toolRow(body, tool))?.[1];
+}
+
+/** Which group of what the assistant can do holds the tool: ask, just or app. */
+function toolGroupOf(body: string, tool: string): string | undefined {
+  const at = body.indexOf(`data-tool-row="${tool}"`);
+  const groups = [...body.slice(0, at).matchAll(/data-tool-group="([a-z]+)"/gu)];
+  return groups.at(-1)?.[1];
+}
+
 function sectionTitles(body: string): string[] {
   return [...body.matchAll(/<h2 class="section-title" id="[^"]+">([^<]*)<\/h2>/gu)].map((match) => match[1]);
 }
@@ -1522,20 +1544,25 @@ describe('the catalog on the page', () => {
   ] as const;
   const NOTION = 'https://mcp.notion.com/mcp';
 
-  it('lists the reviewed apps under Available with no apps and no operator setup, then adding your own', async () => {
+  it('lists the reviewed apps under Apps with no apps and no operator setup, then adding a custom one', async () => {
     const reply = await request('/connections');
     expect(reply.status).toBe(200);
     expect(reply.body).not.toContain('No apps yet');
-    expect(sectionTitles(reply.body)).toEqual(['Available', 'Add your own']);
-    const available = listSection(reply.body, 'Available');
+    expect(sectionTitles(reply.body)).toEqual(['Apps']);
+    const available = listSection(reply.body, 'Apps');
     for (const [name, id] of remoteEntries) {
-      expect(available).toContain(`<span class="row-title">${name}</span>`);
+      expect(available).toContain(`<span class="more-name">${name}</span>`);
       expect(available).toContain(`<input type="hidden" name="entry" value="${id}">`);
+      expect(available).toContain(`href="/connections/app/${id}"`);
     }
-    expect(available).toContain('Transcripts and edits need a paid Granola plan.');
     expect(available).not.toContain('value="link"');
     expect(available).not.toContain('value="shop"');
-    expect(listSection(reply.body, 'Add your own')).toContain('href="/connections/new"');
+    expect(available).toContain('href="/connections/new"');
+    const granola = await request('/connections/app/granola');
+    expect(granola.status).toBe(200);
+    expect(granola.body).toContain('Transcripts and edits need a paid Granola plan.');
+    expect(granola.body).toContain('<input type="hidden" name="entry" value="granola">');
+    expect((await request('/connections/app/link')).status).toBe(404);
   });
 
   it('shows Link with what its account needs, and Shop, once the operator enables them', async () => {
@@ -1549,15 +1576,15 @@ describe('the catalog on the page', () => {
       },
       shop: { clientId: 'juno-shop-client' },
     });
-    const available = listSection((await request('/connections')).body, 'Available');
+    const available = listSection((await request('/connections')).body, 'Apps');
     expect(available).toContain('value="link"');
-    expect(available).toContain(
+    expect(available).toContain('value="shop"');
+    expect((await request('/connections/app/link')).body).toContain(
       'Payments work only for US and Canadian Link accounts, and financial insights only for US accounts.',
     );
-    expect(available).toContain('value="shop"');
   });
 
-  it.each(remoteEntries)('connects %s in one action, then lists it under Connected', async (name, id, url) => {
+  it.each(remoteEntries)('connects %s in one action, then lists it under Your apps', async (name, id, url) => {
     const server = catalogServer(url);
     serve(server.handle);
 
@@ -1572,19 +1599,19 @@ describe('the catalog on the page', () => {
     expect(returned.headers.location).toBe(toolsReturn(app));
     expect((await onlyApp()).status).toBe('connected');
     const list = (await request('/connections')).body;
-    expect(listSection(list, 'Connected')).toContain(`<span class="row-title">${name}</span>`);
-    expect(listSection(list, 'Available')).not.toContain(`value="${id}"`);
+    expect(listSection(list, 'Your apps')).toContain(`<span class="row-title">${name}</span>`);
+    expect(listSection(list, 'More apps')).not.toContain(`value="${id}"`);
   });
 
-  it('keeps an abandoned sign-in’s entry under Available, and connecting again reuses its app', async () => {
+  it('keeps an abandoned sign-in’s entry under Apps, and connecting again reuses its app', async () => {
     const notion = catalogServer(NOTION);
     serve(notion.handle);
     expect((await catalogConnect('notion')).status).toBe(200);
     const abandoned = await onlyApp();
 
     const list = (await request('/connections')).body;
-    expect(sectionTitles(list)).toEqual(['Available', 'Add your own']);
-    expect(listSection(list, 'Available')).toContain('value="notion"');
+    expect(sectionTitles(list)).toEqual(['Apps']);
+    expect(listSection(list, 'Apps')).toContain('value="notion"');
 
     const again = await catalogConnect('notion');
     expect(again.status).toBe(200);
@@ -1594,23 +1621,28 @@ describe('the catalog on the page', () => {
     expect((await onlyApp()).status).toBe('connected');
   });
 
-  it('keeps Rename and Delete beside Connect for an Available entry with a stored app, and only Connect otherwise', async () => {
+  it('opens an entry with a stored app at the app’s own page, with Rename and Remove there, and any other at its entry', async () => {
     serve(catalogServer(NOTION).handle);
     expect((await catalogConnect('notion')).status).toBe(200);
     const abandoned = await onlyApp();
 
-    const rows = listSection((await request('/connections')).body, 'Available')
+    const cards = listSection((await request('/connections')).body, 'Apps')
       .split('<li ')
-      .filter((row) => row.includes('name="entry"'));
-    const notionRow = rows.find((row) => row.includes('value="notion"')) ?? '';
-    expect(notionRow).toContain('aria-label="Connect Notion"');
-    expect(notionRow).toContain(`href="/connections/app/${abandoned.id}/rename"`);
-    expect(notionRow).toContain('action="/connections/delete"');
-    expect(notionRow).toContain(`value="${abandoned.id}"`);
-    for (const row of rows.filter((candidate) => !candidate.includes('value="notion"'))) {
-      expect(row).not.toContain('data-menu-button');
-      expect(row).not.toContain('/rename');
+      .filter((card) => card.includes('name="entry"'));
+    const notionCard = cards.find((card) => card.includes('value="notion"')) ?? '';
+    expect(notionCard).toContain('aria-label="Connect Notion"');
+    expect(notionCard).toContain(`href="/connections/app/${abandoned.id}"`);
+    for (const card of cards.filter((candidate) => !candidate.includes('value="notion"'))) {
+      expect(card).not.toContain('data-menu-button');
+      expect(card).toMatch(/href="\/connections\/app\/[a-z]+"/u);
     }
+    const page = (await request(`/connections/app/${abandoned.id}`)).body;
+    expect(page).toContain(`href="/connections/app/${abandoned.id}/rename"`);
+    expect(page).toContain('action="/connections/delete"');
+    expect(page).toContain(`value="${abandoned.id}"`);
+    expect(page).not.toContain('action="/connections/disconnect"');
+    const byEntry = await request('/connections/app/notion');
+    expect(byEntry.headers['x-page-location']).toBe(`/connections/app/${abandoned.id}`);
   });
 
   it('stores nothing and shows the probe’s message when the entry’s server does not answer', async () => {
@@ -1621,21 +1653,21 @@ describe('the catalog on the page', () => {
     expect(await store.apps()).toEqual([]);
   });
 
-  it('opens the Connect view, marked reviewed, when the entry’s server needs client details', async () => {
+  it('opens the app’s page, without the custom-app warning, when the entry’s server needs client details', async () => {
     serve(catalogServer('https://mcp.granola.ai/mcp', { registration: false }).handle);
     const reply = await catalogConnect('granola');
     expect(reply.status).toBe(200);
     const app = await onlyApp();
-    expect(JSON.parse(reply.body)).toEqual({ location: `/connections/app/${app.id}/connect` });
+    expect(JSON.parse(reply.body)).toEqual({ location: `/connections/app/${app.id}` });
 
-    const view = await request(`/connections/app/${app.id}/connect`);
+    const view = await request(`/connections/app/${app.id}`);
     expect(view.status).toBe(200);
     expect(view.body).toContain('name="clientId"');
-    expect(view.body).toContain('Reviewed for GWS-EA.');
-    expect(view.body).not.toContain('hasn’t reviewed');
+    expect(view.body).toContain('Looking up notes and transcripts of meetings Granola recorded');
+    expect(view.body).not.toContain('Only connect apps you trust.');
   });
 
-  it('lists an app added earlier by address on an entry’s host under Connected, and not again under Available', async () => {
+  it('lists an app added earlier by address on an entry’s host under Your apps, and not again under More apps', async () => {
     const notion = catalogServer(NOTION);
     serve(notion.handle);
     expect((await post('/connections/add', { url: NOTION, name: 'Team wiki' })).status).toBe(200);
@@ -1643,8 +1675,8 @@ describe('the catalog on the page', () => {
     await callback('mcp.notion.com', notion.approve(await startSignIn(added)).query);
 
     const list = (await request('/connections')).body;
-    expect(listSection(list, 'Connected')).toContain('<span class="row-title">Team wiki</span>');
-    expect(listSection(list, 'Available')).not.toContain('value="notion"');
+    expect(listSection(list, 'Your apps')).toContain('<span class="row-title">Team wiki</span>');
+    expect(list).not.toContain('value="notion"');
   });
 
   it('shows a tool Link confirms in its own app as asking in Link, until the principal chooses Ask first', async () => {
@@ -1675,24 +1707,24 @@ describe('the catalog on the page', () => {
         reason: 'Read-only list',
       },
     ]);
-    const switchState = (body: string, tool: string): string | undefined =>
-      new RegExp(`data-switch-name="${tool}"><span class="switch-state">([^<]*)</span>`, 'u').exec(body)?.[1];
-
-    const view = (await request(`/connections/app/${app.id}/tools`)).body;
-    expect(switchState(view, 'spend-request_create')).toBe('Asks in Link');
-    expect(switchState(view, 'spend-request_list')).toBe('Auto');
+    const view = (await request(`/connections/app/${app.id}`)).body;
+    expect(chosenOption(view, 'spend-request_create')).toBe('In Link');
+    expect(toolGroupOf(view, 'spend-request_create')).toBe('app');
+    expect(view).toContain('>Link asks you</h3>');
+    expect(chosenOption(view, 'spend-request_list')).toBe('Just do it');
+    expect(toolGroupOf(view, 'spend-request_list')).toBe('just');
     const status = JSON.parse((await request(`/connections/app/${app.id}/tools-status`)).body) as {
-      tools: { name: string; autoText: string }[];
+      tools: { name: string; displayName: string }[];
     };
-    expect(status.tools.map(({ name, autoText }) => ({ name, autoText }))).toEqual([
-      { name: 'spend-request_create', autoText: 'Asks in Link' },
-      { name: 'spend-request_list', autoText: 'Auto' },
+    expect(status.tools.map(({ name, displayName }) => ({ name, displayName }))).toEqual([
+      { name: 'spend-request_create', displayName: 'Request a payment' },
+      { name: 'spend-request_list', displayName: 'See your payment requests' },
     ]);
 
     await store.setToolLabel(app.id, 'spend-request_create', 'ask_first', 'principal');
-    expect(switchState((await request(`/connections/app/${app.id}/tools`)).body, 'spend-request_create')).toBe(
-      'Ask first',
-    );
+    const changed = (await request(`/connections/app/${app.id}`)).body;
+    expect(chosenOption(changed, 'spend-request_create')).toBe('Ask first');
+    expect(toolGroupOf(changed, 'spend-request_create')).toBe('app');
   });
 
   describe('main’s facts', () => {
@@ -1708,6 +1740,18 @@ describe('the catalog on the page', () => {
         },
       });
     };
+
+    it("links main to an app's own page by its name: the principal's app, else a catalog app offered to connect", async () => {
+      const created = await store.create({ name: 'Notion', url: NOTION, auth: 'none', catalogId: 'notion' });
+      await store.connect(created.id, created.version, { kind: 'none' });
+      const page = (name: string): ReturnType<typeof connectionsAppPage> =>
+        connectionsAppPage(name, () => operations().listing());
+      expect(await page('notion')).toEqual({ path: `/connections/app/${created.id}` });
+      expect(await page('Granola')).toEqual({ path: '/connections/app/granola' });
+      const missing = await page('Bistro');
+      expect('names' in missing && missing.names).toEqual(expect.arrayContaining(['Notion', 'Granola']));
+      expect('names' in missing && missing.names.filter((name) => name === 'Notion')).toHaveLength(1);
+    });
 
     it('lists the apps main can offer, with what each needs and how it signs in, beside the connected ones', async () => {
       await enableLink();
@@ -1888,8 +1932,8 @@ describe('the catalog on the page', () => {
       });
       const app = await onlyApp();
       expect(app).toMatchObject({ name: 'Shop', catalogId: 'shop', url: SHOP, status: 'not_connected' });
-      const view = (await request(`/connections/app/${app.id}/connect`)).body;
-      expect(view).toContain('>Continue to accounts.shop.app</button>');
+      const view = (await request(`/connections/app/${app.id}`)).body;
+      expect(view).toContain('>Connect</span>');
       expect(view).not.toContain('name="clientId"');
       expect(view).not.toContain('Change client details');
 
@@ -1899,7 +1943,7 @@ describe('the catalog on the page', () => {
       expect(tokenRequests().map((incoming) => incoming.headers.authorization)).toEqual([
         `Basic ${Buffer.from(`${SHOP_CLIENT}:${SENTINEL_SECRET}`).toString('base64')}`,
       ]);
-      expect(listSection((await request('/connections')).body, 'Connected')).toContain(
+      expect(listSection((await request('/connections')).body, 'Your apps')).toContain(
         '<span class="row-title">Shop</span>',
       );
 
@@ -1983,16 +2027,16 @@ describe('the catalog on the page', () => {
 });
 
 describe('page states', () => {
-  it('lists operator servers by host only under Connected, labelled as your operator’s, offering only Disconnect', async () => {
+  it('lists operator servers by host only under Set up by your operator, offering only Disconnect', async () => {
     await updateContainerConfigJson(MAIN, 'mcp_servers', {
       ledgerly: { type: 'http', url: `https://app.ledgerly.example.test/mcp?key=${SENTINEL_QUERY}` },
       calendar: { command: 'calendar-mcp' },
     });
     const reply = await request('/connections');
-    const connected = listSection(reply.body, 'Connected');
-    expect(connected).toContain('app.ledgerly.example.test');
-    expect(connected).toContain('Added by your operator');
-    expect(reply.body).not.toContain('<h2 class="section-title" id="operator-heading">');
+    const operator = listSection(reply.body, 'Set up by your operator');
+    expect(operator).toContain('<span class="row-title">Ledgerly</span>');
+    expect(operator).toContain('<span class="row-sub">app.ledgerly.example.test</span>');
+    expect(sectionTitles(reply.body)).toEqual(['Set up by your operator', 'More apps']);
     expect(reply.body).not.toContain('calendar');
     expect(reply.body.match(/<(?:a|button)[^>]*role="menuitem"[^>]*>([^<]*)</gu)).toEqual([
       '<button type="submit" role="menuitem" tabindex="-1" data-pending-label="Disconnecting…" data-danger>Disconnect<',
@@ -2014,8 +2058,9 @@ describe('page states', () => {
     expect(list.body).not.toContain('href="/connections/new"');
     expect(list.body).not.toContain('/connect"');
     expect(list.body).not.toContain('/connections/catalog-connect');
-    expect(list.body).toContain('Delete');
-    expect((await request(`/connections/app/${app.id}/connect`)).body).not.toContain('action="/connections/connect"');
+    const page = (await request(`/connections/app/${app.id}`)).body;
+    expect(page).toContain('action="/connections/delete"');
+    expect(page).not.toContain('action="/connections/connect"');
     expect((await request('/connections/new')).body).not.toContain('action="/connections/add"');
   });
 
@@ -2039,7 +2084,7 @@ describe('page states', () => {
 describe('operator servers', () => {
   const ledgerlyEntry = { type: 'http', url: LEDGERLY };
   const confirmation =
-    'data-confirm-title="Disconnect ledgerly?" data-confirm-action="Disconnect" data-confirm-message="Your assistant will stop using it and saved access to app.ledgerly.example.test will be removed. Your operator can add it back."';
+    'data-confirm-title="Disconnect Ledgerly?" data-confirm-action="Disconnect" data-confirm-message="Juno will stop using it and saved access to app.ledgerly.example.test will be removed. Your operator can add it back."';
   const disconnectLedgerly = () =>
     post('/connections/disconnect-operator', { key: 'ledgerly', host: 'app.ledgerly.example.test' });
 
@@ -2054,8 +2099,8 @@ describe('operator servers', () => {
 
     const reply = await disconnectLedgerly();
     expect(reply.status).toBe(200);
-    expect(reply.body).toContain('App disconnected.');
-    expect(reply.body).not.toContain('Added by your operator');
+    expect(reply.body).toContain('Ledgerly disconnected.');
+    expect(reply.body).not.toContain('Set up by your operator');
     expect(await mainServers()).toEqual({});
     expect([...gateway.held.keys()]).toEqual(['ledger-bearer']);
     expect(await store.pendingRestart()).toBeDefined();
@@ -2072,15 +2117,15 @@ describe('operator servers', () => {
     expect(failed.status).toBe(200);
     expect(failed.body).toContain('data-error="true"');
     expect(failed.body).toContain('so it’s still connected. Try again.');
-    expect(failed.body).toContain('Added by your operator');
-    expect(failed.body).toMatch(/action="\/connections\/disconnect-operator" data-send>.*>Try again<\/button>/u);
+    expect(failed.body).toContain('Set up by your operator');
+    expect(failed.body).toMatch(/action="\/connections\/disconnect-operator" data-send>.*>Try again<\/span>/u);
     expect(failed.body).not.toContain('ledgerly-workspace');
     expect(await mainServers()).toEqual({ ledgerly: ledgerlyEntry });
     expect([...gateway.held.keys()]).toEqual(['ledgerly-workspace']);
 
     gateway.failingIds.clear();
     const retried = await disconnectLedgerly();
-    expect(retried.body).toContain('App disconnected.');
+    expect(retried.body).toContain('Ledgerly disconnected.');
     expect(await mainServers()).toEqual({});
     expect(gateway.held.size).toBe(0);
   });
@@ -2096,7 +2141,7 @@ describe('operator servers', () => {
 
     const failed = await disconnectLedgerly();
     expect(failed.body).toContain('so it’s still connected. Try again.');
-    expect(failed.body).not.toContain('>Try again</button>');
+    expect(failed.body).not.toContain('>Try again</span>');
     expect(failed.body).toContain('saved access to mcp.ledger.example.test will be removed.');
   });
 
@@ -2270,14 +2315,14 @@ describe('home summary, attention and link facts', () => {
       {
         title: 'Notes',
         detail: 'Needs reconnecting',
-        href: `/connections/app/${notes.id}/connect`,
+        href: `/connections/app/${notes.id}`,
         action: 'Reconnect',
         app: { name: 'Notes' },
       },
       {
         title: 'Recipes',
         detail: 'Needs review',
-        href: `/connections/app/${recipes.id}/tools`,
+        href: `/connections/app/${recipes.id}`,
         action: 'Review',
         app: { name: 'Recipes' },
       },
@@ -2364,7 +2409,7 @@ describe('tool approvals review and held-call details', () => {
     let app = await onlyApp();
     const connectReply = await post('/connections/connect', { id: app.id, version: String(app.version) });
     expect(connectReply.status).toBe(200);
-    expect(connectReply.headers['x-page-location']).toBe(`/connections/app/${app.id}/tools`);
+    expect(connectReply.headers['x-page-location']).toBe(`/connections/app/${app.id}`);
     expect(connectReply.body).toContain('<h1>Recipes</h1>');
     expect(connectReply.body).toContain('data-tools-polling="true"');
 
@@ -2414,9 +2459,11 @@ describe('tool approvals review and held-call details', () => {
       },
     ]);
 
+    // While its actions are being checked the app asks nothing of the principal yet.
     const listBefore = await request('/connections');
-    expect(listBefore.body.split('<script')[0]).toContain('>Checking…</span>');
-    expect(listBefore.body).toContain(`/connections/app/${app.id}/tools`);
+    expect(listBefore.body).toContain(`data-app-row="${app.id}"`);
+    expect(listBefore.body).toContain(`href="/connections/app/${app.id}"`);
+    expect(listBefore.body).not.toContain('Needs review');
     const factsBefore = await connectionsLinkFacts(() => operations().listing());
     expect(factsBefore.apps[0]?.needsReview).toBe(true);
     expect(factsBefore.apps[0]?.tools).toEqual([
@@ -2425,14 +2472,17 @@ describe('tool approvals review and held-call details', () => {
       { name: 'sync_pantry', label: 'unsorted', reason: null },
     ]);
 
-    const reviewWhileUnsorted = await request(`/connections/app/${app.id}/tools?outcome=connected`);
+    const reviewWhileUnsorted = await request(`/connections/app/${app.id}?outcome=connected`);
     expect(reviewWhileUnsorted.status).toBe(200);
     expect(reviewWhileUnsorted.body).toContain('<h1>Recipes</h1>');
     expect(reviewWhileUnsorted.body).toContain('Search recipes by keyword');
     expect(reviewWhileUnsorted.body).toContain('Place a paid grocery order');
-    expect(reviewWhileUnsorted.body.split('<script')[0]).toContain(
-      '<span class="badge badge-checking">Checking…</span>',
+    expect(reviewWhileUnsorted.body).toContain('Connected. Juno can use it from your next message.');
+    expect(toolRow(reviewWhileUnsorted.body, 'sync_pantry')).toContain(
+      '<span class="tool-desc" data-tool-desc>Checking…</span>',
     );
+    expect(chosenOption(reviewWhileUnsorted.body, 'sync_pantry')).toBeUndefined();
+    expect(chosenOption(reviewWhileUnsorted.body, 'order_groceries')).toBe('Ask first');
     expect(reviewWhileUnsorted.body).toContain('data-tools-polling="true"');
     expect(reviewWhileUnsorted.body).toContain('data-review-form hidden');
     expect(
@@ -2515,10 +2565,11 @@ describe('tool approvals review and held-call details', () => {
     const listReady = await request('/connections');
     expect(listReady.body).toContain('Needs review');
 
-    const reviewReady = await request(`/connections/app/${app.id}/tools`);
+    const reviewReady = await request(`/connections/app/${app.id}`);
     expect(reviewReady.status).toBe(200);
     expect(reviewReady.body).toContain('data-tools-polling="false"');
-    expect(reviewReady.body).toContain('>Confirm</button>');
+    expect(reviewReady.body).toContain('Check what Juno can do in Recipes');
+    expect(reviewReady.body).toContain('>Looks right</span>');
     expect(reviewReady.body).not.toContain('data-review-form hidden');
 
     const staleReview = await post('/connections/review-tools', {
@@ -2554,8 +2605,9 @@ describe('tool approvals review and held-call details', () => {
       labelsHash: freshLabelsHash,
     });
     expect(confirmed.status).toBe(200);
-    expect(confirmed.headers['x-page-location']).toBe('/connections');
-    expect(confirmed.body.split('<script')[0]).not.toContain('Needs review');
+    expect(confirmed.headers['x-page-location']).toBe(`/connections/app/${app.id}`);
+    expect(confirmed.body).toContain('data-review-form hidden');
+    expect((await request('/connections')).body).not.toContain('Needs review');
     expect((await connectionsLinkFacts(() => operations().listing())).apps[0]?.needsReview).toBe(false);
 
     await store.pinTools(app.id, {
@@ -2573,26 +2625,29 @@ describe('tool approvals review and held-call details', () => {
         },
       ],
     });
-    const listAfterChange = await request('/connections');
-    expect(listAfterChange.body.split('<script')[0]).toContain('>Checking…</span>');
+    expect((await request(`/connections/app/${app.id}`)).body).toContain('data-tools-polling="true"');
     expect((await connectionsLinkFacts(() => operations().listing())).apps[0]?.needsReview).toBe(true);
 
-    // A pinned app that needs reconnecting routes its primary row link to /connect (for mobile) while keeping Tool approvals in the menu.
+    // A pinned app that needs reconnecting asks for it under Needs you and keeps what it can do on its page.
     const grant = await store.currentGrant(app.id);
     await store.markRefused(app.id, grant?.generation ?? 0);
     const listReconnect = await request('/connections');
-    expect(listReconnect.body).toContain(`class="app-link" href="/connections/app/${app.id}/connect"`);
-    expect(listReconnect.body).toContain(`role="menuitem" tabindex="-1" href="/connections/app/${app.id}/tools"`);
+    expect(listSection(listReconnect.body, 'Needs you')).toContain(`data-need-app="${app.id}"`);
+    expect(listSection(listReconnect.body, 'Your apps')).toContain('aria-label="Reconnect Recipes"');
+    const reconnectPage = (await request(`/connections/app/${app.id}`)).body;
+    expect(reconnectPage).toContain('Juno can’t use Recipes until you reconnect it');
+    expect(reconnectPage).toContain('data-tool-row="search_recipes"');
 
-    // A disconnected unpinned app on /tools does not spin in Checking… or poll forever; it offers Connect.
+    // A disconnected unpinned app does not spin in Checking… or poll forever; it offers Connect.
     serve(notesServer);
     await post('/connections/add', { url: NOTES, name: 'Notes' });
     const notesApp = (await store.apps()).find((a) => a.name === 'Notes')!;
-    const disconnectedTools = await request(`/connections/app/${notesApp.id}/tools`);
+    const disconnectedTools = await request(`/connections/app/${notesApp.id}`);
     expect(disconnectedTools.status).toBe(200);
-    expect(disconnectedTools.body).toContain('data-tools-polling="false"');
-    expect(disconnectedTools.body.split('<script')[0]).not.toContain('Checking…');
-    expect(disconnectedTools.body).toContain(`/connections/app/${notesApp.id}/connect`);
+    expect(disconnectedTools.body).not.toContain('data-tools-polling');
+    expect(disconnectedTools.body).toContain('action="/connections/connect"');
+    expect(disconnectedTools.body).not.toContain('data-tool-desc>Checking…');
+    expect(disconnectedTools.body).toContain(`/connections/app/${notesApp.id}`);
     const disconnectedStatus = await request(`/connections/app/${notesApp.id}/tools-status`);
     expect(JSON.parse(disconnectedStatus.body)).toMatchObject({
       status: 'not_connected',
@@ -2624,7 +2679,7 @@ describe('tool approvals review and held-call details', () => {
         toolName: 'prepare_checkout',
         text: 'Prepared checkout chk_999: 1x Grain Bowl, total $18.50.',
       },
-      expiresAt: '2026-11-24T12:00:00.000Z',
+      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
     };
     await createPendingApproval({
       approval_id: approvalId,
@@ -2802,7 +2857,8 @@ describe('tool approvals review and held-call details', () => {
       // Connections list surfaces pending unexpired approvals at top and omits expired ones.
       const list = await request('/connections');
       expect(list.status).toBe(200);
-      expect(list.body).toContain('Waiting for approval');
+      expect(sectionTitles(list.body)[0]).toBe('Needs you');
+      expect(listSection(list.body, 'Needs you')).toContain('<span class="need-title">Confirm checkout</span>');
       expect(list.body).toContain('/connections/held/held-live-approve');
       expect(list.body).toContain('Place lunch order');
       expect(list.body).toContain('/connections/held/held-live-decline');
@@ -2812,14 +2868,14 @@ describe('tool approvals review and held-call details', () => {
       const detail = await request('/connections/held/held-live-approve');
       expect(detail.status).toBe(200);
       expect(detail.body).toContain('action="/connections/held-decision"');
-      expect(detail.body).toContain('>Approve</button>');
-      expect(detail.body).toContain('>Decline</button>');
+      expect(detail.body).toContain('>Approve</span>');
+      expect(detail.body).toContain('>Decline</span>');
       expect(detail.body).not.toContain('Reply 👍 or 👎 in chat');
 
       // Expired detail page renders Expired state without Approve/Decline buttons.
       const expiredDetail = await request('/connections/held/held-already-expired');
       expect(expiredDetail.status).toBe(200);
-      expect(expiredDetail.body).toContain('Expired');
+      expect(expiredDetail.body).toContain('This request expired. Nothing was sent.');
       expect(expiredDetail.body).not.toContain('action="/connections/held-decision"');
 
       // Non-principal reader and cross-site POST are refused with empty 404.
@@ -2857,7 +2913,7 @@ describe('tool approvals review and held-call details', () => {
       expect(approved.status).toBe(200);
       expect(approved.headers['x-page-saved']).toBe('true');
       expect(approved.headers['x-page-location']).toBe('/connections?outcome=approved');
-      expect(approved.body).toContain('Approved. Your assistant has the result.');
+      expect(approved.body).toContain('Approved. Juno has the result.');
       expect(approved.body).not.toContain('Place lunch order');
       expect(approved.body).toContain('Place extra drink order');
       expect(executedCalls).toEqual(['confirm_checkout:{"checkout_id":"chk_held-live-approve"}']);
@@ -2865,7 +2921,7 @@ describe('tool approvals review and held-call details', () => {
       expect(writtenNotes.some((note) => note.includes('Order placed #8841'))).toBe(true);
       const reloadedApproved = await request('/connections?outcome=approved');
       expect(reloadedApproved.status).toBe(200);
-      expect(reloadedApproved.body).toContain('Approved. Your assistant has the result.');
+      expect(reloadedApproved.body).toContain('Approved. Juno has the result.');
 
       // Re-submitting the already-answered request does not re-execute and navigates cleanly to /connections.
       const replay = await post('/connections/held-decision', {
@@ -2887,7 +2943,7 @@ describe('tool approvals review and held-call details', () => {
       expect(declined.headers['x-page-saved']).toBe('true');
       expect(declined.headers['x-page-location']).toBe('/connections?outcome=declined');
       expect(declined.body).toContain('Declined. Nothing was sent.');
-      expect(declined.body).not.toContain('Waiting for approval');
+      expect(declined.body).not.toContain('Needs you');
       expect(executedCalls).toHaveLength(1);
       expect(editedCards.some((entry) => entry.includes('Rejected'))).toBe(true);
       const reloadedDeclined = await request('/connections?outcome=declined');
@@ -2897,7 +2953,7 @@ describe('tool approvals review and held-call details', () => {
       // Reloading /connections succeeds cleanly with no pending approvals left.
       const listAfter = await request('/connections');
       expect(listAfter.status).toBe(200);
-      expect(listAfter.body).not.toContain('Waiting for approval');
+      expect(listAfter.body).not.toContain('Needs you');
     } finally {
       deliveryAdapterOverride.active = false;
       deliveryAdapterOverride.adapter = null;
@@ -2966,7 +3022,7 @@ describe('tool approvals review and held-call details', () => {
         page.setDefaultTimeout(8000);
         const pageErrors: string[] = [];
         page.on('pageerror', (error) => pageErrors.push(error.message));
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
 
         // Initially unsorted: shows Checking shimmer and hides Confirm.
         expect(await page.locator('[data-tools-app]').getAttribute('data-tools-polling')).toBe('true');
@@ -3007,29 +3063,26 @@ describe('tool approvals review and held-call details', () => {
 
         // Mobile vs Desktop native layout invariants.
         const isMobile = label === 'mobile';
-        expect(await page.locator('.tools-card-head').isVisible()).toBe(!isMobile);
-        expect(await page.locator('.tools-mobile-strip').isVisible()).toBe(isMobile);
-        expect(await page.locator('.review-header-form button').isVisible()).toBe(!isMobile);
-        expect(await page.locator('.review-dock button').isVisible()).toBe(isMobile);
+        const reviewButton = page.locator('[data-review-form] button[type="submit"]');
+        expect(await reviewButton.isVisible()).toBe(true);
         expect(await page.locator('[data-tool-row="create_cart"] .tool-slug').isVisible()).toBe(!isMobile);
         expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
 
-        // Touch target check: all visible buttons/switches are >= 44px on mobile.
         if (isMobile) {
           const undersized = await page.evaluate<string[]>(
-            `[...document.querySelectorAll('button, a.app-link')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (r.width < 44 || r.height < 44); }).map(el => el.getAttribute('aria-label') || el.textContent)`,
+            `[...document.querySelectorAll('button, a.button, [role="radio"]')].filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && (r.width < 44 || r.height < 44); }).map(el => el.getAttribute('aria-label') || el.textContent)`,
           );
           expect(undersized).toEqual([]);
         }
 
-        // Optimistic in-place switch toggle: flips without reordering rows or showing an #outcome jump banner.
+        // Choosing in place keeps the row where it is and shows no outcome banner.
         const orderBefore = await page
           .locator('[data-tool-row]')
           .evaluateAll((els) => els.map((el) => el.getAttribute('data-tool-row')));
-        const cartSwitch = page.locator('button[data-switch-name="create_cart"]');
-        expect(await cartSwitch.getAttribute('aria-checked')).toBe('false');
-        await cartSwitch.click();
-        await expect.poll(() => cartSwitch.getAttribute('aria-checked')).toBe('true');
+        const askFirst = page.locator('[data-tool-row="create_cart"] [role="radio"][value="ask_first"]');
+        expect(await askFirst.getAttribute('aria-checked')).toBe('false');
+        await askFirst.click();
+        await expect.poll(() => askFirst.getAttribute('aria-checked')).toBe('true');
         await expect.poll(async () => (await store.getTool(app.id, 'create_cart'))?.label).toBe('ask_first');
         const orderAfter = await page
           .locator('[data-tool-row]')
@@ -3037,11 +3090,10 @@ describe('tool approvals review and held-call details', () => {
         expect(orderAfter).toEqual(orderBefore);
         expect(await page.locator('#outcome').isVisible()).toBe(false);
 
-        // Confirm review works via the viewport-appropriate Confirm button.
-        const confirmBtn = isMobile ? page.locator('.review-dock button') : page.locator('.review-header-form button');
-        await confirmBtn.click();
-        await page.waitForURL(`https://${HOST}/connections`);
-        expect((await store.getPin(app.id))?.needsReview).toBe(false);
+        await reviewButton.click();
+        await expect.poll(async () => (await store.getPin(app.id))?.needsReview).toBe(false);
+        expect(new URL(page.url()).pathname).toBe(`/connections/app/${app.id}`);
+        await expect.poll(() => page.locator('[data-review-form]').isVisible()).toBe(false);
         expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
 
         // Held call approval surfaced on /connections and directly approvable in Chrome on both mobile & desktop.
@@ -3147,12 +3199,12 @@ describe('tool approvals review and held-call details', () => {
           });
 
           await page.goto(`https://${HOST}/connections`);
-          expect(await page.locator('#pending-approvals-heading').isVisible()).toBe(true);
+          expect(await page.locator('#needs-you-heading').isVisible()).toBe(true);
           expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
-          await page.locator(`a.approval-link[href="/connections/held/${heldViewId}"]`).click();
+          await page.locator(`a.need[href="/connections/held/${heldViewId}"]`).click();
           await page.waitForURL(`https://${HOST}/connections/held/${heldViewId}`);
-          expect(await page.locator('.held-actions-header').isVisible()).toBe(!isMobile);
-          expect(await page.locator('.held-dock').isVisible()).toBe(isMobile);
+          const heldActions = page.locator('.held-main .action-bar');
+          expect(await heldActions.isVisible()).toBe(true);
           expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
           if (isMobile) {
             const undersizedHeld = await page.evaluate<string[]>(
@@ -3160,29 +3212,22 @@ describe('tool approvals review and held-call details', () => {
             );
             expect(undersizedHeld).toEqual([]);
           }
-          const approveBtn = isMobile
-            ? page.locator('.held-dock button.button-primary')
-            : page.locator('.held-actions-header button.button-primary');
-          await approveBtn.click();
+          await heldActions.getByRole('button', { name: 'Approve' }).click();
           await page.waitForURL(`https://${HOST}/connections?outcome=approved`);
           await expect
             .poll(() => page.locator('#outcome').textContent(), { timeout: 5000 })
-            .toContain('Approved. Your assistant has the result.');
-          expect(await page.locator('.held-dock').count()).toBe(0);
-          expect(await page.locator('.held-actions-header').count()).toBe(0);
+            .toContain('Approved. Juno has the result.');
+          expect(await page.locator('.held-main').count()).toBe(0);
           // Reloading preserves the approval confirmation banner.
           const reloadedApproved = await page.reload();
           expect(reloadedApproved?.status()).toBe(200);
-          expect(await page.locator('#outcome').textContent()).toContain('Approved. Your assistant has the result.');
+          expect(await page.locator('#outcome').textContent()).toContain('Approved. Juno has the result.');
           expect(chromeExecuted).toEqual(['confirm_checkout']);
 
           // Declining directly from the held detail view also preserves its confirmation banner across reload.
-          await page.locator(`a.approval-link[href="/connections/held/${heldDeclineId}"]`).click();
+          await page.locator(`a.need[href="/connections/held/${heldDeclineId}"]`).click();
           await page.waitForURL(`https://${HOST}/connections/held/${heldDeclineId}`);
-          const declineBtn = isMobile
-            ? page.locator('.held-dock button.button-secondary')
-            : page.locator('.held-actions-header button.button-secondary');
-          await declineBtn.click();
+          await page.locator('.held-main .action-bar').getByRole('button', { name: 'Decline' }).click();
           await page.waitForURL(`https://${HOST}/connections?outcome=declined`);
           await expect
             .poll(() => page.locator('#outcome').textContent(), { timeout: 5000 })
@@ -3205,7 +3250,7 @@ describe('tool approvals review and held-call details', () => {
   );
 
   it.skipIf(!chromePath)(
-    'moves focus to back-link when polling empties tools, keeps uncertain switches locked on 500 + status failures, and reconciles after concurrent toggles',
+    'moves focus to back-link when polling empties tools, keeps uncertain choices locked on 500 + status failures, and reconciles after concurrent toggles',
     async () => {
       serve(recipesServer);
       await post('/connections/add', { url: RECIPES, name: 'Bistro' });
@@ -3250,7 +3295,7 @@ describe('tool approvals review and held-call details', () => {
       const browser = await chromium.launch({ executablePath: chromePath, headless: true });
       try {
         const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-        let mode: 'normal' | 'concurrent_recover' | 'fail_forever' | 'empty_poll' = 'concurrent_recover';
+        let mode: 'normal' | 'concurrent_recover' | 'fail_forever' = 'concurrent_recover';
         let statusAttempts = 0;
         let markBetaStarted: (() => void) | undefined;
         const betaStarted = new Promise<void>((resolve) => {
@@ -3306,22 +3351,6 @@ describe('tool approvals review and held-call details', () => {
                 body: JSON.stringify({ error: 'Unavailable' }),
               });
               return;
-            } else if (mode === 'empty_poll') {
-              await route.fulfill({
-                status: 200,
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({
-                  appId: app.id,
-                  status: 'connected',
-                  pinned: true,
-                  listHash: pinned.pin.listHash,
-                  labelsHash: toolLabelsHash([]),
-                  needsReview: false,
-                  hasUnsorted: false,
-                  tools: [],
-                }),
-              });
-              return;
             }
           }
 
@@ -3343,43 +3372,44 @@ describe('tool approvals review and held-call details', () => {
         page.setDefaultTimeout(8000);
         const pageErrors: string[] = [];
         page.on('pageerror', (error) => pageErrors.push(error.message));
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
 
-        // 1) Concurrent toggle + 500 + failed first tools-status: alpha stays locked while uncertain,
+        // 1) Concurrent change + 500 + failed first tools-status: alpha stays locked while uncertain,
         //    reconciliation waits until beta completes (never dropped), retries past the first 503, and restores server truth.
-        const betaSwitch = page.locator('button[data-switch-name="beta_tool"]');
-        const alphaSwitch = page.locator('button[data-switch-name="alpha_tool"]');
-        const confirmBtn = page.locator('.review-header-form button');
-        await betaSwitch.click();
+        const option = (tool: string, value: 'ask_first' | 'just_do') =>
+          page.locator(`[data-tool-row="${tool}"] [role="radio"][value="${value}"]`);
+        const alphaDesc = page.locator('[data-tool-row="alpha_tool"] [data-tool-desc]');
+        const reviewButton = page.locator('[data-review-form] button[type="submit"]');
+        await option('beta_tool', 'ask_first').click();
         await betaStarted;
-        await alphaSwitch.click();
-        await expect.poll(() => alphaSwitch.isDisabled(), { timeout: 3000 }).toBe(true);
-        expect(await alphaSwitch.locator('.switch-state').textContent()).toBe('Checking…');
-        expect(await confirmBtn.isDisabled()).toBe(true);
+        await option('alpha_tool', 'ask_first').click();
+        await expect.poll(() => option('alpha_tool', 'ask_first').isDisabled(), { timeout: 3000 }).toBe(true);
+        expect(await alphaDesc.textContent()).toBe('Checking…');
+        expect(await option('alpha_tool', 'just_do').getAttribute('aria-checked')).toBe('false');
+        expect(await reviewButton.isDisabled()).toBe(true);
         expect(statusAttempts).toBe(0);
 
-        // Release the concurrent beta toggle; reconciliation now fires, retries past the first 503, and restores truth.
         releaseBeta?.();
         await expect.poll(() => statusAttempts, { timeout: 6000 }).toBeGreaterThanOrEqual(2);
-        await expect.poll(() => alphaSwitch.isDisabled(), { timeout: 6000 }).toBe(false);
-        expect(await alphaSwitch.getAttribute('aria-checked')).toBe('false');
-        expect(await alphaSwitch.locator('.switch-state').textContent()).toBe('Auto');
-        expect(await betaSwitch.getAttribute('aria-checked')).toBe('true');
-        expect(await confirmBtn.isDisabled()).toBe(false);
+        await expect.poll(() => option('alpha_tool', 'ask_first').isDisabled(), { timeout: 6000 }).toBe(false);
+        expect(await option('alpha_tool', 'just_do').getAttribute('aria-checked')).toBe('true');
+        expect(await alphaDesc.textContent()).toBe('Read alpha state');
+        expect(await option('beta_tool', 'ask_first').getAttribute('aria-checked')).toBe('true');
+        expect(await reviewButton.isDisabled()).toBe(false);
 
-        // 2) Persistent status failure keeps the uncertain switch disabled and shows recovery guidance.
+        // 2) Persistent status failure keeps the uncertain choice disabled and shows recovery guidance.
         mode = 'fail_forever';
         statusAttempts = 0;
-        await alphaSwitch.click();
+        await option('alpha_tool', 'ask_first').click();
         await expect.poll(() => statusAttempts, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing tools again.');
-        expect(await alphaSwitch.isDisabled()).toBe(true);
-        expect(await alphaSwitch.locator('.switch-state').textContent()).toBe('Unconfirmed');
-        expect(await confirmBtn.isDisabled()).toBe(true);
+          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
+        expect(await option('alpha_tool', 'ask_first').isDisabled()).toBe(true);
+        expect(await alphaDesc.textContent()).toBe('Unconfirmed');
+        expect(await reviewButton.isDisabled()).toBe(true);
 
-        // 3) When polling transitions a focused tool list to empty, focus moves cleanly to .back-link.
+        // 3) When the app's list empties under a focused row, focus moves to the back link.
         mode = 'normal';
         await store.pinTools(app.id, {
           instructions: null,
@@ -3391,13 +3421,13 @@ describe('tool approvals review and held-call details', () => {
             },
           ],
         });
-        mode = 'empty_poll';
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
-        const transientSwitch = page.locator('button[data-switch-name="transient_tool"]');
-        await transientSwitch.focus();
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
+        expect(await page.locator('[data-tools-app]').getAttribute('data-tools-polling')).toBe('true');
+        await page.locator('[data-tool-row="transient_tool"] [role="radio"]').first().focus();
+        await store.pinTools(app.id, { instructions: null, tools: [] });
         await expect
           .poll(() => page.locator('[data-tools-empty]').textContent(), { timeout: 5000 })
-          .toContain('No tools listed by this app.');
+          .toContain('Bistro lists no actions.');
         expect(await page.evaluate<boolean>('document.activeElement?.classList.contains("back-link") ?? false')).toBe(
           true,
         );
@@ -3412,7 +3442,7 @@ describe('tool approvals review and held-call details', () => {
   );
 
   it.skipIf(!chromePath)(
-    'keeps Confirm locked until a full snapshot renders unseen label changes, discards stale pre-toggle polls, and isolates reconciliation from poll shutdown',
+    'keeps Looks right locked until a full snapshot renders unseen label changes, discards stale pre-toggle polls, and isolates reconciliation from poll shutdown',
     async () => {
       serve(recipesServer);
       await post('/connections/add', { url: RECIPES, name: 'Bistro' });
@@ -3594,9 +3624,13 @@ describe('tool approvals review and held-call details', () => {
 
         // 1) Unseen background label change on beta_tool while principal toggles alpha_tool:
         //    Confirm stays disabled (and retains the old labelsHash) until full tools-status renders beta_tool's new label.
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        const option = (tool: string, value: 'ask_first' | 'just_do') =>
+          page.locator(`[data-tool-row="${tool}"] [role="radio"][value="${value}"]`);
+        const desc = (tool: string) => page.locator(`[data-tool-row="${tool}"] [data-tool-desc]`);
+        const reviewButton = page.locator('[data-review-form] button[type="submit"]');
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
         const initialLabelsHash = await page.locator('[data-review-labels-hash]').first().inputValue();
-        expect(await page.locator('button[data-switch-name="beta_tool"]').getAttribute('aria-checked')).toBe('true');
+        expect(await option('beta_tool', 'ask_first').getAttribute('aria-checked')).toBe('true');
 
         await store.applyToolLabels(app.id, [
           {
@@ -3609,22 +3643,21 @@ describe('tool approvals review and held-call details', () => {
           },
         ]);
         holdStatus = true;
-        await page.locator('button[data-switch-name="alpha_tool"]').click();
+        await option('alpha_tool', 'ask_first').click();
         await statusHeld;
         // Alpha flipped optimistically, but Confirm MUST remain disabled and NOT carry the unseen hash yet!
-        expect(await page.locator('button[data-switch-name="alpha_tool"]').getAttribute('aria-checked')).toBe('true');
-        expect(await page.locator('.review-header-form button').isDisabled()).toBe(true);
+        expect(await option('alpha_tool', 'ask_first').getAttribute('aria-checked')).toBe('true');
+        expect(await reviewButton.isDisabled()).toBe(true);
         expect(await page.locator('[data-review-labels-hash]').first().inputValue()).toBe(initialLabelsHash);
 
-        // Release full status snapshot -> beta_tool visibly updates to Auto, hash refreshes, Confirm unlocks & succeeds!
+        // Release full status snapshot -> beta_tool visibly updates to Just do it, hash refreshes, Confirm unlocks & succeeds!
         holdStatus = false;
         releaseStatus?.();
-        await expect.poll(() => page.locator('.review-header-form button').isDisabled(), { timeout: 5000 }).toBe(false);
-        expect(await page.locator('button[data-switch-name="beta_tool"]').getAttribute('aria-checked')).toBe('false');
+        await expect.poll(() => reviewButton.isDisabled(), { timeout: 5000 }).toBe(false);
+        expect(await option('beta_tool', 'just_do').getAttribute('aria-checked')).toBe('true');
         expect(await page.locator('[data-review-labels-hash]').first().inputValue()).not.toBe(initialLabelsHash);
-        await page.locator('.review-header-form button').click();
-        await page.waitForURL(`https://${HOST}/connections`);
-        expect((await store.getPin(app.id))?.needsReview).toBe(false);
+        await reviewButton.click();
+        await expect.poll(async () => (await store.getPin(app.id))?.needsReview).toBe(false);
 
         // 2) Delayed pre-toggle tools-status arriving after an ambiguous 500 save is discarded (never clears uncertain lock with stale label).
         scenario = 'delayed_pre_toggle_poll';
@@ -3632,7 +3665,7 @@ describe('tool approvals review and held-call details', () => {
         statusHeld = new Promise<void>((resolve) => {
           markStatusHeld = resolve;
         });
-        // Reset alpha_tool to just_do and leave beta_tool checking so initial page polls.
+        // Re-pin so beta_tool is checking and the page polls; alpha_tool keeps the principal's Ask first.
         await store.pinTools(app.id, {
           instructions: null,
           tools: [
@@ -3654,29 +3687,22 @@ describe('tool approvals review and held-call details', () => {
           },
         ]);
 
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
         await stalePollStarted; // Poll #1 is in flight with alpha_tool = just_do!
-        await page.locator('button[data-switch-name="alpha_tool"]').click(); // Commits ask_first then returns 500!
+        await option('alpha_tool', 'just_do').click(); // The route commits ask_first, then answers 500.
         await statusHeld; // Reconcile #2 is now in flight; alpha_tool is uncertain & disabled.
-        expect(await page.locator('button[data-switch-name="alpha_tool"]').isDisabled()).toBe(true);
+        expect(await option('alpha_tool', 'ask_first').isDisabled()).toBe(true);
 
-        // Deliver the stale pre-toggle poll #1 first — it MUST be discarded, NOT clear the lock or paint 'Auto'!
+        // Deliver the stale pre-toggle poll #1 first — it MUST be discarded, NOT clear the lock or paint Just do it!
         releaseStalePoll?.();
         await page.waitForTimeout(150);
-        expect(await page.locator('button[data-switch-name="alpha_tool"]').isDisabled()).toBe(true);
-        expect(await page.locator('button[data-switch-name="alpha_tool"] .switch-state').textContent()).toBe(
-          'Checking…',
-        );
+        expect(await option('alpha_tool', 'ask_first').isDisabled()).toBe(true);
+        expect(await desc('alpha_tool').textContent()).toBe('Checking…');
 
         // Now deliver post-toggle reconcile #2 -> alpha_tool resolves to its true committed label ('Ask first').
         releaseStatus?.();
-        await expect
-          .poll(() => page.locator('button[data-switch-name="alpha_tool"]').isDisabled(), { timeout: 5000 })
-          .toBe(false);
-        expect(await page.locator('button[data-switch-name="alpha_tool"]').getAttribute('aria-checked')).toBe('true');
-        expect(await page.locator('button[data-switch-name="alpha_tool"] .switch-state').textContent()).toBe(
-          'Ask first',
-        );
+        await expect.poll(() => option('alpha_tool', 'ask_first').isDisabled(), { timeout: 5000 }).toBe(false);
+        expect(await option('alpha_tool', 'ask_first').getAttribute('aria-checked')).toBe('true');
 
         // 3) Settled poll shutdown does not cancel reconciliation retries when reconciliation fails.
         scenario = 'poll_shutdown_vs_reconcile';
@@ -3685,7 +3711,7 @@ describe('tool approvals review and held-call details', () => {
         stalePollStarted = new Promise<void>((resolve) => {
           stalePollStartedResolve = resolve;
         });
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
         await stalePollStarted; // In-flight poll #1 started.
         // Settle beta_tool in store so poll #1 would return 'settled', then trigger ambiguous toggle on alpha_tool.
         await store.applyToolLabels(app.id, [
@@ -3698,18 +3724,16 @@ describe('tool approvals review and held-call details', () => {
             reason: 'External write',
           },
         ]);
-        await page.locator('button[data-switch-name="alpha_tool"]').click();
+        await option('alpha_tool', 'just_do').click();
         await expect.poll(() => reconcileFailCount, { timeout: 4000 }).toBeGreaterThanOrEqual(1);
         // Release poll #1 while reconcile retry timer is pending — must NOT cancel reconciliation!
         releaseStalePoll?.();
         await expect.poll(() => reconcileFailCount, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing tools again.');
-        expect(await page.locator('button[data-switch-name="alpha_tool"]').isDisabled()).toBe(true);
-        expect(await page.locator('button[data-switch-name="alpha_tool"] .switch-state').textContent()).toBe(
-          'Unconfirmed',
-        );
+          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
+        expect(await option('alpha_tool', 'just_do').isDisabled()).toBe(true);
+        expect(await desc('alpha_tool').textContent()).toBe('Unconfirmed');
         expect(pageErrors).toEqual([]);
 
         await context.close();
@@ -3721,7 +3745,7 @@ describe('tool approvals review and held-call details', () => {
   );
 
   it.skipIf(!chromePath)(
-    'restarts polling when reconciliation discovers a newly unsorted tool, and locks the live rebuilt switch after an in-flight list rebuild + 500',
+    'restarts polling when reconciliation discovers a newly unsorted tool, and locks the visible row when a list change arrives during an in-flight change + 500',
     async () => {
       serve(recipesServer);
       await post('/connections/add', { url: RECIPES, name: 'Bistro' });
@@ -3847,7 +3871,7 @@ describe('tool approvals review and held-call details', () => {
 
         // 1) Start settled (polling stopped). A catalog refresh adds unsorted gamma_tool.
         //    Principal toggles alpha_tool -> reconciliation sees 'checking', restarts polling, and settles gamma_tool live!
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
         expect(await page.locator('[data-tools-app]').getAttribute('data-tools-polling')).toBe('false');
 
         const repinned = await store.pinTools(app.id, {
@@ -3860,7 +3884,7 @@ describe('tool approvals review and held-call details', () => {
         });
         const gammaHash = repinned.tools.find((t) => t.name === 'gamma_tool')!.definitionHash;
 
-        await page.locator('button[data-switch-name="alpha_tool"]').click();
+        await page.locator('[data-tool-row="alpha_tool"] [role="radio"][value="ask_first"]').click();
         // Reconciliation must discover gamma_tool (Checking…) AND restart polling!
         await expect
           .poll(() => page.locator('[data-tools-app]').getAttribute('data-tools-polling'), { timeout: 5000 })
@@ -3885,8 +3909,9 @@ describe('tool approvals review and held-call details', () => {
           .poll(() => page.locator('[data-tool-row="gamma_tool"] [data-tool-desc]').textContent(), { timeout: 5000 })
           .toBe('Inspect gamma status');
 
-        // 2) While a toggle is in flight, a polling status rebuilds the list (adding delta_tool); then toggle returns 500
-        //    and subsequent status reads fail -> the VISIBLE rebuilt alpha_tool switch must lock in Checking… -> Unconfirmed!
+        // 2) While a change is in flight, a poll reports a different list (adding delta_tool): the list is not redrawn
+        //    under the principal's hand. The change then returns 500 and status reads fail -> the visible alpha_tool
+        //    row locks in Checking… -> Unconfirmed.
         scenario = 'rebuild_during_toggle';
         rebuildStatusCount = 0;
         postRebuildFailCount = 0;
@@ -3903,22 +3928,27 @@ describe('tool approvals review and held-call details', () => {
             { name: 'pending_tool', description: 'Unsorted tool', inputSchema: { type: 'object', properties: {} } },
           ],
         });
-        await page.goto(`https://${HOST}/connections/app/${app.id}/tools`);
-        await page.locator('button[data-switch-name="alpha_tool"]').click();
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
+        await page.locator('[data-tool-row="alpha_tool"] [role="radio"][value="just_do"]').click();
         await toggleStarted;
-        // Wait for the in-flight poll to rebuild the list with delta_tool while alpha_tool's POST is still pending!
-        await expect.poll(() => page.locator('[data-tool-row="delta_tool"]').count(), { timeout: 5000 }).toBe(1);
+        await expect.poll(() => rebuildStatusCount, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+        expect(await page.locator('[data-tool-row="delta_tool"]').count()).toBe(0);
+        expect(
+          await page
+            .locator('[data-tool-row="alpha_tool"] [role="radio"][value="just_do"]')
+            .getAttribute('aria-checked'),
+        ).toBe('true');
 
         // Now alpha_tool's POST returns 500, and all subsequent status reads fail with 503.
         releaseToggle500?.();
-        const visibleAlpha = page.locator('button[data-switch-name="alpha_tool"]');
+        const visibleAlpha = page.locator('[data-tool-row="alpha_tool"] [role="radio"][value="just_do"]');
         await expect.poll(() => visibleAlpha.isDisabled(), { timeout: 4000 }).toBe(true);
         await expect.poll(() => postRebuildFailCount, { timeout: 7000 }).toBeGreaterThanOrEqual(3);
         await expect
           .poll(() => page.locator('#outcome').textContent(), { timeout: 7000 })
-          .toContain('Couldn’t confirm the saved state. Reload the page before changing tools again.');
+          .toContain('Couldn’t confirm the saved state. Reload the page before changing what it can do again.');
         expect(await visibleAlpha.isDisabled()).toBe(true);
-        expect(await visibleAlpha.locator('.switch-state').textContent()).toBe('Unconfirmed');
+        expect(await page.locator('[data-tool-row="alpha_tool"] [data-tool-desc]').textContent()).toBe('Unconfirmed');
         expect(pageErrors).toEqual([]);
 
         await context.close();

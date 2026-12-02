@@ -2,6 +2,7 @@ import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { isAppLogoId, type AppMark } from '../gws-ea-web/kit/app-logos.js';
 import type {
+  AppPageLink,
   AttentionItem,
   PageSummary,
   PrincipalPageMount,
@@ -16,8 +17,9 @@ import { isLiveHeldCallView, resolvePrincipalZoneAt } from './held-calls.js';
 import { CLIENT_DOCUMENT_PATH } from './oauth.js';
 import { readListing, type ConnectionsListing } from './operations.js';
 import { createConnectionsPageHandler } from './page.js';
-import { humanizeToolName } from './page-view.js';
+import { appPagePath, appPageSubject, expiryText, toolTitle } from './page-view.js';
 import {
+  APP_ID_PATTERN,
   ConnectionsStoreError,
   getConnectionsStore,
   type AppStatus,
@@ -26,6 +28,7 @@ import {
 } from './store.js';
 
 const HELD_LINK_PATH = /^\/connections\/held\/([A-Za-z0-9_-]{4,128})$/u;
+const APP_LINK_PATH = new RegExp(`^/connections/app/(${APP_ID_PATTERN}|[a-z][a-z0-9-]{0,63})$`, 'u');
 
 export const connectionsPageGuard = defineGuardedAction({
   action: 'gws_ea_connections.connections_page',
@@ -68,18 +71,6 @@ export async function connectionsSummary(
   return { line: apps.length === 0 ? 'No apps yet' : apps.length === 1 ? '1 app' : `${apps.length} apps`, apps };
 }
 
-function expiryText(expiresAt: string, timeZone: string, now: number): string {
-  const day = (instant: number): string => new Date(instant).toLocaleDateString('en-CA', { timeZone });
-  const at = Date.parse(expiresAt);
-  const time = new Date(at).toLocaleTimeString('en-US', { timeZone, hour: 'numeric', minute: '2-digit' });
-  if (day(at) === day(now)) return time;
-  return `${new Date(at).toLocaleDateString('en-US', { timeZone, month: 'short', day: 'numeric' })}, ${time}`;
-}
-
-function appPath(app: Pick<ConnectionApp, 'id'>, view: 'connect' | 'tools'): `/${string}` {
-  return `/connections/app/${encodeURIComponent(app.id)}/${view}`;
-}
-
 /**
  * Held requests first, since each expires; then apps to reconnect, then apps whose actions changed and need
  * review. Read without the Keychain, because every page's navigation asks for this.
@@ -94,8 +85,11 @@ export async function connectionsAttention(
   const held = await Promise.all(
     (listing.pendingApprovals ?? []).map(async ({ viewId, payload }): Promise<AttentionItem> => {
       const app = apps.get(payload.appId);
+      const definition = listing.toolsByApp?.[payload.appId]?.find(
+        (tool) => tool.name === payload.toolName,
+      )?.definition;
       return {
-        title: humanizeToolName(payload.toolName),
+        title: toolTitle(app ? catalogEntryFor(app) : undefined, payload.toolName, definition),
         detail: `${payload.appName} · Expires ${expiryText(payload.expiresAt, await zoneAt(payload.expiresAt), now())}`,
         href: `/connections/held/${encodeURIComponent(viewId)}`,
         action: 'Review',
@@ -109,7 +103,7 @@ export async function connectionsAttention(
     .map((app): AttentionItem => ({
       title: app.name,
       detail: 'Needs reconnecting',
-      href: appPath(app, 'connect'),
+      href: appPagePath(app.id),
       action: 'Reconnect',
       app: appMark(app),
     }));
@@ -118,7 +112,7 @@ export async function connectionsAttention(
     .map((app): AttentionItem => ({
       title: app.name,
       detail: 'Needs review',
-      href: appPath(app, 'tools'),
+      href: appPagePath(app.id),
       action: 'Review',
       app: appMark(app),
     }));
@@ -211,11 +205,31 @@ export async function connectionsLinkFacts(
   };
 }
 
+/** A held request's page while it waits, and the page of an app the principal has or is offered. */
 async function allowConnectionsSubpathLink(pathname: string, context?: PrincipalSubpathLinkContext): Promise<boolean> {
+  const app = APP_LINK_PATH.exec(pathname);
+  if (app) return appPageSubject(await currentListing(), app[1]!) !== undefined;
   const match = HELD_LINK_PATH.exec(pathname);
   if (!match) return false;
   if (context?.terminalCardEdit === true) return true;
   return isLiveHeldCallView(match[1]!);
+}
+
+/** The principal's own apps first, then those offered to connect; the operator's have no page. */
+export async function connectionsAppPage(
+  name: string,
+  read: () => Promise<ConnectionsListing> = currentListing,
+): Promise<AppPageLink> {
+  const listing = await read();
+  const candidates = [
+    ...listing.apps.map((app) => ({ name: app.name, path: appPagePath(app.id) })),
+    ...(listing.available ?? []).map(({ entry, app }) =>
+      app ? { name: app.name, path: appPagePath(app.id) } : { name: entry.name, path: appPagePath(entry.id) },
+    ),
+  ];
+  const wanted = name.toLocaleLowerCase('en-US');
+  const found = candidates.find((candidate) => candidate.name.toLocaleLowerCase('en-US') === wanted);
+  return found ? { path: found.path } : { names: candidates.map((candidate) => candidate.name) };
 }
 
 export const connectionsWebMount: PrincipalPageMount = {
@@ -230,6 +244,7 @@ export const connectionsWebMount: PrincipalPageMount = {
   linkGuard: connectionsPageGuard,
   linkFacts: () => connectionsLinkFacts(),
   allowSubpathLink: allowConnectionsSubpathLink,
+  appPage: (name) => connectionsAppPage(name),
   handler: (config, identity) => createConnectionsPageHandler({ hostname: config.hostname, identity }),
 };
 

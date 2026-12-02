@@ -1,4 +1,8 @@
-/** Runs inside the page kit's script. */
+/**
+ * Runs inside the page kit's script. An app's page keeps what it can do current while its actions are being
+ * checked: each poll updates rows in place, and a change in which actions exist, or the end of a check, takes the
+ * server's own markup for the list, so the page never mirrors how a row is drawn.
+ */
 export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   const initialOutcome = new URLSearchParams(location.search).get('outcome');
   if (initialOutcome && initialOutcome !== 'approved' && initialOutcome !== 'declined') {
@@ -15,6 +19,11 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   let reconcileGeneration = 0;
   let deviceTimer;
   let deviceGeneration = 0;
+  let refreshing = false;
+
+  function appPath(appId) {
+    return '/connections/app/' + encodeURIComponent(appId);
+  }
 
   function stopDevicePolling() {
     deviceGeneration += 1;
@@ -37,7 +46,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
       if (gen !== deviceGeneration || !root.isConnected) return;
       if (document.visibilityState === 'hidden') return schedule();
       try {
-        const response = await fetch('/connections/app/' + encodeURIComponent(appId) + '/sign-in-status', {
+        const response = await fetch(appPath(appId) + '/sign-in-status', {
           method: 'GET', headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store',
         });
         if (gen !== deviceGeneration || !root.isConnected) return;
@@ -49,7 +58,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
           const data = await response.json();
           if (gen !== deviceGeneration || !root.isConnected) return;
           if (data.status === 'connected') {
-            location.assign('/connections?outcome=connected');
+            location.assign(appPath(appId) + '?outcome=connected');
             return;
           }
           // A sign-in started again from another tab has its own address and phrase.
@@ -68,15 +77,14 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     schedule();
   }
 
-  async function signIn(form) {
+  async function signIn(form, submitter) {
     if (signingIn || kit.busy()) return;
     signingIn = true;
-    const submit = form.querySelector('button[type="submit"]');
-    const label = submit.textContent;
-    submit.textContent = submit.dataset.pendingLabel || 'Opening sign-in…';
+    const submit = submitter ?? form.querySelector('button[type="submit"]');
     // Read before disabling: a disabled control is left out of the form's data.
     const body = JSON.stringify(Object.fromEntries(new FormData(form)));
     const controls = [...document.querySelectorAll('button, input')].filter(control => !control.disabled);
+    if (submit) submit.dataset.pending = '';
     controls.forEach(control => { control.disabled = true; });
     document.querySelector('main').setAttribute('aria-busy', 'true');
     let leaving = false;
@@ -108,180 +116,42 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
       signingIn = false;
       document.querySelector('main').removeAttribute('aria-busy');
       if (!leaving) {
-        submit.textContent = label;
+        if (submit) delete submit.dataset.pending;
         controls.forEach(control => { control.disabled = false; });
       }
     }
   }
 
-  function updateTallies(root) {
-    const rows = [...root.querySelectorAll('[data-tool-row]')];
-    const checking = rows.some(row => row.dataset.toolState === 'checking') || root.dataset.toolsPolling === 'true';
-    const askCount = rows.filter(row => row.dataset.toolState === 'ask_first').length;
-    const autoCount = rows.filter(row => row.dataset.toolState === 'just_do').length;
-    const desktopTally = root.querySelector('[data-tools-tally]');
-    const mobileTally = root.querySelector('[data-tools-mobile-tally]');
-    if (desktopTally) {
-      const text = checking ? '' : rows.length === 0 ? 'No tools' : askCount + ' ask first · ' + autoCount + ' auto';
-      desktopTally.textContent = text;
-      desktopTally.hidden = !text;
-    }
-    if (mobileTally) {
-      const text = checking ? '' : rows.length === 0 ? '0 tools' : askCount + ' on · ' + autoCount + ' off';
-      mobileTally.textContent = text;
-      mobileTally.hidden = !text;
-    }
+  function findToolRow(root, toolName) {
+    return [...root.querySelectorAll('[data-tool-row]')].find(row => row.dataset.toolRow === toolName) || null;
   }
 
+  function choiceOptions(row) {
+    return [...row.querySelectorAll('[data-segmented] [role="radio"]')];
+  }
+
+  function setRowDisabled(row, disabled) {
+    choiceOptions(row).forEach(option => { option.disabled = disabled; });
+  }
+
+  // Unknown while checking: neither option is drawn as chosen.
   function applyRowVisual(row, state) {
-    const isChecking = state === 'checking';
-    const isAskFirst = state !== 'just_do';
-    const nextLabel = isAskFirst ? 'just_do' : 'ask_first';
     row.dataset.toolState = state;
-    row.classList.toggle('is-checking', isChecking);
-    const labelInput = row.querySelector('input[name="label"]');
-    if (labelInput) labelInput.value = nextLabel;
-    const button = row.querySelector('button[role="switch"]');
-    if (button) {
-      button.setAttribute('aria-checked', isAskFirst ? 'true' : 'false');
-      const stateNode = button.querySelector('.switch-state');
-      if (stateNode) stateNode.textContent = isChecking ? 'Checking…' : isAskFirst ? 'Ask first' : row.dataset.autoText || 'Auto';
-    }
+    const options = choiceOptions(row);
+    const chosen = options.find(option => option.value === state);
+    options.forEach((option, index) => {
+      const checked = option === chosen;
+      option.setAttribute('aria-checked', checked ? 'true' : 'false');
+      option.tabIndex = checked || (!chosen && index === 0) ? 0 : -1;
+    });
   }
 
   function applyRowDescription(row, description, isChecking) {
-    const descNode = row.querySelector('[data-tool-desc]');
-    if (!descNode) return;
-    if (isChecking) {
-      descNode.textContent = '';
-      descNode.classList.add('tool-shimmer');
-      descNode.setAttribute('aria-hidden', 'true');
-      descNode.hidden = false;
-      return;
-    }
-    descNode.classList.remove('tool-shimmer');
-    descNode.removeAttribute('aria-hidden');
-    if (description) {
-      descNode.textContent = description;
-      descNode.hidden = false;
-    } else {
-      descNode.textContent = '';
-      descNode.hidden = true;
-    }
-  }
-
-  function buildToolRowElement(appId, tool) {
-    const isChecking = tool.label === null || tool.unsettled === true;
-    const isAskFirst = tool.label !== 'just_do';
-    const nextLabel = isAskFirst ? 'just_do' : 'ask_first';
-    const li = document.createElement('li');
-    li.className = isChecking ? 'row tool-row is-checking' : 'row tool-row';
-    li.dataset.toolRow = tool.name;
-    li.dataset.toolHash = tool.definitionHash;
-    li.dataset.toolState = isChecking ? 'checking' : isAskFirst ? 'ask_first' : 'just_do';
-    li.dataset.autoText = tool.autoText || 'Auto';
-
-    const info = document.createElement('div');
-    info.className = 'tool-info';
-    const head = document.createElement('div');
-    head.className = 'tool-head';
-    const title = document.createElement('span');
-    title.className = 'tool-title';
-    title.textContent = tool.displayName || tool.name;
-    const slug = document.createElement('code');
-    slug.className = 'tool-slug';
-    slug.textContent = tool.name;
-    head.append(title, slug);
-
-    const desc = document.createElement('span');
-    desc.className = 'tool-desc';
-    desc.dataset.toolDesc = '';
-    info.append(head, desc);
-
-    const form = document.createElement('form');
-    form.className = 'tool-control';
-    form.method = 'post';
-    form.action = '/connections/tool-label';
-    form.setAttribute('data-tool-switch', '');
-    for (const [name, value] of [
-      ['id', appId],
-      ['tool', tool.name],
-      ['label', nextLabel],
-      ['definitionHash', tool.definitionHash],
-    ]) {
-      const input = document.createElement('input');
-      input.type = 'hidden';
-      input.name = name;
-      input.value = value;
-      form.append(input);
-    }
-
-    const button = document.createElement('button');
-    button.className = 'switch';
-    button.type = 'submit';
-    button.disabled = uncertainTools.has(tool.name);
-    button.setAttribute('role', 'switch');
-    button.setAttribute('aria-checked', isAskFirst ? 'true' : 'false');
-    button.setAttribute('aria-label', 'Ask first for ' + (tool.displayName || tool.name) + ' (' + tool.name + ')');
-    button.dataset.switchName = tool.name;
-    const stateSpan = document.createElement('span');
-    stateSpan.className = 'switch-state';
-    stateSpan.textContent = isChecking ? 'Checking…' : isAskFirst ? 'Ask first' : li.dataset.autoText;
-    const track = document.createElement('span');
-    track.className = 'switch-track';
-    track.setAttribute('aria-hidden', 'true');
-    const thumb = document.createElement('span');
-    thumb.className = 'switch-thumb';
-    track.append(thumb);
-    button.append(stateSpan, track);
-    form.append(button);
-
-    li.append(info, form);
-    applyRowDescription(li, tool.description || '', isChecking);
-    return li;
-  }
-
-  function renderBadgeInto(slot, status, hasUnsorted, needsReview) {
-    if (!slot) return;
-    slot.textContent = '';
-    const span = document.createElement('span');
-    if (status && status !== 'connected') {
-      span.className = status === 'needs_reconnecting' ? 'badge badge-warning' : 'badge';
-      span.textContent = status === 'needs_reconnecting' ? 'Needs reconnecting' : 'Not connected';
-    } else if (hasUnsorted) {
-      span.className = 'badge badge-checking';
-      span.textContent = 'Checking…';
-    } else if (needsReview) {
-      span.className = 'badge badge-warning';
-      span.textContent = 'Needs review';
-    } else {
-      span.className = 'badge badge-success';
-      span.textContent = 'Reviewed';
-    }
-    slot.append(span);
-  }
-
-  function renderRecoveryBox(body, text, href, buttonLabel, primary) {
-    body.textContent = '';
-    const box = document.createElement('div');
-    box.className = 'tools-empty';
-    box.dataset.toolsEmpty = '';
-    const p = document.createElement('p');
-    p.textContent = text;
-    const link = document.createElement('a');
-    link.className = primary ? 'button button-primary' : 'button button-secondary';
-    link.href = href;
-    link.setAttribute('data-navigation', '');
-    link.textContent = buttonLabel;
-    box.append(p, link);
-    body.append(box);
-  }
-
-  function restoreToolsFocus(body, focusedTool) {
-    const switches = [...body.querySelectorAll('button[role="switch"][data-switch-name]')];
-    const match = focusedTool ? switches.find(btn => btn.dataset.switchName === focusedTool) : undefined;
-    const fallback = match || switches[0] || document.querySelector('main .back-link') || document.querySelector('main');
-    if (fallback instanceof HTMLElement) fallback.focus({ preventScroll: true });
+    const node = row.querySelector('[data-tool-desc]');
+    if (!node) return;
+    delete row.dataset.unconfirmed;
+    node.textContent = isChecking ? 'Checking…' : description;
+    node.hidden = !isChecking && !description;
   }
 
   function syncReviewHashes(root, listHash, labelsHash) {
@@ -293,10 +163,6 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     });
   }
 
-  function findToolRow(root, toolName) {
-    return [...root.querySelectorAll('[data-tool-row]')].find(row => row.dataset.toolRow === toolName) || null;
-  }
-
   function syncReviewLock(root) {
     const locked = inFlightToggles.size > 0 || uncertainTools.size > 0 || needsPostToggleSync;
     root.querySelectorAll('[data-review-form] button[type="submit"]').forEach(button => {
@@ -304,117 +170,111 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     });
   }
 
+  function restoreToolsFocus(body, focusedTool) {
+    const row = focusedTool ? findToolRow(body, focusedTool) : null;
+    const target = row?.querySelector('[role="radio"][tabindex="0"]') || body.querySelector('[role="radio"][tabindex="0"]') ||
+      document.querySelector('main .back-link') || document.querySelector('main');
+    if (target instanceof HTMLElement) target.focus({ preventScroll: true });
+  }
+
+  /**
+   * Takes the list as the server draws it now. A row whose change is still being saved keeps its place and its
+   * pressed choice until the answer comes back.
+   */
+  async function refreshToolsBody(root) {
+    if (refreshing) return;
+    refreshing = true;
+    const startedEpoch = mutationEpoch;
+    try {
+      const response = await fetch(appPath(root.dataset.toolsApp), {
+        method: 'GET', headers: { Accept: 'text/html' }, credentials: 'same-origin', cache: 'no-store',
+      });
+      if (!root.isConnected || startedEpoch !== mutationEpoch || !response.ok) return;
+      const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+      if (!root.isConnected || startedEpoch !== mutationEpoch) return;
+      const nextRoot = page.querySelector('[data-tools-app]');
+      const nextBody = nextRoot?.querySelector('[data-tools-body]');
+      if (!nextRoot || !nextBody || nextRoot.dataset.toolsApp !== root.dataset.toolsApp) {
+        if (inFlightToggles.size === 0) location.assign(location.pathname);
+        return;
+      }
+      const body = root.querySelector('[data-tools-body]');
+      const active = document.activeElement;
+      const activeInBody = active instanceof Element && body.contains(active);
+      const focusedTool = activeInBody ? active.closest('[data-tool-row]')?.dataset.toolRow : undefined;
+      for (const name of inFlightToggles) {
+        const live = findToolRow(body, name);
+        const fresh = findToolRow(nextBody, name);
+        if (live && fresh) fresh.replaceWith(live);
+      }
+      for (const name of uncertainTools) {
+        const fresh = findToolRow(nextBody, name);
+        if (fresh) setRowDisabled(fresh, true);
+      }
+      body.replaceChildren(...nextBody.childNodes);
+      delete root.dataset.toolsRegroup;
+      if (activeInBody) restoreToolsFocus(body, focusedTool);
+    } catch {
+      // The next poll asks again while anything is still unsettled.
+    } finally {
+      refreshing = false;
+    }
+  }
+
   function applyToolsStatus(root, payload) {
-    const appId = root.dataset.toolsApp;
     const wasPolling = root.dataset.toolsPolling === 'true';
     const isConnected = payload.status === 'connected';
     const stillChecking = isConnected && (!payload.pinned || payload.hasUnsorted === true);
     root.dataset.toolsPolling = stillChecking ? 'true' : 'false';
     if (typeof payload.listHash === 'string') root.dataset.toolsListHash = payload.listHash;
 
+    // A lapsed or removed connection changes what the page is for, so it is drawn again.
+    if (payload.status !== root.dataset.toolsStatus || (!payload.pinned && !isConnected)) {
+      if (inFlightToggles.size === 0) location.assign(location.pathname);
+      return false;
+    }
+
     const body = root.querySelector('[data-tools-body]');
-    if (!payload.pinned && !isConnected && body) {
-      const activeInBody = document.activeElement instanceof Element && body.contains(document.activeElement);
-      uncertainTools.clear();
-      const reconnect = payload.status === 'needs_reconnecting';
-      renderRecoveryBox(
-        body,
-        reconnect ? 'Reconnect this app to load its tools.' : 'Connect this app to load its tools.',
-        '/connections/app/' + encodeURIComponent(appId) + '/connect',
-        reconnect ? 'Reconnect' : 'Connect',
-        true,
-      );
-      if (activeInBody) restoreToolsFocus(body, undefined);
-    } else if (payload.pinned && body) {
-      const tools = Array.isArray(payload.tools) ? payload.tools : [];
-      if (tools.length === 0) {
-        const activeInBody = document.activeElement instanceof Element && body.contains(document.activeElement);
-        uncertainTools.clear();
-        body.textContent = '';
-        const empty = document.createElement('div');
-        empty.className = 'tools-empty';
-        empty.dataset.toolsEmpty = '';
-        empty.textContent = 'No tools listed by this app.';
-        body.append(empty);
-        if (activeInBody) restoreToolsFocus(body, undefined);
-      } else {
-        let list = root.querySelector('[data-tools-list]');
-        const isSkeleton = Boolean(list?.querySelector('.skeleton-row'));
-        const existingRows = new Map([...root.querySelectorAll('[data-tool-row]')].map(row => [row.dataset.toolRow, row]));
-        const needsRebuild = !list || isSkeleton || existingRows.size !== tools.length || tools.some(tool => !existingRows.has(tool.name));
-        if (needsRebuild) {
-          const activeEl = document.activeElement;
-          const activeInBody = activeEl instanceof Element && body.contains(activeEl);
-          const focusedTool = activeInBody ? activeEl.closest('[data-tool-row]')?.dataset.toolRow : undefined;
-          const present = new Set(tools.map(tool => tool.name));
-          for (const name of [...uncertainTools]) {
-            if (!present.has(name) || !inFlightToggles.has(name)) uncertainTools.delete(name);
-          }
-          if (inFlightToggles.size > 0) needsPostToggleSync = true;
-          const card = document.createElement('div');
-          card.className = 'tools-card';
-          const head = document.createElement('div');
-          head.className = 'tools-card-head';
-          head.setAttribute('aria-hidden', 'true');
-          const hLeft = document.createElement('span');
-          hLeft.textContent = 'Tool';
-          const hRight = document.createElement('span');
-          hRight.textContent = 'Ask before running';
-          head.append(hLeft, hRight);
-          list = document.createElement('ul');
-          list.className = 'list tools-list';
-          list.dataset.toolsList = '';
-          for (const tool of tools) {
-            const existing = inFlightToggles.has(tool.name) ? existingRows.get(tool.name) : undefined;
-            list.append(existing || buildToolRowElement(appId, tool));
-          }
-          card.append(head, list);
-          body.textContent = '';
-          body.append(card);
-          if (activeInBody) restoreToolsFocus(body, focusedTool);
-        } else {
-          for (const tool of tools) {
-            const row = existingRows.get(tool.name);
-            if (!row) continue;
-            if (inFlightToggles.has(tool.name)) {
-              needsPostToggleSync = true;
-              continue;
-            }
-            uncertainTools.delete(tool.name);
-            const button = row.querySelector('button[role="switch"]');
-            if (button instanceof HTMLButtonElement) button.disabled = false;
-            const isChecking = tool.label === null || tool.unsettled === true;
-            const state = isChecking ? 'checking' : tool.label === 'just_do' ? 'just_do' : 'ask_first';
-            row.dataset.toolHash = tool.definitionHash;
-            const hashInput = row.querySelector('input[name="definitionHash"]');
-            if (hashInput) hashInput.value = tool.definitionHash;
-            applyRowVisual(row, state);
-            applyRowDescription(row, tool.description || '', isChecking);
-          }
-        }
+    const tools = payload.pinned && Array.isArray(payload.tools) ? payload.tools : [];
+    if (payload.pinned && body) {
+      const rows = new Map([...body.querySelectorAll('[data-tool-row]')].map(row => [row.dataset.toolRow, row]));
+      const present = new Set(tools.map(tool => tool.name));
+      const changedSet = Boolean(body.querySelector('.skeleton-row')) || rows.size !== tools.length ||
+        tools.some(tool => !rows.has(tool.name));
+      if (wasPolling && !stillChecking) root.dataset.toolsRegroup = 'true';
+      for (const name of [...uncertainTools]) {
+        if (!present.has(name)) uncertainTools.delete(name);
       }
+      for (const tool of tools) {
+        const row = rows.get(tool.name);
+        if (!row) continue;
+        if (inFlightToggles.has(tool.name)) {
+          needsPostToggleSync = true;
+          continue;
+        }
+        uncertainTools.delete(tool.name);
+        setRowDisabled(row, false);
+        const isChecking = tool.label === null || tool.unsettled === true;
+        row.dataset.toolHash = tool.definitionHash;
+        const hashInput = row.querySelector('input[name="definitionHash"]');
+        if (hashInput) hashInput.value = tool.definitionHash;
+        applyRowVisual(row, isChecking ? 'checking' : tool.label);
+        applyRowDescription(row, tool.description || '', isChecking);
+      }
+      if ((changedSet || root.dataset.toolsRegroup === 'true') && inFlightToggles.size === 0) void refreshToolsBody(root);
+      else if (changedSet) needsPostToggleSync = true;
     }
 
-    const fullyRenderedSnapshot = inFlightToggles.size === 0;
-    if (fullyRenderedSnapshot) {
+    const settledSnapshot = inFlightToggles.size === 0;
+    if (settledSnapshot) {
       needsPostToggleSync = false;
-    }
-
-    renderBadgeInto(root.querySelector('[data-tools-badge]'), payload.status, stillChecking, payload.needsReview === true);
-    updateTallies(root);
-
-    const showReview = Boolean(isConnected && payload.pinned && !stillChecking && payload.needsReview === true && payload.listHash);
-    if (fullyRenderedSnapshot) {
       syncReviewHashes(root, payload.listHash, payload.labelsHash);
     }
-    root.querySelectorAll('[data-review-form]').forEach(form => {
-      form.hidden = !showReview;
-    });
+    const showReview = Boolean(isConnected && payload.pinned && !stillChecking && payload.needsReview === true && payload.listHash);
+    root.querySelectorAll('[data-review-form]').forEach(form => { form.hidden = !showReview; });
     syncReviewLock(root);
 
-    if (wasPolling && !stillChecking) {
-      kit.announce(showReview ? 'Tools ready to review.' : isConnected ? 'Tools checked.' : 'App is not connected.');
-    }
+    if (wasPolling && !stillChecking) kit.announce(showReview ? 'Ready to check.' : 'Checked.');
     return stillChecking;
   }
 
@@ -423,25 +283,23 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     uncertainTools.clear();
     needsPostToggleSync = false;
     cancelReconciliation();
-    const badge = root.querySelector('[data-tools-badge]');
-    if (badge) badge.textContent = '';
-    const desktopTally = root.querySelector('[data-tools-tally]');
-    if (desktopTally) {
-      desktopTally.textContent = '';
-      desktopTally.hidden = true;
-    }
-    const mobileTally = root.querySelector('[data-tools-mobile-tally]');
-    if (mobileTally) {
-      mobileTally.textContent = '';
-      mobileTally.hidden = true;
-    }
     root.querySelectorAll('[data-review-form]').forEach(form => { form.hidden = true; });
     const body = root.querySelector('[data-tools-body]');
-    if (body) {
-      const activeInBody = document.activeElement instanceof Element && body.contains(document.activeElement);
-      renderRecoveryBox(body, 'This app isn’t available right now.', '/connections', 'All apps', false);
-      if (activeInBody) restoreToolsFocus(body, undefined);
-    }
+    if (!body) return;
+    const activeInBody = document.activeElement instanceof Element && body.contains(document.activeElement);
+    const box = document.createElement('div');
+    box.className = 'tools-empty';
+    box.dataset.toolsEmpty = '';
+    const text = document.createElement('p');
+    text.textContent = 'This app isn’t available right now.';
+    const link = document.createElement('a');
+    link.className = 'button button-secondary';
+    link.href = '/connections';
+    link.setAttribute('data-navigation', '');
+    link.textContent = 'All apps';
+    box.append(text, link);
+    body.replaceChildren(box);
+    if (activeInBody) restoreToolsFocus(body, undefined);
   }
 
   async function fetchToolsStatusOnce(root) {
@@ -449,7 +307,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     if (!appId || !root.isConnected) return null;
     const startedEpoch = mutationEpoch;
     try {
-      const response = await fetch('/connections/app/' + encodeURIComponent(appId) + '/tools-status', {
+      const response = await fetch(appPath(appId) + '/tools-status', {
         method: 'GET',
         headers: { Accept: 'application/json' },
         credentials: 'same-origin',
@@ -504,10 +362,15 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
         reconcileTimer = setTimeout(() => { reconcileToolsStatus(root, attempt + 1); }, 1500 * (attempt + 1));
       } else {
         for (const name of uncertainTools) {
-          const stateNode = [...root.querySelectorAll('[data-tool-row]')].find(r => r.dataset.toolRow === name)?.querySelector('.switch-state');
-          if (stateNode) stateNode.textContent = 'Unconfirmed';
+          const row = findToolRow(root, name);
+          const node = row?.querySelector('[data-tool-desc]');
+          if (row && node) {
+            row.dataset.unconfirmed = '';
+            node.textContent = 'Unconfirmed';
+            node.hidden = false;
+          }
         }
-        kit.message('Couldn’t confirm the saved state. Reload the page before changing tools again.', true);
+        kit.message('Couldn’t confirm the saved state. Reload the page before changing what it can do again.', true);
       }
     })();
   }
@@ -563,22 +426,20 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     schedule(800);
   }
 
-  async function toggleToolSwitch(form) {
+  async function chooseToolLabel(form, submitter) {
     if (signingIn || kit.busy()) return;
     const root = form.closest('[data-tools-app]');
     const row = form.closest('[data-tool-row]');
-    if (!root || !row) {
-      void kit.send(form, { pendingLabel: false, keepScroll: true });
-      return;
-    }
-    const data = Object.fromEntries(new FormData(form));
+    if (!root || !row || !submitter) return;
+    const data = Object.fromEntries(new FormData(form, submitter));
     const toolName = typeof data.tool === 'string' ? data.tool : '';
     const nextLabel = data.label === 'just_do' ? 'just_do' : 'ask_first';
     if (!toolName || inFlightToggles.has(toolName) || uncertainTools.has(toolName)) return;
 
-    const prevState = row.dataset.toolState || (nextLabel === 'just_do' ? 'ask_first' : 'just_do');
-    const prevDescHidden = row.querySelector('[data-tool-desc]')?.hidden ?? true;
-    const prevDescText = row.querySelector('[data-tool-desc]')?.textContent ?? '';
+    const prevState = row.dataset.toolState || 'checking';
+    const descNode = row.querySelector('[data-tool-desc]');
+    const prevDescHidden = descNode?.hidden ?? true;
+    const prevDescText = descNode?.textContent ?? '';
     const wasChecking = prevState === 'checking';
 
     mutationEpoch += 1;
@@ -587,24 +448,17 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     cancelReconciliation();
     applyRowVisual(row, nextLabel);
     if (wasChecking) applyRowDescription(row, '', false);
-    updateTallies(root);
     syncReviewLock(root);
 
-    const titleText = row.querySelector('.tool-title')?.textContent?.trim() || toolName;
+    const titleText = row.querySelector('.tool-name')?.textContent?.trim() || toolName;
     const markUncertain = () => {
       uncertainTools.add(toolName);
       const liveRow = findToolRow(root, toolName);
       if (liveRow) {
-        liveRow.dataset.toolState = 'checking';
-        liveRow.classList.add('is-checking');
-        const button = liveRow.querySelector('button[role="switch"]');
-        if (button instanceof HTMLButtonElement) {
-          button.disabled = true;
-          const stateNode = button.querySelector('.switch-state');
-          if (stateNode) stateNode.textContent = 'Checking…';
-        }
+        applyRowVisual(liveRow, 'checking');
+        applyRowDescription(liveRow, '', true);
+        setRowDisabled(liveRow, true);
       }
-      updateTallies(root);
       syncReviewLock(root);
     };
     try {
@@ -620,26 +474,23 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
         const result = await response.json().catch(() => null);
         const confirmed = result && (result.label === 'ask_first' || result.label === 'just_do') ? result.label : nextLabel;
         if (liveRow) applyRowVisual(liveRow, confirmed);
-        updateTallies(root);
         if (root.isConnected) {
           const outcome = document.getElementById('outcome');
           if (outcome && outcome.dataset.error === 'true') {
             outcome.textContent = '';
             outcome.hidden = true;
           }
-          kit.announce(titleText + ': ' + (confirmed === 'ask_first' ? 'Ask first' : (liveRow && liveRow.dataset.autoText) || 'Auto'));
+          const chosen = liveRow ? choiceOptions(liveRow).find(option => option.value === confirmed)?.textContent : '';
+          kit.announce(titleText + ': ' + (chosen || (confirmed === 'ask_first' ? 'Ask first' : 'Just do it')));
         }
         return;
       }
       if (response.status >= 500) {
         markUncertain();
-      } else {
-        if (liveRow) {
-          applyRowVisual(liveRow, prevState);
-          if (wasChecking) applyRowDescription(liveRow, prevDescText, true);
-          else if (!prevDescHidden) applyRowDescription(liveRow, prevDescText, false);
-        }
-        updateTallies(root);
+      } else if (liveRow) {
+        applyRowVisual(liveRow, prevState);
+        if (wasChecking) applyRowDescription(liveRow, '', true);
+        else applyRowDescription(liveRow, prevDescHidden ? '' : prevDescText, false);
       }
       const errBody = await response.json().catch(() => null);
       const errText = errBody && typeof errBody.error === 'string' ? errBody.error : 'Couldn’t save that change. Reload and try again.';
@@ -662,13 +513,26 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     if (!(form instanceof HTMLFormElement)) return;
     if (form.hasAttribute('data-sign-in')) {
       event.preventDefault();
-      void signIn(form);
+      void signIn(form, event.submitter);
       return;
     }
     if (form.hasAttribute('data-tool-switch')) {
       event.preventDefault();
-      void toggleToolSwitch(form);
+      if (event.submitter?.getAttribute('aria-checked') === 'true') return;
+      void chooseToolLabel(form, event.submitter);
     }
+  });
+
+  // Without a script the menu's Rename opens the rename page; with one it opens in place.
+  document.addEventListener('click', event => {
+    if (!(event.target instanceof Element)) return;
+    const rename = event.target.closest('[data-rename]');
+    const dialog = document.getElementById('rename-dialog');
+    if (!rename || !(dialog instanceof HTMLDialogElement) || kit.busy()) return;
+    event.preventDefault();
+    const input = dialog.querySelector('input[name="name"]');
+    kit.openDialog(dialog, rename, input);
+    if (input instanceof HTMLInputElement) input.select();
   });
 
   document.addEventListener('kit:swap', () => {

@@ -153,6 +153,16 @@ it('allows each registered principal page at its exact address toward the princi
   });
 });
 
+it('refuses an app page on Connections for an app the page does not list', async () => {
+  // Without a connections store the page lists no apps, not even catalog entries offered to connect.
+  for (const url of [
+    'https://aya.example.com/connections/app/granola',
+    'https://aya.example.com/connections/app/11111111-1111-4111-8111-111111111111',
+    'https://aya.example.com/connections/app/granola/',
+  ])
+    expect((await check(url, ['principal@example.com'])).allowed, url).toBe(false);
+});
+
 it('allows a canonical live held-call link only toward the principal, and refuses expired, resolved, unknown, non-principal, or non-canonical links', async () => {
   const now = new Date().toISOString();
   const futureExpiry = new Date(Date.now() + 3600_000).toISOString();

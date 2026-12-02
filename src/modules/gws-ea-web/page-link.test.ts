@@ -33,6 +33,7 @@ import type { WebPolicyFile } from './policy.js';
 import { WebRuntime } from './runtime.js';
 
 const FACTS = { apps: [{ name: 'Ledgerly', key: 'ledgerly', status: 'needs_reconnecting' }] };
+const LEDGERLY_ID = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f';
 // A main-only page with link facts, as the connections page registers itself.
 registerWebMount({
   name: 'connections',
@@ -46,6 +47,8 @@ registerWebMount({
       actor.kind === 'agent' && actor.agentGroupId === 'main' ? ALLOW('main') : DENY('main only'),
   }),
   linkFacts: async () => FACTS,
+  appPage: async (name) =>
+    name.toLowerCase() === 'ledgerly' ? { path: `/connections/app/${LEDGERLY_ID}` } : { names: ['Ledgerly'] },
   handler: () => (_request, response) => response.end(),
 });
 
@@ -203,6 +206,27 @@ it('answers a page that is not registered, or any other field, as invalid argume
   const refused = await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'settings' });
   for (const page of ['home', 'logins', 'connections'])
     expect(refused).toMatchObject({ error: { message: expect.stringContaining(page) } });
+});
+
+it("links one app's place on a page that has app pages, and names the apps when the name matches none", async () => {
+  await runtime.reconcile();
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'ledgerly' })).toMatchObject({
+    ok: true,
+    data: { status: 'available', url: `https://juno.example.com/connections/app/${LEDGERLY_ID}`, facts: FACTS },
+  });
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'Bistro' })).toMatchObject({
+    ok: false,
+    error: { code: 'invalid-args', message: expect.stringContaining('Ledgerly') },
+  });
+  for (const fields of [
+    { page: 'logins', app: 'Ledgerly' },
+    { page: 'connections', app: '' },
+    { page: 'connections', app: 7 },
+  ])
+    expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, fields)).toMatchObject({
+      ok: false,
+      error: { code: 'invalid-args', message: expect.stringContaining('connections') },
+    });
 });
 
 it('gives the link tool to exactly the groups some page would give a link', async () => {

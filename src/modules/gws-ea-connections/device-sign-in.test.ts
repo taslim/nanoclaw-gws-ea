@@ -265,8 +265,8 @@ describe('connecting Link from the page', () => {
     const started = await connectLink();
     const app = await linkApp();
     expect(started.status).toBe(200);
-    expect(JSON.parse(started.body)).toEqual({ location: `/connections/app/${app.id}/connect` });
-    const view = await request(`/connections/app/${app.id}/connect`);
+    expect(JSON.parse(started.body)).toEqual({ location: `/connections/app/${app.id}` });
+    const view = await request(`/connections/app/${app.id}`);
     expect(view.body).toContain(`href="${ADDRESS}"`);
     expect(view.body).toContain(`<code id="device-phrase">${PHRASE}</code>`);
     expect(view.body).toContain('data-device-state="waiting"');
@@ -283,6 +283,10 @@ describe('connecting Link from the page', () => {
     expect(fs.statSync(authFile()).mode & 0o777).toBe(0o600);
     expect(fs.readFileSync(authFile(), 'utf8')).toContain(SENTINEL_TOKEN);
     expect(pendingFiles()).toEqual([]);
+    const connected = await linkApp();
+    expect(notes).toEqual([
+      expect.objectContaining({ id: `connection-connected:${app.id}:${connected.version}`, wake: false }),
+    ]);
   });
 
   it.skipIf(!chromePath)(
@@ -305,7 +309,7 @@ describe('connecting Link from the page', () => {
         });
         const page = await context.newPage();
         page.setDefaultTimeout(10_000);
-        await page.goto(`https://${HOST}/connections/app/${app.id}/connect`);
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
         await expect.poll(() => page.locator('#device-phrase').textContent()).toBe(PHRASE);
 
         const nextAddress = 'https://app.link.com/device?code=remy-sentinel';
@@ -352,9 +356,9 @@ describe('connecting Link from the page', () => {
     const app = await linkApp();
 
     const again = await connectLink();
-    const reloaded = await request(`/connections/app/${app.id}/connect`);
+    const reloaded = await request(`/connections/app/${app.id}`);
 
-    expect(JSON.parse(again.body)).toEqual({ location: `/connections/app/${app.id}/connect` });
+    expect(JSON.parse(again.body)).toEqual({ location: `/connections/app/${app.id}` });
     expect(reloaded.body).toContain(`<code id="device-phrase">${PHRASE}</code>`);
     expect(await signInStatus(app)).toEqual({ status: 'waiting', verificationUrl: ADDRESS, phrase: PHRASE });
     expect(ran('login')).toHaveLength(1);
@@ -375,7 +379,7 @@ describe('connecting Link from the page', () => {
         () => signInStatus(app),
         (status) => status.status === 'ended',
       );
-      const view = await request(`/connections/app/${app.id}/connect`);
+      const view = await request(`/connections/app/${app.id}`);
 
       expect((await linkApp()).status).toBe('not_connected');
       expect(await store.currentGrant(app.id)).toBeUndefined();
@@ -431,7 +435,7 @@ describe('connecting Link from the page', () => {
       () => signInStatus(app),
       (value) => value.status === 'ended',
     );
-    const view = await request(`/connections/app/${app.id}/connect`);
+    const view = await request(`/connections/app/${app.id}`);
 
     expect(status).toEqual({ status: 'ended', reason: 'failed' });
     expect(view.body).toContain('The sign-in couldn’t be read.');
@@ -452,7 +456,7 @@ describe('connecting Link from the page', () => {
       () => signInStatus(app),
       (value) => value.status !== 'waiting',
     );
-    const view = await request(`/connections/app/${app.id}/connect`);
+    const view = await request(`/connections/app/${app.id}`);
 
     expect(status).toEqual({ status: 'ended', reason: 'not_offered' });
     expect(view.body).toContain('This app isn’t available right now.');
@@ -520,7 +524,7 @@ describe('connecting Link from the page', () => {
     const app = await connectedLink();
     const pages = [
       await request('/connections'),
-      await request(`/connections/app/${app.id}/connect`),
+      await request(`/connections/app/${app.id}`),
       await request(`/connections/app/${app.id}/sign-in-status`),
     ];
     const logs = JSON.stringify(Object.values(logged).flatMap((level) => level.mock.calls));
@@ -539,7 +543,7 @@ describe('disconnecting Link', () => {
     const reply = await request('/connections/disconnect', 'POST', { id: app.id, version: String(app.version) });
 
     expect(reply.status).toBe(200);
-    expect(reply.body).toContain('App disconnected.');
+    expect(reply.body).toContain('Link disconnected.');
     expect((await linkApp()).status).toBe('not_connected');
     expect(disconnected.at(-1)).toEqual({ appId: app.id, logoutsBefore: 0 });
     expect(ran('logout')).toEqual([expect.objectContaining({ authFile: authFile() })]);
@@ -552,7 +556,7 @@ describe('disconnecting Link', () => {
 
     const reply = await request('/connections/disconnect', 'POST', { id: app.id, version: String(app.version) });
 
-    expect(reply.body).toContain('App disconnected.');
+    expect(reply.body).toContain('Link disconnected.');
     expect(ran('logout')).toHaveLength(1);
     expect(fs.existsSync(authFile())).toBe(false);
     expect((await linkApp()).status).toBe('not_connected');
@@ -637,6 +641,7 @@ describe('retiring Link', () => {
   it('disconnects a connected Link once the operator disables it, signs it out and notes main without waking it', async () => {
     const app = await connectedLink();
     writePolicy({ enabled: false });
+    notes.splice(0);
 
     const reply = await operations().retireCatalogEntry('link');
 
@@ -687,6 +692,7 @@ describe('retiring Link', () => {
   it('retires nothing when only the pinned version is missing from the policy', async () => {
     await connectedLink();
     writePolicy({ enabled: true, version: '0.0.1' });
+    notes.splice(0);
 
     const reply = await operations().retireCatalogEntry('link');
 

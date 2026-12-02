@@ -9,9 +9,30 @@ import { readWebPolicy, type WebPolicyFile } from './policy.js';
 export const PRINCIPAL_PAGE_ACTION = 'principal_page';
 export const PRINCIPAL_PAGES_CAPABILITY = 'gws-ea-principal-pages';
 
-/** The only address of a principal page that may be sent; the outgoing-link check compares against it exactly. */
+/** The only addresses of a principal page that may be sent: the page itself, or a place below it it vouches for. */
 export function principalPageUrl(hostname: string, page: Pick<PrincipalPageMount, 'path'>): string {
   return `https://${hostname}${page.path}`;
+}
+
+/** The page's own address, or one app's place on it when the request names an app. */
+async function linkedPath(page: PrincipalPageMount, app: unknown): Promise<Pick<PrincipalPageMount, 'path'>> {
+  if (app === undefined) return page;
+  if (typeof app !== 'string' || !app.trim() || !page.appPage)
+    throw invalidArgs(`app takes an app's name, and only with page ${pagesWithApps().join(' or ')}.`);
+  const found = await page.appPage(app.trim());
+  if ('names' in found)
+    throw invalidArgs(
+      found.names.length
+        ? `app must name one of the principal's apps: ${found.names.join(', ')}.`
+        : 'The principal has no apps yet. Leave app out to link the page itself.',
+    );
+  return found;
+}
+
+function pagesWithApps(): readonly string[] {
+  return principalPages()
+    .filter((page) => page.appPage !== undefined)
+    .map(({ name }) => name);
 }
 
 function pageNamed(name: unknown): PrincipalPageMount | undefined {
@@ -58,8 +79,8 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
   registerDeliveryAction(
     PRINCIPAL_PAGE_ACTION,
     answeringAction(PRINCIPAL_PAGE_ACTION, async (content) => {
-      if (Object.keys(content).some((key) => !['action', 'requestId', 'page'].includes(key)))
-        throw invalidArgs('The request takes only page.');
+      if (Object.keys(content).some((key) => !['action', 'requestId', 'page', 'app'].includes(key)))
+        throw invalidArgs('The request takes only page and app.');
       const page = pageNamed(content.page);
       if (!page)
         throw invalidArgs(
@@ -67,11 +88,12 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
             .map(({ name }) => name)
             .join(', ')}.`,
         );
+      const target = await linkedPath(page, content.app);
       const facts = page.linkFacts ? { facts: await page.linkFacts() } : {};
       const web = await readWebPolicy();
       if (web.status !== 'enabled') return { status: 'operator_needed', ...facts };
       if (!(await dependencies.publicationReady(web.config))) return { status: 'unavailable', ...facts };
-      return { status: 'available', url: principalPageUrl(web.config.hostname, page), ...facts };
+      return { status: 'available', url: principalPageUrl(web.config.hostname, target), ...facts };
     }),
     answeredGuard(principalPageGuard),
   );
