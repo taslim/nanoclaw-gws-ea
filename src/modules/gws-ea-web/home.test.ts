@@ -125,9 +125,8 @@ it('shows the assistant’s name and a tile for every other page, and a failing 
   expect(response.body).not.toContain('store unreadable');
   expect(response.body).not.toContain('class="page-tile" href="/"');
   expect(needsYou(response.body)).toBeUndefined();
-  expect(response.body).toContain(
-    '<a class="shell-name" href="/" data-navigation><span class="shell-mark" aria-hidden="true">J</span><span>Juno Hale</span></a>',
-  );
+  // The title is the assistant's name, so the bar leaves it out here.
+  expect(response.body).not.toContain('class="shell-name"');
   expect(response.body).toMatch(
     /<a href="\/" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u,
   );

@@ -139,6 +139,7 @@ code { overflow-wrap: anywhere; }
   margin-inline: auto;
   padding-inline: var(--gutter);
 }
+.shell-nav { margin-left: auto; }
 .shell-name { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 15px; font-weight: 600; letter-spacing: -.015em; }
 a.shell-name { border-radius: 8px; }
 .shell-name > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

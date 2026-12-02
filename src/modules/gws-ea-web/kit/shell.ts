@@ -357,9 +357,13 @@ export function renderPrincipalPage(spec: PrincipalPage, nonce: string): string 
     ? spec.content.replace(OUTCOME_SLOT, () => outcome)
     : `${outcome}${spec.content}`;
   const nameInner = `<span class="shell-mark" aria-hidden="true">${escapeHtml(initial(shell.assistantName))}</span><span>${escapeHtml(shell.assistantName)}</span>`;
-  const name = shell.pages.some(({ path }) => path === '/')
-    ? `<a class="shell-name" href="/" data-navigation>${nameInner}</a>`
-    : `<p class="shell-name">${nameInner}</p>`;
+  // Home's own title is the assistant's name, so the bar would only repeat it there.
+  const name =
+    spec.page === '/'
+      ? ''
+      : shell.pages.some(({ path }) => path === '/')
+        ? `<a class="shell-name" href="/" data-navigation>${nameInner}</a>`
+        : `<p class="shell-name">${nameInner}</p>`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="light dark"><meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)"><meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)"><title>${title}</title><style nonce="${attribute}">${KIT_STYLE}${spec.style ?? ''}</style></head><body><header class="shell">${name}${navigation(shell, spec.page)}</header><main tabindex="-1" data-view="${escapeHtml(spec.view)}"${spec.narrow ? ' data-width="narrow"' : ''}>${content}${spec.noscript ? `<noscript><p class="field-hint">${escapeHtml(spec.noscript)}</p></noscript>` : ''}</main><p id="announcer" class="sr-only" role="status" aria-live="polite"></p><dialog id="confirm-dialog" aria-labelledby="confirm-heading" aria-describedby="confirm-description"><div class="sheet-grab" data-sheet-grab aria-hidden="true"></div><h2 id="confirm-heading"></h2><p id="confirm-description"></p><div class="dialog-actions"><button class="button button-secondary" type="button" id="confirm-cancel" data-dialog-close>Cancel</button><button class="button button-danger" type="button" id="confirm-action"></button></div></dialog><script nonce="${attribute}">${pageScript(spec.script)}</script></body></html>`;
 }
 
