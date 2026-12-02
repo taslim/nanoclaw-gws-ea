@@ -17,7 +17,7 @@ import { isLiveHeldCallView, resolvePrincipalZoneAt } from '../held-calls.js';
 import { CLIENT_DOCUMENT_PATH } from '../oauth.js';
 import { readListing, type ConnectionsListing } from '../operations.js';
 import { createConnectionsPageHandler } from './page.js';
-import { appPagePath, appPageSubject, expiryText, toolTitle } from './view.js';
+import { appPagePath, appPageSubject, expiryText, needsReview, toolTitle } from './view.js';
 import {
   APP_ID_PATTERN,
   ConnectionsStoreError,
@@ -86,7 +86,7 @@ export async function connectionsAttention(
     (listing.pendingApprovals ?? []).map(async ({ viewId, payload }): Promise<AttentionItem> => {
       const app = apps.get(payload.appId);
       const definition = listing.toolsByApp?.[payload.appId]?.find(
-        (tool) => tool.name === payload.toolName,
+        (tool) => tool.name === payload.toolName && tool.definitionHash === payload.definitionHash,
       )?.definition;
       return {
         title: toolTitle(app ? catalogEntryFor(app) : undefined, payload.toolName, definition),
@@ -108,7 +108,7 @@ export async function connectionsAttention(
       app: appMark(app),
     }));
   const review = listing.apps
-    .filter((app) => app.status === 'connected' && listing.pins?.[app.id]?.needsReview === true)
+    .filter((app) => needsReview(app, listing.pins?.[app.id], listing.toolsByApp?.[app.id]))
     .map((app): AttentionItem => ({
       title: app.name,
       detail: 'Needs review',
@@ -221,6 +221,7 @@ export async function connectionsAppPage(
   read: () => Promise<ConnectionsListing> = currentListing,
 ): Promise<AppPageLink> {
   const listing = await read();
+  if (!listing.listed) return { unavailable: true };
   const candidates = [
     ...listing.apps.map((app) => ({ name: app.name, path: appPagePath(app.id) })),
     ...(listing.available ?? []).map(({ entry, app }) =>

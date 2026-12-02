@@ -132,7 +132,12 @@ function sample(nonce: string): string {
             { value: 'just_do', label: 'Just do it' },
           ],
         },
-      )}</form>`,
+      )}</form><ul class="stack">${renderRow({
+        title: 'Ledgerly',
+        trailing: renderMenu('row-menu', 'Ledgerly options', [
+          '<button type="button" role="menuitem" tabindex="-1">Disconnect</button>',
+        ]),
+      })}</ul>`,
     },
     nonce,
   );
@@ -340,6 +345,17 @@ it('draws a two-option choice as a radio group whose options post their own valu
   });
   expect(unknown.match(/aria-checked="true"/gu)).toBeNull();
   expect(unknown.match(/tabindex="0"/gu)).toHaveLength(1);
+  const unmatched = renderSegmented({
+    label: 'Send',
+    name: 'label',
+    value: 'retired',
+    options: [
+      { value: 'ask_first', label: 'Ask first' },
+      { value: 'just_do', label: 'Just do it' },
+    ],
+  });
+  expect(unmatched.match(/aria-checked="true"/gu)).toBeNull();
+  expect(unmatched).toContain('value="ask_first" aria-checked="false" tabindex="0"');
 });
 
 it('draws an app’s own logo, or a neutral initial tile for an app without one, sized and hidden from assistive technology', () => {
@@ -544,6 +560,22 @@ it.skipIf(!chromePath).each([320, 1200])(
       await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
       await expect.poll(focused).toBe('Actions');
       expect(sent).toEqual([]);
+      if (sheet) {
+        // A row's menu opens above the scrim, so its items take the tap.
+        await page.getByRole('button', { name: 'Ledgerly options' }).click();
+        const item = page.getByRole('menuitem', { name: 'Disconnect' });
+        await item.waitFor();
+        await expect
+          .poll(() =>
+            item.evaluate((element) => {
+              const box = element.getBoundingClientRect();
+              return element.ownerDocument.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === element;
+            }),
+          )
+          .toBe(true);
+        await page.keyboard.press('Escape');
+        await expect.poll(() => page.getByRole('menu').count()).toBe(0);
+      }
 
       await page.getByRole('button', { name: 'Copy redirect URI' }).click();
       await expect.poll(() => page.locator('#announcer').textContent()).toBe('Copied.');
@@ -566,6 +598,8 @@ it.skipIf(!chromePath).each([320, 1200])(
       await expect.poll(() => sent).toEqual(['/logins/choice']);
       expect(bodies).toEqual([{ tool: 'send', label: 'just_do' }]);
       await page.locator('main').waitFor();
+      // Focus stays in the group once the choice is saved, so the arrow keys still move between its options.
+      await expect.poll(focused).toBe('Ask first');
 
       await page.locator('#remove').click();
       await page.getByRole('dialog').getByRole('button', { name: 'Remove login' }).click();

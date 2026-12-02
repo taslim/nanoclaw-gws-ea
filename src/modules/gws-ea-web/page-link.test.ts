@@ -27,14 +27,18 @@ import { writePrivateFile } from '../gws-ea-browser/paths.js';
 import { configureBrowserAccess } from '../gws-ea-browser/testing/browser-access.js';
 import { deliverAction } from '../gws-ea-browser/testing/delivery-answer.js';
 import './index.js';
-import { registerWebMount, webMounts } from './mounts.js';
+import { registerWebMount, webMounts, type AppPageLink } from './mounts.js';
 import { PRINCIPAL_PAGE_ACTION, PRINCIPAL_PAGES_CAPABILITY, registerPrincipalPageDelivery } from './page-link.js';
 import type { WebPolicyFile } from './policy.js';
 import { WebRuntime } from './runtime.js';
 
 const FACTS = { apps: [{ name: 'Ledgerly', key: 'ledgerly', status: 'needs_reconnecting' }] };
 const LEDGERLY_ID = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f';
-// A main-only page with link facts, as the connections page registers itself.
+const ledgerly = (name: string): AppPageLink =>
+  name.toLowerCase() === 'ledgerly' ? { path: `/connections/app/${LEDGERLY_ID}` } : { names: ['Ledgerly'] };
+let findApp = ledgerly;
+let vouched = new Set([`/connections/app/${LEDGERLY_ID}`]);
+// A main-only page with link facts, as the connections page registers itself, whose app lookup and vouching each test sets.
 registerWebMount({
   name: 'connections',
   audience: 'principal',
@@ -47,8 +51,8 @@ registerWebMount({
       actor.kind === 'agent' && actor.agentGroupId === 'main' ? ALLOW('main') : DENY('main only'),
   }),
   linkFacts: async () => FACTS,
-  appPage: async (name) =>
-    name.toLowerCase() === 'ledgerly' ? { path: `/connections/app/${LEDGERLY_ID}` } : { names: ['Ledgerly'] },
+  appPage: async (name) => findApp(name),
+  allowSubpathLink: async (pathname) => vouched.has(pathname),
   handler: () => (_request, response) => response.end(),
 });
 
@@ -128,6 +132,8 @@ beforeEach(async () => {
   });
   registerPrincipalPageDelivery({ publicationReady: (policy) => runtime.publicationReady(policy) });
   main = await session('main');
+  findApp = ledgerly;
+  vouched = new Set([`/connections/app/${LEDGERLY_ID}`]);
 });
 
 afterEach(async () => {
@@ -227,6 +233,36 @@ it("links one app's place on a page that has app pages, and names the apps when 
       ok: false,
       error: { code: 'invalid-args', message: expect.stringContaining('connections') },
     });
+});
+
+it('answers web setup before reading apps, and try later while the apps cannot be read or the page does not vouch for the link', async () => {
+  fs.rmSync(path.join(ROOT, 'web-policy.json'));
+  findApp = () => {
+    throw new Error('apps are read only once web can publish');
+  };
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'Ledgerly' })).toMatchObject({
+    ok: true,
+    data: { status: 'operator_needed', facts: FACTS },
+  });
+  await writePrivateFile(path.join(ROOT, 'web-policy.json'), JSON.stringify(config));
+  await runtime.reconcile();
+  findApp = () => ({ unavailable: true });
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'Ledgerly' })).toMatchObject({
+    ok: true,
+    data: { status: 'unavailable', facts: FACTS },
+  });
+  findApp = ledgerly;
+  vouched = new Set();
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'Ledgerly' })).toMatchObject({
+    ok: true,
+    data: { status: 'unavailable', facts: FACTS },
+  });
+  findApp = () => ({ path: '/logins' });
+  vouched = new Set(['/logins']);
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'connections', app: 'Ledgerly' })).toMatchObject({
+    ok: true,
+    data: { status: 'unavailable', facts: FACTS },
+  });
 });
 
 it('gives the link tool to exactly the groups some page would give a link', async () => {

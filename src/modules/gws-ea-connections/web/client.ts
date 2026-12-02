@@ -20,6 +20,11 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   let deviceTimer;
   let deviceGeneration = 0;
   let refreshing = false;
+  // Review stays locked from a redraw's request until its rows are on the page, so the review never covers an
+  // action the principal has not seen.
+  let redrawPending = false;
+  let redrawAgain = false;
+  let redrawTimer;
 
   function appPath(appId) {
     return '/connections/app/' + encodeURIComponent(appId);
@@ -164,7 +169,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
   }
 
   function syncReviewLock(root) {
-    const locked = inFlightToggles.size > 0 || uncertainTools.size > 0 || needsPostToggleSync;
+    const locked = inFlightToggles.size > 0 || uncertainTools.size > 0 || needsPostToggleSync || redrawPending;
     root.querySelectorAll('[data-review-form] button[type="submit"]').forEach(button => {
       if (button instanceof HTMLButtonElement) button.disabled = locked;
     });
@@ -182,9 +187,14 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
    * pressed choice until the answer comes back.
    */
   async function refreshToolsBody(root) {
-    if (refreshing) return;
+    redrawPending = true;
+    syncReviewLock(root);
+    if (refreshing) { redrawAgain = true; return; }
     refreshing = true;
+    redrawAgain = false;
+    clearTimeout(redrawTimer);
     const startedEpoch = mutationEpoch;
+    let drawn = false;
     try {
       const response = await fetch(appPath(root.dataset.toolsApp), {
         method: 'GET', headers: { Accept: 'text/html' }, credentials: 'same-origin', cache: 'no-store',
@@ -213,11 +223,26 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
       }
       body.replaceChildren(...nextBody.childNodes);
       delete root.dataset.toolsRegroup;
+      // The review covers exactly the rows just drawn.
+      const nextForm = nextRoot.querySelector('[data-review-form]');
+      syncReviewHashes(root, nextForm?.querySelector('[data-review-list-hash]')?.value,
+        nextForm?.querySelector('[data-review-labels-hash]')?.value);
       if (activeInBody) restoreToolsFocus(body, focusedTool);
+      drawn = true;
     } catch {
-      // The next poll asks again while anything is still unsettled.
+      // Retried below.
     } finally {
       refreshing = false;
+      if (root.isConnected && redrawPending) {
+        if (redrawAgain) void refreshToolsBody(root);
+        else if (drawn) {
+          redrawPending = false;
+          // Nothing changed while it was fetched, so the page now matches the server.
+          if (inFlightToggles.size === 0) needsPostToggleSync = false;
+          syncReviewLock(root);
+        }
+        else redrawTimer = setTimeout(() => { void refreshToolsBody(root); }, 2000);
+      }
     }
   }
 
@@ -265,7 +290,7 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
       else if (changedSet) needsPostToggleSync = true;
     }
 
-    const settledSnapshot = inFlightToggles.size === 0;
+    const settledSnapshot = inFlightToggles.size === 0 && !redrawPending;
     if (settledSnapshot) {
       needsPostToggleSync = false;
       syncReviewHashes(root, payload.listHash, payload.labelsHash);
@@ -282,6 +307,8 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
     root.dataset.toolsPolling = 'false';
     uncertainTools.clear();
     needsPostToggleSync = false;
+    redrawPending = false;
+    clearTimeout(redrawTimer);
     cancelReconciliation();
     root.querySelectorAll('[data-review-form]').forEach(form => { form.hidden = true; });
     const body = root.querySelector('[data-tools-body]');

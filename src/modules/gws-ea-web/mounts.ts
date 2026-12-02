@@ -68,12 +68,13 @@ export interface PrincipalPageMount extends WebMountBase {
   readonly allowSubpathLink?: (pathname: string, context?: PrincipalSubpathLinkContext) => Promise<boolean>;
   /**
    * Where one of the page's apps lives below `path`, found by the name the principal knows it by; otherwise the
-   * names there are. Its link must also pass `allowSubpathLink`.
+   * names there are, or that they cannot be read now. Its link must also pass `allowSubpathLink`.
    */
   readonly appPage?: (name: string) => Promise<AppPageLink>;
 }
 
-export type AppPageLink = { readonly path: `/${string}` } | { readonly names: readonly string[] };
+export type AppPageLink =
+  { readonly path: `/${string}` } | { readonly names: readonly string[] } | { readonly unavailable: true };
 
 /** Authorizes its own readers; the web module only enforces sandboxing of authored content. */
 export interface ArtifactReadersMount extends WebMountBase {

@@ -269,7 +269,9 @@ function heldNeed(item: PendingHeldCallItem, state: ConnectionsPageState): strin
   const { payload, viewId } = item;
   const app = state.listing.apps.find((candidate) => candidate.id === payload.appId);
   const entry = app ? catalogEntryFor(app) : undefined;
-  const tool = state.listing.toolsByApp?.[payload.appId]?.find((candidate) => candidate.name === payload.toolName);
+  const tool = state.listing.toolsByApp?.[payload.appId]?.find(
+    (candidate) => candidate.name === payload.toolName && candidate.definitionHash === payload.definitionHash,
+  );
   const expiry = state.heldExpiries?.get(viewId);
   const summary = payload.summary?.trim();
   return needItem({
@@ -284,7 +286,8 @@ function heldNeed(item: PendingHeldCallItem, state: ConnectionsPageState): strin
   });
 }
 
-function needsReview(
+/** Review is offered once every action is checked, on the app's page and on Home alike. */
+export function needsReview(
   app: ConnectionApp,
   pin: AppPin | undefined,
   tools: readonly PinnedAppTool[] | undefined,
@@ -919,10 +922,17 @@ function shownValues(text: string): ShownValues {
   const rawShown = formatted ? escapeInvisibleChars(formatted.text) : rawOut;
   let hidden = rawOut.hasInvisible || rawShown.hasInvisible || formatted?.decodedHasInvisible === true;
   const members = objectMembers(text);
+  // Keys that read the same in words, like account_id and accountId, are shown exactly as sent.
+  const worded = new Map<string, number>();
+  for (const { key } of members ?? []) {
+    const words = humanizeToolName(key);
+    worded.set(words, (worded.get(words) ?? 0) + 1);
+  }
   const pairs = members?.map(({ key, value }): KeyValue => {
     const keyOut = escapeInvisibleChars(key);
     if (keyOut.hasInvisible) hidden = true;
-    const label = keyOut.hasInvisible ? keyOut.rendered : humanizeToolName(key);
+    const words = humanizeToolName(key);
+    const label = keyOut.hasInvisible || (worded.get(words) ?? 0) > 1 ? keyOut.rendered : words;
     if (value.startsWith('"')) {
       const decoded = escapeInvisibleChars(JSON.parse(value) as string);
       if (decoded.hasInvisible) hidden = true;

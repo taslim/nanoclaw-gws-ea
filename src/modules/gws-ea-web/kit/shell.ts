@@ -232,14 +232,16 @@ export function renderSegmented(spec: {
   readonly label: string;
   readonly name: string;
   readonly options: readonly [SegmentedOption, SegmentedOption];
-  /** No option is drawn as chosen while the value is unknown. */
+  /** No option is drawn as chosen while the value is unknown or matches none. */
   readonly value: string | undefined;
   readonly attributes?: Attributes;
 }): string {
+  const matched = spec.options.some((option) => option.value === spec.value);
   const options = spec.options
     .map((option, index) => {
       const checked = option.value === spec.value;
-      const focusable = checked || (spec.value === undefined && index === 0);
+      // The group keeps one tab stop: the chosen option, or the first while none is chosen.
+      const focusable = checked || (!matched && index === 0);
       return `<button class="segmented-option" type="submit" role="radio" name="${escapeHtml(spec.name)}" value="${escapeHtml(option.value)}" aria-checked="${checked}" tabindex="${focusable ? 0 : -1}">${escapeHtml(option.label)}</button>`;
     })
     .join('');

@@ -191,7 +191,6 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
           rows.push({
             handle: login.id,
             site: login.hostname,
-            domain: login.domain,
             title: login.title,
             username: login.username,
             version: login.version,

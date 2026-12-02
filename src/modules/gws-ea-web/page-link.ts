@@ -3,7 +3,7 @@ import { answeredGuard, answeringAction, invalidArgs } from '../../cli/delivery-
 import { getDb } from '../../db/connection.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction, guard, type GuardActor } from '../../guard/index.js';
-import { principalPages, type PrincipalPageMount } from './mounts.js';
+import { principalPages, type AppPageLink, type PrincipalPageMount } from './mounts.js';
 import { readWebPolicy, type WebPolicyFile } from './policy.js';
 
 export const PRINCIPAL_PAGE_ACTION = 'principal_page';
@@ -14,19 +14,31 @@ export function principalPageUrl(hostname: string, page: Pick<PrincipalPageMount
   return `https://${hostname}${page.path}`;
 }
 
-/** The page's own address, or one app's place on it when the request names an app. */
-async function linkedPath(page: PrincipalPageMount, app: unknown): Promise<Pick<PrincipalPageMount, 'path'>> {
-  if (app === undefined) return page;
-  if (typeof app !== 'string' || !app.trim() || !page.appPage)
+/** The lookup for the app the request names, checked before anything is read; undefined links the page itself. */
+function appLookup(page: PrincipalPageMount, app: unknown): (() => Promise<AppPageLink>) | undefined {
+  if (app === undefined) return undefined;
+  const find = page.appPage;
+  if (typeof app !== 'string' || !app.trim() || !find)
     throw invalidArgs(`app takes an app's name, and only with page ${pagesWithApps().join(' or ')}.`);
-  const found = await page.appPage(app.trim());
+  const name = app.trim();
+  return () => find(name);
+}
+
+/** One app's place on the page, only where the page vouches for that link; undefined while it cannot be read. */
+async function appPath(
+  page: PrincipalPageMount,
+  lookup: () => Promise<AppPageLink>,
+): Promise<Pick<PrincipalPageMount, 'path'> | undefined> {
+  const found = await lookup();
+  if ('unavailable' in found) return undefined;
   if ('names' in found)
     throw invalidArgs(
       found.names.length
         ? `app must name one of the principal's apps: ${found.names.join(', ')}.`
         : 'The principal has no apps yet. Leave app out to link the page itself.',
     );
-  return found;
+  const below = found.path.startsWith(`${page.path}/`);
+  return below && (await page.allowSubpathLink?.(found.path)) === true ? found : undefined;
 }
 
 function pagesWithApps(): readonly string[] {
@@ -88,11 +100,13 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
             .map(({ name }) => name)
             .join(', ')}.`,
         );
-      const target = await linkedPath(page, content.app);
+      const lookup = appLookup(page, content.app);
       const facts = page.linkFacts ? { facts: await page.linkFacts() } : {};
       const web = await readWebPolicy();
       if (web.status !== 'enabled') return { status: 'operator_needed', ...facts };
       if (!(await dependencies.publicationReady(web.config))) return { status: 'unavailable', ...facts };
+      const target = lookup ? await appPath(page, lookup) : page;
+      if (!target) return { status: 'unavailable', ...facts };
       return { status: 'available', url: principalPageUrl(web.config.hostname, target), ...facts };
     }),
     answeredGuard(principalPageGuard),

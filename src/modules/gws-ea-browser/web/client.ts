@@ -83,7 +83,7 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
       }
     }
   }
-  // A password typed into a form is shown only while it is being typed, never while it is sent.
+  // A password typed into a form is shown only while the page is in use: never while it is sent or out of sight.
   function maskTyped() {
     document.querySelectorAll('[data-password-toggle][aria-pressed="true"]').forEach(toggle => {
       const input = document.getElementById(toggle.getAttribute('aria-controls'));
@@ -100,8 +100,12 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
     const box = scroller.getBoundingClientRect();
     if (row.top < box.top || row.bottom > box.bottom) scroller.scrollTop += row.top - box.top - (box.height - row.height) / 2;
   }
+  function hideAll() {
+    hidePassword();
+    maskTyped();
+  }
   // Capturing runs before the kit sends or asks to confirm, so a shown password never outlives a change.
-  document.addEventListener('submit', () => { hidePassword(); maskTyped(); }, true);
+  document.addEventListener('submit', hideAll, true);
   document.addEventListener('input', event => {
     if (!(event.target instanceof HTMLInputElement) || event.target.id !== 'login-search') return;
     const needle = event.target.value.trim().toLocaleLowerCase();
@@ -125,11 +129,11 @@ export const LOGINS_PAGE_SCRIPT = String.raw`
       toggle.setAttribute('aria-pressed', String(show));
       return;
     }
-    if (event.target.closest('a[data-navigation]')) hidePassword();
+    if (event.target.closest('a[data-navigation]')) hideAll();
   });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible') hidePassword(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible') hideAll(); });
   document.addEventListener('kit:swap', showSelected);
-  window.addEventListener('pagehide', hidePassword);
-  window.addEventListener('beforeunload', hidePassword);
+  window.addEventListener('pagehide', hideAll);
+  window.addEventListener('beforeunload', hideAll);
   showSelected();
 `;

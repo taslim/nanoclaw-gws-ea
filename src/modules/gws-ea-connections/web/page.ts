@@ -617,7 +617,9 @@ async function heldAppFacts(
   try {
     const loaded = await operations.store.readAppTools(payload.appId);
     if (!loaded) return {};
-    const definition = loaded.tools.find((tool) => tool.name === payload.toolName)?.definition;
+    const definition = loaded.tools.find(
+      (tool) => tool.name === payload.toolName && tool.definitionHash === payload.definitionHash,
+    )?.definition;
     return { app: loaded.app, ...(definition ? { definition } : {}) };
   } catch (error) {
     if (error instanceof ConnectionsStoreError) return {};

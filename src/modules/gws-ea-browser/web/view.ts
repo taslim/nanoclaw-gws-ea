@@ -21,8 +21,6 @@ import { LOGINS_PAGE_SCRIPT } from './client.js';
 export interface LoginRow {
   readonly handle: string;
   readonly site: string;
-  /** The registrable domain the site belongs to. */
-  readonly domain: string;
   readonly title: string;
   readonly username: string;
   readonly account: 'assistant' | 'principal';
@@ -69,7 +67,7 @@ function displaySite(site: string): string {
 
 /** A login saved without a label is stored under its site's name, which is not a label the principal chose. */
 function labelOf(row: LoginRow): string {
-  return row.title === row.site || row.title === row.domain ? '' : row.title;
+  return row.title === row.site ? '' : row.title;
 }
 
 function hiddenItem(row: LoginRow): string {

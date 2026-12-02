@@ -48,7 +48,7 @@ import { ConnectionOperations, type ConnectionsListing } from '../operations.js'
 import type { OperatorCredentials } from '../operator.js';
 import { createConnectionsPageHandler } from './page.js';
 import { startAppRelay, stopAppRelay, type AppRelay } from '../relay.js';
-import { toolLabelsHash, type ConnectionApp, type ConnectionsStore } from '../store.js';
+import { toolLabelsHash, type ConnectionApp, type ConnectionsStore, type PinnedAppTool } from '../store.js';
 
 const deliveryAdapterOverride = vi.hoisted(() => ({
   active: false,
@@ -2236,6 +2236,30 @@ describe('home summary, attention and link facts', () => {
 
   it('lists held requests, then apps to reconnect, then apps to review, for Needs you', async () => {
     const recipes = app('connected', 'Recipes');
+    const pantry = app('connected', 'Pantry');
+    const tool = (appId: string, overrides: Partial<PinnedAppTool>): PinnedAppTool => ({
+      appId,
+      name: 'order_groceries',
+      definitionHash: 'def-1',
+      definition: { name: 'order_groceries', inputSchema: { type: 'object' } },
+      label: 'ask_first',
+      labelSource: 'sorter',
+      summary: null,
+      reason: null,
+      sorterVersion: null,
+      principalFloor: false,
+      unsettled: false,
+      sortAttempts: 1,
+      updatedAt: '2026-11-24T00:00:00.000Z',
+      ...overrides,
+    });
+    // The held request keeps its own definition's words: a replacement's title never names it.
+    const replaced = tool(recipes.id, {
+      definitionHash: 'def-2',
+      definition: { name: 'order_groceries', title: 'Replacement title', inputSchema: { type: 'object' } },
+    });
+    // Review waits until every action is checked, as on the app's page.
+    const checking = tool(pantry.id, { unsettled: true });
     const pendingStub = (viewId: string): PendingHeldCallItem => ({
       viewId,
       approval: {
@@ -2288,8 +2312,9 @@ describe('home summary, attention and link facts', () => {
     };
     const items = await connectionsAttention(
       listing({
-        apps: [recipes, notes],
-        pins: { [recipes.id]: reviewPin(recipes.id) },
+        apps: [recipes, notes, pantry],
+        pins: { [recipes.id]: reviewPin(recipes.id), [pantry.id]: reviewPin(pantry.id) },
+        toolsByApp: { [recipes.id]: [replaced], [pantry.id]: [checking] },
         pendingApprovals: [held, tomorrow],
       }),
       async () => 'UTC',

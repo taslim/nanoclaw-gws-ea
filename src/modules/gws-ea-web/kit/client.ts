@@ -194,6 +194,22 @@ const KIT_SCRIPT = String.raw`
       if (!uncertain) controls.forEach(control => { control.disabled = false; });
     }
   }
+  // A choice keeps its place: the page stays where it was and focus returns to the same group, so the arrow keys
+  // still move between its options.
+  function sendChoice(form, submitter, group) {
+    const index = [...document.querySelectorAll('main [data-segmented]')].indexOf(group);
+    return send(form, {
+      submitter,
+      keepScroll: true,
+      afterSwap: () => {
+        const next = document.querySelectorAll('main [data-segmented]')[index];
+        const option = next?.querySelector('[role="radio"][tabindex="0"]');
+        const outcome = document.getElementById('outcome');
+        if (option instanceof HTMLElement) option.focus({ preventScroll: true });
+        else (outcome?.textContent ? outcome : document.querySelector('main')).focus();
+      },
+    });
+  }
   // A worded button says what happened; an icon button shows a check, and both are announced.
   async function copy(button) {
     const source = document.getElementById(button.dataset.copyFrom);
@@ -218,7 +234,9 @@ const KIT_SCRIPT = String.raw`
     if (!(form instanceof HTMLFormElement) || !form.hasAttribute('data-send')) return;
     event.preventDefault();
     if (busy) return;
-    if (event.submitter?.closest('[data-segmented]') && event.submitter.getAttribute('aria-checked') === 'true') return;
+    const group = event.submitter?.closest('[data-segmented]');
+    if (group && event.submitter.getAttribute('aria-checked') === 'true') return;
+    if (group && form.dataset.confirmMessage === undefined) { void sendChoice(form, event.submitter, group); return; }
     if (form.dataset.confirmMessage === undefined) { void send(form, { submitter: event.submitter }); return; }
     pendingForm = form;
     pendingSubmitter = event.submitter;

@@ -691,6 +691,9 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
 
   .empty-state { padding: 48px 20px; }
 
+  /* An open sheet must paint above the scrim, so a row's menu raises only its button, not a stacking context. */
+  .row > .menu { z-index: auto; }
+  .row > .menu > [data-menu-button] { position: relative; z-index: 1; }
   body[data-sheet] { overflow: hidden; }
   body[data-sheet]::before { content: ""; position: fixed; inset: 0; z-index: 25; background: var(--scrim); transition: opacity .3s var(--ease-out); }
   body[data-sheet="closing"]::before { opacity: 0; }
