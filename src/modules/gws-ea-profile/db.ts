@@ -17,8 +17,7 @@ import { displayPersonName, normalizePersonName, type PersonName } from '../../g
 import { ianaTimezone } from '../../timezone.js';
 import type { MessagingGroup } from '../../types.js';
 import { removeMatchingIdentities } from '../gws-ea-people/db.js';
-import { whatsAppPrincipalUnavailable } from '../gws-ea-notices/whatsapp-store.js';
-import { readWhatsAppLink, whatsappDirectory } from '../gws-ea-whatsapp/paths.js';
+import { isWhatsAppPrincipalUnavailable, readWhatsAppLink, whatsappDirectory } from '../gws-ea-whatsapp/paths.js';
 import { addMember, getMembers, removeMember } from '../permissions/db/agent-group-members.js';
 import { upsertUser } from '../permissions/db/users.js';
 
@@ -781,8 +780,7 @@ export async function principalContact(channelType?: string): Promise<PrincipalC
   const whatsappConnected =
     link?.state === 'connected' &&
     getChannelAdapterExact('whatsapp')?.isConnected() === true &&
-    directory !== undefined &&
-    !whatsAppPrincipalUnavailable(directory, link);
+    !isWhatsAppPrincipalUnavailable(link);
   const row = rows.find(
     (candidate) =>
       candidate.channel_type !== 'whatsapp' ||
