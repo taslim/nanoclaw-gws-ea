@@ -22,7 +22,8 @@ function scriptJson(value: unknown): string {
 function headers(csp: string): Readonly<Record<string, string>> {
   return {
     'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'no-store',
+    // no-transform keeps Cloudflare's Email Address Obfuscation out: it swaps addresses for a decoder script this CSP blocks.
+    'cache-control': 'no-store, no-transform',
     'content-security-policy': csp,
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',

@@ -76,7 +76,7 @@ describe('view-only artifact origin', () => {
     for (const route of [`/artifacts/${id}`, `/artifacts/share/${id}`, `/artifacts/public/${id}`]) {
       const wrapper = await request(route);
       expect(wrapper.status).toBe(200);
-      expect(wrapper.headers.get('cache-control')).toBe('no-store');
+      expect(wrapper.headers.get('cache-control')).toBe('no-store, no-transform');
       const wrapperHtml = await wrapper.text();
       expect(wrapperHtml).toContain(`${route}/frame/${sourceHash}`);
       expect(wrapperHtml).toContain('sandbox="allow-popups allow-popups-to-escape-sandbox"');
@@ -93,7 +93,7 @@ describe('view-only artifact origin', () => {
       const head = await request(route, 'HEAD');
       expect(head.status).toBe(200);
       expect(await head.text()).toBe('');
-      expect(head.headers.get('cache-control')).toBe('no-store');
+      expect(head.headers.get('cache-control')).toBe('no-store, no-transform');
     }
     expect(routes.map((route) => route.audience)).toContain('share');
     expect((await request(`/artifacts/${id}/frame/${'a'.repeat(64)}`)).status).toBe(404);

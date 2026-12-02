@@ -13,7 +13,8 @@ export function pageNonce(): string {
 /** Without a nonce the response may run no script or style at all. */
 export function pageHeaders(nonce?: string): Readonly<Record<string, string>> {
   return {
-    'cache-control': 'no-store',
+    // no-transform keeps Cloudflare's Email Address Obfuscation out: it swaps addresses for a decoder script this CSP blocks.
+    'cache-control': 'no-store, no-transform',
     'content-type': nonce ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8',
     'content-security-policy': `default-src 'none'; script-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; style-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; font-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     'referrer-policy': 'no-referrer',

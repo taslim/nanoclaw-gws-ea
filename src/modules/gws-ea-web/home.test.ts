@@ -89,7 +89,7 @@ afterEach(async () => {
 it('lists every other principal page with its summary, and a failing summary leaves the page listed without one', async () => {
   const response = await request(PRINCIPAL);
   expect(response.status).toBe(200);
-  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-security-policy']).toMatch(/script-src 'nonce-[\w-]+'.*frame-ancestors 'none'/u);
   expect(response.body).toContain(
     '<a class="row" href="/logins" data-navigation><span class="row-main"><span class="row-title">Logins</span><span class="row-sub">2 saved logins</span></span>',
