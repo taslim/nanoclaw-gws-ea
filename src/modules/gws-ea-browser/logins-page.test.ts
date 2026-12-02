@@ -156,7 +156,7 @@ it('closes wrong hosts and missing or non-principal identities before any store 
       );
       expect(response.status).toBe(404);
       expect(response.body).toBe('');
-      expect(response.headers['cache-control']).toBe('no-store');
+      expect(response.headers['cache-control']).toBe('no-store, no-transform');
     }
   }
   await getDb().run('DELETE FROM gws_ea_principal_addresses');
@@ -228,7 +228,7 @@ it('lists metadata and account owners without the key, escaping text and keeping
   expect(response.body).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
   expect(response.body).toContain('&lt;img src=x onerror=alert(2)&gt;');
   expect(response.body).not.toMatch(/<script>alert|<img src=x|page-only-secret|private=hidden/u);
-  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-security-policy']).toMatch(/default-src 'none'; script-src 'nonce-[\w-]+'/u);
   expect(response.headers['content-security-policy']).toContain(
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
@@ -568,7 +568,7 @@ it('reveals one saved password only on an explicit versioned POST, without prelo
   expect(fixture.keyReads()).toBe(reads);
   const response = await post('/logins/reveal', { handle: loginId, version: '1' });
   expect(response.status).toBe(200);
-  expect(response.headers['cache-control']).toBe('no-store');
+  expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-type']).toBe('application/json; charset=utf-8');
   expect(response.headers['x-content-type-options']).toBe('nosniff');
   expect(JSON.parse(response.body)).toEqual({ password: SECRET });

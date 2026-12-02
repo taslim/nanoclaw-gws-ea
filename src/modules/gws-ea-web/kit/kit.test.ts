@@ -114,7 +114,7 @@ function sample(nonce: string): string {
   );
 }
 
-it('sends no-store, nosniff, a nonce CSP and no framing on every kind of kit response', async () => {
+it('sends no-store and no-transform, nosniff, a nonce CSP and no framing on every kind of kit response', async () => {
   const nonce = pageNonce();
   const responses = [
     await serve((_request, response) => refuse(response)),
@@ -125,7 +125,7 @@ it('sends no-store, nosniff, a nonce CSP and no framing on every kind of kit res
     ),
   ];
   for (const response of responses) {
-    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.headers['cache-control']).toBe('no-store, no-transform');
     expect(response.headers['x-content-type-options']).toBe('nosniff');
     expect(response.headers['content-security-policy']).toContain("frame-ancestors 'none'");
     expect(response.headers['content-security-policy']).toMatch(

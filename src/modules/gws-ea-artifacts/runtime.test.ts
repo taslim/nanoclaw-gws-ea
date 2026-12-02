@@ -357,7 +357,7 @@ it('verifies Access before a real loopback origin becomes healthy, and keeps sav
   for (const method of ['GET', 'HEAD']) {
     const page = await get(`/artifacts/public/${share.share_id}`, method);
     expect(page.status).toBe(200);
-    expect(page.cache).toBe('no-store');
+    expect(page.cache).toBe('no-store, no-transform');
     expect(method === 'HEAD' ? page.body === '' : page.body.includes('Report')).toBe(true);
   }
   expect((await get(`/artifacts/${String(publication.artifact_id)}`)).status).toBe(404);
