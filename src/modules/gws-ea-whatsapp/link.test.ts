@@ -638,7 +638,22 @@ it('blocks a bound principal LID whose authenticated phone changed before answer
       content: { text: 'A private followup' },
       deliveryId: 'changed-number-followup',
     }),
-  ).rejects.toMatchObject({ guardId: 'gws-ea-whatsapp:principal-unbound' });
+  ).rejects.toMatchObject({
+    guardId: 'gws-ea-whatsapp:principal-number-changed',
+    reason: expect.stringMatching(/Google Chat.*unlink WhatsApp first.*fresh binding/u),
+  });
+  // Even if the LID maps back to the original phone number, the changed-number marker keeps refusing sends.
+  await socket.emit('lid-mapping.update', { lid: '12000@lid', pn: '447700900123@s.whatsapp.net' });
+  await expect(
+    (getChannelAdapterExact('whatsapp') as WhatsAppAdapter).deliver('12000@lid', null, {
+      kind: 'chat',
+      content: { text: 'Another private followup' },
+      deliveryId: 'changed-number-old-jid-followup',
+    }),
+  ).rejects.toMatchObject({
+    guardId: 'gws-ea-whatsapp:principal-number-changed',
+    reason: expect.not.stringContaining('binding code'),
+  });
 });
 
 it('unlink removes binding, auth, old held messages and claim, retains the account ledger, and admits a fresh principal', async () => {
@@ -1243,4 +1258,102 @@ it('exposes live WhatsApp status via ncl whatsapp status only to canonical main'
     number: '+15550000000',
     loggedOutAt: expect.any(String),
   });
+});
+
+it('preserves a legacy logout timestamp across a failed or expired re-link attempt', async () => {
+  vi.stubEnv('GWS_EA_WHATSAPP_DIR', linking.options.directory);
+  const { socket, code } = await connect();
+  await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
+  await socket.emit('connection.update', {
+    connection: 'close',
+    lastDisconnect: {
+      error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+      date: new Date(),
+    },
+  });
+  const loggedOut = (await readWhatsAppLink(linking.options.directory))!;
+  const legacyAt = '2026-11-26T10:15:00.000Z';
+  await writeWhatsAppLink(linking.options.directory, {
+    ...loggedOut,
+    state: 'needs-relink',
+    outage: { id: 'legacy-outage', notified: true },
+    error: { message: 'WhatsApp was logged out', at: legacyAt },
+  });
+
+  await marked('relink-legacy', 'Please re-link WhatsApp.');
+  await linking.link(undefined, undefined, { ...caller, principalMessages: ['relink-legacy'] });
+  const pairingSocket = sockets.at(-1)!;
+  await pairingSocket.emit('connection.update', { connection: 'close' });
+  await vi.waitFor(async () => {
+    expect((await readWhatsAppLink(linking.options.directory))?.state).toBe('needs-relink');
+  });
+
+  const restored = await readWhatsAppLink(linking.options.directory);
+  expect(restored?.outage).toEqual({ id: 'legacy-outage', notified: true, at: legacyAt });
+  const command = lookup('whatsapp-status');
+  if (!command) throw new Error('Missing whatsapp-status command');
+  expect(
+    await command.handler(command.parseArgs({}), {
+      caller: 'agent',
+      agentGroupId: 'main',
+      sessionId: 'main-session',
+      messagingGroupId: 'principal-dm',
+    }),
+  ).toMatchObject({ state: 'needs-relink', loggedOutAt: legacyAt });
+});
+
+it('skips writing an outage note if pairing starts during the timezone lookup', async () => {
+  await writeWhatsAppLink(linking.options.directory, {
+    schema_version: 1,
+    state: 'needs-relink',
+    number: '+15550000000',
+    principalNumber: '+447700900123',
+    outage: { id: 'race-outage', at: '2026-11-26T10:15:00.000Z' },
+  });
+  const db = getDb();
+  const originalHasTable = db.hasTable.bind(db);
+  const spy = vi.spyOn(db, 'hasTable').mockImplementation(async (name: string) => {
+    if (name === 'gws_ea_whereabouts_base') {
+      await writeWhatsAppLink(linking.options.directory, {
+        schema_version: 1,
+        state: 'linking',
+        number: '+15550000000',
+        principalNumber: '+447700900123',
+        outage: { id: 'race-outage', at: '2026-11-26T10:15:00.000Z' },
+        pairing: { expiresAt: Date.now() + 60_000, previousState: 'needs-relink' },
+      });
+    }
+    return originalHasTable(name);
+  });
+  try {
+    await linking.syncMainNotes({ force: true });
+  } finally {
+    spy.mockRestore();
+  }
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(0);
+});
+
+it('still syncs pending WhatsApp notes during chat lifecycle sweep when profile setup fails', async () => {
+  await enableLinkRecoveryLifecycle();
+  const { socket, code } = await connect();
+  await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
+  const bound = (await readWhatsAppLink(linking.options.directory))!;
+  await writeWhatsAppLink(linking.options.directory, {
+    ...bound,
+    profilePending: true,
+    principalNumberChanged: {
+      at: '2026-11-27T12:00:00.000Z',
+      verifiedAt: bound.principalVerifiedAt!,
+      phoneJid: '447700900999@s.whatsapp.net',
+    },
+  });
+  const profile = vi.spyOn(socket, 'updateProfileStatus').mockRejectedValue(new Error('Profile service down'));
+  try {
+    await sweepChatLifecycle();
+  } finally {
+    profile.mockRestore();
+  }
+  const notes = (await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:number-changed:'));
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toMatchObject({ channel_type: 'gchat', trigger: 1 });
 });

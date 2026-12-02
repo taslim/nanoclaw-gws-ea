@@ -33,7 +33,7 @@ import { createWhatsAppInbound } from './inbound.js';
 import { downloadWhatsAppMedia } from './media-download.js';
 import { WhatsAppIndex } from './index-store.js';
 import { observeWhatsAppConnection, observeWhatsAppGroup } from './observers.js';
-import { createWhatsAppOutbound } from './outbound.js';
+import { createWhatsAppOutbound, type WhatsAppDirectSendDecision } from './outbound.js';
 import { resolveWaWebVersion, WHATSAPP_BROWSER } from './socket.js';
 export { resolveWaWebVersion } from './socket.js';
 import {
@@ -227,16 +227,19 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     if (!phone) throw new ChannelNotConnectedError();
     return normalizedJid(phone);
   }
-  async function directSendAllowed(person: WhatsAppPerson): Promise<boolean> {
+  async function directSendAllowed(person: WhatsAppPerson): Promise<WhatsAppDirectSendDecision> {
     const current = await readWhatsAppLink(options.directory);
-    if (!current) return false;
-    if (current.principal?.lid === person.lid)
-      return current.principal.phoneJid === person.phoneJid && !isWhatsAppPrincipalUnavailable(current);
-    return !(
-      current.principalNumber &&
+    if (!current) return 'principal-unbound';
+    if (current.principal?.lid === person.lid) {
+      if (current.principal.phoneJid !== person.phoneJid || isWhatsAppPrincipalUnavailable(current))
+        return 'principal-number-changed';
+      return 'allowed';
+    }
+    return current.principalNumber &&
       !current.principal &&
       person.phoneJid === `${current.principalNumber.slice(1)}@s.whatsapp.net`
-    );
+      ? 'principal-unbound'
+      : 'allowed';
   }
   async function record(change: Partial<WhatsAppLink> | ((current: WhatsAppLink) => WhatsAppLink)): Promise<void> {
     const updated = await updateWhatsAppLink(options.directory, (current) => {
@@ -319,13 +322,15 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         let chat = key.remoteJid;
         if (!chat.endsWith('@g.us')) {
           const person = await resolvePerson(current, index, chat);
-          if (!person || !(await directSendAllowed(person)) || !(await contacts.retry(key.id))) return undefined;
+          if (!person || (await directSendAllowed(person)) !== 'allowed' || !(await contacts.retry(key.id)))
+            return undefined;
           chat = `${person.lid}@lid`;
         }
         return index.message(chat, key.id)?.fromMe ? index.wireMessage(chat, key.id) : undefined;
       },
     });
     socket = current;
+    let currentLoggedOut = false;
     pairable = { socket: current, announced: pairingAnnounced(current) };
     const answers = createAnswers({
       state,
@@ -426,6 +431,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
           : current.user?.id
             ? await resolvePerson(current, index, current.user.id)
             : undefined;
+        if (stopped || unlinking || socket !== current || currentLoggedOut) return;
         if (link?.number && account?.phoneJid !== `${link.number.slice(1)}@s.whatsapp.net`) {
           socket = undefined;
           discardInbound = true;
@@ -434,8 +440,23 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
           await observeWhatsAppConnection({ connection: 'close' }, link);
           return;
         }
+        let opened = false;
+        const updated = await updateWhatsAppLink(options.directory, (stored) => {
+          if (
+            !stored ||
+            stored.state === 'needs-relink' ||
+            stopped ||
+            unlinking ||
+            socket !== current ||
+            currentLoggedOut
+          )
+            return stored;
+          opened = true;
+          return { ...stored, state: 'connected', ...(account ? { account } : {}), error: undefined };
+        });
+        if (updated) link = updated;
+        if (!opened) return;
         connected = true;
-        await record({ state: 'connected', ...(account ? { account } : {}), error: undefined });
         await contacts.notify();
         await observeWhatsAppConnection(update, link);
         link = await readWhatsAppLink(options.directory);
@@ -448,6 +469,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         const error = update.lastDisconnect?.error;
         const code = error && 'output' in error ? (error.output as { statusCode?: number }).statusCode : undefined;
         if (code === DisconnectReason.loggedOut) {
+          currentLoggedOut = true;
           auth.clear({ kind: 'logged-out', account: indexAccount() });
           const at = new Date(now()).toISOString();
           await record((current) => ({

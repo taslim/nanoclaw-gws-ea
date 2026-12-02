@@ -116,13 +116,18 @@ function bindingFingerprint(record: WhatsAppLink): string {
     .slice(0, 16);
 }
 
+function isoTimestamp(value: string | undefined): string | undefined {
+  return value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
+}
+
 async function ensureOutageRecord(directory: string, record: WhatsAppLink): Promise<WhatsAppLink> {
   if (record.outage) return record;
   const updated = await updateWhatsAppLink(directory, (current) => {
     if (!current || current.state !== 'needs-relink' || current.outage) return current;
+    const at = isoTimestamp(current.error?.at);
     return {
       ...current,
-      outage: { id: randomBytes(12).toString('hex'), ...(current.error?.at ? { at: current.error.at } : {}) },
+      outage: { id: randomBytes(12).toString('hex'), ...(at ? { at } : {}) },
     };
   });
   return updated ?? record;
@@ -139,10 +144,13 @@ async function deliverOutageNote(
   if (syncedNoteIds?.has(id)) return true;
   const legacyAlreadyNotified = withOutage.outage.notified === true;
   const timezone = await principalTimezoneForWhatsApp(outageAt(withOutage));
+  const latest = await readWhatsAppLink(directory);
+  if (!latest || latest.state !== 'needs-relink' || latest.pairing || latest.outage?.id !== withOutage.outage.id)
+    return false;
   const result = await writeNoteForMain({
     id,
-    timestamp: outageAt(withOutage) ?? new Date().toISOString(),
-    text: outageNoteText(withOutage, legacyAlreadyNotified, timezone),
+    timestamp: outageAt(latest) ?? new Date().toISOString(),
+    text: outageNoteText(latest, legacyAlreadyNotified, timezone),
     wake: !legacyAlreadyNotified,
   });
   if (result === 'written' || result === 'already-written') {
@@ -383,18 +391,24 @@ export class WhatsAppLinking {
       await claimInstanceWhatsApp(this.options.paths, this.options.instanceId, number);
       const expiresAt = Date.now() + PAIRING_WINDOW_MS;
       this.pairingDeadline = expiresAt;
-      await updateWhatsAppLink(this.options.directory, (current) => ({
-        schema_version: 1,
-        state: 'linking',
-        number,
-        principalNumber,
-        ...(current?.account ? { account: current.account } : {}),
-        ...(current?.principal ? { principal: current.principal } : {}),
-        ...(current?.principalVerifiedAt ? { principalVerifiedAt: current.principalVerifiedAt } : {}),
-        ...(current?.outage ? { outage: current.outage } : {}),
-        ...(current?.principalNumberChanged ? { principalNumberChanged: current.principalNumberChanged } : {}),
-        pairing: { expiresAt, previousState: current ? 'needs-relink' : null },
-      }));
+      await updateWhatsAppLink(this.options.directory, (current) => {
+        const legacyOutageAt = current?.outage && !current.outage.at ? isoTimestamp(current.error?.at) : undefined;
+        const outage = current?.outage
+          ? { ...current.outage, ...(legacyOutageAt ? { at: legacyOutageAt } : {}) }
+          : undefined;
+        return {
+          schema_version: 1,
+          state: 'linking',
+          number,
+          principalNumber,
+          ...(current?.account ? { account: current.account } : {}),
+          ...(current?.principal ? { principal: current.principal } : {}),
+          ...(current?.principalVerifiedAt ? { principalVerifiedAt: current.principalVerifiedAt } : {}),
+          ...(outage ? { outage } : {}),
+          ...(current?.principalNumberChanged ? { principalNumberChanged: current.principalNumberChanged } : {}),
+          pairing: { expiresAt, previousState: current ? 'needs-relink' : null },
+        };
+      });
       this.arm(expiresAt);
       try {
         await startChannelAdapter('whatsapp');
@@ -674,8 +688,11 @@ onHostStart(async () => {
   else await syncWhatsAppMainNotes(directory);
 });
 registerChatLifecycleTask('gws-ea-whatsapp:link', async () => {
-  await runtime?.resumeConnectedSetup();
-  await runtime?.syncMainNotes();
+  try {
+    await runtime?.resumeConnectedSetup();
+  } finally {
+    await runtime?.syncMainNotes();
+  }
 });
 onHostShutdown(() => {
   runtime?.close();

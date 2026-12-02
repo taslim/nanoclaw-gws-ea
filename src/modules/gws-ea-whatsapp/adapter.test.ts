@@ -208,6 +208,48 @@ describe('WhatsApp transport lifecycle', () => {
     });
     await adapter.teardown();
   });
+
+  it('does not let a stale open completion overwrite a concurrent logged-out close', async () => {
+    const adapter = create();
+    await adapter.setup(setup());
+    await adapter.reconnect();
+    await sockets[0].emit('creds.update', { registered: true });
+    let enteredResolve!: () => void;
+    const resolveEntered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    let releaseResolve!: () => void;
+    const resolveGate = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    const originalStore = sockets[0].signalRepository.lidMapping.storeLIDPNMappings;
+    sockets[0].signalRepository.lidMapping.storeLIDPNMappings = async (pairs) => {
+      enteredResolve();
+      await resolveGate;
+      await originalStore(pairs);
+    };
+
+    const pendingOpen = sockets[0].emit('connection.update', { connection: 'open' });
+    await resolveEntered;
+    await sockets[0].emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: {
+        error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+        date: new Date(),
+      },
+    });
+    releaseResolve();
+    await pendingOpen;
+
+    expect(adapter.isConnected()).toBe(false);
+    const saved = await readWhatsAppLink(directory);
+    expect(saved?.state).toBe('needs-relink');
+    expect(saved?.outage).toEqual({ id: expect.any(String), at: '2026-10-18T12:00:00.000Z' });
+    await expect(
+      adapter.deliver('12000@lid', null, { kind: 'chat', content: { text: 'Hi' }, deliveryId: 'stale-open-row' }),
+    ).rejects.toMatchObject({ guardId: 'gws-ea-whatsapp:needs-relink' });
+    await adapter.teardown();
+  });
 });
 
 it('leaves exactly the requested group through the live native socket, and propagates failures', async () => {

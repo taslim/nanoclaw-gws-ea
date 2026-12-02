@@ -68,11 +68,13 @@ function words(content: Record<string, unknown>): string {
   return '';
 }
 
+export type WhatsAppDirectSendDecision = 'allowed' | 'principal-unbound' | 'principal-number-changed';
+
 export interface WhatsAppOutboundOptions {
   readonly index: WhatsAppIndex;
   readonly contacts: WhatsAppContacts;
   readonly resolvePerson: (jid: string) => Promise<WhatsAppPerson | undefined>;
-  readonly directSendAllowed: (person: WhatsAppPerson) => Promise<boolean>;
+  readonly directSendAllowed: (person: WhatsAppPerson) => Promise<WhatsAppDirectSendDecision>;
   readonly link: () => Promise<WhatsAppLink | undefined>;
   readonly state: SqliteStateAdapter;
   readonly socket: () => WhatsAppSocket | undefined;
@@ -208,7 +210,15 @@ export function createWhatsAppOutbound(options: WhatsAppOutboundOptions) {
       if (!platformId.endsWith('@g.us') && !person)
         throw new Error('WhatsApp first contact requires a resolved recipient');
       if (person) {
-        if (!(await options.directSendAllowed(person)))
+        const directSend = await options.directSendAllowed(person);
+        if (directSend === 'principal-number-changed') {
+          options.index.complete(key);
+          throw new OutboundRefusedError(
+            'gws-ea-whatsapp:principal-number-changed',
+            'The principal’s WhatsApp phone number changed, so WhatsApp cannot be used for them. Reply in Google Chat instead; changing the bound WhatsApp number requires their operator to unlink WhatsApp first and complete a fresh binding.',
+          );
+        }
+        if (directSend !== 'allowed')
           throw new OutboundRefusedError(
             'gws-ea-whatsapp:principal-unbound',
             'The principal must send the binding code from their own WhatsApp before the assistant can write to them.',
