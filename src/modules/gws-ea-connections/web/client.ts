@@ -280,7 +280,9 @@ export const CONNECTIONS_PAGE_SCRIPT = String.raw`
           continue;
         }
         // A new definition waits for its row to be drawn again, so a choice never saves what the page does not show.
+        // Doubt about a save to the old definition ends here: the redraw shows the new one as the server has it.
         if (row.dataset.toolHash !== tool.definitionHash) {
+          uncertainTools.delete(tool.name);
           setRowDisabled(row, true);
           continue;
         }

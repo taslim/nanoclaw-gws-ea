@@ -4090,4 +4090,93 @@ describe('tool titles', () => {
     },
     30_000,
   );
+
+  it.skipIf(!chromePath)(
+    'offers a tool again once its new definition is drawn, though a save to the old one could not be confirmed',
+    async () => {
+      serve(recipesServer);
+      await post('/connections/add', { url: RECIPES, name: 'Bistro' });
+      let app = await onlyApp();
+      await post('/connections/connect', { id: app.id, version: String(app.version) });
+      app = await onlyApp();
+      const pinSorted = async (title?: string) => {
+        const pinned = await store.pinTools(app.id, {
+          instructions: null,
+          tools: [{ name: 'alpha_tool', ...(title ? { title } : {}), inputSchema: { type: 'object', properties: {} } }],
+        });
+        await store.applyToolLabels(app.id, [
+          {
+            name: 'alpha_tool',
+            definitionHash: pinned.tools[0]!.definitionHash,
+            label: 'ask_first',
+            source: 'sorter',
+            summary: 'Read alpha state',
+            reason: 'Read-only',
+          },
+        ]);
+      };
+      await pinSorted();
+
+      const browser = await chromium.launch({ executablePath: chromePath, headless: true });
+      try {
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        await context.route(`https://${HOST}/**`, async (route) => {
+          const sent = route.request();
+          const url = new URL(sent.url());
+          if (sent.method() === 'POST' && url.pathname === '/connections/tool-label') {
+            // The app changes the tool while the save is out, and the save's answer is lost.
+            await pinSorted('Look up alpha');
+            await route.fulfill({
+              status: 500,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ok: false, error: 'Ambiguous failure' }),
+            });
+            return;
+          }
+          const headers = await sent.allHeaders();
+          const forwarded = Object.fromEntries(
+            ['accept', 'content-type', 'origin', 'sec-fetch-site'].flatMap((name) =>
+              headers[name] ? [[name, headers[name]]] : [],
+            ),
+          );
+          const reply = await request(
+            `${url.pathname}${url.search}`,
+            sent.method(),
+            forwarded,
+            sent.postData() ?? undefined,
+          );
+          await route.fulfill({
+            status: reply.status,
+            headers: Object.fromEntries(
+              Object.entries(reply.headers).flatMap(([name, value]) =>
+                CONNECTION_HEADERS.has(name) || value === undefined
+                  ? []
+                  : [[name, Array.isArray(value) ? value.join(', ') : value]],
+              ),
+            ),
+            body: reply.body,
+          });
+        });
+
+        const page = await context.newPage();
+        page.setDefaultTimeout(8000);
+        const pageErrors: string[] = [];
+        page.on('pageerror', (error) => pageErrors.push(error.message));
+        await page.goto(`https://${HOST}/connections/app/${app.id}`);
+        const row = page.locator('[data-tool-row="alpha_tool"]');
+        await row.getByRole('radio', { name: 'Just do it' }).click();
+
+        await expect.poll(() => row.locator('.tool-name').textContent(), { timeout: 8000 }).toBe('Look up alpha');
+        const choices = row.getByRole('radio');
+        await expect
+          .poll(() => choices.evaluateAll((options) => options.map((option) => option.matches(':disabled'))))
+          .toEqual([false, false]);
+        expect(await row.getAttribute('data-unconfirmed')).toBeNull();
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    },
+    30_000,
+  );
 });
