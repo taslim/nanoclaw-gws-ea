@@ -468,7 +468,7 @@ function appList(state: ConnectionsPageState, assistant: string): string {
       ? renderSection({
           id: 'more-apps-heading',
           title: apps.length || operators.length ? 'More apps' : 'Apps',
-          body: `<ul class="more">${available.map(({ entry, app }) => moreItem(entry, app, canChange)).join('')}${canChange ? addItem() : ''}</ul>`,
+          body: `<ul class="more">${available.map(({ entry, app }) => moreItem(entry, app, canChange)).join('')}${canChange ? addItem() : ''}</ul>${canChange && available.length ? shareLine(`${assistant} will share data with the apps you connect.`) : ''}`,
         })
       : '';
   return `${heading}${unavailable}${needsYou(state)}${yours}${operator}${more}`;
@@ -499,8 +499,8 @@ function addForm(state: ConnectionsPageState): string {
 
 /* ----- Connecting ----- */
 
-function trustLine(): string {
-  return `<p class="trust-line">${icon('shield')}<span>Only connect apps you trust.</span></p>`;
+function shareLine(sentence: string): string {
+  return `<p class="trust-line">${icon('shield')}<span>${escapeHtml(sentence)}</span></p>`;
 }
 
 function primary(label: string, pendingLabel: string): string {
@@ -521,15 +521,14 @@ function inputField(id: string, name: string, label: string, type: 'text' | 'pas
   });
 }
 
-/** A custom app the operator never reviewed says once, beside its button, that it is the principal's to trust. */
 function connectForm(
   app: ConnectionApp,
   entry: CatalogEntry | undefined,
   verb: string,
   state: ConnectionsPageState,
+  trust: string,
 ): string {
   const signInHost = (app.issuer === null ? undefined : hostOf(app.issuer)) ?? app.host;
-  const trust = entry ? '' : trustLine();
   const signIn = entry ? verb : `Continue to ${signInHost}`;
   switch (app.auth) {
     case 'none':
@@ -550,8 +549,8 @@ const DEVICE_ENDED = {
   not_offered: 'This app isn’t available right now.',
 } satisfies Record<DeviceSignInFailure, string>;
 
-function catalogConnectForm(entry: CatalogEntry, label: string, pendingLabel: string): string {
-  return `<form method="post" action="/connections/catalog-connect" data-sign-in><input type="hidden" name="entry" value="${escapeHtml(entry.id)}">${primary(label, pendingLabel)}</form>`;
+function catalogConnectForm(entry: CatalogEntry, label: string, pendingLabel: string, share: string): string {
+  return `<form method="post" action="/connections/catalog-connect" data-sign-in><input type="hidden" name="entry" value="${escapeHtml(entry.id)}">${share}${primary(label, pendingLabel)}</form>`;
 }
 
 /**
@@ -563,26 +562,40 @@ function deviceSignInPanel(
   entry: CatalogEntry,
   verb: string,
   view: DeviceSignInView | undefined,
+  share: string,
 ): string {
   switch (view?.status) {
     case 'waiting':
       return `<div class="device" data-device-sign-in="${escapeHtml(app.id)}" data-device-state="waiting"><ol class="steps"><li><h2 class="step-title">Sign in to ${escapeHtml(entry.name)}</h2><a class="button button-primary" id="device-address" href="${escapeHtml(view.verificationUrl)}" target="_blank" rel="noopener noreferrer"><span>Open ${escapeHtml(entry.name)}</span>${icon('external')}</a></li><li><h2 class="step-title">Approve this phrase</h2><div class="copy-field phrase"><code id="device-phrase">${escapeHtml(view.phrase)}</code>${renderCopyButton('device-phrase', 'Copy phrase')}</div></li></ol><p class="device-status" role="status"><span class="spinner" aria-hidden="true"></span><span>Waiting for you to approve in ${escapeHtml(entry.name)}</span></p></div>`;
     case 'ended':
-      return `${notice(`${DEVICE_ENDED[view.reason]} Nothing changed.`)}${catalogConnectForm(entry, 'Try again', 'Starting…')}`;
+      return `${notice(`${DEVICE_ENDED[view.reason]} Nothing changed.`)}${catalogConnectForm(entry, 'Try again', 'Starting…', share)}`;
     case 'idle':
     case 'connected':
     case undefined:
-      return catalogConnectForm(entry, verb, 'Starting…');
+      return catalogConnectForm(entry, verb, 'Starting…', share);
   }
 }
 
-function connectPanel(subject: AppPageSubject, state: ConnectionsPageState): string {
+function connectPanel(subject: AppPageSubject, state: ConnectionsPageState, assistant: string): string {
   if (!state.listing.canChange) return notice(OPERATOR_NEEDED);
   const { app, entry } = subject;
-  const verb = app?.status === 'needs_reconnecting' ? 'Reconnect' : 'Connect';
-  if (!app) return catalogConnectForm(entry, verb, 'Opening…');
-  if (app.transport === 'host_cli' && entry) return deviceSignInPanel(app, entry, verb, state.deviceSignIn);
-  return connectForm(app, entry, verb, state);
+  const reconnecting = app?.status === 'needs_reconnecting';
+  const verb = reconnecting ? 'Reconnect' : 'Connect';
+  const name = subject.app ? subject.app.name : subject.entry.name;
+  const share = reconnecting ? '' : shareLine(shareSentence(assistant, name, entry !== undefined));
+  if (!app) return catalogConnectForm(entry, verb, 'Opening…', share);
+  if (app.transport === 'host_cli' && entry) return deviceSignInPanel(app, entry, verb, state.deviceSignIn, share);
+  return connectForm(app, entry, verb, state, share);
+}
+
+/**
+ * Said beside the button that first connects an app, since connecting is what lets data reach it; reconnecting renews
+ * what was already agreed. An app the operator never reviewed is also the principal's to trust.
+ */
+function shareSentence(assistant: string, name: string, reviewed: boolean): string {
+  return reviewed
+    ? `${assistant} will share data with ${name}.`
+    : `${assistant} will share data with ${name}, so only connect apps you trust.`;
 }
 
 /* ----- An app's page ----- */
@@ -739,7 +752,7 @@ function connectedPage(
   const showReview = Boolean(connected && pin && !checking && pin.needsReview);
   const reconnect =
     app.status === 'needs_reconnecting'
-      ? `<div class="card card-lifted reconnect-card"><p class="card-title">${escapeHtml(`${assistant} can’t use ${app.name} until you reconnect it`)}</p>${connectPanel(subject, state)}</div>`
+      ? `<div class="card card-lifted reconnect-card"><p class="card-title">${escapeHtml(`${assistant} can’t use ${app.name} until you reconnect it`)}</p>${connectPanel(subject, state, assistant)}</div>`
       : '';
   const body = !pin
     ? toolsSkeleton()
@@ -755,7 +768,7 @@ function connectPage(subject: AppPageSubject, state: ConnectionsPageState, assis
   const lead = entry ? `<p class="app-lead">${escapeHtml(entry.goodFor)}</p>` : '';
   const fact = entry?.requirements ? `<p class="app-fact">${escapeHtml(entry.requirements)}</p>` : '';
   const dialog = subject.app ? renameDialog(subject.app) : '';
-  return `<div class="app-connect">${appHeader(subject, assistant, true)}${lead}${fact}<div class="connect-panel">${connectPanel(subject, state)}</div>${dialog}</div>`;
+  return `<div class="app-connect">${appHeader(subject, assistant, true)}${lead}${fact}<div class="connect-panel">${connectPanel(subject, state, assistant)}</div>${dialog}</div>`;
 }
 
 /** A connected app, or one whose connection lapsed with its actions still known, shows what it can do. */
@@ -1160,6 +1173,7 @@ const STYLE = `
 .trust-line { display: flex; align-items: center; gap: 8px; margin-top: 28px; color: var(--muted); font-size: 14px; }
 .trust-line .icon { width: 16px; height: 16px; color: var(--icon); }
 .trust-line + .action-bar { margin-top: 12px; }
+.more + .trust-line { margin-top: 16px; }
 .connect-panel > form > input + .trust-line { margin-top: 0; }
 .change-client { margin-top: 12px; }
 .change-client .button { margin-left: -14px; }

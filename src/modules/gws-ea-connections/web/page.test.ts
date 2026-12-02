@@ -462,7 +462,7 @@ describe('adding and connecting an OAuth app that needs a client', () => {
       expect(body).toContain(LEDGERLY_REDIRECT);
       expect(body).toContain('name="clientId"');
       expect(body).toContain('name="clientSecret"');
-      expect(body).toContain('Only connect apps you trust.');
+      expect(body).toContain(`Juno will share data with ${stored.name}, so only connect apps you trust.`);
       expect(body).toContain('data-copy-from="redirect-uri"');
     }
 
@@ -1664,7 +1664,8 @@ describe('the catalog on the page', () => {
     expect(view.status).toBe(200);
     expect(view.body).toContain('name="clientId"');
     expect(view.body).toContain('Looking up notes and transcripts of meetings Granola recorded');
-    expect(view.body).not.toContain('Only connect apps you trust.');
+    expect(view.body).toContain(`Juno will share data with ${app.name}.`);
+    expect(view.body).not.toContain('only connect apps you trust');
   });
 
   it('lists an app added earlier by address on an entry’s host under Your apps, and not again under More apps', async () => {
@@ -2037,6 +2038,7 @@ describe('page states', () => {
     expect(operator).toContain('<span class="row-title">Ledgerly</span>');
     expect(operator).toContain('<span class="row-sub">app.ledgerly.example.test</span>');
     expect(sectionTitles(reply.body)).toEqual(['Set up by your operator', 'More apps']);
+    expect(listSection(reply.body, 'More apps')).toContain('Juno will share data with the apps you connect.');
     expect(reply.body).not.toContain('calendar');
     expect(reply.body.match(/<(?:a|button)[^>]*role="menuitem"[^>]*>([^<]*)</gu)).toEqual([
       '<button type="submit" role="menuitem" tabindex="-1" data-pending-label="Disconnecting…" data-danger>Disconnect<',
@@ -2058,6 +2060,7 @@ describe('page states', () => {
     expect(list.body).not.toContain('href="/connections/new"');
     expect(list.body).not.toContain('/connect"');
     expect(list.body).not.toContain('/connections/catalog-connect');
+    expect(list.body).not.toContain('will share data with');
     const page = (await request(`/connections/app/${app.id}`)).body;
     expect(page).toContain('action="/connections/delete"');
     expect(page).not.toContain('action="/connections/connect"');
@@ -2661,6 +2664,8 @@ describe('tool approvals review and held-call details', () => {
     expect(listSection(listReconnect.body, 'Your apps')).toContain('aria-label="Reconnect Recipes"');
     const reconnectPage = (await request(`/connections/app/${app.id}`)).body;
     expect(reconnectPage).toContain('Juno can’t use Recipes until you reconnect it');
+    // Reconnecting renews what was agreed at the first connect, so it does not say it again.
+    expect(reconnectPage).not.toContain('will share data with');
     expect(reconnectPage).toContain('data-tool-row="search_recipes"');
 
     // A disconnected unpinned app does not spin in Checking… or poll forever; it offers Connect.
