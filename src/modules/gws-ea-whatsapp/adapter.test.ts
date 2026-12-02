@@ -180,7 +180,7 @@ describe('WhatsApp transport lifecycle', () => {
     await adapter.teardown();
   });
 
-  it('clears auth on logout, keeps a needs-relink adapter, and holds its sends after restart', async () => {
+  it('clears auth on logout, persists outage state, keeps a needs-relink adapter, and refuses sends immediately after restart', async () => {
     let adapter = create();
     await adapter.setup(setup());
     await adapter.reconnect();
@@ -192,7 +192,9 @@ describe('WhatsApp transport lifecycle', () => {
         date: new Date(),
       },
     });
-    expect((await readWhatsAppLink(directory))?.state).toBe('needs-relink');
+    const saved = await readWhatsAppLink(directory);
+    expect(saved?.state).toBe('needs-relink');
+    expect(saved?.outage).toEqual({ id: expect.any(String), at: '2026-10-18T12:00:00.000Z' });
     await adapter.teardown();
     adapter = create();
     await adapter.setup(setup());
@@ -200,7 +202,10 @@ describe('WhatsApp transport lifecycle', () => {
     expect(sockets).toHaveLength(1);
     await expect(
       adapter.deliver('12000@lid', null, { kind: 'chat', content: { text: 'Hi' }, deliveryId: 'row' }),
-    ).rejects.toBeInstanceOf(ChannelNotConnectedError);
+    ).rejects.toMatchObject({
+      guardId: 'gws-ea-whatsapp:needs-relink',
+      reason: expect.stringContaining('logged out since Oct 18, 2026'),
+    });
     await adapter.teardown();
   });
 });

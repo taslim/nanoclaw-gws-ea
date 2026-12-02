@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
@@ -573,4 +574,42 @@ it.each(['job', 'moving'] as const)('does not take outreach ownership from an ac
     error: { message: expect.stringContaining('another assistant session') },
   });
   expect(await getChat(String(first.chat))).toMatchObject({ state, serving_agent_group_id: 'peer' });
+});
+
+it('reports truthful WhatsApp link state when chat_reach_out is refused while disconnected', async () => {
+  await mark('principal-outreach');
+  await h.socket().emit('connection.update', {
+    connection: 'close',
+    lastDisconnect: {
+      error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+      date: new Date(),
+    },
+  });
+  expect(await request(fields)).toMatchObject({
+    ok: false,
+    error: {
+      code: 'forbidden',
+      message: expect.stringMatching(/logged out since Oct 18, 2026[\s\S]*whatsapp_link/u),
+    },
+  });
+  await h.writeLink({
+    schema_version: 1,
+    state: 'linking',
+    number: '+15550000000',
+    pairing: { expiresAt: Date.now() + 180_000, previousState: 'needs-relink' },
+  });
+  expect(await request(fields)).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('waiting for a pairing code') },
+  });
+  await h.writeLink({ schema_version: 1, state: 'connected', number: '+15550000000' });
+  expect(await request(fields)).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('temporarily reconnecting') },
+  });
+  fs.rmSync(path.join(h.directory, 'link.json'), { force: true });
+  expect(await request(fields)).toMatchObject({
+    ok: false,
+    error: { code: 'forbidden', message: expect.stringContaining('not linked yet') },
+  });
 });

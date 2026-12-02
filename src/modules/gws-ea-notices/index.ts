@@ -84,7 +84,6 @@ import {
 } from '../gws-ea-profile/db.js';
 import { noteNames, writeNoteForMain, type NoteNames, type NotePiece } from '../gws-ea-profile/main-note.js';
 import { gwsEaNoticesMigration } from './migration.js';
-import './whatsapp.js';
 
 registerMigration(gwsEaNoticesMigration);
 

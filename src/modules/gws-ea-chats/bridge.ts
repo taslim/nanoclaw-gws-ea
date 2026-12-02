@@ -40,6 +40,7 @@ import { getExternalChatAgentGroupId, getMainAgentGroupId, loadPrincipalRecogniz
 import { requirePrincipalMessage } from '../gws-ea-profile/marks.js';
 import { isDuplicateNote, writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import type { WhatsAppAdapter } from '../gws-ea-whatsapp/adapter.js';
+import { whatsAppUnavailableActionReason } from '../gws-ea-whatsapp/status.js';
 import { checkLinksOpenable, LinkCheckUnavailableError, LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { googleLinksIn, fileProbeUrl } from '../gws-ea-workspace/links.js';
 import { probeLink, ProbeUnavailableError } from '../gws-ea-workspace/probe.js';
@@ -393,6 +394,11 @@ const handoff: ActionAnswer = async (content, session, requestId) => {
   const message = textOf(content.message, 'message', MAX_MESSAGE);
   if (content.job !== undefined && typeof content.job !== 'boolean') throw invalidArgs('job must be true or false.');
   const people = peopleOf(content.people);
+  const targetGroup = await getMessagingGroup(chatId);
+  if (targetGroup?.channel_type === 'whatsapp') {
+    const adapter = getChannelAdapterExact(targetGroup.instance ?? targetGroup.channel_type);
+    if (!adapter?.isConnected()) throw forbidden(await whatsAppUnavailableActionReason('handoff'));
+  }
   const members = await refreshChatMembership(chatId);
   return inChatConversation(chatId, async () => {
     const chat = await getChat(chatId);
@@ -555,6 +561,8 @@ const leave: ActionAnswer = async (content) => {
   if (!group || !chat) throw invalidArgs('The chat does not exist.');
   if (chat.state === 'detached') return { chat: id, message: 'The chat is detached.' };
   const adapter = getChannelAdapterExact(group.instance ?? group.channel_type);
+  if (group.channel_type === 'whatsapp' && group.is_group === 1 && !adapter?.isConnected())
+    throw forbidden(await whatsAppUnavailableActionReason('leave'));
   if (!adapter) throw new Error('The chat platform is unavailable.');
   if (group.is_group === 1) {
     if (group.channel_type === 'whatsapp') await (adapter as WhatsAppAdapter).leaveGroup(group.platform_id);

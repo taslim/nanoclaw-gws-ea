@@ -25,6 +25,7 @@ import { requirePrincipalDirectMessage } from '../gws-ea-profile/marks.js';
 import type { WhatsAppAdapter } from '../gws-ea-whatsapp/adapter.js';
 import type { WhatsAppOutreachRequest } from '../gws-ea-whatsapp/contacts.js';
 import type { WhatsAppPerson } from '../gws-ea-whatsapp/paths.js';
+import { whatsAppUnavailableActionReason } from '../gws-ea-whatsapp/status.js';
 import { bookableCalendar, flushChatHandoffs } from './bridge.js';
 import { reopenClosedChat } from './closed-admission.js';
 import { getChat } from './db.js';
@@ -118,7 +119,7 @@ const reachOut: ActionAnswer = async (content, session, requestId) => {
   if (!external) throw forbidden('The assistant cannot work in outside chats yet.');
   const calendar = content.calendar === undefined ? undefined : await bookableCalendar(content.calendar);
   const adapter = getChannelAdapterExact('whatsapp') as WhatsAppAdapter | undefined;
-  if (!adapter?.isConnected()) throw forbidden('WhatsApp is unavailable. Use email or tell the principal.');
+  if (!adapter?.isConnected()) throw forbidden(await whatsAppUnavailableActionReason('reach-out'));
   const resolved: { readonly input: OutreachPerson; readonly person: WhatsAppPerson }[] = [];
   for (const input of people) {
     if (input.person !== undefined && !(await getPerson(input.person)))

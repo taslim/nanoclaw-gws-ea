@@ -18,7 +18,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WhatsAppAuthStore } from '../modules/gws-ea-whatsapp/auth-store.js';
 import { WhatsAppContacts } from '../modules/gws-ea-whatsapp/contacts.js';
 import { WhatsAppIndex } from '../modules/gws-ea-whatsapp/index-store.js';
-import { WhatsAppNoticeStore } from '../modules/gws-ea-notices/whatsapp-store.js';
 import { writeWhatsAppLink } from '../modules/gws-ea-whatsapp/paths.js';
 import { CONTROL_PLANE_ROOT } from './paths.js';
 import {
@@ -411,10 +410,12 @@ describe('snapshots', STAGING, () => {
     const account = () => '15550000000@s.whatsapp.net';
     const link = {
       schema_version: 1 as const,
-      state: 'connected' as const,
+      state: 'needs-relink' as const,
       number: '+15550000000',
       principal: { lid: '12000', phoneJid: '447700900123@s.whatsapp.net' },
       principalVerifiedAt: '2026-01-01T00:00:00.000Z',
+      outage: { id: phase, at: '2026-01-02T00:00:00.000Z' },
+      principalNumberChanged: { at: '2026-01-02T00:05:00.000Z', verifiedAt: '2026-01-01T00:00:00.000Z' },
     };
     await writeWhatsAppLink(directory, link);
     const auth = new WhatsAppAuthStore(directory);
@@ -431,12 +432,8 @@ describe('snapshots', STAGING, () => {
       reachoutTimeLock: { isActive: true, timeEnforcementEnds: new Date('2030-01-01T00:00:00.000Z') },
     });
     contacts.close();
-    const notices = new WhatsAppNoticeStore(directory);
-    notices.accept(phase, { id: phase, kind: 'needs-relink', link, text: 'Tell main once' });
-    notices.delivered(phase);
-    notices.close();
     return Promise.all(
-      ['auth.sqlite', 'messages.sqlite', 'contacts.sqlite', 'notices.sqlite', 'link.json'].map((file) =>
+      ['auth.sqlite', 'messages.sqlite', 'contacts.sqlite', 'link.json'].map((file) =>
         readFile(path.join(directory, file)),
       ),
     );
@@ -449,7 +446,7 @@ describe('snapshots', STAGING, () => {
     const snapshot = await takeSnapshot(layout, UPDATE, a);
     const current = await accountFiles(layout.root, 'after-snapshot');
     await restoreSnapshot(layout, UPDATE, ROLLBACK);
-    const files = ['auth.sqlite', 'messages.sqlite', 'contacts.sqlite', 'notices.sqlite', 'link.json'];
+    const files = ['auth.sqlite', 'messages.sqlite', 'contacts.sqlite', 'link.json'];
     const bytes = (root: string) =>
       Promise.all(files.map((file) => readFile(path.join(root, 'secrets/whatsapp', file))));
     expect(await bytes(layout.root)).toEqual(current);

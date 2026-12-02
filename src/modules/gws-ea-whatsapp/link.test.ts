@@ -39,7 +39,7 @@ import { resolveControlPlanePaths } from '../../gws-ea/paths.js';
 import { reserveInstance } from '../../gws-ea/journal.js';
 import { getInstanceReservation } from '../../gws-ea/registry.js';
 import { preparePrincipalMessageContent } from '../gws-ea-profile/marks.js';
-import { isVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
+import { isVerifiedPrincipalUser, principalContact, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
 import {
   bindPrincipalIdentity,
   bindWhatsAppPrincipal,
@@ -57,21 +57,22 @@ import { WhatsAppAuthStore } from './auth-store.js';
 import { WhatsAppLinking, whatsAppLinking } from './link.js';
 import { deliverSessionMessages, getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
 import { dispatch } from '../../cli/dispatch.js';
-import { registerWhatsAppObserver, type WhatsAppLinkNotice } from './observers.js';
+import { lookup } from '../../cli/registry.js';
+import { startHostModules } from '../../host-lifecycle.js';
+import { requestWake } from '../../request-wake.js';
 import * as channelRegistry from '../../channels/channel-registry.js';
 import * as instanceRegistry from '../../gws-ea/registry.js';
 import * as mainNotes from '../gws-ea-profile/main-note.js';
 import { sweepChatLifecycle } from '../gws-ea-chats/lifecycle.js';
 import { chatsMigration } from '../gws-ea-chats/migration.js';
+import { useFakeGateway } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 
 const instanceId = '12345678-1234-4234-8234-123456789abc';
 let root: string;
 let linking: WhatsAppLinking;
 let sockets: FakeSocket[];
-let notices: WhatsAppLinkNotice[];
 /** Holds back each new socket's pairing announcement, as a slow or failing WhatsApp server would. */
 let holdPairingAnnouncement: boolean;
-let unobserve: (() => void) | undefined;
 const onInbound = vi.fn(async (platformId: string, threadId: string | null, message: InboundMessage) =>
   routeInbound({
     channelType: 'whatsapp',
@@ -84,6 +85,7 @@ const onInbound = vi.fn(async (platformId: string, threadId: string | null, mess
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  useFakeGateway();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-link-'));
   storage.data = path.join(root, 'data');
   const paths = resolveControlPlanePaths({
@@ -136,14 +138,7 @@ beforeEach(async () => {
     verifiedAt: new Date().toISOString(),
   });
   sockets = [];
-  notices = [];
   holdPairingAnnouncement = false;
-  unobserve = registerWhatsAppObserver({
-    onLinkNotice: async (notice) => {
-      notices.push(notice);
-      return true;
-    },
-  });
   registerChannelAdapter('whatsapp', {
     factory: () =>
       fs.existsSync(path.join(directory, 'link.json'))
@@ -173,7 +168,6 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   linking?.close();
-  unobserve?.();
   vi.unstubAllEnvs();
   await teardownChannelAdapters();
   await closeDb();
@@ -262,12 +256,15 @@ interface MailboxRow {
   readonly content: string;
   readonly channel_type: string;
   readonly platform_id: string;
+  readonly trigger: number;
 }
 async function mailboxRows(): Promise<MailboxRow[]> {
   const { session } = await resolveSession('main', 'principal-dm', null, 'agent-shared');
   const db = new Database(inboundDbPath('main', session.id), { readonly: true });
   try {
-    return db.prepare('SELECT id,content,channel_type,platform_id FROM messages_in ORDER BY seq').all() as MailboxRow[];
+    return db
+      .prepare('SELECT id,content,channel_type,platform_id,trigger FROM messages_in ORDER BY seq')
+      .all() as MailboxRow[];
   } finally {
     db.close();
   }
@@ -564,7 +561,7 @@ it('keeps pending principal messages durable across transport restart and releas
   expect((await mailboxRows()).filter(({ id }) => id === 'durable:main')).toHaveLength(1);
 });
 
-it('requests one code-free logout notice, re-links without numbers, keeps the principal, and restores needs-relink if pairing expires', async () => {
+it('writes one code-free logout note to main, preserves outage timestamp through failed re-link, and notifies main when re-link connects', async () => {
   const { socket, code } = await connect();
   await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
   const principalVerifiedAt = (await readWhatsAppLink(linking.options.directory))?.principalVerifiedAt;
@@ -579,10 +576,19 @@ it('requests one code-free logout notice, re-links without numbers, keeps the pr
   await socket.emit('connection.update', logout);
   await socket.emit('connection.update', logout);
   expect(await linking.status()).toMatchObject({ state: 'needs-relink', principal: { lid: '12000' } });
-  expect(notices).toHaveLength(1);
-  expect(notices[0]).toMatchObject({ kind: 'needs-relink' });
-  expect(notices[0].text).not.toContain('12345678');
-  expect(notices[0].text).not.toContain(code);
+  const afterLogout = await readWhatsAppLink(linking.options.directory);
+  expect(afterLogout?.outage).toEqual({ id: expect.any(String), at: expect.any(String) });
+  const outageNotes = (await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'));
+  expect(outageNotes).toHaveLength(1);
+  expect(outageNotes[0]).toMatchObject({
+    id: `whatsapp-link:outage:${afterLogout!.outage!.id}`,
+    channel_type: 'gchat',
+    trigger: 1,
+  });
+  expect(outageNotes[0].content).toContain('was logged out since');
+  expect(outageNotes[0].content).toContain('whatsapp_link');
+  expect(outageNotes[0].content).not.toContain('12345678');
+  expect(outageNotes[0].content).not.toContain(code);
   await marked('relink', 'Please re-link WhatsApp.');
   expect(await linking.link(undefined, undefined, { ...caller, principalMessages: ['relink'] })).toMatchObject({
     pairingCode: '12345678',
@@ -592,6 +598,9 @@ it('requests one code-free logout notice, re-links without numbers, keeps the pr
   await vi.waitFor(async () =>
     expect(await linking.status()).toMatchObject({ state: 'needs-relink', principal: { lid: '12000' } }),
   );
+  // Original outage id and logout timestamp survive a failed re-link attempt without duplicating the outage note.
+  expect((await readWhatsAppLink(linking.options.directory))?.outage).toEqual(afterLogout?.outage);
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(1);
   await expect(linking.link('+15550000000', '+447700900999', { kind: 'operator' })).rejects.toThrow(/keeps/);
   await linking.link(undefined, undefined, { ...caller, principalMessages: ['relink'] });
   await sockets.at(-1)!.emit('connection.update', { connection: 'open' });
@@ -600,7 +609,17 @@ it('requests one code-free logout notice, re-links without numbers, keeps the pr
     principal: { lid: '12000', phoneJid: '447700900123@s.whatsapp.net' },
     bindingPending: false,
   });
-  expect((await readWhatsAppLink(linking.options.directory))?.principalVerifiedAt).toBe(principalVerifiedAt);
+  const reconnectedLink = await readWhatsAppLink(linking.options.directory);
+  expect(reconnectedLink?.principalVerifiedAt).toBe(principalVerifiedAt);
+  expect(reconnectedLink?.outage).toBeUndefined();
+  expect(reconnectedLink?.reconnectedNoticeId).toBeUndefined();
+  const reconnectedNotes = (await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:reconnected:'));
+  expect(reconnectedNotes).toHaveLength(1);
+  expect(reconnectedNotes[0]).toMatchObject({
+    id: `whatsapp-link:reconnected:${afterLogout!.outage!.id}`,
+    trigger: 1,
+  });
+  expect(reconnectedNotes[0].content).toContain('WhatsApp is connected again as +15550000000.');
 });
 
 it('blocks a bound principal LID whose authenticated phone changed before answers or normal routing', async () => {
@@ -642,7 +661,7 @@ it('unlink removes binding, auth, old held messages and claim, retains the accou
     messages: [principalMessage('old-held', 'Before I prove my number'), principalMessage('bind', code)],
   });
   await linking.unlink();
-  expect(notices).toHaveLength(0);
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(0);
   expect(await linking.status()).toEqual({ state: 'unlinked' });
   expect(await isVerifiedPrincipalUser('whatsapp:12000')).toBe(false);
   expect(fs.existsSync(path.join(linking.options.directory, 'contacts.sqlite'))).toBe(true);
@@ -757,16 +776,10 @@ it('runs the registered main action and operator command through the same native
   }
 });
 
-it('replays an unaccepted logout notice after restart and records acceptance only when its notice owner confirms it', async () => {
+it('defers pending outage notes until host start, retries idempotently, and recovers after state rollback', async () => {
   const { socket, code } = await connect();
   await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
-  unobserve?.();
-  unobserve = registerWhatsAppObserver({
-    onLinkNotice: async (notice) => {
-      notices.push(notice);
-      return false;
-    },
-  });
+  const writeSpy = vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValueOnce('no-principal');
   await socket.emit('connection.update', {
     connection: 'close',
     lastDisconnect: {
@@ -774,22 +787,45 @@ it('replays an unaccepted logout notice after restart and records acceptance onl
       date: new Date(),
     },
   });
-  const pending = await readWhatsAppLink(linking.options.directory);
-  expect(pending?.outage?.notified).not.toBe(true);
+  writeSpy.mockRestore();
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(0);
   linking.close();
   linking = new WhatsAppLinking(linking.options);
-  unobserve();
-  unobserve = registerWhatsAppObserver({
-    onLinkNotice: async (notice) => {
-      notices.push(notice);
-      return true;
-    },
+  vi.mocked(requestWake).mockClear();
+  // Reconcile during channel init does not wake main before session adoption.
+  await linking.reconcile();
+  expect(requestWake).not.toHaveBeenCalled();
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(0);
+  // Host start delivers the pending outage note once, and repeated syncs are idempotent.
+  vi.stubEnv('GWS_EA_WHATSAPP_DIR', linking.options.directory);
+  const abort = new AbortController();
+  await startHostModules({ db: getDb(), deliveryAdapter: { deliver: async () => undefined }, signal: abort.signal });
+  abort.abort();
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(1);
+  expect(requestWake).toHaveBeenCalledTimes(1);
+  const secondAbort = new AbortController();
+  await startHostModules({
+    db: getDb(),
+    deliveryAdapter: { deliver: async () => undefined },
+    signal: secondAbort.signal,
   });
-  await linking.reconcile();
-  await linking.reconcile();
-  expect(notices).toHaveLength(2);
-  expect(notices[0].id).toBe(notices[1].id);
-  expect((await readWhatsAppLink(linking.options.directory))?.outage?.notified).toBe(true);
+  secondAbort.abort();
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(1);
+  expect(requestWake).toHaveBeenCalledTimes(1);
+  // Simulate a snapshot rollback wiping main's inbound mailbox while secrets/whatsapp/link.json stays intact.
+  const { session } = await resolveSession('main', 'principal-dm', null, 'agent-shared');
+  const db = new Database(inboundDbPath('main', session.id));
+  db.prepare("DELETE FROM messages_in WHERE id LIKE 'whatsapp-link:outage:%'").run();
+  db.close();
+  const rollbackAbort = new AbortController();
+  await startHostModules({
+    db: getDb(),
+    deliveryAdapter: { deliver: async () => undefined },
+    signal: rollbackAbort.signal,
+  });
+  rollbackAbort.abort();
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:outage:'))).toHaveLength(1);
+  expect(requestWake).toHaveBeenCalledTimes(2);
 });
 
 it('retains a handed-off row receipt through unlink and same-number re-link without a second WhatsApp send', async () => {
@@ -1053,4 +1089,158 @@ it('retains exact native logout proof through an unregistered re-link expiry and
   await linking.unlink();
   expect(sockets).toHaveLength(2);
   expect(await linking.status()).toEqual({ state: 'unlinked' });
+});
+
+it('syncs a legacy already-notified outage to main without waking it, so existing outages inform main without double-messaging', async () => {
+  const { directory } = linking.options;
+  vi.stubEnv('GWS_EA_WHATSAPP_DIR', directory);
+  await writeWhatsAppLink(directory, {
+    schema_version: 1,
+    state: 'needs-relink',
+    number: '+15550000000',
+    principalNumber: '+447700900123',
+    outage: { id: 'legacy-outage', notified: true },
+    error: { message: 'WhatsApp was logged out; link the account again', at: '2026-11-26T08:05:53.000Z' },
+  });
+  vi.mocked(requestWake).mockClear();
+  const abort = new AbortController();
+  await startHostModules({ db: getDb(), deliveryAdapter: { deliver: async () => undefined }, signal: abort.signal });
+  abort.abort();
+  const notes = (await mailboxRows()).filter(({ id }) => id === 'whatsapp-link:outage:legacy-outage');
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toMatchObject({ channel_type: 'gchat', trigger: 0 });
+  expect(notes[0].content).toContain('Nov 26, 2026');
+  expect(notes[0].content).toContain('already sent a disconnect notice in Google Chat');
+  expect(requestWake).not.toHaveBeenCalled();
+});
+
+it('persists principal-number-changed in link.json before writing main’s note so Google Chat stays chosen even when WhatsApp was active and across rollback', async () => {
+  const { socket, code } = await connect();
+  vi.stubEnv('GWS_EA_WHATSAPP_DIR', linking.options.directory);
+  await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
+  // Make WhatsApp the most recently active principal DM (Baileys timestamps have 1s resolution).
+  await getDb().run(
+    'UPDATE gws_ea_principal_dm_activity SET last_message_at = ?',
+    new Date(Date.now() - 5_000).toISOString(),
+  );
+  await socket.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      incoming('active-wa', 'Hi on WhatsApp', {
+        key: { id: 'active-wa', remoteJid: '12000@lid', remoteJidAlt: '447700900123@s.whatsapp.net' },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+      }),
+    ],
+  });
+  expect((await principalContact())?.directMessage.channel_type).toBe('whatsapp');
+  // Now the bound principal LID arrives with a different phone number.
+  await socket.emit('messages.upsert', {
+    type: 'notify',
+    messages: [principalMessage('new-phone', 'Hello from my new SIM', '447700900999')],
+  });
+  const saved = await readWhatsAppLink(linking.options.directory);
+  expect(saved?.state).toBe('connected');
+  expect(saved?.principalNumberChanged).toMatchObject({
+    verifiedAt: saved?.principalVerifiedAt,
+    phoneJid: '447700900999@s.whatsapp.net',
+  });
+  expect((await principalContact())?.directMessage.channel_type).toBe('gchat');
+  const notes = (await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:number-changed:'));
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toMatchObject({ channel_type: 'gchat', trigger: 1 });
+  expect(notes[0].content).toContain('operator needs to unlink WhatsApp first');
+  // A stale message claiming the old number is still consumed while this epoch is flagged changed.
+  await socket.emit('messages.upsert', {
+    type: 'notify',
+    messages: [principalMessage('stale-old-phone', 'Spoofed old phone', '447700900123')],
+  });
+  expect((await mailboxRows()).some(({ id }) => id === 'stale-old-phone:main')).toBe(false);
+  expect((await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:number-changed:'))).toHaveLength(1);
+  // Snapshot rollback of main's mailbox keeps WhatsApp unavailable and re-delivers the changed-number note on Google Chat.
+  const { session } = await resolveSession('main', 'principal-dm', null, 'agent-shared');
+  const db = new Database(inboundDbPath('main', session.id));
+  db.prepare("DELETE FROM messages_in WHERE id LIKE 'whatsapp-link:number-changed:%'").run();
+  db.close();
+  const abort = new AbortController();
+  await startHostModules({ db: getDb(), deliveryAdapter: { deliver: async () => undefined }, signal: abort.signal });
+  abort.abort();
+  expect((await principalContact())?.directMessage.channel_type).toBe('gchat');
+  const redelivered = (await mailboxRows()).filter(({ id }) => id.startsWith('whatsapp-link:number-changed:'));
+  expect(redelivered).toHaveLength(1);
+  expect(redelivered[0]).toMatchObject({ channel_type: 'gchat', trigger: 1 });
+  // Fresh unlink + new proof epoch restores WhatsApp availability once active.
+  await linking.unlink();
+  const freshVerifiedAt = new Date(Date.now() + 1_000).toISOString();
+  const freshPrincipal = { lid: '12000', phoneJid: '447700900999@s.whatsapp.net' };
+  await bindWhatsAppPrincipal(freshPrincipal, freshVerifiedAt);
+  await writeWhatsAppLink(linking.options.directory, {
+    schema_version: 1,
+    state: 'connected',
+    number: '+15550000000',
+    principalNumber: '+447700900999',
+    principal: freshPrincipal,
+    principalVerifiedAt: freshVerifiedAt,
+  });
+  await startChannelAdapter('whatsapp');
+  await (getChannelAdapterExact('whatsapp') as WhatsAppAdapter).reconnect();
+  const reconnectedSocket = sockets.at(-1)!;
+  await reconnectedSocket.emit('connection.update', { connection: 'open' });
+  await getDb().run(
+    'UPDATE gws_ea_principal_dm_activity SET last_message_at = ?',
+    new Date(Date.now() - 5_000).toISOString(),
+  );
+  await reconnectedSocket.emit('messages.upsert', {
+    type: 'notify',
+    messages: [
+      incoming('fresh-wa', 'Hello on my new number', {
+        key: { id: 'fresh-wa', remoteJid: '12000@lid', remoteJidAlt: '447700900999@s.whatsapp.net' },
+        messageTimestamp: Math.floor(Date.now() / 1000),
+      }),
+    ],
+  });
+  expect((await principalContact())?.directMessage.channel_type).toBe('whatsapp');
+});
+
+it('exposes live WhatsApp status via ncl whatsapp status only to canonical main', async () => {
+  vi.stubEnv('GWS_EA_WHATSAPP_DIR', linking.options.directory);
+  const command = lookup('whatsapp-status');
+  if (!command) throw new Error('Missing whatsapp-status command');
+  for (const agentGroupId of ['external', 'peer']) {
+    await expect(
+      command.handler(command.parseArgs({}), {
+        caller: 'agent',
+        agentGroupId,
+        sessionId: 'other-session',
+        messagingGroupId: 'other-dm',
+      }),
+    ).rejects.toThrow(/only to main/);
+  }
+  const mainCtx = {
+    caller: 'agent' as const,
+    agentGroupId: 'main',
+    sessionId: 'main-session',
+    messagingGroupId: 'principal-dm',
+  };
+  expect(await command.handler(command.parseArgs({}), mainCtx)).toEqual({ state: 'unlinked', connected: false });
+  const { socket, code } = await connect();
+  expect(await command.handler(command.parseArgs({}), mainCtx)).toMatchObject({
+    state: 'connected',
+    connected: true,
+    number: '+15550000000',
+    bindingPending: true,
+  });
+  await socket.emit('messages.upsert', { type: 'notify', messages: [principalMessage('bind', code)] });
+  await socket.emit('connection.update', {
+    connection: 'close',
+    lastDisconnect: {
+      error: Object.assign(new Error('logged out'), { output: { statusCode: 401 } }),
+      date: new Date(),
+    },
+  });
+  expect(await command.handler(command.parseArgs({}), mainCtx)).toMatchObject({
+    state: 'needs-relink',
+    connected: false,
+    number: '+15550000000',
+    loggedOutAt: expect.any(String),
+  });
 });

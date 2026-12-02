@@ -31,17 +31,22 @@ registerPostDeliveryHook((message, session) => {
 export { WHATSAPP_DEFAULTS } from './defaults.js';
 export type { WhatsAppAdapter, WhatsAppAdapterOptions, WhatsAppSocket } from './adapter.js';
 export {
+  isWhatsAppPrincipalUnavailable,
+  outageAt,
   readWhatsAppLink,
+  removeWhatsAppLink,
+  updateWhatsAppLink,
   writeWhatsAppLink,
   whatsappDirectory,
   WHATSAPP_DIRECTORY_ENV,
   type WhatsAppLink,
+  type WhatsAppOutage,
   type WhatsAppPerson,
+  type WhatsAppPrincipalNumberChange,
 } from './paths.js';
 export {
   registerWhatsAppObserver,
   type WhatsAppObserver,
-  type WhatsAppLinkNotice,
   type WhatsAppReceived,
   type WhatsAppGroupEvent,
 } from './observers.js';
@@ -51,4 +56,13 @@ export type { WhatsAppOutreachRequest } from './contacts.js';
 export type { WhatsAppGroup, WhatsAppGroupMember, WhatsAppMembershipEvent } from './events.js';
 export type { WhatsAppGroupOutreach } from './outreach.js';
 
-export { linkWhatsApp, whatsAppLinking, type WhatsAppLinkCaller, type WhatsAppLinkStatus } from './link.js';
+export {
+  linkWhatsApp,
+  readMainWhatsAppStatus,
+  syncWhatsAppMainNotes,
+  whatsAppLinking,
+  type MainWhatsAppStatus,
+  type WhatsAppLinkCaller,
+  type WhatsAppLinkStatus,
+} from './link.js';
+export { whatsAppNeedsRelinkOutboundReason, whatsAppUnavailableActionReason } from './status.js';

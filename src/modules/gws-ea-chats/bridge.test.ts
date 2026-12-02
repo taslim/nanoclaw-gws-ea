@@ -103,6 +103,7 @@ import { setChatMemberEmail } from './roster.js';
 
 let main: Session;
 let sequence = 0;
+let whatsappConnected = true;
 let members = [
   { key: 'whatsapp:22', name: 'Mira', isPrincipal: false },
   { key: 'whatsapp:11', name: 'Juno', isPrincipal: true },
@@ -114,7 +115,7 @@ const adapter: ChannelAdapter = {
   supportsThreads: false,
   setup: async () => {},
   teardown: async () => {},
-  isConnected: () => true,
+  isConnected: () => whatsappConnected,
   deliver: async () => undefined,
 };
 registerChannelAdapter('whatsapp', {
@@ -206,6 +207,7 @@ async function mark(id: string, chatId: string, text: string) {
 }
 beforeEach(async () => {
   fs.rmSync(ROOT, { recursive: true, force: true });
+  whatsappConnected = true;
   const verifiedAt = new Date().toISOString();
   vi.stubEnv(WHATSAPP_DIRECTORY_ENV, `${ROOT}/secrets/whatsapp`);
   await writeWhatsAppLink(`${ROOT}/secrets/whatsapp`, {
@@ -839,4 +841,39 @@ it('requires native principal membership for private artifact handoffs while ret
   members = members.filter((member) => member.isPrincipal);
   accepted(await request(main, 'chat_handoff', { chat: id, message: fields.message, matter: 'nowhere' }));
   expect(await listChatHandoffs(id)).toHaveLength(2);
+});
+
+it('refuses chat_handoff and chat_leave with the real logged-out state when WhatsApp needs re-linking', async () => {
+  const id = await chat();
+  whatsappConnected = false;
+  await writeWhatsAppLink(`${ROOT}/secrets/whatsapp`, {
+    schema_version: 1,
+    state: 'needs-relink',
+    number: '+15550000000',
+    outage: { id: 'out-bridge', at: '2026-11-26T08:05:53.000Z' },
+  });
+  const handoffReply = await request(main, 'chat_handoff', {
+    chat: id,
+    message: 'Check whether Friday works.',
+    matter: 'nowhere',
+  });
+  expect(handoffReply).toMatchObject({
+    ok: false,
+    error: {
+      code: 'forbidden',
+      message: expect.stringMatching(
+        /logged out since Nov 26, 2026[\s\S]*Nothing was handed over[\s\S]*whatsapp_link/u,
+      ),
+    },
+  });
+  expect(await listChatHandoffs(id)).toEqual([]);
+  const leaveReply = await request(main, 'chat_leave', { chat: id });
+  expect(leaveReply).toMatchObject({
+    ok: false,
+    error: {
+      code: 'forbidden',
+      message: expect.stringMatching(/logged out since Nov 26, 2026[\s\S]*Cannot leave[\s\S]*whatsapp_link/u),
+    },
+  });
+  expect(leave).not.toHaveBeenCalled();
 });

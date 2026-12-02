@@ -51,8 +51,11 @@ identity is absent or selective with no credentials.
 - `connected`: the account connected; a new principal must still complete binding
   if the separate WhatsApp status says binding is pending.
 - `needs-relink`: the linked device was logged out. Status retains its number.
-  The assistant tells the principal once in Google Chat and waits for their
-  reply before requesting another pairing code.
+  The host writes an idempotent note to `main` so the assistant tells the
+  principal once in Google Chat and waits for their reply before requesting
+  another pairing code. Outbound WhatsApp sends and chat actions refuse
+  immediately with the logout state until re-linked, and `main` can check live
+  status anytime with `ncl whatsapp status`.
 
 A re-link keeps the existing assistant number and principal proof. The operator
 requests one without either number:
@@ -71,7 +74,7 @@ gws-ea whatsapp unlink --id <instance-id>
 
 Unlink withdraws that WhatsApp identity’s owner privilege, membership, and main
 wiring. It keeps conversation history, first-contact restrictions, refusals,
-notices, and accepted send receipts. An interrupted unlink resumes without
+and accepted send receipts. An interrupted unlink resumes without
 forgetting a completed native sign-out.
 
 ## Updates, rollback, and private state
@@ -82,10 +85,9 @@ All account state lives under the assistant’s
 | File              | Contents                                                                     |
 | ----------------- | ---------------------------------------------------------------------------- |
 | `auth.sqlite`     | Baileys credentials, Signal keys, and account-specific native sign-out proof |
-| `link.json`       | Account numbers, principal identity, exact proof time, and linking state     |
+| `link.json`       | Account numbers, principal identity, proof time, linking, outage, and changed-number state |
 | `messages.sqlite` | Durable incoming messages and pending/completed logical send receipts        |
 | `contacts.sqlite` | First-contact admissions, rolling cap, time-lock, and refusals               |
-| `notices.sqlite`  | Pending/delivered link notices and changed-number receipts                   |
 
 These are host-only owner-readable files. Do not copy them into a release or
 snapshot. Update and rollback leave the entire directory in place. Snapshot
