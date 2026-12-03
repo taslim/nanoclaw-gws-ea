@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -74,6 +74,16 @@ describe('catalog entries', () => {
     expect(catalogEntryFor({ catalogId: null, transport: 'remote', host: 'mcp.notion.com' })?.id).toBe('notion');
     expect(catalogEntryFor({ catalogId: null, transport: 'remote', host: 'mcp.chowdeck.com' })).toBeUndefined();
     expect(catalogEntryFor({ catalogId: null, transport: 'host_cli', host: 'mcp.notion.com' })).toBeUndefined();
+  });
+
+  it('titles exactly the Link tools the pinned version offers, leaving out the ones it withholds', async () => {
+    const fixture = JSON.parse(
+      await readFile(path.join(import.meta.dirname, 'testing', 'link-1.6.0-tools.json'), 'utf8'),
+    ) as { version: string; tools: { name: string }[] };
+    const link = catalogEntry('link')!;
+    expect(link.transport.kind === 'host_cli' && link.transport.version).toBe(fixture.version);
+    const offered = fixture.tools.map(({ name }) => name).filter((name) => !link.withheld?.includes(name));
+    expect(Object.keys(link.toolTitles ?? {}).sort()).toEqual(offered.sort());
   });
 });
 

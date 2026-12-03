@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { parseArtifactDocument } from './document.js';
-import { renderArtifactChild, renderArtifactViewer } from './viewer.js';
+import { parseArtifactDocument } from '../document.js';
+import { renderArtifactChild, renderArtifactViewer } from './view.js';
 
 export interface ArtifactViewRoute {
   readonly audience: 'private' | 'share' | 'public';

@@ -48,6 +48,8 @@ export interface CatalogEntry {
   readonly id: CatalogEntryId;
   readonly name: string;
   readonly goodFor: string;
+  /** What the app is for in a few words, for places that show it on one line beside the app's name. */
+  readonly goodForShort: string;
   readonly requirements?: string;
   readonly transport: CatalogTransport;
   /** Tools whose action the app itself confirms with the principal, so the assistant adds no approval of its own. */
@@ -55,6 +57,11 @@ export interface CatalogEntry {
   readonly withheld: readonly string[];
   readonly refusedArguments: readonly RefusedArgument[];
   readonly prerequisite: OperatorPrerequisite;
+  /**
+   * The principal's words for tools whose definitions carry no title. Each names a tool the pinned version lists, in
+   * sentence case, as what it does for the principal.
+   */
+  readonly toolTitles?: Readonly<Record<string, string>>;
 }
 
 const ANY = { kind: 'any' } as const;
@@ -65,6 +72,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'chowdeck',
     name: 'Chowdeck',
     goodFor: 'Ordering food and groceries for delivery',
+    goodForShort: 'Food and grocery delivery',
     transport: { kind: 'remote', url: 'https://api.chowdeck.com/mcp' },
     ...NO_RULES,
     prerequisite: 'none',
@@ -73,6 +81,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'notion',
     name: 'Notion',
     goodFor: 'Finding, reading and updating pages and databases in Notion',
+    goodForShort: 'Pages and databases',
     transport: { kind: 'remote', url: 'https://mcp.notion.com/mcp' },
     ...NO_RULES,
     prerequisite: 'none',
@@ -81,6 +90,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'granola',
     name: 'Granola',
     goodFor: 'Looking up notes and transcripts of meetings Granola recorded',
+    goodForShort: 'Meeting notes and transcripts',
     requirements: 'Transcripts and edits need a paid Granola plan.',
     transport: { kind: 'remote', url: 'https://mcp.granola.ai/mcp' },
     ...NO_RULES,
@@ -90,6 +100,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'todoist',
     name: 'Todoist',
     goodFor: 'Managing tasks and projects in Todoist',
+    goodForShort: 'Tasks and projects',
     transport: { kind: 'remote', url: 'https://ai.todoist.net/mcp' },
     ...NO_RULES,
     prerequisite: 'none',
@@ -98,6 +109,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'shop',
     name: 'Shop',
     goodFor: 'Finding products and buying from Shopify stores through Shop',
+    goodForShort: 'Shopping from Shopify stores',
     // Served at the origin's root; the server answers /mcp with a 404.
     transport: { kind: 'remote', url: 'https://mcp.shop.com/' },
     confirmedByApp: [],
@@ -110,6 +122,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     id: 'link',
     name: 'Link',
     goodFor: 'Paying with your Link wallet; you approve each payment in the Link app',
+    goodForShort: 'Payments from your Link wallet',
     requirements: 'Payments work only for US and Canadian Link accounts, and financial insights only for US accounts.',
     transport: {
       kind: 'host_cli',
@@ -155,6 +168,34 @@ export const CATALOG: readonly CatalogEntry[] = [
       { tools: ['spend-request_create'], argument: 'requestApproval', match: { kind: 'only', values: [true] } },
     ],
     prerequisite: 'link_install',
+    toolTitles: {
+      'approval-policy_retrieve': 'See your approval policy',
+      balances_list: 'See your Link balances',
+      insights_list: 'See your financial insights',
+      'insights_list-available-types': 'See which insights are available',
+      mpp_decode: 'Read a site’s payment request',
+      mpp_pay: 'Pay a site',
+      'payment-methods_list': 'See your payment methods',
+      'payment-methods_retrieve': 'See a payment method',
+      'payment-methods_update': 'Rename or set a default payment method',
+      report: 'Report how a purchase went',
+      'shipping-address_list': 'See your shipping addresses',
+      sources_list: 'See your wallet sources',
+      'spend-request_cancel': 'Cancel a payment request',
+      'spend-request_create': 'Request a payment',
+      'spend-request_list': 'See your payment requests',
+      'spend-request_request-approval': 'Ask you to approve a payment',
+      'spend-request_retrieve': 'See a payment request',
+      'spend-request_update': 'Change a payment request',
+      transactions_list: 'See your transactions',
+      ucp_catalog_search: 'Search for products',
+      ucp_checkout_cancel: 'Cancel a checkout',
+      ucp_checkout_complete: 'Complete a checkout',
+      ucp_checkout_create: 'Start a checkout',
+      ucp_checkout_retrieve: 'See a checkout',
+      ucp_checkout_update: 'Change a checkout',
+      'user-info_retrieve': 'See your account details',
+    },
   },
 ];
 

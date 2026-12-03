@@ -3,15 +3,48 @@ import { answeredGuard, answeringAction, invalidArgs } from '../../cli/delivery-
 import { getDb } from '../../db/connection.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction, guard, type GuardActor } from '../../guard/index.js';
-import { principalPages, type PrincipalPageMount } from './mounts.js';
+import { principalPages, type AppPageLink, type PrincipalPageMount } from './mounts.js';
 import { readWebPolicy, type WebPolicyFile } from './policy.js';
 
 export const PRINCIPAL_PAGE_ACTION = 'principal_page';
 export const PRINCIPAL_PAGES_CAPABILITY = 'gws-ea-principal-pages';
 
-/** The only address of a principal page that may be sent; the outgoing-link check compares against it exactly. */
+/** The only addresses of a principal page that may be sent: the page itself, or a place below it it vouches for. */
 export function principalPageUrl(hostname: string, page: Pick<PrincipalPageMount, 'path'>): string {
   return `https://${hostname}${page.path}`;
+}
+
+/** The lookup for the app the request names, checked before anything is read; undefined links the page itself. */
+function appLookup(page: PrincipalPageMount, app: unknown): (() => Promise<AppPageLink>) | undefined {
+  if (app === undefined) return undefined;
+  const find = page.appPage;
+  if (typeof app !== 'string' || !app.trim() || !find)
+    throw invalidArgs(`app takes an app's name, and only with page ${pagesWithApps().join(' or ')}.`);
+  const name = app.trim();
+  return () => find(name);
+}
+
+/** One app's place on the page, only where the page vouches for that link; undefined while it cannot be read. */
+async function appPath(
+  page: PrincipalPageMount,
+  lookup: () => Promise<AppPageLink>,
+): Promise<Pick<PrincipalPageMount, 'path'> | undefined> {
+  const found = await lookup();
+  if ('unavailable' in found) return undefined;
+  if ('names' in found)
+    throw invalidArgs(
+      found.names.length
+        ? `app must name one of the principal's apps: ${found.names.join(', ')}.`
+        : 'The principal has no apps yet. Leave app out to link the page itself.',
+    );
+  const below = found.path.startsWith(`${page.path}/`);
+  return below && (await page.allowSubpathLink?.(found.path)) === true ? found : undefined;
+}
+
+function pagesWithApps(): readonly string[] {
+  return principalPages()
+    .filter((page) => page.appPage !== undefined)
+    .map(({ name }) => name);
 }
 
 function pageNamed(name: unknown): PrincipalPageMount | undefined {
@@ -58,8 +91,8 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
   registerDeliveryAction(
     PRINCIPAL_PAGE_ACTION,
     answeringAction(PRINCIPAL_PAGE_ACTION, async (content) => {
-      if (Object.keys(content).some((key) => !['action', 'requestId', 'page'].includes(key)))
-        throw invalidArgs('The request takes only page.');
+      if (Object.keys(content).some((key) => !['action', 'requestId', 'page', 'app'].includes(key)))
+        throw invalidArgs('The request takes only page and app.');
       const page = pageNamed(content.page);
       if (!page)
         throw invalidArgs(
@@ -67,11 +100,14 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
             .map(({ name }) => name)
             .join(', ')}.`,
         );
+      const lookup = appLookup(page, content.app);
       const facts = page.linkFacts ? { facts: await page.linkFacts() } : {};
       const web = await readWebPolicy();
       if (web.status !== 'enabled') return { status: 'operator_needed', ...facts };
       if (!(await dependencies.publicationReady(web.config))) return { status: 'unavailable', ...facts };
-      return { status: 'available', url: principalPageUrl(web.config.hostname, page), ...facts };
+      const target = lookup ? await appPath(page, lookup) : page;
+      if (!target) return { status: 'unavailable', ...facts };
+      return { status: 'available', url: principalPageUrl(web.config.hostname, target), ...facts };
     }),
     answeredGuard(principalPageGuard),
   );

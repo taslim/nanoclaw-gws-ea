@@ -1,6 +1,6 @@
 import type { RequestListener, ServerResponse } from 'node:http';
-import type { WebIdentity } from '../gws-ea-web/access.js';
-import { clientDocumentsServed } from '../gws-ea-web/index.js';
+import type { WebIdentity } from '../../gws-ea-web/access.js';
+import { clientDocumentsServed } from '../../gws-ea-web/index.js';
 import {
   handle,
   InvalidSubmission,
@@ -13,10 +13,10 @@ import {
   sameOriginJson,
   sendJson,
   sendPage,
-} from '../gws-ea-web/kit/index.js';
-import { catalogEntry, catalogEntryFor } from './catalog.js';
-import { deviceSignInView, type DeviceSignInView } from './device-sign-in.js';
-import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from './held-calls.js';
+} from '../../gws-ea-web/kit/index.js';
+import { catalogEntry, catalogEntryFor } from '../catalog.js';
+import { deviceSignInView, type DeviceSignInView } from '../device-sign-in.js';
+import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from '../held-calls.js';
 import {
   ConnectionOperations,
   readListing,
@@ -25,24 +25,30 @@ import {
   type ConnectRefusal,
   type ConnectionsListing,
   type SignInReturn,
-} from './operations.js';
-import { appRedirectUri } from './oauth.js';
+} from '../operations.js';
+import { appRedirectUri } from '../oauth.js';
 import {
   disconnectOperatorServer,
   gatewayOperatorDependencies,
   type OperatorDisconnectDependencies,
   type OperatorDisconnectOutcome,
-} from './operator.js';
+} from '../operator.js';
 import {
-  autoStateText,
-  humanizeToolName,
+  appPagePath,
+  appPageSubject,
+  expiryText,
+  heldResolutionText,
   listedApp,
+  OPERATOR_NEEDED,
+  operatorDisplayName,
   renderConnectionsPage,
   sortToolsForDisplay,
   toolDescription,
+  toolTitle,
   type ConnectionsPageState,
   type ConnectionsView,
-} from './page-view.js';
+  type HeldCallViewData,
+} from './view.js';
 import {
   APP_ID_PATTERN,
   ConnectionsStoreError,
@@ -52,7 +58,7 @@ import {
   type AppPin,
   type ConnectionApp,
   type PinnedAppTool,
-} from './store.js';
+} from '../store.js';
 
 /** Builds the operations for one request; a store that cannot be opened leaves the page listing what it can. */
 export type ConnectionsOperationsFactory = (webHostname: string) => Promise<ConnectionOperations>;
@@ -82,46 +88,65 @@ const WRITES = [
 type WriteAction = (typeof WRITES)[number];
 type Route =
   | { readonly kind: 'view'; readonly view: ConnectionsView; readonly outcome?: ListOutcome }
+  | { readonly kind: 'moved'; readonly location: string }
   | { readonly kind: 'tools-status'; readonly id: string }
   | { readonly kind: 'sign-in-status'; readonly id: string }
   | { readonly kind: 'callback'; readonly host: string; readonly query: URLSearchParams }
   | { readonly kind: 'write'; readonly action: WriteAction };
 
 const EXACT_APP_ID = new RegExp(`^${APP_ID_PATTERN}$`, 'u');
+/** An app's page by its id, or by a catalog entry's id while the entry has no app of its own. */
+const APP_PAGE = new RegExp(`^/connections/app/(${APP_ID_PATTERN}|[a-z][a-z0-9-]{0,63})$`, 'u');
+/** Addresses earlier pages linked to; Connect and its actions now live on the app's own page. */
 const APP_VIEW = new RegExp(`^/connections/app/(${APP_ID_PATTERN})/(connect|rename|tools)$`, 'u');
 const APP_TOOLS_STATUS = new RegExp(`^/connections/app/(${APP_ID_PATTERN})/tools-status$`, 'u');
 const APP_SIGN_IN_STATUS = new RegExp(`^/connections/app/(${APP_ID_PATTERN})/sign-in-status$`, 'u');
 const HELD_VIEW = /^\/connections\/held\/([A-Za-z0-9_-]{4,128})$/u;
 const CALLBACK = /^\/connections\/callback\/([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)$/u;
 
-/** Each code's one message. Only a refused client says why a sign-in ended: the principal can correct it. */
-const RETURN_MESSAGES = {
-  connected: 'App connected. Ready from your next message.',
-  cancelled: 'Sign-in cancelled. Nothing changed.',
-  expired: 'Sign-in expired. Connect again to start over.',
-  failed: 'Sign-in didn’t finish. Try connecting again.',
-  client_refused: 'Client details were rejected and cleared. Connect again to enter new ones.',
-  assistant_client_refused: 'The sign-in service didn’t accept your assistant’s client. Connect again to continue.',
-} satisfies Record<SignInReturn, string>;
-
-const LIST_OUTCOME_MESSAGES = {
-  ...RETURN_MESSAGES,
-  approved: 'Approved. Your assistant has the result.',
-  declined: 'Declined. Nothing was sent.',
-} as const;
-type ListOutcome = keyof typeof LIST_OUTCOME_MESSAGES;
+const LIST_OUTCOMES = [
+  'connected',
+  'cancelled',
+  'expired',
+  'failed',
+  'client_refused',
+  'assistant_client_refused',
+  'approved',
+  'declined',
+] as const satisfies readonly (SignInReturn | 'approved' | 'declined')[];
+type ListOutcome = (typeof LIST_OUTCOMES)[number];
 
 function isListOutcome(code: string | null): code is ListOutcome {
-  return code !== null && Object.hasOwn(LIST_OUTCOME_MESSAGES, code);
+  return LIST_OUTCOMES.some((outcome) => outcome === code);
 }
 
-const CHANGED = 'This app changed in another tab. Reload and try again.';
+/** Each code's one message. Only a refused client says why a sign-in ended: the principal can correct it. */
+function outcomeMessage(code: ListOutcome, assistant: string): string {
+  switch (code) {
+    case 'connected':
+      return `Connected. ${assistant} can use it from your next message.`;
+    case 'cancelled':
+      return 'Sign-in cancelled. Nothing changed.';
+    case 'expired':
+      return 'Sign-in expired. Connect again to start over.';
+    case 'failed':
+      return 'Sign-in didn’t finish. Try connecting again.';
+    case 'client_refused':
+      return 'Client details were rejected and cleared. Connect again to enter new ones.';
+    case 'assistant_client_refused':
+      return `The sign-in service didn’t accept ${assistant}’s client. Connect again to continue.`;
+    case 'approved':
+    case 'declined':
+      return heldResolutionText(code, assistant);
+  }
+}
+
+const CHANGED = 'This app changed in another tab. Reload the page and try again.';
 const STORE_UNAVAILABLE = 'Apps can’t be loaded right now. Ask your operator.';
 const UNREACHABLE = 'The app didn’t respond. Check the address and try again.';
-const CATALOG_UNREACHABLE = 'The app didn’t respond. Try again in a little while.';
+const CATALOG_UNREACHABLE = 'The app didn’t respond. Try again in a few minutes.';
 const UNSUPPORTED = 'This app’s sign-in method isn’t supported.';
 const HOST_IN_USE = 'Another app already uses this address. Remove it first.';
-const OPERATOR_NEEDED = 'Apps can’t be added or connected right now. Ask your operator.';
 const CLIENT_UNAVAILABLE = 'Can’t sign in to this app right now. Try again in a few minutes.';
 const NOT_OFFERED = 'This app isn’t available right now. Reload the page.';
 
@@ -148,7 +173,7 @@ function connectRefusalStatus(reason: ConnectRefusal): number {
   return reason === 'wrong_method' || reason === 'already_connected' || reason === 'not_offered' ? 409 : 400;
 }
 
-function addMessage(reason: AddRefusal): string {
+function addMessage(reason: AddRefusal, assistant: string): string {
   switch (reason) {
     case 'invalid_url':
       return 'Enter the app’s full server address, like https://example.com/mcp.';
@@ -159,7 +184,7 @@ function addMessage(reason: AddRefusal): string {
     case 'host_in_use':
       return HOST_IN_USE;
     case 'own_service':
-      return 'That address belongs to your assistant, so it can’t be added as an app.';
+      return `That address belongs to ${assistant}, so it can’t be added.`;
     case 'unavailable':
       return OPERATOR_NEEDED;
     case 'unreachable':
@@ -175,14 +200,14 @@ function addMessage(reason: AddRefusal): string {
   }
 }
 
-function connectMessage(reason: ConnectRefusal): string {
+function connectMessage(reason: ConnectRefusal, assistant: string): string {
   switch (reason) {
     case 'already_connected':
       return 'This app is already connected.';
     case 'wrong_method':
       return CHANGED;
     case 'method_changed':
-      return 'This app now signs in differently. Delete it, then add it again.';
+      return 'This app now signs in differently. Remove it, then add it again.';
     case 'token_missing':
       return 'Enter an access token.';
     case 'token_refused':
@@ -192,7 +217,7 @@ function connectMessage(reason: ConnectRefusal): string {
     case 'needs_client':
       return 'This app now needs client details. Reload the page to enter them.';
     case 'client_refused':
-      return 'The sign-in service didn’t accept your assistant’s client. Reload the page to enter client details.';
+      return `The sign-in service didn’t accept ${assistant}’s client. Reload the page to enter client details.`;
     case 'client_unavailable':
       return CLIENT_UNAVAILABLE;
     case 'not_offered':
@@ -205,17 +230,19 @@ function connectMessage(reason: ConnectRefusal): string {
 }
 
 function storeFailure(error: ConnectionsStoreError): { readonly status: number; readonly message: string } {
+  // Neither message below names the assistant.
+  const assistant = '';
   switch (error.reason) {
     case 'app_changed':
     case 'app_not_found':
       return { status: 409, message: CHANGED };
     case 'duplicate_name':
-      return { status: 400, message: addMessage('duplicate_name') };
+      return { status: 400, message: addMessage('duplicate_name', assistant) };
     case 'duplicate_host':
     case 'duplicate_catalog_entry':
       return { status: 400, message: HOST_IN_USE };
     case 'invalid_details':
-      return { status: 400, message: addMessage('invalid_name') };
+      return { status: 400, message: addMessage('invalid_name', assistant) };
     case 'store_unavailable':
       return { status: 503, message: STORE_UNAVAILABLE };
   }
@@ -248,13 +275,20 @@ function readRoute(method: string | undefined, url: string | undefined): Route |
     const outcome = singleOutcomeParam(search);
     return outcome ? { kind: 'view', view: { kind: 'list' }, outcome } : undefined;
   }
+  const pageMatch = APP_PAGE.exec(pathname);
+  if (pageMatch) {
+    const view = { kind: 'app', id: pageMatch[1] } as const;
+    if (search === undefined) return { kind: 'view', view };
+    return singleOutcomeParam(search) === 'connected' ? { kind: 'view', view, outcome: 'connected' } : undefined;
+  }
   const appMatch = APP_VIEW.exec(pathname);
   if (appMatch) {
-    const kind = appMatch[2] as 'connect' | 'rename' | 'tools';
-    if (search === undefined) return { kind: 'view', view: { kind, id: appMatch[1] } };
-    if (kind === 'tools' && singleOutcomeParam(search) === 'connected') {
-      return { kind: 'view', view: { kind: 'tools', id: appMatch[1] }, outcome: 'connected' };
-    }
+    const id = appMatch[1];
+    const kind = appMatch[2];
+    if (kind === 'rename') return search === undefined ? { kind: 'view', view: { kind: 'rename', id } } : undefined;
+    if (search === undefined) return { kind: 'moved', location: appPagePath(id) };
+    if (kind === 'tools' && singleOutcomeParam(search) === 'connected')
+      return { kind: 'moved', location: `${appPagePath(id)}?outcome=connected` };
     return undefined;
   }
   if (search !== undefined) return undefined;
@@ -270,10 +304,10 @@ function viewLocation(view: ConnectionsView): string {
       return '/connections';
     case 'add':
       return '/connections/new';
-    case 'connect':
+    case 'app':
+      return appPagePath(view.id);
     case 'rename':
-    case 'tools':
-      return `/connections/app/${view.id}/${view.kind}`;
+      return `${appPagePath(view.id)}/rename`;
     case 'held':
       return `/connections/held/${encodeURIComponent(view.approvalId)}`;
   }
@@ -332,11 +366,22 @@ interface WriteResult {
   readonly retryServer?: ConnectionsPageState['retryServer'];
 }
 
+/** A tool's own words for the outcome line, when the store can still say what it is. */
+async function toolOutcomeTitle(operations: ConnectionOperations, id: string, tool: string): Promise<string> {
+  const loaded = await operations.store.readAppTools(id).catch((error: unknown) => {
+    if (error instanceof ConnectionsStoreError) return undefined;
+    throw error;
+  });
+  const definition = loaded?.tools.find((candidate) => candidate.name === tool)?.definition;
+  return toolTitle(loaded ? catalogEntryFor(loaded.app) : undefined, tool, definition);
+}
+
 async function write(
   action: Exclude<WriteAction, 'sign-in' | 'catalog-connect' | 'held-decision'>,
   data: Record<string, unknown>,
   operations: ConnectionOperations,
   operatorDependencies: OperatorDisconnectDependencies,
+  assistant: string,
 ): Promise<WriteResult> {
   const done = (view: ConnectionsView, outcome: string): WriteResult => ({ view, outcome, status: 200, saved: true });
   const refused = (view: ConnectionsView, outcome: string, status = 400): WriteResult => ({
@@ -351,8 +396,11 @@ async function write(
       const addName = text(data, 'name');
       const added = await operations.add({ url: text(data, 'url'), name: addName });
       if (added.status === 'refused')
-        return { ...refused({ kind: 'add' }, addMessage(added.reason)), addName: addName.slice(0, NAME_MAX) };
-      return done({ kind: 'connect', id: added.app.id }, 'App added. Connect it to start using it.');
+        return {
+          ...refused({ kind: 'add' }, addMessage(added.reason, assistant)),
+          addName: addName.slice(0, NAME_MAX),
+        };
+      return done({ kind: 'app', id: added.app.id }, `${added.app.name} added. Connect it to start using it.`);
     }
     case 'connect': {
       only(data, ['id', 'version'], ['token']);
@@ -360,37 +408,42 @@ async function write(
       const connected = await operations.connect(id, version, { token: text(data, 'token') });
       if (connected.status === 'refused')
         return refused(
-          { kind: 'connect', id },
-          connectMessage(connected.reason),
+          { kind: 'app', id },
+          connectMessage(connected.reason, assistant),
           connectRefusalStatus(connected.reason),
         );
-      return done({ kind: 'tools', id }, RETURN_MESSAGES.connected);
+      return done({ kind: 'app', id }, outcomeMessage('connected', assistant));
     }
     case 'change-client': {
       only(data, ['id', 'version']);
       const { id, version } = appReference(data);
       const changed = await operations.changeClient(id, version);
       if (changed.status === 'refused')
-        return refused({ kind: 'connect', id }, connectMessage(changed.reason), connectRefusalStatus(changed.reason));
-      return done({ kind: 'connect', id }, 'Client details cleared. Enter new ones to sign in.');
+        return refused(
+          { kind: 'app', id },
+          connectMessage(changed.reason, assistant),
+          connectRefusalStatus(changed.reason),
+        );
+      return done({ kind: 'app', id }, 'Client details cleared. Enter new ones to sign in.');
     }
     case 'disconnect': {
       only(data, ['id', 'version']);
       const { id, version } = appReference(data);
-      await operations.disconnect(id, version);
-      return done({ kind: 'list' }, 'App disconnected.');
+      const app = await operations.disconnect(id, version);
+      return done({ kind: 'list' }, `${app.name} disconnected.`);
     }
     case 'delete': {
       only(data, ['id', 'version']);
       const { id, version } = appReference(data);
+      const { name } = await operations.store.get(id);
       await operations.remove(id, version);
-      return done({ kind: 'list' }, 'App deleted.');
+      return done({ kind: 'list' }, `${name} removed.`);
     }
     case 'rename': {
       only(data, ['id', 'version', 'name']);
       const { id, version } = appReference(data);
       await operations.rename(id, version, text(data, 'name'));
-      return done({ kind: 'list' }, 'App renamed.');
+      return done({ kind: 'app', id }, 'Renamed.');
     }
     case 'disconnect-operator': {
       only(data, ['key', 'host']);
@@ -398,7 +451,7 @@ async function write(
       if (!key) throw new InvalidSubmission();
       const host = text(data, 'host');
       const outcome = await disconnectOperatorServer(operations.store, { key, host }, operatorDependencies);
-      if (outcome === 'disconnected') return done({ kind: 'list' }, 'App disconnected.');
+      if (outcome === 'disconnected') return done({ kind: 'list' }, `${operatorDisplayName(key, host)} disconnected.`);
       const { status, message } = operatorMessage(outcome);
       if (outcome !== 'credentials_kept') return refused({ kind: 'list' }, message, status);
       return { ...done({ kind: 'list' }, message), failed: true, retryServer: { key, host } };
@@ -412,13 +465,9 @@ async function write(
       if (!EXACT_APP_ID.test(id) || !tool.trim() || !definitionHash || (label !== 'ask_first' && label !== 'just_do'))
         throw new InvalidSubmission();
       const updated = await operations.setToolLabel(id, tool, label, { expectedHash: definitionHash });
-      if (!updated) return refused({ kind: 'tools', id }, CHANGED, 409);
-      return done(
-        { kind: 'tools', id },
-        label === 'ask_first'
-          ? `${humanizeToolName(tool)} will ask first.`
-          : `${humanizeToolName(tool)} runs automatically.`,
-      );
+      if (!updated) return refused({ kind: 'app', id }, CHANGED, 409);
+      const title = await toolOutcomeTitle(operations, id, tool);
+      return done({ kind: 'app', id }, `${title}: ${label === 'ask_first' ? 'Ask first' : 'Just do it'}`);
     }
     case 'review-tools': {
       only(data, ['id', 'listHash', 'labelsHash']);
@@ -427,8 +476,8 @@ async function write(
       const labelsHash = text(data, 'labelsHash').trim();
       if (!EXACT_APP_ID.test(id) || !listHash || !labelsHash) throw new InvalidSubmission();
       const reviewed = await operations.markToolsReviewed(id, listHash, labelsHash);
-      if (!reviewed) return refused({ kind: 'tools', id }, CHANGED, 409);
-      return done({ kind: 'list' }, 'Tool approvals saved.');
+      if (!reviewed) return refused({ kind: 'app', id }, CHANGED, 409);
+      return done({ kind: 'app', id }, 'Saved.');
     }
   }
 }
@@ -438,7 +487,7 @@ function wantsJson(acceptHeader: string | string[] | undefined): boolean {
   return /\bapplication\/json\b/iu.test(value);
 }
 
-/** Safe display metadata for live polling on the tool-approvals screen; never exposes secrets or raw server prompts. */
+/** Safe display metadata for live polling on an app's page; never exposes secrets or raw server prompts. */
 function buildToolsStatusPayload(app: ConnectionApp, pin: AppPin | undefined, tools: readonly PinnedAppTool[]) {
   const sorted = sortToolsForDisplay(tools);
   const entry = catalogEntryFor(app);
@@ -454,12 +503,11 @@ function buildToolsStatusPayload(app: ConnectionApp, pin: AppPin | undefined, to
     hasUnsorted,
     tools: sorted.map((tool) => ({
       name: tool.name,
-      displayName: humanizeToolName(tool.name),
+      displayName: toolTitle(entry, tool.name, tool.definition),
       definitionHash: tool.definitionHash,
       label: tool.label,
       unsettled: tool.unsettled,
       description: toolDescription(tool),
-      autoText: autoStateText(entry, tool.name),
     })),
   };
 }
@@ -484,6 +532,7 @@ async function startSignIn(
   data: Record<string, unknown>,
   principal: string,
   operations: ConnectionOperations | undefined,
+  assistant: string,
 ): Promise<void> {
   only(data, ['id', 'version'], ['clientId', 'clientSecret']);
   const { id, version } = appReference(data);
@@ -498,7 +547,7 @@ async function startSignIn(
       clientId || clientSecret ? { clientId, clientSecret } : undefined,
     );
     if (started.status === 'started') return sendJson(response, 200, { authorizationUrl: started.authorizationUrl });
-    sendJson(response, connectRefusalStatus(started.reason), { error: connectMessage(started.reason) });
+    sendJson(response, connectRefusalStatus(started.reason), { error: connectMessage(started.reason, assistant) });
   } catch (error) {
     if (!(error instanceof ConnectionsStoreError)) throw error;
     const failure = storeFailure(error);
@@ -506,7 +555,10 @@ async function startSignIn(
   }
 }
 
-function catalogConnectReply(outcome: CatalogConnectOutcome): {
+function catalogConnectReply(
+  outcome: CatalogConnectOutcome,
+  assistant: string,
+): {
   readonly status: number;
   readonly body: Readonly<Record<string, string>>;
 } {
@@ -515,33 +567,39 @@ function catalogConnectReply(outcome: CatalogConnectOutcome): {
       return { status: 200, body: { authorizationUrl: outcome.authorizationUrl } };
     case 'connect_view':
     case 'device_sign_in':
-      return { status: 200, body: { location: viewLocation({ kind: 'connect', id: outcome.app.id }) } };
+      return { status: 200, body: { location: appPagePath(outcome.app.id) } };
     case 'refused':
-      return { status: connectRefusalStatus(outcome.reason), body: { error: connectMessage(outcome.reason) } };
+      return {
+        status: connectRefusalStatus(outcome.reason),
+        body: { error: connectMessage(outcome.reason, assistant) },
+      };
     case 'add_refused':
       // A catalog entry has no address the principal could check, so an unreachable server is only a retry.
       return {
         status: 400,
-        body: { error: outcome.reason === 'unreachable' ? CATALOG_UNREACHABLE : addMessage(outcome.reason) },
+        body: {
+          error: outcome.reason === 'unreachable' ? CATALOG_UNREACHABLE : addMessage(outcome.reason, assistant),
+        },
       };
     case 'not_offered':
       return { status: 409, body: { error: NOT_OFFERED } };
   }
 }
 
-/** Like a sign-in start, it answers JSON: where the page goes next, the server's sign-in or the app's Connect view. */
+/** Like a sign-in start, it answers JSON: where the page goes next, the server's sign-in or the app's own page. */
 async function connectCatalogEntry(
   response: ServerResponse,
   data: Record<string, unknown>,
   principal: string,
   operations: ConnectionOperations | undefined,
+  assistant: string,
 ): Promise<void> {
   only(data, ['entry']);
   const entry = catalogEntry(text(data, 'entry'));
   if (!entry) throw new InvalidSubmission();
   if (!operations) return sendJson(response, 503, { error: STORE_UNAVAILABLE });
   try {
-    const { status, body } = catalogConnectReply(await operations.connectCatalogEntry(entry, principal));
+    const { status, body } = catalogConnectReply(await operations.connectCatalogEntry(entry, principal), assistant);
     sendJson(response, status, body);
   } catch (error) {
     if (!(error instanceof ConnectionsStoreError)) throw error;
@@ -550,6 +608,39 @@ async function connectCatalogEntry(
   }
 }
 
+/** The app as the store has it, so a held request shows its icon and its action's own words; absent if unreadable. */
+async function heldAppFacts(
+  operations: ConnectionOperations | undefined,
+  payload: HeldCallViewData['payload'],
+): Promise<Pick<HeldCallViewData, 'app' | 'definition'>> {
+  if (!operations) return {};
+  try {
+    const loaded = await operations.store.readAppTools(payload.appId);
+    if (!loaded) return {};
+    const definition = loaded.tools.find(
+      (tool) => tool.name === payload.toolName && tool.definitionHash === payload.definitionHash,
+    )?.definition;
+    return { app: loaded.app, ...(definition ? { definition } : {}) };
+  } catch (error) {
+    if (error instanceof ConnectionsStoreError) return {};
+    throw error;
+  }
+}
+
+/** When each pending request expires, in the principal's own zone at that moment. */
+async function heldExpiries(listing: ConnectionsListing): Promise<ReadonlyMap<string, string>> {
+  const now = Date.now();
+  const entries = await Promise.all(
+    (listing.pendingApprovals ?? []).map(
+      async ({ viewId, payload }) =>
+        [viewId, expiryText(payload.expiresAt, await resolvePrincipalZoneAt(payload.expiresAt), now)] as const,
+    ),
+  );
+  return new Map(entries);
+}
+
+const EMPTY_LISTING: ConnectionsListing = { listed: true, canChange: false, apps: [], operators: [] };
+
 /**
  * The Access-verified principal is checked afresh before every read or write, the sign-in return included. A
  * client secret or pasted token arrives once in a POST body and is never written back to any response.
@@ -557,6 +648,7 @@ async function connectCatalogEntry(
 export function createConnectionsPageHandler(options: ConnectionsPageOptions): RequestListener {
   const factory = options.operations ?? defaultOperations;
   const readOperatorDependencies = options.operatorDependencies ?? gatewayOperatorDependencies;
+  const redirectUri = (app: ConnectionApp): string => appRedirectUri(options.hostname, app.host);
   return (request, response) => {
     const serve = async (): Promise<void> => {
       const route = readRoute(request.method, request.url);
@@ -564,10 +656,20 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
       // Their address names a sign-in's owner.
       const principal = await principalEmail(request, options.hostname, options.identity);
       if (!principal) return refuse(response);
+      if (route.kind === 'moved') {
+        response.writeHead(302, { ...pageHeaders(), location: route.location });
+        response.end();
+        return;
+      }
       if (route.kind === 'view' && route.view.kind === 'held') {
         const held = await getPendingHeldCallApproval(route.view.approvalId);
         if (!held) return refuse(response);
-        const [shell, timezone] = await Promise.all([readShell(), resolvePrincipalZoneAt(held.payload.expiresAt)]);
+        const [shell, timezone, operations] = await Promise.all([
+          readShell(),
+          resolvePrincipalZoneAt(held.payload.expiresAt),
+          openOperations(factory, options.hostname),
+        ]);
+        const facts = await heldAppFacts(operations, held.payload);
         const nonce = pageNonce();
         sendPage(response, {
           status: 200,
@@ -580,15 +682,16 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
               : renderConnectionsPage(
                   {
                     view: route.view,
-                    listing: { listed: true, canChange: false, apps: [], operators: [] },
+                    listing: EMPTY_LISTING,
                     outcome: '',
                     error: false,
-                    redirectUri: (app) => appRedirectUri(options.hostname, app.host),
+                    redirectUri,
                     operatorDisconnect: false,
                     heldCall: {
                       approvalId: route.view.approvalId,
                       payload: held.payload,
                       timezone,
+                      ...facts,
                       ...(held.expired ? { resolution: 'expired' as const } : {}),
                     },
                   },
@@ -613,37 +716,26 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
         const [shell, operations] = await Promise.all([readShell(), openOperations(factory, options.hostname)]);
         const operatorDependencies = readOperatorDependencies();
         const listing = operations ? await operations.listing() : await readListing(undefined);
-        const outcome =
-          decided.status === 'approved'
-            ? 'Approved. Your assistant has the result.'
-            : decided.status === 'declined'
-              ? 'Declined. Nothing was sent.'
-              : decided.status === 'expired'
-                ? 'This request expired. Nothing was sent.'
-                : decided.status === 'already_resolved'
-                  ? 'Already answered. Nothing else was sent.'
-                  : 'This request is no longer pending.';
+        // An answered request leaves the page; the list says how it went, and its address reloads to the same.
         const saved = decided.status === 'approved' || decided.status === 'declined';
-        const location =
-          decided.status === 'approved'
-            ? '/connections?outcome=approved'
-            : decided.status === 'declined'
-              ? '/connections?outcome=declined'
-              : '/connections';
         const nonce = pageNonce();
         sendPage(response, {
           status: 200,
           nonce,
-          location,
+          location: saved ? `/connections?outcome=${decided.status}` : '/connections',
           saved,
           body: renderConnectionsPage(
             {
               view: { kind: 'list' },
               listing,
-              outcome,
-              error: !saved,
-              redirectUri: (app) => appRedirectUri(options.hostname, app.host),
+              outcome:
+                decided.status === 'not_found'
+                  ? 'This request is no longer pending.'
+                  : heldResolutionText(decided.status, shell.assistantName),
+              error: decided.status === 'not_found',
+              redirectUri,
               operatorDisconnect: operations !== undefined && operatorDependencies.credentials !== undefined,
+              heldExpiries: await heldExpiries(listing),
             },
             shell,
             nonce,
@@ -680,14 +772,10 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
         const outcome = await operations.finishSignIn(route.host, principal, route.query);
         if (outcome === 'connected') {
           const app = await operations.store.byHost(route.host).catch(() => undefined);
-          if (app) return sendReturn(response, 'connected', `/connections/app/${encodeURIComponent(app.id)}/tools`);
+          if (app) return sendReturn(response, 'connected', appPagePath(app.id));
         }
         return sendReturn(response, outcome);
       }
-      if (route.kind === 'write' && route.action === 'sign-in')
-        return startSignIn(response, data ?? {}, principal, operations);
-      if (route.kind === 'write' && route.action === 'catalog-connect')
-        return connectCatalogEntry(response, data ?? {}, principal, operations);
       if (route.kind === 'write' && route.action === 'tool-label' && wantsJson(request.headers.accept)) {
         const body = data ?? {};
         only(body, ['id', 'tool', 'label', 'definitionHash']);
@@ -710,10 +798,15 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
       }
       // Before any write, so a page that cannot be drawn changes nothing.
       const shell = await readShell();
+      const assistant = shell.assistantName;
+      if (route.kind === 'write' && route.action === 'sign-in')
+        return startSignIn(response, data ?? {}, principal, operations, assistant);
+      if (route.kind === 'write' && route.action === 'catalog-connect')
+        return connectCatalogEntry(response, data ?? {}, principal, operations, assistant);
       const operatorDependencies = readOperatorDependencies();
       let result: WriteResult = {
         view: route.kind === 'view' ? route.view : { kind: 'list' },
-        outcome: route.kind === 'view' && route.outcome ? LIST_OUTCOME_MESSAGES[route.outcome] : '',
+        outcome: route.kind === 'view' && route.outcome ? outcomeMessage(route.outcome, assistant) : '',
         status: 200,
         saved: false,
       };
@@ -727,7 +820,7 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
         if (!operations) result = { ...result, outcome: STORE_UNAVAILABLE, status: 503 };
         else {
           try {
-            result = await write(route.action, data, operations, operatorDependencies);
+            result = await write(route.action, data, operations, operatorDependencies, assistant);
           } catch (error) {
             if (!(error instanceof ConnectionsStoreError)) throw error;
             const failure = storeFailure(error);
@@ -740,38 +833,22 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
           }
         }
       }
-      const { view } = result;
-      let listing: ConnectionsListing;
-      let toolReview: ConnectionsPageState['toolReview'];
-      if (view.kind === 'tools') {
-        if (!operations) {
-          listing = { listed: false, canChange: false, apps: [], operators: [] };
-        } else {
-          try {
-            const loaded = await operations.store.readAppTools(view.id);
-            listing = {
-              listed: true,
-              canChange: false,
-              apps: loaded ? [loaded.app] : [],
-              operators: [],
-            };
-            if (loaded) {
-              toolReview = { ...(loaded.pin === undefined ? {} : { pin: loaded.pin }), tools: loaded.tools };
-            }
-          } catch (error) {
-            if (!(error instanceof ConnectionsStoreError)) throw error;
-            listing = { listed: false, canChange: false, apps: [], operators: [] };
-          }
-        }
-      } else {
-        listing = operations ? await operations.listing() : await readListing(undefined);
-      }
+      const listing = operations ? await operations.listing() : await readListing(undefined);
+      let { view } = result;
       let status = result.status;
-      if (route.kind === 'view' && (view.kind === 'connect' || view.kind === 'rename' || view.kind === 'tools')) {
-        if (!listing.listed) status = 503;
-        else if (!listedApp(listing, view.id)) status = 404;
+      let deviceSignIn: DeviceSignInView | undefined;
+      if (view.kind === 'app' || view.kind === 'rename') {
+        const subject = view.kind === 'app' ? appPageSubject(listing, view.id) : listedApp(listing, view.id);
+        if (!listing.listed) status = route.kind === 'view' ? 503 : status;
+        else if (!subject) status = route.kind === 'view' ? 404 : status;
+        // A catalog entry's page moves to its app's own address once the entry has one.
+        if (subject && view.kind === 'app') {
+          view = { kind: 'app', id: subject.app ? subject.app.id : subject.entry.id };
+          if (subject.app?.transport === 'host_cli') deviceSignIn = deviceSignInView(subject.app.id);
+        }
       }
       const outcome = route.kind === 'view' && !listing.listed && !result.outcome ? STORE_UNAVAILABLE : result.outcome;
+      const expiries = view.kind === 'list' ? await heldExpiries(listing) : undefined;
       const nonce = pageNonce();
       sendPage(response, {
         status,
@@ -788,12 +865,12 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
                   outcome,
                   error: result.failed === true || (!result.saved && (status >= 400 || !listing.listed)),
                   ...(result.addName === undefined ? {} : { addName: result.addName }),
-                  redirectUri: (app) => appRedirectUri(options.hostname, app.host),
+                  redirectUri,
                   // Main's restart after an operator disconnect is requested through the store.
                   operatorDisconnect: operations !== undefined && operatorDependencies.credentials !== undefined,
                   ...(result.retryServer === undefined ? {} : { retryServer: result.retryServer }),
-                  ...(toolReview === undefined ? {} : { toolReview }),
-                  ...(view.kind === 'connect' ? { deviceSignIn: deviceSignInView(view.id) } : {}),
+                  ...(expiries === undefined ? {} : { heldExpiries: expiries }),
+                  ...(deviceSignIn === undefined ? {} : { deviceSignIn }),
                 },
                 shell,
                 nonce,

@@ -1,5 +1,5 @@
 import type { RequestListener } from 'node:http';
-import type { WebIdentity } from '../gws-ea-web/access.js';
+import type { WebIdentity } from '../../gws-ea-web/access.js';
 import {
   handle,
   InvalidSubmission,
@@ -11,8 +11,9 @@ import {
   sameOriginJson,
   sendJson,
   sendPage,
-} from '../gws-ea-web/kit/index.js';
-import { credentialAttempts, type CredentialAttempts } from './credential-attempts.js';
+} from '../../gws-ea-web/kit/index.js';
+import { getGwsEaProfile } from '../../gws-ea-profile/db.js';
+import { credentialAttempts, type CredentialAttempts } from '../credential-attempts.js';
 import {
   getLoginStore,
   LoginDetailsError,
@@ -20,8 +21,8 @@ import {
   type LoginStore,
   type LoginDetails,
   type LoginChanges,
-} from './login-store.js';
-import { renderLoginsPage, type LoginRow, type LoginsView } from './logins-page-view.js';
+} from '../login-store.js';
+import { assistantWords, renderLoginsPage, type AssistantWords, type LoginRow, type LoginsView } from './view.js';
 
 interface LoginsPageOptions {
   readonly hostname: string;
@@ -73,11 +74,11 @@ function viewLocation(view: LoginsView): string {
       return `/logins/item/${view.handle}/edit`;
   }
 }
-function failureMessage(error: unknown): string {
+function failureMessage(error: unknown, words: AssistantWords): string {
   if (error instanceof LoginDetailsError) {
     switch (error.reason) {
       case 'login_busy':
-        return 'Your assistant is changing this password. Try again once it’s done.';
+        return `${words.subject} is changing this password. Try again once it’s done.`;
       case 'duplicate_login':
         return 'There’s already a login for this site and username. Open it to make changes.';
       case 'invalid_site':
@@ -126,13 +127,16 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
           if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
           sendJson(response, 200, { password });
         } catch (error) {
-          sendJson(response, failureStatus(error), { error: failureMessage(error) });
+          const words = assistantWords((await getGwsEaProfile()).assistant_display_name);
+          sendJson(response, failureStatus(error), { error: failureMessage(error, words) });
         }
         /* eslint-enable no-catch-all/no-catch-all */
         return;
       }
       // Before any write, so a page that cannot be drawn changes nothing.
-      const shell = await readShell();
+      const [shell, profile] = await Promise.all([readShell(), getGwsEaProfile()]);
+      const assistant = profile.assistant_display_name;
+      const words = assistantWords(assistant);
       let outcome = '';
       let status = 200;
       let saved = false;
@@ -166,12 +170,12 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
             const version = versionField(data);
             await store.remove(view.handle, version);
             view = { kind: 'list' };
-            outcome = 'Login removed. If your assistant’s browser is still signed in, ask your assistant to sign out.';
+            outcome = `Login removed. If ${words.object}’s browser is still signed in, ask ${words.object} to sign out.`;
           }
           saved = true;
         } catch (error) {
           if (error instanceof InvalidSubmission) throw error;
-          outcome = failureMessage(error);
+          outcome = failureMessage(error, words);
           if (error instanceof LoginStoreError && error.reason === 'no_item_for_site') {
             status = 409;
             view = { kind: 'list' };
@@ -182,9 +186,8 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
       const rows: LoginRow[] = [];
       /* eslint-disable no-catch-all/no-catch-all -- This page reports only constant outcomes, never store errors or credential values. */
       try {
-        const logins =
-          view.kind === 'list' ? await store.all() : view.kind === 'add' ? [] : [await store.get(view.handle)];
-        for (const login of logins) {
+        // Every view shows the list beside it on a desktop.
+        for (const login of await store.all()) {
           rows.push({
             handle: login.id,
             site: login.hostname,
@@ -194,20 +197,11 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
             account: await credentials.accountForLogin(login),
           });
         }
-      } catch (error) {
-        if (
-          error instanceof LoginStoreError &&
-          error.reason === 'no_item_for_site' &&
-          reading &&
-          (view.kind === 'detail' || view.kind === 'edit')
-        ) {
-          status = 404;
-        } else {
-          available = false;
-          status = 503;
-          rows.length = 0;
-          outcome = outcome ? `${outcome} ${failureMessage(error)}` : failureMessage(error);
-        }
+      } catch {
+        // The page says the logins can't be opened; an outcome reports only what a change did.
+        available = false;
+        status = 503;
+        rows.length = 0;
       }
       /* eslint-enable no-catch-all/no-catch-all */
       if (
@@ -226,7 +220,11 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
         body:
           request.method === 'HEAD'
             ? undefined
-            : renderLoginsPage({ rows, view, outcome, available, error: status >= 400 && !saved }, shell, nonce),
+            : renderLoginsPage(
+                { rows, view, outcome, available, assistant, error: status >= 400 && !saved },
+                shell,
+                nonce,
+              ),
       });
     };
     handle(response, serve);

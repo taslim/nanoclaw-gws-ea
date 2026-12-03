@@ -6,8 +6,8 @@ import { Script } from 'node:vm';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { defaultTreeAdapter, parse } from 'parse5';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { parseArtifactDocument } from './document.js';
-import { renderArtifactChild, renderArtifactViewer } from './viewer.js';
+import { parseArtifactDocument } from '../document.js';
+import { renderArtifactChild, renderArtifactViewer } from './view.js';
 const configuredChrome = process.env.ARTIFACT_TEST_CHROMIUM || process.env.GWS_EA_BROWSER_TEST_CHROME;
 const executablePath =
   configuredChrome ??

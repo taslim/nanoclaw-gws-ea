@@ -4,7 +4,7 @@ import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { DENY, defineGuardedAction, type GuardActor } from '../../guard/index.js';
 import '../gws-ea-profile/index.js';
 import { createHomePageHandler, homePageGuard } from './home.js';
-import { principalPages, type PrincipalPageMount, type WebMountPath } from './mounts.js';
+import { principalPages, type AttentionItem, type PrincipalPageMount, type WebMountPath } from './mounts.js';
 
 const HOST = 'remy.example.test';
 const PRINCIPAL = 'morgan@example.test';
@@ -13,17 +13,38 @@ let server: Server;
 let port: number;
 let pages: PrincipalPageMount[];
 
-function page(name: string, mountPath: WebMountPath, title: string, status: () => Promise<string>): PrincipalPageMount {
+function page(
+  name: string,
+  mountPath: WebMountPath,
+  title: string,
+  facts: Pick<PrincipalPageMount, 'summary' | 'attention' | 'icon'> = {},
+): PrincipalPageMount {
   return {
     name,
     audience: 'principal',
     path: mountPath,
     methods: ['GET'],
     title,
-    status,
+    ...facts,
     linkGuard,
     handler: () => () => undefined,
   };
+}
+
+function held(title: string, index: number): AttentionItem {
+  return {
+    title,
+    detail: `Link · Expires ${index}:30 PM`,
+    href: `/apps/held/h${index}`,
+    action: 'Review',
+    app: { name: 'Link', logo: 'link' },
+    urgent: true,
+  };
+}
+
+/** The markup of the Needs you section, or undefined when Home shows none. */
+function needsYou(body: string): string | undefined {
+  return /<section class="section home-needs"[^>]*>[^]*?<\/section>/u.exec(body)?.[0];
 }
 
 interface Reply {
@@ -59,10 +80,12 @@ beforeEach(async () => {
   );
   await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Juno', assistant_last_name = 'Hale'");
   pages = [
-    page('home', '/', 'Home', async () => ''),
-    page('logins', '/logins', 'Logins', async () => '2 saved logins'),
-    page('apps', '/apps', 'Apps <beta>', async () => {
-      throw new Error('store unreadable');
+    page('home', '/', 'Home', { icon: 'home' }),
+    page('logins', '/logins', 'Logins', { icon: 'key', summary: async () => ({ line: '2 logins' }) }),
+    page('apps', '/apps', 'Apps <beta>', {
+      summary: async () => {
+        throw new Error('store unreadable');
+      },
     }),
   ];
   server = createServer(
@@ -86,22 +109,24 @@ afterEach(async () => {
   await closeDb();
 });
 
-it('lists every other principal page with its summary, and a failing summary leaves the page listed without one', async () => {
+it('shows the assistant’s name and a tile for every other page, and a failing summary leaves only the title', async () => {
   const response = await request(PRINCIPAL);
   expect(response.status).toBe(200);
   expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-security-policy']).toMatch(/script-src 'nonce-[\w-]+'.*frame-ancestors 'none'/u);
-  expect(response.body).toContain(
-    '<a class="row" href="/logins" data-navigation><span class="row-main"><span class="row-title">Logins</span><span class="row-sub">2 saved logins</span></span>',
+  expect(response.body).toContain('<h1 class="display">Juno Hale</h1>');
+  expect(response.body).toContain('<title>Home · Juno Hale</title>');
+  expect(response.body).toMatch(
+    /<a class="page-tile" href="\/logins" data-navigation>[^]*?<span class="page-tile-title">Logins<\/span><span class="page-tile-line">2 logins<\/span><\/span>/u,
   );
-  expect(response.body).toContain(
-    '<a class="row" href="/apps" data-navigation><span class="row-main"><span class="row-title">Apps &lt;beta&gt;</span></span>',
+  expect(response.body).toMatch(
+    /<a class="page-tile" href="\/apps" data-navigation>[^]*?<span class="page-tile-title">Apps &lt;beta&gt;<\/span><\/span>/u,
   );
   expect(response.body).not.toContain('store unreadable');
-  expect(response.body).not.toContain('class="row" href="/"');
-  expect(response.body).toContain(
-    '<p class="shell-name"><span class="shell-mark" aria-hidden="true">J</span><span>Juno Hale</span></p>',
-  );
+  expect(response.body).not.toContain('class="page-tile" href="/"');
+  expect(needsYou(response.body)).toBeUndefined();
+  // The title is the assistant's name, so the bar leaves it out here.
+  expect(response.body).not.toContain('class="shell-name"');
   expect(response.body).toMatch(
     /<a href="\/" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u,
   );
@@ -110,22 +135,95 @@ it('lists every other principal page with its summary, and a failing summary lea
   );
 });
 
-it('does not let a page whose summary never settles hold the home page back', async () => {
-  let asked = false;
-  pages[1] = page('logins', '/logins', 'Logins', () => {
-    asked = true;
-    return new Promise<string>(() => undefined);
+it('draws the apps a page names on its tile', async () => {
+  pages[2] = page('apps', '/apps', 'Apps', {
+    summary: async () => ({
+      line: '5 apps',
+      apps: [
+        { name: 'Notion', logo: 'notion' },
+        { name: 'Ledgerly <x>' },
+        { name: 'Link', logo: 'link' },
+        { name: 'Shop', logo: 'shop' },
+        { name: 'Todoist', logo: 'todoist' },
+      ],
+    }),
+  });
+  const tile = /<a class="page-tile" href="\/apps"[^]*?<\/a>/u.exec((await request(PRINCIPAL)).body)?.[0] ?? '';
+  expect(tile.match(/class="app-icon app-icon-32/gu)).toHaveLength(4);
+  expect(tile).toContain('<span class="app-icon app-icon-32 app-icon-initial" aria-hidden="true">L</span>');
+  expect(tile).toContain(
+    '<span class="app-icon app-icon-32" data-light aria-hidden="true"><svg width="32" height="32"',
+  );
+  expect(tile).not.toContain('#E44332');
+  expect(tile).toContain('<span class="page-tile-line">5 apps</span>');
+});
+
+it('lists what needs the principal from every page under Needs you, with one action each, and counts it in the navigation', async () => {
+  pages[2] = page('apps', '/apps', 'Apps', {
+    attention: async () => [
+      held('Send <invoice>', 4),
+      {
+        title: 'Ledgerly',
+        detail: 'Needs reconnecting',
+        href: '/apps/app/l/connect',
+        action: 'Reconnect',
+        app: { name: 'Ledgerly' },
+      },
+    ],
+  });
+  const body = (await request(PRINCIPAL)).body;
+  const section = needsYou(body) ?? '';
+  expect(section).toContain('<h2 class="section-title" id="needs-you">Needs you</h2>');
+  const items = section.match(/<a class="attention-item"[^]*?<\/a>/gu) ?? [];
+  expect(items).toHaveLength(2);
+  expect(items[0]).toContain('href="/apps/held/h4" data-navigation data-attention');
+  expect(items[0]).toContain('<span class="attention-title">Send &lt;invoice&gt;</span>');
+  expect(items[0]).toContain('<span class="attention-detail">Link · Expires 4:30 PM</span>');
+  expect(items[0]).toContain('button-primary attention-action">Review</span>');
+  expect(items[0]).toContain('<svg width="40" height="40"');
+  expect(items[1]).toContain('button-secondary attention-action">Reconnect</span>');
+  expect(items[1]).toContain('app-icon-initial" aria-hidden="true">L</span>');
+  expect(body).toMatch(
+    /<a href="\/apps" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Apps<\/span><span class="nav-count"><span aria-hidden="true">2<\/span><span class="sr-only">, 2 need you<\/span><\/span><\/a>/u,
+  );
+  expect(/<li><a href="\/logins"[^]*?<\/li>/u.exec(body)?.[0]).not.toContain('class="nav-count"');
+});
+
+it('shows at most four items from one page and links to the rest', async () => {
+  pages[2] = page('apps', '/apps', 'Apps', {
+    attention: async () => [1, 2, 3, 4, 5, 6].map((index) => held(`Request ${index}`, index)),
+  });
+  const section = needsYou((await request(PRINCIPAL)).body) ?? '';
+  expect(section.match(/data-attention/gu)).toHaveLength(4);
+  expect(section).not.toContain('Request 5');
+  expect(section).toMatch(/<a class="attention-more" href="\/apps" data-navigation>2 more in Apps<svg/u);
+});
+
+it('does not let a page whose facts never settle hold the home page back, or a failing one break it', async () => {
+  let asked = 0;
+  const never = <T>(): Promise<T> => {
+    asked++;
+    return new Promise<T>(() => undefined);
+  };
+  pages[1] = page('logins', '/logins', 'Logins', { summary: never, attention: never });
+  pages[2] = page('apps', '/apps', 'Apps', {
+    attention: async () => {
+      throw new Error('approvals unreadable');
+    },
   });
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     const pending = request(PRINCIPAL);
-    await vi.waitFor(() => expect(asked).toBe(true));
+    await vi.waitFor(() => expect(asked).toBe(2));
     await vi.advanceTimersByTimeAsync(3000);
     const response = await pending;
     expect(response.status).toBe(200);
-    expect(response.body).toContain(
-      '<a class="row" href="/logins" data-navigation><span class="row-main"><span class="row-title">Logins</span></span>',
+    expect(response.body).toMatch(
+      /<a class="page-tile" href="\/logins" data-navigation>[^]*?<span class="page-tile-title">Logins<\/span><\/span>/u,
     );
+    expect(needsYou(response.body)).toBeUndefined();
+    expect(response.body).not.toContain('class="nav-count"');
+    expect(response.body).not.toContain('approvals unreadable');
   } finally {
     vi.useRealTimers();
   }

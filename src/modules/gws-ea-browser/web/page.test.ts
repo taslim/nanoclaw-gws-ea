@@ -4,19 +4,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import '../gws-ea-profile/index.js';
-import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
-import { log } from '../../log.js';
-import { CredentialAttempts } from './credential-attempts.js';
-import { type CredentialAttempt, type CredentialAttemptPhase } from './credential-types.js';
-import { browserRetiredCredentialsMigration } from './migration.js';
-import { testLoginStore, TEST_INSTANCE_ID } from './testing/login-store.js';
-import * as loginStoreModule from './login-store.js';
-import { createLoginsPageHandler } from './logins-page.js';
-import { homeWebMount } from '../gws-ea-web/home.js';
-import { registerWebMount } from '../gws-ea-web/mounts.js';
-import { loginsWebMount } from './logins-mount.js';
+import { closeDb, getDb, initTestDb, runMigrations } from '../../../db/index.js';
+import '../../gws-ea-profile/index.js';
+import { recordWebAlias } from '../../gws-ea-profile/testing/web-alias.js';
+import { log } from '../../../log.js';
+import { CredentialAttempts } from '../credential-attempts.js';
+import { type CredentialAttempt, type CredentialAttemptPhase } from '../credential-types.js';
+import { browserRetiredCredentialsMigration } from '../migration.js';
+import { testLoginStore, TEST_INSTANCE_ID } from '../testing/login-store.js';
+import * as loginStoreModule from '../login-store.js';
+import { createLoginsPageHandler } from './page.js';
+import { homeWebMount } from '../../gws-ea-web/home.js';
+import { registerWebMount } from '../../gws-ea-web/mounts.js';
+import { loginsWebMount } from './mount.js';
 
 const HOST = 'mira.example.com';
 const PRINCIPAL = 'rowan@example.com';
@@ -177,13 +177,13 @@ it('draws the shared navigation for the principal and summarizes saved logins fo
   );
   const reader = await request('/logins', 'GET', { 'cf-access-jwt-assertion': 'reader@example.com' });
   expect(reader).toMatchObject({ status: 404, body: '' });
-  expect(await loginsWebMount.status()).toBe('No saved logins');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: 'No logins yet' });
   await login();
-  expect(await loginsWebMount.status()).toBe('1 saved login');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: '1 login' });
   await login(ALIAS);
-  expect(await loginsWebMount.status()).toBe('2 saved logins');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: '2 logins' });
   fixture.setUnavailable(true);
-  expect(await loginsWebMount.status()).toBe('Unavailable');
+  expect(await loginsWebMount.summary?.()).toEqual({ line: 'Unavailable' });
 });
 
 it('refuses cross-site, non-JSON and oversized submissions before reading their bodies', async () => {
@@ -219,11 +219,9 @@ it('lists metadata and account owners without the key, escaping text and keeping
   expect(response.status).toBe(200);
   expect(response.body).toContain('stream.example');
   // Only the assistant's own account is marked in the list; the principal's is the unmarked default.
-  expect(response.body).toContain(
-    `<span class="row-sub">${ALIAS}</span></span><span class="badge badge-accent badge-plain">Assistant’s account</span>`,
-  );
-  expect(response.body.match(/Assistant’s account/gu)).toHaveLength(1);
-  expect(response.body).not.toContain('Your account');
+  const marked = response.body.split('<li data-login-row').filter((row) => row.includes('Assistant’s'));
+  expect(marked).toHaveLength(1);
+  expect(marked[0]).toContain(ALIAS);
   expect(response.body).toContain('unproven_user');
   expect(response.body).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
   expect(response.body).toContain('&lt;img src=x onerror=alert(2)&gt;');
@@ -235,7 +233,7 @@ it('lists metadata and account owners without the key, escaping text and keeping
   );
   expect(response.body).toContain('name="viewport"');
   expect(response.body).toContain('href="/logins/new"');
-  expect(response.body).toContain('data-site-group');
+  expect(response.body.match(/<li data-login-row/gu)).toHaveLength(4);
   expect(response.body).not.toContain('data-login-action="update"');
   expect((await request('/logins', 'HEAD')).body).toBe('');
   expect(fixture.keyReads()).toBe(reads);
@@ -251,7 +249,7 @@ it.each(['stream.example', 'https://www.stream.example/login?next=profile'])(
       });
     const response = await post('/logins/add', { site, title: '', username: PRINCIPAL, password: SECRET });
     expect(response.status).toBe(200);
-    expect(response.body).toContain('Login added.');
+    expect(response.body).toContain('Login added');
     const [saved] = await fixture.store.forOrigin('https://stream.example');
     expect(saved).toMatchObject({
       username: PRINCIPAL,
@@ -299,7 +297,7 @@ it('keeps separate list, add, detail and edit views, and a blank replacement pre
     password: '',
   });
   expect(response.status).toBe(200);
-  expect(response.body).toContain('Changes saved.');
+  expect(response.body).toContain('Changes saved');
   expect(response.headers['x-page-location']).toBe(detail);
   expect(await fixture.store.get(saved.id)).toMatchObject({
     title: 'Business account',
@@ -311,19 +309,41 @@ it('keeps separate list, add, detail and edit views, and a blank replacement pre
   expect(await fixture.store.secret(saved.id, 'password', 'https://accounts.example.com')).toBe(SECRET);
 });
 
-it('loads add and individual pages without reading a key or unrelated login metadata', async () => {
+it('shows add, detail and edit beside the list, marking the open login, without reading a key', async () => {
   const selected = await login();
-  await login('other@example.com', 'https://notes.example', 'Other site');
-  const all = vi.spyOn(fixture.store, 'all');
+  const other = await login('other@example.com', 'https://notes.example', 'Other site');
   const reads = fixture.keyReads();
-  expect((await request('/logins/new')).status).toBe(200);
-  const detail = await request(`/logins/item/${selected.id}`);
-  expect(detail.status).toBe(200);
-  expect(detail.body).toContain(PRINCIPAL);
-  expect(detail.body).not.toContain('other@example.com');
-  expect(all).not.toHaveBeenCalled();
+  expect((await request('/logins/new')).body).toContain('other@example.com');
+  for (const route of [`/logins/item/${selected.id}`, `/logins/item/${selected.id}/edit`]) {
+    const page = await request(route);
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('other@example.com');
+    // The navigation marks the page; the list marks the open login.
+    expect(page.body.match(/data-navigation aria-current="page"/gu)).toHaveLength(2);
+    expect(page.body).toContain(`href="/logins/item/${selected.id}" data-navigation aria-current="page"`);
+    expect(page.body).not.toContain(`href="/logins/item/${other.id}" data-navigation aria-current`);
+  }
   expect(fixture.keyReads()).toBe(reads);
-  expect((await request('/logins/item/vault_00000000-0000-0000-0000-000000000000')).status).toBe(404);
+  const missing = await request('/logins/item/vault_00000000-0000-0000-0000-000000000000');
+  expect(missing.status).toBe(404);
+  expect(missing.body).toContain('This login is no longer saved');
+});
+
+it('names the assistant where it has a name', async () => {
+  await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Mira', assistant_last_name = NULL");
+  const owned = await login(ALIAS, 'https://www.stream.example');
+  const list = await request();
+  expect(list.body).toContain('<span class="badge badge-plain">Mira’s</span>');
+  const detail = await request(`/logins/item/${owned.id}`);
+  expect(detail.body).toContain('data-confirm-title="Remove the stream.example login?"');
+  expect(detail.body).toContain(
+    `data-confirm-message="Mira will stop signing in to stream.example as ${ALIAS}. The account there stays as it is."`,
+  );
+  const removed = await post('/logins/remove', { handle: owned.id, version: '1' });
+  expect(removed.body).toContain('Login removed. If Mira’s browser is still signed in, ask Mira to sign out.');
+  const { loginId } = await changing('exposed');
+  const held = await post('/logins/reveal', { handle: loginId, version: '1' });
+  expect(JSON.parse(held.body)).toEqual({ error: 'Mira is changing this password. Try again once it’s done.' });
 });
 
 it('refuses stale updates and removals without abandoning a current unsent password change', async () => {
@@ -532,7 +552,9 @@ it('keeps the successful save outcome if reading the displayed list fails', asyn
   expect(response.status).toBe(503);
   expect(response.headers['x-page-saved']).toBe('true');
   expect(response.headers['x-page-location']).toBe('/logins');
-  expect(response.body).toContain('Login added. Saved logins can’t be opened right now. Ask your operator.');
+  expect(response.body).toMatch(/<p id="outcome" role="status"[^>]*>Login added\.<\/p>/u);
+  expect(response.body).toContain('<h2>Saved logins can’t be opened right now</h2>');
+  expect(response.body.match(/Ask your operator\./gu)).toHaveLength(1);
   expect(response.body).not.toContain(SECRET);
   expect(await fixture.store.all()).toHaveLength(1);
 });
@@ -665,9 +687,11 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
           'Promise.all(document.getAnimations().map(animation => animation.finished.catch(() => undefined)))',
         );
         expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
+        // A phone needs 44px targets; a desktop's pointer is precise enough for the kit's compact row buttons.
+        const minimum = (await page.evaluate<number>('innerWidth')) < 720 ? 44 : 36;
         expect(
           await page.evaluate<string[]>(
-            `[...document.querySelectorAll('a.button,button,input:not([type=hidden]),a.back-link,[data-login-row]')].filter(element => { const r=element.getBoundingClientRect(); return r.width>0 && r.height>0 && (r.width<44 || r.height<44); }).map(element => element.textContent || element.getAttribute('name') || element.tagName)`,
+            `[...document.querySelectorAll('a.button,button,input:not([type=hidden]),a.back-link,[data-login-row]')].filter(element => { const r=element.getBoundingClientRect(); return r.width>0 && r.height>0 && (r.width<${minimum} || r.height<${minimum}); }).map(element => element.textContent || element.getAttribute('name') || element.tagName)`,
           ),
         ).toEqual([]);
       };
@@ -682,6 +706,12 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.getByLabel('Website', { exact: true }).fill('stream.example');
       await page.getByLabel('Username', { exact: true }).fill(PRINCIPAL);
       await page.getByLabel('Password', { exact: true }).fill(SECRET);
+      const toggle = page.getByRole('button', { name: 'Show password', exact: true });
+      await toggle.click();
+      expect(await page.locator('#password').getAttribute('type')).toBe('text');
+      expect(await toggle.getAttribute('aria-pressed')).toBe('true');
+      await toggle.click();
+      expect(await page.locator('#password').getAttribute('type')).toBe('password');
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Personal');
       await layout();
       expect(await page.evaluate<boolean>('document.activeElement.getBoundingClientRect().bottom <= innerHeight')).toBe(
@@ -698,13 +728,17 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.getByRole('searchbox', { name: 'Search logins' }).fill('personal');
       expect(await page.locator('[data-login-row]:visible').count()).toBe(1);
       await page.locator('[data-login-row]').click();
-      await page.getByRole('link', { name: width < 720 ? 'Edit login' : 'Edit', exact: true }).click();
+      await page.getByRole('link', { name: 'Edit', exact: true }).click();
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Unsaved change');
+      // A phone leaves the form by its back link, so its Cancel would only crowd Save; a wider screen keeps Cancel.
+      const cancel = page.getByRole('link', { name: 'Cancel', exact: true });
+      expect(await cancel.isVisible()).toBe(width >= 720);
+      const leave = width >= 720 ? cancel : page.locator('main .back-link');
       page.once('dialog', async (confirmation) => {
         expect(confirmation.type()).toBe('beforeunload');
         await confirmation.dismiss();
       });
-      await page.getByRole('link', { name: 'Cancel', exact: true }).click();
+      await leave.click();
       expect(await page.getByRole('textbox', { name: 'Label', exact: true }).inputValue()).toBe('Unsaved change');
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Personal');
       await page.emulateMedia({ colorScheme: 'dark' });
@@ -714,24 +748,26 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.getByRole('button', { name: 'Save changes', exact: true }).click();
       await started;
       const savingPath = new URL(page.url()).pathname;
-      await page.getByRole('link', { name: 'Cancel', exact: true }).click({ force: true });
+      await leave.click({ force: true });
       expect(new URL(page.url()).pathname).toBe(savingPath);
       releaseSave();
       await page.getByText('Changes saved.', { exact: true }).waitFor();
       expect(actions[1]).toEqual({ path: '/logins/update', contentType: 'application/json' });
       expect(await fixture.store.secret(saved.id, 'password', SITE)).toBe('browser-replacement-password');
-      await page.getByRole('button', { name: 'Remove login', exact: true }).first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Remove', exact: true }).click();
       const dialog = page.getByRole('dialog');
-      expect(await dialog.textContent()).toContain('Remove this login?');
-      expect(await dialog.textContent()).toContain(`sign in to stream.example as ${PRINCIPAL}`);
-      expect(await dialog.textContent()).toContain('your assistant’s browser may stay signed in');
+      expect(await dialog.textContent()).toContain('Remove the stream.example login?');
+      expect(await dialog.textContent()).toContain(
+        `Your assistant will stop signing in to stream.example as ${PRINCIPAL}. Your account there stays as it is.`,
+      );
       await layout();
       expect(actions).toHaveLength(2);
       await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
       expect(await fixture.store.all()).toHaveLength(1);
-      await page.getByRole('button', { name: 'Remove login', exact: true }).first().click();
-      await dialog.getByRole('button', { name: 'Remove login', exact: true }).click();
-      await page.getByText('No saved logins yet', { exact: true }).waitFor();
+      await dialog.waitFor({ state: 'hidden' });
+      await page.getByRole('main').getByRole('button', { name: 'Remove', exact: true }).click();
+      await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
+      await page.getByText('No logins yet', { exact: true }).waitFor();
       expect(actions[2]).toEqual({ path: '/logins/remove', contentType: 'application/json' });
       expect(await fixture.store.all()).toEqual([]);
       expect(await page.content()).not.toMatch(/page-only-secret|browser-replacement-password/u);
@@ -752,8 +788,13 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.setViewportSize({ width: 320, height: 568 });
       await page.locator('[data-login-row]').filter({ hasText: longUsername }).click();
       await layout();
-      // A phone pairs Edit login with Remove login at the bottom instead of an Edit beside the title.
-      await page.getByRole('link', { name: 'Edit login', exact: true }).click();
+      // A phone keeps Edit and Remove within reach at the bottom.
+      expect(
+        await page.evaluate<boolean>(
+          "getComputedStyle(document.querySelector('.action-bar')).position === 'fixed' && document.querySelector('.action-bar').getBoundingClientRect().bottom <= innerHeight",
+        ),
+      ).toBe(true);
+      await page.getByRole('link', { name: 'Edit', exact: true }).click();
       await layout();
       if (width === 320) {
         await fixture.store.update(long.id, 1, { title: 'Concurrent edit', password: '' });
@@ -778,13 +819,13 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
         await page.reload();
         vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...parameters) => {
           const result = await update(...parameters);
-          vi.spyOn(fixture.store, 'get').mockRejectedValueOnce(new Error('Synthetic display failure'));
+          vi.spyOn(fixture.store, 'all').mockRejectedValueOnce(new Error('Synthetic display failure'));
           return result;
         });
         await page.getByLabel('New password', { exact: true }).fill('saved-before-display-failed');
         await page.getByRole('button', { name: 'Save changes', exact: true }).click();
         await page.getByRole('heading', { name: 'Saved logins can’t be opened right now', exact: true }).waitFor();
-        expect(await page.locator('#outcome').textContent()).toContain('Changes saved.');
+        expect(await page.locator('#outcome').textContent()).toBe('Changes saved.');
         expect(await page.getByRole('button', { name: 'Save changes', exact: true }).count()).toBe(0);
         expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
           'saved-before-display-failed',
@@ -852,8 +893,14 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       const hidden = async (): Promise<void> => {
         await page.getByRole('button', { name: 'Show password', exact: true }).waitFor();
         expect(await page.locator('#password-value').textContent()).toBe('');
+        expect(await page.getByRole('button', { name: 'Copy password', exact: true }).count()).toBe(0);
         expect(await page.content()).not.toContain(password);
       };
+      const toggleAt = async (): Promise<string> => {
+        const box = await page.locator('#show-password').boundingBox();
+        return `${box?.x},${box?.y}`;
+      };
+      const concealedAt = await toggleAt();
       await show();
       await page.getByRole('button', { name: 'Hide password', exact: true }).waitFor();
       await expect.poll(() => page.locator('#password-value').textContent(), { timeout: 7000 }).toBe(password);
@@ -861,8 +908,14 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       expect(await page.evaluate<boolean>('window.passwordExecuted === true')).toBe(false);
       expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
       const box = await page.getByRole('button', { name: 'Hide password', exact: true }).boundingBox();
-      expect(box?.width).toBeGreaterThanOrEqual(44);
-      expect(box?.height).toBeGreaterThanOrEqual(44);
+      const minimum = width < 720 ? 44 : 36;
+      expect(box?.width).toBeGreaterThanOrEqual(minimum);
+      expect(box?.height).toBeGreaterThanOrEqual(minimum);
+      // The shown password can be copied, and says when it hides; its controls stay where they were.
+      expect(await page.getByRole('button', { name: 'Copy password', exact: true }).isVisible()).toBe(true);
+      await expect.poll(() => page.locator('#announcer').textContent()).toBe('Password shown. It hides in 30 seconds.');
+      expect(await page.locator('.kv-row:has(#password-cell)').getAttribute('data-revealed')).toBe('');
+      expect(await toggleAt()).toBe(concealedAt);
       await page.getByRole('button', { name: 'Hide password', exact: true }).click();
       await hidden();
       await show();
@@ -913,7 +966,7 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       }
       await show();
       await expect.poll(() => page.locator('#password-value').textContent(), { timeout: 7000 }).toBe(password);
-      await page.getByRole('button', { name: 'Remove login', exact: true }).first().click();
+      await page.getByRole('main').getByRole('button', { name: 'Remove', exact: true }).click();
       await hidden();
       await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
       const storage = await page.evaluate<{ local: number; session: number }>(

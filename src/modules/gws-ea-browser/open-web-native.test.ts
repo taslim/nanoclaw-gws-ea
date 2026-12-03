@@ -45,7 +45,7 @@ import {
   refIn,
   type OpenWebRequest,
 } from './open-web-native-fixture.js';
-import { createLoginsPageHandler } from './logins-page.js';
+import { createLoginsPageHandler } from './web/page.js';
 import { observePage, type BrowserSnapshotObservation } from './observe.js';
 import { deliverAction } from './testing/delivery-answer.js';
 import { siteWordingPattern } from './testing/site-wording.js';
@@ -791,7 +791,7 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
         );
       });
       expect(added.status).toBe(200);
-      expect(added.body).toContain('Login added.');
+      expect(added.body).toContain('Login added');
     } finally {
       await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     }

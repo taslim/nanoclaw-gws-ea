@@ -29,7 +29,6 @@ const mounts: readonly WebMount[] = [
     path: '/logins',
     methods: ['GET', 'HEAD', 'POST'],
     title: 'Logins',
-    status: async () => 'No saved logins',
     linkGuard: defineGuardedAction({ action: 'test.web-runtime-logins-link', decide: () => DENY('test') }),
     handler: () => (_request, response) => response.end('logins'),
   },

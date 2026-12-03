@@ -2,7 +2,7 @@ import type { IncomingMessage } from 'node:http';
 import { getDb } from '../../db/connection.js';
 import { readWebPolicy, webPolicyDigest, type WebPolicyFile } from '../gws-ea-web/policy.js';
 import { createWebIdentity, isPrincipalWebIdentity, type WebIdentity } from '../gws-ea-web/access.js';
-import type { ArtifactViewRoute, AuthorizedArtifactView } from './server.js';
+import type { ArtifactViewRoute, AuthorizedArtifactView } from './web/page.js';
 
 export function createArtifactViewResolver(
   config: WebPolicyFile,

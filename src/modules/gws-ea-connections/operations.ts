@@ -479,6 +479,7 @@ export class ConnectionOperations {
     if (connected === 'not_offered') return connected;
     await this.pinConnected(connected);
     await this.apply();
+    await this.noteConnected(connected);
     return 'connected';
   }
 
@@ -563,6 +564,7 @@ export class ConnectionOperations {
     if (outcome.status === 'connected') {
       await this.pinConnected(outcome.app);
       await this.apply();
+      await this.noteConnected(outcome.app);
     }
     return outcome;
   }
@@ -696,6 +698,7 @@ export class ConnectionOperations {
     if (outcome === 'connected' && connectedApp) {
       await this.pinConnected(connectedApp);
       await this.apply();
+      await this.noteConnected(connectedApp);
     }
     return outcome;
   }
@@ -837,6 +840,27 @@ export class ConnectionOperations {
         error: error instanceof Error ? error.name : 'unknown',
       });
       return true;
+    }
+  }
+
+  /**
+   * Main hears once, without waking, that the principal connected the app on their page, so a request that waited on
+   * it can go on; the tools themselves reach main's next turn through its idle restart.
+   */
+  private async noteConnected(app: ConnectionApp): Promise<void> {
+    try {
+      await this.writeNote({
+        id: `connection-connected:${app.id}:${app.version}`,
+        timestamp: new Date().toISOString(),
+        text: `The principal connected the app ${JSON.stringify(app.name)} on their Connections page. Its tools reach you from your next turn.`,
+        wake: false,
+      });
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- the app is already connected; a lost note must not undo or block that */
+    } catch (error) {
+      log.error('Connected app note not written', {
+        appId: app.id,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
     }
   }
 

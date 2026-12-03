@@ -1,15 +1,15 @@
 import type { RequestListener } from 'node:http';
-import { getGwsEaProfile } from '../gws-ea-profile/db.js';
-import { handle, refuse, sendPublicJson } from '../gws-ea-web/kit/index.js';
-import { normalizeWebPathname } from '../gws-ea-web/mounts.js';
-import { appClientDocumentUrl, appRedirectUri, CLIENT_DOCUMENT_PATH } from './oauth.js';
+import { getGwsEaProfile } from '../../gws-ea-profile/db.js';
+import { handle, refuse, sendPublicJson } from '../../gws-ea-web/kit/index.js';
+import { normalizeWebPathname } from '../../gws-ea-web/mounts.js';
+import { appClientDocumentUrl, appRedirectUri, CLIENT_DOCUMENT_PATH } from '../oauth.js';
 import {
   APP_ID_PATTERN,
   ConnectionsStoreError,
   getConnectionsStore,
   type ConnectionApp,
   type ConnectionsStore,
-} from './store.js';
+} from '../store.js';
 
 const DOCUMENT = new RegExp(`^${CLIENT_DOCUMENT_PATH}/(${APP_ID_PATTERN})$`, 'u');
 const MAX_AGE_SECONDS = 3600;

@@ -3,15 +3,15 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders, type Se
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-vi.mock('../../log.js', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock('../../../log.js', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
-import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import '../gws-ea-profile/index.js';
-import { createWebHandler } from '../gws-ea-web/server.js';
+import { closeDb, getDb, initTestDb, runMigrations } from '../../../db/index.js';
+import '../../gws-ea-profile/index.js';
+import { createWebHandler } from '../../gws-ea-web/server.js';
 import { createClientDocumentHandler } from './client-document.js';
-import { clientDocumentsWebMount } from './connections-mount.js';
-import { ConnectionsStoreError, type ConnectionApp, type ConnectionsStore } from './store.js';
-import { testConnectionsStore, type TestKeychain } from './testing/store.js';
+import { clientDocumentsWebMount } from './mount.js';
+import { ConnectionsStoreError, type ConnectionApp, type ConnectionsStore } from '../store.js';
+import { testConnectionsStore, type TestKeychain } from '../testing/store.js';
 
 const HOST = 'juno.example.test';
 const LEDGERLY = 'https://app.ledgerly.example.test/mcp';

@@ -48,7 +48,7 @@ import { principalPages, registerWebMount } from '../gws-ea-web/mounts.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { APP_TOOL_ASK_ACTION } from './actions.js';
-import { connectionsWebMount } from './connections-mount.js';
+import { connectionsWebMount } from './web/mount.js';
 import {
   createHoldCallHandler,
   getPendingHeldCallApproval,

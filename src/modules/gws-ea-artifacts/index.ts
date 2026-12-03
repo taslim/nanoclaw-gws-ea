@@ -11,7 +11,7 @@ import { getAllAgentGroups } from '../../db/agent-groups.js';
 import { hasArtifactsAccess } from './policy.js';
 import { webReadiness } from '../gws-ea-web/index.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
-import { artifactsWebMount } from './web-mount.js';
+import { artifactsWebMount } from './web/mount.js';
 
 registerMigration(artifactsMigration);
 registerWebMount(artifactsWebMount);

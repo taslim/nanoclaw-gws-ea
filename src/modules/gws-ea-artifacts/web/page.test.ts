@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createWebHandler } from '../gws-ea-web/server.js';
-import { createArtifactViewHandler, type ArtifactViewRoute } from './server.js';
-import { artifactsWebMount } from './web-mount.js';
+import { createWebHandler } from '../../gws-ea-web/server.js';
+import { createArtifactViewHandler, type ArtifactViewRoute } from './page.js';
+import { artifactsWebMount } from './mount.js';
 
 const id = '12345678-1234-4321-8321-123456789abc';
 const html = '<!doctype html><h1>Selected revision</h1>';
