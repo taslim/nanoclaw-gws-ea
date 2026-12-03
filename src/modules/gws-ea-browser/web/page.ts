@@ -127,7 +127,7 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
           if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
           sendJson(response, 200, { password });
         } catch (error) {
-          const words = assistantWords((await getGwsEaProfile()).assistant_display_name);
+          const words = assistantWords((await getGwsEaProfile()).assistant_first_name);
           sendJson(response, failureStatus(error), { error: failureMessage(error, words) });
         }
         /* eslint-enable no-catch-all/no-catch-all */
@@ -135,7 +135,7 @@ export function createLoginsPageHandler(options: LoginsPageOptions): RequestList
       }
       // Before any write, so a page that cannot be drawn changes nothing.
       const [shell, profile] = await Promise.all([readShell(), getGwsEaProfile()]);
-      const assistant = profile.assistant_display_name;
+      const assistant = profile.assistant_first_name;
       const words = assistantWords(assistant);
       let outcome = '';
       let status = 200;

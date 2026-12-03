@@ -114,8 +114,8 @@ it('shows the assistant’s name and a tile for every other page, and a failing 
   expect(response.status).toBe(200);
   expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-security-policy']).toMatch(/script-src 'nonce-[\w-]+'.*frame-ancestors 'none'/u);
-  expect(response.body).toContain('<h1 class="display">Juno Hale</h1>');
-  expect(response.body).toContain('<title>Home · Juno Hale</title>');
+  expect(response.body).toContain('<h1 class="display">Juno</h1>');
+  expect(response.body).toContain('<title>Home · Juno</title>');
   expect(response.body).toMatch(
     /<a class="page-tile" href="\/logins" data-navigation>[^]*?<span class="page-tile-title">Logins<\/span><span class="page-tile-line">2 logins<\/span><\/span>/u,
   );

@@ -329,8 +329,8 @@ it('shows add, detail and edit beside the list, marking the open login, without 
   expect(missing.body).toContain('This login is no longer saved');
 });
 
-it('names the assistant where it has a name', async () => {
-  await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Mira', assistant_last_name = NULL");
+it('names the assistant by first name where it has one', async () => {
+  await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Mira', assistant_last_name = 'Vance'");
   const owned = await login(ALIAS, 'https://www.stream.example');
   const list = await request();
   expect(list.body).toContain('<span class="badge badge-plain">Mira’s</span>');

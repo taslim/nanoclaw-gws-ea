@@ -46,7 +46,7 @@ import {
 const HOST = 'juno.example.test';
 const linkGuard = defineGuardedAction({ action: 'test.kit-link', decide: () => DENY('test') });
 const shell: Shell = {
-  assistantName: 'Juno <Hale>',
+  assistantFirstName: 'Juno <Hale>',
   pages: [
     { title: 'Home', path: '/' },
     { title: 'Logins', path: '/logins' },
@@ -447,12 +447,12 @@ it('counts what needs the principal on each page for the navigation, ignoring a 
   }
 });
 
-it('reads the assistant name and lists home first, then pages in registration order', async () => {
+it("reads the assistant's first name and lists home first, then pages in registration order", async () => {
   await runMigrations(await initTestDb());
   try {
     const pages = [page('logins', '/logins', 'Logins'), page('home', '/', 'Home'), page('apps', '/apps', 'Apps')];
     expect(await readShell(pages)).toEqual({
-      assistantName: 'Your assistant',
+      assistantFirstName: 'Your assistant',
       pages: [
         { title: 'Home', path: '/' },
         { title: 'Logins', path: '/logins' },
@@ -460,7 +460,7 @@ it('reads the assistant name and lists home first, then pages in registration or
       ],
     });
     await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Juno', assistant_last_name = 'Hale'");
-    expect((await readShell(pages)).assistantName).toBe('Juno Hale');
+    expect((await readShell(pages)).assistantFirstName).toBe('Juno');
   } finally {
     await closeDb();
   }

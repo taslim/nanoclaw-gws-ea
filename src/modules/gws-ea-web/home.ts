@@ -210,7 +210,7 @@ export function createHomePageHandler(options: HomePageOptions): RequestListener
                   view: 'home',
                   outcome: '',
                   error: false,
-                  content: homeContent(shell.assistantName, homePages),
+                  content: homeContent(shell.assistantFirstName, homePages),
                   style: HOME_STYLE,
                 },
                 nonce,

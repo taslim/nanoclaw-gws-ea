@@ -36,7 +36,7 @@ export interface LoginsPageState {
   readonly outcome: string;
   readonly error: boolean;
   readonly available: boolean;
-  /** The assistant's name, or null while it has none. */
+  /** The assistant's first name, or null while it has none. */
   readonly assistant: string | null;
 }
 

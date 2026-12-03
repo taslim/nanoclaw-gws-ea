@@ -13,7 +13,8 @@ export interface ShellPage {
   readonly attention?: number;
 }
 export interface Shell {
-  readonly assistantName: string;
+  /** The principal's own pages call the assistant by first name, as the principal does. */
+  readonly assistantFirstName: string;
   /** Home first, then every other principal page in registration order. */
   readonly pages: readonly ShellPage[];
 }
@@ -37,7 +38,7 @@ export async function readShell(
       : Promise.all(ordered.map(async (page) => (await pageAttention(page, NAVIGATION_ATTENTION_WAIT_MS)).length)),
   ]);
   return {
-    assistantName: profile.assistant_display_name ?? 'Your assistant',
+    assistantFirstName: profile.assistant_first_name ?? 'Your assistant',
     pages: ordered.map(({ title, path, icon: pageIcon }, index) => ({
       title,
       path,
@@ -346,7 +347,7 @@ export function renderActionBar(actions: string): string {
 export function renderPrincipalPage(spec: PrincipalPage, nonce: string): string {
   const { shell } = spec;
   const pageTitle = shell.pages.find(({ path }) => path === spec.page)?.title;
-  const title = [spec.title, ...(pageTitle && pageTitle !== spec.title ? [pageTitle] : []), shell.assistantName]
+  const title = [spec.title, ...(pageTitle && pageTitle !== spec.title ? [pageTitle] : []), shell.assistantFirstName]
     .map(escapeHtml)
     .join(' · ');
   const attribute = escapeHtml(nonce);
@@ -355,7 +356,7 @@ export function renderPrincipalPage(spec: PrincipalPage, nonce: string): string 
   const content = spec.content.includes(OUTCOME_SLOT)
     ? spec.content.replace(OUTCOME_SLOT, () => outcome)
     : `${outcome}${spec.content}`;
-  const nameInner = `<span class="shell-mark" aria-hidden="true">${escapeHtml(initial(shell.assistantName))}</span><span>${escapeHtml(shell.assistantName)}</span>`;
+  const nameInner = `<span class="shell-mark" aria-hidden="true">${escapeHtml(initial(shell.assistantFirstName))}</span><span>${escapeHtml(shell.assistantFirstName)}</span>`;
   // Home's own title is the assistant's name, so the bar would only repeat it there.
   const name =
     spec.page === '/'
