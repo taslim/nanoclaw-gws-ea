@@ -170,10 +170,10 @@ it('closes wrong hosts and missing or non-principal identities before any store 
 it('draws the shared navigation for the principal and summarizes saved logins for home', async () => {
   const page = await request();
   expect(page.body).toMatch(
-    /<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u,
+    /<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Home<\/span><\/a>/u,
   );
   expect(page.body).toMatch(
-    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Logins<\/span><\/a>/u,
+    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Logins<\/span><\/a>/u,
   );
   const reader = await request('/logins', 'GET', { 'cf-access-jwt-assertion': 'reader@example.com' });
   expect(reader).toMatchObject({ status: 404, body: '' });
@@ -329,8 +329,8 @@ it('shows add, detail and edit beside the list, marking the open login, without 
   expect(missing.body).toContain('This login is no longer saved');
 });
 
-it('names the assistant where it has a name', async () => {
-  await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Mira', assistant_last_name = NULL");
+it('names the assistant by first name where it has one', async () => {
+  await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Mira', assistant_last_name = 'Vance'");
   const owned = await login(ALIAS, 'https://www.stream.example');
   const list = await request();
   expect(list.body).toContain('<span class="badge badge-plain">Mira’s</span>');
@@ -694,6 +694,14 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
             `[...document.querySelectorAll('a.button,button,input:not([type=hidden]),a.back-link,[data-login-row]')].filter(element => { const r=element.getBoundingClientRect(); return r.width>0 && r.height>0 && (r.width<${minimum} || r.height<${minimum}); }).map(element => element.textContent || element.getAttribute('name') || element.tagName)`,
           ),
         ).toEqual([]);
+        // On a phone, Add login floats beside the tab bar, or above it where there is no room beside, never on it.
+        if (minimum === 44 && (await page.locator('.button-floating').isVisible())) {
+          expect(
+            await page.evaluate<boolean>(
+              "(() => { const button = document.querySelector('.button-floating').getBoundingClientRect(); const bar = document.querySelector('.shell-nav ul').getBoundingClientRect(); return getComputedStyle(document.querySelector('.button-floating')).position === 'fixed' && button.bottom <= innerHeight && (button.left >= bar.right || button.bottom <= bar.top); })()",
+            ),
+          ).toBe(true);
+        }
       };
       await page.goto(`https://${HOST}/logins`);
       await page.evaluate('document.fonts.ready');
@@ -788,10 +796,10 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.setViewportSize({ width: 320, height: 568 });
       await page.locator('[data-login-row]').filter({ hasText: longUsername }).click();
       await layout();
-      // A phone keeps Edit and Remove within reach at the bottom.
+      // A phone keeps Edit and Remove within reach at the bottom, clear of the floating tab bar.
       expect(
         await page.evaluate<boolean>(
-          "getComputedStyle(document.querySelector('.action-bar')).position === 'fixed' && document.querySelector('.action-bar').getBoundingClientRect().bottom <= innerHeight",
+          "getComputedStyle(document.querySelector('.action-bar')).position === 'fixed' && [...document.querySelectorAll('.action-bar .button')].every(button => button.getBoundingClientRect().bottom <= document.querySelector('.shell-nav ul').getBoundingClientRect().top)",
         ),
       ).toBe(true);
       await page.getByRole('link', { name: 'Edit', exact: true }).click();

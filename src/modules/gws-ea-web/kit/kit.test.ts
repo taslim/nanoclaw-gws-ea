@@ -46,7 +46,7 @@ import {
 const HOST = 'juno.example.test';
 const linkGuard = defineGuardedAction({ action: 'test.kit-link', decide: () => DENY('test') });
 const shell: Shell = {
-  assistantName: 'Juno <Hale>',
+  assistantFirstName: 'Juno <Hale>',
   pages: [
     { title: 'Home', path: '/' },
     { title: 'Logins', path: '/logins' },
@@ -275,11 +275,13 @@ it('draws the shell with the escaped assistant name and the current page marked'
     'n',
   );
   expect(counted).toContain(
-    '<span>Logins</span><span class="nav-count"><span aria-hidden="true">1</span><span class="sr-only">, 1 needs you</span></span></a>',
+    '<span class="tab-label">Logins</span><span class="nav-count"><span aria-hidden="true">1</span><span class="sr-only">, 1 needs you</span></span></a>',
   );
-  expect(html).toMatch(/<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u);
   expect(html).toMatch(
-    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Logins<\/span><\/a>/u,
+    /<a href="\/" data-navigation><svg class="icon tab-icon" viewBox="0 0 24 24" fill="none"[^]*?<\/svg><span class="tab-label">Home<\/span><\/a>/u,
+  );
+  expect(html).toMatch(
+    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon" viewBox="0 0 24 24" fill="currentColor"[^]*?<\/svg><span class="tab-label">Logins<\/span><\/a>/u,
   );
   expect(html).toContain('<title>Saved logins · Logins · Juno &lt;Hale&gt;</title>');
   expect(html).toContain('>Saved &lt;now&gt;.</p>');
@@ -445,12 +447,12 @@ it('counts what needs the principal on each page for the navigation, ignoring a 
   }
 });
 
-it('reads the assistant name and lists home first, then pages in registration order', async () => {
+it("reads the assistant's first name and lists home first, then pages in registration order", async () => {
   await runMigrations(await initTestDb());
   try {
     const pages = [page('logins', '/logins', 'Logins'), page('home', '/', 'Home'), page('apps', '/apps', 'Apps')];
     expect(await readShell(pages)).toEqual({
-      assistantName: 'Your assistant',
+      assistantFirstName: 'Your assistant',
       pages: [
         { title: 'Home', path: '/' },
         { title: 'Logins', path: '/logins' },
@@ -458,7 +460,7 @@ it('reads the assistant name and lists home first, then pages in registration or
       ],
     });
     await getDb().run("UPDATE gws_ea_profile SET assistant_first_name = 'Juno', assistant_last_name = 'Hale'");
-    expect((await readShell(pages)).assistantName).toBe('Juno Hale');
+    expect((await readShell(pages)).assistantFirstName).toBe('Juno');
   } finally {
     await closeDb();
   }
@@ -507,6 +509,21 @@ it.skipIf(!chromePath).each([320, 1200])(
           `[...document.querySelectorAll('.shell-nav a, button')].filter(element => { const r = element.getBoundingClientRect(); return r.width > 0 && (r.width < ${minimum} || r.height < ${minimum}); }).map(element => element.getAttribute('aria-label') || element.textContent)`,
         ),
       ).toEqual([]);
+      if (width < 720) {
+        // The tabs float as a centred capsule and show only their icons, while each keeps its page's name.
+        const capsule = await page.locator('.shell-nav ul').boundingBox();
+        expect(capsule).not.toBeNull();
+        if (capsule) {
+          expect(Math.abs(capsule.x - (width - capsule.x - capsule.width))).toBeLessThanOrEqual(1);
+          expect(800 - (capsule.y + capsule.height)).toBeGreaterThanOrEqual(16);
+        }
+        expect(
+          await page
+            .locator('.tab-label')
+            .evaluateAll((labels) => labels.every((label) => label.getBoundingClientRect().width <= 1)),
+        ).toBe(true);
+        await page.getByRole('link', { name: 'Logins', exact: true }).waitFor();
+      }
 
       await page.locator('#remove').focus();
       await page.keyboard.press('Enter');

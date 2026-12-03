@@ -731,7 +731,7 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
               outcome:
                 decided.status === 'not_found'
                   ? 'This request is no longer pending.'
-                  : heldResolutionText(decided.status, shell.assistantName),
+                  : heldResolutionText(decided.status, shell.assistantFirstName),
               error: decided.status === 'not_found',
               redirectUri,
               operatorDisconnect: operations !== undefined && operatorDependencies.credentials !== undefined,
@@ -798,7 +798,7 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
       }
       // Before any write, so a page that cannot be drawn changes nothing.
       const shell = await readShell();
-      const assistant = shell.assistantName;
+      const assistant = shell.assistantFirstName;
       if (route.kind === 'write' && route.action === 'sign-in')
         return startSignIn(response, data ?? {}, principal, operations, assistant);
       if (route.kind === 'write' && route.action === 'catalog-connect')

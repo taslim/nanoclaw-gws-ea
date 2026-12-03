@@ -2,18 +2,19 @@ import { getGwsEaProfile } from '../../gws-ea-profile/db.js';
 import { pageAttention, principalPages, type PrincipalPageMount, type WebMountPath } from '../mounts.js';
 import { renderAppIcon, type AppMark } from './app-logos.js';
 import { pageScript } from './client.js';
-import { escapeHtml, icon, type IconName } from './html.js';
+import { escapeHtml, icon, solidIcon, type IconName, type PageIconName } from './html.js';
 import { KIT_STYLE } from './style.js';
 
 export interface ShellPage {
   readonly title: string;
   readonly path: WebMountPath;
-  readonly icon?: IconName;
+  readonly icon?: PageIconName;
   /** How many things on the page need the principal; the navigation shows a count when there are any. */
   readonly attention?: number;
 }
 export interface Shell {
-  readonly assistantName: string;
+  /** The principal's own pages call the assistant by first name, as the principal does. */
+  readonly assistantFirstName: string;
   /** Home first, then every other principal page in registration order. */
   readonly pages: readonly ShellPage[];
 }
@@ -37,7 +38,7 @@ export async function readShell(
       : Promise.all(ordered.map(async (page) => (await pageAttention(page, NAVIGATION_ATTENTION_WAIT_MS)).length)),
   ]);
   return {
-    assistantName: profile.assistant_display_name ?? 'Your assistant',
+    assistantFirstName: profile.assistant_first_name ?? 'Your assistant',
     pages: ordered.map(({ title, path, icon: pageIcon }, index) => ({
       title,
       path,
@@ -89,7 +90,9 @@ function navigation(shell: Shell, current: WebMountPath): string {
       const count = attention
         ? `<span class="nav-count"><span aria-hidden="true">${attention}</span><span class="sr-only">, ${needsYou(attention)}</span></span>`
         : '';
-      return `<li><a href="${escapeHtml(path)}" data-navigation${path === current ? ' aria-current="page"' : ''}>${icon(pageIcon ?? 'apps', 'tab-icon')}<span>${escapeHtml(title)}</span>${count}</a></li>`;
+      const open = path === current;
+      const mark = open ? solidIcon(pageIcon ?? 'apps', 'tab-icon') : icon(pageIcon ?? 'apps', 'tab-icon');
+      return `<li><a href="${escapeHtml(path)}" data-navigation${open ? ' aria-current="page"' : ''}>${mark}<span class="tab-label">${escapeHtml(title)}</span>${count}</a></li>`;
     })
     .join('')}</ul></nav>`;
 }
@@ -165,8 +168,11 @@ export function renderCopyIconButton(sourceId: string, label: string, attributes
 }
 
 export type ButtonVariant = 'primary' | 'secondary' | 'quiet' | 'danger';
-/** `row` sits inside a row; `large` is a phone's main action. */
-export type ButtonSize = 'row' | 'default' | 'large';
+/**
+ * `row` sits inside a row; `large` is a phone's main action. `floating` is a list's add action: an ordinary
+ * button on a wide screen, and on a phone a round icon button beside the tab bar, where the thumb already is.
+ */
+export type ButtonSize = 'row' | 'default' | 'large' | 'floating';
 
 interface ButtonBase {
   readonly label: string;
@@ -344,7 +350,7 @@ export function renderActionBar(actions: string): string {
 export function renderPrincipalPage(spec: PrincipalPage, nonce: string): string {
   const { shell } = spec;
   const pageTitle = shell.pages.find(({ path }) => path === spec.page)?.title;
-  const title = [spec.title, ...(pageTitle && pageTitle !== spec.title ? [pageTitle] : []), shell.assistantName]
+  const title = [spec.title, ...(pageTitle && pageTitle !== spec.title ? [pageTitle] : []), shell.assistantFirstName]
     .map(escapeHtml)
     .join(' · ');
   const attribute = escapeHtml(nonce);
@@ -353,7 +359,7 @@ export function renderPrincipalPage(spec: PrincipalPage, nonce: string): string 
   const content = spec.content.includes(OUTCOME_SLOT)
     ? spec.content.replace(OUTCOME_SLOT, () => outcome)
     : `${outcome}${spec.content}`;
-  const nameInner = `<span class="shell-mark" aria-hidden="true">${escapeHtml(initial(shell.assistantName))}</span><span>${escapeHtml(shell.assistantName)}</span>`;
+  const nameInner = `<span class="shell-mark" aria-hidden="true">${escapeHtml(initial(shell.assistantFirstName))}</span><span>${escapeHtml(shell.assistantFirstName)}</span>`;
   // Home's own title is the assistant's name, so the bar would only repeat it there.
   const name =
     spec.page === '/'

@@ -239,7 +239,7 @@ export const connectionsWebMount: PrincipalPageMount = {
   path: '/connections',
   methods: ['GET', 'HEAD', 'POST'],
   title: 'Connections',
-  icon: 'plug',
+  icon: 'puzzle',
   summary: () => connectionsSummary(),
   attention: () => connectionsAttention(),
   linkGuard: connectionsPageGuard,

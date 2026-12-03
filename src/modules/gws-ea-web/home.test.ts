@@ -114,8 +114,8 @@ it('shows the assistant’s name and a tile for every other page, and a failing 
   expect(response.status).toBe(200);
   expect(response.headers['cache-control']).toBe('no-store, no-transform');
   expect(response.headers['content-security-policy']).toMatch(/script-src 'nonce-[\w-]+'.*frame-ancestors 'none'/u);
-  expect(response.body).toContain('<h1 class="display">Juno Hale</h1>');
-  expect(response.body).toContain('<title>Home · Juno Hale</title>');
+  expect(response.body).toContain('<h1 class="display">Juno</h1>');
+  expect(response.body).toContain('<title>Home · Juno</title>');
   expect(response.body).toMatch(
     /<a class="page-tile" href="\/logins" data-navigation>[^]*?<span class="page-tile-title">Logins<\/span><span class="page-tile-line">2 logins<\/span><\/span>/u,
   );
@@ -128,10 +128,10 @@ it('shows the assistant’s name and a tile for every other page, and a failing 
   // The title is the assistant's name, so the bar leaves it out here.
   expect(response.body).not.toContain('class="shell-name"');
   expect(response.body).toMatch(
-    /<a href="\/" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u,
+    /<a href="\/" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Home<\/span><\/a>/u,
   );
   expect(response.body).toMatch(
-    /<a href="\/apps" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Apps &lt;beta&gt;<\/span><\/a>/u,
+    /<a href="\/apps" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Apps &lt;beta&gt;<\/span><\/a>/u,
   );
 });
 
@@ -184,7 +184,7 @@ it('lists what needs the principal from every page under Needs you, with one act
   expect(items[1]).toContain('button-secondary attention-action">Reconnect</span>');
   expect(items[1]).toContain('app-icon-initial" aria-hidden="true">L</span>');
   expect(body).toMatch(
-    /<a href="\/apps" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Apps<\/span><span class="nav-count"><span aria-hidden="true">2<\/span><span class="sr-only">, 2 need you<\/span><\/span><\/a>/u,
+    /<a href="\/apps" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Apps<\/span><span class="nav-count"><span aria-hidden="true">2<\/span><span class="sr-only">, 2 need you<\/span><\/span><\/a>/u,
   );
   expect(/<li><a href="\/logins"[^]*?<\/li>/u.exec(body)?.[0]).not.toContain('class="nav-count"');
 });
