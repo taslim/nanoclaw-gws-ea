@@ -694,6 +694,14 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
             `[...document.querySelectorAll('a.button,button,input:not([type=hidden]),a.back-link,[data-login-row]')].filter(element => { const r=element.getBoundingClientRect(); return r.width>0 && r.height>0 && (r.width<${minimum} || r.height<${minimum}); }).map(element => element.textContent || element.getAttribute('name') || element.tagName)`,
           ),
         ).toEqual([]);
+        // On a phone, Add login floats beside the tab bar, or above it where there is no room beside, never on it.
+        if (minimum === 44 && (await page.locator('.button-floating').isVisible())) {
+          expect(
+            await page.evaluate<boolean>(
+              "(() => { const button = document.querySelector('.button-floating').getBoundingClientRect(); const bar = document.querySelector('.shell-nav ul').getBoundingClientRect(); return getComputedStyle(document.querySelector('.button-floating')).position === 'fixed' && button.bottom <= innerHeight && (button.left >= bar.right || button.bottom <= bar.top); })()",
+            ),
+          ).toBe(true);
+        }
       };
       await page.goto(`https://${HOST}/logins`);
       await page.evaluate('document.fonts.ready');

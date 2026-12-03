@@ -83,6 +83,10 @@ function addButton(): string {
   return renderButton({ label: 'Add login', variant: 'primary', icon: 'plus', href: '/logins/new' });
 }
 
+function floatingAddButton(): string {
+  return renderButton({ label: 'Add login', variant: 'primary', size: 'floating', icon: 'plus', href: '/logins/new' });
+}
+
 function loginRow(row: LoginRow, current: boolean, words: AssistantWords): string {
   const site = displaySite(row.site);
   const search = `${site} ${row.site} ${row.title} ${row.username}`.toLocaleLowerCase();
@@ -113,8 +117,8 @@ function loginList(rows: readonly LoginRow[], selected: string | undefined, word
 
 /** The page's title row. Only the view's own title is the page's heading and carries its outcome. */
 function listHeading(heading: boolean): string {
-  if (heading) return renderPageHeader({ title: 'Logins', actions: addButton() });
-  return `<div class="page-heading"><div class="page-title"><div class="page-title-text"><p class="logins-title">Logins</p></div></div>${addButton()}</div>`;
+  if (heading) return renderPageHeader({ title: 'Logins', actions: floatingAddButton() });
+  return `<div class="page-heading"><div class="page-title"><div class="page-title-text"><p class="logins-title">Logins</p></div></div>${floatingAddButton()}</div>`;
 }
 
 function loginDetail(row: LoginRow, words: AssistantWords): string {
@@ -303,9 +307,6 @@ const STYLE = `
   main:not([data-view="list"]) > .logins-head { display: none; }
 }
 @media (max-width: 719px) {
-  .logins-head a.button { width: 44px; min-height: 44px; padding: 0; border-radius: 14px; background: var(--fill-strong); color: var(--text); }
-  .logins-head a.button .icon { width: 22px; height: 22px; margin: 0; }
-  .logins-head a.button > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
   .logins-head .page-heading { margin-bottom: 20px; }
   .logins-search { margin-bottom: 16px; }
   .logins-title { font-size: 34px; }

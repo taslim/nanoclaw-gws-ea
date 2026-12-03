@@ -693,6 +693,25 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   }
   .action-bar .button { flex: 1 1 0; min-height: 52px; padding-inline: 12px; border-radius: 16px; white-space: normal; text-align: center; }
   main:has(.action-bar) { padding-bottom: calc(var(--tabbar-clearance) + 112px); }
+  /* After the phone's button sizes, which it overrides. */
+  .button-floating {
+    position: fixed;
+    z-index: 20;
+    right: var(--gutter);
+    bottom: var(--tabbar-offset);
+    width: var(--tabbar);
+    min-height: var(--tabbar);
+    padding: 0;
+    border-radius: 999px;
+    box-shadow: var(--shadow-float);
+  }
+  .button-floating > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .button-floating .icon { width: 24px; height: 24px; margin: 0; stroke-width: 2; }
+  /* Too narrow for the three-tab capsule with the floating button beside it: the button rises above the bar. */
+  @media (max-width: 369px) {
+    .button-floating { bottom: calc(var(--tabbar-clearance) + 12px); }
+    main:has(.button-floating) { padding-bottom: calc(var(--tabbar-clearance) + var(--tabbar) + 44px); }
+  }
   /* A form's back link already leaves it, so its Cancel would only take half of the bar from Save. */
   .form-cancel { display: none; }
 

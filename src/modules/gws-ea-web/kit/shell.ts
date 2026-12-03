@@ -168,8 +168,11 @@ export function renderCopyIconButton(sourceId: string, label: string, attributes
 }
 
 export type ButtonVariant = 'primary' | 'secondary' | 'quiet' | 'danger';
-/** `row` sits inside a row; `large` is a phone's main action. */
-export type ButtonSize = 'row' | 'default' | 'large';
+/**
+ * `row` sits inside a row; `large` is a phone's main action. `floating` is a list's add action: an ordinary
+ * button on a wide screen, and on a phone a round icon button beside the tab bar, where the thumb already is.
+ */
+export type ButtonSize = 'row' | 'default' | 'large' | 'floating';
 
 interface ButtonBase {
   readonly label: string;
