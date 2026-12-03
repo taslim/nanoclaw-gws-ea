@@ -170,10 +170,10 @@ it('closes wrong hosts and missing or non-principal identities before any store 
 it('draws the shared navigation for the principal and summarizes saved logins for home', async () => {
   const page = await request();
   expect(page.body).toMatch(
-    /<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span>Home<\/span><\/a>/u,
+    /<a href="\/" data-navigation><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Home<\/span><\/a>/u,
   );
   expect(page.body).toMatch(
-    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span>Logins<\/span><\/a>/u,
+    /<a href="\/logins" data-navigation aria-current="page"><svg class="icon tab-icon"[^]*?<\/svg><span class="tab-label">Logins<\/span><\/a>/u,
   );
   const reader = await request('/logins', 'GET', { 'cf-access-jwt-assertion': 'reader@example.com' });
   expect(reader).toMatchObject({ status: 404, body: '' });
@@ -788,10 +788,10 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.setViewportSize({ width: 320, height: 568 });
       await page.locator('[data-login-row]').filter({ hasText: longUsername }).click();
       await layout();
-      // A phone keeps Edit and Remove within reach at the bottom.
+      // A phone keeps Edit and Remove within reach at the bottom, clear of the floating tab bar.
       expect(
         await page.evaluate<boolean>(
-          "getComputedStyle(document.querySelector('.action-bar')).position === 'fixed' && document.querySelector('.action-bar').getBoundingClientRect().bottom <= innerHeight",
+          "getComputedStyle(document.querySelector('.action-bar')).position === 'fixed' && [...document.querySelectorAll('.action-bar .button')].every(button => button.getBoundingClientRect().bottom <= document.querySelector('.shell-nav ul').getBoundingClientRect().top)",
         ),
       ).toBe(true);
       await page.getByRole('link', { name: 'Edit', exact: true }).click();

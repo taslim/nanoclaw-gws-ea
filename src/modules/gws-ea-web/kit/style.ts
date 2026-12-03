@@ -44,6 +44,9 @@ ${GEIST_FONT_FACE}
   --scrim: rgb(0 0 0 / .32);
   --shadow-float: 0 0 0 1px rgb(0 0 0 / .06), 0 2px 6px rgb(0 0 0 / .04), 0 12px 32px rgb(0 0 0 / .07);
   --shadow-pop: 0 0 0 1px rgb(0 0 0 / .07), 0 8px 24px rgb(0 0 0 / .1), 0 24px 48px rgb(0 0 0 / .08);
+  --glass: color-mix(in srgb, var(--surface) 72%, transparent);
+  --glass-edge: rgb(255 255 255 / .6);
+  --glass-highlight: rgb(255 255 255 / .7);
   --shadow-thumb: 0 1px 2px rgb(0 0 0 / .1), 0 0 0 .5px rgb(0 0 0 / .06);
 
   --ease-out: cubic-bezier(.23, 1, .32, 1);
@@ -63,7 +66,6 @@ ${GEIST_FONT_FACE}
   --measure: 1120px;
   --gutter: 48px;
   --top: 56px;
-  --tabbar: 0px;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -97,6 +99,9 @@ ${GEIST_FONT_FACE}
     --scrim: rgb(0 0 0 / .6);
     --shadow-float: 0 0 0 1px rgb(255 255 255 / .08), 0 8px 24px rgb(0 0 0 / .4);
     --shadow-pop: 0 0 0 1px rgb(255 255 255 / .1), 0 12px 32px rgb(0 0 0 / .5);
+    --glass: color-mix(in srgb, var(--surface) 70%, transparent);
+    --glass-edge: rgb(255 255 255 / .08);
+    --glass-highlight: rgb(255 255 255 / .08);
     --shadow-thumb: 0 1px 2px rgb(0 0 0 / .4), 0 0 0 .5px rgb(255 255 255 / .1);
   }
 }
@@ -585,14 +590,17 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
 }
 
 /*
- * Phone: no top bar. A large title starts the page, the pages sit in a translucent tab bar at the bottom, the
+ * Phone: no top bar. A large title starts the page, the pages float in a frosted capsule at the bottom, the
  * view's actions are pinned above it, and menus and confirmations rise as sheets.
  */
 @media (max-width: 719px) {
   :root {
     --gutter: 16px;
     --top: calc(env(safe-area-inset-top) + 20px);
-    --tabbar: 52px;
+    /* A 44px tab inside the capsule's 6px padding and hairline edge. */
+    --tabbar: 58px;
+    --tabbar-offset: max(16px, env(safe-area-inset-bottom));
+    --tabbar-clearance: calc(var(--tabbar) + var(--tabbar-offset));
     --t-display: 650 40px/1.08 var(--font);
     --t-display-tracking: -.035em;
     --t-h1: 650 34px/1.1 var(--font);
@@ -602,43 +610,47 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
     --t-secondary: 400 14px/1.4 var(--font);
     --t-meta: 400 13px/1.4 var(--font);
   }
-  main { padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 40px); }
+  main { padding-bottom: calc(var(--tabbar-clearance) + 32px); }
 
   .shell { display: block; height: 0; padding: 0; }
   .shell-name { display: none; }
+  /* The bar spans the width only to centre the capsule; taps beside the capsule reach the page beneath. */
   .shell-nav {
     position: fixed;
     z-index: 20;
     left: 0;
     right: 0;
-    bottom: 0;
-    padding: 0 8px env(safe-area-inset-bottom);
-    background: color-mix(in srgb, var(--page) 82%, transparent);
-    -webkit-backdrop-filter: saturate(1.8) blur(20px);
-    backdrop-filter: saturate(1.8) blur(20px);
-    box-shadow: inset 0 .5px 0 var(--line-strong);
+    bottom: var(--tabbar-offset);
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
   }
-  .shell-nav ul { gap: 0; }
-  .shell-nav li { flex: 1; }
+  .shell-nav ul {
+    gap: 4px;
+    padding: 6px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 999px;
+    background: var(--glass);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    box-shadow: inset 0 1px 0 var(--glass-highlight), var(--shadow-float);
+    pointer-events: auto;
+  }
   .shell-nav li:last-child a, .shell-nav li:last-child a[aria-current="page"] { margin-right: 0; }
   .shell-nav a {
-    flex-direction: column;
     justify-content: center;
-    gap: 3px;
-    width: 100%;
-    height: var(--tabbar);
+    width: 56px;
+    height: 44px;
     padding: 0;
-    border-radius: 0;
-    font-size: 11px;
-    letter-spacing: .01em;
+    border-radius: 999px;
     -webkit-user-select: none;
     user-select: none;
   }
-  .shell-nav a[aria-current="page"] { background: transparent; color: var(--text); }
+  .shell-nav a[aria-current="page"] { background: color-mix(in srgb, var(--text) 8%, transparent); color: var(--text); }
+  .tab-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .tab-icon { display: block; width: 24px; height: 24px; transition: transform .14s var(--ease-out); }
-  .shell-nav a[aria-current="page"] .tab-icon { stroke-width: 1.9; }
-  .shell-nav a:active .tab-icon { transform: scale(.9); }
-  .nav-count { position: absolute; top: 4px; left: calc(50% + 6px); box-shadow: 0 0 0 2px var(--page); }
+  .shell-nav a:active .tab-icon { transform: scale(.88); }
+  .nav-count { position: absolute; top: 0; left: calc(50% + 4px); box-shadow: 0 0 0 2px var(--surface); }
 
   .page-heading { margin-bottom: 28px; }
   .page-title { gap: 16px; }
@@ -673,14 +685,14 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
     z-index: 18;
     left: 0;
     right: 0;
-    bottom: calc(var(--tabbar) + env(safe-area-inset-bottom));
+    bottom: 0;
     flex-wrap: nowrap;
     margin: 0;
-    padding: 20px 16px 12px;
+    padding: 20px 16px calc(var(--tabbar-clearance) + 12px);
     background: linear-gradient(to bottom, transparent, var(--page) 20px);
   }
   .action-bar .button { flex: 1 1 0; min-height: 52px; padding-inline: 12px; border-radius: 16px; white-space: normal; text-align: center; }
-  main:has(.action-bar) { padding-bottom: calc(var(--tabbar) + env(safe-area-inset-bottom) + 112px); }
+  main:has(.action-bar) { padding-bottom: calc(var(--tabbar-clearance) + 112px); }
   /* A form's back link already leaves it, so its Cancel would only take half of the bar from Save. */
   .form-cancel { display: none; }
 
@@ -738,7 +750,12 @@ dialog p { margin-top: 8px; color: var(--muted); font-size: 15px; line-height: 1
   }
 }
 @media (max-width: 719px) and (prefers-reduced-transparency: reduce) {
-  .shell-nav { background: var(--page); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .shell-nav ul { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  @media (max-width: 719px) {
+    .shell-nav ul { background: var(--surface); }
+  }
 }
 
 /* A change made in place swaps the content with a short fade; moving between pages is instant. */

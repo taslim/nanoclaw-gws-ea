@@ -4,7 +4,7 @@ import { WEB_PUBLIC_PATHS } from '../../gws-ea/web-cloudflare.js';
 import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
 import type { WebIdentity } from './access.js';
 import type { AppMark } from './kit/app-logos.js';
-import type { IconName } from './kit/html.js';
+import type { PageIconName } from './kit/html.js';
 import type { WebPolicyFile } from './policy.js';
 
 export type WebMethod = 'GET' | 'HEAD' | 'POST';
@@ -52,7 +52,7 @@ export interface PrincipalPageMount extends WebMountBase {
   readonly handler: WebHandlerFactory;
   readonly title: string;
   /** Marks the page in the phone's tab bar. */
-  readonly icon?: IconName;
+  readonly icon?: PageIconName;
   /** A rejection or a late answer leaves the page listed with only its title. */
   readonly summary?: () => Promise<PageSummary>;
   /** A rejection or a late answer counts as nothing needing the principal. */

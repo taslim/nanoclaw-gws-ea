@@ -2,13 +2,13 @@ import { getGwsEaProfile } from '../../gws-ea-profile/db.js';
 import { pageAttention, principalPages, type PrincipalPageMount, type WebMountPath } from '../mounts.js';
 import { renderAppIcon, type AppMark } from './app-logos.js';
 import { pageScript } from './client.js';
-import { escapeHtml, icon, type IconName } from './html.js';
+import { escapeHtml, icon, solidIcon, type IconName, type PageIconName } from './html.js';
 import { KIT_STYLE } from './style.js';
 
 export interface ShellPage {
   readonly title: string;
   readonly path: WebMountPath;
-  readonly icon?: IconName;
+  readonly icon?: PageIconName;
   /** How many things on the page need the principal; the navigation shows a count when there are any. */
   readonly attention?: number;
 }
@@ -89,7 +89,9 @@ function navigation(shell: Shell, current: WebMountPath): string {
       const count = attention
         ? `<span class="nav-count"><span aria-hidden="true">${attention}</span><span class="sr-only">, ${needsYou(attention)}</span></span>`
         : '';
-      return `<li><a href="${escapeHtml(path)}" data-navigation${path === current ? ' aria-current="page"' : ''}>${icon(pageIcon ?? 'apps', 'tab-icon')}<span>${escapeHtml(title)}</span>${count}</a></li>`;
+      const open = path === current;
+      const mark = open ? solidIcon(pageIcon ?? 'apps', 'tab-icon') : icon(pageIcon ?? 'apps', 'tab-icon');
+      return `<li><a href="${escapeHtml(path)}" data-navigation${open ? ' aria-current="page"' : ''}>${mark}<span class="tab-label">${escapeHtml(title)}</span>${count}</a></li>`;
     })
     .join('')}</ul></nav>`;
 }
