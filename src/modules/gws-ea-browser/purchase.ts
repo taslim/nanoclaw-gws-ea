@@ -58,6 +58,7 @@ import {
   type ConsentAgreement,
 } from './consent.js';
 import { SiteLeaseStore } from './leases.js';
+import { nativeClick } from './native-click.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
 import { unapprovedCommit } from './executor.js';
 import {
@@ -685,7 +686,11 @@ function pressListening(
   return async () => {
     const arrived = signature.waitForResult(page, Math.min(10_000, context.remaining())).catch(() => undefined);
     // No wait after the click: its timeout then proves the click never ran, so a press that may have landed is kept.
-    await target.click({ timeout: Math.min(10_000, context.remaining()), noWaitAfter: true });
+    await nativeClick(target, {
+      timeout: Math.min(10_000, context.remaining()),
+      noWaitAfter: true,
+      signal: context.signal,
+    });
     await arrived;
   };
 }

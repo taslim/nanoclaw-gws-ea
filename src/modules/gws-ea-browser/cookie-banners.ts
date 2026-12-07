@@ -20,6 +20,7 @@ import { isolationSelector } from './authentication-submit.js';
 import { BrowserActivationError } from './activation.js';
 import { activateControl, type ActivationIntent } from './commit-classifier.js';
 import { frameGone, record } from './control-facts.js';
+import { nativeClick } from './native-click.js';
 import {
   bounded,
   installReaders,
@@ -763,7 +764,7 @@ async function press(
       target,
       async () => {
         await operation.assertActive?.();
-        await target.click({ timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS) });
+        await nativeClick(target, { timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS) });
       },
       undefined,
       {

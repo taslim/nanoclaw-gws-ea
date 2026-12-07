@@ -1,0 +1,124 @@
+import { describe, expect, it, vi } from 'vitest';
+import { errors, type ElementHandle } from 'playwright-core';
+import { nativeClick } from './native-click.js';
+
+type ClickOpts = { timeout?: number; noWaitAfter?: boolean; position?: { x: number; y: number } };
+
+function fakeElement(overrides: {
+  evaluate?: () => Promise<unknown>;
+  scrollIntoViewIfNeeded?: (options?: { timeout?: number }) => Promise<void>;
+  click?: (options?: ClickOpts) => Promise<void>;
+}): ElementHandle {
+  return overrides as unknown as ElementHandle;
+}
+
+describe('nativeClick', () => {
+  it('clicks with no position when the geometric center is uncovered', async () => {
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const scrollIntoViewIfNeeded = vi.fn(async () => undefined);
+    const element = fakeElement({
+      scrollIntoViewIfNeeded,
+      evaluate: async () => ({ kind: 'center' }),
+      click,
+    });
+
+    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
+
+    expect(scrollIntoViewIfNeeded).toHaveBeenCalledTimes(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    const call = click.mock.calls[0]?.[0];
+    expect(call?.position).toBeUndefined();
+    expect(call?.noWaitAfter).toBe(true);
+    expect(call?.timeout).toBeGreaterThan(0);
+    expect(call?.timeout).toBeLessThanOrEqual(2_000);
+  });
+
+  it('clicks at the resolved off-center position when only the center is intercepted', async () => {
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const element = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'position', x: 198, y: 32.5 }),
+      click,
+    });
+
+    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
+
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(click.mock.calls[0]?.[0]).toMatchObject({
+      noWaitAfter: true,
+      position: { x: 198, y: 32.5 },
+    });
+  });
+
+  it('polls while fully covered and clicks once an uncovered point appears within the timeout', async () => {
+    let attempts = 0;
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const element = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        attempts++;
+        return attempts < 3 ? { kind: 'covered' } : { kind: 'position', x: 42, y: 18 };
+      },
+      click,
+    });
+
+    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
+
+    expect(attempts).toBe(3);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(click.mock.calls[0]?.[0]?.position).toEqual({ x: 42, y: 18 });
+  });
+
+  it('never forces a click when a control remains covered until timeout', async () => {
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
+      throw new errors.TimeoutError('Element is covered');
+    });
+    const element = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'covered' }),
+      click,
+    });
+
+    await expect(nativeClick(element, { timeout: 150, noWaitAfter: true })).rejects.toBeInstanceOf(errors.TimeoutError);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(click.mock.calls[0]?.[0]).toEqual({ timeout: 1, noWaitAfter: true });
+  });
+
+  it('stops promptly when the abort signal fires while waiting on a covered control', async () => {
+    const controller = new AbortController();
+    const click = vi.fn(async () => undefined);
+    const element = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'covered' }),
+      click,
+    });
+
+    const started = Date.now();
+    setTimeout(() => controller.abort(), 40);
+    await expect(nativeClick(element, { timeout: 5_000, signal: controller.signal })).rejects.toBeInstanceOf(
+      errors.TimeoutError,
+    );
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a direct Playwright click when probing is unavailable or throws', async () => {
+    const stubClick = vi.fn(async () => undefined);
+    await nativeClick(fakeElement({ click: stubClick }), { timeout: 1_000, noWaitAfter: true });
+    expect(stubClick).toHaveBeenCalledWith({ timeout: 1_000, noWaitAfter: true });
+
+    const brokenProbeClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    await nativeClick(
+      fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => {
+          throw new TypeError('elementFromPoint overridden by page');
+        },
+        click: brokenProbeClick,
+      }),
+      { timeout: 1_000 },
+    );
+    expect(brokenProbeClick).toHaveBeenCalledTimes(1);
+    expect(brokenProbeClick.mock.calls[0]?.[0]?.position).toBeUndefined();
+  });
+});

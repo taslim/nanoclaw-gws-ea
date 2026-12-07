@@ -355,6 +355,107 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(page.url()).toBe(OPEN_WEB.overlay);
   });
 
+  it('clicks a stretched button whose exact center is covered by a 1px visually-hidden sibling input', async () => {
+    const url = 'https://news.example/react-aria-slot';
+    fixture.serve(
+      url,
+      htmlPage(
+        'Pick a time',
+        `<h1>Pick a time</h1>
+        <div role="radiogroup">
+          <div style="position:relative;width:600px;height:64px;border:1px solid #ccc;">
+            <button id="slot-btn" type="button" aria-labelledby="slot-label"
+              style="position:absolute;inset:0;width:100%;height:100%;background:transparent;border:0;"
+              onclick="window.__picked='button'; document.getElementById('slot-radio').checked=true; document.getElementById('continue-btn').disabled=false;"></button>
+            <div style="padding:16px;pointer-events:none;">
+              <p id="slot-label" style="margin:0;">10:00 AM</p>
+              <input id="slot-radio" type="radio" name="slot" value="10:00 AM" aria-labelledby="slot-label"
+                style="position:absolute;top:50%;left:50%;width:1px;height:1px;margin:0;padding:0;pointer-events:auto;"
+                onclick="window.__picked='radio'">
+            </div>
+          </div>
+        </div>
+        <button id="continue-btn" type="button" disabled>Continue</button>`,
+      ),
+    );
+    const page = await open();
+    await go(page, url);
+    expect(await click(page, '10:00 AM')).toMatchObject({
+      status: 'completed',
+      actions: [{ status: 'completed' }],
+    });
+    expect(await page.evaluate('window.__picked')).toBe('button');
+    expect(await page.locator('#slot-radio').isChecked()).toBe(true);
+    expect(await page.locator('#continue-btn').isDisabled()).toBe(false);
+  });
+
+  it('clicks a stretched card link whose center is covered by a sibling media container, and avoids nested interactive buttons', async () => {
+    const url = 'https://news.example/stretched-card';
+    const dest = 'https://news.example/location-detail';
+    fixture.serve(dest, htmlPage('Location detail', '<h1>Flagship Location</h1>'));
+    fixture.serve(
+      url,
+      htmlPage(
+        'Choose location',
+        `<h1>Choose location</h1>
+        <div id="nested-card" role="button" aria-label="Card summary" tabindex="0"
+          style="position:relative;width:400px;height:100px;border:1px solid #ccc;"
+          onclick="window.__cardClick = (window.__cardClick || 0) + 1">
+          <div style="position:absolute;left:150px;top:25px;width:100px;height:50px;">
+            <button type="button" style="width:100%;height:100%;" onclick="event.stopPropagation(); window.__nestedDelete = true;">Remove item</button>
+          </div>
+          <span>Card summary</span>
+        </div>
+        <div style="position:relative;width:320px;height:260px;border:1px solid #ccc;margin-top:20px;">
+          <a aria-labelledby="loc-name" href="${dest}" style="position:absolute;inset:0;display:block;"></a>
+          <div style="position:relative;width:320px;height:180px;background:#ddd;">Media carousel</div>
+          <div style="padding:12px;pointer-events:none;"><h2 id="loc-name" style="margin:0;">Flagship Ikoyi</h2></div>
+        </div>`,
+      ),
+    );
+    const page = await open();
+    await go(page, url);
+
+    const obs = await observePage(page);
+    const cardRef = refIn(obs, 'Card summary');
+    expect(await batch(page, [{ kind: 'click', ...cardRef }])).toMatchObject({ status: 'completed' });
+    expect(await page.evaluate('({ card: window.__cardClick ?? 0, deleted: window.__nestedDelete ?? false })')).toEqual(
+      { card: 1, deleted: false },
+    );
+
+    expect(await click(page, 'Flagship Ikoyi')).toMatchObject({
+      status: 'stopped',
+      reason: 'navigated',
+      actions: [{ status: 'completed' }],
+    });
+    expect(page.url()).toBe(dest);
+  });
+
+  it('waits for a transient full cover to clear and then clicks an off-center uncovered point', async () => {
+    const url = 'https://news.example/transient-cover-slot';
+    fixture.serve(
+      url,
+      htmlPage(
+        'Transient cover',
+        `<div id="cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.3);"></div>
+        <div style="position:relative;width:400px;height:60px;">
+          <button type="button" aria-label="11:00 AM"
+            style="position:absolute;inset:0;width:100%;height:100%;"
+            onclick="window.__transientPicked = true"></button>
+          <span style="position:absolute;top:50%;left:50%;width:4px;height:4px;background:red;"></span>
+        </div>
+        <script>setTimeout(() => document.getElementById('cover')?.remove(), 200);</script>`,
+      ),
+    );
+    const page = await open();
+    await go(page, url);
+    expect(await click(page, '11:00 AM')).toMatchObject({
+      status: 'completed',
+      actions: [{ status: 'completed' }],
+    });
+    expect(await page.evaluate('window.__transientPicked')).toBe(true);
+  });
+
   it('ends a batch on a same-URL reload and invalidates targets from the replaced document', async () => {
     const url = 'https://news.example/reload';
     fixture.serve(

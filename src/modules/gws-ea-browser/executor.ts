@@ -28,6 +28,7 @@ import type { PurchaseFacts } from './fingerprint.js';
 import type { FreePressAnswer, FreePressFacts } from './free-press.js';
 import { stopForUnapprovedCommit, type UnapprovedCommit } from './incidents.js';
 import { SiteLeaseStore } from './leases.js';
+import { nativeClick } from './native-click.js';
 import {
   BrowserRefError,
   browserStructureFacts,
@@ -609,7 +610,10 @@ async function executeBatch(
             if (target)
               pressed = await activatePress(
                 target.element,
-                () => nativeAction(context, (options) => target.element.click(options)),
+                () =>
+                  nativeAction(context, (options) =>
+                    nativeClick(target.element, { ...options, signal: context.signal }),
+                  ),
                 intent('click', target),
               );
             break;
@@ -692,7 +696,10 @@ async function executeBatch(
               const submit = refs.get(action.submit.ref)!;
               pressed = await activatePress(
                 submit.element,
-                () => nativeAction(context, (options) => submit.element.click(options)),
+                () =>
+                  nativeAction(context, (options) =>
+                    nativeClick(submit.element, { ...options, signal: context.signal }),
+                  ),
                 intent('submit', submit),
               );
             }
@@ -749,7 +756,10 @@ async function executeBatch(
                   await activateControl(
                     page,
                     target.element,
-                    () => nativeAction(context, (options) => target.element.click(options)),
+                    () =>
+                      nativeAction(context, (options) =>
+                        nativeClick(target.element, { ...options, signal: context.signal }),
+                      ),
                     undefined,
                     intent('download', target),
                   );
