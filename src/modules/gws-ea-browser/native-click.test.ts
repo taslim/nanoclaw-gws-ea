@@ -102,6 +102,60 @@ describe('nativeClick', () => {
     expect(click).not.toHaveBeenCalled();
   });
 
+  it('retries with alternative scroll alignments when nearest-edge scroll leaves the target covered', async () => {
+    const alignments: Array<unknown> = [];
+    const scrollIntoViewIfNeeded = vi.fn(async () => undefined);
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const element = {
+      scrollIntoViewIfNeeded,
+      evaluate: async (_fn: unknown, args: { scrollAlignment?: unknown }) => {
+        alignments.push(args?.scrollAlignment);
+        return alignments.length < 2 ? { kind: 'covered' } : { kind: 'center' };
+      },
+      click,
+    } as unknown as ElementHandle;
+
+    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
+
+    expect(scrollIntoViewIfNeeded).toHaveBeenCalledTimes(1);
+    expect(alignments).toEqual([undefined, { block: 'center', inline: 'center' }]);
+    expect(click).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not dispatch a click if aborted while the async probe is pending', async () => {
+    const controller = new AbortController();
+    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const element = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        controller.abort();
+        return { kind: 'position', x: 20, y: 10 };
+      },
+      click,
+    });
+
+    await expect(nativeClick(element, { timeout: 2_000, signal: controller.signal })).rejects.toBeInstanceOf(
+      errors.TimeoutError,
+    );
+    expect(click).not.toHaveBeenCalled();
+
+    const controller2 = new AbortController();
+    const fallbackClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const failingElement = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        controller2.abort();
+        throw new TypeError('probe failed');
+      },
+      click: fallbackClick,
+    });
+
+    await expect(nativeClick(failingElement, { timeout: 2_000, signal: controller2.signal })).rejects.toBeInstanceOf(
+      errors.TimeoutError,
+    );
+    expect(fallbackClick).not.toHaveBeenCalled();
+  });
+
   it('falls back to a direct Playwright click when probing is unavailable or throws', async () => {
     const stubClick = vi.fn(async () => undefined);
     await nativeClick(fakeElement({ click: stubClick }), { timeout: 1_000, noWaitAfter: true });

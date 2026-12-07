@@ -456,6 +456,47 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(await page.evaluate('window.__transientPicked')).toBe(true);
   });
 
+  it('clicks bordered controls using padding-box offsets and escapes a fixed header via scroll alignment retry', async () => {
+    const url = 'https://news.example/bordered-and-sticky';
+    fixture.serve(
+      url,
+      htmlPage(
+        'Bordered and sticky',
+        `<div style="position:fixed;top:0;left:0;right:0;height:90px;z-index:5000;background:#222;color:#fff;">Fixed Header</div>
+        <div style="margin-top:110px;">
+          <button id="top-target" type="button" style="width:160px;height:40px;" onclick="window.__topClicked = true">Top target</button>
+        </div>
+        <div style="position:relative;margin-top:40px;width:240px;height:80px;">
+          <button id="bordered-btn" type="button" aria-label="Bordered slot"
+            style="box-sizing:border-box;width:240px;height:80px;border-left:60px solid #999;border-top:20px solid #999;border-right:0;border-bottom:0;padding:0;background:#eef;"
+            onclick="window.__borderedClicked = true"></button>
+          <div style="position:absolute;left:110px;top:0;width:130px;height:80px;background:rgba(255,0,0,0.2);"></div>
+        </div>
+        <div style="height:1800px;"></div>
+        <button id="bottom-anchor" type="button">Bottom anchor</button>`,
+      ),
+    );
+    const page = await open();
+    await go(page, url);
+
+    // Bordered button: left border is 60px, padding box is x=[60..240], right half x=[110..240] is covered
+    // by a sibling div. Only x=[60..110] (padding offset 0..50) is uncovered; adding border-left again would
+    // shift a sampled click at x=85 into the covered zone x=145 and fail.
+    expect(await click(page, 'Bordered slot')).toMatchObject({
+      status: 'completed',
+      actions: [{ status: 'completed' }],
+    });
+    expect(await page.evaluate('window.__borderedClicked')).toBe(true);
+
+    // Scroll far down so "Top target" is above the viewport; nearest-edge scroll pins it under the 90px fixed header.
+    await page.evaluate('window.scrollTo(0, 1200)');
+    expect(await click(page, 'Top target')).toMatchObject({
+      status: 'completed',
+      actions: [{ status: 'completed' }],
+    });
+    expect(await page.evaluate('window.__topClicked')).toBe(true);
+  });
+
   it('ends a batch on a same-URL reload and invalidates targets from the replaced document', async () => {
     const url = 'https://news.example/reload';
     fixture.serve(

@@ -31,6 +31,13 @@ interface DomShadowRootLike extends DomNodeLike {
   elementFromPoint(x: number, y: number): DomElementLike | null;
 }
 
+interface DomStyleLike {
+  readonly borderLeftWidth?: string;
+  readonly borderTopWidth?: string;
+  readonly borderRightWidth?: string;
+  readonly borderBottomWidth?: string;
+}
+
 interface DomElementLike extends DomNodeLike {
   readonly isConnected: boolean;
   readonly tagName: string;
@@ -38,16 +45,38 @@ interface DomElementLike extends DomNodeLike {
   readonly control?: DomElementLike | null;
   readonly ownerDocument: {
     readonly documentElement?: { readonly clientWidth: number; readonly clientHeight: number } | null;
-    readonly defaultView?: { readonly innerWidth: number; readonly innerHeight: number } | null;
+    readonly defaultView?: {
+      readonly innerWidth: number;
+      readonly innerHeight: number;
+      getComputedStyle?(el: DomElementLike): DomStyleLike;
+    } | null;
     elementFromPoint(x: number, y: number): DomElementLike | null;
   } | null;
   getAttribute(name: string): string | null;
   hasAttribute(name: string): boolean;
   getBoundingClientRect(): DomRectLike;
   getClientRects(): ArrayLike<DomRectLike>;
+  scrollIntoView?(options?: {
+    block?: 'start' | 'center' | 'end' | 'nearest';
+    inline?: 'start' | 'center' | 'end' | 'nearest';
+    behavior?: 'instant' | 'auto' | 'smooth';
+  }): void;
 }
 
 const COVERED_POLL_MS = 100;
+
+/**
+ * Fallback scroll alignments tried when nearest-edge `scrollIntoViewIfNeeded` leaves a target covered
+ * (for example, pinned beneath a fixed header or sticky footer), mirroring Playwright's pointer retry.
+ */
+const RETRY_SCROLL_ALIGNMENTS: ReadonlyArray<{
+  readonly block: 'center' | 'end' | 'start';
+  readonly inline: 'center' | 'end' | 'start';
+}> = [
+  { block: 'center', inline: 'center' },
+  { block: 'end', inline: 'end' },
+  { block: 'start', inline: 'start' },
+];
 
 /**
  * Interior sample fractions for finding an uncovered hit-point when the geometric center of a control is
@@ -121,15 +150,21 @@ function isValidPosition(
 
 /**
  * Probes `element` in its own frame for a visible, uncovered hit-point where real browser hit-testing
- * lands on `element` or a non-interactive descendant of `element`. Returns a hint only; Playwright's own
- * non-forced `click({ position })` independently verifies visibility, enabled state, stability, and the
- * real Blink hit-target before dispatching any pointer event.
+ * lands on `element` or a non-interactive descendant of `element`. Returns a padding-box relative hint
+ * matching Playwright's `click({ position })` origin; Playwright's own non-forced click independently
+ * verifies visibility, enabled state, stability, and the real Blink hit-target before dispatching any event.
  */
-async function probeClickablePoint(element: ElementHandle): Promise<ClickProbeResult> {
+async function probeClickablePoint(
+  element: ElementHandle,
+  scrollAlignment?: { readonly block: 'center' | 'end' | 'start'; readonly inline: 'center' | 'end' | 'start' },
+): Promise<ClickProbeResult> {
   const result = await element.evaluate(
     (node, args) => {
       const el = node as unknown as DomElementLike;
       if (!el || !el.isConnected) return { kind: 'not_visible' } as const;
+      if (args.scrollAlignment && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ ...args.scrollAlignment, behavior: 'instant' });
+      }
       const doc = el.ownerDocument;
       if (!doc || typeof doc.elementFromPoint !== 'function') return { kind: 'not_visible' } as const;
       const box = el.getBoundingClientRect();
@@ -137,6 +172,25 @@ async function probeClickablePoint(element: ElementHandle): Promise<ClickProbeRe
       const vw = doc.documentElement?.clientWidth || doc.defaultView?.innerWidth || 0;
       const vh = doc.documentElement?.clientHeight || doc.defaultView?.innerHeight || 0;
       if (!(vw > 0 && vh > 0)) return { kind: 'not_visible' } as const;
+
+      // Playwright adds parseInt(borderLeftWidth, 10) and parseInt(borderTopWidth, 10) to `position`.
+      // Use those exact border offsets when converting viewport coordinates into `position`, and use
+      // exact computed border widths to check that the adjusted point stays strictly inside the padding box.
+      const style = doc.defaultView?.getComputedStyle?.(el);
+      const pwBorderLeft = parseInt(style?.borderLeftWidth ?? '', 10) || 0;
+      const pwBorderTop = parseInt(style?.borderTopWidth ?? '', 10) || 0;
+      const borderLeft = parseFloat(style?.borderLeftWidth ?? '') || 0;
+      const borderTop = parseFloat(style?.borderTopWidth ?? '') || 0;
+      const borderRight = parseFloat(style?.borderRightWidth ?? '') || 0;
+      const borderBottom = parseFloat(style?.borderBottomWidth ?? '') || 0;
+      const paddingRect: DomRectLike = {
+        left: box.left + borderLeft,
+        top: box.top + borderTop,
+        right: box.right - borderRight,
+        bottom: box.bottom - borderBottom,
+        width: box.width - borderLeft - borderRight,
+        height: box.height - borderTop - borderBottom,
+      };
 
       const interactiveRole =
         /^(?:button|link|checkbox|radio|switch|tab|menuitem|menuitemcheckbox|menuitemradio|option|combobox|textbox|searchbox|slider|spinbutton)$/iu;
@@ -180,54 +234,68 @@ async function probeClickablePoint(element: ElementHandle): Promise<ClickProbeRe
         return 'other';
       };
 
-      const checkPoint = (
+      const checkCenter = (): 'self' | 'interactive_child' | 'other' => {
+        const vx = box.left + box.width / 2;
+        const vy = box.top + box.height / 2;
+        if (vx < 0 || vy < 0 || vx >= vw || vy >= vh) return 'other';
+        return classifyHit(elementFromPointDeep(vx, vy));
+      };
+
+      const checkPositionPoint = (
         vx: number,
         vy: number,
       ): { status: 'self' | 'interactive_child' | 'other'; x: number; y: number } => {
         if (vx < 0 || vy < 0 || vx >= vw || vy >= vh) return { status: 'other', x: -1, y: -1 };
-        const x = vx - box.left;
-        const y = vy - box.top;
-        if (!(x > 0 && x < box.width && y > 0 && y < box.height)) return { status: 'other', x: -1, y: -1 };
+        if (!(vx > paddingRect.left && vx < paddingRect.right && vy > paddingRect.top && vy < paddingRect.bottom)) {
+          return { status: 'other', x: -1, y: -1 };
+        }
+        const x = vx - box.left - pwBorderLeft;
+        const y = vy - box.top - pwBorderTop;
+        if (!(x > 0 && x < paddingRect.width && y > 0 && y < paddingRect.height)) {
+          return { status: 'other', x: -1, y: -1 };
+        }
         return { status: classifyHit(elementFromPointDeep(vx, vy)), x, y };
       };
 
-      const center = checkPoint(box.left + box.width / 2, box.top + box.height / 2);
-      if (center.status === 'self') return { kind: 'center' } as const;
-      let sawInteractiveChild = center.status === 'interactive_child';
+      const centerStatus = checkCenter();
+      if (centerStatus === 'self') return { kind: 'center' } as const;
+      let sawInteractiveChild = centerStatus === 'interactive_child';
 
       const sampleRect = (
         rect: DomRectLike,
         points: ReadonlyArray<readonly [number, number]>,
       ): { readonly kind: 'position'; readonly x: number; readonly y: number } | undefined => {
-        const left = Math.max(rect.left, 0);
-        const top = Math.max(rect.top, 0);
-        const right = Math.min(rect.right, vw);
-        const bottom = Math.min(rect.bottom, vh);
+        const left = Math.max(rect.left, paddingRect.left, 0);
+        const top = Math.max(rect.top, paddingRect.top, 0);
+        const right = Math.min(rect.right, paddingRect.right, vw);
+        const bottom = Math.min(rect.bottom, paddingRect.bottom, vh);
         const width = right - left;
         const height = bottom - top;
         if (!(width > 0 && height > 0)) return undefined;
         for (const [fx, fy] of points) {
-          const hit = checkPoint(left + width * fx, top + height * fy);
+          const hit = checkPositionPoint(left + width * fx, top + height * fy);
           if (hit.status === 'self') return { kind: 'position', x: hit.x, y: hit.y } as const;
           if (hit.status === 'interactive_child') sawInteractiveChild = true;
         }
         return undefined;
       };
 
-      const boxHit = sampleRect(box, args.boxPoints);
-      if (boxHit) return boxHit;
+      if (paddingRect.width > 0 && paddingRect.height > 0) {
+        const boxHit = sampleRect(paddingRect, args.boxPoints);
+        if (boxHit) return boxHit;
 
-      const rects = el.getClientRects();
-      if (rects.length > 1) {
-        for (let index = 0; index < rects.length; index++) {
-          const rectHit = sampleRect(rects[index], args.rectPoints);
-          if (rectHit) return rectHit;
+        const rects = el.getClientRects();
+        if (rects.length > 1) {
+          for (let index = 0; index < rects.length; index++) {
+            const rectHit = sampleRect(rects[index], args.rectPoints);
+            if (rectHit) return rectHit;
+          }
         }
       }
 
       return sawInteractiveChild ? ({ kind: 'interactive_child_only' } as const) : ({ kind: 'covered' } as const);
     },
-    { boxPoints: BOX_SAMPLE_POINTS, rectPoints: CLIENT_RECT_SAMPLE_POINTS },
+    { boxPoints: BOX_SAMPLE_POINTS, rectPoints: CLIENT_RECT_SAMPLE_POINTS, scrollAlignment },
   );
   return result;
 }
@@ -237,7 +305,9 @@ async function probeClickablePoint(element: ElementHandle): Promise<ClickProbeRe
  * to Playwright's default `element.click(...)`. When only the center is intercepted by a sibling element
  * (such as a visually-hidden 1×1 input or a card's media carousel) while another region of `element` is
  * uncovered, it resolves an uncovered point and clicks there through Playwright's normal hit-target check.
- * A control wholly covered by an overlay is never forced and times out with `errors.TimeoutError`.
+ * When nearest-edge scrolling leaves a target under a fixed header/footer, it retries with Playwright's
+ * alternative scroll alignments (`center`, `end`, `start`). A control wholly covered by an overlay is never
+ * forced and times out with `errors.TimeoutError`.
  */
 export async function nativeClick(element: ElementHandle, options: NativeClickOptions): Promise<void> {
   if (typeof element.evaluate !== 'function' || typeof element.scrollIntoViewIfNeeded !== 'function') {
@@ -247,6 +317,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
 
   const deadline = Date.now() + Math.max(1, options.timeout);
   const remaining = (): number => deadline - Date.now();
+  let attempt = 0;
 
   for (;;) {
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
@@ -256,17 +327,23 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       return;
     }
 
-    await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+    let scrollAlignment: (typeof RETRY_SCROLL_ALIGNMENTS)[number] | undefined;
+    if (attempt === 0) {
+      await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+    } else if (attempt <= RETRY_SCROLL_ALIGNMENTS.length) {
+      scrollAlignment = RETRY_SCROLL_ALIGNMENTS[attempt - 1];
+    }
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
 
     let probe: ClickProbeResult;
     try {
-      probe = await probeClickablePoint(element);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- If page script breaks probing or the node detaches, let Playwright's own click check/throw natively.
+      probe = await probeClickablePoint(element, scrollAlignment);
     } catch (_error) {
+      if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
       await element.click(clickOptions(options, Math.max(1, remaining())));
       return;
     }
+    if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     const afterProbe = remaining();
 
     switch (probe.kind) {
@@ -283,11 +360,15 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
         return;
       case 'covered':
       case 'not_visible':
+        attempt++;
         if (afterProbe <= 0) {
           await element.click(clickOptions(options, 1));
           return;
         }
-        await sleepAbortable(Math.min(COVERED_POLL_MS, afterProbe), options.signal);
+        // Try alternative scroll alignments immediately before polling for transient covers.
+        if (attempt > RETRY_SCROLL_ALIGNMENTS.length) {
+          await sleepAbortable(Math.min(COVERED_POLL_MS, afterProbe), options.signal);
+        }
         break;
     }
   }
