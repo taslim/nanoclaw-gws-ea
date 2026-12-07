@@ -1,4 +1,4 @@
-import { createCipheriv } from 'node:crypto';
+import { createCipheriv, createHmac } from 'node:crypto';
 
 import { getMediaKeys, type WAMessage } from '@whiskeysockets/baileys';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,12 +24,15 @@ async function encryptedImage(
 }> {
   const mediaKey = Buffer.alloc(32, 7);
   const keys = await getMediaKeys(mediaKey, 'image');
+  if (!keys.macKey) throw new Error('Expected media MAC key');
   const cipher = createCipheriv('aes-256-cbc', keys.cipherKey, keys.iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const mac = createHmac('sha256', keys.macKey).update(keys.iv).update(ciphertext).digest().subarray(0, 10);
   return {
     message: incoming('media', '', {
       message: { imageMessage: { url, mediaKey, fileLength: 1, mimetype: 'image/jpeg' } },
     }),
-    encrypted: Buffer.concat([cipher.update(plaintext), cipher.final(), Buffer.alloc(10)]),
+    encrypted: Buffer.concat([ciphertext, mac]),
   };
 }
 
@@ -46,10 +49,18 @@ describe('default WhatsApp media downloader', () => {
   it('releases the inbound queue after a media download exceeds its total deadline', async () => {
     const image = await encryptedImage('https://mmg.whatsapp.net/image');
     let finish!: () => void;
+    let closed = false;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(image.encrypted);
-        finish = () => controller.close();
+        finish = () => {
+          if (closed) return;
+          closed = true;
+          controller.close();
+        };
+      },
+      cancel() {
+        closed = true;
       },
     });
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body));

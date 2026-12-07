@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ChannelNotConnectedError, type ChannelSetup } from '../../channels/adapter.js';
 import { initTestDb, closeDb, runMigrations } from '../../db/index.js';
+import { log } from '../../log.js';
 import { createWhatsAppAdapter } from './adapter.js';
 import { WhatsAppIndex } from './index-store.js';
 import { WhatsAppAuthStore } from './auth-store.js';
@@ -178,6 +179,34 @@ describe('WhatsApp transport lifecycle', () => {
     expect(sockets).toEqual([]);
     expect((await readWhatsAppLink(directory))?.error?.message).toContain('version unavailable');
     await adapter.teardown();
+  });
+
+  it('logs the server disconnect payload and connection state on a 401 logout', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    const adapter = create();
+    try {
+      await adapter.setup(setup());
+      await adapter.reconnect();
+      await sockets[0].emit('connection.update', { connection: 'open' });
+      const disconnectData = { tag: 'conflict', attrs: { type: 'device_removed' } };
+      const err = Object.assign(new Error('Stream Errored (conflict)'), {
+        output: { statusCode: 401 },
+        data: disconnectData,
+      });
+      await sockets[0].emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: err, date: new Date() },
+      });
+      expect(warn).toHaveBeenCalledWith('WhatsApp account logged out', {
+        statusCode: 401,
+        wasConnected: true,
+        disconnectData,
+        err,
+      });
+    } finally {
+      warn.mockRestore();
+      await adapter.teardown();
+    }
   });
 
   it('clears auth on logout, persists outage state, keeps a needs-relink adapter, and refuses sends immediately after restart', async () => {

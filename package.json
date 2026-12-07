@@ -47,7 +47,7 @@
     "@clack/prompts": "^1.2.0",
     "@modelcontextprotocol/client": "2.4.0",
     "@onecli-sh/sdk": "2.2.1",
-    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "@whiskeysockets/baileys": "7.1.1",
     "better-sqlite3": "13.2.0",
     "chat": "4.41.1",
     "cron-parser": "5.5.0",
