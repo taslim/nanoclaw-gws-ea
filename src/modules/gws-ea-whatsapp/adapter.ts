@@ -113,6 +113,19 @@ export interface WhatsAppAdapter extends ChannelAdapter {
   ): Promise<'added' | 'invited'>;
 }
 const logger = pino({ level: 'silent' });
+function disconnectDetails(error: unknown): { readonly statusCode?: number; readonly data?: unknown } {
+  if (!error || typeof error !== 'object') return {};
+  const output = 'output' in error ? error.output : undefined;
+  const statusCode =
+    output && typeof output === 'object' && 'statusCode' in output && typeof output.statusCode === 'number'
+      ? output.statusCode
+      : undefined;
+  const data = 'data' in error ? error.data : undefined;
+  return {
+    ...(statusCode !== undefined ? { statusCode } : {}),
+    ...(data !== undefined ? { data } : {}),
+  };
+}
 /**
  * How long a new socket may take to announce it can pair. Added to the version
  * lookup's own bounded wait, a link still answers inside the 30-second timeouts
@@ -249,7 +262,12 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     if (updated) link = updated;
   }
   async function report(error: unknown): Promise<void> {
-    log.warn('WhatsApp transport is unavailable', { err: error });
+    const details = disconnectDetails(error);
+    log.warn('WhatsApp transport is unavailable', {
+      ...(details.statusCode !== undefined ? { statusCode: details.statusCode } : {}),
+      ...(details.data !== undefined ? { disconnectData: details.data } : {}),
+      err: error,
+    });
     await record({
       error: { message: error instanceof Error ? error.message : String(error), at: new Date(now()).toISOString() },
     });
@@ -461,11 +479,19 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         scheduleReplay();
       } else if (update.connection === 'close') {
         connectionEpoch++;
+        const wasConnected = connected;
         connected = false;
         if (unlinking) return;
         const error = update.lastDisconnect?.error;
-        const code = error && 'output' in error ? (error.output as { statusCode?: number }).statusCode : undefined;
+        const details = disconnectDetails(error);
+        const code = details.statusCode;
         if (code === DisconnectReason.loggedOut) {
+          log.warn('WhatsApp account logged out', {
+            statusCode: code,
+            wasConnected,
+            ...(details.data !== undefined ? { disconnectData: details.data } : {}),
+            ...(error !== undefined ? { err: error } : {}),
+          });
           currentLoggedOut = true;
           auth.clear({ kind: 'logged-out', account: indexAccount() });
           const at = new Date(now()).toISOString();

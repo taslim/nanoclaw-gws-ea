@@ -1,4 +1,4 @@
-import { createCipheriv } from 'node:crypto';
+import { createCipheriv, createHmac } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import type { Socket } from 'node:net';
 
@@ -111,9 +111,12 @@ async function image(
 ) {
   const mediaKey = Buffer.alloc(32, 11);
   const keys = await getMediaKeys(mediaKey, 'image');
+  if (!keys.macKey) throw new Error('Expected media MAC key');
   const cipher = createCipheriv('aes-256-cbc', keys.cipherKey, keys.iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const mac = createHmac('sha256', keys.macKey).update(keys.iv).update(ciphertext).digest().subarray(0, 10);
   return {
-    encrypted: Buffer.concat([cipher.update(plaintext), cipher.final(), Buffer.alloc(10)]),
+    encrypted: Buffer.concat([ciphertext, mac]),
     message: incoming('network-media', '', {
       message: {
         imageMessage: {

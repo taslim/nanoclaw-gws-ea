@@ -10,3 +10,9 @@ onlyBuiltDependencies:
 # a no-op. New package versions must exist on the registry this many minutes
 # (4320 = 3 days) before pnpm will resolve them.
 minimumReleaseAge: 4320
+minimumReleaseAgeExclude:
+  # Approved by maintainer, 2026-12-07 — Baileys 7.0.2+ security advisories (6 GHSAs + libsignal key-leak fix) & 7.1.1 upgrade; remove after 2026-12-10
+  - "@whiskeysockets/baileys@7.1.1"
+  - "@whiskeysockets/baileys-core@0.6.0"
+  - "libsignal@7.0.0"
+  - "protococktail@2.1057646942.0"
