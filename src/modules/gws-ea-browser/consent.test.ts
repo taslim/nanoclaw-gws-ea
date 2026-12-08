@@ -929,8 +929,9 @@ describe('the engine’s decision for a form', () => {
     };
     expect(decide([onlyDisabledDeclineSelect])).toMatchObject({ status: 'consent_required' });
 
-    // Paid content embedded in a binding agreement option is never auto-selected by a standing grant and is
-    // always reported in addOns when retained on the form (both non-purchase and purchase).
+    // Paid content embedded in a binding agreement option is never auto-selected by a standing grant,
+    // is never reported as a checkout add-on when unselected, leaves required unanswered choices unsettled,
+    // and is always reported in addOns when retained on the form (both non-purchase and purchase).
     const paidLiabilityWording =
       'Do you accept the liability waiver?: Yes, I accept full liability and add $5 gift wrap';
     const paidLiabilityUnselected: ConsentChoice[] = [
@@ -947,9 +948,95 @@ describe('the engine’s decision for a form', () => {
         site: SITE,
       }),
     ).toEqual({
-      status: 'add_on',
-      addOns: ['Yes, I accept full liability and add $5 gift wrap'],
+      status: 'unsettled',
+      cause: 'actionability_timeout',
     });
+    expect(
+      decideConsent(paidLiabilityUnselected, {
+        granted: new Set([paidLiabilityWording]),
+        purchase: true,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'unsettled',
+      cause: 'actionability_timeout',
+    });
+    // Optional unselected paid radio or unchecked paid checkbox with a standing grant is neither selected nor reported in addOns.
+    const optionalPaidLiability: ConsentChoice[] = [
+      { ...paidLiabilityUnselected[0], required: false },
+      { ...paidLiabilityUnselected[1], required: false },
+    ];
+    expect(
+      decideConsent(optionalPaidLiability, {
+        granted: new Set([paidLiabilityWording]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'ready', set: [], agreements: [], addOns: [] });
+    const paidBoxWording = 'I accept the liability waiver and add $5 gift wrap';
+    const optionalUncheckedPaidBox = box(paidBoxWording, { id: 0, checked: false, required: false });
+    expect(
+      decideConsent([optionalUncheckedPaidBox], {
+        granted: new Set([paidBoxWording]),
+        purchase: true,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'ready', set: [], agreements: [], addOns: [] });
+    const requiredUncheckedPaidBox = box(paidBoxWording, { id: 0, checked: false, required: true });
+    expect(
+      decideConsent([requiredUncheckedPaidBox], {
+        granted: new Set([paidBoxWording]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'unsettled', cause: 'actionability_timeout' });
+    const checkedPaidBox = box(paidBoxWording, { id: 0, checked: true, required: true });
+    expect(
+      decideConsent([checkedPaidBox], {
+        granted: new Set([paidBoxWording]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'add_on', addOns: [paidBoxWording] });
+    expect(
+      decideConsent([checkedPaidBox], {
+        granted: new Set([paidBoxWording]),
+        purchase: true,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'ready', set: [], agreements: [paidBoxWording], addOns: [paidBoxWording] });
+
+    // Inverted opt-out questions never select a paid affirmative option even when the plain Yes is disabled.
+    const invertedOptOutPaid: ConsentChoice = {
+      id: 0,
+      kind: 'select',
+      label: 'Do you NOT want email offers?',
+      links: [],
+      checked: false,
+      required: true,
+      disabled: false,
+      options: [
+        { label: 'No', selected: true, disabled: false, placeholder: false },
+        { label: 'Yes', selected: false, disabled: true, placeholder: false },
+        { label: 'Yes, include $5 gift wrap', selected: false, disabled: false, placeholder: false },
+      ],
+    };
+    expect(decide([invertedOptOutPaid])).toMatchObject({ status: 'consent_required' });
+    const invertedOptOutClean: ConsentChoice = {
+      ...invertedOptOutPaid,
+      options: [
+        { label: 'No', selected: true, disabled: false, placeholder: false },
+        { label: 'Yes', selected: false, disabled: false, placeholder: false },
+        { label: 'Yes, include $5 gift wrap', selected: false, disabled: false, placeholder: false },
+      ],
+    };
+    expect(decide([invertedOptOutClean])).toEqual({
+      status: 'ready',
+      set: [{ id: 0, option: 1 }],
+      agreements: [],
+      addOns: [],
+    });
+
     const paidLiabilityRetained: ConsentChoice[] = [
       { ...paidLiabilityUnselected[0], checked: true },
       paidLiabilityUnselected[1],

@@ -688,12 +688,15 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
         case 'double_negative': {
           const choiceHasPaidContent = hasPaidContent(readable(choice.label), { site, links: choice.links, ...txFlag });
           if (choiceHasPaidContent) {
-            if (!granted) {
+            if (choice.checked) {
+              addOns.push(wording);
+              if (granted) agreed(wording);
+              else ask({ id: choice.id, wording, kind });
+            } else if (!granted) {
               ask({ id: choice.id, wording, kind });
-            } else {
-              agreed(wording);
+            } else if (choice.required) {
+              unsettled ??= choice.disabled ? 'target_disabled' : 'actionability_timeout';
             }
-            if (choice.checked || granted) addOns.push(wording);
             continue;
           }
           if (!granted) {
@@ -803,8 +806,17 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
         target = affirming;
         agreed(affirmWording);
       } else {
-        // A question asked the other way round ("Do you NOT want offers?") opts out with its Yes.
-        target = !analysis.optionalBundled && analysis.asked === 'opt_out' ? affirming : declining;
+        const optOutAffirming = singleEligible(
+          options,
+          (option, index) =>
+            affirms(option) &&
+            !analysis.questionHasPaidContent &&
+            !analysis.optionHasPaidContent[index] &&
+            analysis.optionKinds[index] !== 'add_on' &&
+            !isBindingOptionKind(analysis.optionKinds[index]),
+        );
+        // A question asked the other way round ("Do you NOT want offers?") opts out with its unpaid Yes.
+        target = !analysis.optionalBundled && analysis.asked === 'opt_out' ? optOutAffirming : declining;
         if (target === undefined && selected !== -1) {
           if (selectedHasPaidContent || kind === 'add_on')
             addOns.push(normalizeConsentWording(options[selected].label));
@@ -823,11 +835,14 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
       if (!granted || affirming === undefined || affirmingHasPaidContent) {
         if (!granted || affirming === undefined) {
           ask({ id: choice.id, wording, kind });
-        } else {
+        } else if (selectedHasPaidContent) {
           agreed(wording);
-          if (!selectedHasPaidContent) {
-            addOns.push(normalizeConsentWording(options[affirming].label) || wording);
-          }
+        } else if (required && (selected === -1 || options[selected]?.placeholder === true)) {
+          const affirmingDisabled =
+            choice.kind === 'radio'
+              ? group[affirming].disabled
+              : choice.disabled || options[affirming]?.disabled === true;
+          unsettled ??= affirmingDisabled ? 'target_disabled' : 'actionability_timeout';
         }
         continue;
       }
@@ -846,11 +861,7 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
       const selectedLabel = normalizeConsentWording(options[selected].label);
       const selectedKind = analysis.optionKinds[selected];
       const selectedHasAddOn =
-        kind === 'add_on' ||
-        analysis.hasAddOn ||
-        selectedKind === 'add_on' ||
-        selectedHasPaidContent ||
-        hasNonZeroAmount(readable(selectedLabel));
+        selectedHasPaidContent || (!analysis.cleanDeclines[selected] && hasNonZeroAmount(readable(selectedLabel)));
       if (selectedHasAddOn) addOns.push(selectedLabel || wording);
       if (
         analysis.optionalBundled ||

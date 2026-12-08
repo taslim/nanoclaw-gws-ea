@@ -448,13 +448,24 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
         resourceType: 'Document',
         request: { url: 'https://flights.example/api/preferences', method: 'POST', headers: {} },
       });
-      await vi.waitFor(() => expect(fixture.answers.has('change-nav')).toBe(true));
+      // Cross-origin GET child-frame form submissions (e.g. form.submit() targeting a named iframe) are also refused.
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'change-child-get',
+        frameId: 'child-target-frame',
+        resourceType: 'Document',
+        request: { url: 'https://partner.example/submit?agreed=1', method: 'GET', headers: {} },
+      });
+      await vi.waitFor(() => {
+        expect(fixture.answers.has('change-nav')).toBe(true);
+        expect(fixture.answers.has('change-child-get')).toBe(true);
+      });
     },
     undefined,
     { kind: 'select', remaining: () => 50 },
   );
   expect(suppressSpy).toHaveBeenCalledTimes(1);
   expect(fixture.answers.get('change-nav')).toBe('refused');
+  expect(fixture.answers.get('change-child-get')).toBe('refused');
   expect(guard.reason()).toBe('consent_control');
 
   secretSpy.mockResolvedValueOnce(true);
@@ -1086,6 +1097,42 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
     },
   );
 
+  // A structural frames_unready failure recorded first is never overwritten by a later caller refusal.
+  let releaseLateCaller: (() => void) | undefined;
+  const lateCallerGate = new Promise<void>((resolve) => {
+    releaseLateCaller = resolve;
+  });
+  await guard.runWithPolicy(
+    {
+      leasedSite: 'shop.example',
+      beforeNavigate: async (url) => {
+        if (url.pathname === '/late-after-uncovered') {
+          await lateCallerGate;
+          return 'blocked_address';
+        }
+        return 'ordinary';
+      },
+    },
+    async () => {
+      const lateId = `iso-${next++}`;
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: lateId,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://shop.example/late-after-uncovered', method: 'GET', headers: {} },
+      });
+      await guard.runIsolated(() =>
+        withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+          uncoveredListener?.();
+          releaseLateCaller?.();
+          await vi.waitFor(() => expect(fixture.answers.has(lateId)).toBe(true));
+        }),
+      );
+      expect(guard.reason()).toBe('blocked_address');
+      expect(guard.cause()).toBe('frames_unready');
+    },
+  );
+
   // A pre-existing delayed user-action refusal survives a subsequent runIsolated call.
   await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
     await pauseBlocked('https://shop.example/checkout/placeorder');
@@ -1096,8 +1143,10 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
 
   const diagnostics = attempt.finish();
   const refusals = diagnostics.events.filter((event) => event.source === 'host_refusal');
-  expect(refusals).toHaveLength(3);
+  expect(refusals).toHaveLength(5);
   expect(refusals).toMatchObject([
+    { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
+    { category: 'document', rule: 'blocked_address', cause: 'navigation_blocked' },
     { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
     { category: 'document', rule: 'blocked_address', cause: 'navigation_blocked' },
     { category: 'document', rule: 'purchase_control' },

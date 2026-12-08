@@ -220,15 +220,10 @@ export async function activateControl(
   const budget = intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS;
   if (preventChangeSubmission) {
     await guard.actionsSettled();
-    const ownerFrame = typeof element.ownerFrame === 'function' ? await element.ownerFrame().catch(() => null) : null;
-    const ownerUrl = ownerFrame?.url();
-    const ownerOrigin = ownerUrl && URL.canParse(ownerUrl) ? new URL(ownerUrl).origin : undefined;
     await guard.runWithPolicy(
       {
-        classify(url, document) {
-          if (document?.topLevel !== false || document?.method?.toUpperCase() !== 'GET') return 'consent_control';
-          return ownerOrigin !== undefined && url.origin === ownerOrigin ? 'consent_control' : 'ordinary';
-        },
+        // Refuse all document requests (including cross-origin child-frame GET form submissions) during this window.
+        classify: () => 'consent_control',
       },
       async () => {
         await guard.duringAction(budget, () => withSuppressedFormSubmit(page, element, operation), {
@@ -525,7 +520,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const pageUrl = page.url();
       const leased = leasedSite;
       const record = (classification: NavigationRefusal, cause?: BrowserStopCause): void => {
-        if (!isolatedCapture && pausedIn === generation) {
+        if (!isolatedCapture && pausedIn === generation && blocked?.cause !== 'frames_unready') {
           blocked = { reason: classification, ...(cause ? { cause } : {}) };
         }
       };
@@ -638,7 +633,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             ? 'consent_control'
             : undefined);
         if (rule) {
-          if (rule === 'consent_control' && isolatedDepth === 0) blocked = { reason: 'consent_control' };
+          if (rule === 'consent_control' && isolatedDepth === 0 && blocked?.cause !== 'frames_unready') {
+            blocked = { reason: 'consent_control' };
+          }
           captureBrowserDiagnosticRefusal(page)(
             'action',
             { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
