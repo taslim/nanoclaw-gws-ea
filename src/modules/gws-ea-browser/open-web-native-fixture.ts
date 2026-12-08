@@ -33,6 +33,8 @@ export interface OpenWebResponse {
   readonly body?: string;
   /** Answered only after this long, as a site slow to answer a request it took; a reset or close drops it. */
   readonly delayMs?: number;
+  /** Answered only after this promise resolves; a reset or close drops it. */
+  readonly hold?: Promise<void>;
 }
 /** A page's HTML, or a handler for every request to its address. */
 export type OpenWebRoute = string | ((request: OpenWebRequest) => OpenWebResponse);
@@ -93,7 +95,7 @@ export const PROCESSOR = {
 } as const;
 
 /** How long a page timer waits before it acts: longer than a batch's action, its settle and its observation. */
-const PAGE_TIMER_MS = 3_000;
+const PAGE_TIMER_MS = 1_350;
 
 export const htmlPage = (title: string, body: string, script = ''): string =>
   `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}${script ? `<script>${script}</script>` : ''}</body></html>`;
@@ -1405,17 +1407,21 @@ export async function openWebFixture(chromePath: string): Promise<OpenWebFixture
     routes.set(key(url), route);
   };
   const delayed = new Map<ServerResponse, ReturnType<typeof setTimeout>>();
+  const held = new Set<ServerResponse>();
   const release = (): void => {
     for (const [response, timer] of delayed) {
       clearTimeout(timer);
       response.destroy();
     }
     delayed.clear();
+    for (const response of held) response.destroy();
+    held.clear();
   };
+  const defaultRoutes = Object.entries(openWebPages());
   const reset = (): void => {
     release();
     routes.clear();
-    for (const [url, route] of Object.entries(openWebPages())) serve(url, route);
+    for (const [url, route] of defaultRoutes) serve(url, route);
     requests.length = 0;
   };
   reset();
@@ -1459,10 +1465,18 @@ export async function openWebFixture(chromePath: string): Promise<OpenWebFixture
               : route(request);
         const send = (): void => {
           delayed.delete(response);
+          held.delete(response);
+          if (response.writableEnded || response.destroyed) return;
           response.writeHead(answer.status ?? 200, { 'content-type': 'text/html; charset=utf-8', ...answer.headers });
           response.end(answer.body ?? '');
         };
-        if (answer.delayMs) delayed.set(response, setTimeout(send, answer.delayMs));
+        if (answer.hold) {
+          held.add(response);
+          void answer.hold.then(send, () => {
+            held.delete(response);
+            response.destroy();
+          });
+        } else if (answer.delayMs) delayed.set(response, setTimeout(send, answer.delayMs));
         else send();
       });
     },
@@ -1623,7 +1637,6 @@ export const ARCHETYPE_PAGES = {
   flightSearch: 'https://shop.example/archetypes/flight-search',
   changeSubmitWaiver: 'https://shop.example/archetypes/change-submit-waiver',
   checkoutAddOns: 'https://shop.example/archetypes/checkout-addons',
-  shadowCookieBanner: 'https://shop.example/archetypes/shadow-cookie-banner',
   failingCookieBanner: 'https://shop.example/archetypes/failing-cookie-banner',
   cookiePreferences: 'https://shop.example/archetypes/cookie-preferences',
   cookieDecoyCheckout: 'https://shop.example/archetypes/cookie-decoy-checkout',
@@ -1793,14 +1806,6 @@ export function archetypePages(): Record<string, OpenWebRoute> {
 <label><input type="checkbox" id="promo"> Email me promotional offers</label>
 <label><input type="checkbox" id="age-gate"> 21+</label>
 <button type="submit">Continue</button></form>`,
-    ),
-    [ARCHETYPE_PAGES.shadowCookieBanner]: htmlPage(
-      'Shadow Cookie Banner',
-      `<h1>Catalog</h1><div id="cmp-host"></div><button type="button" id="browse">Browse items</button>`,
-      `const host = document.getElementById('cmp-host');
-const shadow = host.attachShadow({ mode: 'open' });
-shadow.innerHTML = '<div role="dialog" aria-label="Cookie preferences" style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:16px;border:1px solid #333"><p>We use cookies to personalize content and ads.</p><button type="button" id="accept">Accept all</button><button type="button" id="reject">Reject all</button></div>';
-shadow.getElementById('reject').addEventListener('click', () => { host.dataset.rejected = 'yes'; host.remove(); });`,
     ),
     [ARCHETYPE_PAGES.failingCookieBanner]: htmlPage(
       'Failing Cookie Banner',

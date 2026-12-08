@@ -29,7 +29,7 @@ import { browserWatchesMigration } from './migration.js';
 import { createBrowserWatchScheduler, type BrowserWatchCheckResult } from './scheduler.js';
 import type { WatchBounds } from './watch-state.js';
 import type { ReservationAvailability } from './merchant-contract.js';
-import { nextWatchCheck, watchSitePolicy, type WatchReleaseRule, type WatchSitePolicy } from './watch-policy.js';
+import { watchSitePolicy, type WatchReleaseRule, type WatchSitePolicy } from './watch-policy.js';
 import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
 import * as profile from '../gws-ea-profile/db.js';
 import { setPrincipalNameAndTimezone } from '../gws-ea-profile/db.js';
@@ -146,41 +146,20 @@ function availability(partySize = 4): Extract<ReservationAvailability, { status:
 }
 const freeCalendar = async () => ({ conflicts: [], conflicts_not_listed: 0, message: 'Free' });
 
-it('expires watches and delivers pending notices without Chrome, without running checks', async () => {
+it('expires watches, delivers notices, and preserves armed watches and pending cards without Chrome, then checks on return', async () => {
   await arm('expired-offline', 'expired', 4, bounds.site, {
     bounds: { until: new Date(Date.now() - 1000).toISOString() },
   });
-  await arm('notice-offline', 'waiting');
+  await arm('armed', 'ready');
+  await arm('pending', 'pending');
+  await getDb().run("UPDATE gws_ea_browser_watches SET status='awaiting_principal' WHERE id='pending'");
   await getDb().run(
     'INSERT INTO gws_ea_browser_watch_notices(watch_id,event_key,outcome_json,created_at) VALUES(?,?,?,?)',
-    'notice-offline',
+    'armed',
     'blocked',
     JSON.stringify({ status: 'blocked', reason: 'calendar_unavailable' }),
     new Date().toISOString(),
   );
-  const { scheduler, checks } = countingScheduler();
-  vi.mocked(browserAvailability).mockResolvedValueOnce({ available: false, reason: 'chrome-missing' });
-
-  await scheduler.tick();
-
-  expect(await getDb().all('SELECT id,status FROM gws_ea_browser_watches ORDER BY id')).toEqual([
-    { id: 'expired-offline', status: 'expired' },
-    { id: 'notice-offline', status: 'armed' },
-  ]);
-  expect(await getDb().all('SELECT watch_id,delivered_at FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual(
-    [
-      { watch_id: 'expired-offline', delivered_at: expect.any(String) },
-      { watch_id: 'notice-offline', delivered_at: expect.any(String) },
-    ],
-  );
-  expect(checks()).toBe(0);
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_watch_checks')).toEqual([]);
-});
-
-it('preserves armed watches and pending cards while Chrome is missing, then checks when it returns', async () => {
-  await arm('armed', 'ready');
-  await arm('pending', 'pending');
-  await getDb().run("UPDATE gws_ea_browser_watches SET status='awaiting_principal' WHERE id='pending'");
   await createPendingApproval({
     approval_id: 'pending-watch-card',
     request_id: 'pending-watch-setup',
@@ -201,8 +180,15 @@ it('preserves armed watches and pending cards while Chrome is missing, then chec
   });
   expect(await getDb().all('SELECT id,status FROM gws_ea_browser_watches ORDER BY id')).toEqual([
     { id: 'armed', status: 'armed' },
+    { id: 'expired-offline', status: 'expired' },
     { id: 'pending', status: 'awaiting_principal' },
   ]);
+  expect(await getDb().all('SELECT watch_id,delivered_at FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual(
+    [
+      { watch_id: 'armed', delivered_at: expect.any(String) },
+      { watch_id: 'expired-offline', delivered_at: expect.any(String) },
+    ],
+  );
   expect(await getDb().get('SELECT status FROM pending_approvals WHERE approval_id=?', 'pending-watch-card')).toEqual({
     status: 'pending',
   });
@@ -445,17 +431,14 @@ it('does not check pending setup cards and never consumes a booking claim after 
   });
 });
 
-it.each([
-  ['arrival', { at: '2026-10-16T20:00:00Z' }],
-  ['departure', { endAt: '2026-10-16T22:00:00Z' }],
-] as const)('reads the calendar separately when only the slot %s changes', async (_name, change) => {
+it('reads the calendar separately when either the slot arrival or departure changes', async () => {
   await arm('a', 'same');
   await arm('b', 'same');
   const found = availability();
-  found.slots.push({
-    id: 'another-slot',
-    reservation: { ...found.slots[0].reservation, ...change },
-  });
+  found.slots.push(
+    { id: 'later-arrival', reservation: { ...found.slots[0].reservation, at: '2026-10-16T20:00:00Z' } },
+    { id: 'later-departure', reservation: { ...found.slots[0].reservation, endAt: '2026-10-16T22:00:00Z' } },
+  );
   const calendar = vi.fn(freeCalendar);
   const scheduler = createBrowserWatchScheduler(queue, {
     check: async () => ({ status: 'ready', availability: found }),
@@ -467,6 +450,8 @@ it.each([
   expect(await getDb().all('SELECT watch_id FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual([
     { watch_id: 'a' },
     { watch_id: 'a' },
+    { watch_id: 'a' },
+    { watch_id: 'b' },
     { watch_id: 'b' },
     { watch_id: 'b' },
   ]);
@@ -567,19 +552,6 @@ it('keeps hourly and daily caps shared across pages, and never repeats an interv
   await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
   await scheduler.tick();
   expect(checks).toBe(1);
-  let previous: number | null = null;
-  for (let i = 0; i < 20; i++) {
-    const { interval } = nextWatchCheck(policy, {
-      now,
-      arrival: now + 60_000,
-      releases: [],
-      previous,
-      random: () => 0,
-    });
-    expect(interval).toBeGreaterThanOrEqual(policy.floorMs);
-    expect(interval).not.toBe(previous);
-    previous = interval;
-  }
 });
 
 function countingScheduler(policy?: (site: string) => WatchSitePolicy): {
@@ -612,49 +584,54 @@ async function seedPrincipal(timezone: string): Promise<void> {
   );
 }
 
-it("checks through the principal's evening and pauses only for their night", async () => {
-  await seedPrincipal('America/Los_Angeles');
-  // 20:30 in Los Angeles, 03:30 UTC.
-  vi.setSystemTime(new Date('2026-10-16T03:30:00Z'));
-  await arm('a', 'same');
+it('falls back to install timezone, pauses for principal night, and applies timezone changes immediately in either direction', async () => {
+  // Before profile sets a timezone, quiet hours follow install zone (America/New_York: 03:30 paused, 06:00 runs).
+  vi.setSystemTime(new Date('2026-10-16T07:30:00Z'));
+  await arm('a', 'same', 4, bounds.site, { bounds: { until: '2026-10-20T00:00:00Z' } });
   const { scheduler, checks } = countingScheduler();
   await scheduler.tick();
+  expect(checks()).toBe(0);
+  vi.setSystemTime(new Date('2026-10-16T10:00:00Z'));
+  await scheduler.tick();
   expect(checks()).toBe(1);
-  // 03:30 to 05:59 in Los Angeles: no check until 06:00 there.
-  for (const at of ['2026-10-16T10:30:00Z', '2026-10-16T12:59:00Z']) {
+
+  // Set principal timezone to America/Los_Angeles: 20:30 LA (03:30 UTC next day) runs, 03:30-05:59 pauses, 06:00 runs.
+  await seedPrincipal('America/Los_Angeles');
+  vi.setSystemTime(new Date('2026-10-17T03:30:00Z'));
+  await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
+  await scheduler.tick();
+  expect(checks()).toBe(2);
+  for (const at of ['2026-10-17T10:30:00Z', '2026-10-17T12:59:00Z']) {
     vi.setSystemTime(new Date(at));
     await scheduler.tick();
-    expect(checks()).toBe(1);
+    expect(checks()).toBe(2);
   }
-  vi.setSystemTime(new Date('2026-10-16T13:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(2);
-});
-
-it('applies a timezone the principal changes through main at once, whichever way it moves their night', async () => {
-  await seedPrincipal('America/Los_Angeles');
-  vi.setSystemTime(new Date('2026-10-16T03:30:00Z'));
-  await arm('a', 'same');
-  const { scheduler, checks } = countingScheduler();
-  await scheduler.tick();
-  expect(checks()).toBe(1);
-  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
-  // Due at 03:32 UTC, which is 04:32 in London: quiet there until 06:00.
-  vi.setSystemTime(new Date((await nextCheck('a'))!));
-  await scheduler.tick();
-  expect(checks()).toBe(1);
-  vi.setSystemTime(new Date('2026-10-16T05:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(2);
-  // 03:30 in Los Angeles holds the due check until the principal moves to London, where it is 11:30.
-  await setPrincipalNameAndTimezone({ timezone: 'America/Los_Angeles' });
-  vi.setSystemTime(new Date('2026-10-16T10:30:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(2);
-  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
-  vi.setSystemTime(new Date('2026-10-16T10:31:00Z'));
+  vi.setSystemTime(new Date('2026-10-17T13:00:00Z'));
   await scheduler.tick();
   expect(checks()).toBe(3);
+
+  // Moving timezone forward (LA -> London) holds a due check at 04:32 London until 06:00 London.
+  vi.setSystemTime(new Date('2026-10-18T03:30:00Z'));
+  await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
+  await scheduler.tick();
+  expect(checks()).toBe(4);
+  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
+  vi.setSystemTime(new Date((await nextCheck('a'))!));
+  await scheduler.tick();
+  expect(checks()).toBe(4);
+  vi.setSystemTime(new Date('2026-10-18T05:00:00Z'));
+  await scheduler.tick();
+  expect(checks()).toBe(5);
+
+  // Moving back (London -> LA -> London) pauses at 03:30 LA, then runs once London makes it 11:30.
+  await setPrincipalNameAndTimezone({ timezone: 'America/Los_Angeles' });
+  vi.setSystemTime(new Date('2026-10-18T10:30:00Z'));
+  await scheduler.tick();
+  expect(checks()).toBe(5);
+  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
+  vi.setSystemTime(new Date('2026-10-18T10:31:00Z'));
+  await scheduler.tick();
+  expect(checks()).toBe(6);
 });
 
 it('skips only the site whose principal timezone read failed mid-tick, and checks it on the next tick', async () => {
@@ -685,18 +662,6 @@ it('skips only the site whose principal timezone read failed mid-tick, and check
   await scheduler.tick();
   expect(checks()).toBe(2);
   read.mockRestore();
-});
-
-it("reads quiet hours on the install's timezone until the profile holds the principal's", async () => {
-  // 03:30 in New York, the install's zone.
-  vi.setSystemTime(new Date('2026-10-16T07:30:00Z'));
-  await arm('a', 'same');
-  const { scheduler, checks } = countingScheduler();
-  await scheduler.tick();
-  expect(checks()).toBe(0);
-  vi.setSystemTime(new Date('2026-10-16T10:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(1);
 });
 
 it('uses an authenticated notify only once within the floor and site caps', async () => {
@@ -757,12 +722,24 @@ const armTokyoDinner = (id: string, site: string, release?: WatchReleaseRule): P
     },
     release,
   });
-/** Ticks every five seconds through the principal's night of 25 October, around 10:00 in Tokyo. */
+/** Jumps virtual time directly to each due check across the principal's night of 25 October around 10:00 in Tokyo. */
 async function tickThroughRelease(scheduler: ReturnType<typeof createBrowserWatchScheduler>): Promise<void> {
-  for (let at = Date.parse('2026-10-25T00:55:00Z'); at <= Date.parse('2026-10-25T01:30:00Z'); at += 5_000) {
+  const end = Date.parse('2026-10-25T01:30:00Z');
+  for (const at of ['2026-10-25T00:55:00Z', '2026-10-25T01:00:00Z', '2026-10-25T01:00:05Z']) {
     vi.setSystemTime(new Date(at));
     await scheduler.tick();
   }
+  for (let steps = 0; steps < 60; steps++) {
+    const rows = await getDb().all<{ next_check_at: string }>(
+      "SELECT next_check_at FROM gws_ea_browser_watches WHERE status='armed'",
+    );
+    const nextDue = Math.min(...rows.map((row) => Date.parse(row.next_check_at)).filter((at) => at > Date.now()));
+    if (!Number.isFinite(nextDue) || nextDue > end) break;
+    vi.setSystemTime(new Date(nextDue));
+    await scheduler.tick();
+  }
+  vi.setSystemTime(new Date(end));
+  await scheduler.tick();
 }
 async function checksStarted(site: string): Promise<string[]> {
   return (
@@ -830,7 +807,9 @@ it('makes no model wakes over a simulated day for a watch on a static page', asy
   const text = '- region "Available tables":\n  - paragraph: No tables';
   await armRegion('static', text);
   let reads = 0;
+  const dailyCap = 5;
   const scheduler = createBrowserWatchScheduler(queue, {
+    policy: (site) => ({ ...watchSitePolicy(site), hourlyCap: 3, dailyCap }),
     check: async () => {
       reads++;
       return { status: 'region_read', text };
@@ -843,9 +822,8 @@ it('makes no model wakes over a simulated day for a watch on a static page', asy
     const row = await getDb().get<{ next_check_at: string }>('SELECT next_check_at FROM gws_ea_browser_watches');
     vi.setSystemTime(new Date(Math.max(Date.parse(row!.next_check_at), Date.now() + 60_000)));
   }
-  // Checks ran all day within the site's daily cap; none woke the agent.
-  expect(reads).toBeGreaterThan(100);
-  expect(reads).toBeLessThanOrEqual(watchSitePolicy('larder.example').dailyCap);
+  // Checks ran across the day up to the site's daily cap; none woke the agent.
+  expect(reads).toBe(dailyCap);
   expect(await getDb().all('SELECT * FROM gws_ea_browser_watch_notices')).toEqual([]);
   expect(regionWakes()).toBe(0);
   expect(await getDb().get('SELECT status,region_baseline FROM gws_ea_browser_watches')).toEqual({

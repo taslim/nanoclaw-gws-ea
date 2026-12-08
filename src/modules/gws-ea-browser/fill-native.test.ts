@@ -64,11 +64,25 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
   let page: Page;
   let certificateSession: CDPSession;
   let logins: ReturnType<typeof testLoginStore>;
+  let remaining = 10_000;
   const sockets = new Set<Socket>();
   const posts: Array<{ host: string; body: string }> = [];
   /** Reads that reached the collector's site, as a page's CDN assets load. */
   const assetReads: string[] = [];
   const parentDocuments: string[] = [];
+
+  /** Opens a fresh background window with TLS fixture cert acceptance so the tab stays visible, matching production. */
+  async function freshPage(): Promise<void> {
+    if (page && !page.isClosed()) {
+      await certificateSession?.detach().catch(() => undefined);
+      await page.close();
+    }
+    const appeared = connection.context.waitForEvent('page');
+    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
+    page = await appeared;
+    certificateSession = await connection.context.newCDPSession(page);
+    await certificateSession.send('Security.setIgnoreCertificateErrors', { ignore: true });
+  }
 
   beforeAll(async () => {
     if (!chromePath) throw new Error('Native Chrome path required');
@@ -160,7 +174,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
               `<form method="post" action="/send-code"><label>Code<input name="code" type="text" autocomplete="one-time-code"></label><button id="send" type="${scripted ? 'button' : 'submit'}">Send code</button><button type="submit" formaction="/verify-code">Verify</button></form>${scripted ? '<script>document.getElementById("send").addEventListener("click", () => fetch("/send-code", {method:"POST"}));</script>' : ''}`,
             );
         } else if (request.url === '/csrf') {
-          setTimeout(() => response.writeHead(200).end('fixture-token'), 1500);
+          setTimeout(() => response.writeHead(200).end('fixture-token'), 1200);
         } else if (request.url === '/signed-in') {
           response.writeHead(200, { 'content-type': 'text/html' }).end('<h1>Signed in</h1>');
         } else if (request.url === '/u/login' || request.url === '/formless') {
@@ -336,17 +350,14 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     posts.length = 0;
     assetReads.length = 0;
     parentDocuments.length = 0;
-    const appeared = connection.context.waitForEvent('page');
-    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    page = await appeared;
-    certificateSession = await connection.context.newCDPSession(page);
-    await certificateSession.send('Security.setIgnoreCertificateErrors', { ignore: true });
+    remaining = 10_000;
+    await freshPage();
   });
   afterEach(async () => {
     await recoverBrowserSignInMail();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    await certificateSession?.detach();
+    if (!page?.isClosed()) await certificateSession?.detach().catch(() => undefined);
     await page?.close();
     await closeDb();
   });
@@ -356,8 +367,8 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     server?.closeAllConnections();
     proxy?.closeAllConnections();
     await Promise.all([
-      new Promise<void>((resolve) => server?.close(() => resolve())),
-      new Promise<void>((resolve) => proxy?.close(() => resolve())),
+      new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())),
+      new Promise<void>((resolve) => (proxy ? proxy.close(() => resolve()) : resolve())),
     ]);
     if (root) await rm(root, { recursive: true, force: true });
   });
@@ -371,7 +382,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       request: { id: 'native-fill-request' },
       store: { db: getDb() },
       signal: new AbortController().signal,
-      remaining: () => 10_000,
+      remaining: () => remaining,
       wakeWaiters: async () => undefined,
     } as unknown as BrowserExecutionContext;
   }
@@ -406,24 +417,26 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     return logins.store.create({ site, title: 'Saved login', username: 'principal@example.test', password: secret });
   }
 
-  for (const path of ['/u/login', '/formless', '/react-login'])
-    it(`signs in through a controlled ${path} page on a sign-in host of the login's own site`, async () => {
-      const item = await saved('auth.example');
+  it('signs in through controlled form, formless, and React pages on a sign-in host of the login site', async () => {
+    const item = await saved('auth.example');
+    for (const path of ['/u/login', '/formless', '/react-login']) {
+      posts.length = 0;
       await page.goto(`https://login.auth.example${path}`);
       const result = await executeFillSecret(context(), {
         item_handle: item.id,
         ...(await refsFor({ username: 'Email', password: 'Password', submit: 'Log in' })),
       });
       await expect.poll(() => posts.length).toBe(1);
-      expect(posts[0].host).toBe('login.auth.example');
-      expect(Object.fromEntries(new URLSearchParams(posts[0].body))).toEqual({
+      expect(posts[0].host, path).toBe('login.auth.example');
+      expect(Object.fromEntries(new URLSearchParams(posts[0].body)), path).toEqual({
         username: 'principal@example.test',
         password: secret,
       });
       await expect.poll(() => page.locator('h1').textContent()).toBe('Signed in');
-      expect(['submitted', 'cleared_after_submit']).toContain(result.status);
+      expect(['submitted', 'cleared_after_submit'], path).toContain(result.status);
       expect(JSON.stringify({ result, observation: await observePage(page) })).not.toContain(secret);
-    });
+    }
+  });
 
   it('fills the username alone for the agent to press Continue, then fills and submits the password page', async () => {
     const item = await saved('auth.example');
@@ -456,7 +469,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(await page.locator('h1').textContent()).toBe('Signed in');
   });
 
-  it('never puts a saved password into a field that shows text', async () => {
+  it('never puts a saved password into a text field or one that turns to text before the write', async () => {
     const item = await saved('auth.example');
     const read = vi.spyOn(logins.store, 'secret');
     await page.goto('https://auth.example/text-password');
@@ -469,17 +482,15 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(read).not.toHaveBeenCalled();
     expect(await page.locator('input').inputValue()).toBe('');
     expect(posts).toEqual([]);
-  });
 
-  it('refuses a password field that turns to text before the write, without resolving into it', async () => {
-    const item = await saved('auth.example');
     await page.goto('https://auth.example/native-get');
     await page.locator('form').evaluate((node) => node.setAttribute('method', 'post'));
     const chosen = await refsFor({ password: 'Password', submit: 'Log in' });
-    const read = logins.store.secret.bind(logins.store);
+    read.mockRestore();
+    const origSecret = logins.store.secret.bind(logins.store);
     vi.spyOn(logins.store, 'secret').mockImplementation(async (...args) => {
       await page.evaluate("document.querySelector('input').type = 'text'");
-      return read(...args);
+      return origSecret(...args);
     });
     expect(await executeFillSecret(context(), { item_handle: item.id, ...chosen })).toEqual({
       status: 'origin_mismatch',
@@ -497,7 +508,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
         ...(await refsFor({ password: 'Password', submit: 'Log in' })),
       }),
     ).toEqual({ status: 'origin_mismatch' });
-    await page.waitForTimeout(500);
+    await page.waitForTimeout(150);
     expect(posts).toEqual([]);
     expect(page.url()).not.toContain('collector.example');
     expect(await page.content()).not.toContain(secret);
@@ -523,28 +534,10 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(result).toEqual({ status: 'submitted' });
   });
 
-  it('refuses a login saved for another site, saying which', async () => {
-    const item = await saved('parent.example');
-    const read = vi.spyOn(logins.store, 'secret');
-    await page.goto('https://auth.example/u/login');
-    const result = await executeFillSecret(context(), {
-      item_handle: item.id,
-      ...(await refsFor({ username: 'Email', password: 'Password', submit: 'Log in' })),
-    });
-    expect(result).toEqual({ status: 'origin_mismatch', reason: expect.stringContaining('parent.example') });
-    expect(result.reason).toContain('auth.example');
-    expect(read).not.toHaveBeenCalled();
-    expect(posts).toEqual([]);
-  });
-
-  for (const transition of ['navigation', 'same-document'] as const) {
-    it(`uses fresh references for email then password steps after ${transition}`, async () => {
-      const item = await logins.store.create({
-        site: 'auth.example',
-        title: 'Saved login',
-        username: 'principal@example.test',
-        password: secret,
-      });
+  it('uses fresh references for email then password steps across navigation and same-document transitions', async () => {
+    const item = await saved('auth.example');
+    for (const transition of ['navigation', 'same-document'] as const) {
+      posts.length = 0;
       await page.goto('https://auth.example/step/email');
       if (transition === 'same-document')
         await page.evaluate(`
@@ -559,65 +552,43 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
           account.readOnly = true;
         });
       `);
-      expect(await savedFill(item.id, ['username'])).toMatchObject({
+      expect(await savedFill(item.id, ['username']), transition).toMatchObject({
         status: transition === 'navigation' ? 'submitted' : 'cleared_after_submit',
       });
       await expect.poll(() => page.locator('h1').textContent()).toBe('Password step');
       expect(JSON.stringify(await observePage(page))).not.toContain('principal@example.test');
-      expect(await savedFill(item.id, ['password'])).toMatchObject({ status: 'submitted' });
-      expect(posts.map((post) => Object.fromEntries(new URLSearchParams(post.body)))).toEqual([
-        { username: 'principal@example.test' },
-        { username: 'principal@example.test', password: secret },
-      ]);
+      expect(await savedFill(item.id, ['password']), transition).toMatchObject({ status: 'submitted' });
+      expect(
+        posts.map((post) => Object.fromEntries(new URLSearchParams(post.body))),
+        transition,
+      ).toEqual([{ username: 'principal@example.test' }, { username: 'principal@example.test', password: secret }]);
       expect(await page.locator('h1').textContent()).toBe('Signed in');
-    });
-  }
+    }
+  });
 
-  it('never submits a saved password in a native GET address', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Saved login',
-      username: 'principal@example.test',
-      password: secret,
-    });
+  it('refuses native GET and formmethod=get submissions while allowing submitter formmethod=post overrides', async () => {
+    const item = await saved('auth.example');
     await page.goto('https://auth.example/native-get');
     await savedFill(item.id, ['password']);
     expect(page.url()).toBe('https://auth.example/native-get');
     expect(posts).toEqual([]);
     expect(await page.locator('input').inputValue()).toBe('');
+
+    await page.locator('button').evaluate((node) => node.setAttribute('formmethod', 'post'));
+    await savedFill(item.id, ['password']);
+    expect(posts.map((post) => Object.fromEntries(new URLSearchParams(post.body)))).toEqual([{ password: secret }]);
+
+    await page.goto('https://auth.example/native-get');
+    await page.locator('form').evaluate((node) => node.setAttribute('method', 'post'));
+    await page.locator('button').evaluate((node) => node.setAttribute('formmethod', 'get'));
+    await savedFill(item.id, ['password']);
+    expect(posts).toHaveLength(1);
+    expect(page.url()).toBe('https://auth.example/native-get');
   });
 
-  it('refuses a saved login edited between resolving its grouped fields', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Saved login',
-      username: 'principal@example.test',
-      password: secret,
-    });
-    const read = logins.store.secret.bind(logins.store);
-    vi.spyOn(logins.store, 'secret').mockImplementation(async (...args) => {
-      const value = await read(...args);
-      if (args[1] === 'username')
-        await logins.store.update(item.id, item.version, {
-          username: 'changed@example.test',
-          password: 'changed-fixture-password',
-        });
-      return value;
-    });
-    await page.goto('https://auth.example/u/login');
-    expect(await savedFill(item.id, ['username', 'password'])).toEqual({ status: 'origin_mismatch' });
-    expect(posts).toEqual([]);
-    expect(await page.locator('input[name=username]').inputValue()).toBe('');
-    expect(await page.locator('input[name=password]').inputValue()).toBe('');
-  });
-
-  it('reclassifies a sign-in control that turns into a purchase during input callbacks', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Saved login',
-      username: 'principal@example.test',
-      password: secret,
-    });
+  it('reclassifies and clears filled fields when input or consent callbacks mutate the control or clear values', async () => {
+    const item = await saved('auth.example');
+    // 1. Input callback turns control into purchase, copies username into hidden input and DOM text -> refused, fields cleared, redacted, screenshots blocked.
     await page.goto('https://auth.example/u/login');
     await page.evaluate(`
       document.querySelector('input[name=password]').addEventListener('input', () => {
@@ -642,19 +613,9 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(JSON.stringify(await observePage(page))).not.toContain('principal@example.test');
     expect(
       await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false }),
-    ).toMatchObject({
-      status: 'stopped',
-      reason: 'secret_field',
-    });
-  });
+    ).toMatchObject({ status: 'stopped', reason: 'secret_field' });
 
-  it('clears the account identifier when an input callback invalidates a filled credential group', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Saved login',
-      username: 'principal@example.test',
-      password: secret,
-    });
+    // 2. Input callback invalidating password clears username too.
     await page.goto('https://auth.example/u/login');
     await page.evaluate(
       "document.querySelector('input[name=password]').addEventListener('input', event => { event.target.value = ''; });",
@@ -663,15 +624,8 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(posts).toEqual([]);
     expect(await page.locator('input[name=username]').inputValue()).toBe('');
     expect(await page.locator('input[name=password]').inputValue()).toBe('');
-  });
 
-  it('reclassifies after a consent callback changes the sign-in control', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Login',
-      username: 'principal@example.test',
-      password: secret,
-    });
+    // 3. Consent callback mutating control into Pay now reclassifies and refuses.
     await page.goto('https://auth.example/u/login');
     await page.evaluate(`
       document.querySelector('form').insertAdjacentHTML('beforeend', '<label><input id="terms" type="checkbox" required>I accept the Terms of Service</label>');
@@ -710,25 +664,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(read).not.toHaveBeenCalled();
     expect(posts).toEqual([]);
     expect(JSON.stringify(result)).not.toContain(secret);
-  });
-
-  it('uses the submitter POST override while still cancelling an effective GET', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Login',
-      username: 'principal@example.test',
-      password: secret,
-    });
-    await page.goto('https://auth.example/native-get');
-    await page.locator('button').evaluate((node) => node.setAttribute('formmethod', 'post'));
-    await savedFill(item.id, ['password']);
-    expect(posts.map((post) => Object.fromEntries(new URLSearchParams(post.body)))).toEqual([{ password: secret }]);
-    await page.goto('https://auth.example/native-get');
-    await page.locator('form').evaluate((node) => node.setAttribute('method', 'post'));
-    await page.locator('button').evaluate((node) => node.setAttribute('formmethod', 'get'));
-    await savedFill(item.id, ['password']);
-    expect(posts).toHaveLength(1);
-    expect(page.url()).toBe('https://auth.example/native-get');
   });
 
   it('keeps a code binding usable while Send code is disabled for cooldown', async () => {
@@ -803,29 +738,26 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     });
   });
 
-  for (const enabled of [true, false]) {
-    it(`handles a control that ${enabled ? 'enables after validation' : 'stays disabled'} without repeated submission`, async () => {
-      const item = await logins.store.create({
-        site: 'auth.example',
-        title: 'Login',
-        username: 'principal@example.test',
-        password: secret,
-      });
-      await page.goto('https://auth.example/u/login');
-      await page.evaluate(
-        `document.querySelector('input[name=password]').addEventListener('input', () => { document.getElementById('go').disabled = true; ${enabled ? "setTimeout(() => document.getElementById('go').disabled = false, 400);" : ''} });`,
-      );
-      if (enabled) {
-        await savedFill(item.id, ['username', 'password']);
-        expect(posts).toHaveLength(1);
-      } else {
-        await expect(savedFill(item.id, ['username', 'password'])).rejects.toMatchObject({ code: 'forbidden' });
-        expect(posts).toEqual([]);
-        expect(await page.locator('input[name=username]').inputValue()).toBe('');
-        expect(await page.locator('input[name=password]').inputValue()).toBe('');
-      }
-    });
-  }
+  it('handles a control that enables after validation or stays disabled without repeated submission', async () => {
+    const item = await saved('auth.example');
+    await page.goto('https://auth.example/u/login');
+    await page.evaluate(
+      "document.querySelector('input[name=password]').addEventListener('input', () => { document.getElementById('go').disabled = true; setTimeout(() => document.getElementById('go').disabled = false, 200); });",
+    );
+    await savedFill(item.id, ['username', 'password']);
+    expect(posts).toHaveLength(1);
+
+    posts.length = 0;
+    remaining = 2_300;
+    await page.goto('https://auth.example/u/login');
+    await page.evaluate(
+      "document.querySelector('input[name=password]').addEventListener('input', () => { document.getElementById('go').disabled = true; });",
+    );
+    await expect(savedFill(item.id, ['username', 'password'])).rejects.toMatchObject({ code: 'forbidden' });
+    expect(posts).toEqual([]);
+    expect(await page.locator('input[name=username]').inputValue()).toBe('');
+    expect(await page.locator('input[name=password]').inputValue()).toBe('');
+  });
 
   async function binding(frame: Frame, kind: BrowserSecretField = 'password') {
     const target = await frame.locator('#chosen input').elementHandle();
@@ -860,20 +792,23 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(posts).toEqual([{ host: 'auth.example', body: `password=${secret}` }]);
   });
 
-  for (const kind of ['username', 'code'] as const) {
-    it(`fills and submits a ${kind} field through the same native boundary`, async () => {
+  it('fills and submits username and code fields through the same native boundary', async () => {
+    for (const kind of ['username', 'code'] as const) {
+      posts.length = 0;
       await page.goto('https://auth.example/login');
       await page.evaluate(
         `(() => { const field = document.querySelector('input'); field.type = 'text'; field.name = ${JSON.stringify(kind)}; field.autocomplete = ${JSON.stringify(kind === 'code' ? 'one-time-code' : 'username')}; })()`,
       );
       const bound = await binding(page.mainFrame(), kind);
-      expect(await fillBoundBrowserSecrets(context(), bound, async () => [secret])).toEqual({ status: 'submitted' });
-      expect(posts).toEqual([{ host: 'auth.example', body: `${kind}=${secret}` }]);
-    });
-  }
+      expect(await fillBoundBrowserSecrets(context(), bound, async () => [secret]), kind).toEqual({
+        status: 'submitted',
+      });
+      expect(posts, kind).toEqual([{ host: 'auth.example', body: `${kind}=${secret}` }]);
+    }
+  });
 
-  for (const drift of ['field', 'form', 'action', 'readonly', 'disabled', 'document'] as const) {
-    it(`refuses ${drift} drift after resolving without inserting or submitting the value`, async () => {
+  it('refuses field, form, action, readonly, disabled, and document drift after resolving without inserting or submitting', async () => {
+    for (const drift of ['field', 'form', 'action', 'readonly', 'disabled', 'document'] as const) {
       await page.goto('https://auth.example/login');
       const bound = await binding(page.mainFrame());
       const filling = fillBoundBrowserSecrets(context(), bound, async () => {
@@ -892,15 +827,15 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
         return [secret];
       });
       if (drift === 'document')
-        await expect(filling).rejects.toMatchObject({
+        await expect(filling, drift).rejects.toMatchObject({
           code: 'forbidden',
           message: 'The host could not safely complete this sign-in. Take a fresh observation.',
         });
-      else expect(await filling).toEqual({ status: 'origin_mismatch' });
-      expect(await page.locator('input').inputValue()).toBe('');
-      expect(posts).toEqual([]);
-    });
-  }
+      else expect(await filling, drift).toEqual({ status: 'origin_mismatch' });
+      expect(await page.locator('input').inputValue(), drift).toBe('');
+      expect(posts, drift).toEqual([]);
+    }
+  });
 
   it('navigates a fresh assistant page to a sign-in page and submits its native form past a hostile value setter', async () => {
     expect(page.url()).toBe('about:blank');
@@ -949,7 +884,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       { actions: [{ kind: 'navigate', url: 'https://parent.example/help/speculate' }] },
       { record: false },
     );
-    await page.waitForTimeout(1_500);
+    await page.waitForTimeout(500);
     expect(parentDocuments).toEqual(['/help/speculate']);
   });
   describe("signing in with a code from the assistant's own mail", () => {

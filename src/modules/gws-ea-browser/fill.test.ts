@@ -1,6 +1,9 @@
 import { closeDb, getDb, initSqliteTestDb } from '../../db/connection.js';
+import { initTestDb, runMigrations } from '../../db/index.js';
 import Database from 'better-sqlite3';
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
+import '../gws-ea-profile/index.js';
+import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { BrowserStore } from './db.js';
 import { browserSiteLeasesMigration } from './migration.js';
 import { SiteLeaseStore } from './leases.js';
@@ -10,6 +13,7 @@ import {
   readVaultSiteInfo,
   bindBrowserSecretFields,
   BrowserOriginMismatchError,
+  executeFillSecret,
   fillBoundBrowserSecrets,
   validateFillSecret,
 } from './fill.js';
@@ -476,7 +480,10 @@ it('offers a newly attached login iframe origin without repeatedly refreshing an
   expect((await observePage(f.page)).site).toBeUndefined();
 });
 
-it('labels each site login without exposing usernames or reading the key', async () => {
+it('labels each site login via real account ownership without exposing usernames or reading the key', async () => {
+  await closeDb();
+  await runMigrations(await initTestDb());
+  await recordWebAlias('mira.web@example.com');
   const f = fixture();
   const assistant = await storeFixture.store.create({
     site: 'shop.example',
@@ -490,9 +497,6 @@ it('labels each site login without exposing usernames or reading the key', async
     title: 'Principal login',
     password: SECRET,
   });
-  vi.spyOn(credentialAttempts, 'accountForLogin').mockImplementation(async (login) =>
-    login.id === assistant.id ? 'assistant' : 'principal',
-  );
   storeFixture.setUnavailable(true);
   const reads = storeFixture.keyReads();
   const observation = await observePage(f.page);
@@ -502,6 +506,120 @@ it('labels each site login without exposing usernames or reading the key', async
   ]);
   expect(JSON.stringify(observation.site)).not.toMatch(/username|password|rowan@|mira.web@/u);
   expect(storeFixture.keyReads()).toBe(reads);
+});
+
+it('refuses a login saved for another site (naming both) and one edited between grouped field reads', async () => {
+  const f = fixture('https://auth.example');
+  const userField = {
+    ...f.field,
+    type: 'email',
+    name: 'username',
+    value: '',
+    getAttribute: (name: string) => ({ autocomplete: 'username', type: 'email', name: 'username' })[name] ?? null,
+  };
+  f.nodes.unshift(userField);
+  const handle = (node: unknown) => ({
+    ownerFrame: async () => f.frame,
+    inputValue: async () => (node as { value: string }).value,
+    evaluate: async (fn: (value: unknown, arg: unknown) => unknown, arg?: unknown) => fn(node, arg),
+    dispose: async () => undefined,
+    node,
+  });
+  f.page.locator = (() => ({
+    ariaSnapshotJSON: async () => [
+      { role: 'textbox', name: 'Email', ref: 'e1' },
+      { role: 'textbox', name: 'Password', ref: 'e2' },
+      { role: 'button', name: 'Log in', ref: 'e3' },
+    ],
+  })) as unknown as Page['locator'];
+  f.page.getByRef = ((ref: string) => ({
+    elementHandle: async () =>
+      handle(
+        ref === 'e1' ? userField : ref === 'e2' ? f.field : (f.submit.element as unknown as { node: unknown }).node,
+      ),
+  })) as unknown as Page['getByRef'];
+  vi.spyOn(nativeAuthentication, 'inspectNativeCredentialControl').mockImplementation(async (element) => {
+    const node = (element as unknown as { node: typeof f.field }).node;
+    return {
+      frameId: 'fixture-frame',
+      loaderId: 'fixture-document',
+      controlBackendNodeId: node === userField ? 1 : node === f.field ? 2 : 3,
+      formBackendNodeId: 10,
+      facts: {
+        origin: 'https://auth.example',
+        tag: node.tagName,
+        id: '',
+        name: node.name,
+        type: node.type,
+        autocomplete: node.getAttribute('autocomplete') ?? '',
+        required: false,
+        readonly: false,
+        disabled: false,
+        override: null,
+        form: {
+          action: 'https://auth.example/login',
+          method: 'post',
+          target: '',
+          fields: [userField, f.field].map((n) => ({
+            name: n.name,
+            type: n.type,
+            autocomplete: n.getAttribute('autocomplete') ?? '',
+            readonly: false,
+            disabled: false,
+          })),
+        },
+      },
+    };
+  });
+
+  // 1. Login saved for another site refuses with both hostnames before any secret read.
+  const foreign = await storeFixture.store.create({
+    site: 'parent.example',
+    title: 'Other site',
+    username: 'principal@example.test',
+    password: SECRET,
+  });
+  const secretSpy = vi.spyOn(storeFixture.store, 'secret');
+  const obs1 = await observePage(f.page);
+  const mismatched = await executeFillSecret(f.context, {
+    item_handle: foreign.id,
+    username: { ref: 'e1', generation: obs1.generation },
+    password: { ref: 'e2', generation: obs1.generation },
+    submit: { ref: 'e3', generation: obs1.generation },
+  });
+  expect(mismatched).toEqual({ status: 'origin_mismatch', reason: expect.stringContaining('parent.example') });
+  expect(mismatched.reason).toContain('auth.example');
+  expect(secretSpy).not.toHaveBeenCalled();
+
+  // 2. Login edited between resolving username and password in one grouped fill returns origin_mismatch without inserting.
+  const own = await storeFixture.store.create({
+    site: 'auth.example',
+    title: 'Own site',
+    username: 'principal@example.test',
+    password: SECRET,
+  });
+  secretSpy.mockRestore();
+  const read = storeFixture.store.secret.bind(storeFixture.store);
+  vi.spyOn(storeFixture.store, 'secret').mockImplementation(async (...args) => {
+    const value = await read(...args);
+    if (args[1] === 'username')
+      await storeFixture.store.update(own.id, own.version, {
+        username: 'changed@example.test',
+        password: 'changed-fixture-password',
+      });
+    return value;
+  });
+  const obs2 = await observePage(f.page);
+  expect(
+    await executeFillSecret(f.context, {
+      item_handle: own.id,
+      username: { ref: 'e1', generation: obs2.generation },
+      password: { ref: 'e2', generation: obs2.generation },
+      submit: { ref: 'e3', generation: obs2.generation },
+    }),
+  ).toEqual({ status: 'origin_mismatch' });
+  expect(f.nativeFill).not.toHaveBeenCalled();
+  expect(f.nativeSubmit).not.toHaveBeenCalled();
 });
 
 // These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.

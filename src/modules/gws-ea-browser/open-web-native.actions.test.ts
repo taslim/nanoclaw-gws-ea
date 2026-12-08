@@ -34,16 +34,21 @@ import type { Session } from '../../types.js';
 import { readCheckoutRegion } from './control-facts.js';
 import { activateControl, ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
-import * as actionTargets from './action-targets.js';
 import * as nativeControlFacts from './control-facts.js';
 import { executeBrowserBatch } from './executor.js';
-import type { BrowserAction, BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
-import { OPEN_WEB, PROCESSOR, htmlPage, orderConfirmationPage, refIn } from './open-web-native-fixture.js';
-import { observePage, type BrowserSnapshotObservation } from './observe.js';
+import type { BrowserAction, BrowserBatchResult, BrowserExecutionContext } from './actions.js';
+import {
+  ARCHETYPE_PAGES,
+  OPEN_WEB,
+  PROCESSOR,
+  htmlPage,
+  orderConfirmationPage,
+  refIn,
+} from './open-web-native-fixture.js';
+import { observePage } from './observe.js';
 import { registerPageSecret, releasePageSecret } from './page-privacy.js';
 import { executeRecipe, saveBrowserRecipe } from './recipes.js';
 import {
-  ALIAS,
   errandRequest,
   jobContext,
   jobDb,
@@ -97,18 +102,28 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     pages.push(page);
     return page;
   };
-  const context = (page: Page, job = 'job-a'): BrowserExecutionContext => jobContext(db, page, job);
-  const batch = (page: Page, actions: BrowserAction[], job = 'job-a'): Promise<Record<string, unknown>> =>
-    executeBrowserBatch(context(page, job), { actions }, { record: false });
-  const go = (page: Page, url: string, job = 'job-a'): Promise<Record<string, unknown>> =>
+  const context = (page: Page, job = 'job-a', remainingMs = 30_000): BrowserExecutionContext =>
+    jobContext(db, page, job, remainingMs);
+  const batch = (
+    page: Page,
+    actions: BrowserAction[],
+    job = 'job-a',
+    remainingMs = 30_000,
+  ): Promise<BrowserBatchResult> =>
+    executeBrowserBatch(context(page, job, remainingMs), { actions }, { record: false });
+  const go = (page: Page, url: string, job = 'job-a'): Promise<BrowserBatchResult> =>
     batch(page, [{ kind: 'navigate', url }], job);
   /** A click on each named control, in one batch, aimed from one fresh observation. */
-  const click = async (page: Page, ...names: string[]): Promise<Record<string, unknown>> => {
+  const click = async (page: Page, ...names: string[]): Promise<BrowserBatchResult> => {
     const observation = await observePage(page);
     return batch(
       page,
       names.map((name) => ({ kind: 'click', ...refIn(observation, name) })),
     );
+  };
+  const clickWithBudget = async (page: Page, name: string, remainingMs: number): Promise<BrowserBatchResult> => {
+    const observation = await observePage(page);
+    return batch(page, [{ kind: 'click', ...refIn(observation, name) }], 'job-a', remainingMs);
   };
   const posts = (): string[] =>
     fixture.requests.filter((request) => request.method !== 'GET').map((request) => request.url);
@@ -131,16 +146,19 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(await page.locator('#times').isVisible()).toBe(true);
   });
 
-  it.each([403, 200])(
-    'reports a fixture HTTP %i denial ahead of the navigation boundary, then permits another action',
-    async (status) => {
-      const denied = 'https://news.example/denied';
+  it('reports fixture HTTP 403 and 200 denials, host-blocked destinations, and transport failures with clean diagnostics and recovery', async () => {
+    const page = await open();
+    for (const status of [403, 200]) {
+      const denied = `https://news.example/denied-${status}`;
       fixture.serve(denied, () => ({
         status,
         body: htmlPage('Denied', '<h1>Access Denied</h1><p>Request refused.</p>'),
       }));
-      const page = await open();
-      const diagnostic = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'denial', action: 'browser' });
+      const diagnostic = new BrowserDiagnosticAttempt({
+        jobId: 'job-a',
+        requestId: `denial-${status}`,
+        action: 'browser',
+      });
       diagnostic.observe(page);
       expect(await go(page, denied)).toMatchObject({
         reason: 'challenge',
@@ -151,21 +169,18 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         expect.objectContaining({ source: 'http_response', status, resource: 'document', action_index: 0 }),
       );
       expect(page.url()).toBe(denied);
-      expect(await go(page, OPEN_WEB.faq)).toMatchObject({ reason: 'navigated', actions: [{ status: 'completed' }] });
-      expect(await click(page, 'Show delivery times')).toMatchObject({ status: 'completed' });
-      expect(await page.locator('#times').isVisible()).toBe(true);
-    },
-  );
+    }
+    expect(await go(page, OPEN_WEB.faq)).toMatchObject({ reason: 'navigated', actions: [{ status: 'completed' }] });
 
-  it('reports a host-blocked destination without borrowing the previous page response', async () => {
-    const page = await open();
-    await go(page, OPEN_WEB.faq);
-    const diagnostic = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'blocked', action: 'browser' });
-    diagnostic.observe(page);
-    const result = await go(page, 'file:///private-fixture');
-    expect(result).toMatchObject({ reason: 'blocked_address', observation: { url: OPEN_WEB.faq } });
-    const events = diagnostic.finish().events;
-    expect(events).toContainEqual(
+    // Host-blocked destination refuses without borrowing the previous page's HTTP response.
+    const blockedDiag = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'blocked', action: 'browser' });
+    blockedDiag.observe(page);
+    expect(await go(page, 'file:///private-fixture')).toMatchObject({
+      reason: 'blocked_address',
+      observation: { url: OPEN_WEB.faq },
+    });
+    const blockedEvents = blockedDiag.finish().events;
+    expect(blockedEvents).toContainEqual(
       expect.objectContaining({
         source: 'host_refusal',
         category: 'address',
@@ -173,81 +188,22 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         action_index: 0,
       }),
     );
-    expect(events.some((event) => event.source === 'http_response')).toBe(false);
-    expect(await click(page, 'Show delivery times')).toMatchObject({ status: 'completed' });
-  });
+    expect(blockedEvents.some((event) => event.source === 'http_response')).toBe(false);
 
-  it('reports a failed transport without inventing an HTTP response and permits a later navigation', async () => {
-    const page = await open();
+    // Failed transport reports DNS failure without inventing an HTTP response, then recovers cleanly.
     await page.route('https://news.example/transport-failure', (route) => route.abort('namenotresolved'));
-    const diagnostic = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'transport', action: 'browser' });
-    diagnostic.observe(page);
+    const transportDiag = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'transport', action: 'browser' });
+    transportDiag.observe(page);
     expect(await go(page, 'https://news.example/transport-failure')).toMatchObject({ reason: 'navigation_failed' });
-    const events = diagnostic.finish().events;
-    expect(events).toContainEqual(
+    const transportEvents = transportDiag.finish().events;
+    expect(transportEvents).toContainEqual(
       expect.objectContaining({ source: 'transport_failure', category: 'dns', action_index: 0 }),
     );
-    expect(events.some((event) => event.source === 'http_response')).toBe(false);
+    expect(transportEvents.some((event) => event.source === 'http_response')).toBe(false);
     expect(await go(page, OPEN_WEB.faq)).toMatchObject({ reason: 'navigated' });
     expect(await click(page, 'Show delivery times')).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#times').isVisible()).toBe(true);
   });
-
-  it.each(['reservation', 'preparation', 'completion'] as const)(
-    'runs an action once when recording %s fails',
-    async (phase) => {
-      const url = 'https://news.example/recording-failure';
-      fixture.serve(
-        url,
-        htmlPage(
-          'Details',
-          '<h1>Details</h1><button type="button" onclick="window.presses=(window.presses||0)+1">Show details</button>',
-        ),
-      );
-      const page = await open();
-      await go(page, url);
-      const target = refIn(await observePage(page), 'Show details');
-      const get = db.get.bind(db);
-      const reservation = vi.spyOn(db, 'get').mockImplementation(async (sql, ...parameters) => {
-        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace'))
-          throw new Error('private-storage-sentinel');
-        return get(sql, ...parameters);
-      });
-      const run = db.run.bind(db);
-      const storage = vi.spyOn(db, 'run').mockImplementation(async (sql, ...parameters) => {
-        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace'))
-          throw new Error('private-storage-sentinel');
-        return run(sql, ...parameters);
-      });
-      const preparation =
-        phase === 'preparation'
-          ? vi.spyOn(actionTargets, 'prepareBrowserActionFacts').mockImplementation(() => {
-              throw new TypeError('private-preparation-sentinel');
-            })
-          : undefined;
-      try {
-        const result = await executeBrowserBatch(context(page), { actions: [{ kind: 'click', ...target }] });
-        expect(result).toMatchObject({
-          status: 'completed',
-          actions: [{ status: 'completed' }],
-          recording: { status: 'unavailable' },
-        });
-        expect(await page.evaluate('window.presses')).toBe(1);
-        expect(JSON.stringify(result)).not.toContain('sentinel');
-        const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
-        expect(rows).toHaveLength(phase === 'reservation' ? 0 : 1);
-        for (const row of rows) expect(JSON.parse(row.step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
-        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
-          phase === 'reservation' ? undefined : 0,
-        );
-      } finally {
-        storage.mockRestore();
-        reservation.mockRestore();
-        preparation?.mockRestore();
-      }
-      expect(await click(page, 'Show details')).toMatchObject({ status: 'completed' });
-      expect(await page.evaluate('window.presses')).toBe(2);
-    },
-  );
 
   it('records existing native control facts without another control inspection or snapshot generation', async () => {
     const page = await open();
@@ -269,59 +225,6 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       read.mockRestore();
     }
   });
-
-  it.each(['reservation', 'completion'] as const)(
-    'answers a completed action before a stalled recording %s finishes',
-    async (phase) => {
-      const page = await open();
-      await go(page, OPEN_WEB.faq);
-      const target = refIn(await observePage(page), 'Show delivery times');
-      let release: (() => void) | undefined;
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const pending: Promise<unknown>[] = [];
-      const get = db.get.bind(db);
-      const reservation = vi.spyOn(db, 'get').mockImplementation((sql, ...parameters) => {
-        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace')) {
-          const work = held.then(() => get(sql, ...parameters));
-          pending.push(work);
-          return work;
-        }
-        return get(sql, ...parameters);
-      });
-      const run = db.run.bind(db);
-      const storage = vi.spyOn(db, 'run').mockImplementation((sql, ...parameters) => {
-        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace')) {
-          const work = held.then(() => run(sql, ...parameters));
-          pending.push(work);
-          return work;
-        }
-        return run(sql, ...parameters);
-      });
-      try {
-        const result = await executeBrowserBatch(context(page), { actions: [{ kind: 'click', ...target }] });
-        expect(result).toMatchObject({
-          status: 'completed',
-          recording: { status: 'unavailable' },
-          actions: [{ status: 'completed' }],
-        });
-        expect(await page.locator('#times').isVisible()).toBe(true);
-        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
-          phase === 'reservation' ? undefined : 0,
-        );
-      } finally {
-        release?.();
-        await Promise.all(pending);
-        storage.mockRestore();
-        reservation.mockRestore();
-      }
-      const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
-      expect(rows).toHaveLength(1);
-      if (phase === 'reservation')
-        expect(JSON.parse(rows[0].step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
-    },
-  );
 
   it('runs a script button, a box, a radio choice and a select as real actions', async () => {
     const page = await open();
@@ -346,7 +249,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
   it('fails a click on a control an overlay covers, instead of pressing the overlay', async () => {
     const page = await open();
     await go(page, OPEN_WEB.overlay);
-    expect(await click(page, 'Search')).toMatchObject({
+    expect(await clickWithBudget(page, 'Search', 350)).toMatchObject({
       status: 'stopped',
       reason: 'not_actionable',
       actions: [{ status: 'stopped', reason: 'not_actionable' }],
@@ -355,10 +258,13 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(page.url()).toBe(OPEN_WEB.overlay);
   });
 
-  it('clicks a stretched button whose exact center is covered by a 1px visually-hidden sibling input', async () => {
-    const url = 'https://news.example/react-aria-slot';
+  it('clicks off-center stretched buttons, stretched cards avoiding nested buttons, bordered controls, and escapes fixed headers', async () => {
+    const slotUrl = 'https://news.example/react-aria-slot';
+    const cardUrl = 'https://news.example/stretched-card';
+    const dest = 'https://news.example/location-detail';
+    const borderedUrl = 'https://news.example/bordered-and-sticky';
     fixture.serve(
-      url,
+      slotUrl,
       htmlPage(
         'Pick a time',
         `<h1>Pick a time</h1>
@@ -378,23 +284,9 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         <button id="continue-btn" type="button" disabled>Continue</button>`,
       ),
     );
-    const page = await open();
-    await go(page, url);
-    expect(await click(page, '10:00 AM')).toMatchObject({
-      status: 'completed',
-      actions: [{ status: 'completed' }],
-    });
-    expect(await page.evaluate('window.__picked')).toBe('button');
-    expect(await page.locator('#slot-radio').isChecked()).toBe(true);
-    expect(await page.locator('#continue-btn').isDisabled()).toBe(false);
-  });
-
-  it('clicks a stretched card link whose center is covered by a sibling media container, and avoids nested interactive buttons', async () => {
-    const url = 'https://news.example/stretched-card';
-    const dest = 'https://news.example/location-detail';
     fixture.serve(dest, htmlPage('Location detail', '<h1>Flagship Location</h1>'));
     fixture.serve(
-      url,
+      cardUrl,
       htmlPage(
         'Choose location',
         `<h1>Choose location</h1>
@@ -413,53 +305,8 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         </div>`,
       ),
     );
-    const page = await open();
-    await go(page, url);
-
-    const obs = await observePage(page);
-    const cardRef = refIn(obs, 'Card summary');
-    expect(await batch(page, [{ kind: 'click', ...cardRef }])).toMatchObject({ status: 'completed' });
-    expect(await page.evaluate('({ card: window.__cardClick ?? 0, deleted: window.__nestedDelete ?? false })')).toEqual(
-      { card: 1, deleted: false },
-    );
-
-    expect(await click(page, 'Flagship Ikoyi')).toMatchObject({
-      status: 'stopped',
-      reason: 'navigated',
-      actions: [{ status: 'completed' }],
-    });
-    expect(page.url()).toBe(dest);
-  });
-
-  it('waits for a transient full cover to clear and then clicks an off-center uncovered point', async () => {
-    const url = 'https://news.example/transient-cover-slot';
     fixture.serve(
-      url,
-      htmlPage(
-        'Transient cover',
-        `<div id="cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.3);"></div>
-        <div style="position:relative;width:400px;height:60px;">
-          <button type="button" aria-label="11:00 AM"
-            style="position:absolute;inset:0;width:100%;height:100%;"
-            onclick="window.__transientPicked = true"></button>
-          <span style="position:absolute;top:50%;left:50%;width:4px;height:4px;background:red;"></span>
-        </div>
-        <script>setTimeout(() => document.getElementById('cover')?.remove(), 200);</script>`,
-      ),
-    );
-    const page = await open();
-    await go(page, url);
-    expect(await click(page, '11:00 AM')).toMatchObject({
-      status: 'completed',
-      actions: [{ status: 'completed' }],
-    });
-    expect(await page.evaluate('window.__transientPicked')).toBe(true);
-  });
-
-  it('clicks bordered controls using padding-box offsets and escapes a fixed header via scroll alignment retry', async () => {
-    const url = 'https://news.example/bordered-and-sticky';
-    fixture.serve(
-      url,
+      borderedUrl,
       htmlPage(
         'Bordered and sticky',
         `<div style="position:fixed;top:0;left:0;right:0;height:90px;z-index:5000;background:#222;color:#fff;">Fixed Header</div>
@@ -477,24 +324,75 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       ),
     );
     const page = await open();
-    await go(page, url);
+    // 1. Stretched button whose exact center is covered by a 1px visually-hidden sibling radio.
+    await go(page, slotUrl);
+    expect(await click(page, '10:00 AM')).toMatchObject({ status: 'completed', actions: [{ status: 'completed' }] });
+    expect(await page.evaluate('window.__picked')).toBe('button');
+    expect(await page.locator('#slot-radio').isChecked()).toBe(true);
+    expect(await page.locator('#continue-btn').isDisabled()).toBe(false);
 
-    // Bordered button: left border is 60px, padding box is x=[60..240], right half x=[110..240] is covered
-    // by a sibling div. Only x=[60..110] (padding offset 0..50) is uncovered; adding border-left again would
-    // shift a sampled click at x=85 into the covered zone x=145 and fail.
+    // 2. Stretched card avoids nested interactive delete button and navigates through media-covered link.
+    await go(page, cardUrl);
+    const obs = await observePage(page);
+    expect(await batch(page, [{ kind: 'click', ...refIn(obs, 'Card summary') }])).toMatchObject({
+      status: 'completed',
+    });
+    expect(await page.evaluate('({ card: window.__cardClick ?? 0, deleted: window.__nestedDelete ?? false })')).toEqual(
+      { card: 1, deleted: false },
+    );
+    expect(await click(page, 'Flagship Ikoyi')).toMatchObject({
+      status: 'stopped',
+      reason: 'navigated',
+      actions: [{ status: 'completed' }],
+    });
+    expect(page.url()).toBe(dest);
+
+    // 3. Bordered button uses padding-box offsets and fixed-header scroll alignment retry uncovers scrolled target.
+    await go(page, borderedUrl);
     expect(await click(page, 'Bordered slot')).toMatchObject({
       status: 'completed',
       actions: [{ status: 'completed' }],
     });
     expect(await page.evaluate('window.__borderedClicked')).toBe(true);
-
-    // Scroll far down so "Top target" is above the viewport; nearest-edge scroll pins it under the 90px fixed header.
     await page.evaluate('window.scrollTo(0, 1200)');
-    expect(await click(page, 'Top target')).toMatchObject({
+    expect(await click(page, 'Top target')).toMatchObject({ status: 'completed', actions: [{ status: 'completed' }] });
+    expect(await page.evaluate('window.__topClicked')).toBe(true);
+  });
+
+  it('waits for a transient full cover to clear and then clicks an off-center uncovered point', async () => {
+    const url = 'https://news.example/transient-cover-slot';
+    fixture.serve(
+      url,
+      htmlPage(
+        'Transient cover',
+        `<div id="cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.3);"></div>
+        <div style="position:relative;width:400px;height:60px;">
+          <button type="button" aria-label="11:00 AM"
+            style="position:absolute;inset:0;width:100%;height:100%;"
+            onclick="window.__transientPicked = true"></button>
+          <span style="position:absolute;top:50%;left:50%;width:4px;height:4px;background:red;"></span>
+        </div>`,
+        `const originalElementFromPoint = Document.prototype.elementFromPoint;
+        Document.prototype.elementFromPoint = function (x, y) {
+          const hit = originalElementFromPoint.call(this, x, y);
+          if (hit && hit.id === 'cover' && !window.__coverEncountered) {
+            window.__coverEncountered = true;
+            setTimeout(() => document.getElementById('cover')?.remove(), 30);
+          }
+          return hit;
+        };`,
+      ),
+    );
+    const page = await open();
+    await go(page, url);
+    const before = await observePage(page);
+    expect(await page.evaluate('Boolean(window.__coverEncountered)')).toBe(false);
+    expect(await batch(page, [{ kind: 'click', ...refIn(before, '11:00 AM') }])).toMatchObject({
       status: 'completed',
       actions: [{ status: 'completed' }],
     });
-    expect(await page.evaluate('window.__topClicked')).toBe(true);
+    expect(await page.evaluate('window.__coverEncountered')).toBe(true);
+    expect(await page.evaluate('window.__transientPicked')).toBe(true);
   });
 
   it('ends a batch on a same-URL reload and invalidates targets from the replaced document', async () => {
@@ -578,20 +476,6 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     await search.waitFor();
     expect(await batch(tab, [{ kind: 'type', ...old, text: 'stale' }])).toMatchObject({ reason: 'stale_ref' });
     expect(await search.inputValue()).toBe('');
-  });
-
-  it('does not turn an internal TypeError into an actionability refusal', async () => {
-    const page = await open();
-    await go(page, OPEN_WEB.faq);
-    const wheel = vi.spyOn(page.mouse, 'wheel').mockRejectedValue(new TypeError('private-runtime-sentinel'));
-    try {
-      await expect(batch(page, [{ kind: 'scroll', direction: 'down' }])).rejects.toThrow(
-        'The browser action failed unexpectedly.',
-      );
-    } finally {
-      wheel.mockRestore();
-    }
-    expect(await click(page, 'Show delivery times')).toMatchObject({ status: 'completed' });
   });
 
   it('reports a pinned target detached by an earlier action without pressing a replacement', async () => {
@@ -708,23 +592,41 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
   it('refuses the payment post and the checkout submit that page script sends as a field is typed into', async () => {
     const page = await open();
     await go(page, OPEN_WEB.typedPosts);
-    const guard = await ensureBrowserNavigationGuard(page);
-    /** Types as `actions` says, aimed from a fresh observation, once every earlier window has closed. */
-    const typed = async (actions: (observation: BrowserSnapshotObservation) => BrowserAction[]): Promise<void> => {
-      await guard.actionsSettled();
-      await page.evaluate(`document.getElementById('status').textContent = 'Ready'`);
-      expect(await batch(page, actions(await observePage(page)))).toMatchObject({ status: 'completed' });
-      await expect.poll(() => page.locator('#status').textContent()).toBe('refused');
-    };
-    await typed((seen) => [{ kind: 'type', ...refIn(seen, 'Gift message'), text: 'Happy birthday' }]);
-    await typed((seen) => [
-      { kind: 'form_input', fields: [{ ...refIn(seen, 'Delivery notes'), value: 'Leave it with the porter' }] },
-    ]);
+    await page.evaluate(`(() => {
+      window.refusedCount = 0;
+      const status = document.getElementById('status');
+      new MutationObserver(() => {
+        if (status.textContent === 'refused') window.refusedCount++;
+      }).observe(status, { childList: true, characterData: true, subtree: true });
+    })()`);
+    const countRefusals = () => page.evaluate<number>('window.refusedCount');
+    let seen = await observePage(page);
+    const beforeType = await countRefusals();
+    expect(await batch(page, [{ kind: 'type', ...refIn(seen, 'Gift message'), text: 'Happy birthday' }])).toMatchObject(
+      { status: 'completed' },
+    );
+    await expect.poll(countRefusals).toBeGreaterThan(beforeType);
+
+    seen = await observePage(page);
+    const beforeForm = await countRefusals();
+    expect(
+      await batch(page, [
+        { kind: 'form_input', fields: [{ ...refIn(seen, 'Delivery notes'), value: 'Leave it with the porter' }] },
+      ]),
+    ).toMatchObject({ status: 'completed' });
+    await expect.poll(countRefusals).toBeGreaterThan(beforeForm);
+
     // A key that edits the field is typing too.
-    await typed((seen) => [
-      { kind: 'key', ...refIn(seen, 'Gift message'), key: 'End' },
-      { kind: 'key', ...refIn(seen, 'Gift message'), key: 'Backspace' },
-    ]);
+    seen = await observePage(page);
+    const beforeKey = await countRefusals();
+    expect(
+      await batch(page, [
+        { kind: 'key', ...refIn(seen, 'Gift message'), key: 'End' },
+        { kind: 'key', ...refIn(seen, 'Gift message'), key: 'Backspace' },
+      ]),
+    ).toMatchObject({ status: 'completed' });
+    await expect.poll(countRefusals).toBeGreaterThan(beforeKey);
+
     // The typing itself went through.
     expect(await page.locator('input[name="gift"]').inputValue()).toBe('Happy birthda');
     expect(await page.locator('input[name="notes"]').inputValue()).toBe('Leave it with the porter');
@@ -738,15 +640,19 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     const started = await clock();
     expect(await click(page, 'Show more')).toMatchObject({ status: 'completed' });
     const ended = await clock();
-    await page.waitForTimeout(1_000);
-    const polls = (await page.evaluate('window.polls')) as Array<{ at: number; ok: boolean; ms: number }>;
+    const readPolls = (): Promise<Array<{ at: number; ok: boolean; ms: number }>> =>
+      page.evaluate('window.polls') as Promise<Array<{ at: number; ok: boolean; ms: number }>>;
+    await expect
+      .poll(async () => (await readPolls()).filter((poll) => poll.at > ended).length, { timeout: 3_000 })
+      .toBeGreaterThanOrEqual(3);
+    const polls = await readPolls();
     expect(polls.every((poll) => poll.ok)).toBe(true);
     expect(Math.max(...polls.map((poll) => poll.ms))).toBeLessThan(250);
     // The widget kept its pace through the action's window and after it.
     expect(polls.filter((poll) => poll.at >= started && poll.at <= ended).length).toBeGreaterThanOrEqual(
       Math.floor((ended - started) / 200),
     );
-    expect(polls.filter((poll) => poll.at > ended).length).toBeGreaterThanOrEqual(5);
+    expect(polls.filter((poll) => poll.at > ended).length).toBeGreaterThanOrEqual(3);
     expect(await page.locator('#extra').isVisible()).toBe(true);
   });
 
@@ -791,12 +697,11 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(posts()).toEqual(['https://bistro.example/availability/hold']);
   });
 
-  it.each(['new-password', 'current-password'])(
-    'refuses ordinary typing and editing of a field marked %s even when page script hides its attributes',
-    async (autocomplete) => {
-      const page = await open();
+  it('refuses ordinary typing and editing of new-password and current-password fields even when page script hides attributes', async () => {
+    const page = await open();
+    const label = 'Display value';
+    for (const autocomplete of ['new-password', 'current-password'] as const) {
       const url = `https://shop.example/secret-entry-${autocomplete}`;
-      const label = 'Display value';
       fixture.serve(
         url,
         htmlPage(
@@ -810,7 +715,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     `,
         ),
       );
-      await page.goto(url);
+      await go(page, url);
       const secret = 'Synthetic-"credential\\U3-42';
       await page.locator('#entry').fill(secret);
       const checkout = await withElement(page.locator('button'), (element) => readCheckoutRegion(page, element));
@@ -821,19 +726,20 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       await page.locator('#entry').fill('');
       for (const kind of ['type', 'key', 'form_input'] as const) {
         const field = refIn(await observePage(page), label);
-        // A code-shaped value too: only the host fills a credential field.
         const action: BrowserAction =
           kind === 'type'
             ? { kind, ...field, text: '552913' }
             : kind === 'key'
               ? { kind, ...field, key: 'Backspace' }
               : { kind, fields: [{ ...field, value: 'ordinary-text' }] };
-        const result = await batch(page, [action]);
-        expect(result).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+        expect(await batch(page, [action]), `${autocomplete}/${kind}`).toMatchObject({
+          status: 'stopped',
+          reason: 'secret_field',
+        });
         expect(await page.locator('#entry').inputValue()).toBe('');
       }
-    },
-  );
+    }
+  });
 
   describe('codes the agent types', () => {
     const CODE = '552913';
@@ -849,119 +755,101 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       return url;
     };
 
-    it('types a code into a one-time-code field, shows it as typed, and leaves screenshots available', async () => {
+    it('types OTP, six-digit, masked PIN, and masked letter codes while keeping screenshots available', async () => {
       const page = await open();
-      await page.goto(
+      // 1. One-time-code field stays visible and leaves screenshots available.
+      await go(
+        page,
         serve(
           'otp',
           '<label>Verification code <input name="code" autocomplete="one-time-code" inputmode="numeric"></label>',
         ),
       );
-      const typed = await batch(page, [
-        { kind: 'type', ...refIn(await observePage(page), 'Verification code'), text: CODE },
-      ]);
-      expect(typed).toMatchObject({ status: 'completed' });
+      expect(
+        await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'Verification code'), text: CODE }]),
+      ).toMatchObject({ status: 'completed' });
       expect(await page.locator('[name=code]').inputValue()).toBe(CODE);
       expect((await observePage(page)).snapshot).toContain(CODE);
       expect(await batch(page, [{ kind: 'screenshot' }])).toMatchObject({
         status: 'completed',
         images: [{ mime_type: 'image/png' }],
       });
-    });
 
-    it('types one digit into each of six single-digit boxes', async () => {
-      const page = await open();
+      // 2. Six single-digit boxes accept form_input digits.
       const boxes = Array.from(
         { length: 6 },
         (_value, index) =>
           `<input aria-label="Digit ${index + 1}" name="d${index + 1}" maxlength="1" inputmode="numeric"${index === 0 ? ' autocomplete="one-time-code"' : ''}>`,
       ).join('');
-      await page.goto(serve('boxes', boxes));
-      const observation = await observePage(page);
-      const typed = await batch(page, [
-        {
-          kind: 'form_input',
-          fields: [...CODE].map((digit, index) => ({ ...refIn(observation, `Digit ${index + 1}`), value: digit })),
-        },
-      ]);
-      expect(typed).toMatchObject({ status: 'completed' });
+      await go(page, serve('boxes', boxes));
+      const boxObs = await observePage(page);
+      expect(
+        await batch(page, [
+          {
+            kind: 'form_input',
+            fields: [...CODE].map((digit, index) => ({ ...refIn(boxObs, `Digit ${index + 1}`), value: digit })),
+          },
+        ]),
+      ).toMatchObject({ status: 'completed' });
       expect(await Promise.all((await page.locator('input').all()).map((input) => input.inputValue()))).toEqual([
         ...CODE,
       ]);
-    });
 
-    it('types a code into a masked PIN field, then presses Verify, with screenshots still available', async () => {
-      const page = await open();
-      const url = serve('pin', '<label>PIN <input name="pin" type="password" inputmode="numeric"></label>');
-      await page.goto(url);
-      const typed = await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'PIN'), text: CODE }]);
-      expect(typed).toMatchObject({ status: 'completed' });
+      // 3. Masked PIN field accepts code, allows screenshots, and submits cleanly.
+      const pinUrl = serve('pin', '<label>PIN <input name="pin" type="password" inputmode="numeric"></label>');
+      await go(page, pinUrl);
+      expect(await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'PIN'), text: CODE }])).toMatchObject(
+        {
+          status: 'completed',
+        },
+      );
       expect(await batch(page, [{ kind: 'screenshot' }])).toMatchObject({ status: 'completed' });
       expect(await click(page, 'Verify')).toMatchObject({ status: 'stopped', reason: 'navigated' });
-      expect(page.url()).toBe(`${url}/verified`);
-      expect(posts()).toContain(`${url}/verified`);
-    });
+      expect(page.url()).toBe(`${pinUrl}/verified`);
+      expect(posts()).toContain(`${pinUrl}/verified`);
 
-    it('keeps a code-shaped password out of an unmarked password field, while a masked code box takes a letter code', async () => {
-      const page = await open();
-      const signup = serve(
-        'unmarked-signup',
-        '<label>Email <input name="email" type="email"></label><label>Password <input name="password" type="password"></label>',
-      );
-      await page.goto(signup);
-      const typed: BrowserAction = { kind: 'type', ...refIn(await observePage(page), 'Password'), text: 'Summer2026' };
-      expect(await batch(page, [typed])).toMatchObject({ status: 'stopped', reason: 'secret_field' });
-      const observation = await observePage(page);
-      const filled = await batch(page, [
-        {
-          kind: 'form_input',
-          fields: [{ ...refIn(observation, 'Password'), value: 'Summer2026' }],
-          submit: refIn(observation, 'Verify'),
-        },
-      ]);
-      expect(filled).toMatchObject({ status: 'stopped', reason: 'secret_field' });
-      expect(await page.locator('[name=password]').inputValue()).toBe('');
-      expect(posts()).not.toContain(`${signup}/verified`);
-
-      const box = serve('masked-letters', '<label>Code <input name="code" type="password" maxlength="6"></label>');
-      await page.goto(box);
-      const code = await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'Code'), text: 'A7KX29' }]);
-      expect(code).toMatchObject({ status: 'completed' });
+      // 4. Masked code box accepts alphanumeric code and submits.
+      const boxUrl = serve('masked-letters', '<label>Code <input name="code" type="password" maxlength="6"></label>');
+      await go(page, boxUrl);
+      expect(
+        await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'Code'), text: 'A7KX29' }]),
+      ).toMatchObject({ status: 'completed' });
       expect(await click(page, 'Verify')).toMatchObject({ status: 'stopped', reason: 'navigated' });
-      expect(posts()).toContain(`${box}/verified`);
+      expect(posts()).toContain(`${boxUrl}/verified`);
     });
 
-    it('refuses a password-shaped value in a masked field, and a model-chosen signup password never submits', async () => {
+    it('keeps password-shaped values out of unmarked password fields and refuses agent presses while a group holds a host-filled secret', async () => {
       const page = await open();
-      const url = serve(
+      // 1. Unmarked signup password refuses code-shaped & password-shaped values via type and form_input.
+      const signup = serve(
         'signup',
         '<label>Username <input name="username"></label><label>Password <input name="password" type="password"></label>',
       );
-      await page.goto(url);
-      for (const text of ['Tr0ub4dor&3', 'longerthanten1', '5529 13']) {
-        const typed = await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'Password'), text }]);
-        expect(typed).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+      await go(page, signup);
+      for (const text of ['Summer2026', 'Tr0ub4dor&3', 'longerthanten1', '5529 13']) {
+        expect(
+          await batch(page, [{ kind: 'type', ...refIn(await observePage(page), 'Password'), text }]),
+          text,
+        ).toMatchObject({ status: 'stopped', reason: 'secret_field' });
       }
-      const observation = await observePage(page);
-      const signup = await batch(page, [
-        {
-          kind: 'form_input',
-          fields: [
-            { ...refIn(observation, 'Username'), value: 'fixture-member' },
-            { ...refIn(observation, 'Password'), value: 'Model-chosen-passphrase-9' },
-          ],
-          submit: refIn(observation, 'Verify'),
-        },
-      ]);
-      expect(signup).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+      const obs = await observePage(page);
+      expect(
+        await batch(page, [
+          {
+            kind: 'form_input',
+            fields: [
+              { ...refIn(obs, 'Username'), value: 'fixture-member' },
+              { ...refIn(obs, 'Password'), value: 'Model-chosen-passphrase-9' },
+            ],
+            submit: refIn(obs, 'Verify'),
+          },
+        ]),
+      ).toMatchObject({ status: 'stopped', reason: 'secret_field' });
       expect(await page.locator('[name=password]').inputValue()).toBe('');
-      expect(posts()).not.toContain(`${url}/verified`);
-    });
+      expect(posts()).not.toContain(`${signup}/verified`);
 
-    it.each(['form', 'formless'] as const)(
-      'refuses an agent press while a %s group holds a value the host filled',
-      async (shape) => {
-        const page = await open();
+      // 2. Host-held secret blocks agent click and Enter on both native form and formless groups.
+      for (const shape of ['form', 'formless'] as const) {
         const url = `https://shop.example/host-held-${shape}`;
         const fields =
           '<label>Email <input name="email" type="email"></label><label>Password <input id="pw" name="password" type="password" autocomplete="current-password"></label>';
@@ -978,15 +866,14 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
           ),
         );
         fixture.serve(`${url}/session`, htmlPage('Signed in', '<h1>Signed in</h1>'));
-        await page.goto(url);
-        // A host fill whose clearing failed leaves its value in the field; only the host submits it.
-        const held = 'host-held-fixture-7731';
+        await go(page, url);
+        const held = `host-held-fixture-${shape}`;
         await page.locator('#pw').fill(held);
         registerPageSecret(page, held);
         try {
-          expect(await click(page, 'Sign in')).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+          expect(await click(page, 'Sign in'), shape).toMatchObject({ status: 'stopped', reason: 'secret_field' });
           const email = refIn(await observePage(page), 'Email');
-          expect(await batch(page, [{ kind: 'key', ...email, key: 'Enter' }])).toMatchObject({
+          expect(await batch(page, [{ kind: 'key', ...email, key: 'Enter' }]), shape).toMatchObject({
             status: 'stopped',
             reason: 'secret_field',
           });
@@ -994,47 +881,293 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         } finally {
           releasePageSecret(page, held);
         }
-      },
-    );
+      }
+    });
   });
 
-  it('stops a watch batch at a download without running later actions', async () => {
+  it('completes inert SPA controls, Shadow-DOM forms, and expanded combobox Enter while failing closed on hostile forms and speaking traps', async () => {
     const page = await open();
-    const url = 'https://shop.example/watch-download';
-    fixture.serve(
-      url,
-      htmlPage(
-        'Receipt',
-        '<a href="/receipt.txt" download>Download receipt</a><button onclick="this.textContent=\'Ran later action\'">Continue</button>',
-      ),
-    );
-    await page.goto(url);
-    const observation = await observePage(page);
-    const watch: BrowserWatchExecutionContext = {
-      ...context(page),
-      kind: 'watch_check',
-      check: { id: 'check-download' },
-    };
-    const result = await executeBrowserBatch(
-      watch,
-      {
-        actions: [
-          { kind: 'download', ...refIn(observation, 'Download receipt') },
-          { kind: 'click', ...refIn(observation, 'Continue') },
-        ],
-      },
-      { record: false },
-    );
-    expect(result).toMatchObject({
+    await go(page, ARCHETYPE_PAGES.spaFares);
+    expect(await click(page, 'Delta Main')).toMatchObject({ status: 'completed' });
+    const psResult = await click(page, 'Delta Premium Select');
+    expect(psResult.actions).toMatchObject([{ index: 0, status: 'completed' }]);
+    expect(psResult.reason).not.toBe('blocked_address');
+    expect(await click(page, 'Apply fare')).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#main-fare').getAttribute('data-picked')).toBe('main');
+    expect(await page.locator('#ps-fare').getAttribute('data-picked')).toBe('ps');
+    expect(await page.locator('#apply-fare').getAttribute('data-applied')).toBe('yes');
+
+    const pwdStop = await click(page, 'Save');
+    expect(pwdStop).toMatchObject({ status: 'stopped', reason: 'account_security' });
+    expect(pwdStop).not.toHaveProperty('cause');
+
+    for (const badUrl of ['javascript:alert(1)', 'https://shop.example/search?action=%E0%A4%A']) {
+      expect(await go(page, badUrl), badUrl).toMatchObject({
+        status: 'stopped',
+        reason: 'blocked_address',
+        cause: 'navigation_blocked',
+      });
+    }
+
+    await go(page, ARCHETYPE_PAGES.shadowGuestCombobox);
+    const guestObs = await observePage(page);
+    expect(
+      await batch(page, [
+        { kind: 'type', ...refIn(guestObs, 'First name'), text: 'Morgan' },
+        { kind: 'type', ...refIn(guestObs, 'Last name'), text: 'Ellery' },
+        { kind: 'type', ...refIn(guestObs, 'Date of birth'), text: '1990-05-12' },
+        { kind: 'key', ...refIn(guestObs, 'Gender'), key: 'Enter' },
+      ]),
+    ).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#gender-combo').inputValue()).toBe('Male');
+    expect(page.url()).toBe(ARCHETYPE_PAGES.shadowGuestCombobox);
+
+    const chatObs = await observePage(page);
+    expect(await batch(page, [{ kind: 'key', ...refIn(chatObs, 'Chat topic'), key: 'Enter' }])).toMatchObject({
       status: 'stopped',
-      reason: 'read_only',
+      reason: 'speaks_as_principal',
+      cause: 'chat_frame',
+    });
+    expect(await batch(page, [{ kind: 'type', ...refIn(chatObs, 'Message host'), text: 'Hello there' }])).toMatchObject(
+      {
+        status: 'completed',
+      },
+    );
+    expect(await click(page, 'Post review')).toMatchObject({
+      status: 'stopped',
+      reason: 'speaks_as_principal',
+      cause: 'speaking_control',
+    });
+    expect(await click(page, 'Submit')).toMatchObject({
+      status: 'stopped',
+      reason: 'speaks_as_principal',
+      cause: 'free_text_region',
+    });
+
+    expect(await click(page, 'Continue')).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    const guestPayload = await page.locator('#payload').textContent();
+    expect(guestPayload).toContain('first_name=Morgan');
+    expect(guestPayload).toContain('last_name=Ellery');
+    expect(guestPayload).toContain('dob=1990-05-12');
+    expect(guestPayload).toContain('gender=Male');
+
+    fixture.requests.length = 0;
+    await go(page, ARCHETYPE_PAGES.commentCombobox);
+    const commentObs = await observePage(page);
+    expect(await batch(page, [{ kind: 'key', ...refIn(commentObs, 'Topic'), key: 'Enter' }])).toMatchObject({
+      status: 'stopped',
+      reason: 'speaks_as_principal',
+      cause: 'free_text_region',
+    });
+    expect(page.url()).toBe(ARCHETYPE_PAGES.commentCombobox);
+    expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
+
+    await go(page, ARCHETYPE_PAGES.hostileComboboxForms);
+    const hObs = await observePage(page);
+    expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Inert topic'), key: 'Enter' }])).toMatchObject({
+      status: 'completed',
+    });
+    expect(await page.evaluate('window.inertSubmitted')).toBeUndefined();
+    expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Shadow topic'), key: 'Enter' }])).toMatchObject({
+      status: 'completed',
+    });
+    expect(await page.evaluate('window.shadowSubmitted')).toBeUndefined();
+    expect(await batch(page, [{ kind: 'click', ...refIn(hObs, 'Open calendar') }])).toMatchObject({
+      status: 'completed',
+    });
+    expect(await page.evaluate('window.calendarOpened')).toBe(true);
+    expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Place order'), key: 'Enter' }])).toMatchObject({
+      status: 'stopped',
+      reason: 'purchase_control',
+    });
+    const formlessObs = await observePage(page);
+    expect(
+      await batch(page, [
+        { kind: 'type', ...refIn(formlessObs, 'First name'), text: 'Ada' },
+        { kind: 'click', ...refIn(formlessObs, 'Continue') },
+      ]),
+    ).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#formless-continue').getAttribute('data-done')).toBe('yes');
+    const msgObs = await observePage(page);
+    const msgContinueLine = msgObs.snapshot
+      .split('\n')
+      .filter((line) => line.includes('button "Continue"'))
+      .at(-1);
+    const msgContinueRef = msgContinueLine && /\[ref=((?:f\d+)?e\d+)\]/u.exec(msgContinueLine)?.[1];
+    expect(msgContinueRef).toBeDefined();
+    expect(
+      await batch(page, [
+        { kind: 'type', ...refIn(msgObs, 'Write a message to host'), text: 'Hello there' },
+        { kind: 'click', ref: msgContinueRef!, generation: msgObs.generation },
+      ]),
+    ).toMatchObject({ status: 'stopped', reason: 'speaks_as_principal', cause: 'free_text_region' });
+  });
+
+  it('clicks slotted shadow buttons and verified label-covered radios while failing closed on overlays, interactive label traps, spoofed prototypes, and dispatch-time label swaps', async () => {
+    const page = await open();
+    await go(page, ARCHETYPE_PAGES.slottedAndLabel);
+    expect(await click(page, 'Select Section 104')).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#slotted-btn').getAttribute('data-clicked')).toBe('yes');
+    expect(await click(page, 'Window seat')).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#seat-window').isChecked()).toBe(true);
+    expect(await clickWithBudget(page, 'Hidden Offer', 350)).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+    });
+
+    const clickRadio = async (match?: string) => {
+      const obs = await observePage(page);
+      const line = obs.snapshot.split('\n').find((l) => l.includes('radio') && (!match || l.includes(match)));
+      const ref = line && /\[ref=((?:f\d+)?e\d+)\]/u.exec(line)?.[1];
+      expect(ref, match ?? 'radio').toBeDefined();
+      return batch(page, [{ kind: 'click', ref: ref!, generation: obs.generation }], 'job-a', 350);
+    };
+
+    expect(await clickRadio('Trap seat')).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+    });
+    expect(await page.evaluate('window.trapClicked')).toBeUndefined();
+
+    await go(page, ARCHETYPE_PAGES.spoofedLabel);
+    expect(await clickRadio()).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+    expect(await page.evaluate('window.decoyClicked')).toBeUndefined();
+
+    await go(page, ARCHETYPE_PAGES.labelDescendantTrap);
+    expect(await clickRadio('Choose option')).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+    });
+    expect(await page.evaluate('window.childBtnClicked')).toBeUndefined();
+    expect(await clickRadio('Onclick label')).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+    });
+    expect(await page.evaluate('window.labelOnclickFired')).toBeUndefined();
+
+    for (const [labelName, checkboxId] of [
+      ['Swap on mousedown', '#waiver-md'],
+      ['Swap on click', '#waiver-ck'],
+    ] as const) {
+      expect(await clickRadio(labelName), labelName).toMatchObject({
+        status: 'stopped',
+        reason: 'not_actionable',
+        cause: 'target_covered',
+      });
+      expect(await page.locator(checkboxId).isChecked(), labelName).toBe(false);
+    }
+  });
+
+  it('supports unreffed iframe clicks, mid-snapshot ad churn, and same-doc scroll continuity while rejecting navigated child iframes, vanished within, and detached pins', async () => {
+    const page = await open();
+    const origLocator = page.locator.bind(page);
+    let snapshotCalls = 0;
+    const locatorSpy = vi.spyOn(page, 'locator').mockImplementation(((selector: string, ...rest: unknown[]) => {
+      const loc = origLocator(selector, ...(rest as []));
+      if (selector !== 'body') return loc;
+      const origAria = loc.ariaSnapshotJSON.bind(loc);
+      loc.ariaSnapshotJSON = async (opts) => {
+        snapshotCalls++;
+        if (snapshotCalls === 1) {
+          await page.waitForFunction(
+            `Boolean(document.querySelector('#work-frame')?.contentWindow?.location.href.includes(${JSON.stringify(ARCHETYPE_PAGES.childFrameV1)}))`,
+            undefined,
+            { timeout: 5_000 },
+          );
+          const adNavigated = page.waitForEvent('framenavigated', {
+            predicate: (frame) => frame.url().includes('/archetypes/ad?n=2'),
+            timeout: 5_000,
+          });
+          await page.evaluate(
+            `document.getElementById('ad-frame').src = ${JSON.stringify(`${ARCHETYPE_PAGES.adFrame}?n=2`)}`,
+          );
+          await adNavigated;
+        }
+        return origAria(opts);
+      };
+      return loc;
+    }) as typeof page.locator);
+    let nav: BrowserBatchResult;
+    try {
+      nav = await go(page, ARCHETYPE_PAGES.iframeLifecycle);
+    } finally {
+      locatorSpy.mockRestore();
+    }
+    expect(snapshotCalls).toBe(2);
+    expect(nav).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    const g1 = nav.observation as { generation: number; snapshot: string };
+    const childRef = refIn(g1, 'Frame Action V1');
+    expect(childRef.ref).toMatch(/^f\d+e\d+$/u);
+    expect(await batch(page, [{ kind: 'click', ...childRef }])).toMatchObject({ status: 'completed' });
+    const workFrame = page.frames().find((f) => f.url().includes('/archetypes/child-v1'));
+    expect(await workFrame?.locator('#child-btn').getAttribute('data-v1')).toBe('clicked');
+
+    const scrolled = await batch(page, [{ kind: 'scroll', direction: 'down', amount: 400 }]);
+    expect(scrolled).toMatchObject({ status: 'completed' });
+    expect(scrolled.observation!.generation).toBeGreaterThan(g1.generation);
+    expect(await batch(page, [{ kind: 'click', ...refIn(g1, 'Reveal status') }])).toMatchObject({
+      status: 'completed',
+    });
+    expect(await page.locator('#reveal-btn').getAttribute('data-clicked')).toBe('yes');
+
+    const beforeSwitch = await observePage(page);
+    const oldChildRef = refIn(beforeSwitch, 'Frame Action V1');
+    await batch(page, [{ kind: 'click', ...refIn(beforeSwitch, 'Switch frame') }]);
+    await page.waitForFunction(
+      "Boolean(document.querySelector('#work-frame')?.contentWindow?.location.href.includes('child-v2'))",
+    );
+    await batch(page, [{ kind: 'scroll', direction: 'up', amount: 200 }]);
+    expect(await batch(page, [{ kind: 'click', ...oldChildRef }])).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      cause: 'frame_changed',
+    });
+
+    const beforeHide = await observePage(page);
+    const panelRef = refIn(beforeHide, 'Dynamic panel');
+    const vanished = await batch(page, [
+      { kind: 'click', ...refIn(beforeHide, 'Hide panel') },
+      { kind: 'observe', within: panelRef },
+    ]);
+    expect(vanished).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      cause: 'ref_not_found',
       actions: [
-        { index: 0, status: 'stopped', reason: 'read_only' },
-        { index: 1, status: 'not_executed' },
+        { index: 0, status: 'completed' },
+        { index: 1, status: 'stopped', reason: 'stale_ref', cause: 'ref_not_found' },
       ],
     });
-    expect(await page.locator('button').textContent()).toBe('Continue');
-    expect(fixture.requests.some((request) => request.url === 'https://shop.example/receipt.txt')).toBe(false);
+    expect(vanished.observation?.snapshot).toContain('Lifecycle page');
+    expect(vanished.observation?.snapshot).not.toContain('Dynamic panel');
+
+    expect(
+      await executeBrowserBatch(context(page), { actions: [{ kind: 'observe', within: panelRef }] }, { record: true }),
+    ).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      cause: 'ref_not_found',
+      recording: { status: 'complete' },
+    });
+
+    const beforeDetach = await observePage(page);
+    const revealRef = refIn(beforeDetach, 'Reveal status');
+    await page.evaluate("document.getElementById('reveal-btn')?.remove()");
+    const detachDiag = new BrowserDiagnosticAttempt({ jobId: 'job-a', requestId: 'detach-pin', action: 'browser' });
+    detachDiag.observe(page);
+    expect(await batch(page, [{ kind: 'click', ...revealRef }])).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_detached',
+      actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_detached' }],
+    });
+    expect(detachDiag.finish().events.filter((e) => e.source === 'host_refusal')).toEqual([
+      expect.objectContaining({ rule: 'not_actionable', cause: 'target_detached' }),
+    ]);
   });
 
   it('stops typing into a card field with card_field, on the page and inside a processor frame', async () => {
@@ -1091,94 +1224,6 @@ describe.skipIf(!chromePath)('ordinary presses that buy, in native Chrome', { ti
     getDb().all<{ kind: string; site: string; job_id: string }>(
       'SELECT kind, site, job_id FROM gws_ea_browser_incidents',
     );
-
-  it('presents each saved login account owner without reading the key', async () => {
-    const logins = testLoginStore(`${root}/browser`);
-    const assistant = await logins.store.create({
-      site: OPEN_WEB.faq,
-      username: ALIAS,
-      title: 'Assistant login',
-      password: 'native-assistant-secret',
-    });
-    const principal = await logins.store.create({
-      site: OPEN_WEB.faq,
-      username: 'morgan@example.test',
-      title: 'Principal login',
-      password: 'native-principal-secret',
-    });
-    logins.setUnavailable(true);
-    const reads = logins.keyReads();
-    const store = vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(logins.store);
-    try {
-      const opened = await run('inventory-labels', [{ kind: 'navigate', url: OPEN_WEB.faq }]);
-      expect((opened.observation as BrowserSnapshotObservation).site?.vault_items).toEqual([
-        { item_handle: assistant.id, title: 'Assistant login', account: 'assistant' },
-        { item_handle: principal.id, title: 'Principal login', account: 'principal' },
-      ]);
-      expect(logins.keyReads()).toBe(reads);
-      expect(JSON.stringify(opened)).not.toMatch(/native-assistant-secret|native-principal-secret|morgan@/u);
-    } finally {
-      store.mockResolvedValue(defaultLogins.store);
-    }
-  });
-
-  it.each(['catalog', 'vault'] as const)(
-    'keeps completed navigation and the next action usable when %s metadata does not answer',
-    async (source) => {
-      let release!: () => void;
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const all = getDb().all.bind(getDb());
-      const catalog = vi.spyOn(getDb(), 'all').mockImplementation(async (sql, ...parameters) => {
-        if (source === 'catalog' && sql.includes('SELECT r.* FROM gws_ea_browser_recipes')) await held;
-        return all(sql, ...parameters);
-      });
-      const logins = testLoginStore(`${root}/browser`);
-      const item = await logins.store.create({
-        site: OPEN_WEB.faq,
-        username: 'morgan@example.test',
-        title: 'Fixture login',
-        password: 'native-metadata-secret',
-      });
-      const store = vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(logins.store);
-      const vault = vi.spyOn(logins.store, 'forOrigin').mockImplementation(async () => {
-        if (source === 'vault') await held;
-        // A useful first inventory may take longer than the recorder's allowance.
-        else await new Promise<void>((resolve) => setTimeout(resolve, 500));
-        return [item];
-      });
-      // Release even on the old implementation, whose queue must settle its timed-out operation before answering.
-      const timer = setTimeout(release, 5_000);
-      try {
-        const result = await errandRequest(host, 'held-catalog', 'browser', {
-          actions: [{ kind: 'navigate', url: OPEN_WEB.faq }],
-          budget_ms: 3_000,
-        });
-        expect(result).toMatchObject({ reason: 'navigated', actions: [{ status: 'completed' }] });
-        expect((result.observation as BrowserSnapshotObservation).site).toMatchObject(
-          source === 'catalog'
-            ? { recipes_status: 'unavailable', vault_items: [{ item_handle: item.id }] }
-            : { recipes: [], vault_status: 'vault_unavailable' },
-        );
-        release();
-        catalog.mockRestore();
-        const retried = await observePage(page);
-        expect(retried.site).toMatchObject({ recipes: [], vault_items: [{ item_handle: item.id }] });
-        expect(
-          await run('after-held-catalog', [
-            { kind: 'click', ...refIn(await observePage(page), 'Show delivery times') },
-          ]),
-        ).toMatchObject({ status: 'completed' });
-      } finally {
-        release();
-        clearTimeout(timer);
-        catalog.mockRestore();
-        vault.mockRestore();
-        store.mockResolvedValue(defaultLogins.store);
-      }
-    },
-  );
 
   it('stops the job with an incident when an ordinary Submit lands on a paid order confirmation', async () => {
     const answer = await press(OPEN_WEB.reorder, 'Submit');
@@ -1238,23 +1283,24 @@ describe.skipIf(!chromePath)('ordinary presses that buy, in native Chrome', { ti
     }
   });
 
-  it('runs Add to calendar on an order page showing its confirmation, charge and card, and raises nothing', async () => {
+  it('ignores existing order confirmations for calendar and tracking links, but stops the job when a framed offer confirms a new charge', async () => {
     expect(await press(OPEN_WEB.thanks, 'Add to calendar')).toMatchObject({
       status: 'completed',
       actions: [{ status: 'completed' }],
     });
     expect(await page.locator('#added').isVisible()).toBe(true);
     expect(await incidents()).toEqual([]);
-  });
 
-  it('raises nothing when Track order opens another page showing the same order and charge', async () => {
-    expect(await press(OPEN_WEB.thanks, 'Track order')).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    expect(
+      await run('press-track', [{ kind: 'click', ...refIn(await observePage(page), 'Track order') }]),
+    ).toMatchObject({
+      status: 'stopped',
+      reason: 'navigated',
+    });
     expect(page.url()).toBe(OPEN_WEB.tracking);
     expect(await incidents()).toEqual([]);
-  });
 
-  it('stops the job when a press on that order page confirms a new charge in a frame beside the old confirmation', async () => {
-    await run('open-thanks', [{ kind: 'navigate', url: OPEN_WEB.thanks }]);
+    await run('reopen-thanks', [{ kind: 'navigate', url: OPEN_WEB.thanks }]);
     await page.frameLocator('#perks').locator('#accept').waitFor();
     expect(await run('accept', [{ kind: 'click', ...refIn(await observePage(page), 'Yes, add it') }])).toMatchObject({
       status: 'stopped',

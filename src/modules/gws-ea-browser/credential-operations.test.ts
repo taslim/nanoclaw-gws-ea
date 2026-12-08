@@ -54,6 +54,8 @@ import {
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
   validateCredentialForm,
+  verificationResult,
+  websiteResult,
 } from './credential-operations.js';
 import { BrowserStore } from './db.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -265,14 +267,6 @@ describe("main's credential authority", () => {
     expect(await ask({ operation: 'signup', site: ORIGIN, username: USERNAME })).toMatchObject({ status: 'recorded' });
   });
 
-  it('records no new authority on a job whose cancellation is waiting for an unresolved change', async () => {
-    await ask({ operation: 'signup', site: ORIGIN, username: USERNAME });
-    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.thread_id);
-    await expect(ask({ operation: 'signup', site: ORIGIN, username: 'juno_eats' })).rejects.toMatchObject({
-      code: 'forbidden',
-    });
-  });
-
   it('records a change on an unedited assistant-created Login, bound to that Login, and repeats safely', async () => {
     const itemId = await assistantLogin();
     const recorded = await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME });
@@ -316,6 +310,12 @@ describe("main's credential authority", () => {
       { operation: 'signup', site: ORIGIN, username: USERNAME, password: 'chosen-by-the-model' },
     ])
       await expect(ask(fields)).rejects.toMatchObject({ code: 'invalid-args' });
+    // A job whose cancellation is waiting for an unresolved change accepts no new authority.
+    await ask({ operation: 'signup', site: ORIGIN, username: USERNAME });
+    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.thread_id);
+    await expect(ask({ operation: 'signup', site: ORIGIN, username: 'juno_eats' })).rejects.toMatchObject({
+      code: 'forbidden',
+    });
   });
 });
 
@@ -421,24 +421,22 @@ describe('the browser credential request', () => {
     const second = await ask({ operation: 'signup', site: ORIGIN, username: 'juno_eats' });
     await attempts.abandon(String(second.authority));
     expect(await run(String(second.authority)).result).toEqual({ status: 'refused', reason: 'no_authority' });
-  });
 
-  it('reports a confirmed change written into the original login, its password gone', async () => {
-    const itemId = await assistantLogin();
-    const recorded = await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME });
-    const id = String(recorded.authority);
+    // A confirmed rotation writes into the original login, drops its pending password, and rejects username fields.
+    const itemId = (await attempts.get(id))!.owned_login_id!;
+    const rotation = String((await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME })).authority);
     for (const fields of [{ username: ref(1) }, { username: ref(1), new_password: ref(2) }])
-      await expect(run(id, fields).result).rejects.toMatchObject({ code: 'invalid-args' });
-    const disclosed = await attempts.disclose(id, { jobId: job.thread_id!, origin: ORIGIN });
+      await expect(run(rotation, fields).result).rejects.toMatchObject({ code: 'invalid-args' });
+    const disclosed = await attempts.disclose(rotation, { jobId: job.thread_id!, origin: ORIGIN });
     if (disclosed.status !== 'disclosed') throw new Error(disclosed.status);
-    await attempts.markAwaitingVerification(id);
-    await attempts.confirm(id, { signal: 'success_text' });
-    const { page, result } = run(id);
-    expect(await result).toEqual({ status: 'password_changed' });
-    expect(page).not.toHaveBeenCalled();
-    expect(await attempts.get(id)).toMatchObject({ phase: 'finalized', owned_login_id: itemId });
+    await attempts.markAwaitingVerification(rotation);
+    await attempts.confirm(rotation, { signal: 'success_text' });
+    const settled = run(rotation);
+    expect(await settled.result).toEqual({ status: 'password_changed' });
+    expect(settled.page).not.toHaveBeenCalled();
+    expect(await attempts.get(rotation)).toMatchObject({ phase: 'finalized', owned_login_id: itemId });
     expect(await fixture.store.secret(itemId, 'password', ORIGIN)).toBe(disclosed.credential.password);
-    expect(fixture.hasPending(id)).toBe(false);
+    expect(fixture.hasPending(rotation)).toBe(false);
   });
 
   it("answers not_watched from verify when the signup's email has no wait, and leaves it for the principal's release", async () => {
@@ -472,23 +470,72 @@ describe('the browser credential request', () => {
       };
     };
 
-    it('stays inconclusive from unknown without host evidence, never deciding from the page alone after a restart', async () => {
+    it('refuses an undisclosed attempt and stays inconclusive from unknown after restart without touching the page', async () => {
       const recorded = await ask({ operation: 'signup', site: ORIGIN, username: USERNAME });
       const id = String(recorded.authority);
+      const undisclosed = reconcile(id);
+      expect(await undisclosed.result).toEqual({ status: 'refused', reason: 'not_disclosed' });
+      expect(undisclosed.page).not.toHaveBeenCalled();
+
       await attempts.disclose(id, { jobId: job.thread_id!, origin: ORIGIN });
       await attempts.markUnknown(id, { signal: 'interrupted' });
       const restarted = new CredentialAttempts({ store: fixture.store });
-      const { page, result } = reconcile(id, restarted);
-      expect(await result).toEqual({ status: 'inconclusive' });
-      expect(page).not.toHaveBeenCalled();
+      const unknown = reconcile(id, restarted);
+      expect(await unknown.result).toEqual({ status: 'inconclusive' });
+      expect(unknown.page).not.toHaveBeenCalled();
       expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
     });
+  });
 
-    it('reports an attempt nothing was disclosed for as having nothing to reconcile', async () => {
-      const recorded = await ask({ operation: 'signup', site: ORIGIN, username: USERNAME });
-      const { page, result } = reconcile(String(recorded.authority));
-      expect(await result).toEqual({ status: 'refused', reason: 'not_disclosed' });
-      expect(page).not.toHaveBeenCalled();
+  describe('website and verification response classification', () => {
+    const state = (lines: readonly string[], passwordForm = false) => ({
+      lines: new Set(lines.map((line) => line.toLowerCase())),
+      passwordForm,
+    });
+
+    it('classifies fresh website outcomes for signup and password changes while ignoring pre-existing page text', () => {
+      const before = state(['password must be at least 12 characters.', 'sign out'], true);
+      // Hints already on the page before submission never decide the outcome.
+      expect(websiteResult('signup', before, state(['password must be at least 12 characters.'], true))).toBe('none');
+      expect(websiteResult('signup', before, state(['sign out'], false))).toBe('none');
+      expect(websiteResult('signup', before, state(['an account with this email already exists.']))).toBe(
+        'account_exists',
+      );
+      expect(websiteResult('signup', before, state(['password is too weak.'], true))).toBe('password_rejected');
+      expect(websiteResult('signup', before, state(['password is too weak.'], false))).toBe('none');
+      expect(websiteResult('signup', before, state(['check your email to verify your account.']))).toBe(
+        'verification_requested',
+      );
+      expect(websiteResult('signup', before, state(['account created']))).toBe('confirmed');
+      expect(websiteResult('signup', state([], true), state(['log out'], false))).toBe('confirmed');
+      expect(websiteResult('signup', state([], true), state(['log out'], true))).toBe('none');
+      expect(websiteResult('signup', before, state(['thanks!']))).toBe('none');
+
+      // Password changes reject wrong current passwords, confirm beside email notices, and never wait on email.
+      expect(websiteResult('rotation', before, state(['current password is incorrect.'], true))).toBe(
+        'current_password_rejected',
+      );
+      expect(websiteResult('rotation', before, state(['weak password'], true))).toBe('password_rejected');
+      expect(websiteResult('rotation', before, state(['we sent you an email to let you know.']))).toBe('none');
+      expect(
+        websiteResult(
+          'rotation',
+          before,
+          state(['your password has been changed.', 'we sent you an email to let you know.']),
+        ),
+      ).toBe('confirmed');
+    });
+
+    it('classifies email verification outcomes and limits signed-in confirmation to the same document', () => {
+      const before = state(['check your email to verify your account.']);
+      expect(verificationResult(before, state(['your email has been verified.']), false)).toBe('verified');
+      expect(verificationResult(before, state(['welcome to shop']), false)).toBe('verified');
+      expect(verificationResult(before, state(['sign out'], false), true)).toBe('verified');
+      expect(verificationResult(before, state(['sign out'], true), true)).toBe('none');
+      expect(verificationResult(before, state(['sign out'], false), false)).toBe('none');
+      expect(
+        verificationResult(state(['your email has been verified.']), state(['your email has been verified.']), true),
+      ).toBe('none');
     });
   });
 });
@@ -612,24 +659,28 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     return { id, itemId };
   }
 
-  it.each(['job', 'job_and_session'] as const)(
-    'releases a surviving attempt through current main after rollback removes its %s without recreating it',
-    async (lost) => {
-      const id = await disclosedSignup('soren_handle');
-      await attempts.markUnknown(id);
-      await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
-      if (lost === 'job_and_session') await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
-      fixture.setUnavailable(true);
-      const reads = fixture.keyReads();
-      expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-      expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
-      await click('approve');
-      expect(await attempts.get(id)).toMatchObject({ phase: 'rejected' });
-      expect(fixture.hasPending(id)).toBe(false);
-      expect(fixture.keyReads()).toBe(reads);
-      expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
-    },
-  );
+  it('releases surviving attempts after rollback removes the job or session without recreating them', async () => {
+    const jobOnly = await disclosedSignup('soren_job');
+    await attempts.markUnknown(jobOnly);
+    const jobAndSession = await disclosedSignup('soren_session');
+    await attempts.markUnknown(jobAndSession);
+    await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
+    fixture.setUnavailable(true);
+    const reads = fixture.keyReads();
+    expect(await release(jobOnly)).toEqual({ status: 'awaiting_principal' });
+    expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+    await click('approve');
+    expect(await attempts.get(jobOnly)).toMatchObject({ phase: 'rejected' });
+    expect(fixture.hasPending(jobOnly)).toBe(false);
+
+    await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
+    expect(await release(jobAndSession)).toEqual({ status: 'awaiting_principal' });
+    await click('approve');
+    expect(await attempts.get(jobAndSession)).toMatchObject({ phase: 'rejected' });
+    expect(fixture.hasPending(jobAndSession)).toBe(false);
+    expect(fixture.keyReads()).toBe(reads);
+    expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+  });
 
   it('asks for release through native delivery while Chrome is unavailable', async () => {
     const id = await disclosedSignup('soren_handle');
@@ -645,7 +696,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await pending()).toHaveLength(1);
   });
 
-  it('waits for an orphan to become releasable before consuming its notice id', async () => {
+  it('waits until an orphan is releasable, restores a lost main notice without reading keys, and releases it', async () => {
     const id = await disclosedSignup('soren_orphan');
     await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
     await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
@@ -653,45 +704,17 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     if (typeof conversation === 'string') throw new Error(conversation);
     const mailbox = new Database(inboundDbPath('main', conversation.session.id));
     try {
+      const noteId = `browser-orphan-credential-${id}`;
       const note = () =>
-        mailbox
-          .prepare<[string], { content: string }>('SELECT content FROM messages_in WHERE id = ?')
-          .all(`browser-orphan-credential-${id}`);
+        mailbox.prepare<[string], { content: string }>('SELECT content FROM messages_in WHERE id = ?').all(noteId);
       await notifyOrphanCredentialAttempts(attempts);
       expect(await attempts.get(id)).toMatchObject({ phase: 'exposed' });
       expect(note()).toEqual([]);
       expect(await release(id)).toEqual({ status: 'not_releasable' });
+      fixture.setUnavailable(true);
+      const reads = fixture.keyReads();
       await recoverCredentialAttempts(attempts);
       expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
-      expect(note()).toHaveLength(1);
-      expect(note()[0].content).toContain(id);
-      expect(note()[0].content).toContain(job.thread_id);
-      await notifyOrphanCredentialAttempts(attempts);
-      expect(note()).toHaveLength(1);
-      expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-      await click('approve');
-      expect(await attempts.get(id)).toMatchObject({ phase: 'rejected' });
-      expect(fixture.hasPending(id)).toBe(false);
-    } finally {
-      mailbox.close();
-    }
-  });
-
-  it('restores an orphan notice lost from the current main mailbox without recreating its errand', async () => {
-    const id = await disclosedSignup('soren_handle');
-    await attempts.markUnknown(id);
-    await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
-    await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
-    fixture.setUnavailable(true);
-    const reads = fixture.keyReads();
-    await notifyOrphanCredentialAttempts(attempts);
-    const conversation = await resolveMainConversation();
-    if (typeof conversation === 'string') throw new Error(conversation);
-    const mailbox = new Database(inboundDbPath('main', conversation.session.id));
-    try {
-      const noteId = `browser-orphan-credential-${id}`;
-      const note = () =>
-        mailbox.prepare<[string], { content: string }>('SELECT content FROM messages_in WHERE id = ?').all(noteId);
       expect(note()).toHaveLength(1);
       expect(note()[0].content).toContain(id);
       expect(note()[0].content).toContain(job.thread_id);
@@ -702,6 +725,10 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       expect(note()).toHaveLength(1);
       expect(fixture.keyReads()).toBe(reads);
       expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+      expect(await release(id)).toEqual({ status: 'awaiting_principal' });
+      await click('approve');
+      expect(await attempts.get(id)).toMatchObject({ phase: 'rejected' });
+      expect(fixture.hasPending(id)).toBe(false);
     } finally {
       mailbox.close();
     }
@@ -831,42 +858,45 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       threadId: null,
     });
 
-  it.each([
-    ['declines', decline],
-    [
-      'lets lapse',
-      async () => {
-        await getDb().run("UPDATE pending_approvals SET expires_at = '2026-01-01T00:00:00.000Z'");
-        await sweepExpiredApprovals();
-      },
-    ],
-  ] as const)(
-    'keeps a signup uncertain when the principal %s its consent card, with a truthful release warning',
-    async (_case, decide) => {
-      const { id, approvalId } = await uncertainAfterConsent();
-      await decide(approvalId);
-      expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
-      expect(await lease()).toEqual({ job_id: job.thread_id });
-      expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-      // Even an old held marker cannot prove that an input callback never submitted.
-      const question = (JSON.parse(cards.at(-1) ?? '{}') as { question?: string }).question ?? '';
-      expect(question).toContain(
-        `I tried to create the account "${USERNAME}" on shop.example, but I can't tell whether the site accepted it.`,
-      );
-      expect(question).toContain('discard the generated password');
-      expect(question).not.toContain('never submitted');
-      await click('approve');
-      expect(await attempts.get(id)).toMatchObject({ phase: 'rejected' });
-      expect(await lease()).toBeUndefined();
-    },
-  );
+  it('keeps a signup uncertain when its consent card is declined, framed, or lapses, and warns truthfully on release', async () => {
+    // 1. Direct decline + job cancel keep unknown + lease until principal release.
+    const direct = await uncertainAfterConsent();
+    await decline(direct.approvalId);
+    const { cancelBrowserJob } = await import('./cancel.js');
+    expect(await cancelBrowserJob(job.thread_id!)).toMatchObject({ status: 'in_progress' });
+    expect(await attempts.get(direct.id)).toMatchObject({ phase: 'unknown' });
+    expect(await lease()).toEqual({ job_id: job.thread_id });
+    expect(await release(direct.id)).toEqual({ status: 'awaiting_principal' });
+    // Even an old held marker cannot prove that an input callback never submitted.
+    const question = (JSON.parse(cards.at(-1) ?? '{}') as { question?: string }).question ?? '';
+    expect(question).toContain(
+      `I tried to create the account "${USERNAME}" on shop.example, but I can't tell whether the site accepted it.`,
+    );
+    expect(question).toContain('discard the generated password');
+    expect(question).not.toContain('never submitted');
+    await click('approve');
+    expect(await attempts.get(direct.id)).toMatchObject({ phase: 'rejected' });
+    expect(await lease()).toBeUndefined();
 
-  it('keeps a framed signup uncertain when the card on its parent site is declined', async () => {
-    // A signup form another site embeds: the stop names the page's site, the attempt its own form's.
-    const { id, approvalId } = await uncertainAfterConsent('parent.example');
-    await decline(approvalId);
-    expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
-    expect(await release(id)).toEqual({ status: 'awaiting_principal' });
+    // Reset cancel flag on the fixture job to verify expiry and parent-site framed consent stops.
+    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 0, cancelled = 0 WHERE id = ?', job.thread_id);
+
+    // 2. Expiry keeps unknown + lease until principal release.
+    const lapsed = await uncertainAfterConsent();
+    await getDb().run("UPDATE pending_approvals SET expires_at = '2026-01-01T00:00:00.000Z'");
+    await sweepExpiredApprovals();
+    expect(await attempts.get(lapsed.id)).toMatchObject({ phase: 'unknown' });
+    expect(await lease()).toEqual({ job_id: job.thread_id });
+    expect(await release(lapsed.id)).toEqual({ status: 'awaiting_principal' });
+    await click('approve');
+    expect(await attempts.get(lapsed.id)).toMatchObject({ phase: 'rejected' });
+    expect(await lease()).toBeUndefined();
+
+    // 3. Framed signup whose consent card names the parent site stays uncertain when declined.
+    const framed = await uncertainAfterConsent('parent.example');
+    await decline(framed.approvalId);
+    expect(await attempts.get(framed.id)).toMatchObject({ phase: 'unknown' });
+    expect(await release(framed.id)).toEqual({ status: 'awaiting_principal' });
   });
 
   it('keeps an exposed signup uncertain across decisions on its own and other consent stops', async () => {
@@ -887,27 +917,6 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     await decline(other.approvalId);
     expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
     expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-  });
-
-  it('does not redisclose a password after a consent grant, and warns that a new attempt may duplicate it', async () => {
-    const { id } = await uncertainAfterConsent();
-    const password = fixture.attemptPassword(id);
-    expect(await attempts.disclose(id, { jobId: job.thread_id!, origin: ORIGIN })).toEqual({
-      status: 'refused',
-      reason: 'not_saved',
-    });
-    expect(fixture.attemptPassword(id)).toBe(password);
-    expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-    const question = (JSON.parse(cards.at(-1) ?? '{}') as { question?: string }).question ?? '';
-    expect(question).toContain('discard the generated password');
-  });
-
-  it('keeps an uncertain signup and its site when its job is cancelled, until an informed release', async () => {
-    const { id } = await uncertainAfterConsent();
-    const { cancelBrowserJob } = await import('./cancel.js');
-    expect(await cancelBrowserJob(job.thread_id!)).toMatchObject({ status: 'in_progress' });
-    expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
-    expect(await lease()).toEqual({ job_id: job.thread_id });
   });
 
   it('finishes an already committed change on approval without reporting a discarded password or holding its site', async () => {
@@ -954,23 +963,33 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(notes().at(-1)).toContain('generated password was discarded');
     // The account is no longer busy: a new errand may sign up for it.
     const next = (await resolveSystemSession('browser', 'system:a2a:main:next-errand')).session;
+    const second = await credentialAuthorityRequest(
+      { thread: next.thread_id, operation: 'signup', site: ORIGIN, username: USERNAME },
+      main,
+      { attempts },
+    );
+    expect(second).toMatchObject({ status: 'recorded' });
+    // A signup whose emailed confirmation code the host already used asks about an unknown outcome, not unconfirmed.
+    const secondId = String(second.authority);
+    await attempts.disclose(secondId, { jobId: next.thread_id!, origin: ORIGIN });
+    await attempts.markAwaitingVerification(secondId);
+    await attempts.markUnknown(secondId, { signal: 'none', activation: 'activated', via: 'code' });
     expect(
       await credentialAuthorityRequest(
-        { thread: next.thread_id, operation: 'signup', site: ORIGIN, username: USERNAME },
+        {
+          action: 'credential_authority',
+          requestId: 'release-2',
+          thread: next.thread_id,
+          operation: 'release',
+          authority: secondId,
+        },
         main,
         { attempts },
       ),
-    ).toMatchObject({ status: 'recorded' });
-  });
-
-  it('tells the principal a signup whose emailed confirmation the host used is unknown, not unconfirmed', async () => {
-    const id = await disclosedSignup();
-    await attempts.markAwaitingVerification(id);
-    await attempts.markUnknown(id, { signal: 'none', activation: 'activated', via: 'code' });
-    expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-    const card = JSON.parse(cards[0]) as { question: string };
-    expect(card.question).toContain("I can't tell whether the site accepted it");
-    expect(card.question).not.toContain('never completed');
+    ).toEqual({ status: 'awaiting_principal' });
+    const secondCard = JSON.parse(cards.at(-1)!) as { question: string };
+    expect(secondCard.question).toContain("I can't tell whether the site accepted it");
+    expect(secondCard.question).not.toContain('never completed');
   });
 });
 
@@ -1015,16 +1034,18 @@ describe("a signup's account email", () => {
     });
   });
 
-  it.each(['Onuj+shop@gmail.com', 'O.n.u.j@gmail.com', 'O.N.U.J+SHOP@GMAIL.COM'])(
-    'accepts the alias spelling %s for signup',
-    async (username) => {
-      await recordWebAlias('onuj@gmail.com');
-      expect(await ask({ operation: 'signup', site: ORIGIN, username })).toMatchObject({
+  it('accepts equivalent alias spellings for signup', async () => {
+    await recordWebAlias('onuj@gmail.com');
+    for (const [index, username] of ['Onuj+shop@gmail.com', 'O.n.u.j@gmail.com', 'O.N.U.J+SHOP@GMAIL.COM'].entries()) {
+      expect(
+        await ask({ operation: 'signup', site: `https://accounts-${index}.shop.example`, username }),
+        username,
+      ).toMatchObject({
         status: 'recorded',
         username,
       });
-    },
-  );
+    }
+  });
 
   it("refuses one under the principal's address in any spelling: the assistant never opens an account in their name", async () => {
     await addPrincipalAddress('morgan@principal.example');

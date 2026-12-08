@@ -30,6 +30,7 @@ import * as cancellation from './cancel.js';
 import * as startup from './start-sweep.js';
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
+import * as proxy from './proxy.js';
 import { JobWindows } from './windows.js';
 import { browserPaths, ensureBrowserPaths } from './paths.js';
 
@@ -239,6 +240,19 @@ describe('Chrome follows browser work', () => {
   it('waits for cancelled profile preparation to settle before releasing its owner', async () => {
     await ownedRuntime();
     const prepare = chrome.prepareChromeProfile;
+    const startProxy = proxy.startPublicBrowserProxy;
+    const events: string[] = [];
+    vi.spyOn(proxy, 'startPublicBrowserProxy').mockImplementationOnce(async () => {
+      const started = await startProxy();
+      const closeProxy = started.close.bind(started);
+      return {
+        ...started,
+        close() {
+          events.push('proxy-close-started');
+          return closeProxy();
+        },
+      };
+    });
     let prepared!: () => void;
     const entered = new Promise<void>((resolve) => {
       prepared = resolve;
@@ -251,27 +265,38 @@ describe('Chrome follows browser work', () => {
       await prepare(paths);
       prepared();
       await pendingWrite;
+      events.push('preparation-finished');
     });
     const connecting = runtime.connection();
     const refused = expect(connecting).rejects.toMatchObject({ code: 'browser_unavailable' });
+    let connectingSettled = false;
+    void connecting.then(
+      () => {
+        connectingSettled = true;
+      },
+      () => {
+        connectingSettled = true;
+      },
+    );
     await entered;
-    const stopping = runtime.shutdown();
-    let timeout: NodeJS.Timeout | undefined;
+    vi.mocked(chrome.retireChromeProfile).mockImplementation(async () => {
+      events.push('retire-started');
+    });
+    let stopped = false;
+    const stopping = runtime.shutdown().then(() => {
+      stopped = true;
+    });
     try {
-      expect(
-        await Promise.race([
-          stopping.then(() => true),
-          new Promise<boolean>((resolve) => {
-            timeout = setTimeout(() => resolve(false), 50);
-          }),
-        ]),
-      ).toBe(false);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(connectingSettled).toBe(false);
+      expect(stopped).toBe(false);
+      expect(events).toEqual([]);
     } finally {
-      if (timeout) clearTimeout(timeout);
       finish();
       await refused;
       await stopping;
     }
+    expect(events).toEqual(['preparation-finished', 'retire-started', 'proxy-close-started']);
     expect(chrome.spawnChrome).not.toHaveBeenCalled();
   });
 
@@ -302,56 +327,103 @@ describe('Chrome follows browser work', () => {
 });
 
 describe('optional host browser lifecycle', () => {
-  it('contains startup and sweep projection failures while durable maintenance continues and admission stays closed', async () => {
-    const db = await initTestDb();
-    vi.spyOn(scheduling, 'repairBrowserWatchChecks').mockResolvedValue();
+  function mockHostStartDeps() {
+    const repair = vi.spyOn(scheduling, 'repairBrowserWatchChecks').mockResolvedValue();
     const recoverMail = vi.spyOn(signInMail, 'recoverBrowserSignInMail').mockResolvedValue();
     const recover = vi.spyOn(startup, 'sweepBrowserStartup').mockResolvedValue();
     const queueStart = vi.spyOn(BrowserQueue.prototype, 'start').mockResolvedValue();
+    const stopQueue = vi.spyOn(BrowserQueue.prototype, 'stop').mockResolvedValue();
     const resume = vi.spyOn(purchases, 'resumeBrowserPurchaseCommits').mockResolvedValue();
-    const reconcile = vi
-      .spyOn(reconciliation, 'reconcileBrowserGroup')
-      .mockRejectedValue(new Error('EACCES: browser template'));
-    vi.spyOn(getBrowserRuntime(), 'reconcile').mockResolvedValue();
-    vi.spyOn(getBrowserRuntime(), 'closeAdmission').mockImplementation(() => undefined);
-    const idle = vi.spyOn(getBrowserRuntime(), 'releaseUnusedPages').mockResolvedValue();
+    const reconcile = vi.spyOn(reconciliation, 'reconcileBrowserGroup').mockResolvedValue();
     const retry = vi.spyOn(BrowserQueue.prototype, 'retryAnswers').mockResolvedValue();
     const sweep = vi.spyOn(cancellation, 'sweepBrowserJobSessions').mockResolvedValue();
     const cleanup = vi.spyOn(signInMail, 'cleanupBrowserSignInMail').mockResolvedValue();
     const expire = vi.spyOn(purchases, 'sweepBrowserPurchaseState').mockResolvedValue();
     const startWatch = vi.spyOn(BrowserWatchScheduler.prototype, 'start').mockImplementation(() => undefined);
     const stopWatch = vi.spyOn(BrowserWatchScheduler.prototype, 'stop').mockResolvedValue();
+    return {
+      repair,
+      recoverMail,
+      recover,
+      queueStart,
+      stopQueue,
+      resume,
+      reconcile,
+      retry,
+      sweep,
+      cleanup,
+      expire,
+      startWatch,
+      stopWatch,
+    };
+  }
+
+  async function pendingAttachFixture() {
+    await ensureBrowserPaths(browserPaths(file));
+    await runtime.reconcile();
+    const child = Object.assign(new EventEmitter(), {
+      pid: 12345,
+      exitCode: null as number | null,
+      signalCode: null,
+    });
+    vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
+    vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
+      child.exitCode = 0;
+      child.emit('exit', 0, null);
+    });
+    let entered!: () => void;
+    const connecting = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let resolveConnection!: (attached: connection.ChromeConnection) => void;
+    vi.spyOn(connection, 'connectChrome').mockImplementation(() => {
+      entered();
+      return new Promise((resolve) => {
+        resolveConnection = resolve;
+      });
+    });
+    const close = vi.fn(async () => undefined);
+    return { child, connecting, resolveConnection: () => resolveConnection, close };
+  }
+
+  it('contains startup and sweep projection failures while durable maintenance continues and admission stays closed', async () => {
+    const db = await initTestDb();
+    const deps = mockHostStartDeps();
+    deps.reconcile.mockRejectedValue(new Error('EACCES: browser template'));
+    vi.spyOn(getBrowserRuntime(), 'reconcile').mockResolvedValue();
+    vi.spyOn(getBrowserRuntime(), 'closeAdmission').mockImplementation(() => undefined);
+    const idle = vi.spyOn(getBrowserRuntime(), 'releaseUnusedPages').mockResolvedValue();
     vi.useFakeTimers();
     try {
       const start = getHostStartCallbacks().at(-1)!;
       await expect(
         start({ db, signal: new AbortController().signal, deliveryAdapter: { deliver: async () => undefined } }),
       ).resolves.toBeUndefined();
-      expect(recoverMail.mock.invocationCallOrder[0]).toBeLessThan(recover.mock.invocationCallOrder[0]!);
-      expect(recover.mock.invocationCallOrder[0]).toBeLessThan(resume.mock.invocationCallOrder[0]!);
-      expect(resume.mock.invocationCallOrder[0]).toBeLessThan(queueStart.mock.invocationCallOrder[0]!);
-      expect(queueStart.mock.invocationCallOrder[0]).toBeLessThan(reconcile.mock.invocationCallOrder[0]!);
+      expect(deps.recoverMail.mock.invocationCallOrder[0]).toBeLessThan(deps.recover.mock.invocationCallOrder[0]!);
+      expect(deps.recover.mock.invocationCallOrder[0]).toBeLessThan(deps.resume.mock.invocationCallOrder[0]!);
+      expect(deps.resume.mock.invocationCallOrder[0]).toBeLessThan(deps.queueStart.mock.invocationCallOrder[0]!);
+      expect(deps.queueStart.mock.invocationCallOrder[0]).toBeLessThan(deps.reconcile.mock.invocationCallOrder[0]!);
       expect(group.browserAdmissionReady()).toBe(false);
       expect(getBrowserRuntime().state().ready).toBe(false);
-      expect(startWatch).not.toHaveBeenCalled();
+      expect(deps.startWatch).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(30_001);
-      expect(retry).toHaveBeenCalled();
-      expect(sweep).toHaveBeenCalled();
-      expect(cleanup).toHaveBeenCalled();
-      expect(expire).toHaveBeenCalled();
-      reconcile.mockResolvedValue();
+      expect(deps.retry).toHaveBeenCalled();
+      expect(deps.sweep).toHaveBeenCalled();
+      expect(deps.cleanup).toHaveBeenCalled();
+      expect(deps.expire).toHaveBeenCalled();
+      deps.reconcile.mockResolvedValue();
       await vi.advanceTimersByTimeAsync(30_000);
       expect(group.browserAdmissionReady()).toBe(true);
-      expect(startWatch).toHaveBeenCalledOnce();
-      const priorExpiry = expire.mock.calls.length;
-      reconcile.mockRejectedValue(new Error('EACCES: active destination projection'));
+      expect(deps.startWatch).toHaveBeenCalledOnce();
+      const priorExpiry = deps.expire.mock.calls.length;
+      deps.reconcile.mockRejectedValue(new Error('EACCES: active destination projection'));
       idle.mockRejectedValue(new Error('EACCES: idle cleanup'));
-      retry.mockRejectedValue(new Error('EACCES: mailbox temporarily unavailable'));
+      deps.retry.mockRejectedValue(new Error('EACCES: mailbox temporarily unavailable'));
       await vi.advanceTimersByTimeAsync(30_000);
       expect(group.browserAdmissionReady()).toBe(false);
-      expect(stopWatch).toHaveBeenCalledOnce();
-      expect(expire.mock.calls.length).toBe(priorExpiry + 1);
-      expect(cleanup.mock.calls.length).toBeGreaterThan(1);
+      expect(deps.stopWatch).toHaveBeenCalledOnce();
+      expect(deps.expire.mock.calls.length).toBe(priorExpiry + 1);
+      expect(deps.cleanup.mock.calls.length).toBeGreaterThan(1);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -362,23 +434,11 @@ describe('optional host browser lifecycle', () => {
 
   it('does not reconcile or admit browser work before failed purchase recovery is retried successfully', async () => {
     const db = await initTestDb();
-    vi.spyOn(scheduling, 'repairBrowserWatchChecks').mockResolvedValue();
-    vi.spyOn(signInMail, 'recoverBrowserSignInMail').mockResolvedValue();
-    vi.spyOn(startup, 'sweepBrowserStartup')
-      .mockRejectedValueOnce(new Error('EIO: purchase recovery'))
-      .mockResolvedValue();
-    const startQueue = vi.spyOn(BrowserQueue.prototype, 'start').mockResolvedValue();
-    const resume = vi.spyOn(purchases, 'resumeBrowserPurchaseCommits').mockResolvedValue();
-    const reconcile = vi.spyOn(reconciliation, 'reconcileBrowserGroup').mockResolvedValue();
+    const deps = mockHostStartDeps();
+    deps.recover.mockRejectedValueOnce(new Error('EIO: purchase recovery')).mockResolvedValue();
     vi.spyOn(getBrowserRuntime(), 'reconcile').mockResolvedValue();
     vi.spyOn(getBrowserRuntime(), 'closeAdmission').mockImplementation(() => undefined);
     vi.spyOn(getBrowserRuntime(), 'releaseUnusedPages').mockResolvedValue();
-    vi.spyOn(BrowserQueue.prototype, 'retryAnswers').mockResolvedValue();
-    vi.spyOn(cancellation, 'sweepBrowserJobSessions').mockResolvedValue();
-    vi.spyOn(signInMail, 'cleanupBrowserSignInMail').mockResolvedValue();
-    vi.spyOn(purchases, 'sweepBrowserPurchaseState').mockResolvedValue();
-    vi.spyOn(BrowserWatchScheduler.prototype, 'start').mockImplementation(() => undefined);
-    vi.spyOn(BrowserWatchScheduler.prototype, 'stop').mockResolvedValue();
     const controller = new AbortController();
     vi.useFakeTimers();
     try {
@@ -390,12 +450,12 @@ describe('optional host browser lifecycle', () => {
         }),
       ).resolves.toBeUndefined();
       expect(group.browserAdmissionReady()).toBe(false);
-      expect(startQueue).not.toHaveBeenCalled();
-      expect(resume).not.toHaveBeenCalled();
-      expect(reconcile).not.toHaveBeenCalled();
+      expect(deps.queueStart).not.toHaveBeenCalled();
+      expect(deps.resume).not.toHaveBeenCalled();
+      expect(deps.reconcile).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(30_001);
-      expect(resume).toHaveBeenCalledOnce();
-      expect(reconcile).toHaveBeenCalledOnce();
+      expect(deps.resume).toHaveBeenCalledOnce();
+      expect(deps.reconcile).toHaveBeenCalledOnce();
       expect(group.browserAdmissionReady()).toBe(true);
     } finally {
       controller.abort();
@@ -410,28 +470,16 @@ describe('optional host browser lifecycle', () => {
     'keeps recovered browser work available when optional watch %s fails',
     async (failure) => {
       const db = await initTestDb();
-      const repair = vi.spyOn(scheduling, 'repairBrowserWatchChecks');
-      if (failure === 'repair') repair.mockRejectedValueOnce(new Error('Watch repair unavailable'));
-      repair.mockResolvedValue();
-      vi.spyOn(signInMail, 'recoverBrowserSignInMail').mockResolvedValue();
-      const recovery = vi.spyOn(startup, 'sweepBrowserStartup').mockResolvedValue();
-      const startQueue = vi.spyOn(BrowserQueue.prototype, 'start').mockResolvedValue();
-      vi.spyOn(purchases, 'resumeBrowserPurchaseCommits').mockResolvedValue();
-      vi.spyOn(reconciliation, 'reconcileBrowserGroup').mockResolvedValue();
+      const deps = mockHostStartDeps();
+      if (failure === 'repair') deps.repair.mockRejectedValueOnce(new Error('Watch repair unavailable'));
       vi.spyOn(getBrowserRuntime(), 'reconcile').mockResolvedValue();
       vi.spyOn(getBrowserRuntime(), 'closeAdmission').mockImplementation(() => undefined);
       vi.spyOn(getBrowserRuntime(), 'releaseUnusedPages').mockResolvedValue();
-      const retry = vi.spyOn(BrowserQueue.prototype, 'retryAnswers').mockResolvedValue();
-      vi.spyOn(cancellation, 'sweepBrowserJobSessions').mockResolvedValue();
-      vi.spyOn(signInMail, 'cleanupBrowserSignInMail').mockResolvedValue();
-      vi.spyOn(purchases, 'sweepBrowserPurchaseState').mockResolvedValue();
-      const schedule = vi
-        .spyOn(BrowserWatchScheduler.prototype, 'start')
-        .mockImplementationOnce(() => {
-          if (failure === 'start') throw new Error('Watch scheduling unavailable');
-        })
-        .mockImplementation(() => undefined);
-      const stop = vi.spyOn(BrowserWatchScheduler.prototype, 'stop').mockResolvedValue();
+      if (failure === 'start') {
+        deps.startWatch.mockImplementationOnce(() => {
+          throw new Error('Watch scheduling unavailable');
+        });
+      }
       const controller = new AbortController();
       vi.useFakeTimers();
       try {
@@ -443,15 +491,15 @@ describe('optional host browser lifecycle', () => {
           }),
         ).resolves.toBeUndefined();
         expect(group.browserAdmissionReady()).toBe(true);
-        expect(recovery).toHaveBeenCalledOnce();
-        expect(startQueue).toHaveBeenCalledOnce();
-        expect(repair).toHaveBeenCalledOnce();
-        expect(stop).toHaveBeenCalledTimes(failure === 'repair' ? 0 : 1);
-        expect(retry).toHaveBeenCalledOnce();
+        expect(deps.recover).toHaveBeenCalledOnce();
+        expect(deps.queueStart).toHaveBeenCalledOnce();
+        expect(deps.repair).toHaveBeenCalledOnce();
+        expect(deps.stopWatch).toHaveBeenCalledTimes(failure === 'repair' ? 0 : 1);
+        expect(deps.retry).toHaveBeenCalledOnce();
         await vi.advanceTimersByTimeAsync(30_001);
-        expect(repair).toHaveBeenCalledTimes(2);
-        expect(schedule).toHaveBeenCalledTimes(failure === 'repair' ? 1 : 2);
-        expect(recovery).toHaveBeenCalledOnce();
+        expect(deps.repair).toHaveBeenCalledTimes(2);
+        expect(deps.startWatch).toHaveBeenCalledTimes(failure === 'repair' ? 1 : 2);
+        expect(deps.recover).toHaveBeenCalledOnce();
         expect(group.browserAdmissionReady()).toBe(true);
       } finally {
         controller.abort();
@@ -635,9 +683,23 @@ describe('optional host browser lifecycle', () => {
     30_000,
   );
   it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'preserves persistent sign-in cookies when Chrome stops and launches on demand again',
+    'starts under the service PATH, isolates job pages, and preserves persistent sign-in cookies across restart',
     async () => {
+      vi.stubEnv('PATH', '/usr/local/bin:/usr/bin:/bin');
       await ensureBrowserPaths(browserPaths(file));
+      const [firstPage, secondPage] = await Promise.all([runtime.pageForJob('first'), runtime.pageForJob('second')]);
+      expect(firstPage).not.toBe(secondPage);
+      expect(firstPage.viewportSize()).toBeNull();
+      expect(secondPage.viewportSize()).toBeNull();
+      const state = runtime.state();
+      expect(state.chrome).toMatchObject({ state: 'running', debuggerPort: expect.any(Number) });
+      if (state.chrome.state !== 'running') throw new Error('Expected an admitted Chrome');
+      expect(state.chrome.debuggerPort).toBeGreaterThan(0);
+      await runtime.closeJob('first');
+      expect(firstPage.isClosed()).toBe(true);
+      expect(await secondPage.evaluate('21 * 2')).toBe(42);
+      expect(await runtime.pageForJob('second')).toBe(secondPage);
+
       const first = await runtime.connection();
       await first.context.addCookies([
         {
@@ -661,78 +723,27 @@ describe('optional host browser lifecycle', () => {
     },
     30_000,
   );
-  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'starts under the service PATH and keeps the other native job page usable when one job closes',
-    async () => {
-      vi.stubEnv('PATH', '/usr/local/bin:/usr/bin:/bin');
-      await ensureBrowserPaths(browserPaths(file));
-
-      const [first, second] = await Promise.all([runtime.pageForJob('first'), runtime.pageForJob('second')]);
-      expect(first).not.toBe(second);
-      expect(first.viewportSize()).toBeNull();
-      expect(second.viewportSize()).toBeNull();
-      const state = runtime.state();
-      expect(state.chrome).toMatchObject({ state: 'running', debuggerPort: expect.any(Number) });
-      if (state.chrome.state !== 'running') throw new Error('Expected an admitted Chrome');
-      expect(state.chrome.debuggerPort).toBeGreaterThan(0);
-      await runtime.closeJob('first');
-      expect(first.isClosed()).toBe(true);
-      expect(await second.evaluate('21 * 2')).toBe(42);
-      expect(await runtime.pageForJob('second')).toBe(second);
-    },
-    30_000,
-  );
-  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'stops the owned Chrome after its connection loses target setup',
-    async () => {
-      await ensureBrowserPaths(browserPaths(file));
-
-      const connect = connection.connectChrome;
-      const spawn = vi.spyOn(chrome, 'spawnChrome');
-      vi.spyOn(connection, 'connectChrome').mockImplementationOnce(async (child, paths) => {
-        const attached = await connect(child, paths);
-        vi.spyOn(attached.context, 'newCDPSession').mockRejectedValueOnce(new Error('Target lost during setup'));
-        return attached;
-      });
-      try {
-        await expect(runtime.connection()).rejects.toMatchObject({ code: 'browser_unavailable' });
-        const spawned = spawn.mock.results[0];
-        if (spawned?.type !== 'return') throw new Error('Expected an owned Chrome process');
-        const { child } = await spawned.value;
-        expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
-        expect(runtime.state().chrome).toEqual({ state: 'unavailable' });
-        const state = runtime.state();
-        await runtime.shutdown();
-        if (state.proxy.state === 'listening') expect(await listening(state.proxy.port)).toBe(false);
-      } finally {
-        vi.restoreAllMocks();
-      }
-    },
-    30_000,
-  );
+  it('stops the owned Chrome after its connection loses target setup', async () => {
+    const { spawn, close } = await ownedRuntime();
+    vi.mocked(chrome.stopChrome).mockImplementation(async (child) => {
+      (child as { exitCode: number | null }).exitCode = 0;
+    });
+    vi.mocked(connection.createBackgroundPage).mockRejectedValueOnce(new Error('Target lost during setup'));
+    await expect(runtime.connection()).rejects.toMatchObject({ code: 'browser_unavailable' });
+    const spawned = spawn.mock.results[0];
+    if (spawned?.type !== 'return') throw new Error('Expected an owned Chrome process');
+    const { child } = await spawned.value;
+    expect(chrome.stopChrome).toHaveBeenCalledWith(child);
+    expect(close).toHaveBeenCalled();
+    expect(child.exitCode).toBe(0);
+    expect(runtime.state().chrome).toEqual({ state: 'unavailable' });
+    const state = runtime.state();
+    await runtime.shutdown();
+    if (state.proxy.state === 'listening') expect(await listening(state.proxy.port)).toBe(false);
+  });
   it('bounds a stalled attach and disposes a late success without publishing it', async () => {
-    await ensureBrowserPaths(browserPaths(file));
-
-    await runtime.reconcile();
-    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null });
-    vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
-    vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
-      child.exitCode = 0;
-      child.emit('exit', 0, null);
-    });
-    let entered!: () => void;
-    const connecting = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    let resolveConnection!: (attached: connection.ChromeConnection) => void;
-    vi.spyOn(connection, 'connectChrome').mockImplementation(() => {
-      entered();
-      return new Promise((resolve) => {
-        resolveConnection = resolve;
-      });
-    });
+    const { child, connecting, resolveConnection, close } = await pendingAttachFixture();
     const policy = vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
-    const close = vi.fn(async () => undefined);
     const attached = { child, close } as unknown as connection.ChromeConnection;
     vi.useFakeTimers();
     const pending = runtime.connection();
@@ -743,7 +754,7 @@ describe('optional host browser lifecycle', () => {
       await rejected;
       expect(child.exitCode).toBe(0);
       expect(runtime.state().chrome).toEqual({ state: 'unavailable' });
-      resolveConnection(attached);
+      resolveConnection()(attached);
       await vi.advanceTimersByTimeAsync(0);
       expect(close).toHaveBeenCalledOnce();
       expect(policy).not.toHaveBeenCalled();
@@ -757,31 +768,7 @@ describe('optional host browser lifecycle', () => {
   it.each(['shutdown', 'chrome-removed'] as const)(
     'cancels pending setup on %s and closes a later attach',
     async (action) => {
-      await ensureBrowserPaths(browserPaths(file));
-
-      await runtime.reconcile();
-      const child = Object.assign(new EventEmitter(), {
-        pid: 12345,
-        exitCode: null as number | null,
-        signalCode: null,
-      });
-      vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
-      vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
-        child.exitCode = 0;
-        child.emit('exit', 0, null);
-      });
-      let entered!: () => void;
-      const connecting = new Promise<void>((resolve) => {
-        entered = resolve;
-      });
-      let resolveConnection!: (attached: connection.ChromeConnection) => void;
-      vi.spyOn(connection, 'connectChrome').mockImplementation(() => {
-        entered();
-        return new Promise((resolve) => {
-          resolveConnection = resolve;
-        });
-      });
-      const close = vi.fn(async () => undefined);
+      const { child, connecting, resolveConnection, close } = await pendingAttachFixture();
       const pending = runtime.connection();
       const rejected = expect(pending).rejects.toMatchObject({ code: 'browser_unavailable' });
       try {
@@ -795,7 +782,7 @@ describe('optional host browser lifecycle', () => {
         await rejected;
         expect(child.exitCode).toBe(0);
         expect(runtime.state()).toMatchObject({ ready: false, proxy: { state: 'stopped' }, windows: 0 });
-        resolveConnection({ child, close } as unknown as connection.ChromeConnection);
+        resolveConnection()({ child, close } as unknown as connection.ChromeConnection);
         await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
         expect(runtime.state().chrome.state).not.toBe('running');
       } finally {
@@ -805,18 +792,10 @@ describe('optional host browser lifecycle', () => {
   );
 
   it('keeps the single startup deadline through background browser admission and retires before client disposal', async () => {
-    await ensureBrowserPaths(browserPaths(file));
-
-    await runtime.reconcile();
-    const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null as number | null, signalCode: null });
-    vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
-    vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
-      child.exitCode = 0;
-      child.emit('exit', 0, null);
-    });
+    const { child } = await pendingAttachFixture();
     const close = vi.fn(() => new Promise<never>(() => undefined));
     const browser = { isConnected: () => true } as Browser;
-    vi.spyOn(connection, 'connectChrome').mockResolvedValue({
+    vi.mocked(connection.connectChrome).mockResolvedValue({
       child,
       browser,
       close,
@@ -853,69 +832,74 @@ describe('optional host browser lifecycle', () => {
       vi.restoreAllMocks();
     }
   });
-  it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-    'closes the owned Chrome and proxy when optional scheduler shutdown fails',
-    async () => {
-      const db = await initTestDb();
-      vi.spyOn(scheduling, 'repairBrowserWatchChecks').mockResolvedValue();
-      await ensureBrowserPaths(browserPaths(file));
-
-      vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
-      const inspectAvailability = availability.browserAvailability;
-      vi.spyOn(availability, 'browserAvailability').mockImplementation((root) =>
-        inspectAvailability(root, process.env.GWS_EA_BROWSER_TEST_CHROME),
-      );
-      vi.spyOn(signInMail, 'recoverBrowserSignInMail').mockResolvedValue();
-      vi.spyOn(signInMail, 'cleanupBrowserSignInMail').mockResolvedValue();
-      vi.spyOn(startup, 'sweepBrowserStartup').mockResolvedValue();
-      vi.spyOn(BrowserQueue.prototype, 'start').mockResolvedValue();
-      const stopQueue = vi.spyOn(BrowserQueue.prototype, 'stop').mockResolvedValue();
-      vi.spyOn(BrowserQueue.prototype, 'retryAnswers').mockResolvedValue();
-      vi.spyOn(purchases, 'resumeBrowserPurchaseCommits').mockResolvedValue();
-      vi.spyOn(purchases, 'sweepBrowserPurchaseState').mockResolvedValue();
-      vi.spyOn(cancellation, 'sweepBrowserJobSessions').mockResolvedValue();
-      vi.spyOn(reconciliation, 'reconcileBrowserGroup').mockResolvedValue();
-      vi.spyOn(BrowserWatchScheduler.prototype, 'start').mockImplementation(() => undefined);
-      vi.spyOn(BrowserWatchScheduler.prototype, 'stop').mockRejectedValue(new Error('Scheduler cleanup failed'));
-      const owned = getBrowserRuntime();
-      try {
-        await getHostStartCallbacks().at(-1)!({
-          db,
-          signal: new AbortController().signal,
-          deliveryAdapter: { deliver: async () => undefined },
-        });
-        const attached = await owned.connection();
-        const state = owned.state();
-        if (state.proxy.state !== 'listening') throw new Error('Expected an owned proxy');
-        expect(await listening(state.proxy.port)).toBe(true);
-        const disconnected = new Promise<void>((resolve) => attached.browser.once('disconnected', () => resolve()));
-        stopQueue.mockImplementation(() => disconnected);
-        const stopping = getHostShutdownCallbacks().at(-1)!();
-        let timeout: NodeJS.Timeout | undefined;
-        try {
-          await expect(
-            Promise.race([
-              stopping,
-              new Promise<never>((_resolve, reject) => {
-                timeout = setTimeout(() => reject(new Error('Queue drain blocked Chrome retirement')), 8_000);
-              }),
-            ]),
-          ).rejects.toThrow('Scheduler cleanup failed');
-        } finally {
-          if (timeout) clearTimeout(timeout);
-          await owned.shutdown();
-          await Promise.resolve(stopping).catch(() => undefined);
-        }
-        expect(attached.browser.isConnected()).toBe(false);
-        expect(attached.child.exitCode !== null || attached.child.signalCode !== null).toBe(true);
-        expect(await listening(state.proxy.port)).toBe(false);
-        expect(stopQueue).toHaveBeenCalledOnce();
-      } finally {
-        await owned.shutdown();
-        vi.restoreAllMocks();
-        await closeDb();
-      }
-    },
-    30_000,
-  );
+  it('closes the owned Chrome and proxy when optional scheduler shutdown fails', async () => {
+    const db = await initTestDb();
+    const deps = mockHostStartDeps();
+    await ensureBrowserPaths(browserPaths(file));
+    vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
+    const inspectAvailability = availability.browserAvailability;
+    vi.spyOn(availability, 'browserAvailability').mockImplementation((rootDir) =>
+      inspectAvailability(rootDir, process.execPath),
+    );
+    const events = new EventEmitter();
+    const child = Object.assign(new EventEmitter(), {
+      pid: 34567,
+      exitCode: null as number | null,
+      signalCode: null,
+    });
+    let connected = true;
+    const close = vi.fn(async () => {
+      connected = false;
+      child.exitCode = 0;
+      events.emit('disconnected');
+    });
+    const fakeAttached = {
+      child,
+      debuggerPort: 45679,
+      browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+      close,
+    } as unknown as connection.ChromeConnection;
+    vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
+      child.exitCode = 0;
+    });
+    vi.spyOn(connection, 'connectChrome').mockResolvedValue(fakeAttached);
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+    deps.stopWatch.mockRejectedValue(new Error('Scheduler cleanup failed'));
+    const owned = getBrowserRuntime();
+    try {
+      await getHostStartCallbacks().at(-1)!({
+        db,
+        signal: new AbortController().signal,
+        deliveryAdapter: { deliver: async () => undefined },
+      });
+      const attached = await owned.connection();
+      const state = owned.state();
+      if (state.proxy.state !== 'listening') throw new Error('Expected an owned proxy');
+      expect(await listening(state.proxy.port)).toBe(true);
+      const disconnected = new Promise<void>((resolve) => attached.browser.once('disconnected', () => resolve()));
+      deps.stopQueue.mockImplementation(() => disconnected);
+      await expect(getHostShutdownCallbacks().at(-1)!()).rejects.toThrow('Scheduler cleanup failed');
+      expect(attached.browser.isConnected()).toBe(false);
+      expect(attached.child.exitCode).toBe(0);
+      expect(await listening(state.proxy.port)).toBe(false);
+      expect(deps.stopQueue).toHaveBeenCalledOnce();
+    } finally {
+      await owned.shutdown();
+      vi.restoreAllMocks();
+      await closeDb();
+    }
+  });
 });

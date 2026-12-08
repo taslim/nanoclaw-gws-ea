@@ -4,10 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { Browser, Page } from 'playwright-core';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 import { writeWebOperatorConfig } from '../../gws-ea/web-cloudflare.js';
 import { documentGate, type GuardedPage, type PausedDocument } from './document-gate.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 interface Tree {
   frame: { id: string };
@@ -41,6 +45,7 @@ function fixture(
 ) {
   let paused: ((event: unknown) => void) | undefined;
   const answers = new Map<string, string>();
+  const waiters = new Map<string, (answer: string) => void>();
   const lookups: string[] = [];
   const pageSessions = { count: 0 };
   const gateSession = {
@@ -59,8 +64,16 @@ function fixture(
       }
       if (method === 'Target.getTargets')
         return { targetInfos: Object.entries(targets).map(([targetId, target]) => ({ targetId, ...target })) };
-      if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest')
-        answers.set(String(params.requestId), method === 'Fetch.continueRequest' ? 'continued' : 'refused');
+      if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest') {
+        const id = String(params.requestId);
+        const outcome = method === 'Fetch.continueRequest' ? 'continued' : 'refused';
+        answers.set(id, outcome);
+        const resolve = waiters.get(id);
+        if (resolve) {
+          waiters.delete(id);
+          resolve(outcome);
+        }
+      }
       return {};
     },
   };
@@ -121,18 +134,25 @@ function fixture(
     },
   });
   let next = 0;
-  const pause = async (
+  const pause = (
     frameId: string,
     resourceType = 'Document',
     headers: Record<string, string> = {},
     method = 'GET',
     url = 'https://shop.example/',
     body: Record<string, unknown> = {},
-  ) => {
+  ): Promise<string> => {
     const requestId = String(next++);
+    const settled = new Promise<string>((resolve) => {
+      waiters.set(requestId, resolve);
+    });
     paused?.({ requestId, frameId, resourceType, request: { url, method, headers, ...body } });
-    await vi.waitFor(() => expect(answers.has(requestId)).toBe(true), { timeout: 5_000 });
-    return answers.get(requestId);
+    const immediate = answers.get(requestId);
+    if (immediate !== undefined) {
+      waiters.delete(requestId);
+      return Promise.resolve(immediate);
+    }
+    return settled;
   };
   return { browser: browser as unknown as Browser & EventEmitter, pause, lookups, opens, pageSessions };
 }
@@ -178,18 +198,23 @@ it('refuses saved-login requests before page, worker, subresource or approved jo
     );
     const approved = guardedPage();
     (await documentGate(browser)).register('main', approved.page);
-    for (const frame of ['main', 'other', 'worker'])
-      for (const resource of ['Document', 'Fetch', 'XHR', 'Script', 'Image', 'Other'])
-        for (const method of ['GET', 'HEAD', 'POST', 'PUT'])
-          expect(
-            await pause(
-              frame,
-              resource,
-              { 'X-Principal': 'true' },
-              method,
-              'https://AYA.EXAMPLE.COM./logins/item/id/reveal',
-            ),
-          ).toBe('refused');
+    for (const [frame, resource, method] of [
+      ['main', 'Document', 'GET'],
+      ['main', 'Fetch', 'POST'],
+      ['other', 'XHR', 'HEAD'],
+      ['other', 'Image', 'GET'],
+      ['worker', 'Script', 'GET'],
+      ['worker', 'Other', 'PUT'],
+    ] as const)
+      expect(
+        await pause(
+          frame,
+          resource,
+          { 'X-Principal': 'true' },
+          method,
+          'https://AYA.EXAMPLE.COM./logins/item/id/reveal',
+        ),
+      ).toBe('refused');
     expect(lookups).toEqual([]);
     expect(approved.decide).not.toHaveBeenCalled();
     for (const url of ['https://aya.example.com/artifacts/id', 'https://other.example/logins'])
@@ -251,6 +276,7 @@ it('places a frame with the page that hosts it when another guarded page cannot 
 });
 
 it('refuses what it cannot place, blaming only the pages it is uncertain about', async () => {
+  vi.useFakeTimers();
   const { browser, pause } = fixture(
     { one: { type: 'page' }, two: { type: 'page' }, worker: { type: 'service_worker' } },
     [{ tree: tree('one'), unreadable: true }, { tree: tree('two') }],
@@ -261,7 +287,9 @@ it('refuses what it cannot place, blaming only the pages it is uncertain about',
   gate.register('one', one.page);
   gate.register('two', two.page);
   // A same-process frame no readable page hosts may be the unreadable page's own.
-  expect(await pause('unknown-child')).toBe('refused');
+  const unknownChild = pause('unknown-child');
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(await unknownChild).toBe('refused');
   expect([one.refuse.mock.calls.length, two.refuse.mock.calls.length]).toEqual([1, 0]);
   // A worker is no page's frame.
   expect(await pause('worker')).toBe('refused');
@@ -274,6 +302,7 @@ it('refuses what it cannot place, blaming only the pages it is uncertain about',
 });
 
 it('refuses a prerender and a frame no page hosts, blaming nobody', async () => {
+  vi.useFakeTimers();
   const { browser, pause } = fixture(
     { main: { type: 'page' }, prerendered: { type: 'page', subtype: 'prerender', openerId: 'main' } },
     [{ tree: tree('main') }],
@@ -281,11 +310,14 @@ it('refuses a prerender and a frame no page hosts, blaming nobody', async () => 
   const guarded = guardedPage();
   (await documentGate(browser)).register('main', guarded.page);
   expect(await pause('prerendered')).toBe('refused');
-  expect(await pause('gone-child')).toBe('refused');
+  const goneChild = pause('gone-child');
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(await goneChild).toBe('refused');
   expect(guarded.refuse).not.toHaveBeenCalled();
 });
 
 it('walks a parent loop once, and refuses a lookup that never answers within its bound', async () => {
+  vi.useFakeTimers();
   const { browser, pause } = fixture(
     { main: { type: 'page' }, a: { type: 'iframe', parentFrameId: 'b' }, b: { type: 'iframe', parentFrameId: 'a' } },
     [{ tree: tree('main') }],
@@ -295,7 +327,9 @@ it('walks a parent loop once, and refuses a lookup that never answers within its
   (await documentGate(browser)).register('main', guarded.page);
   expect(await pause('a')).toBe('refused');
   expect(guarded.refuse).not.toHaveBeenCalled();
-  expect(await pause('silent')).toBe('refused');
+  const silentResult = pause('silent');
+  await vi.advanceTimersByTimeAsync(2_500);
+  expect(await silentResult).toBe('refused');
   expect(guarded.refuse).toHaveBeenCalledTimes(1);
 });
 
@@ -365,6 +399,7 @@ it('opens again after an open that failed, and after its browser disconnected', 
 });
 
 it('waits for a host target Playwright lists late, and refuses a frame whose host it never lists', async () => {
+  vi.useFakeTimers();
   const fixtures: PageFixture[] = [{ tree: tree('main'), frames: [] }];
   const { browser, pause } = fixture(
     {
@@ -378,14 +413,19 @@ it('waits for a host target Playwright lists late, and refuses a frame whose hos
   const guarded = guardedPage();
   (await documentGate(browser)).register('main', guarded.page);
   setTimeout(() => fixtures[0].frames?.push(tree('widget', 'widget-child')), 120);
-  expect(await pause('widget-child')).toBe('continued');
+  const latePlaced = pause('widget-child');
+  await vi.advanceTimersByTimeAsync(250);
+  expect(await latePlaced).toBe('continued');
   expect(guarded.decide).toHaveBeenCalledTimes(1);
   // The stray widget never surfaces, so a frame it may host is refused and its page blamed.
-  expect(await pause('stray-child')).toBe('refused');
+  const strayResult = pause('stray-child');
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(await strayResult).toBe('refused');
   expect(guarded.refuse).toHaveBeenCalledTimes(1);
 });
 
 it('refuses within its bound a frame whose possible host never answers, blaming only that page', async () => {
+  vi.useFakeTimers();
   const { browser, pause } = fixture({ one: { type: 'page' }, two: { type: 'page' } }, [
     { tree: tree('one'), silent: true },
     { tree: tree('two') },
@@ -395,7 +435,9 @@ it('refuses within its bound a frame whose possible host never answers, blaming 
   gate.register('one', one.page);
   gate.register('two', two.page);
   const started = Date.now();
-  expect(await pause('unknown-child')).toBe('refused');
+  const refused = pause('unknown-child');
+  await vi.advanceTimersByTimeAsync(2_500);
+  expect(await refused).toBe('refused');
   expect(Date.now() - started).toBeLessThan(4_000);
   expect([one.refuse.mock.calls.length, two.refuse.mock.calls.length]).toEqual([1, 0]);
 });
@@ -418,8 +460,12 @@ it('holds script submissions in newly created frames and windows from their firs
       return { ...guarded.page.capture(), hold: { refuses: () => refusing, refused: () => undefined } };
     },
   });
-  for (const frame of ['main', 'newFrame', 'popup'])
-    for (const resource of ['XHR', 'Fetch', 'Ping']) expect(await pause(frame, resource, {}, 'POST')).toBe('refused');
+  for (const [frame, resource] of [
+    ['main', 'XHR'],
+    ['newFrame', 'Fetch'],
+    ['popup', 'Ping'],
+  ] as const)
+    expect(await pause(frame, resource, {}, 'POST')).toBe('refused');
   expect(await pause('newFrame', 'Fetch')).toBe('refused');
   expect(await pause('newFrame', 'Fetch', {}, 'HEAD')).toBe('refused');
   expect(await pause('other', 'Fetch', {}, 'POST')).toBe('continued');

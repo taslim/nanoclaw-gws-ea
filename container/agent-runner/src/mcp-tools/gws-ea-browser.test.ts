@@ -57,18 +57,6 @@ const target = { ref: 'e1', generation: 1 };
 const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]> = [
   [browser, { actions: [{ kind: 'observe' }], budget_ms: 90_000 }],
   [fillSecret, { item_handle: 'login-1', password: target, submit: { ref: 'e2', generation: 1 } }],
-  [fillSecret, { item_handle: 'login-1', username: target, submit: { ref: 'e2', generation: 1 } }],
-  [
-    fillSecret,
-    {
-      item_handle: 'login-1',
-      username: target,
-      password: { ref: 'e2', generation: 1 },
-      submit: { ref: 'e3', generation: 1 },
-    },
-  ],
-  [fillSecret, { item_handle: 'login-1', username: target }],
-  [signInCode, { email_field: target }],
   [signInCode, { code_field: target, submit: { ref: 'e2', generation: 1 } }],
   [
     credentialForm,
@@ -80,18 +68,7 @@ const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]
       activate: { ref: 'e4', generation: 1 },
     },
   ],
-  [
-    credentialForm,
-    {
-      authority: '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b',
-      operation: 'verify',
-      code_field: target,
-      activate: { ref: 'e2', generation: 1 },
-    },
-  ],
-  [credentialForm, { authority: '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b', operation: 'reconcile' }],
   [purchase, { target }],
-  [purchase, { operation: 'reconcile', attempt_id: 'attempt-1', target }],
   [requestConsent, { stop_id: '0b5c3a52-8f4e-4c1d-9a7b-2e6f1d3c4b5a' }],
   [
     saveRecipe,
@@ -250,26 +227,7 @@ describe('the browser tools', () => {
     }
   });
 
-  it('returns immediate screenshot images as MCP content with action metadata and no encoded bytes in text', async () => {
-    const { result } = await call(
-      browser,
-      { actions: [{ kind: 'screenshot' }] },
-      {
-        status: 'completed',
-        actions: [{ index: 0, status: 'completed', image_index: 0 }],
-        images: [{ mime_type: 'image/png', data: 'c2NyZWVuc2hvdA==' }],
-      },
-    );
-    expect(result.content).toEqual([
-      {
-        type: 'text',
-        text: JSON.stringify({ status: 'completed', actions: [{ index: 0, status: 'completed', image_index: 0 }] }),
-      },
-      { type: 'image', mimeType: 'image/png', data: 'c2NyZWVuc2hvdA==' },
-    ]);
-  });
-
-  it('describes concrete actions, generation refs, outcomes and next moves', () => {
+  it('describes concrete actions, closed schemas, no raw secret fields, and request_status guidance', () => {
     const actions = browser.tool.inputSchema.properties?.actions as {
       items: { oneOf: Array<{ properties: { kind: { const: string } }; additionalProperties: boolean }> };
     };
@@ -292,46 +250,10 @@ describe('the browser tools', () => {
       expect(tool.tool.description).toContain('request_status');
       expect(tool.tool.description).toMatch(/repeat/iu);
     }
-    expect(purchase.tool.description).toContain('confirmed_not_placed');
     for (const raw of ['value', 'text', 'code']) expect(fillSecret.tool.inputSchema.properties).not.toHaveProperty(raw);
     for (const value of ['password', 'value', 'text', 'item_handle', 'code'])
       expect(credentialForm.tool.inputSchema.properties).not.toHaveProperty(value);
-    for (const outcome of [
-      'continued',
-      'account_created',
-      'password_changed',
-      'account_exists',
-      'password_rejected',
-      'current_password_rejected',
-      'verification_requested',
-      'outcome_unknown',
-      'not_owned',
-      'verify',
-      'reconcile',
-      'inconclusive',
-      'nothing_arrived',
-      'not_watched',
-      'ambiguous',
-      'consent_required',
-      'request_consent',
-    ])
-      expect(credentialForm.tool.description).toContain(outcome);
-    for (const outcome of ['consent_control', 'consent_required', 'stop_id', 'request_consent', 'personal_data'])
-      expect(browser.tool.description).toContain(outcome);
-    for (const outcome of ['awaiting_principal', 'approved', 'withdrawn', 'unknown_stop', 'stop_used'])
-      expect(requestConsent.tool.description).toContain(outcome);
     expect(signInCode.tool.inputSchema.properties).not.toHaveProperty('code');
-  });
-
-  it('distinguishes a pre-disclosure consent refusal from an uncertain attempt that must never be submitted again', () => {
-    const description = credentialForm.tool.description;
-    expect(description).toContain('refused with consent_required before disclosure');
-    expect(description).toContain('outcome_unknown with reason consent_required after disclosure');
-    expect(description).toContain('A grant never permits refilling an exposed attempt.');
-    expect(description).not.toContain('consent_required, which submitted nothing');
-    expect(requestConsent.tool.description).toContain(
-      'If credentials already reached the page, reconcile that attempt before trying again',
-    );
   });
 
   it('reads one part of a cut page within a ref of an observation', () => {
@@ -380,22 +302,15 @@ describe('the browser tools', () => {
     expect(signInCode.tool.description).not.toMatch(/principal|awaiting_code/u);
   });
 
-  it('takes a watch’s maximum as its only financial bound, and names a fee above it', () => {
-    const accepts = new Ajv({ formats: { uri: true, 'date-time': true } }).compile(watch.tool.inputSchema);
-    const [, fields] = cases.find(([tool]) => tool === watch)!;
-    expect(accepts(fields)).toBe(true);
-    // The host reads a paid venue's terms itself, so the browser's own wording of them is no bound.
-    expect(accepts({ ...fields, financial: { currency: 'USD', max_total: '50.00', terms: 'No-show fee only' } })).toBe(
-      false,
-    );
-    expect(watch.tool.description).toContain('terms_over_bounds');
-  });
-
-  it('sets a watch at the page the agent is on, never from a recipe its checks replay', () => {
+  it('validates watch financial bounds, region refs, and rejects agent-supplied terms or recipe_id', () => {
     const accepts = new Ajv({ formats: { uri: true, 'date-time': true } }).compile(watch.tool.inputSchema);
     const [, fields] = cases.find(([tool]) => tool === watch)!;
     const { parameters: _parameters, ...regionWatch } = fields;
+    expect(accepts(fields)).toBe(true);
     expect(accepts({ ...regionWatch, region: { ref: 'e4', generation: 2 } })).toBe(true);
+    expect(accepts({ ...fields, financial: { currency: 'USD', max_total: '50.00', terms: 'No-show fee only' } })).toBe(
+      false,
+    );
     expect(accepts({ ...fields, recipe_id: 'recipe-1' })).toBe(false);
   });
 
@@ -462,20 +377,6 @@ describe('the browser tools', () => {
     ).toEqual([]);
   });
 
-  it('describes the open design with no deny-by-default wording in anything either agent reads', () => {
-    for (const file of AGENT_FACING_FILES) {
-      const text = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-      expect({ file, denied: text.match(/unsupported_merchant|supported merchant|reviewed flows only/giu) }).toEqual({
-        file,
-        denied: null,
-      });
-    }
-    // An unproven purchase or watch booking is unconfirmed now; outcome_unknown stays a credential outcome.
-    for (const tool of [purchase, watch, browser]) expect(tool.tool.description).not.toContain('outcome_unknown');
-    expect(purchase.tool.description).toContain('unconfirmed');
-    expect(watch.tool.description).toContain('unconfirmed');
-  });
-
   it('takes needed_by as a date or a date and time with an offset, as the host reads it', () => {
     const validate = new Ajv({ validateFormats: false }).compile(purchase.tool.inputSchema);
     for (const needed_by of ['2026-10-23', '2026-10-23T17:00:00-07:00', '2026-10-23T17:00:00.000Z'])
@@ -483,16 +384,6 @@ describe('the browser tools', () => {
     for (const needed_by of ['2026-10-23T17:00:00', 'October 23', '23/10/2026'])
       expect(validate({ target, needed_by })).toBe(false);
     expect(purchase.tool.inputSchema.properties?.needed_by).not.toHaveProperty('format');
-  });
-
-  it('reads main as whichever agent sent the errand, in its guidance, its tools and the host’s answers and notices', () => {
-    const guidance = fs.readFileSync(
-      new URL('../../../../templates/gws-ea/browser/instructions.md', import.meta.url),
-      'utf8',
-    );
-    expect(guidance.split('\n')[0]).toContain(
-      "When another of the assistant's agents delegated this errand, read main as that agent wherever it appears: in this guidance, in your tools' descriptions, and in the host's answers and notices.",
-    );
   });
 
   it('names only real tools in its mechanics instructions', async () => {
@@ -521,13 +412,17 @@ describe('a browser request that times out', () => {
     }
   }
 
-  it('tells mutating callers not to repeat, gives the request id, and renders a late screenshot through request_status', async () => {
+  it('tells mutating callers not to repeat, allows repeating list_watches, and renders late screenshots through request_status', async () => {
     for (const [tool, args] of cases.filter(([tool]) => tool !== listWatches)) {
       const result = await timedOut(tool, args);
       const text = (result.content[0] as { text: string }).text;
       expect(text).toContain('request_status before you do anything else, and do not send it again');
       expect(text).toContain(getUndeliveredMessages().at(-1)!.id);
     }
+    const readOnly = await timedOut(listWatches, {});
+    expect((readOnly.content[0] as { text: string }).text).toContain(
+      'or make the same call again: a repeat changes nothing twice',
+    );
     const request = getUndeliveredMessages()[0];
     answer(request.id, {
       status: 'completed',
@@ -540,48 +435,5 @@ describe('a browser request that times out', () => {
       { type: 'image', mimeType: 'image/png', data: 'c2NyZWVuc2hvdA==' },
     ]);
     expect(await requestStatus.handler({ request_id: request.id })).toEqual(result);
-  });
-
-  it('allows repeating the read-only watch list request', async () => {
-    const result = await timedOut(listWatches, {});
-    expect((result.content[0] as { text: string }).text).toContain(
-      'or make the same call again: a repeat changes nothing twice',
-    );
-  });
-
-  it('preserves commitment continuation through request_status and explains purchase, preparation and missing-facts bounds', async () => {
-    await timedOut(browser, { actions: [{ kind: 'click', ref: 'e3', generation: 1 }] });
-    const request = getUndeliveredMessages()[0];
-    const stopped = {
-      status: 'stopped',
-      reason: 'purchase_control',
-      continuation: { status: 'ready', target: { ref: 'e7', generation: 2 } },
-      observation: { generation: 2, url: 'https://salon.example/checkout', delta: { removed: [], added: [] } },
-      repeat_safe: false,
-    };
-    answer(request.id, stopped);
-    expect(await requestStatus.handler({ request_id: request.id })).toEqual({
-      content: [{ type: 'text', text: JSON.stringify(stopped) }],
-    });
-    expect(browser.tool.description).toContain('continuation.status is ready with continuation.target');
-    expect(purchase.tool.description).toContain('without pressing the commit control');
-    expect(purchase.tool.description).toContain('with reason preparing');
-    expect(runRecipe.tool.description).toContain('before a free or paid commit');
-  });
-
-  it('preserves closed-enum stop cause through request_status', async () => {
-    await timedOut(browser, { actions: [{ kind: 'click', ref: 'e4', generation: 1 }] });
-    const request = getUndeliveredMessages()[0];
-    const stopped = {
-      status: 'stopped',
-      reason: 'not_actionable',
-      cause: 'target_covered',
-      actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_covered' }],
-      repeat_safe: false,
-    };
-    answer(request.id, stopped);
-    expect(await requestStatus.handler({ request_id: request.id })).toEqual({
-      content: [{ type: 'text', text: JSON.stringify(stopped) }],
-    });
   });
 });

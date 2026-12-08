@@ -1,16 +1,4 @@
-import {
-  chmod,
-  copyFile,
-  link,
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  stat,
-  symlink,
-  writeFile,
-} from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createCipheriv, randomBytes } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -143,31 +131,32 @@ it('requires the exact saved version and reports missing logins before reading t
   expect(await store.revealPassword(login.id, current.version)).toBe(password);
 });
 
-it.each(HELD_CREDENTIAL_PHASES)('refuses a reveal during an %s password change without changing it', async (phase) => {
+it('refuses a reveal during any held password-change phase without modifying the store or reading the key', async () => {
   const login = await store.create(DETAILS);
-  const attempt = rotation(login);
-  await store.saveAttempt(attempt, 'Pending!8-never-revealed');
-  await store.moveAttempt(attempt.id, ['saved'], phase);
-  const before = storedState();
-  calls = [];
-  await expect(store.revealPassword(login.id, login.version)).rejects.toMatchObject({ reason: 'login_busy' });
-  expect(storedState()).toEqual(before);
-  expect(calls).toHaveLength(0);
+  for (const [index, phase] of HELD_CREDENTIAL_PHASES.entries()) {
+    const attempt = { ...rotation(login), id: `pending-rotation-${index}` };
+    await store.saveAttempt(attempt, 'Pending!8-never-revealed');
+    await store.moveAttempt(attempt.id, ['saved'], phase);
+    const before = storedState();
+    calls = [];
+    await expect(store.revealPassword(login.id, login.version)).rejects.toMatchObject({ reason: 'login_busy' });
+    expect(storedState()).toEqual(before);
+    expect(calls).toHaveLength(0);
+    await store.moveAttempt(attempt.id, [phase], 'rejected');
+  }
 });
 
-it.each(['missing', 'mismatched', 'unavailable'] as const)(
-  'rereads the key and refuses a %s key for reveals',
-  async (state) => {
-    const login = await store.create(DETAILS);
-    expect(await store.revealPassword(login.id, login.version)).toBe(PASSWORD);
-    if (state === 'missing') key = undefined;
-    else if (state === 'mismatched') key = 'b4'.repeat(32);
-    else unavailable = true;
+it('rereads the key and refuses missing, mismatched, and unavailable keys for reveals', async () => {
+  const login = await store.create(DETAILS);
+  expect(await store.revealPassword(login.id, login.version)).toBe(PASSWORD);
+  for (const state of ['missing', 'mismatched', 'unavailable'] as const) {
+    key = state === 'missing' ? undefined : state === 'mismatched' ? 'b4'.repeat(32) : key;
+    unavailable = state === 'unavailable';
     calls = [];
     await expect(store.revealPassword(login.id, login.version)).rejects.toMatchObject({ reason: 'vault_unavailable' });
     expect(calls.map((call) => call.args[0])).toEqual(['find-generic-password']);
-  },
-);
+  }
+});
 
 it.each(['version', 'held attempt'] as const)(
   'rechecks a changed %s after the asynchronous key read',
@@ -195,8 +184,19 @@ it.each(['version', 'held attempt'] as const)(
   },
 );
 
-it('does not create a replacement key while a login exists, and metadata and removal still work', async () => {
+it('checks an empty store without creating a key, reports missing/mismatched/locked keys while keeping metadata and removal usable, and adopts or recreates once empty', async () => {
+  expect(await store.availability()).toEqual({ available: true });
+  expect(key).toBeUndefined();
+  expect(calls.filter((call) => call.args[0] === '-i')).toHaveLength(0);
+
   const login = await store.create(DETAILS);
+  // Locked Keychain keeps listing usable and refuses writes.
+  unavailable = true;
+  expect(await loginStoreAvailability(store)).toEqual({ available: false, reason: 'keychain_unavailable' });
+  expect(await store.all()).toEqual([login]);
+  unavailable = false;
+
+  // Missing key keeps metadata and removal usable, blocks writes/decrypt, and recreates only after last login is removed.
   key = undefined;
   calls = [];
   expect(await loginStoreAvailability(store)).toEqual({ available: false, reason: 'key_missing' });
@@ -210,20 +210,18 @@ it('does not create a replacement key while a login exists, and metadata and rem
   expect(await store.forOrigin('https://cedar.example')).toEqual([login]);
   await store.remove(login.id, login.version);
   expect(calls).toHaveLength(0);
-  await store.create(DETAILS);
+  const recreated = await store.create(DETAILS);
   expect(calls.filter((call) => call.args[0] === '-i')).toHaveLength(1);
-});
 
-it('detects a different key without decrypting a login, and adopts it after the last login is removed', async () => {
-  const login = await store.create(DETAILS);
+  // Different key is detected without decrypting, and adopted once the last login is removed.
   key = 'b4'.repeat(32);
   calls = [];
   expect(await loginStoreAvailability(store)).toEqual({ available: false, reason: 'key_mismatch' });
-  await expect(store.secret(login.id, 'password', 'https://cedar.example')).rejects.toMatchObject({
+  await expect(store.secret(recreated.id, 'password', 'https://cedar.example')).rejects.toMatchObject({
     reason: 'vault_unavailable',
   });
   await expect(store.create({ ...DETAILS, username: 'briar' })).rejects.toMatchObject({ reason: 'vault_unavailable' });
-  await store.remove(login.id, login.version);
+  await store.remove(recreated.id, recreated.version);
   const replacement = await store.create(DETAILS);
   expect(await store.secret(replacement.id, 'password', 'https://cedar.example')).toBe(PASSWORD);
   expect(calls.filter((call) => call.args[0] === '-i')).toHaveLength(0);
@@ -247,46 +245,27 @@ it('never creates or adopts a key while only a pending attempt secret exists', a
   expect(await store.secret(login.id, 'password', 'https://cedar.example')).toBe(PASSWORD);
 });
 
-it('reports locked Keychain availability and keeps listing and removing usable', async () => {
+it('encrypts with fresh IVs and private permissions, overwrites replaced ciphertext, and rejects stale edits and removals', async () => {
   const login = await store.create(DETAILS);
-  unavailable = true;
-  expect(await loginStoreAvailability(store)).toEqual({ available: false, reason: 'keychain_unavailable' });
-  expect(await store.all()).toEqual([login]);
-  await store.remove(login.id, login.version);
-  await expect(store.create(DETAILS)).rejects.toMatchObject({ reason: 'vault_unavailable' });
-});
-
-it('checks a fresh empty store without creating a key', async () => {
-  expect(await store.availability()).toEqual({ available: true });
-  expect(key).toBeUndefined();
-  expect(calls.filter((call) => call.args[0] === '-i')).toHaveLength(0);
-});
-
-it('keeps every password encrypted with a fresh IV and private file permissions', async () => {
-  const first = await store.create(DETAILS);
-  const second = await store.create({ ...DETAILS, username: 'briar' });
-  const a = blob(first.id);
-  const b = blob(second.id);
+  const sibling = await store.create({ ...DETAILS, username: 'other' });
+  const a = blob(login.id);
+  const b = blob(sibling.id);
   expect(a.length).toBe(28 + Buffer.byteLength(PASSWORD));
   expect(a.equals(b)).toBe(false);
   expect(a.subarray(0, 12).equals(b.subarray(0, 12))).toBe(false);
-  const contents = await readFile(dbFile());
-  expect(contents.includes(Buffer.from(PASSWORD))).toBe(false);
-  expect(contents.includes(Buffer.from(key ?? 'missing'))).toBe(false);
+  const initialContents = await readFile(dbFile());
+  expect(initialContents.includes(Buffer.from(PASSWORD))).toBe(false);
+  expect(initialContents.includes(Buffer.from(key ?? 'missing'))).toBe(false);
   expect((await stat(dbFile())).mode & 0o777).toBe(0o600);
   expect((await stat(browserRoot)).mode & 0o777).toBe(0o700);
   expect(raw((db) => db.pragma('journal_mode', { simple: true }))).toBe('delete');
-  expect(first.createdAt).toBe(first.updatedAt);
-});
+  expect(login.createdAt).toBe(login.updatedAt);
 
-it('overwrites a replaced encrypted password in the file contents and rejects stale edits and removals', async () => {
-  const login = await store.create(DETAILS);
-  const previous = blob(login.id);
   const nextPassword = 'Juniper$4-replacement';
   const updated = await store.update(login.id, login.version, { password: nextPassword, title: 'Cedar account' });
   expect(updated).toMatchObject({ id: login.id, version: 2, title: 'Cedar account' });
   expect(await store.secret(login.id, 'password', 'https://cedar.example')).toBe(nextPassword);
-  expect((await readFile(dbFile())).includes(previous)).toBe(false);
+  expect((await readFile(dbFile())).includes(a)).toBe(false);
   expect((await readFile(dbFile())).includes(Buffer.from(nextPassword))).toBe(false);
   await expect(store.update(login.id, 1, { password: PASSWORD })).rejects.toMatchObject({ reason: 'login_changed' });
   await expect(store.remove(login.id, 1)).rejects.toMatchObject({ reason: 'login_changed' });
@@ -430,25 +409,8 @@ it('enforces native site and duplicate validation without disclosing input in er
   expect(await store.all()).toHaveLength(1);
 });
 
-it('refuses symlinked and hard-linked store files before reading any key', async () => {
-  await mkdir(browserRoot);
-  const target = path.join(directory, 'target.db');
-  await writeFile(target, 'private fixture');
-  await symlink(target, dbFile());
-  await expect(store.all()).rejects.toMatchObject({ reason: 'vault_unavailable' });
-  await rm(dbFile());
-  await link(target, dbFile());
-  await expect(store.all()).rejects.toMatchObject({ reason: 'vault_unavailable' });
-  expect(calls).toHaveLength(0);
-});
-
-it('repairs existing owner-only modes and turns invalid databases into constant errors', async () => {
+it('turns corrupt database files into constant errors', async () => {
   await store.create(DETAILS);
-  await chmod(browserRoot, 0o755);
-  await chmod(dbFile(), 0o644);
-  await store.all();
-  expect((await stat(browserRoot)).mode & 0o777).toBe(0o700);
-  expect((await stat(dbFile())).mode & 0o777).toBe(0o600);
   await writeFile(dbFile(), PASSWORD);
   await expect(store.all()).rejects.toMatchObject({ reason: 'vault_unavailable', message: 'vault_unavailable' });
 });

@@ -90,7 +90,7 @@ jobs:
 
       - name: Plan balanced test shard ${{ matrix.shard }} of ${{ env.HOST_TEST_SHARDS }}
         id: shard
-        run: node --import tsx scripts/ci-shard.ts plan "${{ matrix.shard }}/${{ env.HOST_TEST_SHARDS }}" "$RUNNER_TEMP/shard-files.txt" >> "$GITHUB_OUTPUT"
+        run: node --import tsx scripts/ci-shard.ts plan "${{ matrix.shard }}/${{ env.HOST_TEST_SHARDS }}" "$RUNNER_TEMP/shard-parallel-files.txt" "$RUNNER_TEMP/shard-chrome-files.txt" >> "$GITHUB_OUTPUT"
 
       - name: Install completion test shells
         if: steps.shard.outputs.needs_shells == 'true'
@@ -104,9 +104,15 @@ jobs:
           GWS_EA_BROWSER_TEST_CHROME: /usr/bin/google-chrome
         run: |
           test -x "$GWS_EA_BROWSER_TEST_CHROME"
-          mapfile -t shard_files < "$RUNNER_TEMP/shard-files.txt"
-          test "${#shard_files[@]}" -gt 0
-          xvfb-run --auto-servernum pnpm exec vitest run "${shard_files[@]}"
+          mapfile -t parallel_files < "$RUNNER_TEMP/shard-parallel-files.txt"
+          mapfile -t chrome_files < "$RUNNER_TEMP/shard-chrome-files.txt"
+          test "$(( ${#parallel_files[@]} + ${#chrome_files[@]} ))" -gt 0
+          if [ "${#parallel_files[@]}" -gt 0 ]; then
+            pnpm exec vitest run "${parallel_files[@]}"
+          fi
+          if [ "${#chrome_files[@]}" -gt 0 ]; then
+            xvfb-run --auto-servernum pnpm exec vitest run --fileParallelism=false "${chrome_files[@]}"
+          fi
 
   container-test:
     runs-on: ubuntu-26.04

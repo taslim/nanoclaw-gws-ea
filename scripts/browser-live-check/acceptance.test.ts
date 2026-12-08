@@ -1,18 +1,17 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
-import { promisify } from 'node:util';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   acceptanceScenarios,
   beginAcceptance,
   calculatePhases,
   readOwnerReceipt,
+  runAcceptanceCommand,
   scanCanaryFiles,
   summarizeTimedErrands,
   verifyCapturedOutcome,
@@ -20,6 +19,23 @@ import {
   type NativeBrowserEvidence,
   type TimedErrand,
 } from './acceptance.js';
+
+async function runCli(argv: string[]): Promise<{ stdout: string; exitCode: number }> {
+  const chunks: string[] = [];
+  const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  });
+  const priorExitCode = process.exitCode;
+  process.exitCode = 0;
+  try {
+    await runAcceptanceCommand(argv);
+    return { stdout: chunks.join(''), exitCode: Number(process.exitCode ?? 0) };
+  } finally {
+    process.exitCode = priorExitCode;
+    writeSpy.mockRestore();
+  }
+}
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -213,20 +229,7 @@ describe('post-deployment browser acceptance evidence', () => {
   it('captures a real native socket response for a separately verified owner errand without copying request payloads', async () => {
     const root = await temporaryRoot();
     const run = await beginAcceptance(root, 'socket-run');
-    const execute = promisify(execFile);
-    const script = 'scripts/browser-live-check/acceptance.ts';
-    const { stdout } = await execute('pnpm', [
-      'exec',
-      'tsx',
-      script,
-      'start',
-      '--run',
-      run,
-      '--errand',
-      'booking',
-      '--mode',
-      'cold',
-    ]);
+    const { stdout } = await runCli(['start', '--run', run, '--errand', 'booking', '--mode', 'cold']);
     const id = stdout.trim();
     const sample = JSON.parse(await readFile(join(run, 'samples', `${id}.start.json`), 'utf8')) as {
       startedAt: string;
@@ -275,10 +278,7 @@ describe('post-deployment browser acceptance evidence', () => {
       server.listen(socket, resolve);
     });
     try {
-      await execute('pnpm', [
-        'exec',
-        'tsx',
-        script,
+      await runCli([
         'capture',
         '--run',
         run,
@@ -319,58 +319,6 @@ describe('post-deployment browser acceptance evidence', () => {
         nextCheckAt: null,
       },
     ];
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks,
-          observedAt: [],
-        },
-        null,
-      ),
-    ).toMatchObject({
-      status: 'not-run',
-    });
-    const receipt = {
-      checkedAt: finish,
-      verifiedSuccess: true,
-      expected: { noSiteBlock: true, noAccountWarning: true, watchActiveThroughout: true, withinSitePolicy: true },
-      observed: { noSiteBlock: true, noAccountWarning: true, watchActiveThroughout: true, withinSitePolicy: true },
-    };
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks,
-          observedAt: [],
-        },
-        receipt,
-      ),
-    ).toMatchObject({
-      status: 'not-run',
-      completedChecks: 2,
-    });
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: at(10),
-          checks: [],
-          observedAt: [],
-        },
-        receipt,
-      ),
-    ).toMatchObject({
-      status: 'not-run',
-    });
     const observedAt = Array.from({ length: 4_321 }, (_, index) => at(index * 60));
     const regularChecks = Array.from({ length: 73 }, (_, index) => ({
       id: `regular-${index}`,
@@ -380,44 +328,34 @@ describe('post-deployment browser acceptance evidence', () => {
       outcome: 'ready',
       nextCheckAt: at((index + 1) * 3_600),
     }));
+    const receipt = {
+      checkedAt: finish,
+      verifiedSuccess: true,
+      expected: { noSiteBlock: true, noAccountWarning: true, watchActiveThroughout: true, withinSitePolicy: true },
+      observed: { noSiteBlock: true, noAccountWarning: true, watchActiveThroughout: true, withinSitePolicy: true },
+    };
+    const soak = (overrides: Partial<Parameters<typeof verifyWatchSoak>[0]> = {}) => ({
+      startedAt: start,
+      initialNextCheckAt: start as string | null,
+      scheduleChanges: [] as Parameters<typeof verifyWatchSoak>[0]['scheduleChanges'],
+      finishedAt: finish,
+      checks: regularChecks,
+      observedAt,
+      ...overrides,
+    });
+
+    expect(verifyWatchSoak(soak({ checks, observedAt: [] }), null)).toMatchObject({ status: 'not-run' });
+    expect(verifyWatchSoak(soak({ checks, observedAt: [] }), receipt)).toMatchObject({
+      status: 'not-run',
+      completedChecks: 2,
+    });
+    expect(verifyWatchSoak(soak({ finishedAt: at(10), checks: [], observedAt: [] }), receipt)).toMatchObject({
+      status: 'not-run',
+    });
+    expect(verifyWatchSoak(soak(), receipt)).toMatchObject({ status: 'passed', completedChecks: 73 });
+    expect(verifyWatchSoak(soak({ initialNextCheckAt: null }), receipt)).toMatchObject({ status: 'not-run' });
     expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks: regularChecks,
-          observedAt,
-        },
-        receipt,
-      ),
-    ).toMatchObject({ status: 'passed', completedChecks: 73 });
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: null,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks: regularChecks,
-          observedAt,
-        },
-        receipt,
-      ),
-    ).toMatchObject({ status: 'not-run' });
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: at(6 * 3_600),
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks: regularChecks.slice(6),
-          observedAt,
-        },
-        receipt,
-      ),
+      verifyWatchSoak(soak({ initialNextCheckAt: at(6 * 3_600), checks: regularChecks.slice(6) }), receipt),
     ).toMatchObject({ status: 'passed', completedChecks: 67 });
     for (const [observed, status] of [
       [60, 'passed'],
@@ -425,40 +363,20 @@ describe('post-deployment browser acceptance evidence', () => {
     ] as const)
       expect(
         verifyWatchSoak(
-          {
-            startedAt: start,
-            finishedAt: finish,
-            initialNextCheckAt: start,
+          soak({
             scheduleChanges: [{ observedAt: at(observed), nextCheckAt: at(6 * 3_600) }],
             checks: regularChecks.slice(6),
-            observedAt,
-          },
+          }),
           receipt,
         ),
       ).toMatchObject({ status });
+    expect.soft(verifyWatchSoak(soak({ checks: regularChecks.slice(-2) }), receipt)).toMatchObject({
+      status: 'not-run',
+    });
     expect
       .soft(
         verifyWatchSoak(
-          {
-            startedAt: start,
-            initialNextCheckAt: start,
-            scheduleChanges: [],
-            finishedAt: finish,
-            checks: regularChecks.slice(-2),
-            observedAt,
-          },
-          receipt,
-        ),
-      )
-      .toMatchObject({ status: 'not-run' });
-    expect
-      .soft(
-        verifyWatchSoak(
-          {
-            startedAt: start,
-            initialNextCheckAt: start,
-            scheduleChanges: [],
-            finishedAt: finish,
+          soak({
             checks: [
               ...regularChecks,
               {
@@ -470,47 +388,19 @@ describe('post-deployment browser acceptance evidence', () => {
                 nextCheckAt: at(90),
               },
             ],
-            observedAt,
-          },
+          }),
           receipt,
         ),
       )
       .toMatchObject({ status: 'failed' });
     observedAt.splice(30, 10);
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks: regularChecks,
-          observedAt,
-        },
-        receipt,
-      ),
-    ).toMatchObject({ status: 'not-run' });
+    expect(verifyWatchSoak(soak(), receipt)).toMatchObject({ status: 'not-run' });
     checks[1]!.outcome = 'blocked';
-    expect(
-      verifyWatchSoak(
-        {
-          startedAt: start,
-          initialNextCheckAt: start,
-          scheduleChanges: [],
-          finishedAt: finish,
-          checks,
-          observedAt: [],
-        },
-        receipt,
-      ),
-    ).toMatchObject({
-      status: 'failed',
-    });
+    expect(verifyWatchSoak(soak({ checks, observedAt: [] }), receipt)).toMatchObject({ status: 'failed' });
   });
 
   it('requires uninterrupted monotonic desktop sampling across each measured errand', async () => {
     const root = await temporaryRoot();
-    const execute = promisify(execFile);
     const cases = [
       { name: 'gap', seconds: [0, 7_200], quiet: 'not-run', coverage: false },
       { name: 'changed', seconds: [0, 7_200], quiet: 'failed', coverage: false },
@@ -545,22 +435,13 @@ describe('post-deployment browser acceptance evidence', () => {
           )
           .join('\n') + '\n',
       );
-      const { stdout } = await execute('pnpm', [
-        'exec',
-        'tsx',
-        'scripts/browser-live-check/acceptance.ts',
-        'summarize',
-        '--run',
-        run,
-      ]).catch((error: unknown) => {
-        expect(error).toMatchObject({ code: 1 });
-        return { stdout: (error as { stdout: string }).stdout };
-      });
+      const { stdout, exitCode } = await runCli(['summarize', '--run', run]);
+      expect(exitCode).toBe(1);
       const output = JSON.parse(stdout) as { report: string };
       expect.soft(JSON.parse(await readFile(output.report, 'utf8'))).toMatchObject({
         quiet: { status: entry.quiet },
         observationCoverage: entry.coverage,
       });
     }
-  }, 15_000);
+  });
 });

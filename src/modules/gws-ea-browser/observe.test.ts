@@ -1,9 +1,12 @@
 import { expect, it, vi } from 'vitest';
 import type { Frame, Page } from 'playwright-core';
 import { ControlFactsUnavailableError, readPageSecretValues } from './control-facts.js';
+import { validateBrowserBatch } from './executor.js';
+import { validateFillSecret } from './fill.js';
 import {
   BROWSER_SNAPSHOT_BUDGET,
   configureBrowserSiteInfo,
+  disposeBrowserRefs,
   invalidateBrowserRefs,
   observePage,
   observePageChanges,
@@ -20,6 +23,7 @@ import {
   bindPageSecretDocuments,
   registerPageRedaction,
 } from './page-privacy.js';
+import { validateSignInCode } from './sign-in-mail.js';
 
 it('redacts public inventory bindings and encoded copies without inventing credential taint', async () => {
   const page = { frames: () => [] } as unknown as Page;
@@ -623,6 +627,86 @@ it('answers a later look with the changes alone when they are small, and with th
   const replaced = await observePageChanges(page);
   expect(replaced.snapshot).toContain('region "Wine list 1" [ref=e100]');
   expect(replaced).not.toHaveProperty('delta');
+});
+
+it('accepts document-prefixed native references on every host browser surface and resolves them across generation/continuity rules', async () => {
+  const target = { ref: 'f2e17', generation: 1 };
+  expect(validateBrowserBatch({ actions: [{ kind: 'click', ...target }] })).toEqual({
+    actions: [{ kind: 'click', ...target }],
+  });
+  expect(validateFillSecret({ item_handle: 'vault_opaque', password: target, submit: target }).password).toEqual(
+    target,
+  );
+  expect(validateSignInCode({ email_field: target })).toEqual({ email_field: target });
+  for (const ref of ['fe17', 'f2e17extra', 'f2f3e4', 'e-1', 'f1e1foo']) {
+    expect(() => validateBrowserBatch({ actions: [{ kind: 'click', ref, generation: 1 }] })).toThrow();
+    expect(() =>
+      validateFillSecret({ item_handle: 'vault_opaque', password: { ref, generation: 1 }, submit: target }),
+    ).toThrow();
+    expect(() => validateSignInCode({ email_field: { ref, generation: 1 } })).toThrow();
+  }
+
+  const frame = { url: () => 'https://example.com/' };
+  const element = { ownerFrame: async () => frame, dispose: vi.fn(async () => undefined) };
+  const getByRef = vi.fn(() => ({ elementHandle: async () => element }));
+  const page = {
+    url: () => 'https://example.com/',
+    on() {},
+    frames: () => [],
+    locator: () => ({ ariaSnapshotJSON: async () => [{ role: 'button', name: 'Continue', ref: 'f2e17' }] }),
+    getByRef,
+  } as unknown as Page;
+  const observation = await observePage(page);
+  const refs = await pinBrowserRefs(page, [{ ref: 'f2e17', generation: observation.generation }]);
+  expect(getByRef).toHaveBeenCalledWith('f2e17');
+  expect(refs.get('f2e17')?.element).toBe(element);
+  await disposeBrowserRefs(refs);
+  await observePage(page);
+  await expect(pinBrowserRefs(page, [{ ref: 'f2e17', generation: observation.generation }])).rejects.toMatchObject({
+    reason: 'stale_ref',
+  });
+  const reused = await pinBrowserRefs(page, [{ ref: 'f2e17', generation: observation.generation }], {
+    continuity: 'document',
+  });
+  expect(reused.get('f2e17')?.element).toBe(element);
+  await disposeBrowserRefs(reused);
+});
+
+it('keeps observations usable when recipe catalog or vault metadata stalls and retries cleanly once responsive', async () => {
+  for (const stalled of ['catalog', 'vault'] as const) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let stall = true;
+    const page = fakePage(() => [{ role: 'button', name: 'Continue', ref: 'e1' }], `https://${stalled}.example/faq`);
+    configureBrowserSiteInfo({
+      recipes: async () => {
+        if (stalled === 'catalog' && stall) await held;
+        return { recipes: [] };
+      },
+      vault: async () => {
+        if (stalled === 'vault' && stall) await held;
+        return { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] };
+      },
+    });
+    try {
+      const first = await observePage(page, undefined, { remaining: () => 1_050 });
+      expect(first.site, stalled).toMatchObject(
+        stalled === 'catalog'
+          ? { recipes_status: 'unavailable', vault_items: [{ item_handle: 'vault_item' }] }
+          : { recipes: [], vault_status: 'vault_unavailable' },
+      );
+      stall = false;
+      release();
+      // Failed metadata did not cache originsKey, so the next observation retries and succeeds.
+      const retried = await observePage(page, undefined, { remaining: () => 5_000 });
+      expect(retried.site, stalled).toMatchObject({ recipes: [], vault_items: [{ item_handle: 'vault_item' }] });
+    } finally {
+      release();
+      configureBrowserSiteInfo({});
+    }
+  }
 });
 
 // These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.

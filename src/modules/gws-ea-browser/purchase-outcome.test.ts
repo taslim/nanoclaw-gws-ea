@@ -1,8 +1,9 @@
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
-import { createBrowserQueue } from './index.js';
+import { createBrowserQueue, recoverAndStartBrowserQueue } from './index.js';
 import { holdBrowserRequest, stopHeldBrowserRequests } from './testing/held-request.js';
+import { useFakeGateway } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
 /**
  * Purchase outcomes against a real central DB and real session DBs: an attempt with no page
  * proof is unconfirmed and told once, main records its outcome through the one resolve function, and every edge
@@ -36,24 +37,41 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }
 import type { ResponseFrame } from '../../cli/frame.js';
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { getSession } from '../../db/sessions.js';
-import { getDeliveryAction } from '../../delivery.js';
+import { getDeliveryAction, setDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
-import { resolveSession, writeSessionMessage } from '../../session-manager.js';
-import type { Session } from '../../types.js';
+import { resolveSession, withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
+import type { PendingApproval, Session } from '../../types.js';
+import { sweepExpiredApprovals } from '../approvals/index.js';
+import { finalizeReject, resumeRejectedApprovals } from '../approvals/finalize.js';
+import { requestApproval } from '../approvals/primitive.js';
+import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
-import { freePressScope, PurchaseAuthorityError, PurchaseAuthorityStore } from './authority.js';
+import { freePressScope, notifyPurchaseOutcome, PurchaseAuthorityError, PurchaseAuthorityStore } from './authority.js';
 import type { BrowserExecutionContext } from './actions.js';
 import type { FreeCheckout } from './merchant-read.js';
-import { finishRequestedCancellation, readBrowserJob } from './cancel.js';
+import {
+  cancelBrowserJob,
+  configureBrowserCancellation,
+  finishRequestedCancellation,
+  readBrowserJob,
+} from './cancel.js';
 import { BrowserStore, type BrowserJob } from './db.js';
 import { GENERIC_FLOW_ID, type PurchaseFacts } from './fingerprint.js';
 import { SiteLeaseStore } from './leases.js';
-import { errand, notes, principalReachable, seedAssistant, configurePrincipalBrowser } from './principal-fixture.js';
+import * as browserNotices from './notices.js';
+import {
+  errand,
+  notes,
+  PRINCIPAL,
+  principalReachable,
+  seedAssistant,
+  configurePrincipalBrowser,
+} from './principal-fixture.js';
 import { notifyPendingIncidents } from './incidents.js';
 import { notifyPendingUnconfirmed, recordPurchaseOutcome } from './purchase-outcome.js';
-import { recoverBrowserPurchases } from './purchase.js';
+import { recoverBrowserPurchases, registerBrowserPurchaseDelivery, resumeBrowserPurchaseCommits } from './purchase.js';
 
 import { type BrowserQueue } from './queue.js';
 
@@ -805,6 +823,243 @@ describe('a region watch', () => {
       { status: 'outcome_unknown' },
       { state: 'unknown', finished_at: expect.any(String) },
     ]);
+  });
+
+  it('allows a free press while an earlier paid attempt on the site is unresolved, naming that attempt', async () => {
+    const { job } = await errand('main-p', 'larder-unresolved');
+    const earlier = await unconfirmed(job, 'larder-paid', 'larder.example');
+    const start = await larderPress(job, 'free-while-blocked');
+    expect(start.unresolved).toEqual([earlier]);
+    await start.reached();
+  });
+});
+
+describe('open purchase card lifecycle, cancellation, decline replay, and marker-gap recovery', () => {
+  let queue: BrowserQueue;
+
+  const openApprovals = () => getDb().all<PendingApproval>('SELECT * FROM pending_approvals ORDER BY created_at');
+  const respondCard = (approval: PendingApproval, value: 'approve' | 'reject' = 'approve') =>
+    handleApprovalsResponse({
+      questionId: approval.approval_id,
+      value,
+      userId: PRINCIPAL,
+      channelType: 'gchat',
+      platformId: 'spaces/principal',
+      threadId: null,
+    });
+
+  async function seedOpenCard(
+    job: BrowserJob,
+    session: Session,
+    id: string,
+    site = SITE,
+  ): Promise<{ cardId: string; approval: PendingApproval }> {
+    const at = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+    const facts = checkout(site);
+    await queue.leases.acquire(job.id, `https://${site}/`);
+    await queue.leases.holdForPurchase(job.id, site);
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
+       VALUES(?,?,?,'open',?,'{}','[]',?,?)`,
+      id,
+      job.id,
+      `req-${id}`,
+      JSON.stringify(facts),
+      expiresAt,
+      at,
+    );
+    const approvalId = await requestApproval({
+      session,
+      agentName: 'browser',
+      action: 'browser_purchase',
+      payload: { cardId: id, jobId: job.id },
+      title: 'Approve purchase',
+      question: `Place order on ${site} for $42.00?`,
+      approverUserId: PRINCIPAL,
+      expiresAt,
+    });
+    if (!approvalId) throw new Error('Expected open purchase approval');
+    const approval = (await openApprovals()).find((row) => row.approval_id === approvalId);
+    if (!approval) throw new Error('Seeded approval missing');
+    await getDb().run(
+      'UPDATE gws_ea_browser_purchase_cards SET approval_id = ?, approval_json = ? WHERE id = ?',
+      approvalId,
+      JSON.stringify(approval),
+      id,
+    );
+    return { cardId: id, approval };
+  }
+
+  beforeEach(async () => {
+    useFakeGateway();
+    setDeliveryAdapter({
+      async deliver() {
+        return 'message-1';
+      },
+    });
+    queue = createBrowserQueue(new BrowserStore(), runtime);
+    configureBrowserCancellation(queue);
+    registerBrowserPurchaseDelivery(() => queue);
+    await recoverAndStartBrowserQueue(queue);
+    await resumeBrowserPurchaseCommits(queue);
+  });
+
+  afterEach(async () => {
+    await queue?.stop();
+    vi.unstubAllGlobals();
+  });
+
+  it('cancels an open card atomically and ignores a subsequent approval click', async () => {
+    const { job, session } = await errand('main-p', 'cancel-card');
+    const { approval } = await seedOpenCard(job, session, 'card-cancel');
+    await cancelBrowserJob(job.id);
+    await respondCard(approval, 'approve');
+    await queue.idle();
+    expect(await openApprovals()).toHaveLength(0);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_authorities')).toEqual([]);
+  });
+
+  it('retains an unconfirmed block after cancellation and delivers its outcome notice once', async () => {
+    const { job, session } = await errand('main-p', 'unknown-cancel');
+    const attemptId = await unconfirmed(job, 'unknown-cancel');
+    const auth = await getDb().get<{ id: string }>(
+      'SELECT id FROM gws_ea_browser_authorities WHERE attempt_id = ?',
+      attemptId,
+    );
+    if (!auth) throw new Error('Authority missing');
+    expect(await blocks()).toEqual([{ site: SITE }]);
+    await cancelBrowserJob(job.id);
+    expect(await blocks()).toEqual([{ site: SITE }]);
+    await notifyPurchaseOutcome(auth.id);
+    await notifyPurchaseOutcome(auth.id);
+    const outcomeNotes = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+      mailbox
+        .getInboundHistory(100)
+        .filter(
+          (message) =>
+            (JSON.parse(message.content) as { text?: string }).text?.includes('"browser_purchase_outcome"') &&
+            (JSON.parse(message.content) as { text?: string }).text?.includes(attemptId),
+        ),
+    );
+    expect(outcomeNotes).toHaveLength(1);
+  });
+
+  it('tells the job of a declined card once as the principal’s decision, and replays a failed decline notice once with its reason', async () => {
+    const { job: plainJob, session: plainSession } = await errand('main-p', 'decline-plain');
+    const { approval: plainApproval } = await seedOpenCard(plainJob, plainSession, 'card-decline-plain');
+    await respondCard(plainApproval, 'reject');
+    const plainTold = await withExistingMailboxSession(plainSession.agent_group_id, plainSession.id, (mailbox) =>
+      mailbox
+        .getInboundHistory(100)
+        .map((message) => (JSON.parse(message.content) as { text?: string }).text ?? '')
+        .filter((text) => /declined|rejected/u.test(text)),
+    );
+    expect(plainTold).toHaveLength(1);
+    expect(plainTold?.[0]).toContain('The principal declined.');
+    expect(plainTold?.[0]).not.toMatch(/admin|browser_purchase\b(?!_outcome)/u);
+
+    const { job, session } = await errand('main-p', 'decline-replay');
+    const { cardId, approval } = await seedOpenCard(job, session, 'card-decline-replay');
+    const write = vi
+      .spyOn(browserNotices, 'writeBrowserNotice')
+      .mockRejectedValueOnce(new Error('mailbox unavailable'));
+    try {
+      await finalizeReject(approval, PRINCIPAL, { reason: 'too late on a weeknight' });
+      expect(await openApprovals()).toEqual([
+        expect.objectContaining({
+          approval_id: approval.approval_id,
+          status: 'rejected',
+          rejection_user_id: PRINCIPAL,
+          rejection_reason: 'too late on a weeknight',
+        }),
+      ]);
+      expect(
+        await getDb().get('SELECT status,notified_at FROM gws_ea_browser_purchase_cards WHERE id = ?', cardId),
+      ).toEqual({
+        status: 'rejected',
+        notified_at: null,
+      });
+      expect(await queue.leases.owned(job.id, SITE)).toBe(true);
+    } finally {
+      write.mockRestore();
+    }
+    await resumeRejectedApprovals();
+    await resumeRejectedApprovals();
+    const told = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+      mailbox
+        .getInboundHistory(100)
+        .map((message) => (JSON.parse(message.content) as { text?: string }).text ?? '')
+        .filter((text) => text.startsWith('{"type":"browser_purchase_outcome"'))
+        .map((text) => JSON.parse(text) as { status: string; message: string }),
+    );
+    expect(told).toEqual([
+      expect.objectContaining({
+        status: 'rejected',
+        message:
+          'The principal declined: "too late on a weeknight". Remove the cart items you added; do not try another purchase path.',
+      }),
+    ]);
+    expect(await openApprovals()).toHaveLength(0);
+    expect(
+      (
+        await getDb().get<{ notified_at: string | null }>(
+          'SELECT notified_at FROM gws_ea_browser_purchase_cards WHERE id = ?',
+          cardId,
+        )
+      )?.notified_at,
+    ).toBeTruthy();
+    expect(await queue.leases.owned(job.id, SITE)).toBe(false);
+  });
+
+  it('expires a waiting card through native approvals and leaves the job idle', async () => {
+    const { job, session } = await errand('main-p', 'expire-card');
+    const { cardId, approval } = await seedOpenCard(job, session, 'card-expire');
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE approval_id = ?',
+      new Date(Date.now() - 1).toISOString(),
+      approval.approval_id,
+    );
+    await sweepExpiredApprovals();
+    expect(await openApprovals()).toHaveLength(0);
+    expect(await readBrowserJob(job.id)).toMatchObject({ state: 'idle' });
+    expect(await getDb().get('SELECT status FROM gws_ea_browser_purchase_cards WHERE id = ?', cardId)).toEqual({
+      status: 'expired',
+    });
+  });
+
+  it('recovers the marker-to-press gap as unknown before admission and frees only its lease, retaining the site block', async () => {
+    const { job, session } = await errand('main-p', 'marker-gap');
+    const { approval } = await seedOpenCard(job, session, 'card-marker');
+    await queue.stop();
+    await respondCard(approval, 'approve');
+    const store = new PurchaseAuthorityStore();
+    const authorityRow = await getDb().get<{ id: string; facts_json: string }>(
+      'SELECT id,facts_json FROM gws_ea_browser_authorities WHERE job_id = ?',
+      job.id,
+    );
+    if (!authorityRow) throw new Error('Authority missing');
+    const requestRow = (await queue.store.pending(job.id))[0];
+    if (!requestRow) throw new Error('Approved commit was not durably queued');
+    const id = requestRow.id;
+    const held = await holdBrowserRequest(queue.store, queue.runtime, 'browser_purchase_commit');
+    await store.begin(held.context, authorityRow.id, JSON.parse(authorityRow.facts_json) as PurchaseFacts);
+    expect((await queue.store.request(id))?.commit_started_at).toBeTruthy();
+    const stoppedHost = vi.spyOn(held.queue, 'finish').mockRejectedValue(new Error('Host stopped before answer'));
+    await expect(held.queue.stop()).rejects.toThrow('Host stopped before answer');
+    stoppedHost.mockRestore();
+    expect((await store.get(authorityRow.id))?.state).toBe('committing');
+    expect((await queue.store.request(id))?.answered_at).toBeNull();
+    await queue.stop();
+    await recoverAndStartBrowserQueue(queue);
+    await resumeBrowserPurchaseCommits(queue);
+    await queue.idle();
+    expect((await store.get(authorityRow.id))?.state).toBe('unknown');
+    expect(JSON.parse((await queue.store.request(id))!.answer_json!)).toMatchObject({
+      data: { reason: 'unconfirmed' },
+    });
+    expect(await blocks()).toEqual([{ site: SITE }]);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases')).toHaveLength(0);
   });
 });
 

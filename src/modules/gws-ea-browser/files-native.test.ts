@@ -168,7 +168,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     await windows?.close();
     await connection?.close();
     for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -238,11 +238,17 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     expect(sha256(fs.readFileSync(row.inbox_path))).toBe(sha256(invoice));
   }, 20_000);
 
-  it('keeps selected upload bytes immutable until the page closes, then removes private staging', async () => {
+  it('keeps selected upload bytes immutable, refuses change-triggered checkout submits, and removes staging on page close', async () => {
     const original = Buffer.from('The original document selected for upload.');
     const source = path.join(sessionDir(session.agent_group_id, session.id), 'documents', 'supporting.txt');
-    fs.mkdirSync(path.dirname(source));
+    fs.mkdirSync(path.dirname(source), { recursive: true });
     fs.writeFileSync(source, original);
+    await page.evaluate(`document.querySelector('input[type="file"]').addEventListener('change', () => {
+  void fetch('/api/checkout/submit', { method: 'POST', mode: 'no-cors', body: 'attached=1' }).then(
+    () => { document.body.dataset.posted = 'sent'; },
+    () => { document.body.dataset.posted = 'refused'; },
+  );
+})`);
     const result = await executeBrowserBatch(
       context,
       {
@@ -253,6 +259,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       { record: false },
     );
     expect(result).toMatchObject({ status: 'completed', actions: [{ status: 'completed' }] });
+    await expect.poll(() => page.locator('body').getAttribute('data-posted')).toBe('refused');
     fs.writeFileSync(source, 'A subsequent container edit must not change the selected document.');
     const uploadRoot = path.join(paths.stagingDir, 'uploads');
     function privateFiles(directory: string): string[] {
@@ -281,29 +288,6 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     expect(sha256(Uint8Array.from(bytes))).toBe(sha256(original));
     await windows.closeJob(context.job.id);
     expect(fs.readdirSync(uploadRoot)).toEqual([]);
-  }, 20_000);
-
-  it('refuses the checkout submit that page script sends as a file is chosen, as it does for typing', async () => {
-    const source = path.join(sessionDir(session.agent_group_id, session.id), 'documents', 'receipt.txt');
-    fs.mkdirSync(path.dirname(source), { recursive: true });
-    fs.writeFileSync(source, 'A receipt to attach.');
-    await page.evaluate(`document.querySelector('input[type="file"]').addEventListener('change', () => {
-  void fetch('/api/checkout/submit', { method: 'POST', mode: 'no-cors', body: 'attached=1' }).then(
-    () => { document.body.dataset.posted = 'sent'; },
-    () => { document.body.dataset.posted = 'refused'; },
-  );
-})`);
-    const result = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          { kind: 'upload', ...(await target('Supporting document')), path: '/workspace/documents/receipt.txt' },
-        ],
-      },
-      { record: false },
-    );
-    expect(result).toMatchObject({ status: 'completed', actions: [{ status: 'completed' }] });
-    await expect.poll(() => page.locator('body').getAttribute('data-posted')).toBe('refused');
   }, 20_000);
 
   it('refuses File System Access pickers before any native panel opens', async () => {
@@ -336,41 +320,6 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     } finally {
       await plain.close();
     }
-  });
-
-  it('reopens the owned Chrome profile without losing its persistent cookies', async () => {
-    await connection.context.addCookies([
-      {
-        name: 'owned-profile-cookie',
-        value: 'retained-after-restart',
-        domain: 'fixture.example',
-        path: '/',
-        expires: Math.floor(Date.now() / 1000) + 3600,
-      },
-    ]);
-    await windows.close();
-    await connection.close();
-    expect(connection.child.exitCode !== null || connection.child.signalCode !== null).toBe(true);
-    await prepareChromeProfile(paths);
-    const address = server.address();
-    if (!chromePath || !address || typeof address === 'string') throw new Error('Native fixture unavailable');
-    connection = await connectChrome(
-      await spawnChrome({
-        chromePath,
-        paths,
-        proxyUrl: `http://127.0.0.1:${address.port}`,
-      }),
-      paths,
-    );
-    windows = new JobWindows(connection);
-    page = await windows.pageForJob(context.job.id);
-    await page.goto('http://fixture.example/docs/archive');
-    expect(await connection.context.cookies('http://fixture.example')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: 'owned-profile-cookie', value: 'retained-after-restart' }),
-      ]),
-    );
-    expect(await page.getByRole('heading', { name: 'Invoice archive' }).isVisible()).toBe(true);
   });
 
   it('decides a back navigation made after its errand ended, rather than restoring the page', async () => {

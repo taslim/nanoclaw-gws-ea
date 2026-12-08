@@ -270,16 +270,12 @@ describe('stored browser delegation grants', () => {
     expect((await getGroupCapabilities('main')).has('browser-delegate')).toBe(true);
     expect(await delegation(research)).toBe(false);
     expect(await delegation((await getAgentGroup('main'))!)).toBe(true);
-  });
 
-  it('keeps main available when no optional group is granted', async () => {
-    await configureBrowserAccess(file);
-    await reconcileBrowserGroup(file);
-    const errand = await delegate((await resolveSystemSession('main', 'system:test:main')).session, 'before');
+    // Clearing optional grants still keeps main available and its errand alive.
     await configureBrowserAccess(file, []);
     await reconcileBrowserGroup(file);
     expect(await edges('main')).toHaveLength(1);
-    expect(await readBrowserJob(errand.thread_id!)).toMatchObject({ state: 'idle' });
+    expect(await readBrowserJob(own.thread_id!)).toMatchObject({ state: 'idle' });
     expect((await getGroupCapabilities('main')).has('browser-delegate')).toBe(true);
   });
 });

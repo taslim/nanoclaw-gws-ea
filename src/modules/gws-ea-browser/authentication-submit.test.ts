@@ -31,20 +31,10 @@ const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 describe.skipIf(!chromePath)('native authentication submission', { timeout: 30_000 }, () => {
   let root: string;
   let connection: ChromeConnection;
-
-  beforeAll(async () => {
-    if (!chromePath) throw new Error('A Chromium executable is required.');
-    root = await mkdtemp(join(tmpdir(), 'nanoclaw-auth-native-'));
-    const paths = browserPaths(join(root, 'browser'));
-    await prepareChromeProfile(paths);
-    connection = await connectChrome(await spawnChrome({ chromePath, paths, proxyUrl: 'http://127.0.0.1:9' }), paths);
-    await prepareAuthenticationIsolation(connection.context);
-  });
-
-  afterAll(async () => {
-    await connection?.close();
-    if (root) await rm(root, { recursive: true, force: true });
-  });
+  let sharedPage: Page;
+  let currentLocation: Location = 'top';
+  let currentCallbacks: string[] = [];
+  let currentPosts: Fixture['posts'] = [];
 
   const form = (id: string): string => `
     <form id="${id}" method="post" action="/login">
@@ -61,46 +51,64 @@ describe.skipIf(!chromePath)('native authentication submission', { timeout: 30_0
     document.addEventListener('submit', () => authCallback('submit'));
   </script>`;
 
-  async function withFixture(location: Location, operation: (fixture: Fixture) => Promise<void>): Promise<void> {
-    const callbacks: string[] = [];
-    const posts: Fixture['posts'] = [];
+  beforeAll(async () => {
+    if (!chromePath) throw new Error('A Chromium executable is required.');
+    root = await mkdtemp(join(tmpdir(), 'nanoclaw-auth-native-'));
+    const paths = browserPaths(join(root, 'browser'));
+    await prepareChromeProfile(paths);
+    connection = await connectChrome(await spawnChrome({ chromePath, paths, proxyUrl: 'http://127.0.0.1:9' }), paths);
+    await prepareAuthenticationIsolation(connection.context);
     const appeared = connection.context.waitForEvent('page');
     await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    const page = await appeared;
-    await page.exposeFunction('authCallback', (kind: string) => callbacks.push(kind));
-    const inFrame = location.endsWith('frame');
+    sharedPage = await appeared;
+    await sharedPage.exposeFunction('authCallback', (kind: string) => currentCallbacks.push(kind));
     await connection.context.route('**/*', async (route) => {
       const request = route.request();
       if (request.method() === 'POST') {
-        posts.push({ url: request.url(), body: request.postData() });
+        currentPosts.push({ url: request.url(), body: request.postData() });
         await route.fulfill({ contentType: 'text/html', body: '<body>Signed in</body>' });
       } else if (new URL(request.url()).pathname === '/host') {
-        const origin = location === 'cross-origin-frame' ? 'https://frame.example' : 'https://auth.example';
+        const origin = currentLocation === 'cross-origin-frame' ? 'https://frame.example' : 'https://auth.example';
         const iframe = `<iframe src="${origin}/frame"></iframe>`;
-        await route.fulfill({ contentType: 'text/html', body: iframe.repeat(location === 'ambiguous-frame' ? 2 : 1) });
+        await route.fulfill({
+          contentType: 'text/html',
+          body: iframe.repeat(currentLocation === 'ambiguous-frame' ? 2 : 1),
+        });
       } else {
         const forms = `${form('other')}${form('chosen')}`;
         const body =
-          location === 'shadow'
+          currentLocation === 'shadow'
             ? `<body><script>document.body.attachShadow({mode:'open'}).innerHTML = ${JSON.stringify(forms)};</script>${poison}`
             : `${forms}${poison}`;
         await route.fulfill({ contentType: 'text/html', body });
       }
     });
+  });
+
+  afterAll(async () => {
+    if (sharedPage && !sharedPage.isClosed()) await sharedPage.close();
+    await connection?.close();
+    if (root) await rm(root, { recursive: true, force: true });
+  });
+
+  async function withFixture(location: Location, operation: (fixture: Fixture) => Promise<void>): Promise<void> {
+    currentLocation = location;
+    currentCallbacks = [];
+    currentPosts = [];
+    const inFrame = location.endsWith('frame');
     try {
-      await page.goto(`https://auth.example/${inFrame ? 'host' : 'login'}`);
-      const frame = inFrame ? page.frames().find((candidate) => candidate.parentFrame()) : page.mainFrame();
+      await sharedPage.goto(`https://auth.example/${inFrame ? 'host' : 'login'}`);
+      const frame = inFrame ? sharedPage.frames().find((candidate) => candidate.parentFrame()) : sharedPage.mainFrame();
       if (!frame) throw new Error('The fixture frame is missing.');
       const control = await frame.locator('#chosen-submit').elementHandle();
       if (!control) throw new Error('The fixture control is missing.');
       try {
-        await operation({ page, frame, control, callbacks, posts });
+        await operation({ page: sharedPage, frame, control, callbacks: currentCallbacks, posts: currentPosts });
       } finally {
         await control.dispose();
       }
     } finally {
-      await page.close();
-      await connection.context.unrouteAll({ behavior: 'wait' });
+      await sharedPage.goto('about:blank');
     }
   }
 

@@ -16,147 +16,90 @@ function fakeElement(overrides: {
 }
 
 describe('nativeClick', () => {
-  it('clicks with no position when the geometric center is uncovered', async () => {
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+  it('clicks center or resolved off-center points, polls until uncovered, retries scroll alignments, and never forces on timeout', async () => {
+    // 1. Center uncovered -> clicks without position hint.
+    const centerClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
     const scrollIntoViewIfNeeded = vi.fn(async () => undefined);
-    const element = fakeElement({
-      scrollIntoViewIfNeeded,
-      evaluate: async () => ({ kind: 'center' }),
-      click,
-    });
-
-    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
-
+    await nativeClick(
+      fakeElement({ scrollIntoViewIfNeeded, evaluate: async () => ({ kind: 'center' }), click: centerClick }),
+      { timeout: 2_000, noWaitAfter: true },
+    );
     expect(scrollIntoViewIfNeeded).toHaveBeenCalledTimes(1);
-    expect(click).toHaveBeenCalledTimes(1);
-    const call = click.mock.calls[0]?.[0];
-    expect(call?.position).toBeUndefined();
-    expect(call?.noWaitAfter).toBe(true);
-    expect(call?.timeout).toBeGreaterThan(0);
-    expect(call?.timeout).toBeLessThanOrEqual(2_000);
-  });
+    expect(centerClick.mock.calls[0]?.[0]).toMatchObject({ noWaitAfter: true });
+    expect(centerClick.mock.calls[0]?.[0]?.position).toBeUndefined();
 
-  it('clicks at the resolved off-center position when only the center is intercepted', async () => {
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const element = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'position', x: 198, y: 32.5 }),
-      click,
-    });
+    // 2. Covered -> retries scroll alignment & polls until an off-center point appears.
+    const alignments: Array<unknown> = [];
+    const polledClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    await nativeClick(
+      {
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async (_fn: unknown, args: { scrollAlignment?: unknown }) => {
+          alignments.push(args?.scrollAlignment);
+          return alignments.length < 2 ? { kind: 'covered' } : { kind: 'position', x: 42, y: 18 };
+        },
+        click: polledClick,
+      } as unknown as ElementHandle,
+      { timeout: 2_000, noWaitAfter: true },
+    );
+    expect(alignments).toEqual([undefined, { block: 'center', inline: 'center' }]);
+    expect(polledClick.mock.calls[0]?.[0]?.position).toEqual({ x: 42, y: 18 });
 
-    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
-
-    expect(click).toHaveBeenCalledTimes(1);
-    expect(click.mock.calls[0]?.[0]).toMatchObject({
-      noWaitAfter: true,
-      position: { x: 198, y: 32.5 },
-    });
-  });
-
-  it('polls while fully covered and clicks once an uncovered point appears within the timeout', async () => {
-    let attempts = 0;
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const element = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => {
-        attempts++;
-        return attempts < 3 ? { kind: 'covered' } : { kind: 'position', x: 42, y: 18 };
-      },
-      click,
-    });
-
-    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
-
-    expect(attempts).toBe(3);
-    expect(click).toHaveBeenCalledTimes(1);
-    expect(click.mock.calls[0]?.[0]?.position).toEqual({ x: 42, y: 18 });
-  });
-
-  it('never forces a click when a control remains covered until timeout', async () => {
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
+    // 3. Permanently covered -> never forces a click; final Playwright click uses timeout: 1 without force.
+    const coveredClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
       throw new errors.TimeoutError('Element is covered');
     });
-    const element = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click,
-    });
-
-    await expect(nativeClick(element, { timeout: 150, noWaitAfter: true })).rejects.toBeInstanceOf(errors.TimeoutError);
-    expect(click).toHaveBeenCalledTimes(1);
-    expect(click.mock.calls[0]?.[0]).toEqual({ timeout: 1, noWaitAfter: true });
+    await expect(
+      nativeClick(
+        fakeElement({
+          scrollIntoViewIfNeeded: async () => undefined,
+          evaluate: async () => ({ kind: 'covered' }),
+          click: coveredClick,
+        }),
+        { timeout: 40, noWaitAfter: true },
+      ),
+    ).rejects.toBeInstanceOf(errors.TimeoutError);
+    expect(coveredClick).toHaveBeenCalledTimes(1);
+    expect(coveredClick.mock.calls[0]?.[0]).toEqual({ timeout: 1, noWaitAfter: true });
   });
 
-  it('stops promptly when the abort signal fires while waiting on a covered control', async () => {
-    const controller = new AbortController();
-    const click = vi.fn(async () => undefined);
-    const element = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click,
-    });
-
+  it('stops promptly on abort while waiting, after a pending probe resolves, or after a failing probe', async () => {
+    const waiting = new AbortController();
+    const waitClick = vi.fn(async () => undefined);
     const started = Date.now();
-    setTimeout(() => controller.abort(), 40);
-    await expect(nativeClick(element, { timeout: 5_000, signal: controller.signal })).rejects.toBeInstanceOf(
-      errors.TimeoutError,
-    );
+    setTimeout(() => waiting.abort(), 30);
+    await expect(
+      nativeClick(
+        fakeElement({
+          scrollIntoViewIfNeeded: async () => undefined,
+          evaluate: async () => ({ kind: 'covered' }),
+          click: waitClick,
+        }),
+        { timeout: 5_000, signal: waiting.signal },
+      ),
+    ).rejects.toBeInstanceOf(errors.TimeoutError);
     expect(Date.now() - started).toBeLessThan(500);
-    expect(click).not.toHaveBeenCalled();
-  });
+    expect(waitClick).not.toHaveBeenCalled();
 
-  it('retries with alternative scroll alignments when nearest-edge scroll leaves the target covered', async () => {
-    const alignments: Array<unknown> = [];
-    const scrollIntoViewIfNeeded = vi.fn(async () => undefined);
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const element = {
-      scrollIntoViewIfNeeded,
-      evaluate: async (_fn: unknown, args: { scrollAlignment?: unknown }) => {
-        alignments.push(args?.scrollAlignment);
-        return alignments.length < 2 ? { kind: 'covered' } : { kind: 'center' };
-      },
-      click,
-    } as unknown as ElementHandle;
-
-    await nativeClick(element, { timeout: 2_000, noWaitAfter: true });
-
-    expect(scrollIntoViewIfNeeded).toHaveBeenCalledTimes(1);
-    expect(alignments).toEqual([undefined, { block: 'center', inline: 'center' }]);
-    expect(click).toHaveBeenCalledTimes(1);
-  });
-
-  it('does not dispatch a click if aborted while the async probe is pending', async () => {
-    const controller = new AbortController();
-    const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const element = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => {
-        controller.abort();
-        return { kind: 'position', x: 20, y: 10 };
-      },
-      click,
-    });
-
-    await expect(nativeClick(element, { timeout: 2_000, signal: controller.signal })).rejects.toBeInstanceOf(
-      errors.TimeoutError,
-    );
-    expect(click).not.toHaveBeenCalled();
-
-    const controller2 = new AbortController();
-    const fallbackClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const failingElement = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => {
-        controller2.abort();
-        throw new TypeError('probe failed');
-      },
-      click: fallbackClick,
-    });
-
-    await expect(nativeClick(failingElement, { timeout: 2_000, signal: controller2.signal })).rejects.toBeInstanceOf(
-      errors.TimeoutError,
-    );
-    expect(fallbackClick).not.toHaveBeenCalled();
+    for (const throws of [false, true]) {
+      const controller = new AbortController();
+      const click = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+      await expect(
+        nativeClick(
+          fakeElement({
+            scrollIntoViewIfNeeded: async () => undefined,
+            evaluate: async () => {
+              controller.abort();
+              if (throws) throw new TypeError('probe failed');
+              return { kind: 'position', x: 20, y: 10 };
+            },
+            click,
+          }),
+          { timeout: 2_000, signal: controller.signal },
+        ),
+      ).rejects.toBeInstanceOf(errors.TimeoutError);
+      expect(click).not.toHaveBeenCalled();
+    }
   });
 
   it('falls back to a direct Playwright click when probing is unavailable or throws', async () => {
@@ -179,119 +122,109 @@ describe('nativeClick', () => {
     expect(brokenProbeClick.mock.calls[0]?.[0]?.position).toBeUndefined();
   });
 
-  it('redirects a covered or hidden checkbox/radio through the dispatch-guarded verified label click', async () => {
+  it('redirects a covered checkbox/radio through a verified label click and caps timeout before falling back to scroll retry', async () => {
+    const page = {} as unknown as Page;
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
+      name: 'Window seat',
+      visibleLabel: 'Window seat',
+      role: '',
+      tag: 'label',
+      type: '',
+      href: null,
+      transaction: false,
+    });
+
+    // 1. Verified label click succeeds without touching the covered input.
     const inputClick = vi.fn(async () => undefined);
     const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const inputEl = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click: inputClick,
-    });
-    const labelEl = {
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'center' }),
-      click: labelClick,
-    } as unknown as ElementHandle;
-    const page = {} as unknown as Page;
-
+    const labelEl = { click: labelClick } as unknown as ElementHandle;
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
       (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
         ? { status: 'clicked', guard: 'allowed' }
         : { status: 'not_attempted' },
     );
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
-      name: 'Window seat',
-      visibleLabel: 'Window seat',
-      role: '',
-      tag: 'label',
-      type: '',
-      href: null,
-      transaction: false,
-    });
-
-    await nativeClick(inputEl, { page, timeout: 2_000, noWaitAfter: true });
+    await nativeClick(
+      fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'covered' }),
+        click: inputClick,
+      }),
+      { page, timeout: 2_000, noWaitAfter: true },
+    );
     expect(inputClick).not.toHaveBeenCalled();
-    expect(labelClick).toHaveBeenCalledTimes(1);
     expect(labelClick.mock.calls[0]?.[0]?.position).toEqual({ x: 12, y: 12 });
-  });
 
-  it('caps label-redirect timeout and retries scroll alignments before giving up on a covered input', async () => {
+    // 2. Timed-out label click is capped <= 1_000ms and lets scroll retries uncover the input.
     let probes = 0;
-    const inputClick = vi.fn(async () => undefined);
-    const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
+    const retriedInputClick = vi.fn(async () => undefined);
+    const slowLabelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
       throw new errors.TimeoutError('Label temporarily covered');
     });
-    const inputEl = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => {
-        probes += 1;
-        return probes <= 4 ? { kind: 'covered', mayHaveLabel: true } : { kind: 'center' };
-      },
-      click: inputClick,
-    });
-    const labelEl = {
-      click: labelClick,
-    } as unknown as ElementHandle;
-    const page = {} as unknown as Page;
-
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      (await run({ handle: labelEl, position: { x: 10, y: 10 } }))
+      (await run({ handle: { click: slowLabelClick } as unknown as ElementHandle, position: { x: 10, y: 10 } }))
         ? { status: 'clicked', guard: 'allowed' }
         : { status: 'not_attempted' },
     );
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
-      name: 'Window seat',
-      visibleLabel: 'Window seat',
-      role: '',
-      tag: 'label',
-      type: '',
-      href: null,
-      transaction: false,
-    });
-
-    await nativeClick(inputEl, { page, timeout: 2_000, noWaitAfter: true });
-    expect(labelClick).toHaveBeenCalledTimes(1);
-    expect(labelClick.mock.calls[0]?.[0]?.timeout).toBeLessThanOrEqual(1_000);
-    expect(inputClick).toHaveBeenCalledTimes(1);
+    await nativeClick(
+      fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => (++probes <= 4 ? { kind: 'covered', mayHaveLabel: true } : { kind: 'center' }),
+        click: retriedInputClick,
+      }),
+      { page, timeout: 2_000, noWaitAfter: true },
+    );
+    expect(slowLabelClick).toHaveBeenCalledTimes(1);
+    expect(slowLabelClick.mock.calls[0]?.[0]?.timeout).toBeLessThanOrEqual(1_000);
+    expect(retriedInputClick).toHaveBeenCalledTimes(1);
   });
 
   it('refuses label redirect when the verified label or input classifies as non-ordinary (such as consent_control)', async () => {
-    const inputClick = vi.fn(async () => {
-      throw new errors.TimeoutError('Element is covered');
-    });
-    const labelClick = vi.fn(async () => undefined);
-    const inputEl = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click: inputClick,
-    });
-    const labelEl = {
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'center' }),
-      click: labelClick,
-    } as unknown as ElementHandle;
-    const page = {} as unknown as Page;
+    vi.useFakeTimers();
+    try {
+      const inputClick = vi.fn(async () => {
+        throw new errors.TimeoutError('Element is covered');
+      });
+      const labelClick = vi.fn(async () => undefined);
+      const inputEl = fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'covered' }),
+        click: inputClick,
+      });
+      const labelEl = {
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'center' }),
+        click: labelClick,
+      } as unknown as ElementHandle;
+      const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
-        ? { status: 'clicked', guard: 'allowed' }
-        : { status: 'not_attempted' },
-    );
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
-      name: 'Send me offers',
-      visibleLabel: 'Send me offers',
-      role: '',
-      tag: 'label',
-      type: '',
-      href: null,
-      transaction: false,
-      toggles: { kind: 'checkbox', label: 'Send me offers' },
-    });
+      vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
+        (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
+          ? { status: 'clicked', guard: 'allowed' }
+          : { status: 'not_attempted' },
+      );
+      const factsSpy = vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
+        name: 'Send me offers',
+        visibleLabel: 'Send me offers',
+        role: '',
+        tag: 'label',
+        type: '',
+        href: null,
+        transaction: false,
+        toggles: { kind: 'checkbox', label: 'Send me offers' },
+      });
 
-    await expect(nativeClick(inputEl, { page, timeout: 150, noWaitAfter: true })).rejects.toBeInstanceOf(
-      errors.TimeoutError,
-    );
-    expect(labelClick).not.toHaveBeenCalled();
+      const pending = nativeClick(inputEl, { page, timeout: 120, noWaitAfter: true }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(factsSpy).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(120);
+      const error = await pending;
+      expect(error).toBeInstanceOf(NativeClickActionabilityError);
+      expect(error).toBeInstanceOf(errors.TimeoutError);
+      expect((error as NativeClickActionabilityError).cause).toBe('target_covered');
+      expect(labelClick).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('bounds post-timeout diagnostic probes and rechecks cancellation before the final fallback click', async () => {
@@ -393,60 +326,46 @@ describe('nativeClick', () => {
   });
 
   it('throws typed NativeClickActionabilityError causes from structured probe states without parsing Playwright error strings', async () => {
-    const covered = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click: async () => {
-        throw new errors.TimeoutError('generic message mentioning disabled and detached');
-      },
-    });
-    await expect(nativeClick(covered, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
-      cause: 'target_covered',
-    });
+    vi.useFakeTimers();
+    try {
+      for (const [kind, expectedCause, clickMessage] of [
+        ['covered', 'target_covered', 'generic message mentioning disabled and detached'],
+        ['not_visible', 'target_hidden', 'generic message'],
+        ['disabled', 'target_disabled', 'generic message'],
+        ['center', 'actionability_timeout', 'Element is covered by another element'],
+      ] as const) {
+        const evaluate = vi.fn(async () => ({ kind }));
+        const el = fakeElement({
+          scrollIntoViewIfNeeded: async () => undefined,
+          evaluate,
+          click: async () => {
+            throw new errors.TimeoutError(clickMessage);
+          },
+        });
+        const pending = nativeClick(el, { timeout: 120, noWaitAfter: true }).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(evaluate, kind).toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(120);
+        const error = await pending;
+        expect(error, kind).toBeInstanceOf(NativeClickActionabilityError);
+        expect(error, kind).toMatchObject({ cause: expectedCause });
+      }
 
-    const hidden = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'not_visible' }),
-      click: async () => {
-        throw new errors.TimeoutError('generic message');
-      },
-    });
-    await expect(nativeClick(hidden, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
-      cause: 'target_hidden',
-    });
-
-    const disabled = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'disabled' }),
-      click: async () => {
-        throw new errors.TimeoutError('generic message');
-      },
-    });
-    await expect(nativeClick(disabled, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
-      cause: 'target_disabled',
-    });
-
-    const detached = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'detached' }),
-      click: async () => undefined,
-    });
-    const detachedError = await nativeClick(detached, { timeout: 120, noWaitAfter: true }).catch(
-      (error: unknown) => error,
-    );
-    expect(detachedError).toBeInstanceOf(NativeClickActionabilityError);
-    expect(detachedError).toBeInstanceOf(errors.TimeoutError);
-    expect((detachedError as NativeClickActionabilityError).cause).toBe('target_detached');
-
-    const fallback = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'center' }),
-      click: async () => {
-        throw new errors.TimeoutError('Element is covered by another element');
-      },
-    });
-    await expect(nativeClick(fallback, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
-      cause: 'actionability_timeout',
-    });
+      const detachedClick = vi.fn(async () => undefined);
+      const detached = fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'detached' }),
+        click: detachedClick,
+      });
+      const detachedError = await nativeClick(detached, { timeout: 120, noWaitAfter: true }).catch(
+        (error: unknown) => error,
+      );
+      expect(detachedError).toBeInstanceOf(NativeClickActionabilityError);
+      expect(detachedError).toBeInstanceOf(errors.TimeoutError);
+      expect((detachedError as NativeClickActionabilityError).cause).toBe('target_detached');
+      expect(detachedClick).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

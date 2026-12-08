@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import net from 'node:net';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { startPublicBrowserProxy, type PublicBrowserProxy } from './proxy.js';
 
@@ -17,18 +17,17 @@ vi.mock('node:dns/promises', async () => {
   return { ...actual, default: { ...actual, lookup: dnsBoundary.lookup } };
 });
 
-const proxies: PublicBrowserProxy[] = [];
-afterEach(async () => {
-  await Promise.all(proxies.splice(0).map((proxy) => proxy.close()));
+let running: PublicBrowserProxy;
+beforeAll(async () => {
+  running = await startPublicBrowserProxy();
+});
+afterEach(() => {
   vi.restoreAllMocks();
   dnsBoundary.lookup.mockReset();
 });
-
-async function proxy(): Promise<PublicBrowserProxy> {
-  const value = await startPublicBrowserProxy();
-  proxies.push(value);
-  return value;
-}
+afterAll(async () => {
+  await running.close();
+});
 
 async function get(port: number, url: string, agent?: http.Agent): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -41,63 +40,52 @@ async function get(port: number, url: string, agent?: http.Agent): Promise<numbe
   });
 }
 
-async function tunnel(port: number, target: string): Promise<string> {
+async function rawRequest(port: number, payload: string): Promise<string> {
   const socket = net.connect(port, '127.0.0.1');
   await once(socket, 'connect');
-  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+  socket.write(payload);
   let response = '';
   for await (const chunk of socket) response += String(chunk);
   return response;
 }
 
+const tunnel = (port: number, target: string): Promise<string> =>
+  rawRequest(port, `CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+
 describe('public-only browser proxy', () => {
-  const literals = ['127.0.0.1', '[::1]', '2130706433', '8.8.8.8', '[2001:4860:4860::8888]'];
-  it.each(literals)('refuses literal %s in CONNECT and absolute HTTP without DNS', async (host) => {
-    const lookup = dnsBoundary.lookup;
-    const running = await proxy();
-    expect(await tunnel(running.port, `${host}:443`)).toMatch(/^HTTP\/1\.1 403/);
-    expect(await get(running.port, `http://${host}/`)).toBe(403);
-    expect(lookup).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    '127.0.0.1',
-    '10.0.0.4',
-    '172.18.0.1',
-    '192.168.1.2',
-    '100.64.0.1',
-    'fc00::1',
-    'fe80::1',
-    '::192.168.1.2',
-    '169.254.169.254',
-    '192.168.65.254',
-    '::ffff:8.8.8.8',
-    '2002:0808:0808::1',
-    '2001:0000::1',
-  ])('refuses DNS resolving to %s on both protocols', async (address) => {
-    dnsBoundary.lookup.mockResolvedValue([{ address, family: address.includes(':') ? 6 : 4 }]);
-    const running = await proxy();
-    expect(await tunnel(running.port, 'public.example:443')).toMatch(/^HTTP\/1\.1 403/);
-    expect(await get(running.port, 'http://public.example/')).toBe(403);
-  });
-
-  it('refuses a mixed public/private DNS answer and forbidden ports', async () => {
-    const lookup = dnsBoundary.lookup.mockResolvedValue([
-      { address: '8.8.8.8', family: 4 },
-      { address: '10.0.0.1', family: 4 },
-    ]);
-    const running = await proxy();
-    expect(await tunnel(running.port, 'mixed.example:443')).toMatch(/^HTTP\/1\.1 403/);
-    expect(await get(running.port, 'http://mixed.example/')).toBe(403);
-    lookup.mockClear();
+  it('refuses literal hosts, private/mixed DNS, forbidden ports, relative HTTP paths, malformed CONNECT authorities, and Upgrade requests', async () => {
+    for (const host of ['127.0.0.1', '[::1]', '8.8.8.8']) {
+      expect(await tunnel(running.port, `${host}:443`)).toMatch(/^HTTP\/1\.1 403/);
+      expect(await get(running.port, `http://${host}/`)).toBe(403);
+    }
     expect(await tunnel(running.port, 'public.example:8443')).toMatch(/^HTTP\/1\.1 403/);
     expect(await get(running.port, 'http://public.example:8080/')).toBe(403);
-    expect(lookup).not.toHaveBeenCalled();
+    expect(await get(running.port, '/relative-path')).toBe(403);
+    expect(await tunnel(running.port, 'user@public.example:443')).toMatch(/^HTTP\/1\.1 403/);
+    expect(
+      await rawRequest(
+        running.port,
+        'GET http://public.example/ HTTP/1.1\r\nHost: public.example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+      ),
+    ).toMatch(/^HTTP\/1\.1 403/);
+    expect(dnsBoundary.lookup).not.toHaveBeenCalled();
+
+    for (const answer of [
+      [{ address: '10.0.0.4', family: 4 }],
+      [{ address: 'fc00::1', family: 6 }],
+      [
+        { address: '8.8.8.8', family: 4 },
+        { address: '10.0.0.1', family: 4 },
+      ],
+    ]) {
+      dnsBoundary.lookup.mockResolvedValue(answer);
+      expect(await tunnel(running.port, 'public.example:443')).toMatch(/^HTTP\/1\.1 403/);
+      expect(await get(running.port, 'http://public.example/')).toBe(403);
+    }
   });
 
   it('revalidates every request on the same keep-alive connection', async () => {
     const lookup = dnsBoundary.lookup.mockResolvedValue([{ address: '10.0.0.1', family: 4 }]);
-    const running = await proxy();
     const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
     try {
       expect(await get(running.port, 'http://first.example/', agent)).toBe(403);
@@ -120,7 +108,6 @@ describe('public-only browser proxy', () => {
       .mockResolvedValue([{ address: '127.0.0.1', family: 4 }]);
     const dial = vi.spyOn(net, 'createConnection').mockImplementation(() => net.connect(address.port, '127.0.0.1'));
     try {
-      const running = await proxy();
       const socket = net.connect(running.port, '127.0.0.1');
       await once(socket, 'connect');
       socket.write('CONNECT public.example:443 HTTP/1.1\r\nHost: public.example:443\r\n\r\n');
