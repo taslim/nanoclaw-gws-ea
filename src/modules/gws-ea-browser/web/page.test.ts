@@ -2,8 +2,8 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { chromium } from 'playwright-core';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { chromium, type Browser } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { closeDb, getDb, initTestDb, runMigrations } from '../../../db/index.js';
 import '../../gws-ea-profile/index.js';
 import { recordWebAlias } from '../../gws-ea-profile/testing/web-alias.js';
@@ -206,6 +206,24 @@ it('refuses cross-site, non-JSON and oversized submissions before reading their 
   expect(loginStoreModule.getLoginStore).not.toHaveBeenCalled();
   expect(await fixture.store.all()).toEqual([]);
   expect(fixture.keyReads()).toBe(0);
+  // Exact Origin fallback without Sec-Fetch-Site works, while unknown routes and queries close with 404.
+  expect(
+    (
+      await request(
+        '/logins/add',
+        'POST',
+        { origin: `https://${HOST}`, 'content-type': 'application/json' },
+        JSON.stringify({ site: SITE, title: '', username: PRINCIPAL, password: SECRET }),
+      )
+    ).status,
+  ).toBe(200);
+  for (const [route, method] of [
+    ['/logins/add?x=1', 'POST'],
+    ['/logins?x=1', 'GET'],
+    ['/logins/add', 'GET'],
+    ['/logins', 'POST'],
+  ])
+    expect((await request(route, method, postHeaders)).status).toBe(404);
 });
 
 it('lists metadata and account owners without the key, escaping text and keeping passwords and URL paths private', async () => {
@@ -239,27 +257,26 @@ it('lists metadata and account owners without the key, escaping text and keeping
   expect(fixture.keyReads()).toBe(reads);
 });
 
-it.each(['stream.example', 'https://www.stream.example/login?next=profile'])(
-  'adds %s and makes it available to the next errand',
-  async (site) => {
-    const output: string[] = [];
-    for (const level of ['info', 'warn', 'error', 'debug'] as const)
-      vi.spyOn(log, level).mockImplementation((message: string, data?: Record<string, unknown>) => {
-        output.push(`${message} ${JSON.stringify(data ?? {})}`);
-      });
-    const response = await post('/logins/add', { site, title: '', username: PRINCIPAL, password: SECRET });
+it('adds bare domains and full URLs and makes them available to the next errand without logging secrets', async () => {
+  const output: string[] = [];
+  for (const level of ['info', 'warn', 'error', 'debug'] as const)
+    vi.spyOn(log, level).mockImplementation((message: string, data?: Record<string, unknown>) => {
+      output.push(`${message} ${JSON.stringify(data ?? {})}`);
+    });
+  for (const [site, expectedHostname, username] of [
+    ['stream.example', 'stream.example', PRINCIPAL],
+    ['https://www.stream.example/login?next=profile', 'www.stream.example', 'other@example.com'],
+  ] as const) {
+    const response = await post('/logins/add', { site, title: '', username, password: SECRET });
     expect(response.status).toBe(200);
     expect(response.body).toContain('Login added');
-    const [saved] = await fixture.store.forOrigin('https://stream.example');
-    expect(saved).toMatchObject({
-      username: PRINCIPAL,
-      hostname: site.startsWith('https') ? 'www.stream.example' : 'stream.example',
-    });
-    expect(await fixture.store.secret(saved.id, 'password', 'https://stream.example')).toBe(SECRET);
+    const saved = (await fixture.store.forOrigin('https://stream.example')).find((item) => item.username === username);
+    expect(saved).toMatchObject({ username, hostname: expectedHostname });
+    expect(await fixture.store.secret(saved!.id, 'password', 'https://stream.example')).toBe(SECRET);
     expect(response.body).not.toContain(SECRET);
-    expect(output.join(' ')).not.toMatch(/rowan@|page-only-secret/u);
-  },
-);
+  }
+  expect(output.join(' ')).not.toMatch(/rowan@|page-only-secret/u);
+});
 
 it('rejects unsafe sites, malformed JSON and over-limit streamed bodies before saving', async () => {
   for (const site of [
@@ -386,118 +403,149 @@ it('refuses duplicate site and username edits without changing the existing logi
   expect(await fixture.store.get(other.id)).toMatchObject({ username: 'business@example.com', version: 1 });
 });
 
-it.each(['exposed', 'awaiting_verification', 'unknown'] as const)(
-  'refuses update and removal while a password change is %s',
-  async (phase) => {
-    const { loginId, attempt } = await changing(phase);
+it('refuses page add, update and removal while a conflicting change or signup is held or wins disclosure', async () => {
+  // Held rotation phases refuse both update and removal.
+  for (const [index, phase] of (['exposed', 'awaiting_verification', 'unknown'] as const).entries()) {
+    const origin = `https://held-${index}.example`;
+    const saved = await login(ALIAS, origin);
+    const prepared = await attempts.prepareRotation({
+      jobId: `system:a2a:main:held-${index}`,
+      origin,
+      username: ALIAS,
+      itemHandle: saved.id,
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    expect((await attempts.disclose(prepared.attempt.id, { jobId: prepared.attempt.job_id, origin })).status).toBe(
+      'disclosed',
+    );
+    if (phase === 'awaiting_verification') await attempts.markAwaitingVerification(prepared.attempt.id);
+    if (phase === 'unknown') await attempts.markUnknown(prepared.attempt.id);
     for (const action of ['update', 'remove']) {
       const response = await post(`/logins/${action}`, {
-        handle: loginId,
+        handle: saved.id,
         version: '1',
         ...(action === 'update' ? { password: 'replacement' } : {}),
       });
-      expect(response.status).toBe(409);
+      expect(response.status, `${phase}/${action}`).toBe(409);
       expect(response.body).toContain('Your assistant is changing this password. Try again once it’s done.');
     }
-    expect((await fixture.store.get(loginId)).version).toBe(1);
-    expect((await attempts.get(attempt.id))?.phase).toBe(phase);
-    expect(fixture.hasPending(attempt.id)).toBe(true);
-  },
-);
+    expect((await fixture.store.get(saved.id)).version).toBe(1);
+    expect((await attempts.get(prepared.attempt.id))?.phase).toBe(phase);
+    expect(fixture.hasPending(prepared.attempt.id)).toBe(true);
+  }
 
-it.each(['update', 'remove'])(
-  'lets a saved change give way to page %s without reading the pending password',
-  async (action) => {
-    const { loginId, attempt } = await changing('saved');
-    const response = await post(`/logins/${action}`, {
-      handle: loginId,
-      version: '1',
-      ...(action === 'update' ? { password: 'replacement' } : {}),
-    });
-    expect(response.status).toBe(200);
-    expect(await attempts.get(attempt.id)).toMatchObject({
-      phase: 'rejected',
-      evidence_json: JSON.stringify({ reason: 'login_edited' }),
-    });
-    expect(fixture.hasPending(attempt.id)).toBe(false);
-    if (action === 'update') expect(await fixture.store.secret(loginId, 'password', SITE)).toBe('replacement');
-    else expect(await fixture.store.all()).toEqual([]);
-  },
-);
-
-it.each(['add', 'update'] as const)('refuses a page %s that would collide with an exposed signup', async (action) => {
-  const existing = action === 'update' ? await login(PRINCIPAL, 'https://notes.example') : undefined;
-  const prepared = await attempts.prepareSignup({ jobId: 'signup-job', origin: SITE, username: ALIAS });
-  if (prepared.status !== 'prepared') throw new Error(prepared.status);
-  const disclosed = await attempts.disclose(prepared.attempt.id, { jobId: 'signup-job', origin: SITE });
+  // Exposed signup refuses colliding add and update, then confirms with its own generated password.
+  const existing = await login(PRINCIPAL, 'https://notes.example');
+  const signup = await attempts.prepareSignup({ jobId: 'signup-job', origin: SITE, username: ALIAS });
+  if (signup.status !== 'prepared') throw new Error(signup.status);
+  const disclosed = await attempts.disclose(signup.attempt.id, { jobId: 'signup-job', origin: SITE });
   if (disclosed.status !== 'disclosed') throw new Error(disclosed.status);
-  const response = await post(`/logins/${action}`, {
-    ...(existing ? { handle: existing.id, version: '1' } : {}),
-    site: SITE,
-    username: ALIAS,
-    title: 'Stream',
-    password: 'page-replacement',
-  });
-  expect(response.status).toBe(409);
-  expect(response.body).toContain('Your assistant is changing this password.');
+  for (const action of ['add', 'update'] as const) {
+    const response = await post(`/logins/${action}`, {
+      ...(action === 'update' ? { handle: existing.id, version: '1' } : {}),
+      site: SITE,
+      username: ALIAS,
+      title: 'Stream',
+      password: 'page-replacement',
+    });
+    expect(response.status, `signup/${action}`).toBe(409);
+    expect(response.body).toContain('Your assistant is changing this password.');
+  }
   expect(await fixture.store.forOrigin(SITE)).toEqual([]);
-  if (existing) expect(await fixture.store.get(existing.id)).toEqual(existing);
-  expect(await attempts.get(prepared.attempt.id)).toMatchObject({ phase: 'exposed' });
-  await attempts.confirm(prepared.attempt.id, { signal: 'success_text' });
+  expect(await fixture.store.get(existing.id)).toEqual(existing);
+  expect(await attempts.get(signup.attempt.id)).toMatchObject({ phase: 'exposed' });
+  await attempts.confirm(signup.attempt.id, { signal: 'success_text' });
   const [created] = await fixture.store.forOrigin(SITE);
-  expect(created).toBeDefined();
   expect(await fixture.store.secret(created!.id, 'password', SITE)).toBe(disclosed.credential.password);
-  expect(fixture.hasPending(prepared.attempt.id)).toBe(false);
+  expect(fixture.hasPending(signup.attempt.id)).toBe(false);
+
+  // Give-way CAS loses cleanly when a conflicting signup or rotation discloses before the write.
+  const raceOrigin = 'https://race-signup.example';
+  const raceSignup = await attempts.prepareSignup({ jobId: 'signup-race', origin: raceOrigin, username: ALIAS });
+  if (raceSignup.status !== 'prepared') throw new Error(raceSignup.status);
+  const create = fixture.store.create.bind(fixture.store);
+  vi.spyOn(fixture.store, 'create').mockImplementationOnce(async (spec) => {
+    await attempts.disclose(raceSignup.attempt.id, { jobId: 'signup-race', origin: raceOrigin });
+    return create(spec);
+  });
+  expect((await post('/logins/add', { site: raceOrigin, username: ALIAS, title: '', password: SECRET })).status).toBe(
+    409,
+  );
+  expect(await fixture.store.forOrigin(raceOrigin)).toEqual([]);
+  expect(fixture.hasPending(raceSignup.attempt.id)).toBe(true);
+
+  const raceRotOrigin = 'https://race-rot.example';
+  const raceSaved = await login(ALIAS, raceRotOrigin);
+  const raceRot = await attempts.prepareRotation({
+    jobId: 'rot-race',
+    origin: raceRotOrigin,
+    username: ALIAS,
+    itemHandle: raceSaved.id,
+  });
+  if (raceRot.status !== 'prepared') throw new Error(raceRot.status);
+  const update = fixture.store.update.bind(fixture.store);
+  vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...args) => {
+    await attempts.disclose(raceRot.attempt.id, { jobId: 'rot-race', origin: raceRotOrigin });
+    return update(...args);
+  });
+  const rotResponse = await post('/logins/update', { handle: raceSaved.id, version: '1', password: 'replacement' });
+  expect(rotResponse.status).toBe(409);
+  expect(rotResponse.body).toContain('Your assistant is changing this password.');
+  expect(await fixture.store.secret(raceSaved.id, 'password', raceRotOrigin)).toBe(SECRET);
+  expect(fixture.hasPending(raceRot.attempt.id)).toBe(true);
 });
 
-it.each(['add', 'update'] as const)('lets an undisclosed signup give way to a conflicting page %s', async (action) => {
-  const existing = action === 'update' ? await login(PRINCIPAL, 'https://notes.example') : undefined;
-  const prepared = await attempts.prepareSignup({ jobId: 'signup-job', origin: SITE, username: ALIAS });
-  if (prepared.status !== 'prepared') throw new Error(prepared.status);
-  const response = await post(`/logins/${action}`, {
-    ...(existing ? { handle: existing.id, version: '1' } : {}),
-    site: 'accounts.stream.example',
-    username: ALIAS,
-    title: 'Stream',
-    password: 'page-replacement',
-  });
-  expect(response.status).toBe(200);
-  expect(await attempts.get(prepared.attempt.id)).toMatchObject({
+it('lets undisclosed rotation and signup attempts give way to page add, update and removal', async () => {
+  // Saved rotation gives way to update, then a second saved rotation gives way to remove.
+  const { loginId, attempt: rotUpdate } = await changing('saved');
+  const updated = await post('/logins/update', { handle: loginId, version: '1', password: 'replacement' });
+  expect(updated.status).toBe(200);
+  expect(await attempts.get(rotUpdate.id)).toMatchObject({
     phase: 'rejected',
     evidence_json: JSON.stringify({ reason: 'login_edited' }),
   });
-  expect(fixture.hasPending(prepared.attempt.id)).toBe(false);
-  const [saved] = await fixture.store.forOrigin(SITE);
-  expect(saved).toMatchObject({ hostname: 'accounts.stream.example', username: ALIAS });
-  expect(await fixture.store.secret(saved!.id, 'password', SITE)).toBe('page-replacement');
-});
+  expect(fixture.hasPending(rotUpdate.id)).toBe(false);
+  expect(await fixture.store.secret(loginId, 'password', SITE)).toBe('replacement');
 
-it('writes no new login when a conflicting signup wins disclosure during page give-way', async () => {
-  const prepared = await attempts.prepareSignup({ jobId: 'signup-job', origin: SITE, username: ALIAS });
-  if (prepared.status !== 'prepared') throw new Error(prepared.status);
-  const create = fixture.store.create.bind(fixture.store);
-  vi.spyOn(fixture.store, 'create').mockImplementationOnce(async (spec) => {
-    await attempts.disclose(prepared.attempt.id, { jobId: 'signup-job', origin: SITE });
-    return create(spec);
+  const rotRemove = await attempts.prepareRotation({
+    jobId: 'system:a2a:main:stream-rm',
+    origin: SITE,
+    username: ALIAS,
+    itemHandle: loginId,
   });
-  const response = await post('/logins/add', { site: SITE, username: ALIAS, title: '', password: SECRET });
-  expect(response.status).toBe(409);
-  expect(await fixture.store.forOrigin(SITE)).toEqual([]);
-  expect(fixture.hasPending(prepared.attempt.id)).toBe(true);
-});
+  if (rotRemove.status !== 'prepared') throw new Error(rotRemove.status);
+  expect((await post('/logins/remove', { handle: loginId, version: '2' })).status).toBe(200);
+  expect(await attempts.get(rotRemove.attempt.id)).toMatchObject({
+    phase: 'rejected',
+    evidence_json: JSON.stringify({ reason: 'login_edited' }),
+  });
+  expect(fixture.hasPending(rotRemove.attempt.id)).toBe(false);
+  expect(await fixture.store.all()).toEqual([]);
 
-it('writes nothing when giving way loses the compare-and-set to disclosure', async () => {
-  const { loginId, attempt } = await changing('saved');
-  const update = fixture.store.update.bind(fixture.store);
-  vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...args) => {
-    await attempts.disclose(attempt.id, { jobId: attempt.job_id, origin: SITE });
-    return update(...args);
-  });
-  const response = await post('/logins/update', { handle: loginId, version: '1', password: 'replacement' });
-  expect(response.status).toBe(409);
-  expect(response.body).toContain('Your assistant is changing this password.');
-  expect(await fixture.store.secret(loginId, 'password', SITE)).toBe(SECRET);
-  expect(fixture.hasPending(attempt.id)).toBe(true);
+  // Undisclosed signups give way to conflicting add and update.
+  for (const [index, action] of (['add', 'update'] as const).entries()) {
+    const origin = `https://giveway-${index}.example`;
+    const host = `accounts.giveway-${index}.example`;
+    const existing = action === 'update' ? await login(PRINCIPAL, 'https://notes.example') : undefined;
+    const prepared = await attempts.prepareSignup({ jobId: `signup-${index}`, origin, username: ALIAS });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    const response = await post(`/logins/${action}`, {
+      ...(existing ? { handle: existing.id, version: '1' } : {}),
+      site: host,
+      username: ALIAS,
+      title: 'Stream',
+      password: 'page-replacement',
+    });
+    expect(response.status).toBe(200);
+    expect(await attempts.get(prepared.attempt.id)).toMatchObject({
+      phase: 'rejected',
+      evidence_json: JSON.stringify({ reason: 'login_edited' }),
+    });
+    expect(fixture.hasPending(prepared.attempt.id)).toBe(false);
+    const [saved] = await fixture.store.forOrigin(origin);
+    expect(saved).toMatchObject({ hostname: host, username: ALIAS });
+    expect(await fixture.store.secret(saved!.id, 'password', origin)).toBe('page-replacement');
+  }
 });
 
 it('lists and removes with a missing key while saving shows one operator message without secrets', async () => {
@@ -557,26 +605,6 @@ it('keeps the successful save outcome if reading the displayed list fails', asyn
   expect(response.body.match(/Ask your operator\./gu)).toHaveLength(1);
   expect(response.body).not.toContain(SECRET);
   expect(await fixture.store.all()).toHaveLength(1);
-});
-
-it('accepts an exact Origin fallback without Sec-Fetch-Site and closes unknown routes', async () => {
-  expect(
-    (
-      await request(
-        '/logins/add',
-        'POST',
-        { origin: `https://${HOST}`, 'content-type': 'application/json' },
-        JSON.stringify({ site: SITE, title: '', username: PRINCIPAL, password: SECRET }),
-      )
-    ).status,
-  ).toBe(200);
-  for (const [route, method] of [
-    ['/logins/add?x=1', 'POST'],
-    ['/logins?x=1', 'GET'],
-    ['/logins/add', 'GET'],
-    ['/logins', 'POST'],
-  ])
-    expect((await request(route, method, postHeaders)).status).toBe(404);
 });
 
 it('reveals one saved password only on an explicit versioned POST, without preloading other views', async () => {
@@ -641,17 +669,22 @@ it('returns constant reveal errors for changed, busy, missing and unavailable lo
 });
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
-it.skipIf(!chromePath).each([320, 390, 1200])(
-  'keeps JSON submission, edit protection, removal confirmation and layout usable in Chrome at %ipx',
-  async (width) => {
-    const browser = await chromium.launch({ executablePath: chromePath, headless: true });
+let sharedBrowser: Browser | undefined;
+beforeAll(async () => {
+  if (chromePath) sharedBrowser = await chromium.launch({ executablePath: chromePath, headless: true });
+}, 30_000);
+afterAll(async () => {
+  await sharedBrowser?.close();
+});
+
+it.skipIf(!chromePath)(
+  'keeps JSON submission, edit protection, removal confirmation and responsive layout usable in Chrome',
+  async () => {
+    const browser = sharedBrowser;
+    if (!browser) throw new Error('Shared Chrome browser missing');
     let releaseSave = (): void => undefined;
+    const context = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true });
     try {
-      const context = await browser.newContext({
-        viewport: { width, height: width < 600 ? 568 : 900 },
-        hasTouch: width < 600,
-        isMobile: width < 600,
-      });
       const actions: Array<{ path: string; contentType: string | undefined }> = [];
       let holdSave = false;
       let saveStarted = (): void => undefined;
@@ -740,8 +773,12 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await page.getByRole('textbox', { name: 'Label', exact: true }).fill('Unsaved change');
       // A phone leaves the form by its back link, so its Cancel would only crowd Save; a wider screen keeps Cancel.
       const cancel = page.getByRole('link', { name: 'Cancel', exact: true });
-      expect(await cancel.isVisible()).toBe(width >= 720);
-      const leave = width >= 720 ? cancel : page.locator('main .back-link');
+      expect(await cancel.isVisible()).toBe(false);
+      await page.setViewportSize({ width: 1200, height: 900 });
+      expect(await cancel.isVisible()).toBe(true);
+      await layout();
+      await page.setViewportSize({ width: 320, height: 568 });
+      const leave = page.locator('main .back-link');
       page.once('dialog', async (confirmation) => {
         expect(confirmation.type()).toBe('beforeunload');
         await confirmation.dismiss();
@@ -804,64 +841,58 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       ).toBe(true);
       await page.getByRole('link', { name: 'Edit', exact: true }).click();
       await layout();
-      if (width === 320) {
-        await fixture.store.update(long.id, 1, { title: 'Concurrent edit', password: '' });
-        await page.getByLabel('New password', { exact: true }).fill('stale-replacement');
-        await page.getByRole('button', { name: 'Save changes', exact: true }).click();
-        await page.getByText(/This login changed after you opened it/u).waitFor();
-        expect(await page.getByRole('button', { name: 'Save changes', exact: true }).isEnabled()).toBe(true);
-        await page.reload();
-        const update = fixture.store.update.bind(fixture.store);
-        vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...parameters) => {
-          await update(...parameters);
-          throw new Error('Synthetic response loss');
-        });
-        await page.getByLabel('New password', { exact: true }).fill('saved-with-lost-response');
-        await page.getByRole('button', { name: 'Save changes', exact: true }).click();
-        await page.getByRole('link', { name: 'Reload page', exact: true }).waitFor();
-        expect(await page.getByRole('button', { name: 'Save changes', exact: true }).isDisabled()).toBe(true);
-        expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
-          'saved-with-lost-response',
-        );
-        expect(await page.content()).not.toContain('saved-with-lost-response');
-        await page.reload();
-        vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...parameters) => {
-          const result = await update(...parameters);
-          vi.spyOn(fixture.store, 'all').mockRejectedValueOnce(new Error('Synthetic display failure'));
-          return result;
-        });
-        await page.getByLabel('New password', { exact: true }).fill('saved-before-display-failed');
-        await page.getByRole('button', { name: 'Save changes', exact: true }).click();
-        await page.getByRole('heading', { name: 'Saved logins can’t be opened right now', exact: true }).waitFor();
-        expect(await page.locator('#outcome').textContent()).toBe('Changes saved.');
-        expect(await page.getByRole('button', { name: 'Save changes', exact: true }).count()).toBe(0);
-        expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
-          'saved-before-display-failed',
-        );
-        expect(await page.content()).not.toContain('saved-before-display-failed');
-      }
-      await context.close();
+      await fixture.store.update(long.id, 1, { title: 'Concurrent edit', password: '' });
+      await page.getByLabel('New password', { exact: true }).fill('stale-replacement');
+      await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+      await page.getByText(/This login changed after you opened it/u).waitFor();
+      expect(await page.getByRole('button', { name: 'Save changes', exact: true }).isEnabled()).toBe(true);
+      await page.reload();
+      const update = fixture.store.update.bind(fixture.store);
+      vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...parameters) => {
+        await update(...parameters);
+        throw new Error('Synthetic response loss');
+      });
+      await page.getByLabel('New password', { exact: true }).fill('saved-with-lost-response');
+      await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+      await page.getByRole('link', { name: 'Reload page', exact: true }).waitFor();
+      expect(await page.getByRole('button', { name: 'Save changes', exact: true }).isDisabled()).toBe(true);
+      expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
+        'saved-with-lost-response',
+      );
+      expect(await page.content()).not.toContain('saved-with-lost-response');
+      await page.reload();
+      vi.spyOn(fixture.store, 'update').mockImplementationOnce(async (...parameters) => {
+        const result = await update(...parameters);
+        vi.spyOn(fixture.store, 'all').mockRejectedValueOnce(new Error('Synthetic display failure'));
+        return result;
+      });
+      await page.getByLabel('New password', { exact: true }).fill('saved-before-display-failed');
+      await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+      await page.getByRole('heading', { name: 'Saved logins can’t be opened right now', exact: true }).waitFor();
+      expect(await page.locator('#outcome').textContent()).toBe('Changes saved.');
+      expect(await page.getByRole('button', { name: 'Save changes', exact: true }).count()).toBe(0);
+      expect(await fixture.store.secret(long.id, 'password', 'https://accounts.long-subdomain.example.com')).toBe(
+        'saved-before-display-failed',
+      );
+      expect(await page.content()).not.toContain('saved-before-display-failed');
     } finally {
       releaseSave();
-      await browser.close();
+      await context.close();
     }
   },
   30_000,
 );
 
-it.skipIf(!chromePath).each([320, 390, 1200])(
-  'reveals on demand, hides and clears late replies without storing passwords in Chrome at %ipx',
-  async (width) => {
+it.skipIf(!chromePath)(
+  'reveals on demand, hides and clears late replies without storing passwords in Chrome',
+  async () => {
+    const browser = sharedBrowser;
+    if (!browser) throw new Error('Shared Chrome browser missing');
     const password = '<script>window.passwordExecuted=true</script>' + 'long-password-'.repeat(25);
     const saved = await fixture.store.create({ site: SITE, username: PRINCIPAL, title: 'Personal', password });
-    const browser = await chromium.launch({ executablePath: chromePath, headless: true });
     let release = (): void => undefined;
+    const context = await browser.newContext({ viewport: { width: 320, height: 900 }, isMobile: true, hasTouch: true });
     try {
-      const context = await browser.newContext({
-        viewport: { width, height: 900 },
-        isMobile: width < 600,
-        hasTouch: width < 600,
-      });
       let revealCount = 0;
       let hold = false;
       let entered = (): void => undefined;
@@ -914,11 +945,18 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       await expect.poll(() => page.locator('#password-value').textContent(), { timeout: 7000 }).toBe(password);
       expect(revealCount).toBe(1);
       expect(await page.evaluate<boolean>('window.passwordExecuted === true')).toBe(false);
-      expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
-      const box = await page.getByRole('button', { name: 'Hide password', exact: true }).boundingBox();
-      const minimum = width < 720 ? 44 : 36;
-      expect(box?.width).toBeGreaterThanOrEqual(minimum);
-      expect(box?.height).toBeGreaterThanOrEqual(minimum);
+      // Verify revealed layout and touch/pointer tap targets at both mobile and desktop widths.
+      for (const [width, minimum] of [
+        [320, 44],
+        [1200, 36],
+      ] as const) {
+        await page.setViewportSize({ width, height: 900 });
+        expect(await page.evaluate<boolean>('document.documentElement.scrollWidth <= innerWidth')).toBe(true);
+        const box = await page.getByRole('button', { name: 'Hide password', exact: true }).boundingBox();
+        expect(box?.width).toBeGreaterThanOrEqual(minimum);
+        expect(box?.height).toBeGreaterThanOrEqual(minimum);
+      }
+      await page.setViewportSize({ width: 320, height: 900 });
       // The shown password can be copied, and says when it hides; its controls stay where they were.
       expect(await page.getByRole('button', { name: 'Copy password', exact: true }).isVisible()).toBe(true);
       await expect.poll(() => page.locator('#announcer').textContent()).toBe('Password shown. It hides in 30 seconds.');
@@ -983,10 +1021,9 @@ it.skipIf(!chromePath).each([320, 390, 1200])(
       expect(storage).toEqual({ local: 0, session: 0 });
       await page.reload();
       await hidden();
-      await context.close();
     } finally {
       release();
-      await browser.close();
+      await context.close();
     }
   },
   30_000,

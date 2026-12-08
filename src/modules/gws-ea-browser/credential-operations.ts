@@ -874,7 +874,7 @@ const freshSignal = (before: SiteState, now: SiteState, signal: Signal): boolean
  * after it. Only a signup is ever verified by email: a change's notice that
  * the site emailed the account says nothing about whether it took.
  */
-function websiteResult(kind: CredentialKind, before: SiteState, now: SiteState): WebsiteResult {
+export function websiteResult(kind: CredentialKind, before: SiteState, now: SiteState): WebsiteResult {
   const fresh = (signal: Signal): boolean => freshSignal(before, now, signal);
   if (kind === 'signup' && fresh('exists')) return 'account_exists';
   if (kind === 'rotation' && fresh('rejectedCurrent')) return 'current_password_rejected';
@@ -909,7 +909,7 @@ const awaitWebsite = (
   awaitSite(context, waitMs, async () => websiteResult(group.kind, before, await readSite(page, group)));
 
 /** A new account's own confirmation that its email is verified. Signed-in state counts only within the same document. */
-function verificationResult(before: SiteState, now: SiteState, sameDocument: boolean): 'verified' | 'none' {
+export function verificationResult(before: SiteState, now: SiteState, sameDocument: boolean): 'verified' | 'none' {
   return freshSignal(before, now, 'verified') ||
     freshSignal(before, now, 'signupSuccess') ||
     (sameDocument && freshSignal(before, now, 'signedIn') && !now.passwordForm)

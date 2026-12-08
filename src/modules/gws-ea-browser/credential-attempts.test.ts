@@ -352,18 +352,19 @@ it('rejects a refused response and removes its encrypted password atomically', a
   expect(fixture.keyReads()).toBe(reads);
 });
 
-it.each(['signup', 'rotation'] as const)(
-  'confirms a %s directly from exposure when the site proves success',
-  async (kind) => {
-    const source = kind === 'rotation' ? await owned() : undefined;
-    const attempt = source ? await rotation(source.id) : await signup();
-    await attempts.disclose(attempt.id, { jobId: JOB, origin: ORIGIN });
-    expect(await attempts.confirm(attempt.id, { signal: 'success_text' })).toMatchObject({
-      status: 'finalized',
-      attempt: { phase: 'finalized' },
-    });
-  },
-);
+it('confirms both signup and rotation directly from exposure when the site proves success', async () => {
+  const signupAttempt = await signup('soren_direct');
+  await attempts.disclose(signupAttempt.id, { jobId: JOB, origin: ORIGIN });
+  const finalizedSignup = await attempts.confirm(signupAttempt.id, { signal: 'success_text' });
+  expect(finalizedSignup).toMatchObject({ status: 'finalized', attempt: { phase: 'finalized' } });
+
+  const rotationAttempt = await rotation(finalizedSignup.attempt.owned_login_id!, 'soren_direct');
+  await attempts.disclose(rotationAttempt.id, { jobId: JOB, origin: ORIGIN });
+  expect(await attempts.confirm(rotationAttempt.id, { signal: 'success_text' })).toMatchObject({
+    status: 'finalized',
+    attempt: { phase: 'finalized' },
+  });
+});
 
 it('keeps generated values and page prose out of evidence', async () => {
   const attempt = await signup();
@@ -375,38 +376,50 @@ it('keeps generated values and page prose out of evidence', async () => {
   expect(await attempts.get(attempt.id)).toMatchObject({ phase: 'awaiting_verification', evidence_json: null });
 });
 
-it.each(['saved', 'exposed', 'awaiting_verification', 'unknown'] as const)(
-  'keeps a released %s attempt rejected after the central snapshot is restored',
-  async (phase) => {
-    const username = `soren_${phase}`;
-    const attempt = await signup(username);
-    if (phase !== 'saved') {
-      await attempts.disclose(attempt.id, { jobId: JOB, origin: ORIGIN });
-      if (phase === 'awaiting_verification') await attempts.markAwaitingVerification(attempt.id);
-      if (phase === 'unknown') await attempts.markUnknown(attempt.id);
-    }
-    const snapshot = await snapshotCentral();
+it('keeps released attempts across every active phase rejected after a central snapshot is restored', async () => {
+  const phases = ['saved', 'exposed', 'awaiting_verification', 'unknown'] as const;
+  const seeded = await Promise.all(
+    phases.map(async (phase) => {
+      const username = `soren_${phase}`;
+      const attempt = await signup(username);
+      if (phase !== 'saved') {
+        await attempts.disclose(attempt.id, { jobId: JOB, origin: ORIGIN });
+        if (phase === 'awaiting_verification') await attempts.markAwaitingVerification(attempt.id);
+        if (phase === 'unknown') await attempts.markUnknown(attempt.id);
+      }
+      return { phase, username, attempt };
+    }),
+  );
+  const snapshot = await snapshotCentral();
+  const principalLogins = [];
+  for (const { phase, username, attempt } of seeded) {
     if (phase === 'saved') await attempts.abandon(attempt.id);
     else {
       if (phase === 'exposed') await attempts.markUnknown(attempt.id);
       await attempts.release(attempt.id, 'principal-approved-release');
     }
-    const principalLogin = await fixture.store.create({
-      site: ORIGIN,
+    principalLogins.push({
       username,
-      title: 'Orchard',
-      password: 'principal-chosen-password',
+      attempt,
+      login: await fixture.store.create({
+        site: ORIGIN,
+        username,
+        title: 'Orchard',
+        password: 'principal-chosen-password',
+      }),
     });
-    await restoreCentral(snapshot);
-    fixture.setUnavailable(true);
-    const reads = fixture.keyReads();
-    await service().recover();
+  }
+  await restoreCentral(snapshot);
+  fixture.setUnavailable(true);
+  const reads = fixture.keyReads();
+  await service().recover();
+  for (const { username, attempt, login } of principalLogins) {
     expect(await attempts.get(attempt.id)).toMatchObject({ phase: 'rejected' });
-    expect(await attempts.accountForLogin(principalLogin)).toBe('principal');
+    expect(await attempts.accountForLogin(login)).toBe('principal');
     expect(await attempts.ownedHandle(ORIGIN, username)).toEqual({ status: 'not_owned' });
-    expect(fixture.keyReads()).toBe(reads);
-  },
-);
+  }
+  expect(fixture.keyReads()).toBe(reads);
+});
 
 it('keeps a disclosed password when the central rollback predates its attempt', async () => {
   const snapshot = await snapshotCentral();
@@ -433,20 +446,6 @@ it('keeps finalized non-email ownership when the central rollback predates its a
   expect(await attempts.accountForLogin(await fixture.store.get(login.id))).toBe('assistant');
 });
 
-it('refuses a direct login add while the same signup password has been disclosed', async () => {
-  const attempt = await signup('soren_busy');
-  await attempts.disclose(attempt.id, { jobId: JOB, origin: ORIGIN });
-  await expect(
-    fixture.store.create({
-      site: ORIGIN,
-      username: 'soren_busy',
-      title: 'Orchard',
-      password: 'principal-chosen-password',
-    }),
-  ).rejects.toMatchObject({ reason: 'login_busy' });
-  expect(await fixture.store.all()).toEqual([]);
-});
-
 it('enforces the atomic phase-password invariant in SQLite', async () => {
   const attempt = await signup();
   expect(() =>
@@ -459,9 +458,23 @@ it('enforces the atomic phase-password invariant in SQLite', async () => {
   expect(fixture.hasPending(attempt.id)).toBe(true);
 });
 
-it('reports a disclosed signup busy without needing its encryption key', async () => {
-  const attempt = await signup('soren_locked');
-  await attempts.disclose(attempt.id, { jobId: JOB, origin: ORIGIN });
+it('lets an undisclosed signup give way to conflicting store creates/updates, and reports a disclosed signup busy without reading the key', async () => {
+  const undisclosed = await signup('soren_giveway');
+  const created = await fixture.store.create({
+    site: ORIGIN,
+    username: 'soren_giveway',
+    title: 'Orchard',
+    password: 'principal-chosen-password',
+  });
+  expect(await attempts.get(undisclosed.id)).toMatchObject({
+    phase: 'rejected',
+    evidence_json: JSON.stringify({ reason: 'login_edited' }),
+  });
+  expect(fixture.hasPending(undisclosed.id)).toBe(false);
+  expect(await fixture.store.secret(created.id, 'password', ORIGIN)).toBe('principal-chosen-password');
+
+  const disclosed = await signup('soren_locked');
+  await attempts.disclose(disclosed.id, { jobId: JOB, origin: ORIGIN });
   fixture.setUnavailable(true);
   const reads = fixture.keyReads();
   await expect(

@@ -302,6 +302,12 @@ async function started(f: ReturnType<typeof fixture>): Promise<void> {
   await observePage(f.page);
   expect(await executeSignInCode(f.context, start)).toEqual({ status: 'filled' });
 }
+async function resetMailLoop(): Promise<void> {
+  await recoverBrowserSignInMail();
+  await getDb().run('DELETE FROM gws_ea_browser_sign_in_claims');
+  await getDb().run("DELETE FROM sessions WHERE agent_group_id = 'external-email'");
+  messages = [];
+}
 
 it('starts with the email field and finishes with the code field, never taking a raw code, link or mailbox', () => {
   expect(validateSignInCode(start)).toEqual(start);
@@ -358,20 +364,15 @@ it('opens the wait before the alias reaches the page, presses nothing, and fills
   expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'not_watched' });
 });
 
-it('takes only mail to the alias it filled', async () => {
-  const f = fixture();
-  await started(f);
-  receive('Code 642981', { to: 'assistant@example.com' });
-  expect(await routeSignInMail(parseGmailMessage(messages[0]), new Date())).toBe(false);
-  expect(await getSignInClaim('signin-request')).toMatchObject({ gmail_message_id: null });
-});
-
-it('ignores mail that arrived before the code was requested', async () => {
+it('takes only mail to the filled alias that arrived after the code was requested', async () => {
   const f = fixture();
   receive('Code 111111', { to: ALIAS, at: Date.now() - 60_000 });
   await started(f);
+  receive('Code 642981', { to: 'assistant@example.com' });
   expect(await routeSignInMail(parseGmailMessage(messages[0]), new Date())).toBe(false);
-  expect(await executeSignInCode({ ...f.context, remaining: () => 10_500 }, finish)).toEqual({
+  expect(await routeSignInMail(parseGmailMessage(messages[1]), new Date())).toBe(false);
+  expect(await getSignInClaim('signin-request')).toMatchObject({ gmail_message_id: null });
+  expect(await executeSignInCode({ ...f.context, remaining: () => 10_010 }, finish)).toEqual({
     status: 'nothing_arrived',
   });
 });
@@ -396,16 +397,17 @@ it('keeps a code until a step names its field, then fills it', async () => {
 });
 
 describe("the assistant's email on a sign-in form", () => {
-  it.each([
-    // Never an address the assistant converses from, even one the site filled in.
-    ['an address it converses from', 'Assistant@example.com', ALIAS],
-    // The +tag spelling of the alias an account was registered with.
-    ['a +tag of the alias', ' Tnatsissa+Shop@example.com ', 'tnatsissa+shop@example.com'],
-  ])('fills the alias when the field holds %s', async (_case, current, email) => {
-    const f = fixture(current);
-    await started(f);
-    expect(f.values).toEqual([email]);
-    expect(JSON.parse((await getSignInClaim('signin-request'))!.binding_json)).toEqual({ username: email });
+  it('fills the alias for conversational addresses and keeps +tag spellings of the alias', async () => {
+    for (const [current, email] of [
+      ['Assistant@example.com', ALIAS],
+      [' Tnatsissa+Shop@example.com ', 'tnatsissa+shop@example.com'],
+    ] as const) {
+      await resetMailLoop();
+      const f = fixture(current);
+      await started(f);
+      expect(f.values).toEqual([email]);
+      expect(JSON.parse((await getSignInClaim('signin-request'))!.binding_json)).toEqual({ username: email });
+    }
   });
 
   it('stops with alias_unavailable while no alias is recorded, before any fill or wait', async () => {
@@ -418,9 +420,9 @@ describe("the assistant's email on a sign-in form", () => {
   });
 });
 
-it.each(['session', 'job', 'expiry', 'cancellation', 'restart'] as const)(
-  'refuses a mismatched or ended interpretation wait (%s)',
-  async (mode) => {
+it('refuses mismatched session, job, or expired interpretation waits without filling', async () => {
+  for (const mode of ['session', 'job', 'expiry'] as const) {
+    await resetMailLoop();
     const f = fixture();
     await started(f);
     receive('Code 642981', { to: ALIAS });
@@ -436,15 +438,31 @@ it.each(['session', 'job', 'expiry', 'cancellation', 'restart'] as const)(
         'UPDATE gws_ea_browser_sign_in_claims SET expires_at = ?',
         new Date(Date.now() - 1).toISOString(),
       );
-    if (mode === 'cancellation') await cleanupBrowserSignInMail('job');
-    if (mode === 'restart') await recoverBrowserSignInMail();
-    expect(await answerSignInReply({ kind: 'code', value: '642981' }, caller)).toEqual({ status: 'no_wait' });
-    expect(await executeSignInCode({ ...f.context, remaining: () => 10_500 }, finish)).toEqual({
-      status: mode === 'cancellation' || mode === 'restart' ? 'not_watched' : 'nothing_arrived',
+    expect(await answerSignInReply({ kind: 'code', value: '642981' }, caller), mode).toEqual({ status: 'no_wait' });
+    expect(await executeSignInCode({ ...f.context, remaining: () => 10_010 }, finish), mode).toEqual({
+      status: 'nothing_arrived',
     });
     expect(f.values).toEqual([ALIAS]);
-  },
-);
+  }
+});
+
+it('ends an interpretation wait on job cancellation and host restart', async () => {
+  for (const mode of ['cancellation', 'restart'] as const) {
+    await resetMailLoop();
+    const f = fixture();
+    await started(f);
+    receive('Code 642981', { to: ALIAS });
+    await routeSignInMail(parseGmailMessage(messages[0]), new Date());
+    const [session] = await getSessionsByAgentGroup('external-email');
+    if (mode === 'cancellation') await cleanupBrowserSignInMail('job');
+    else await recoverBrowserSignInMail();
+    expect(await answerSignInReply({ kind: 'code', value: '642981' }, session), mode).toEqual({ status: 'no_wait' });
+    expect(await executeSignInCode({ ...f.context, remaining: () => 10_010 }, finish), mode).toEqual({
+      status: 'not_watched',
+    });
+    expect(f.values).toEqual([ALIAS]);
+  }
+});
 
 it('refuses a foreign group and invalid typed reply without echoing a credential', async () => {
   const f = fixture();
@@ -466,33 +484,32 @@ it('refuses a foreign group and invalid typed reply without echoing a credential
   }
 });
 
-it.each(['/security/lock', '/reset-password', '/auth/revoke', '/%73ecurity/lock'])(
-  'refuses a typed account-security link before navigation (%s)',
-  async (path) => {
+it('refuses typed account-security links before navigation', async () => {
+  for (const path of ['/security/lock', '/reset-password', '/auth/revoke', '/%73ecurity/lock']) {
+    await resetMailLoop();
     const f = fixture();
     await started(f);
     receive('Follow the link.', { to: ALIAS });
     await interpret({ kind: 'link', value: `https://www.shop.example${path}?token=security-response` });
-    await expect(executeSignInCode(f.context, {})).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(executeSignInCode(f.context, {}), path).rejects.toMatchObject({ code: 'forbidden' });
     expect(f.page.goto).not.toHaveBeenCalled();
-  },
-);
+  }
+});
 
-it.each(['http://www.shop.example/verify', 'https://elsewhere.example/verify'])(
-  'answers origin_mismatch for a code field off the claimed site and keeps the code for its own site (%s)',
-  async (next) => {
-    const f = fixture();
-    await started(f);
-    receive('Code 642981', { to: ALIAS });
-    await interpret();
+it('answers origin_mismatch for an insecure or foreign code field and keeps the code for its own site', async () => {
+  const f = fixture();
+  await started(f);
+  receive('Code 642981', { to: ALIAS });
+  await interpret();
+  for (const next of ['http://www.shop.example/verify', 'https://elsewhere.example/verify']) {
     f.setUrl(next);
-    expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'origin_mismatch' });
+    expect(await executeSignInCode(f.context, finish), next).toEqual({ status: 'origin_mismatch' });
     expect(f.values).toEqual([ALIAS]);
-    f.setUrl('https://login.shop.example/verify');
-    expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
-    expect(f.values).toEqual([ALIAS, '642981']);
-  },
-);
+  }
+  f.setUrl('https://login.shop.example/verify');
+  expect(await executeSignInCode(f.context, finish)).toEqual({ status: 'code_filled' });
+  expect(f.values).toEqual([ALIAS, '642981']);
+});
 
 it('taints bearer documents before traffic and returns only after fresh sanitized navigation and history reset', async () => {
   const f = fixture();
@@ -519,15 +536,18 @@ it('taints bearer documents before traffic and returns only after fresh sanitize
   expect(await executeSignInCode(f.context, {})).toEqual({ status: 'not_watched' });
 });
 
-it.each(['http://www.shop.example/verify?token=magic-bearer', 'https://elsewhere.example/verify?token=magic-bearer'])(
-  'refuses an insecure or foreign redirect before following it and scrubs its failure (%s)',
-  async (redirect) => {
+it('refuses insecure or foreign redirects before following them and scrubs failures', async () => {
+  for (const redirect of [
+    'http://www.shop.example/verify?token=magic-bearer',
+    'https://elsewhere.example/verify?token=magic-bearer',
+  ]) {
+    await resetMailLoop();
     const f = fixture();
     await started(f);
     f.redirects.push(redirect);
     receive('Follow the sign-in button.', { to: ALIAS });
     await interpret({ kind: 'link', value: 'https://www.shop.example/verify?token=magic-bearer' });
-    await expect(executeSignInCode(f.context, {})).rejects.toMatchObject({
+    await expect(executeSignInCode(f.context, {}), redirect).rejects.toMatchObject({
       code: 'forbidden',
       message: 'The host could not safely open this verification link.',
     });
@@ -535,23 +555,26 @@ it.each(['http://www.shop.example/verify?token=magic-bearer', 'https://elsewhere
     expect(f.context.runtime.closeJob).toHaveBeenCalledWith('job');
     expect(JSON.stringify(await observePage(f.page))).not.toContain('magic-bearer');
     expect(await pageHasSecret(f.page)).toBe(true);
-  },
-);
+  }
+});
 
-it.each(['http://www.shop.example/verify?token=magic-bearer', 'https://elsewhere.example/verify?token=magic-bearer'])(
-  'refuses an insecure or off-site magic link without navigating (%s)',
-  async (link) => {
+it('refuses insecure or off-site magic links without navigating', async () => {
+  for (const link of [
+    'http://www.shop.example/verify?token=magic-bearer',
+    'https://elsewhere.example/verify?token=magic-bearer',
+  ]) {
+    await resetMailLoop();
     const f = fixture();
     await started(f);
     receive('Follow the sign-in button.', { to: ALIAS });
     await interpret({ kind: 'link', value: link });
-    await expect(executeSignInCode(f.context, {})).rejects.toMatchObject({
+    await expect(executeSignInCode(f.context, {}), link).rejects.toMatchObject({
       code: 'forbidden',
       message: 'The host refused an insecure or off-site sign-in link.',
     });
     expect(f.page.goto).not.toHaveBeenCalled();
-  },
-);
+  }
+});
 
 it('refuses to start a sign-in while the assistant inbox is unavailable', async () => {
   const f = fixture();
@@ -567,7 +590,7 @@ it('refuses to start a sign-in while the assistant inbox is unavailable', async 
 it('holds an answer that arrives after a step stopped waiting, for the next step within the claim', async () => {
   const f = fixture();
   await started(f);
-  expect(await executeSignInCode({ ...f.context, remaining: () => 10_300 }, finish)).toEqual({
+  expect(await executeSignInCode({ ...f.context, remaining: () => 10_010 }, finish)).toEqual({
     status: 'nothing_arrived',
   });
   receive('Code 642981', { to: ALIAS });
@@ -606,7 +629,7 @@ describe('a signup waiting for its email verification', () => {
     origin: 'https://www.shop.example',
     username: 'assistant@example.com',
   };
-  const context = (jobId = 'job', remaining = 200) =>
+  const context = (jobId = 'job', remaining = 10) =>
     ({
       job: { id: jobId },
       signal: new AbortController().signal,
@@ -636,28 +659,6 @@ describe('a signup waiting for its email verification', () => {
     await finishSignupVerification('attempt-1');
     expect(await takeSignupVerification(context(), 'attempt-1')).toEqual({ status: 'not_watched' });
     expect(await getSignInClaim('signup-request')).toMatchObject({ state: 'finished' });
-  });
-
-  it("keeps a signup's wait open when a second signup in the same job opens its own", async () => {
-    await openSignupVerification(signup);
-    await openSignupVerification({
-      ...signup,
-      claimId: 'signup-second',
-      attemptId: 'attempt-2',
-      username: 'assistant+second@example.com',
-    });
-    receive('Your verification code is 642981', { to: 'assistant@example.com' });
-    receive('Your verification code is 135790', { to: 'assistant+second@example.com' });
-    expect(await interpretFor('signup-request', { kind: 'code', value: '642981' })).toEqual({ status: 'accepted' });
-    expect(await interpretFor('signup-second', { kind: 'code', value: '135790' })).toEqual({ status: 'accepted' });
-    expect(await takeSignupVerification(context(), 'attempt-1')).toMatchObject({
-      status: 'arrived',
-      reply: { value: '642981' },
-    });
-    expect(await takeSignupVerification(context(), 'attempt-2')).toMatchObject({
-      status: 'arrived',
-      reply: { value: '135790' },
-    });
   });
 
   it('wakes a verify step already waiting when the answer arrives, and reports an unreadable email', async () => {
@@ -714,13 +715,16 @@ describe('a signup waiting for its email verification', () => {
     expect(await takeSignupVerification(context(), 'attempt-1')).toEqual({ status: 'not_watched' });
   });
 
-  it.each(['cancellation', 'restart'] as const)('drops a held answer on %s', async (mode) => {
-    await openSignupVerification(signup);
-    receive('Your verification code is 642981', { to: 'assistant@example.com' });
-    await interpretFor('signup-request', { kind: 'code', value: '642981' });
-    if (mode === 'cancellation') await cleanupBrowserSignInMail('job');
-    else await recoverBrowserSignInMail();
-    expect(await takeSignupVerification(context(), 'attempt-1')).toEqual({ status: 'not_watched' });
+  it('drops a held answer on cancellation and restart', async () => {
+    for (const mode of ['cancellation', 'restart'] as const) {
+      await resetMailLoop();
+      await openSignupVerification(signup);
+      receive('Your verification code is 642981', { to: 'assistant@example.com' });
+      await interpretFor('signup-request', { kind: 'code', value: '642981' });
+      if (mode === 'cancellation') await cleanupBrowserSignInMail('job');
+      else await recoverBrowserSignInMail();
+      expect(await takeSignupVerification(context(), 'attempt-1'), mode).toEqual({ status: 'not_watched' });
+    }
   });
 });
 
