@@ -91,15 +91,40 @@ interface DocumentTree {
 async function documentTree(page: Page): Promise<DocumentTree> {
   let attached = documentSessions.get(page);
   if (!attached) {
-    attached = page.context().newCDPSession(page);
-    documentSessions.set(page, attached);
+    const created = page
+      .context()
+      .newCDPSession(page)
+      .then(
+        (session) => {
+          if (typeof session.once === 'function') {
+            session.once('close', () => {
+              if (documentSessions.get(page) === created) documentSessions.delete(page);
+            });
+          }
+          return session;
+        },
+        (error: unknown) => {
+          if (documentSessions.get(page) === created) documentSessions.delete(page);
+          throw error;
+        },
+      );
+    attached = created;
+    documentSessions.set(page, created);
     page.once('close', () => {
-      documentSessions.delete(page);
-      void attached?.then((session) => session.detach()).catch(() => undefined);
+      if (documentSessions.get(page) === created) documentSessions.delete(page);
+      void created.then((session) => session.detach?.()).catch(() => undefined);
     });
   }
-  const session = await attached;
-  return (await session.send('Page.getFrameTree')).frameTree;
+  try {
+    const session = await attached;
+    return (await session.send('Page.getFrameTree')).frameTree;
+  } catch (error) {
+    if (documentSessions.get(page) === attached) {
+      documentSessions.delete(page);
+      void attached.then((session) => session.detach?.()).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 /**

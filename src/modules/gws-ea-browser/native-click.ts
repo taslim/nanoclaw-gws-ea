@@ -1,9 +1,14 @@
-import { errors, type ElementHandle } from 'playwright-core';
+import { errors, type ElementHandle, type Page } from 'playwright-core';
+
+import { readPageControlFacts, resolveVerifiedLabelHandle } from './control-facts.js';
+import { classifyControlFacts } from './control-policy.js';
 
 export interface NativeClickOptions {
   readonly timeout: number;
   readonly noWaitAfter?: true;
   readonly signal?: AbortSignal;
+  /** When supplied, allows isolated-world verified `<label>` redirect for covered/hidden checkbox/radio inputs. */
+  readonly page?: Page;
 }
 
 type ClickProbeResult =
@@ -23,6 +28,7 @@ interface DomRectLike {
 }
 
 interface DomNodeLike {
+  readonly assignedSlot?: DomElementLike | null;
   readonly parentNode: DomNodeLike | null;
   readonly host?: DomNodeLike | null;
 }
@@ -229,7 +235,7 @@ async function probeClickablePoint(
           if (typeof asEl.tagName === 'string' && isInteractiveChild(el, asEl as DomElementLike)) {
             sawInteractive = true;
           }
-          current = current.parentNode ?? current.host ?? null;
+          current = current.assignedSlot ?? current.parentNode ?? current.host ?? null;
         }
         return 'other';
       };
@@ -318,6 +324,28 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   const deadline = Date.now() + Math.max(1, options.timeout);
   const remaining = (): number => deadline - Date.now();
   let attempt = 0;
+  let triedLabelRedirect = false;
+
+  const tryVerifiedLabelClick = async (): Promise<boolean> => {
+    if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) return false;
+    triedLabelRedirect = true;
+    const labelHandle = await resolveVerifiedLabelHandle(options.page, element);
+    if (!labelHandle) return false;
+    try {
+      const labelFacts = await readPageControlFacts(options.page, labelHandle).catch(() => undefined);
+      if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
+      const leftForLabel = remaining();
+      if (leftForLabel <= 0 || options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+      await nativeClick(labelHandle, {
+        timeout: leftForLabel,
+        ...(options.noWaitAfter ? { noWaitAfter: true } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return true;
+    } finally {
+      await labelHandle.dispose().catch(() => undefined);
+    }
+  };
 
   for (;;) {
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
@@ -329,7 +357,13 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
 
     let scrollAlignment: (typeof RETRY_SCROLL_ALIGNMENTS)[number] | undefined;
     if (attempt === 0) {
-      await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+      if (options.page) {
+        await element.scrollIntoViewIfNeeded({ timeout: Math.min(250, Math.max(1, left)) }).catch((error: unknown) => {
+          if (!(error instanceof errors.TimeoutError)) throw error;
+        });
+      } else {
+        await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+      }
     } else if (attempt <= RETRY_SCROLL_ALIGNMENTS.length) {
       scrollAlignment = RETRY_SCROLL_ALIGNMENTS[attempt - 1];
     }
@@ -360,14 +394,15 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
         return;
       case 'covered':
       case 'not_visible':
+        if (await tryVerifiedLabelClick()) return;
         attempt++;
-        if (afterProbe <= 0) {
+        if (remaining() <= 0) {
           await element.click(clickOptions(options, 1));
           return;
         }
         // Try alternative scroll alignments immediately before polling for transient covers.
         if (attempt > RETRY_SCROLL_ALIGNMENTS.length) {
-          await sleepAbortable(Math.min(COVERED_POLL_MS, afterProbe), options.signal);
+          await sleepAbortable(Math.min(COVERED_POLL_MS, remaining()), options.signal);
         }
         break;
     }

@@ -3,6 +3,30 @@ import { selectors, type BrowserContext, type CDPSession, type ElementHandle, ty
 
 import { attachFrameTarget, frameTreeFrames } from './page-targets.js';
 
+/**
+ * Shared isolated-world root-match + WeakSet event filter for exact-node handoffs (`arm()`).
+ * Slotted light-DOM elements cross both `document` and enclosing `<slot>` shadow roots during capture even with
+ * `composed: false`; requiring `event.target.getRootNode() === event.currentTarget` and deduplicating each Event
+ * instance eliminates slotted double-fire while still failing closed on forged second dispatches.
+ */
+export const EXACT_NODE_HANDOFF_SOURCE = String.raw`
+  const exactNodeRoots = () => {
+    const roots = [document];
+    for (let index = 0; index < roots.length; index++)
+      for (const element of roots[index].querySelectorAll('*')) if (element.shadowRoot) roots.push(element.shadowRoot);
+    return roots;
+  };
+  const exactNodeFilter = () => {
+    const seen = new WeakSet();
+    return (event) => {
+      if (seen.has(event)) return false;
+      if (!(event.target instanceof Node) || event.target.getRootNode() !== event.currentTarget) return false;
+      seen.add(event);
+      return true;
+    };
+  };
+`;
+
 const worldName = 'gws-ea-native-authentication';
 // Unlike ElementHandle.evaluate/dispatchEvent, a contentScript selector runs in
 // Playwright's isolated utility world. The selector receives the exact handle as
@@ -430,16 +454,15 @@ async function inspectNativeNode(element: ElementHandle, frame: Frame): Promise<
       contextId,
       expression: `(() => {
         ${readControlSource}
-        const slot = { count: 0, control: null, form: null };
+        ${EXACT_NODE_HANDOFF_SOURCE}
+        const accept = exactNodeFilter();
+        const slot = { count: 0, control: null, form: null, roots: exactNodeRoots() };
         slot.listener = event => {
+          if (!accept(event)) return;
           slot.count++;
           slot.control = slot.count === 1 ? event.target : null;
           slot.form = slot.control && formFor(slot.control);
         };
-        slot.roots = [document];
-        for (let index = 0; index < slot.roots.length; index++)
-          for (const node of slot.roots[index].querySelectorAll('*'))
-            if (node.shadowRoot) slot.roots.push(node.shadowRoot);
         globalThis[${JSON.stringify(eventName)}] = slot;
         for (const root of slot.roots) root.addEventListener(${JSON.stringify(eventName)}, slot.listener, true);
       })()`,

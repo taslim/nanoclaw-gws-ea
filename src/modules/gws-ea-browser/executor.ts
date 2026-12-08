@@ -514,7 +514,7 @@ async function executeBatch(
           throw error;
         }
       }
-    } else refs = await pinBrowserRefs(page, requestedRefs);
+    } else refs = await pinBrowserRefs(page, requestedRefs, { continuity: 'document' });
     // Before any action runs, the principal's personal data goes onto no site but where the errand's delegator
     // disclosed it: each field's value goes to the site of the frame the field is in.
     const dataStop = await personalDataStop(context.store.db, context.job.id, actions, refs);
@@ -617,7 +617,7 @@ async function executeBatch(
                 target.element,
                 () =>
                   nativeAction(context, (options) =>
-                    nativeClick(target.element, { ...options, signal: context.signal }),
+                    nativeClick(target.element, { ...options, page, signal: context.signal }),
                   ),
                 intent('click', target),
               );
@@ -716,7 +716,7 @@ async function executeBatch(
                 submit.element,
                 () =>
                   nativeAction(context, (options) =>
-                    nativeClick(submit.element, { ...options, signal: context.signal }),
+                    nativeClick(submit.element, { ...options, page, signal: context.signal }),
                   ),
                 intent('submit', submit),
               );
@@ -776,7 +776,7 @@ async function executeBatch(
                     target.element,
                     () =>
                       nativeAction(context, (options) =>
-                        nativeClick(target.element, { ...options, signal: context.signal }),
+                        nativeClick(target.element, { ...options, page, signal: context.signal }),
                       ),
                     undefined,
                     intent('download', target),
@@ -848,21 +848,44 @@ async function executeBatch(
         });
         const look = { cookieBanner, remaining: context.remaining, signal: context.signal };
         const closing = actions.at(-1);
-        // An observe action asks to see the page, as a free press's answer does; after any other action, only what
-        // changed may be enough.
-        observation =
-          closing?.kind === 'observe' || press
-            ? await observePage(page, context.assertActive, {
-                ...look,
-                ...(closing?.kind === 'observe' && closing.within && results.at(-1)?.status === 'completed'
-                  ? { within: closing.within }
-                  : {}),
-              })
-            : await observePageChanges(page, context.assertActive, look);
+        const scopedWithin =
+          closing?.kind === 'observe' && closing.within && results.at(-1)?.status === 'completed'
+            ? closing.within
+            : undefined;
+        // An observe action asks to see the page, as a free press's answer or a stale_ref recovery does; after any
+        // other action, only what changed may be enough.
+        try {
+          observation =
+            closing?.kind === 'observe' || press || reason === 'stale_ref'
+              ? await observePage(page, context.assertActive, {
+                  ...look,
+                  ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
+                })
+              : await observePageChanges(page, context.assertActive, look);
+        } catch (withinError) {
+          if (scopedWithin && withinError instanceof BrowserRefError) {
+            if (!unapproved && (!reason || reason === 'navigated')) {
+              reason = withinError.reason;
+              const lastIndex = results.length - 1;
+              if (lastIndex >= 0) results[lastIndex] = { ...results[lastIndex], status: 'stopped', reason };
+            }
+            if (!page.isClosed()) {
+              observation = await observePage(page, context.assertActive, look).catch(() => undefined);
+            }
+          } else {
+            throw withinError;
+          }
+        }
       } catch (error) {
         if (!unapproved) {
           const failure = batchErrorReason(error, guard.reason(), context, page);
-          if (!reason || reason === 'navigated') reason = failure;
+          if (!reason || reason === 'navigated') {
+            reason = failure;
+            if (actions.at(-1)?.kind === 'observe' && results.at(-1)?.status === 'completed') {
+              const lastIndex = results.length - 1;
+              results[lastIndex] = { ...results[lastIndex], status: 'stopped', reason };
+            }
+          }
         }
       }
     }
@@ -903,7 +926,7 @@ async function executeBatch(
         complete = false;
     }
     recording = {
-      status: complete && recordings.length > 0 ? 'complete' : 'unavailable',
+      status: complete ? 'complete' : 'unavailable',
       trace_indices: recordings.flatMap(({ trace }) => (trace ? [trace.index] : [])),
     };
   }

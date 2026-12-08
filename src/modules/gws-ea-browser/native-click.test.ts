@@ -1,6 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
-import { errors, type ElementHandle } from 'playwright-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { errors, type ElementHandle, type Page } from 'playwright-core';
+import * as controlFacts from './control-facts.js';
 import { nativeClick } from './native-click.js';
+
+afterEach(() => vi.restoreAllMocks());
 
 type ClickOpts = { timeout?: number; noWaitAfter?: boolean; position?: { x: number; y: number } };
 
@@ -174,5 +177,77 @@ describe('nativeClick', () => {
     );
     expect(brokenProbeClick).toHaveBeenCalledTimes(1);
     expect(brokenProbeClick.mock.calls[0]?.[0]?.position).toBeUndefined();
+  });
+
+  it('redirects a covered or hidden checkbox/radio to its isolated-world-verified ordinary label and disposes the label handle', async () => {
+    const inputClick = vi.fn(async () => undefined);
+    const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
+    const labelDispose = vi.fn(async () => undefined);
+    const inputEl = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'covered' }),
+      click: inputClick,
+    });
+    const labelEl = {
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'center' }),
+      click: labelClick,
+      dispose: labelDispose,
+    } as unknown as ElementHandle;
+    const page = {} as unknown as Page;
+
+    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce(labelEl);
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+      name: 'Window seat',
+      visibleLabel: 'Window seat',
+      role: '',
+      tag: 'label',
+      type: '',
+      href: null,
+      transaction: false,
+    });
+
+    await nativeClick(inputEl, { page, timeout: 2_000, noWaitAfter: true });
+    expect(inputClick).not.toHaveBeenCalled();
+    expect(labelClick).toHaveBeenCalledTimes(1);
+    expect(labelDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses label redirect when the verified label classifies as non-ordinary (such as consent_control)', async () => {
+    const inputClick = vi.fn(async () => {
+      throw new errors.TimeoutError('Element is covered');
+    });
+    const labelClick = vi.fn(async () => undefined);
+    const labelDispose = vi.fn(async () => undefined);
+    const inputEl = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'covered' }),
+      click: inputClick,
+    });
+    const labelEl = {
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'center' }),
+      click: labelClick,
+      dispose: labelDispose,
+    } as unknown as ElementHandle;
+    const page = {} as unknown as Page;
+
+    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce(labelEl);
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+      name: 'Send me offers',
+      visibleLabel: 'Send me offers',
+      role: '',
+      tag: 'label',
+      type: '',
+      href: null,
+      transaction: false,
+      toggles: { kind: 'checkbox', label: 'Send me offers' },
+    });
+
+    await expect(nativeClick(inputEl, { page, timeout: 150, noWaitAfter: true })).rejects.toBeInstanceOf(
+      errors.TimeoutError,
+    );
+    expect(labelClick).not.toHaveBeenCalled();
+    expect(labelDispose).toHaveBeenCalledTimes(1);
   });
 });

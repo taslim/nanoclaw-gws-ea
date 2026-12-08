@@ -25,12 +25,13 @@ import { getDomain, getDomainWithoutSuffix } from 'tldts';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
-import { isolationSelector } from './authentication-submit.js';
+import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-submit.js';
 import {
   CHOICE_SOURCE,
   COOKIE_PREFERENCE_DIALOG_SOURCE,
   ControlFactsUnavailableError,
   PAGE_VOCABULARY,
+  WALK_NODE_SOURCE,
   frameGone,
   moneyTerms,
   record,
@@ -729,6 +730,7 @@ const PRESS_TIMEOUT_MS = 2_000;
 const librarySource = String.raw`(sources) => {
   ${CHOICE_SOURCE}
   ${COOKIE_PREFERENCE_DIALOG_SOURCE}
+  ${EXACT_NODE_HANDOFF_SOURCE}
   const re = {};
   for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
@@ -819,10 +821,12 @@ const librarySource = String.raw`(sources) => {
   // The exact-node handoff: each handed node, in the order the host handed it.
   const slots = new Map();
   const arm = (eventName) => {
-    const slot = { nodes: [], roots: [document] };
-    for (let index = 0; index < slot.roots.length; index++)
-      for (const element of slot.roots[index].querySelectorAll('*')) if (element.shadowRoot) slot.roots.push(element.shadowRoot);
-    slot.listener = (event) => { slot.nodes.push(event.target); };
+    const accept = exactNodeFilter();
+    const slot = { nodes: [], roots: exactNodeRoots() };
+    slot.listener = (event) => {
+      if (!accept(event)) return;
+      slot.nodes.push(event.target);
+    };
     for (const root of slot.roots) root.addEventListener(eventName, slot.listener, true);
     slots.set(eventName, slot);
     return true;
@@ -874,13 +878,53 @@ const librarySource = String.raw`(sources) => {
       }),
     };
   };
-  // Which handed nodes are the choice and which its labels, in the order the host handed them.
+  // Candidate click targets for one choice: the choice itself, its associated labels, and any styled single-choice wrappers.
+  const targetPaths = (choiceId) => {
+    const choice = choices[choiceId];
+    if (!choice || !choice.isConnected) return [];
+    const seen = new Set();
+    const out = [];
+    const add = (node, role) => {
+      if (!node || !node.isConnected || seen.has(node)) return;
+      seen.add(node);
+      const steps = choicePathOf(node);
+      if (steps) out.push({ role, steps });
+    };
+    add(choice, 'choice');
+    const labels = choice.labels ? Array.from(choice.labels) : [];
+    for (const label of labels) add(label, 'label');
+    for (let current = choiceParent(choice); current; current = choiceParent(current)) {
+      if (
+        current instanceof HTMLFormElement ||
+        current instanceof HTMLFieldSetElement ||
+        current === document.body ||
+        current === document.documentElement
+      )
+        break;
+      if (toggledBy(current) === choice) add(current, 'wrapper');
+    }
+    return out;
+  };
+  // Which handed nodes are the choice, its labels, or its single-choice styled wrappers, in the order handed.
   const identify = (eventName, choiceId) => {
     const slot = slots.get(eventName);
     const choice = choices[choiceId];
     if (!slot || !choice) return null;
     const labels = choice.labels ? Array.from(choice.labels) : [];
-    return slot.nodes.map((node) => (node === choice ? 'choice' : labels.includes(node) ? 'label' : 'other'));
+    return slot.nodes.map((node) => {
+      if (node === choice) return 'choice';
+      if (labels.includes(node)) return 'label';
+      if (
+        node instanceof Element &&
+        !(node instanceof HTMLFormElement) &&
+        !(node instanceof HTMLFieldSetElement) &&
+        node !== document.body &&
+        node !== document.documentElement &&
+        toggledBy(node) === choice
+      )
+        return 'wrapper';
+      return 'other';
+    });
   };
   const handedNode = (eventName, index) => {
     const slot = slots.get(eventName);
@@ -910,17 +954,33 @@ const librarySource = String.raw`(sources) => {
     if (!choice || !target) return null;
     const box = target.getBoundingClientRect();
     if (box.width < 1 || box.height < 1) return null;
+    const style = getComputedStyle(target);
+    const pwBorderLeft = parseInt(style.borderLeftWidth || '', 10) || 0;
+    const pwBorderTop = parseInt(style.borderTopWidth || '', 10) || 0;
+    const borderLeft = parseFloat(style.borderLeftWidth || '') || 0;
+    const borderTop = parseFloat(style.borderTopWidth || '') || 0;
+    const borderRight = parseFloat(style.borderRightWidth || '') || 0;
+    const borderBottom = parseFloat(style.borderBottomWidth || '') || 0;
+    const padLeft = box.left + borderLeft;
+    const padTop = box.top + borderTop;
+    const padWidth = box.width - borderLeft - borderRight;
+    const padHeight = box.height - borderTop - borderBottom;
+    if (padWidth < 1 || padHeight < 1) return null;
     for (const [fx, fy] of [[0.5, 0.5], [0.1, 0.5], [0.9, 0.5], [0.5, 0.2], [0.5, 0.8], [0.03, 0.5]]) {
-      const landed = hit(box.left + box.width * fx, box.top + box.height * fy);
+      const vx = padLeft + padWidth * fx;
+      const vy = padTop + padHeight * fy;
+      const landed = hit(vx, vy);
       if (!landed || !choiceWithin(target, landed) || toggledBy(landed) !== choice) continue;
       let acts = false;
-      for (let current = landed; current && current !== target; current = choiceParent(current))
+      for (let current = landed; current && current !== target; current = choiceFlatParent(current))
         if (current !== choice && (choicePresses(current) || choiceKind(current))) acts = true;
-      if (!acts) return { x: box.width * fx, y: box.height * fy };
+      const x = vx - box.left - pwBorderLeft;
+      const y = vy - box.top - pwBorderTop;
+      if (!acts && x > 0 && x < padWidth && y > 0 && y < padHeight) return { x, y };
     }
     return null;
   };
-  return { arm, disarm, received, read, identify, shown, point };
+  return { arm, disarm, received, read, targetPaths, identify, shown, point };
 }`;
 
 const consentSafetySources: Readonly<Record<string, string>> = Object.fromEntries(
@@ -1125,39 +1185,33 @@ async function readRound(page: Page, control: ElementHandle): Promise<ConsentRou
   }
 }
 
-/** A page-supplied value as a quoted CSS string. */
-const cssString = (value: string): string => `"${value.replace(/[\\"]/gu, '\\$&').replace(/\n/gu, '\\a ')}"`;
-
-/** Where the choice may be in the frame: a few candidates the isolated world then checks one by one. */
-function candidates(hint: ChoiceHint): string {
-  if (hint.id) return `[id=${cssString(hint.id)}]`;
-  if (hint.element === 'role') return `[role=${cssString(hint.role)}]`;
-  const element = hint.element === 'select' ? 'select' : 'input';
-  return hint.name
-    ? `${element}[name=${cssString(hint.name)}]`
-    : hint.element === 'select'
-      ? 'select'
-      : 'input[type="checkbox" i], input[type="radio" i]';
-}
-
 /**
- * Handles for one choice and its labels, found by the choice's hint and each confirmed in the isolated world as
- * that choice or one of its labels; anything else found is set aside.
+ * Handles for one choice, its labels, and its styled single-choice wrappers, walked from isolated-world paths and
+ * confirmed in the isolated world as that exact choice, one of its labels, or one of its single-choice wrappers.
  */
 async function choiceHandles(
   round: ConsentRound,
   choice: ConsentRead['choices'][number],
 ): Promise<{
   eventName: string;
-  targets: Array<{ handle: ElementHandle; index: number; role: 'choice' | 'label' }>;
+  targets: Array<{ handle: ElementHandle; index: number; role: 'choice' | 'label' | 'wrapper' }>;
   dispose(): Promise<void>;
 }> {
-  const found = await round.frame.$$(candidates(choice.hint));
-  const labels = [
-    ...(choice.hint.id ? await round.frame.$$(`label[for=${cssString(choice.hint.id)}]`) : []),
-    ...(await Promise.all(found.map((handle) => handle.$$('xpath=ancestor::label')))).flat(),
-  ];
-  const handles = [...found, ...labels];
+  const rawPaths: unknown = await round.call(`targetPaths(${choice.id})`);
+  const handles: ElementHandle[] = [];
+  if (Array.isArray(rawPaths)) {
+    for (const entry of rawPaths) {
+      const item = record(entry);
+      const steps: unknown = item?.steps;
+      if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
+      const found = await round.frame
+        .evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`)
+        .catch(() => null);
+      const element = found?.asElement();
+      if (element) handles.push(element);
+      else await found?.dispose().catch(() => undefined);
+    }
+  }
   const eventName = `gws-ea-auth-${randomUUID()}`;
   const dispose = async (): Promise<void> => {
     await round.call(`disarm(${JSON.stringify(eventName)})`).catch(() => undefined);
@@ -1166,17 +1220,18 @@ async function choiceHandles(
   await round.call(`arm(${JSON.stringify(eventName)})`);
   for (const handle of handles) await round.hand(handle, eventName);
   const roles: unknown = await round.call(`identify(${JSON.stringify(eventName)}, ${choice.id})`);
-  const targets: Array<{ handle: ElementHandle; index: number; role: 'choice' | 'label' }> = [];
+  const targets: Array<{ handle: ElementHandle; index: number; role: 'choice' | 'label' | 'wrapper' }> = [];
   if (Array.isArray(roles) && roles.length === handles.length)
     handles.forEach((handle, index) => {
       const role: unknown = roles[index];
-      if (role === 'choice' || role === 'label') targets.push({ handle, index, role });
+      if (role === 'choice' || role === 'label' || role === 'wrapper') targets.push({ handle, index, role });
     });
-  // The choice itself first, then its labels; one node handed twice is pressed once.
+  // The choice itself first, then its labels, then styled single-choice wrappers; one node handed twice is pressed once.
+  const roleOrder = { choice: 0, label: 1, wrapper: 2 } as const;
   const unique = targets.filter(
     (target, position) => targets.findIndex((other) => other.index === target.index) === position,
   );
-  unique.sort((left, right) => (left.role === right.role ? 0 : left.role === 'choice' ? -1 : 1));
+  unique.sort((left, right) => roleOrder[left.role] - roleOrder[right.role]);
   return { eventName, targets: unique, dispose };
 }
 

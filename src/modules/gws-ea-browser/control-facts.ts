@@ -14,7 +14,7 @@ import {
   NUMERIC_INPUT_MODE,
   ONE_TIME_CODE_AUTOCOMPLETE,
 } from './authentication-signatures.js';
-import { isolationSelector } from './authentication-submit.js';
+import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-submit.js';
 import {
   bounded,
   installReaders,
@@ -268,6 +268,7 @@ const ACCOUNT_PATH =
  */
 export const CHOICE_SOURCE = String.raw`
   const choiceParent = (node) => (node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentElement);
+  const choiceFlatParent = (node) => (node && node.assignedSlot) || choiceParent(node);
   const choiceSquash = (value) => (value || '').replace(/\s+/gu, ' ').trim();
   const choiceRole = (element) => (element.getAttribute('role') || '').trim().toLowerCase();
   const choiceChildren = (node) => [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children];
@@ -283,8 +284,22 @@ export const CHOICE_SOURCE = String.raw`
     return list;
   };
   const choiceWithin = (root, element) => {
-    for (let current = element; current; current = choiceParent(current)) if (current === root) return true;
+    for (let current = element; current; current = choiceFlatParent(current)) if (current === root) return true;
     return false;
+  };
+  // The node's path from documentElement down across shadow and light children.
+  const choicePathOf = (target) => {
+    const steps = [];
+    let node = target;
+    if (!node || !node.isConnected) return null;
+    for (; node !== document.documentElement; node = choiceParent(node)) {
+      const parent = choiceParent(node);
+      if (!parent) return null;
+      const step = choiceChildren(parent).indexOf(node);
+      if (step < 0) return null;
+      steps.unshift(step);
+    }
+    return steps;
   };
   // A checkbox, a switch, a radio option or a select; null for anything else.
   const choiceKind = (element) => {
@@ -506,6 +521,13 @@ export const COOKIE_PREFERENCE_DIALOG_SOURCE = String.raw`
   };
 `;
 
+/** Finds the DOM node at a shadow/light child-index path read in an isolated world; the world confirms identity. */
+export const WALK_NODE_SOURCE = `(steps) => {
+  let node = document.documentElement;
+  for (const step of steps) node = node && [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children][step];
+  return node || null;
+}`;
+
 const WORLD = 'gws-ea-control-facts';
 const LIBRARY = '__gwsEaControlFacts';
 /** Reading a whole document can take longer than one protocol answer. */
@@ -518,6 +540,7 @@ const READ_TIMEOUT_MS = 5_000;
 const librarySource = String.raw`(sources) => {
   ${CHOICE_SOURCE}
   ${COOKIE_PREFERENCE_DIALOG_SOURCE}
+  ${EXACT_NODE_HANDOFF_SOURCE}
   const re = {};
   for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
@@ -834,11 +857,12 @@ const librarySource = String.raw`(sources) => {
   };
   // The exact-node handoff: the host's selector dispatches one unguessable event on the chosen node.
   const slots = new Map();
+  const verifiedLabels = new Map();
   const arm = (eventName) => {
-    const slot = { count: 0, node: null, roots: [document] };
-    for (let index = 0; index < slot.roots.length; index++)
-      for (const element of slot.roots[index].querySelectorAll('*')) if (element.shadowRoot) slot.roots.push(element.shadowRoot);
+    const accept = exactNodeFilter();
+    const slot = { count: 0, node: null, roots: exactNodeRoots() };
     slot.listener = (event) => {
+      if (!accept(event)) return;
       slot.count++;
       slot.node = slot.count === 1 ? event.target : null;
     };
@@ -849,12 +873,49 @@ const librarySource = String.raw`(sources) => {
   const disarm = (eventName) => {
     const slot = slots.get(eventName);
     if (slot) for (const root of slot.roots) root.removeEventListener(eventName, slot.listener, true);
+    verifiedLabels.delete(eventName);
     return slots.delete(eventName);
   };
   const received = (eventName) => (slots.has(eventName) ? slots.get(eventName).count : 0);
   const read = (eventName) => {
     const slot = slots.get(eventName);
     return slot && slot.count === 1 && slot.node ? control(slot.node) : null;
+  };
+  // Verified associated <label> paths for an enabled checkbox/radio <input>, read solely with isolated-world prototypes.
+  const associatedLabelPaths = (eventName) => {
+    const slot = slots.get(eventName);
+    const el = slot && slot.count === 1 ? slot.node : null;
+    if (!(el instanceof HTMLInputElement) || !el.isConnected) return [];
+    if (el.type !== 'checkbox' && el.type !== 'radio') return [];
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return [];
+    const labelsGetter = getter(HTMLInputElement, 'labels');
+    const controlGetter = getter(HTMLLabelElement, 'control');
+    const rawLabels = labelsGetter ? Array.from(labelsGetter.call(el) || []) : [];
+    const valid = [];
+    for (const label of rawLabels) {
+      if (!(label instanceof HTMLLabelElement) || !label.isConnected) continue;
+      if (!controlGetter || controlGetter.call(label) !== el) continue;
+      if (!choiceShown(label)) continue;
+      const rect = label.getBoundingClientRect();
+      if (!(rect.width >= 1 && rect.height >= 1)) continue;
+      let unsafeAncestor = false;
+      for (let current = choiceFlatParent(label); current; current = choiceFlatParent(current)) {
+        if (choicePresses(current) || current.hasAttribute('onclick') || choiceKind(current)) {
+          unsafeAncestor = true;
+          break;
+        }
+      }
+      if (unsafeAncestor) continue;
+      const steps = choicePathOf(label);
+      if (steps) valid.push({ label, steps });
+    }
+    verifiedLabels.set(eventName, valid.map((entry) => entry.label));
+    return valid.map((entry) => entry.steps);
+  };
+  const confirmLabel = (labelEventName, inputEventName, index) => {
+    const slot = slots.get(labelEventName);
+    const list = verifiedLabels.get(inputEventName);
+    return Boolean(slot && slot.count === 1 && list && list[index] && slot.node === list[index]);
   };
   // What a field holds as the page shows it: a select's chosen options, a typed field's value, an editable's words.
   const shownValue = (element) => {
@@ -923,7 +984,19 @@ const librarySource = String.raw`(sources) => {
     if (handler) window.removeEventListener('submit', handler, true);
     return submitGuards.delete(eventName);
   };
-  return { scan, arm, disarm, received, read, checkout, secretValue, suppressSubmit, unsuppressSubmit };
+  return {
+    scan,
+    arm,
+    disarm,
+    received,
+    read,
+    checkout,
+    secretValue,
+    suppressSubmit,
+    unsuppressSubmit,
+    associatedLabelPaths,
+    confirmLabel,
+  };
 }`;
 
 const vocabularySources: Readonly<Record<string, string>> = Object.fromEntries(
@@ -1382,6 +1455,98 @@ async function readHandedControl(
  */
 export async function readPageControlFacts(page: Page, element: ElementHandle): Promise<ControlFacts> {
   return (await readIsolated(page, element, false)).facts;
+}
+
+/**
+ * Resolves and confirms an associated `<label>` handle for an enabled checkbox/radio `<input>` exclusively inside a
+ * CDP isolated world (using native `HTMLInputElement.prototype.labels` and `HTMLLabelElement.prototype.control`
+ * getters, rejecting disabled inputs and labels inside interactive/pressable flat-tree ancestors, and confirming the
+ * walked handle by exact node identity). Returns undefined whenever verification does not pass.
+ */
+export async function resolveVerifiedLabelHandle(
+  page: Page,
+  element: ElementHandle,
+): Promise<ElementHandle | undefined> {
+  const selector = isolationSelector(page.context());
+  if (!selector) return undefined;
+  let sessions: Map<Frame, CDPSession> | undefined;
+  const inputEvent = `gws-ea-auth-${randomUUID()}`;
+  try {
+    const frame = await element.ownerFrame();
+    if (!frame || frame.page() !== page) return undefined;
+    sessions = await openSessions(page);
+    const frames = await hostedFrames(sessions.values());
+    let owner: Frame | null = frame;
+    while (owner && !sessions.has(owner)) owner = owner.parentFrame();
+    const session = owner ? sessions.get(owner) : undefined;
+    const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
+    if (!session || !candidates.length) return undefined;
+    const call = (hosted: ScannedFrame, expression: string) =>
+      bounded(
+        session.send('Runtime.evaluate', {
+          contextId: hosted.context,
+          expression: `globalThis.${LIBRARY}.${expression}`,
+          returnByValue: true,
+        }),
+        PROTOCOL_READ_TIMEOUT_MS,
+      );
+    const selectorName = await selector;
+    try {
+      for (const hosted of candidates) await call(hosted, `arm(${JSON.stringify(inputEvent)})`);
+      const handed = await element.$(`${selectorName}=${inputEvent}`);
+      await handed?.dispose();
+      const counts = await Promise.all(
+        candidates.map(async (hosted) => {
+          const answer = await call(hosted, `received(${JSON.stringify(inputEvent)})`);
+          return answer.exceptionDetails ? undefined : answer.result.value;
+        }),
+      );
+      const held = candidates.flatMap((hosted, index) =>
+        counts[index] === 0 ? [] : [{ hosted, count: counts[index] }],
+      );
+      if (held.length !== 1 || held[0].count !== 1) return undefined;
+      const targetHosted = held[0].hosted;
+      const pathAnswer = await call(targetHosted, `associatedLabelPaths(${JSON.stringify(inputEvent)})`);
+      const paths: unknown = pathAnswer.exceptionDetails ? undefined : pathAnswer.result.value;
+      if (!Array.isArray(paths) || !paths.length) return undefined;
+      for (let index = 0; index < paths.length; index++) {
+        const steps: unknown = paths[index];
+        if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
+        const found = await frame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
+        const labelHandle = found.asElement();
+        if (!labelHandle) {
+          await found.dispose().catch(() => undefined);
+          continue;
+        }
+        const labelEvent = `gws-ea-auth-${randomUUID()}`;
+        let confirmed = false;
+        try {
+          await call(targetHosted, `arm(${JSON.stringify(labelEvent)})`);
+          const labelHanded = await labelHandle.$(`${selectorName}=${labelEvent}`);
+          await labelHanded?.dispose();
+          const check = await call(
+            targetHosted,
+            `confirmLabel(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+          );
+          confirmed = !check.exceptionDetails && check.result.value === true;
+        } finally {
+          await call(targetHosted, `disarm(${JSON.stringify(labelEvent)})`).catch(() => undefined);
+          if (!confirmed) await labelHandle.dispose().catch(() => undefined);
+        }
+        if (confirmed) return labelHandle;
+      }
+      return undefined;
+    } finally {
+      await Promise.all(
+        candidates.map((hosted) => call(hosted, `disarm(${JSON.stringify(inputEvent)})`).catch(() => undefined)),
+      );
+    }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- isolated label verification fails closed without redirecting
+  } catch {
+    return undefined;
+  } finally {
+    if (sessions) await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+  }
 }
 
 /**

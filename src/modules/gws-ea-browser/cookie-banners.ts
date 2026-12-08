@@ -16,7 +16,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { ElementHandle, Page } from 'playwright-core';
 
-import { isolationSelector } from './authentication-submit.js';
+import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-submit.js';
 import { BrowserActivationError } from './activation.js';
 import { activateControl, ensureBrowserNavigationGuard, type ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop } from './consent.js';
@@ -452,12 +452,13 @@ const librarySource = String.raw`(sources) => {
     return steps;
   };
   // The exact-node handoff: the host's selector dispatches one unguessable event on the node it found.
+  ${EXACT_NODE_HANDOFF_SOURCE}
   const slots = new Map();
   const arm = (eventName) => {
-    const slot = { count: 0, node: null, roots: [document] };
-    for (let index = 0; index < slot.roots.length; index++)
-      for (const element of slot.roots[index].querySelectorAll('*')) if (element.shadowRoot) slot.roots.push(element.shadowRoot);
+    const accept = exactNodeFilter();
+    const slot = { count: 0, node: null, roots: exactNodeRoots() };
     slot.listener = (event) => {
+      if (!accept(event)) return;
       slot.count++;
       slot.node = event.target;
     };
@@ -772,6 +773,7 @@ async function press(
             async () => {
               await operation.assertActive?.();
               await nativeClick(target, {
+                page,
                 timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
               });
             },

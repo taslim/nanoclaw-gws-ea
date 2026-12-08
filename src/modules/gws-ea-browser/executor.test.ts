@@ -194,6 +194,100 @@ it('accepts an observation within a ref only as the batch’s closing look', () 
   expect(() => validateBrowserBatch({ actions: [{ kind: 'observe', within: { ref: 'e4' } }] })).toThrow();
 });
 
+it('returns consistent stopped action status, fresh full-page observation, and complete empty recording on vanished within and pre-loop stale_ref', async () => {
+  await runMigrations(await initTestDb());
+  try {
+    let showPanel = true;
+    const mainFrame = { url: () => 'https://shop.example/' };
+    const page = {
+      url: () => 'https://shop.example/',
+      context: () => ({
+        newCDPSession: async () => ({
+          on() {},
+          once() {},
+          detach: async () => undefined,
+          send: async (method: string) =>
+            method === 'Page.getFrameTree'
+              ? { frameTree: { frame: { loaderId: 'doc-1' } } }
+              : { targetInfo: { targetId: 'page' } },
+        }),
+        browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
+      }),
+      on() {},
+      off() {},
+      once() {},
+      frames: () => [mainFrame],
+      mainFrame: () => mainFrame,
+      isClosed: () => false,
+      mouse: { wheel: async () => undefined },
+      locator: () => ({
+        ariaSnapshotJSON: async () =>
+          showPanel
+            ? [
+                { role: 'button', name: 'Continue', ref: 'e1' },
+                { role: 'region', name: 'Panel', ref: 'e2' },
+              ]
+            : [{ role: 'button', name: 'Continue', ref: 'e1' }],
+      }),
+      getByRef: () => ({
+        elementHandle: async () => ({ ownerFrame: async () => mainFrame, dispose: async () => undefined }),
+      }),
+    } as unknown as Page;
+    const context = {
+      job: { id: 'job-within' },
+      request: { id: 'req-within' },
+      page: async () => page,
+      assertActive: async () => undefined,
+      wakeWaiters: async () => undefined,
+      remaining: () => 90_000,
+      signal: new AbortController().signal,
+      store: { db: getDb() },
+    } as unknown as BrowserExecutionContext;
+
+    const first = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
+    const gen1 = first.observation!.generation;
+
+    // Pre-loop stale_ref from pinBrowserRefs returns fresh full-page snapshot AND recording.status === 'complete'.
+    const preLoopStale = await executeBrowserBatch(context, {
+      actions: [{ kind: 'click', ref: 'e99', generation: gen1 + 5 }],
+    });
+    expect(preLoopStale).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      actions: [{ index: 0, status: 'stopped', reason: 'stale_ref' }],
+      recording: { status: 'complete', trace_indices: [] },
+    });
+    expect(preLoopStale.observation?.snapshot).toContain('button "Continue" [ref=e1]');
+
+    // Scroll + observe(within: e2) where e2 disappears before the closing observation:
+    // batch AND actions[last] both report stopped('stale_ref'), with a fresh full-page observation.
+    const gen2 = preLoopStale.observation!.generation;
+    showPanel = false;
+    const vanished = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          { kind: 'scroll', direction: 'down' },
+          { kind: 'observe', within: { ref: 'e2', generation: gen2 } },
+        ],
+      },
+      { record: false },
+    );
+    expect(vanished).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      actions: [
+        { index: 0, status: 'completed' },
+        { index: 1, status: 'stopped', reason: 'stale_ref' },
+      ],
+    });
+    expect(vanished.observation?.snapshot).toContain('button "Continue" [ref=e1]');
+    expect(vanished.observation?.snapshot).not.toContain('Panel');
+  } finally {
+    await closeDb();
+  }
+});
+
 describe("the assistant's own address in a site field", () => {
   const opened = new Error('The batch opened its page');
   const context = {

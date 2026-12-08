@@ -690,6 +690,7 @@ function pressListening(
     const arrived = signature.waitForResult(page, Math.min(10_000, context.remaining())).catch(() => undefined);
     // No wait after the click: its timeout then proves the click never ran, so a press that may have landed is kept.
     await nativeClick(target, {
+      page,
       timeout: Math.min(10_000, context.remaining()),
       noWaitAfter: true,
       signal: context.signal,
