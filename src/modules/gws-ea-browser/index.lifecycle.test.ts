@@ -30,6 +30,7 @@ import * as cancellation from './cancel.js';
 import * as startup from './start-sweep.js';
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
+import * as proxy from './proxy.js';
 import { JobWindows } from './windows.js';
 import { browserPaths, ensureBrowserPaths } from './paths.js';
 
@@ -239,6 +240,19 @@ describe('Chrome follows browser work', () => {
   it('waits for cancelled profile preparation to settle before releasing its owner', async () => {
     await ownedRuntime();
     const prepare = chrome.prepareChromeProfile;
+    const startProxy = proxy.startPublicBrowserProxy;
+    const events: string[] = [];
+    vi.spyOn(proxy, 'startPublicBrowserProxy').mockImplementationOnce(async () => {
+      const started = await startProxy();
+      const closeProxy = started.close.bind(started);
+      return {
+        ...started,
+        close() {
+          events.push('proxy-close-started');
+          return closeProxy();
+        },
+      };
+    });
     let prepared!: () => void;
     const entered = new Promise<void>((resolve) => {
       prepared = resolve;
@@ -251,22 +265,38 @@ describe('Chrome follows browser work', () => {
       await prepare(paths);
       prepared();
       await pendingWrite;
+      events.push('preparation-finished');
     });
     const connecting = runtime.connection();
     const refused = expect(connecting).rejects.toMatchObject({ code: 'browser_unavailable' });
+    let connectingSettled = false;
+    void connecting.then(
+      () => {
+        connectingSettled = true;
+      },
+      () => {
+        connectingSettled = true;
+      },
+    );
     await entered;
+    vi.mocked(chrome.retireChromeProfile).mockImplementation(async () => {
+      events.push('retire-started');
+    });
     let stopped = false;
     const stopping = runtime.shutdown().then(() => {
       stopped = true;
     });
     try {
-      for (let tick = 0; tick < 5; tick++) await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(connectingSettled).toBe(false);
       expect(stopped).toBe(false);
+      expect(events).toEqual([]);
     } finally {
       finish();
       await refused;
       await stopping;
     }
+    expect(events).toEqual(['preparation-finished', 'retire-started', 'proxy-close-started']);
     expect(chrome.spawnChrome).not.toHaveBeenCalled();
   });
 

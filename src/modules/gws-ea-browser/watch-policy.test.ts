@@ -203,7 +203,7 @@ it('ends quiet hours on the next local clock when a flight arrives during the wa
   expect(watchQuietUntil(watchSitePolicy('resy.com'), Date.parse('2026-11-10T03:15:00Z'), clock)).toBe(arrival);
 });
 
-it('never repeats an interval or drops below the site floor', () => {
+it('never repeats an ordinary-cadence interval or drops below the site floor', () => {
   const now = Date.parse('2026-10-15T12:00:00Z');
   let previous: number | null = null;
   for (let i = 0; i < 20; i++) {

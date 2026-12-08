@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -5,18 +6,25 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { errors, type Page } from 'playwright-core';
+import type { ResponseFrame } from '../../cli/frame.js';
+import type { Session } from '../../types.js';
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createSession } from '../../db/sessions.js';
 import '../gws-ea-profile/index.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
-import './index.js';
+import { BrowserStore, createBrowserQueue, ensureBrowserNavigationGuard } from './index.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
 import type { BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
 import * as actionTargets from './action-targets.js';
+import * as consent from './consent.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
+import * as controlFacts from './control-facts.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
+import { readVaultSiteInfo } from './fill.js';
+import { configureBrowserSiteInfo, type BrowserObservation } from './observe.js';
 import * as pageTargets from './page-targets.js';
 import { registerPageSecret } from './page-privacy.js';
+import { readRecipeSiteInfo } from './recipe-store.js';
 
 let loginRoot: string;
 beforeEach(async () => {
@@ -652,6 +660,262 @@ it('runs an action once when recording fails or stalls, does not mask internal T
         { index: 1, status: 'not_executed' },
       ],
     });
+  } finally {
+    await closeDb();
+  }
+});
+
+it('forwards queued navigation budget to site metadata observers and recovers cleanly on the next queued action', async () => {
+  await runMigrations(await initTestDb());
+  try {
+    const db = getDb();
+    const now = new Date().toISOString();
+    for (const id of ['main-meta', 'browser-meta'])
+      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now });
+    await db.run(
+      `UPDATE gws_ea_profile
+       SET assistant_first_name = COALESCE(assistant_first_name, 'Juno'),
+           principal_first_name = COALESCE(principal_first_name, 'Morgan'),
+           main_agent_group_id = ?,
+           browser_agent_group_id = ?
+       WHERE singleton = 1`,
+      'main-meta',
+      'browser-meta',
+    );
+    const session: Session = {
+      id: 'sess-meta',
+      agent_group_id: 'browser-meta',
+      messaging_group_id: null,
+      thread_id: 'system:a2a:main-meta:stalled-meta',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'idle',
+      last_active: null,
+      created_at: now,
+    };
+    await createSession(session);
+    const store = new BrowserStore(db);
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
+      name: 'Show delivery times',
+      visibleLabel: 'Show delivery times',
+      role: 'button',
+      tag: 'button',
+      type: 'button',
+      href: null,
+      transaction: false,
+    });
+    vi.spyOn(consent, 'runConsentPass').mockResolvedValue({
+      status: 'ready',
+      agreements: [],
+      addOns: [],
+      changed: false,
+    });
+
+    for (const stalled of ['catalog', 'vault'] as const) {
+      let currentUrl = 'about:blank';
+      let loaderCount = 0;
+      let closed = false;
+      let closedJobs = 0;
+      let clickCount = 0;
+      const events = new EventEmitter();
+      const mainFrame = {
+        url: () => currentUrl,
+        isDetached: () => false,
+        locator: () => ({
+          innerText: async () => '',
+          allTextContents: async () => [],
+        }),
+      };
+      const buttonHandle = {
+        ownerFrame: async () => mainFrame,
+        dispose: async () => undefined,
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'center' }),
+        click: async () => {
+          clickCount++;
+        },
+      };
+      const page = {
+        url: () => currentUrl,
+        context: () => ({
+          newCDPSession: async () => ({
+            on() {},
+            once() {},
+            detach: async () => undefined,
+            send: async (method: string) =>
+              method === 'Page.getFrameTree'
+                ? { frameTree: { frame: { loaderId: `doc-${loaderCount}` } } }
+                : { targetInfo: { targetId: `page-${stalled}` } },
+          }),
+          browser: () => ({
+            version: () => '155.0.0.0',
+            once() {},
+            newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }),
+          }),
+        }),
+        on: (event: string, listener: (...args: unknown[]) => void) => {
+          events.on(event, listener);
+        },
+        off: (event: string, listener: (...args: unknown[]) => void) => {
+          events.off(event, listener);
+        },
+        once: (event: string, listener: (...args: unknown[]) => void) => {
+          events.once(event, listener);
+        },
+        waitForEvent: (event: string, options?: { predicate?: (value: unknown) => boolean; signal?: AbortSignal }) =>
+          new Promise<unknown>((resolve, reject) => {
+            if (options?.signal?.aborted) {
+              reject(new errors.TimeoutError('Event wait aborted'));
+              return;
+            }
+            const onAbort = (): void => {
+              events.off(event, onEvent);
+              reject(new errors.TimeoutError('Event wait aborted'));
+            };
+            const onEvent = (value: unknown): void => {
+              if (options?.predicate && !options.predicate(value)) return;
+              events.off(event, onEvent);
+              options?.signal?.removeEventListener('abort', onAbort);
+              resolve(value);
+            };
+            events.on(event, onEvent);
+            options?.signal?.addEventListener('abort', onAbort, { once: true });
+          }),
+        waitForLoadState: async () => undefined,
+        goto: async (url: string) => {
+          currentUrl = url;
+          loaderCount++;
+          events.emit('framenavigated', mainFrame);
+        },
+        frames: () => [mainFrame],
+        mainFrame: () => mainFrame,
+        isClosed: () => closed,
+        close: async () => {
+          closed = true;
+        },
+        locator: () => ({
+          ariaSnapshotJSON: async () => [{ role: 'button', name: 'Show delivery times', ref: 'e1' }],
+        }),
+        getByRef: () => ({
+          elementHandle: async () => buttonHandle,
+        }),
+      } as unknown as Page;
+
+      const queue = createBrowserQueue(store, {
+        pageForJob: async () => page,
+        connection: async (): Promise<never> => {
+          throw new Error('This test must not launch Chrome');
+        },
+        closeJob: async () => {
+          closedJobs++;
+          closed = true;
+        },
+        withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+        onDisconnected: () => () => undefined,
+      });
+      const answers = new Map<string, ResponseFrame>();
+      vi.spyOn(queue, 'deliver').mockImplementation(async (request) => {
+        if (!request.answer_json || request.delivered_at) return;
+        answers.set(request.request_id, JSON.parse(request.answer_json) as ResponseFrame);
+        await store.delivered(request.id);
+      });
+
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let stall = true;
+      let stalledCalls = 0;
+      configureBrowserSiteInfo({
+        recipes: async () => {
+          if (stalled === 'catalog' && stall) {
+            stalledCalls++;
+            await held;
+          }
+          return { recipes: [] };
+        },
+        vault: async () => {
+          if (stalled === 'vault' && stall) {
+            stalledCalls++;
+            await held;
+          }
+          return { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] };
+        },
+      });
+
+      await queue.start();
+      try {
+        const targetUrl = `https://${stalled}.example/faq`;
+        const navRequestId = `queued-nav-${stalled}`;
+        await queue.accept(
+          'browser',
+          { actions: [{ kind: 'navigate', url: targetUrl }], budget_ms: 1_200 },
+          session,
+          navRequestId,
+        );
+        await queue.idle();
+
+        const navFrame = answers.get(navRequestId);
+        expect(navFrame, stalled).toMatchObject({ ok: true });
+        const navData = (navFrame as Extract<ResponseFrame, { ok: true }>).data as {
+          status: string;
+          reason?: string;
+          actions: Array<{ index: number; status: string }>;
+          observation?: BrowserObservation;
+        };
+        expect(stalledCalls, stalled).toBe(1);
+        expect(closedJobs, stalled).toBe(0);
+        expect(navData, stalled).toMatchObject({
+          status: 'stopped',
+          reason: 'navigated',
+          actions: [{ index: 0, status: 'completed' }],
+        });
+        expect(navData.observation?.site, stalled).toMatchObject(
+          stalled === 'catalog'
+            ? { recipes_status: 'unavailable', vault_items: [{ item_handle: 'vault_item' }] }
+            : { recipes: [], vault_status: 'vault_unavailable' },
+        );
+
+        stall = false;
+        release();
+
+        const clickRequestId = `queued-click-${stalled}`;
+        await queue.accept(
+          'browser',
+          { actions: [{ kind: 'click', ref: 'e1', generation: navData.observation!.generation }] },
+          session,
+          clickRequestId,
+        );
+        await queue.idle();
+
+        const clickFrame = answers.get(clickRequestId);
+        expect(clickFrame, stalled).toMatchObject({ ok: true });
+        const clickData = (clickFrame as Extract<ResponseFrame, { ok: true }>).data as {
+          status: string;
+          actions: Array<{ index: number; status: string }>;
+          observation?: BrowserObservation;
+        };
+        expect(clickCount, stalled).toBe(1);
+        expect(closedJobs, stalled).toBe(0);
+        expect(clickData, stalled).toMatchObject({
+          status: 'completed',
+          actions: [{ index: 0, status: 'completed' }],
+        });
+        expect(clickData.observation?.site, stalled).toMatchObject({
+          recipes: [],
+          vault_items: [{ item_handle: 'vault_item' }],
+        });
+        expect(clickData.observation?.site, stalled).not.toHaveProperty('recipes_status');
+        expect(clickData.observation?.site, stalled).not.toHaveProperty('vault_status');
+      } finally {
+        stall = false;
+        release();
+        closed = true;
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        await queue.stop();
+        configureBrowserSiteInfo({ recipes: readRecipeSiteInfo, vault: readVaultSiteInfo });
+      }
+    }
   } finally {
     await closeDb();
   }

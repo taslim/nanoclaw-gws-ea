@@ -179,42 +179,52 @@ describe('nativeClick', () => {
   });
 
   it('refuses label redirect when the verified label or input classifies as non-ordinary (such as consent_control)', async () => {
-    const inputClick = vi.fn(async () => {
-      throw new errors.TimeoutError('Element is covered');
-    });
-    const labelClick = vi.fn(async () => undefined);
-    const inputEl = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'covered' }),
-      click: inputClick,
-    });
-    const labelEl = {
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'center' }),
-      click: labelClick,
-    } as unknown as ElementHandle;
-    const page = {} as unknown as Page;
+    vi.useFakeTimers();
+    try {
+      const inputClick = vi.fn(async () => {
+        throw new errors.TimeoutError('Element is covered');
+      });
+      const labelClick = vi.fn(async () => undefined);
+      const inputEl = fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'covered' }),
+        click: inputClick,
+      });
+      const labelEl = {
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'center' }),
+        click: labelClick,
+      } as unknown as ElementHandle;
+      const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
-        ? { status: 'clicked', guard: 'allowed' }
-        : { status: 'not_attempted' },
-    );
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
-      name: 'Send me offers',
-      visibleLabel: 'Send me offers',
-      role: '',
-      tag: 'label',
-      type: '',
-      href: null,
-      transaction: false,
-      toggles: { kind: 'checkbox', label: 'Send me offers' },
-    });
+      vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
+        (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
+          ? { status: 'clicked', guard: 'allowed' }
+          : { status: 'not_attempted' },
+      );
+      const factsSpy = vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
+        name: 'Send me offers',
+        visibleLabel: 'Send me offers',
+        role: '',
+        tag: 'label',
+        type: '',
+        href: null,
+        transaction: false,
+        toggles: { kind: 'checkbox', label: 'Send me offers' },
+      });
 
-    await expect(nativeClick(inputEl, { page, timeout: 40, noWaitAfter: true })).rejects.toBeInstanceOf(
-      errors.TimeoutError,
-    );
-    expect(labelClick).not.toHaveBeenCalled();
+      const pending = nativeClick(inputEl, { page, timeout: 120, noWaitAfter: true }).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(factsSpy).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(120);
+      const error = await pending;
+      expect(error).toBeInstanceOf(NativeClickActionabilityError);
+      expect(error).toBeInstanceOf(errors.TimeoutError);
+      expect((error as NativeClickActionabilityError).cause).toBe('target_covered');
+      expect(labelClick).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('bounds post-timeout diagnostic probes and rechecks cancellation before the final fallback click', async () => {
@@ -316,34 +326,46 @@ describe('nativeClick', () => {
   });
 
   it('throws typed NativeClickActionabilityError causes from structured probe states without parsing Playwright error strings', async () => {
-    for (const [kind, expectedCause, clickMessage] of [
-      ['covered', 'target_covered', 'generic message mentioning disabled and detached'],
-      ['not_visible', 'target_hidden', 'generic message'],
-      ['disabled', 'target_disabled', 'generic message'],
-      ['center', 'actionability_timeout', 'Element is covered by another element'],
-    ] as const) {
-      const el = fakeElement({
-        scrollIntoViewIfNeeded: async () => undefined,
-        evaluate: async () => ({ kind }),
-        click: async () => {
-          throw new errors.TimeoutError(clickMessage);
-        },
-      });
-      await expect(nativeClick(el, { timeout: 25, noWaitAfter: true }), kind).rejects.toMatchObject({
-        cause: expectedCause,
-      });
-    }
+    vi.useFakeTimers();
+    try {
+      for (const [kind, expectedCause, clickMessage] of [
+        ['covered', 'target_covered', 'generic message mentioning disabled and detached'],
+        ['not_visible', 'target_hidden', 'generic message'],
+        ['disabled', 'target_disabled', 'generic message'],
+        ['center', 'actionability_timeout', 'Element is covered by another element'],
+      ] as const) {
+        const evaluate = vi.fn(async () => ({ kind }));
+        const el = fakeElement({
+          scrollIntoViewIfNeeded: async () => undefined,
+          evaluate,
+          click: async () => {
+            throw new errors.TimeoutError(clickMessage);
+          },
+        });
+        const pending = nativeClick(el, { timeout: 120, noWaitAfter: true }).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(evaluate, kind).toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(120);
+        const error = await pending;
+        expect(error, kind).toBeInstanceOf(NativeClickActionabilityError);
+        expect(error, kind).toMatchObject({ cause: expectedCause });
+      }
 
-    const detached = fakeElement({
-      scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => ({ kind: 'detached' }),
-      click: async () => undefined,
-    });
-    const detachedError = await nativeClick(detached, { timeout: 25, noWaitAfter: true }).catch(
-      (error: unknown) => error,
-    );
-    expect(detachedError).toBeInstanceOf(NativeClickActionabilityError);
-    expect(detachedError).toBeInstanceOf(errors.TimeoutError);
-    expect((detachedError as NativeClickActionabilityError).cause).toBe('target_detached');
+      const detachedClick = vi.fn(async () => undefined);
+      const detached = fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'detached' }),
+        click: detachedClick,
+      });
+      const detachedError = await nativeClick(detached, { timeout: 120, noWaitAfter: true }).catch(
+        (error: unknown) => error,
+      );
+      expect(detachedError).toBeInstanceOf(NativeClickActionabilityError);
+      expect(detachedError).toBeInstanceOf(errors.TimeoutError);
+      expect((detachedError as NativeClickActionabilityError).cause).toBe('target_detached');
+      expect(detachedClick).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

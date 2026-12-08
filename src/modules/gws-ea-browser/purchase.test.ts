@@ -330,8 +330,8 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     fixtureServer?.closeAllConnections();
     fixtureProxy?.closeAllConnections();
     await Promise.all([
-      new Promise<void>((resolve) => fixtureServer?.close(() => resolve())),
-      new Promise<void>((resolve) => fixtureProxy?.close(() => resolve())),
+      new Promise<void>((resolve) => (fixtureServer ? fixtureServer.close(() => resolve()) : resolve())),
+      new Promise<void>((resolve) => (fixtureProxy ? fixtureProxy.close(() => resolve()) : resolve())),
     ]);
     if (certificateRoot) fs.rmSync(certificateRoot, { recursive: true, force: true });
   }, 30_000);
@@ -684,66 +684,76 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     expect(submitted).toBe(1);
     expect((await grant()).state).toBe('committed');
   });
-  it('resumes approval after restart with a closed idle page and revalidates the rebuilt checkout', async () => {
-    await buy();
-    const [row] = await approvals();
-    await queue.accept(
-      'browser',
-      { actions: [{ kind: 'navigate', url: `${AMAZON_RETAIL.origin}/s?k=kettle` }] },
-      session,
-      'leave-review',
-    );
-    await queue.idle();
-    await queue.stop();
-    await recoverAndStartBrowserQueue(queue);
-    await resumeBrowserPurchaseCommits(queue);
-    await page.close();
-    page = await browser.newPage();
-    await prepareAuthenticationIsolation(page.context(), true);
-    await click(row);
-    await queue.idle();
-    expect(submitted).toBe(0);
-    const authority = await grant();
-    expect(authority.state).toBe('live');
-    const notices = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
-      mailbox
-        .getInboundHistory(100)
-        .filter((message) => (JSON.parse(message.content) as { text?: string }).text?.includes('"authority_unspent"')),
-    );
-    expect(notices).toHaveLength(1);
-    const notice = notices?.[0];
-    if (!notice) throw new Error('Expected native purchase continuation');
-    expect(notice).toMatchObject({ kind: 'chat' });
-    const envelope = JSON.parse(notice.content) as { text: string };
-    expect(JSON.parse(envelope.text)).toMatchObject({
-      type: 'browser_purchase_outcome',
-      status: 'checkout_lapsed',
-      authority_id: authority.id,
-      authority_unspent: true,
-      safe_to_rebuild: true,
-    });
-    await queue.retryAnswers();
-    expect(
-      await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+  it.each([
+    ['lapsed checkout', false, 'checkout_lapsed'],
+    ['closed idle page', true, 'checkout_lapsed'],
+  ] as const)(
+    'resumes approval after restart with a %s and revalidates the rebuilt checkout',
+    async (_name, closePage, status) => {
+      await buy();
+      const [row] = await approvals();
+      await queue.accept(
+        'browser',
+        { actions: [{ kind: 'navigate', url: `${AMAZON_RETAIL.origin}/s?k=kettle` }] },
+        session,
+        'leave-review',
+      );
+      await queue.idle();
+      await queue.stop();
+      await recoverAndStartBrowserQueue(queue);
+      await resumeBrowserPurchaseCommits(queue);
+      if (closePage) {
+        await page.context().close();
+        page = await browser.newPage();
+        await prepareAuthenticationIsolation(page.context(), true);
+      }
+      await click(row);
+      await queue.idle();
+      expect(submitted).toBe(0);
+      const authority = await grant();
+      expect(authority.state).toBe('live');
+      const notices = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
         mailbox
           .getInboundHistory(100)
           .filter((message) =>
             (JSON.parse(message.content) as { text?: string }).text?.includes('"authority_unspent"'),
           ),
-      ),
-    ).toHaveLength(1);
-    await queue.accept(
-      'browser',
-      { actions: [{ kind: 'navigate', url: `${AMAZON_RETAIL.origin}${AMAZON_RETAIL.reviewPath}` }] },
-      session,
-      'rebuild-review',
-    );
-    await queue.idle();
-    await buy('rebuilt');
-    expect(submitted).toBe(1);
-    expect(sent).toHaveLength(1);
-    expect((await grant()).state).toBe('committed');
-  });
+      );
+      expect(notices).toHaveLength(1);
+      const notice = notices?.[0];
+      if (!notice) throw new Error('Expected native purchase continuation');
+      expect(notice).toMatchObject({ kind: 'chat' });
+      const envelope = JSON.parse(notice.content) as { text: string };
+      expect(JSON.parse(envelope.text)).toMatchObject({
+        type: 'browser_purchase_outcome',
+        status,
+        authority_id: authority.id,
+        authority_unspent: true,
+        safe_to_rebuild: true,
+      });
+      await queue.retryAnswers();
+      expect(
+        await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+          mailbox
+            .getInboundHistory(100)
+            .filter((message) =>
+              (JSON.parse(message.content) as { text?: string }).text?.includes('"authority_unspent"'),
+            ),
+        ),
+      ).toHaveLength(1);
+      await queue.accept(
+        'browser',
+        { actions: [{ kind: 'navigate', url: `${AMAZON_RETAIL.origin}${AMAZON_RETAIL.reviewPath}` }] },
+        session,
+        'rebuild-review',
+      );
+      await queue.idle();
+      await buy('rebuilt');
+      expect(submitted).toBe(1);
+      expect(sent).toHaveLength(1);
+      expect((await grant()).state).toBe('committed');
+    },
+  );
   it('retires pending_commits when the final pre-press consent check lapses before store.begin()', async () => {
     const consentModule = await import('./consent.js');
     const realPass = consentModule.runConsentPass;

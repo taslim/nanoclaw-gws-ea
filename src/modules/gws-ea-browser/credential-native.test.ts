@@ -273,14 +273,14 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
   let accountPassword: string | undefined;
   let callbackPhases: Array<string | undefined>;
 
-  /** Opens a fresh background tab inside the hidden anchor window with TLS fixture cert acceptance. */
+  /** Opens a fresh background window with TLS fixture cert acceptance so the tab stays visible, matching production. */
   async function freshPage(): Promise<void> {
     if (page && !page.isClosed()) {
       await certificateSession?.detach().catch(() => undefined);
       await page.close();
     }
     const appeared = connection.context.waitForEvent('page');
-    await connection.session.send('Target.createTarget', { url: 'about:blank', background: true });
+    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
     page = await appeared;
     certificateSession = await connection.context.newCDPSession(page);
     await certificateSession.send('Security.setIgnoreCertificateErrors', { ignore: true });
@@ -499,8 +499,8 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     server?.closeAllConnections();
     proxy?.closeAllConnections();
     await Promise.all([
-      new Promise<void>((resolve) => server?.close(() => resolve())),
-      new Promise<void>((resolve) => proxy?.close(() => resolve())),
+      new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve())),
+      new Promise<void>((resolve) => (proxy ? proxy.close(() => resolve()) : resolve())),
     ]);
     if (root) await rm(root, { recursive: true, force: true });
   });

@@ -817,29 +817,41 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         await page.evaluate(
           `document.body.insertAdjacentHTML('beforeend', '<div id="cookie-cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4)"></div>')`,
         );
-        const shortContext = {
-          kind: 'request',
-          job: { id: session.thread_id!, thread_id: session.thread_id! },
-          request: { id: `covered-${randomUUID()}` },
-          session,
-          store: queue.store,
-          page: async () => page,
-          assertActive: async () => undefined,
-          wakeWaiters: async () => undefined,
-          remaining: () => 250,
-          signal: new AbortController().signal,
-        } as unknown as BrowserExecutionContext;
+        const shortContext = (id: string): BrowserExecutionContext =>
+          ({
+            kind: 'request',
+            job: { id: session.thread_id!, thread_id: session.thread_id! },
+            request: { id },
+            session,
+            store: queue.store,
+            page: async () => page,
+            assertActive: async () => undefined,
+            wakeWaiters: async () => undefined,
+            remaining: () => 500,
+            signal: new AbortController().signal,
+          }) as unknown as BrowserExecutionContext;
         expect(
           await executeBrowserBatch(
-            shortContext,
+            shortContext(`covered-${randomUUID()}`),
             { actions: [{ kind: 'click', ...refIn(await observePage(page), 'Complete reservation') }] },
             { record: false },
           ),
-        ).toMatchObject({ status: 'stopped', reason: 'not_actionable' });
+        ).toMatchObject({
+          status: 'stopped',
+          reason: 'not_actionable',
+          cause: 'target_covered',
+          actions: [{ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' }],
+        });
         expect(await presses()).toBe('0');
         expect(await watch()).toEqual([{ status: 'armed' }, { state: 'available' }]);
         await page.evaluate(`document.getElementById('cookie-cover').remove()`);
-        expect(await click('Complete reservation')).toMatchObject({ status: 'stopped', reason: 'pressed' });
+        expect(
+          await executeBrowserBatch(
+            shortContext(`uncovered-${randomUUID()}`),
+            { actions: [{ kind: 'click', ...refIn(await observePage(page), 'Complete reservation') }] },
+            { record: false },
+          ),
+        ).toMatchObject({ status: 'stopped', reason: 'pressed' });
         expect(await presses()).toBe('1');
         expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
       });

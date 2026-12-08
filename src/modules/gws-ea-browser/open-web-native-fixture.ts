@@ -33,6 +33,8 @@ export interface OpenWebResponse {
   readonly body?: string;
   /** Answered only after this long, as a site slow to answer a request it took; a reset or close drops it. */
   readonly delayMs?: number;
+  /** Answered only after this promise resolves; a reset or close drops it. */
+  readonly hold?: Promise<void>;
 }
 /** A page's HTML, or a handler for every request to its address. */
 export type OpenWebRoute = string | ((request: OpenWebRequest) => OpenWebResponse);
@@ -1405,12 +1407,15 @@ export async function openWebFixture(chromePath: string): Promise<OpenWebFixture
     routes.set(key(url), route);
   };
   const delayed = new Map<ServerResponse, ReturnType<typeof setTimeout>>();
+  const held = new Set<ServerResponse>();
   const release = (): void => {
     for (const [response, timer] of delayed) {
       clearTimeout(timer);
       response.destroy();
     }
     delayed.clear();
+    for (const response of held) response.destroy();
+    held.clear();
   };
   const defaultRoutes = Object.entries(openWebPages());
   const reset = (): void => {
@@ -1460,10 +1465,18 @@ export async function openWebFixture(chromePath: string): Promise<OpenWebFixture
               : route(request);
         const send = (): void => {
           delayed.delete(response);
+          held.delete(response);
+          if (response.writableEnded || response.destroyed) return;
           response.writeHead(answer.status ?? 200, { 'content-type': 'text/html; charset=utf-8', ...answer.headers });
           response.end(answer.body ?? '');
         };
-        if (answer.delayMs) delayed.set(response, setTimeout(send, answer.delayMs));
+        if (answer.hold) {
+          held.add(response);
+          void answer.hold.then(send, () => {
+            held.delete(response);
+            response.destroy();
+          });
+        } else if (answer.delayMs) delayed.set(response, setTimeout(send, answer.delayMs));
         else send();
       });
     },

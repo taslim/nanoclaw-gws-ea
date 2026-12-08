@@ -318,7 +318,7 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
   const watchWakes = (): number =>
     vi.mocked(requestWake).mock.calls.filter(([, reason]) => reason === 'browser-watch').length;
 
-  it('wakes the agent when "No tables" becomes 7:30 PM, ignores volatile text, keeps claim unspent until booking, and books the free table', async () => {
+  it('wakes the agent when "No tables" becomes 7:30 PM, ignores volatile text, leaves out-of-window free bookings unspent, and books the in-window free table', async () => {
     expect(await setWatch()).toMatchObject({
       status: 'armed',
       free_only: true,
@@ -349,7 +349,13 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     expect(watchWakes()).toBe(1);
     expect((await watch()).region_baseline).toBe(region.after);
 
-    // Navigating and opening the slot keeps the watch armed and claim available until the free commit press.
+    // Booking a free table outside the watch's window (10:15 PM) presses without spending the watch or its claim.
+    await run([{ kind: 'navigate', url: `${WATCHED.book}?slot=2215` }]);
+    expect(await purchase('Reserve now')).toMatchObject({ status: 'pressed', site: 'larder.example' });
+    expect(await watch()).toMatchObject({ status: 'armed' });
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
+
+    // Navigating and opening the in-window slot keeps the watch armed and claim available until the free commit press.
     await run([{ kind: 'navigate', url: WATCHED.tables }]);
     await run([{ kind: 'click', ...refIn(await observePage(page), '7:30 PM') }]);
     expect(await watch()).toMatchObject({ status: 'armed' });
@@ -473,9 +479,16 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     const closed = 'https://larder.example/closed';
     fixture.serve(closed, htmlPage('Closed', '<h1>The Larder is closed for a private event</h1>'));
     fixture.serve(WATCHED.tables, () => ({ status: 302, headers: { location: closed } }));
+    const noticesBeforeRedirect = (await notices()).length;
+    const outcomesBeforeRedirect = (await outcomes()).length;
     await checkNow();
+    expect(await notices()).toHaveLength(noticesBeforeRedirect);
+    expect((await outcomes()).slice(outcomesBeforeRedirect)).toEqual(['region_missing']);
     await checkNow();
-    expect((await notices()).at(-1)).toMatchObject({
+    expect((await outcomes()).slice(outcomesBeforeRedirect)).toEqual(['region_missing', 'region_missing']);
+    const noticesAfterRedirect = await notices();
+    expect(noticesAfterRedirect).toHaveLength(noticesBeforeRedirect + 1);
+    expect(noticesAfterRedirect.at(-1)).toMatchObject({
       status: 'region_missing',
       reason: 'route_changed',
       watch_id: created.watch_id,
@@ -552,6 +565,21 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
       region_baseline: marked.region_baseline,
       region_marked_at: marked.region_marked_at,
     });
+  });
+
+  it('blocks a check on a challenge page even where the agent’s cut of the page leaves the challenge out', async () => {
+    await setWatch();
+    const filler = Array.from({ length: 600 }, (_, index) => `<li>Private dining room option ${index}</li>`).join('');
+    fixture.serve(
+      WATCHED.tables,
+      htmlPage('One moment', `<h1>One moment</h1><ul>${filler}</ul><p>Verify you are human to continue</p>`),
+    );
+    await checkNow();
+    expect(await outcomes()).toEqual(['blocked']);
+    expect(await notices()).toEqual([]);
+    // The check went past what the agent would be shown of this page.
+    await page.goto(WATCHED.tables);
+    expect((await observePage(page)).snapshot).not.toContain('Verify you are human');
   });
 
   it('books within-bounds paid tables under the watch approval, cards over-max tables, and ends the watch only on an in-window booking', async () => {

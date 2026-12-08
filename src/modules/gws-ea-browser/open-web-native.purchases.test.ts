@@ -220,7 +220,7 @@ describe.skipIf(!chromePath)('purchases on unreviewed sites in native Chrome', {
     return result;
   };
 
-  it('reads an unreviewed shop’s checkout into one card, keeps picture bytes out of DB/mailboxes/logs, and commits without recipe storage', async () => {
+  it('reads an unreviewed shop’s checkout into one card, keeps picture bytes out of DB/mailboxes/logs, and commits after approval', async () => {
     const logged: unknown[][] = [];
     const levels = (['debug', 'info', 'warn', 'error', 'fatal'] as const).map((level) =>
       vi.spyOn(log, level).mockImplementation((...args) => {
@@ -229,11 +229,10 @@ describe.skipIf(!chromePath)('purchases on unreviewed sites in native Chrome', {
     );
     try {
       await open(GENERIC.review);
-      await getDb().exec('DROP TABLE gws_ea_browser_action_trace; DROP TABLE gws_ea_browser_recipes;');
       await run('note', [
         { kind: 'type', ...refIn(await observePage(page), 'Delivery instructions'), text: 'Leave it with the porter' },
       ]);
-      expect(await purchase('Place order', 'ae3')).toMatchObject({ status: 'awaiting_principal' });
+      expect(await purchase('Place order', 'review-checkout')).toMatchObject({ status: 'awaiting_principal' });
     } finally {
       for (const spy of levels) spy.mockRestore();
     }
@@ -274,8 +273,12 @@ describe.skipIf(!chromePath)('purchases on unreviewed sites in native Chrome', {
       if (value instanceof Uint8Array) return Buffer.from(value).includes(picture.subarray(8, 64));
       return Object.values(value).some(holds);
     };
-    for (const { name } of await getDb().all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'"))
-      expect(holds(await getDb().all(`SELECT * FROM "${name}"`)), name).toBe(false);
+    const tables = await getDb().all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'");
+    const tableNames = tables.map((table) => table.name);
+    expect(tableNames).toContain('gws_ea_browser_action_trace');
+    expect(tableNames).toContain('gws_ea_browser_recipes');
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_action_trace')).not.toEqual([]);
+    for (const { name } of tables) expect(holds(await getDb().all(`SELECT * FROM "${name}"`)), name).toBe(false);
     for (const held of [session, main])
       expect(
         holds(
@@ -317,6 +320,32 @@ describe.skipIf(!chromePath)('purchases on unreviewed sites in native Chrome', {
     });
     expect(await blocks()).toEqual([]);
     expect(await unconfirmedNotes()).toEqual([]);
+  });
+
+  it('commits an unreviewed shop’s checkout even when recipe and trace storage tables are absent', async () => {
+    await open(GENERIC.review);
+    await getDb().exec('DROP TABLE gws_ea_browser_action_trace; DROP TABLE gws_ea_browser_recipes;');
+    await run('note', [
+      { kind: 'type', ...refIn(await observePage(page), 'Delivery instructions'), text: 'Leave it with the porter' },
+    ]);
+    expect(await purchase('Place order', 'without-recipe-storage')).toMatchObject({ status: 'awaiting_principal' });
+    expect(posts()).toEqual([]);
+    const [approval] = await approvals();
+    expect(approval.question).toContain('Note: "Leave it with the porter"');
+    await approve(approval);
+    expect(posts()).toEqual([GENERIC.placed]);
+    const [authority] = await authorities();
+    expect(authority.state).toBe('committed');
+    expect(JSON.parse(authority.outcome_json!)).toMatchObject({ status: 'placed', order_number: 'HP-1042' });
+    expect(await attempts()).toEqual([
+      {
+        site: 'pottery.example',
+        platform: null,
+        account_key: ALIAS,
+        resolution: 'committed',
+        merchant_record_id: 'HP-1042',
+      },
+    ]);
   });
 
   it('raises nothing when a press shows the approved order again for its total, and stops the job when it shows more', async () => {
@@ -434,45 +463,90 @@ document.getElementById('updated').addEventListener('click', () => location.assi
   });
 
   it('keeps a free press the site answers only after the click’s wait, so a repeat on the same checkout presses nothing', async () => {
-    fixture.serve('https://table.example/book/r-7/confirm', () => ({
-      status: 303,
-      headers: { location: CONSENT.offers },
-      delayMs: 600,
-    }));
+    const confirmUrl = 'https://table.example/book/r-7/confirm';
+    let sawPost = false;
+    let waitExpired = false;
+    let releasedAfterWait = false;
+    let markPostReceived!: () => void;
+    const postReceived = new Promise<void>((resolve) => {
+      markPostReceived = resolve;
+    });
+    let releaseResponse!: () => void;
+    const holdResponse = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    fixture.serve(confirmUrl, () => {
+      sawPost = true;
+      markPostReceived();
+      return {
+        status: 303,
+        headers: { location: CONSENT.offers },
+        hold: holdResponse.then(() => {
+          releasedAfterWait = waitExpired;
+        }),
+      };
+    });
     const realWait = genericCheckoutSignature.waitForResult.bind(genericCheckoutSignature);
-    vi.spyOn(genericCheckoutSignature, 'waitForResult').mockImplementation((targetPage, timeoutMs) =>
-      realWait(targetPage, Math.min(timeoutMs, 250)),
-    );
-    await open(CONSENT.offers);
-    const shownAgain = page.waitForEvent('framenavigated', {
-      predicate: (frame) => frame === page.mainFrame() && frame.url() === CONSENT.offers,
-      timeout: 10_000,
+    vi.spyOn(genericCheckoutSignature, 'waitForResult').mockImplementation(async (targetPage, timeoutMs) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          postReceived,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+          }),
+        ]);
+        await realWait(targetPage, Math.min(timeoutMs, 50));
+        waitExpired = true;
+      } finally {
+        clearTimeout(timer);
+        releaseResponse();
+      }
     });
-    const first = await purchase('Reserve now');
-    expect(first).toMatchObject({ status: 'pressed', site: 'table.example', repeat_safe: false });
-    await shownAgain;
-    expect(await purchase('Reserve now')).toMatchObject({
-      status: 'already_pressed',
-      pressed_at: first.pressed_at,
-      repeat_safe: true,
-    });
-    expect(posts()).toEqual(['https://table.example/book/r-7/confirm']);
+    try {
+      await open(CONSENT.offers);
+      const shownAgain = page.waitForEvent('framenavigated', {
+        predicate: (frame) => frame === page.mainFrame() && frame.url() === CONSENT.offers,
+        timeout: 10_000,
+      });
+      const first = await purchase('Reserve now');
+      expect(sawPost).toBe(true);
+      expect(waitExpired).toBe(true);
+      expect(releasedAfterWait).toBe(true);
+      expect(first).toMatchObject({ status: 'pressed', site: 'table.example', repeat_safe: false });
+      await shownAgain;
+      expect(await purchase('Reserve now')).toMatchObject({
+        status: 'already_pressed',
+        pressed_at: first.pressed_at,
+        repeat_safe: true,
+      });
+      expect(posts()).toEqual([confirmUrl]);
+    } finally {
+      releaseResponse();
+    }
   });
 
-  it('stops the job with an incident when a free booking’s confirmation shows a charge', async () => {
-    fixture.serve(GENERIC.booked, placedPage('T-2210', '$25.00'));
-    await open(GENERIC.freeTable);
-    expect(await purchase('Reserve now')).toMatchObject({
-      status: 'stopped',
-      reason: 'unapproved_commit',
-      incident: { site: 'table.example', reference: 'T-2210', charged: '$25.00' },
-      repeat_safe: false,
-    });
-    expect(posts()).toEqual([GENERIC.booked]);
-    expect(await getDb().all('SELECT kind,site,job_id FROM gws_ea_browser_incidents')).toEqual([
-      { kind: 'unapproved_commit', site: 'table.example', job_id: session.thread_id },
-    ]);
-  });
+  it.each(['purchase', 'click'] as const)(
+    'stops the job with an incident when a free booking’s confirmation shows a charge, pressed by %s',
+    async (pressedBy) => {
+      fixture.serve(GENERIC.booked, placedPage('T-2210', '$25.00'));
+      await open(GENERIC.freeTable);
+      const result =
+        pressedBy === 'purchase'
+          ? await purchase('Reserve now')
+          : await run('reserve', [{ kind: 'click', ...refIn(await observePage(page), 'Reserve now') }]);
+      expect(result).toMatchObject({
+        status: 'stopped',
+        reason: 'unapproved_commit',
+        incident: { site: 'table.example', reference: 'T-2210', charged: '$25.00' },
+        repeat_safe: false,
+      });
+      expect(posts()).toEqual([GENERIC.booked]);
+      expect(await getDb().all('SELECT kind,site,job_id FROM gws_ea_browser_incidents')).toEqual([
+        { kind: 'unapproved_commit', site: 'table.example', job_id: session.thread_id },
+      ]);
+    },
+  );
 
   it('answers card_needed with the site, account, items and total when no payment method is saved', async () => {
     await open(GENERIC.guest);
@@ -599,6 +673,7 @@ document.getElementById('updated').addEventListener('click', () => location.assi
   });
 
   it('sends a new card when the total rises between steps, and stops the job at the fourth change', async () => {
+    // Each step posts to the next one's own address and names its own commit, and each shows a higher total.
     let total = 42;
     fixture.serve(GENERIC.stepsNext, () => {
       total += 1;
@@ -615,29 +690,15 @@ document.getElementById('updated').addEventListener('click', () => location.assi
       };
     });
     await open(GENERIC.steps);
-    // Seed 2 prior changed cards on this checkout so the next 2 live rises exercise the 3rd-card send and 4th-change stop.
-    const now = new Date().toISOString();
-    const expires = new Date(Date.now() + 86_400_000).toISOString();
-    for (const prior of ['prior-1', 'prior-2']) {
-      await getDb().run(
-        `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at,change_text)
-         VALUES(?,?,?,'withdrawn',?,'{}','[]',?,?,?)`,
-        prior,
-        session.thread_id,
-        `req-${prior}`,
-        JSON.stringify({ site: 'pottery.example' }),
-        expires,
-        now,
-        'Prior total increase.',
-      );
-    }
     expect(await purchase('Continue')).toMatchObject({ status: 'awaiting_principal' });
+    for (let change = 1; change <= 3; change++) {
+      await approve((await approvals())[0]);
+      const [card] = await approvals();
+      expect(card.question).toContain(`The total rose to $${42 + change}.00`);
+    }
     await approve((await approvals())[0]);
-    const [thirdChange] = await approvals();
-    expect(thirdChange.question).toContain('The total rose to $43.00');
-    await approve(thirdChange);
     expect(await approvals()).toEqual([]);
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(4);
     const notices = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
       mailbox.getInboundHistory(100).map((message) => message.content),
     );
@@ -647,9 +708,9 @@ document.getElementById('updated').addEventListener('click', () => location.assi
       .map((content) => JSON.parse(content.text ?? '') as Record<string, unknown>)
       .find((notice) => notice.status === 'checkout_changing');
     expect(changing?.message).toContain(
-      'The checkout changed again after three changed cards (The total rose to $44.00, from $43.00.), so the host stopped this errand',
+      'The checkout changed again after three changed cards (The total rose to $46.00, from $45.00.), so the host stopped this errand',
     );
-    expect(await attempts()).toMatchObject(Array(2).fill({ resolution: 'not_committed' }));
+    expect(await attempts()).toMatchObject(Array(4).fill({ resolution: 'not_committed' }));
     expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', session.thread_id)).toEqual({
       cancelled: 1,
     });

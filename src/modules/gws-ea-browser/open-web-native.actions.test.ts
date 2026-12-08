@@ -371,16 +371,27 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
             style="position:absolute;inset:0;width:100%;height:100%;"
             onclick="window.__transientPicked = true"></button>
           <span style="position:absolute;top:50%;left:50%;width:4px;height:4px;background:red;"></span>
-        </div>
-        <script>setTimeout(() => document.getElementById('cover')?.remove(), 120);</script>`,
+        </div>`,
+        `const originalElementFromPoint = Document.prototype.elementFromPoint;
+        Document.prototype.elementFromPoint = function (x, y) {
+          const hit = originalElementFromPoint.call(this, x, y);
+          if (hit && hit.id === 'cover' && !window.__coverEncountered) {
+            window.__coverEncountered = true;
+            setTimeout(() => document.getElementById('cover')?.remove(), 30);
+          }
+          return hit;
+        };`,
       ),
     );
     const page = await open();
     await go(page, url);
-    expect(await click(page, '11:00 AM')).toMatchObject({
+    const before = await observePage(page);
+    expect(await page.evaluate('Boolean(window.__coverEncountered)')).toBe(false);
+    expect(await batch(page, [{ kind: 'click', ...refIn(before, '11:00 AM') }])).toMatchObject({
       status: 'completed',
       actions: [{ status: 'completed' }],
     });
+    expect(await page.evaluate('window.__coverEncountered')).toBe(true);
     expect(await page.evaluate('window.__transientPicked')).toBe(true);
   });
 
@@ -629,8 +640,12 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     const started = await clock();
     expect(await click(page, 'Show more')).toMatchObject({ status: 'completed' });
     const ended = await clock();
-    await page.waitForTimeout(550);
-    const polls = (await page.evaluate('window.polls')) as Array<{ at: number; ok: boolean; ms: number }>;
+    const readPolls = (): Promise<Array<{ at: number; ok: boolean; ms: number }>> =>
+      page.evaluate('window.polls') as Promise<Array<{ at: number; ok: boolean; ms: number }>>;
+    await expect
+      .poll(async () => (await readPolls()).filter((poll) => poll.at > ended).length, { timeout: 3_000 })
+      .toBeGreaterThanOrEqual(3);
+    const polls = await readPolls();
     expect(polls.every((poll) => poll.ok)).toBe(true);
     expect(Math.max(...polls.map((poll) => poll.ms))).toBeLessThan(250);
     // The widget kept its pace through the action's window and after it.

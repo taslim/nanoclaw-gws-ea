@@ -45,6 +45,7 @@ import { recoverCredentialRequest } from './credential-operations.js';
 import * as signedOut from './signed-out.js';
 import * as executor from './executor.js';
 import { runBrowserWatchCheck } from './watch-runtime.js';
+import { repairBrowserWatchChecks } from './scheduler.js';
 import type { ChromeConnection } from './connection.js';
 
 let loginFixture: ReturnType<typeof testLoginStore>;
@@ -150,26 +151,41 @@ function stubOwnedChrome(options?: { stallCloseOn?: (index: number) => boolean; 
   });
   vi.spyOn(connection, 'connectChrome').mockResolvedValue(attached);
   vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+  let released = false;
+  const stalledCloses: Array<() => void> = [];
+  const releaseClose = (): void => {
+    released = true;
+    while (stalledCloses.length) stalledCloses.pop()?.();
+  };
   let index = 0;
   vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
     const current = index++;
     const pageEvents = new EventEmitter();
     let closed = false;
+    const markClosed = (): void => {
+      if (closed) return;
+      closed = true;
+      pageEvents.emit('close');
+    };
     return Object.assign(pageEvents, {
       context: () => ({ browser: () => attached.browser }),
       isClosed: () => closed,
       close: vi.fn(() => {
-        if (options?.stallCloseOn?.(current)) {
+        if (options?.stallCloseOn?.(current) && !released) {
           options.onStalledClose?.();
-          return new Promise<void>(() => undefined);
+          return new Promise<void>((resolve) => {
+            stalledCloses.push(() => {
+              markClosed();
+              resolve();
+            });
+          });
         }
-        closed = true;
-        pageEvents.emit('close');
+        markClosed();
         return Promise.resolve();
       }),
     }) as unknown as Page;
   });
-  return { attached };
+  return { attached, releaseClose };
 }
 
 it('finishes queue work when Chrome stops answering page close while preserving another worker', async () => {
@@ -186,7 +202,10 @@ it('finishes queue work when Chrome stops answering page close while preserving 
     closeStarted = resolve;
   });
   // Index 0 = launch probe, index 1 = otherJob page, index 2 = job page (whose close stalls).
-  stubOwnedChrome({ stallCloseOn: (index) => index === 2, onStalledClose: () => closeStarted() });
+  const { releaseClose } = stubOwnedChrome({
+    stallCloseOn: (index) => index === 2,
+    onStalledClose: () => closeStarted(),
+  });
   const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:stalled-other')).session;
   const job = await store.jobForSession(session);
   const otherJob = await store.jobForSession(other);
@@ -207,17 +226,33 @@ it('finishes queue work when Chrome stops answering page close while preserving 
     },
   };
   const queue = createQueue(host);
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const withinRealTimeout = <T>(promise: Promise<T>, ms: number, message: string): Promise<T> => {
+    let timeout: ReturnType<typeof realSetTimeout> | undefined;
+    return Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timeout = realSetTimeout(() => {
+          void promise.catch(() => undefined);
+          reject(new Error(message));
+        }, ms);
+      }),
+    ]).finally(() => {
+      if (timeout !== undefined) realClearTimeout(timeout);
+    });
+  };
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     const otherPage = await host.pageForJob(otherJob.id);
     await recoverAndStartBrowserQueue(queue);
     await queue.accept('browser', {}, session, 'stalled-close');
     const idle = queue.idle();
-    await stalledCloseCalled;
+    await withinRealTimeout(stalledCloseCalled, 2_000, 'Timed out waiting for stalled page close');
     expect(page?.close).toHaveBeenCalled();
     // JobWindows bounds a stalled page.close() at 5s so it never blocks the queue.
     await vi.advanceTimersByTimeAsync(5_001);
-    await idle;
+    await withinRealTimeout(idle, 2_000, 'Page disposal blocked the queue');
     expect(responses()).toEqual([
       expect.objectContaining({ requestId: 'stalled-close', frame: expect.objectContaining({ ok: true }) }),
     ]);
@@ -225,9 +260,13 @@ it('finishes queue work when Chrome stops answering page close while preserving 
     expect(otherPage.isClosed()).toBe(false);
     expect(host.state().chrome.state).toBe('running');
   } finally {
+    releaseClose();
     vi.useRealTimers();
-    await Promise.all([queue.stop(), host.stop()]);
-    vi.restoreAllMocks();
+    try {
+      await Promise.all([queue.stop(), host.stop()]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   }
 });
 
@@ -660,7 +699,6 @@ it('answers pre-crash requests interrupted or unknown once before new workers st
 });
 
 it('expires a request waiting behind a batch without executing it', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let runs = 0;
   let release!: () => void;
   let entered!: () => void;
@@ -683,6 +721,7 @@ it('expires a request waiting behind a batch without executing it', async () => 
     },
   };
   const queue = createQueue(runtime);
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   try {
     await recoverAndStartBrowserQueue(queue);
     await queue.accept('browser', {}, session, 'long');
@@ -701,13 +740,16 @@ it('expires a request waiting behind a batch without executing it', async () => 
       ]),
     );
   } finally {
-    await queue.stop();
-    vi.useRealTimers();
+    release();
+    try {
+      await queue.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   }
 });
 
 it('clears a failed context deadline before recovery gives the job a replacement page', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let open = true;
   const page = Object.assign(new EventEmitter(), {
     context: () => ({ browser: () => ({ version: () => '155.0.0.0' }) }),
@@ -735,6 +777,8 @@ it('clears a failed context deadline before recovery gives the job a replacement
   const failure = new Promise<never>((_resolve, reject) => {
     rejectContext = reject;
   });
+  void failure.catch(() => undefined);
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   try {
     await recoverAndStartBrowserQueue(queue);
     const getJob = store.getJob.bind(store);
@@ -780,9 +824,13 @@ it('clears a failed context deadline before recovery gives the job a replacement
     expect(page.isClosed()).toBe(false);
     expect(responses()).toHaveLength(2);
   } finally {
-    await queue.stop();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
+    rejectContext(new Error('Test cleanup'));
+    try {
+      await queue.stop();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
   }
 });
 
@@ -818,7 +866,6 @@ it('does not strand acceptance at the final empty-read boundary', async () => {
 });
 
 it('keeps a timed-out job locked until its late operation settles and forbids any late page access', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let release!: () => void;
   let entered!: () => void;
   const started = new Promise<void>((resolve) => {
@@ -827,6 +874,7 @@ it('keeps a timed-out job locked until its late operation settles and forbids an
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
+  const pageForJob = vi.fn(runtime.pageForJob);
   let lateRefused = false;
   actions = {
     ...actions,
@@ -835,13 +883,15 @@ it('keeps a timed-out job locked until its late operation settles and forbids an
       async execute(context) {
         entered();
         await held;
-        await expect(context.page()).rejects.toThrow();
+        await expect(context.page()).rejects.toThrow('no longer active');
+        expect(pageForJob).not.toHaveBeenCalled();
         lateRefused = true;
         return { status: 'completed' };
       },
     },
   };
-  const queue = createQueue(runtime);
+  const queue = createQueue({ ...runtime, pageForJob });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   try {
     await recoverAndStartBrowserQueue(queue);
     await queue.accept('browser', { budget_ms: 5 }, session, 'late-1');
@@ -856,24 +906,43 @@ it('keeps a timed-out job locked until its late operation settles and forbids an
     release();
     await queue.idle();
     expect(lateRefused).toBe(true);
+    expect(pageForJob).not.toHaveBeenCalled();
     expect(responses()).toHaveLength(1);
   } finally {
-    await queue.stop();
-    vi.useRealTimers();
+    release();
+    try {
+      await queue.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   }
 });
 
 it('closes a page acquired after timeout before another owner can take the job', async () => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let release!: () => void;
   let entered!: () => void;
+  let markCloseStarted!: () => void;
+  let releaseClose!: () => void;
+  let markExecutionDone!: () => void;
   const waiting = new Promise<void>((resolve) => {
     entered = resolve;
   });
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const close = vi.fn(async () => undefined);
+  const closeStarted = new Promise<void>((resolve) => {
+    markCloseStarted = resolve;
+  });
+  const closeHeld = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+  const executionDone = new Promise<void>((resolve) => {
+    markExecutionDone = resolve;
+  });
+  const close = vi.fn(() => {
+    markCloseStarted();
+    return closeHeld;
+  });
   const page = { close } as unknown as Page;
   let refused = false;
   actions = {
@@ -883,6 +952,7 @@ it('closes a page acquired after timeout before another owner can take the job',
       async execute(context) {
         await expect(context.page()).rejects.toThrow();
         refused = true;
+        markExecutionDone();
         return { status: 'completed' };
       },
     },
@@ -895,6 +965,7 @@ it('closes a page acquired after timeout before another owner can take the job',
       return page;
     },
   });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   try {
     await recoverAndStartBrowserQueue(queue);
     await queue.accept('browser', { budget_ms: 10 }, session, 'late-page');
@@ -904,16 +975,26 @@ it('closes a page acquired after timeout before another owner can take the job',
     if (!job) throw new Error('Expected native job');
     expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({ acquired: false });
     release();
-    await queue.idle();
-    expect(refused).toBe(true);
+    await closeStarted;
+    await executionDone;
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(close).toHaveBeenCalledOnce();
+    expect(refused).toBe(true);
+    expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({ acquired: false });
+    releaseClose();
+    await queue.idle();
     expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({
       acquired: true,
       value: 'replacement',
     });
   } finally {
-    await queue.stop();
-    vi.useRealTimers();
+    release();
+    releaseClose();
+    try {
+      await queue.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   }
 });
 
@@ -987,10 +1068,13 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
     });
   } finally {
     release();
-    await running;
-    vi.useRealTimers();
-    replay.mockRestore();
-    signedOutPage.mockRestore();
+    try {
+      await running;
+    } finally {
+      vi.useRealTimers();
+      replay.mockRestore();
+      signedOutPage.mockRestore();
+    }
   }
 });
 
@@ -1101,32 +1185,41 @@ it('defers a failed durable answer until the periodic retry instead of immediate
     },
   };
   const queue = createQueue(runtime);
-  await recoverAndStartBrowserQueue(queue);
-  const pending = store.nextPending.bind(store);
-  let reads = 0;
-  const pendingSpy = vi.spyOn(store, 'nextPending').mockImplementation(async (jobId) => {
-    if (++reads > 8) throw new Error('Bounded test detected repeated immediate retries');
-    return pending(jobId);
-  });
-  const answerSpy = vi.spyOn(store, 'answer').mockRejectedValue(new Error('Disk full'));
-  await queue.accept('browser', {}, session, 'disk-failure');
-  await queue.idle().catch(() => undefined);
-  for (let tick = 0; tick < 3; tick++) await Promise.resolve();
-  expect(reads).toBeLessThanOrEqual(2);
-  expect(runs).toBe(1);
-  expect(responses()).toEqual([]);
-  answerSpy.mockRestore();
-  pendingSpy.mockRestore();
-  await queue.retryAnswers();
-  await queue.idle();
-  expect(runs).toBe(1);
-  expect(responses()).toHaveLength(1);
-  expect(responses()).toEqual([
-    expect.objectContaining({
-      frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'interrupted' }) }),
-    }),
-  ]);
-  await queue.stop();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await recoverAndStartBrowserQueue(queue);
+    const pending = store.nextPending.bind(store);
+    let reads = 0;
+    const pendingSpy = vi.spyOn(store, 'nextPending').mockImplementation(async (jobId) => {
+      if (++reads > 8) throw new Error('Bounded test detected repeated immediate retries');
+      return pending(jobId);
+    });
+    const answerSpy = vi.spyOn(store, 'answer').mockRejectedValue(new Error('Disk full'));
+    await queue.accept('browser', {}, session, 'disk-failure');
+    await queue.idle().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await queue.idle().catch(() => undefined);
+    expect(reads).toBeLessThanOrEqual(2);
+    expect(runs).toBe(1);
+    expect(responses()).toEqual([]);
+    answerSpy.mockRestore();
+    pendingSpy.mockRestore();
+    await queue.retryAnswers();
+    await queue.idle();
+    expect(runs).toBe(1);
+    expect(responses()).toHaveLength(1);
+    expect(responses()).toEqual([
+      expect.objectContaining({
+        frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'interrupted' }) }),
+      }),
+    ]);
+  } finally {
+    try {
+      await queue.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  }
 });
 
 it('does not queue a signed-out check behind an active errand and acquires its job set atomically', async () => {
@@ -1313,7 +1406,18 @@ describe('an authorized credential operation cut off after disclosure', () => {
     await credentialAttempts.disclose(authority, { jobId: job.id, origin: 'https://accounts.shop.example' });
 
     const queue = createQueue(runtime);
-    await recoverAndStartBrowserQueue(queue);
+    const run = store.db.run.bind(store.db);
+    const unavailableChecks = vi.spyOn(store.db, 'run').mockImplementation(async (sql, ...parameters) => {
+      if (sql.includes('UPDATE gws_ea_browser_watch_checks')) throw new Error('Scheduled checks unavailable');
+      return run(sql, ...parameters);
+    });
+    try {
+      await recoverAndStartBrowserQueue(queue);
+      await expect(repairBrowserWatchChecks(queue)).rejects.toThrow('Scheduled checks unavailable');
+      expect(unavailableChecks).toHaveBeenCalled();
+    } finally {
+      unavailableChecks.mockRestore();
+    }
     expect(answer('credential-crash')).toMatchObject({ status: 'outcome_unknown' });
     expect(await read()).toMatchObject({ phase: 'unknown' });
     await noPurchaseRecords();
@@ -1334,7 +1438,6 @@ describe('an authorized credential operation cut off after disclosure', () => {
   });
 
   it('answers a timed-out operation outcome_unknown and leaves the attempt for reconciliation', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let release!: () => void;
     let disclosed!: () => void;
     let delivered!: () => void;
@@ -1370,6 +1473,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
     if (!job) throw new Error('Expected browser job');
     await attempt(job, 'saved');
     const queue = createQueue(runtime);
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       await recoverAndStartBrowserQueue(queue);
       await queue.accept('browser', { authority, budget_ms: 50 }, session, 'timed-out');
@@ -1383,13 +1487,15 @@ describe('an authorized credential operation cut off after disclosure', () => {
       await noPurchaseRecords();
     } finally {
       release();
-      await queue.stop();
-      vi.useRealTimers();
+      try {
+        await queue.stop();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 
   it('answers from the attempt, not the timeout, when the operation settles while its page is closing', async () => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let release!: () => void;
     let disclosed!: () => void;
     const ready = new Promise<void>((resolve) => {
@@ -1425,6 +1531,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
         await Promise.resolve();
       },
     });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
       await recoverAndStartBrowserQueue(queue);
       await queue.accept('browser', { authority, budget_ms: 20 }, session, 'late');
@@ -1435,8 +1542,12 @@ describe('an authorized credential operation cut off after disclosure', () => {
       expect(await read()).toMatchObject({ phase: 'unknown' });
       expect(responses()).toHaveLength(1);
     } finally {
-      await queue.stop();
-      vi.useRealTimers();
+      release();
+      try {
+        await queue.stop();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 
@@ -1444,6 +1555,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
     const started = Date.now();
+    const queue = createQueue(runtime);
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       vi.setSystemTime(started - 30_000);
@@ -1451,19 +1563,24 @@ describe('an authorized credential operation cut off after disclosure', () => {
       vi.setSystemTime(started);
       await store.accept(job, session, 'later-step', 'credential_form', form(), 90_000);
       await store.start(browserRequestId(session.id, 'later-step'));
-      const queue = createQueue(runtime);
       await recoverAndStartBrowserQueue(queue);
       expect(answer('later-step')).toMatchObject({ status: 'stopped', reason: 'interrupted' });
       expect(await read()).toMatchObject({ phase: 'awaiting_verification' });
-      await queue.stop();
     } finally {
-      vi.useRealTimers();
+      try {
+        await queue.stop();
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 });
 
 describe('the notice after an approved purchase that went no further', () => {
-  it('delivers purchase commit notices through the queue mailbox with incident and job-stop context', async () => {
+  async function deliverCommitNotice(
+    data: Record<string, unknown>,
+    setup: (job: BrowserJob) => Promise<void> = async () => undefined,
+  ): Promise<Record<string, unknown>> {
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
     const live = new Date(Date.now() + 60 * 60_000).toISOString();
@@ -1484,19 +1601,9 @@ describe('the notice after an approved purchase that went no further', () => {
       { authority_id: 'notice-live' },
       90_000,
     );
-    await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = ?', job.id);
-    await store.db.run(
-      `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,evidence_key,evidence_json,created_at)
-       VALUES('incident-notice','late_confirmation','amazon.com',?,'order-1','{}',?)`,
-      job.id,
-      new Date().toISOString(),
-    );
+    await setup(job);
     const id = browserRequestId(session.id, 'notice-commit');
-    await store.answer(
-      id,
-      { id: 'notice-commit', ok: true, data: { status: 'checkout_lapsed', repeat_safe: true } },
-      new Date().toISOString(),
-    );
+    await store.answer(id, { id: 'notice-commit', ok: true, data }, new Date().toISOString());
     const request = await store.request(id);
     if (!request) throw new Error('Expected the commit request');
     await new BrowserQueue(store, runtime, actions, browserQueueFollowUps).deliver(request);
@@ -1506,14 +1613,52 @@ describe('the notice after an approved purchase that went no further', () => {
         content: string;
       }>;
       expect(rows).toHaveLength(1);
-      const notice = JSON.parse((JSON.parse(rows[0].content) as { text: string }).text) as Record<string, unknown>;
-      expect(notice).toMatchObject({ safe_to_rebuild: false, repeat_safe: false });
-      expect(notice.message).toMatch(
-        /^No purchase was attempted.*placed after all, so the host stopped this errand.*Report it to the agent that sent this errand/s,
-      );
+      return JSON.parse((JSON.parse(rows[0].content) as { text: string }).text) as Record<string, unknown>;
     } finally {
       inbound.close();
     }
+  }
+
+  it('delivers purchase commit notices through the queue mailbox with incident and job-stop context', async () => {
+    const notice = await deliverCommitNotice({ status: 'checkout_lapsed', repeat_safe: true }, async (job) => {
+      await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = ?', job.id);
+      await store.db.run(
+        `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,evidence_key,evidence_json,created_at)
+         VALUES('incident-notice','late_confirmation','amazon.com',?,'order-1','{}',?)`,
+        job.id,
+        new Date().toISOString(),
+      );
+    });
+    expect(notice).toMatchObject({ safe_to_rebuild: false, repeat_safe: false });
+    expect(notice.message).toMatch(
+      /^No purchase was attempted.*placed after all, so the host stopped this errand.*Report it to the agent that sent this errand/s,
+    );
+  });
+
+  it('delivers checkout_changing commit notices through the queue mailbox with the structured reason', async () => {
+    const notice = await deliverCommitNotice(
+      {
+        status: 'checkout_changing',
+        reason: 'The total rose to $45.00, from $42.00.',
+        message:
+          'The checkout changed again after three changed cards (The total rose to $45.00, from $42.00.), so the host stopped this errand.',
+        repeat_safe: false,
+      },
+      async (job) => {
+        await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = ?', job.id);
+      },
+    );
+    expect(notice).toMatchObject({
+      type: 'browser_purchase_outcome',
+      status: 'checkout_changing',
+      reason: 'The total rose to $45.00, from $42.00.',
+      safe_to_rebuild: false,
+      repeat_safe: false,
+    });
+    expect(notice.message).toMatch(
+      /\(The total rose to \$45\.00, from \$42\.00\.\), so the host stopped this errand.*Report it to the agent that sent this errand/s,
+    );
+    expect(notice.message).not.toMatch(/cancelled/);
   });
 
   it('formats every non-committed purchase outcome, host stop, and expiry accurately', async () => {

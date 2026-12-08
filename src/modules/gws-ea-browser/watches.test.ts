@@ -3,6 +3,7 @@ import { testLoginStore } from './testing/login-store.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { recoverBrowserWatchState } from './watch-state.js';
+import { repairBrowserWatchChecks } from './scheduler.js';
 import {
   type WatchBounds,
   type WatchRow,
@@ -703,7 +704,25 @@ describe('watch persistence, claims, and approval flows', () => {
       stoppedHost.mockRestore();
       expect(await store.get(authority.id)).toMatchObject({ state: 'committing' });
       expect((await queue.store.request(context.request.id))?.answered_at).toBeNull();
-      await recoverAndStartBrowserQueue(queue);
+      const startedAt = new Date().toISOString();
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_watch_checks(id,site,trigger,scheduled_at,started_at)
+         VALUES(?,?,?,?,?)`,
+        'in-flight-check',
+        'resy.com',
+        'timer',
+        startedAt,
+        startedAt,
+      );
+      await getDb().exec(
+        "CREATE TRIGGER fail_watch_check_repair BEFORE UPDATE ON gws_ea_browser_watch_checks BEGIN SELECT RAISE(ABORT, 'Scheduled checks unavailable'); END",
+      );
+      try {
+        await recoverAndStartBrowserQueue(queue);
+        await expect(repairBrowserWatchChecks(queue)).rejects.toThrow('Scheduled checks unavailable');
+      } finally {
+        await getDb().exec('DROP TRIGGER IF EXISTS fail_watch_check_repair');
+      }
       expect(await store.get(authority.id)).toMatchObject({ state: 'unknown' });
       expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'friday')).toEqual({
         status: 'outcome_unknown',
@@ -713,6 +732,12 @@ describe('watch persistence, claims, and approval flows', () => {
       });
       expect(await getDb().get('SELECT site FROM gws_ea_browser_purchase_blocks WHERE site=?', 'resy.com')).toEqual({
         site: 'resy.com',
+      });
+      expect(
+        await getDb().get('SELECT finished_at, outcome FROM gws_ea_browser_watch_checks WHERE id=?', 'in-flight-check'),
+      ).toEqual({
+        finished_at: null,
+        outcome: null,
       });
       await queue.stop();
     });

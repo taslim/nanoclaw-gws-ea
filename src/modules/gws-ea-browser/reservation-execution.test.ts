@@ -295,11 +295,31 @@ describe.skipIf(!chromePath)('native reservation through the common purchase exe
   });
   it('leaves a submitted reservation with no bound native confirmation unconfirmed, holding back the next purchase on the site', async () => {
     fixtureState.responseToken = '';
+    let sawMalformedResponse = false;
+    let waitRejected = false;
     const realWait = resyReservationSignature.waitForResult.bind(resyReservationSignature);
-    vi.spyOn(resyReservationSignature, 'waitForResult').mockImplementation((targetPage, timeoutMs) =>
-      realWait(targetPage, Math.min(timeoutMs, 300)),
-    );
+    vi.spyOn(resyReservationSignature, 'waitForResult').mockImplementation(async (targetPage, timeoutMs) => {
+      const [response] = await Promise.all([
+        targetPage.waitForResponse(
+          (candidate) => candidate.url() === 'https://api.resy.com/3/book' && candidate.request().method() === 'POST',
+          { timeout: timeoutMs },
+        ),
+        targetPage.locator('.ConfirmationPage').waitFor({ timeout: timeoutMs }),
+      ]);
+      expect(await response.json()).toEqual({ reservation_id: 90123, resy_token: '' });
+      // Wait for resy-signature's response capture to settle on the malformed /3/book body before letting waitForResult expire.
+      expect(await resyReservationSignature.readEvidence(targetPage)).toBeUndefined();
+      sawMalformedResponse = true;
+      try {
+        await realWait(targetPage, 50);
+      } catch (error) {
+        waitRejected = true;
+        throw error;
+      }
+    });
     const outcome = await purchase('unknown');
+    expect(sawMalformedResponse).toBe(true);
+    expect(waitRejected).toBe(true);
     expect(outcome).toMatchObject({ status: 'unconfirmed', attempt_id: expect.any(String) });
     expect(fixture.submitted()).toBe(1);
     expect(await getDb().get('SELECT site FROM gws_ea_browser_purchase_blocks')).toEqual({ site: 'resy.com' });

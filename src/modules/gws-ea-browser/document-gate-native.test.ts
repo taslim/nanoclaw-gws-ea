@@ -240,8 +240,8 @@ describe.skipIf(!chromePath)('document gate in native Chrome', { timeout: 30_000
     fixtureServer?.closeAllConnections();
     fixtureProxy?.closeAllConnections();
     await Promise.all([
-      new Promise<void>((resolve) => fixtureServer?.close(() => resolve())),
-      new Promise<void>((resolve) => fixtureProxy?.close(() => resolve())),
+      new Promise<void>((resolve) => (fixtureServer ? fixtureServer.close(() => resolve()) : resolve())),
+      new Promise<void>((resolve) => (fixtureProxy ? fixtureProxy.close(() => resolve()) : resolve())),
     ]);
     if (certificateRoot) fs.rmSync(certificateRoot, { recursive: true, force: true });
   }, 30_000);

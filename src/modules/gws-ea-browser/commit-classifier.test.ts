@@ -1301,7 +1301,7 @@ describe('SPA controls, combobox picker Enter, and closed-enum causes', () => {
 });
 
 describe('submission hold (site confinement and secret-value exfiltration)', () => {
-  const SECRET = 'Tr0ub4dor&3';
+  const SECRET = 'Tr0ub4dor&3>ab?!';
   const hold: PlacedHold = { onSite: { site: 'shop.example', values: [SECRET] }, forms: sentForms([SECRET]) };
   const percent = (value: string): string =>
     [...Buffer.from(value, 'utf8')].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join('');
@@ -1310,13 +1310,19 @@ describe('submission hold (site confinement and secret-value exfiltration)', () 
 
   it('catches a held value leaving for another site across encodings and broken percent-escapes, while allowing same-site traffic and refusing unreadable bodies', () => {
     const base64 = Buffer.from(SECRET).toString('base64');
+    const base64Unpadded = base64.replace(/=+$/u, '');
+    const base64url = Buffer.from(SECRET).toString('base64url');
+    expect(base64).toContain('+');
+    expect(base64).toContain('/');
+    expect(base64Unpadded).not.toBe(base64);
+    expect(base64url).not.toBe(base64Unpadded);
     for (const sent of [
       SECRET,
       encodeURIComponent(SECRET),
       new URLSearchParams({ v: SECRET }).toString().slice(2),
       base64,
-      base64.replace(/=+$/u, ''),
-      Buffer.from(SECRET).toString('base64url'),
+      base64Unpadded,
+      base64url,
     ])
       expect(leaves(`https://collector.example/beacon?v=${sent}`), sent).toBe(true);
     expect(leaves('https://collector.example/beacon', JSON.stringify({ password: SECRET }))).toBe(true);

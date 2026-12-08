@@ -168,7 +168,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     await windows?.close();
     await connection?.close();
     for (const socket of sockets) socket.destroy();
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -295,7 +295,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     const picker = (name: string, call: string) =>
       `<button onclick="${call}().then(() => { document.body.dataset.${name} = 'opened'; }, (error) => { document.body.dataset.${name} = error.name; })">${name}</button>`;
     const appeared = connection.context.waitForEvent('page');
-    await connection.session.send('Target.createTarget', { url: 'about:blank', background: true });
+    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
     // A page without the job page's chooser interception, so only the profile's guards stand.
     const plain = await appeared;
     try {

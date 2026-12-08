@@ -180,7 +180,7 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
   }, 30_000);
   afterAll(async () => {
     await browser?.close();
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
   });
   beforeEach(async () => {
     loginRoot = await mkdtemp(join(tmpdir(), 'recipe-logins-'));
