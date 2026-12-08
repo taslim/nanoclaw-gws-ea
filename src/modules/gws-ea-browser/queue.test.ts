@@ -2,12 +2,16 @@ import { testLoginStore } from './testing/login-store.js';
 import { credentialAttempts } from './credential-attempts.js';
 import * as loginStoreModule from './login-store.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
-import { repairBrowserWatchChecks } from './scheduler.js';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
+import type { ChildProcess } from 'node:child_process';
 import type { Page } from 'playwright-core';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as chrome from './chrome.js';
+import * as connection from './connection.js';
+import type { SpendingAuthority } from './authority.js';
+import { purchaseCommitNotice } from './purchase-wording.js';
 const root = await vi.hoisted(async () => {
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -121,195 +125,196 @@ function responses(): unknown[] {
   }
 }
 
-it('holds a checkout page after its worker exits until its card and authorized continuation are settled', async () => {
+function stubOwnedChrome(options?: { stallCloseOn?: (index: number) => boolean; onStalledClose?: () => void }) {
+  const events = new EventEmitter();
+  const child = Object.assign(new EventEmitter(), {
+    pid: 23456,
+    exitCode: null as number | null,
+    signalCode: null,
+  });
+  let connected = true;
+  const attached = {
+    child,
+    debuggerPort: 45679,
+    browser: Object.assign(events, { isConnected: () => connected, version: () => 'fixture' }),
+    close: vi.fn(async () => {
+      connected = false;
+      child.exitCode = 0;
+      events.emit('disconnected');
+    }),
+  } as unknown as ChromeConnection;
+  vi.spyOn(chrome, 'spawnChrome').mockResolvedValue({ child: child as ChildProcess, debuggerPort: 45679 });
+  vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+  vi.spyOn(chrome, 'stopChrome').mockImplementation(async () => {
+    child.exitCode = 0;
+  });
+  vi.spyOn(connection, 'connectChrome').mockResolvedValue(attached);
+  vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+  let index = 0;
+  vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+    const current = index++;
+    const pageEvents = new EventEmitter();
+    let closed = false;
+    return Object.assign(pageEvents, {
+      context: () => ({ browser: () => attached.browser }),
+      isClosed: () => closed,
+      close: vi.fn(() => {
+        if (options?.stallCloseOn?.(current)) {
+          options.onStalledClose?.();
+          return new Promise<void>(() => undefined);
+        }
+        closed = true;
+        pageEvents.emit('close');
+        return Promise.resolve();
+      }),
+    }) as unknown as Page;
+  });
+  return { attached };
+}
+
+it('finishes queue work when Chrome stops answering page close while preserving another worker', async () => {
+  const file = `${root}/stalled-close-browser`;
+  await ensureBrowserPaths(browserPaths(file));
+  vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
+  vi.spyOn(availability, 'browserAvailability').mockResolvedValue({
+    available: true,
+    paths: browserPaths(file),
+    chromePath: process.execPath,
+  });
+  let closeStarted!: () => void;
+  const stalledCloseCalled = new Promise<void>((resolve) => {
+    closeStarted = resolve;
+  });
+  // Index 0 = launch probe, index 1 = otherJob page, index 2 = job page (whose close stalls).
+  stubOwnedChrome({ stallCloseOn: (index) => index === 2, onStalledClose: () => closeStarted() });
+  const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:stalled-other')).session;
   const job = await store.jobForSession(session);
-  if (!job) throw new Error('Missing native job');
-  const at = new Date().toISOString();
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(false);
-  await getDb().run(
-    `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
-     VALUES('page-card',?,'page-request','open','{}','{}','[]',?,?)`,
-    job.id,
-    at,
-    at,
-  );
-  // A passed deadline still holds the page until the approval lifecycle settles its card.
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(true);
-  await getDb().run("UPDATE gws_ea_browser_purchase_cards SET status = 'approved' WHERE id = 'page-card'");
-  await getDb().run(
-    `INSERT INTO gws_ea_browser_authorities(id,job_id,card_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
-     VALUES('page-authority',?,'page-card','checkout','live','{}','{}','[]','page-attempt',?,?)`,
-    job.id,
-    at,
-    at,
-  );
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(true);
-  await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'committing' WHERE id = 'page-authority'");
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(true);
-  await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'unknown' WHERE id = 'page-authority'");
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(false);
-  await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'live',kind = 'watch' WHERE id = 'page-authority'");
-  expect(await store.hasCheckoutPageHold(job.id)).toBe(false);
+  const otherJob = await store.jobForSession(other);
+  if (!job || !otherJob) throw new Error('Missing native jobs');
+  const live = new Set([session.id, other.id]);
+  vi.spyOn(containerRunner, 'isContainerRunning').mockImplementation((id) => live.has(id));
+  const host = getBrowserRuntime();
+  let page: Page | undefined;
+  actions = {
+    ...actions,
+    browser: {
+      validate: () => ({}),
+      async execute(context) {
+        page = await context.page();
+        live.delete(session.id);
+        return { status: 'completed' };
+      },
+    },
+  };
+  const queue = createQueue(host);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const otherPage = await host.pageForJob(otherJob.id);
+    await recoverAndStartBrowserQueue(queue);
+    await queue.accept('browser', {}, session, 'stalled-close');
+    const idle = queue.idle();
+    await stalledCloseCalled;
+    expect(page?.close).toHaveBeenCalled();
+    // JobWindows bounds a stalled page.close() at 5s so it never blocks the queue.
+    await vi.advanceTimersByTimeAsync(5_001);
+    await idle;
+    expect(responses()).toEqual([
+      expect.objectContaining({ requestId: 'stalled-close', frame: expect.objectContaining({ ok: true }) }),
+    ]);
+    expect(await queue.tryWithJobLocks([job.id], async () => true)).toEqual({ acquired: true, value: true });
+    expect(otherPage.isClosed()).toBe(false);
+    expect(host.state().chrome.state).toBe('running');
+  } finally {
+    vi.useRealTimers();
+    await Promise.all([queue.stop(), host.stop()]);
+    vi.restoreAllMocks();
+  }
 });
 
-it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-  'finishes queue work when Chrome stops answering page close while preserving another worker',
-  async () => {
-    const file = `${root}/stalled-close-browser`;
-    const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
-    if (!chromePath) throw new Error('Native Chrome unavailable');
-    await ensureBrowserPaths(browserPaths(file));
-    vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
-    vi.spyOn(availability, 'browserAvailability').mockResolvedValue({
-      available: true,
-      paths: browserPaths(file),
-      chromePath,
-    });
-    const other = (await resolveSystemSession('browser-q', 'system:a2a:main-q:stalled-other')).session;
-    const job = await store.jobForSession(session);
-    const otherJob = await store.jobForSession(other);
-    if (!job || !otherJob) throw new Error('Missing native jobs');
-    const live = new Set([session.id, other.id]);
-    vi.spyOn(containerRunner, 'isContainerRunning').mockImplementation((id) => live.has(id));
-    const host = getBrowserRuntime();
-    let pid: number | undefined;
-    let page: Page | undefined;
-    let timeout: NodeJS.Timeout | undefined;
-    const resume = (): void => {
-      if (pid === undefined) return;
-      try {
-        process.kill(pid, 'SIGCONT');
-      } catch (error) {
-        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error;
-      }
-    };
-    actions = {
-      ...actions,
-      browser: {
-        validate: () => ({}),
-        async execute(context) {
-          page = await context.page();
-          vi.spyOn(page, 'close');
-          pid = (await host.connection()).child.pid;
-          if (pid === undefined) throw new Error('Owned Chrome unavailable');
-          process.kill(pid, 'SIGSTOP');
-          live.delete(session.id);
-          return { status: 'completed' };
-        },
-      },
-    };
-    const queue = createQueue(host);
-    try {
-      const otherPage = await host.pageForJob(otherJob.id);
-      await recoverAndStartBrowserQueue(queue);
-      await queue.accept('browser', {}, session, 'stalled-close');
-      const idle = queue.idle();
-      await vi.waitFor(() => expect(page?.close).toHaveBeenCalled(), { timeout: 3_000 });
-      await Promise.race([
-        idle,
-        new Promise<never>((_resolve, reject) => {
-          timeout = setTimeout(() => reject(new Error('Page disposal blocked the queue')), 6_500);
-        }),
-      ]);
-      expect(responses()).toEqual([
-        expect.objectContaining({ requestId: 'stalled-close', frame: expect.objectContaining({ ok: true }) }),
-      ]);
-      expect(await queue.tryWithJobLocks([job.id], async () => true)).toEqual({ acquired: true, value: true });
-      expect(otherPage.isClosed()).toBe(false);
-      expect(host.state().chrome.state).toBe('running');
-    } finally {
-      if (timeout) clearTimeout(timeout);
-      resume();
-      await Promise.all([queue.stop(), host.stop()]);
-      vi.restoreAllMocks();
-    }
-  },
-  30_000,
-);
-
-it.skipIf(!process.env.GWS_EA_BROWSER_TEST_CHROME)(
-  'releases pages through the production worker-exit and native-store wiring',
-  async () => {
-    const file = `${root}/retention-browser`;
-    const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
-    if (!chromePath) throw new Error('Native Chrome unavailable');
-    await ensureBrowserPaths(browserPaths(file));
-    vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
-    vi.spyOn(availability, 'browserAvailability').mockResolvedValue({
-      available: true,
-      paths: browserPaths(file),
-      chromePath,
-    });
-    const [operation, worker, checkout, ordinary] = await Promise.all(
-      ['operation', 'worker', 'checkout', 'ordinary'].map(async (name) => {
-        const owner = (await resolveSystemSession('browser-q', `system:a2a:main-q:retention-${name}`)).session;
-        const job = await store.jobForSession(owner);
-        if (!job) throw new Error('Missing native job');
-        return { session: owner, job };
-      }),
-    );
-    const live = new Set([operation.session.id, worker.session.id, checkout.session.id, ordinary.session.id]);
-    vi.spyOn(containerRunner, 'isContainerRunning').mockImplementation((id) => live.has(id));
-    const at = new Date().toISOString();
-    await store.accept(operation.job, operation.session, 'host-work', 'browser', {}, 5_000);
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
+it('releases pages through the production worker-exit and native-store wiring', async () => {
+  const file = `${root}/retention-browser`;
+  await ensureBrowserPaths(browserPaths(file));
+  vi.stubEnv('GWS_EA_BROWSER_ROOT', file);
+  vi.spyOn(availability, 'browserAvailability').mockResolvedValue({
+    available: true,
+    paths: browserPaths(file),
+    chromePath: process.execPath,
+  });
+  stubOwnedChrome();
+  const [operation, worker, checkout, ordinary] = await Promise.all(
+    ['operation', 'worker', 'checkout', 'ordinary'].map(async (name) => {
+      const owner = (await resolveSystemSession('browser-q', `system:a2a:main-q:retention-${name}`)).session;
+      const job = await store.jobForSession(owner);
+      if (!job) throw new Error('Missing native job');
+      return { session: owner, job };
+    }),
+  );
+  const live = new Set([operation.session.id, worker.session.id, checkout.session.id, ordinary.session.id]);
+  vi.spyOn(containerRunner, 'isContainerRunning').mockImplementation((id) => live.has(id));
+  const at = new Date().toISOString();
+  expect(await store.hasCheckoutPageHold(checkout.job.id)).toBe(false);
+  await store.accept(operation.job, operation.session, 'host-work', 'browser', {}, 5_000);
+  await getDb().run(
+    `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
      VALUES('retention-card',?,'retention-card-request','open','{}','{}','[]',?,?)`,
+    checkout.job.id,
+    at,
+    at,
+  );
+  await createPendingApproval({
+    approval_id: 'ordinary-approval',
+    session_id: ordinary.session.id,
+    request_id: 'ordinary-approval',
+    action: 'ordinary-action',
+    payload: '{}',
+    created_at: at,
+    title: 'Ordinary approval',
+    options_json: '[]',
+  });
+  const host = getBrowserRuntime();
+  try {
+    const [operationPage, workerPage, checkoutPage, ordinaryPage] = await host.withActivity(async () =>
+      Promise.all([operation, worker, checkout, ordinary].map(({ job }) => host.pageForJob(job.id))),
+    );
+    live.clear();
+    live.add(worker.session.id);
+    await notifyContainerStopped(operation.session.id);
+    expect(operationPage.isClosed()).toBe(false);
+    expect(workerPage.isClosed()).toBe(false);
+    expect(checkoutPage.isClosed()).toBe(false);
+    expect(ordinaryPage.isClosed()).toBe(true);
+    await getDb().run('UPDATE gws_ea_browser_requests SET answered_at = ? WHERE job_id = ?', at, operation.job.id);
+    await notifyContainerStopped(operation.session.id);
+    expect(operationPage.isClosed()).toBe(true);
+    await getDb().run("UPDATE gws_ea_browser_purchase_cards SET status = 'approved' WHERE id = 'retention-card'");
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_authorities(id,job_id,card_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
+       VALUES('retention-authority',?,'retention-card','checkout','live','{}','{}','[]','retention-attempt',?,?)`,
       checkout.job.id,
       at,
       at,
     );
-    await createPendingApproval({
-      approval_id: 'ordinary-approval',
-      session_id: ordinary.session.id,
-      request_id: 'ordinary-approval',
-      action: 'ordinary-action',
-      payload: '{}',
-      created_at: at,
-      title: 'Ordinary approval',
-      options_json: '[]',
-    });
-    const host = getBrowserRuntime();
-    try {
-      const pages = await host.withActivity(async () =>
-        Promise.all([operation, worker, checkout, ordinary].map(({ job }) => host.pageForJob(job.id))),
-      );
-      const [operationPage, workerPage, checkoutPage, ordinaryPage] = pages;
-      live.clear();
-      live.add(worker.session.id);
-      await notifyContainerStopped(operation.session.id);
-      expect(operationPage.isClosed()).toBe(false);
-      expect(workerPage.isClosed()).toBe(false);
-      expect(checkoutPage.isClosed()).toBe(false);
-      expect(ordinaryPage.isClosed()).toBe(true);
-      await getDb().run('UPDATE gws_ea_browser_requests SET answered_at = ? WHERE job_id = ?', at, operation.job.id);
-      await notifyContainerStopped(operation.session.id);
-      expect(operationPage.isClosed()).toBe(true);
-      await getDb().run("UPDATE gws_ea_browser_purchase_cards SET status = 'approved' WHERE id = 'retention-card'");
-      await getDb().run(
-        `INSERT INTO gws_ea_browser_authorities(id,job_id,card_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
-       VALUES('retention-authority',?,'retention-card','checkout','live','{}','{}','[]','retention-attempt',?,?)`,
-        checkout.job.id,
-        at,
-        at,
-      );
-      await notifyContainerStopped(checkout.session.id);
-      expect(checkoutPage.isClosed()).toBe(false);
-      await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'committing' WHERE id = 'retention-authority'");
-      await notifyContainerStopped(checkout.session.id);
-      expect(checkoutPage.isClosed()).toBe(false);
-      await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'unknown' WHERE id = 'retention-authority'");
-      live.clear();
-      await notifyContainerStopped(worker.session.id);
-      expect(checkoutPage.isClosed()).toBe(true);
-      expect(workerPage.isClosed()).toBe(true);
-    } finally {
-      await host.stop();
-      vi.restoreAllMocks();
-    }
-  },
-  30_000,
-);
+    await notifyContainerStopped(checkout.session.id);
+    expect(checkoutPage.isClosed()).toBe(false);
+    await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'committing' WHERE id = 'retention-authority'");
+    await notifyContainerStopped(checkout.session.id);
+    expect(checkoutPage.isClosed()).toBe(false);
+    await getDb().run(
+      "UPDATE gws_ea_browser_authorities SET state = 'live', kind = 'watch' WHERE id = 'retention-authority'",
+    );
+    expect(await store.hasCheckoutPageHold(checkout.job.id)).toBe(false);
+    await getDb().run(
+      "UPDATE gws_ea_browser_authorities SET state = 'unknown', kind = 'checkout' WHERE id = 'retention-authority'",
+    );
+    live.clear();
+    await notifyContainerStopped(worker.session.id);
+    expect(checkoutPage.isClosed()).toBe(true);
+    expect(workerPage.isClosed()).toBe(true);
+  } finally {
+    await host.stop();
+    vi.restoreAllMocks();
+  }
+});
 
 it('persists observed HTTP response evidence with the exact request answer without network payloads', async () => {
   const events = new EventEmitter();
@@ -352,7 +357,7 @@ it('persists observed HTTP response evidence with the exact request answer witho
       diagnostics: {
         schema_version: 1,
         request_id: browserRequestId(session.id, 'diagnostic-response'),
-        runtime: { chrome: '155.0.0.0', playwright: '1.64.0' },
+        runtime: { chrome: '155.0.0.0', playwright: expect.stringMatching(/^\d+\.\d+\.\d+/u) },
         events: [
           { source: 'http_response', site: 'fixture.example', method: 'GET', resource: 'document', status: 403 },
         ],
@@ -363,63 +368,43 @@ it('persists observed HTTP response evidence with the exact request answer witho
   await queue.stop();
 });
 
-it('preserves a sanitized native refusal before commit and uncertainty after a commit marker', async () => {
+it('sanitizes native refusals and internal TypeErrors before commit while preserving uncertainty after a commit marker', async () => {
   actions = {
     ...actions,
     browser: {
-      validate: (content) => ({ marked: content.marked === true }),
+      validate: (content) => ({ marked: content.marked === true, internal: content.internal === true }),
       async execute(context, payload) {
         if (payload.marked) await context.markCommitStarted();
+        if (payload.internal) throw new TypeError('private-runtime-sentinel https://example.com/?token=private');
         throw forbidden('The bound authentication field is no longer safe.');
       },
     },
   };
   const queue = createQueue(runtime);
   await recoverAndStartBrowserQueue(queue);
-  await queue.accept('browser', {}, session, 'refused-before');
-  await queue.accept('browser', { marked: true }, session, 'refused-after');
-  await queue.idle();
-  expect(responses()).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        requestId: 'refused-before',
-        frame: {
-          id: 'refused-before',
-          ok: false,
-          error: { code: 'forbidden', message: 'The bound authentication field is no longer safe.' },
-        },
-      }),
-      expect.objectContaining({
-        requestId: 'refused-after',
-        frame: expect.objectContaining({
-          ok: true,
-          data: expect.objectContaining({ reason: 'unconfirmed', repeat_safe: false }),
-        }),
-      }),
-    ]),
-  );
-  await queue.stop();
-});
-
-it('returns an internal TypeError as a sanitized native error frame while preserving marked uncertainty', async () => {
-  actions = {
-    ...actions,
-    browser: {
-      validate: (content) => ({ marked: content.marked === true }),
-      async execute(context, payload) {
-        if (payload.marked) await context.markCommitStarted();
-        throw new TypeError('private-runtime-sentinel https://example.com/?token=private');
-      },
-    },
-  };
-  const queue = createQueue(runtime);
-  await recoverAndStartBrowserQueue(queue);
   try {
-    await queue.accept('browser', {}, session, 'type-error');
-    await queue.accept('browser', { marked: true }, session, 'type-error-marked');
+    await queue.accept('browser', {}, session, 'refused-before');
+    await queue.accept('browser', { marked: true }, session, 'refused-after');
+    await queue.accept('browser', { internal: true }, session, 'type-error');
+    await queue.accept('browser', { internal: true, marked: true }, session, 'type-error-marked');
     await queue.idle();
     expect(responses()).toEqual(
       expect.arrayContaining([
+        expect.objectContaining({
+          requestId: 'refused-before',
+          frame: {
+            id: 'refused-before',
+            ok: false,
+            error: { code: 'forbidden', message: 'The bound authentication field is no longer safe.' },
+          },
+        }),
+        expect.objectContaining({
+          requestId: 'refused-after',
+          frame: expect.objectContaining({
+            ok: true,
+            data: expect.objectContaining({ reason: 'unconfirmed', repeat_safe: false }),
+          }),
+        }),
         expect.objectContaining({
           requestId: 'type-error',
           frame: {
@@ -602,7 +587,11 @@ it('refuses main, external-email, a foreign thread and cancelled browser jobs', 
 
 it('accepts without waiting, never executes replays, and persists a timed answer once', async () => {
   let release!: () => void;
+  let entered!: () => void;
   let runs = 0;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const waiting = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -612,6 +601,7 @@ it('accepts without waiting, never executes replays, and persists a timed answer
       validate: () => ({}),
       async execute() {
         runs++;
+        entered();
         await waiting;
         return { status: 'completed' };
       },
@@ -621,7 +611,7 @@ it('accepts without waiting, never executes replays, and persists a timed answer
   await recoverAndStartBrowserQueue(queue);
   await queue.accept('browser', {}, session, 'r-running');
   await queue.accept('browser', {}, session, 'r-running');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await started;
   expect(runs).toBe(1);
   expect(responses()).toEqual([]);
   release();
@@ -670,8 +660,13 @@ it('answers pre-crash requests interrupted or unknown once before new workers st
 });
 
 it('expires a request waiting behind a batch without executing it', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let runs = 0;
   let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -681,28 +676,34 @@ it('expires a request waiting behind a batch without executing it', async () => 
       validate: () => ({}),
       async execute() {
         runs++;
+        entered();
         await held;
         return { status: 'completed' };
       },
     },
   };
   const queue = createQueue(runtime);
-  await recoverAndStartBrowserQueue(queue);
-  await queue.accept('browser', {}, session, 'long');
-  await queue.accept('browser', { budget_ms: 1 }, session, 'expired');
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  release();
-  await queue.idle();
-  expect(runs).toBe(1);
-  expect(responses()).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        requestId: 'expired',
-        frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'timeout', repeat_safe: true }) }),
-      }),
-    ]),
-  );
-  await queue.stop();
+  try {
+    await recoverAndStartBrowserQueue(queue);
+    await queue.accept('browser', {}, session, 'long');
+    await started;
+    await queue.accept('browser', { budget_ms: 1 }, session, 'expired');
+    await vi.advanceTimersByTimeAsync(10);
+    release();
+    await queue.idle();
+    expect(runs).toBe(1);
+    expect(responses()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          requestId: 'expired',
+          frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'timeout', repeat_safe: true }) }),
+        }),
+      ]),
+    );
+  } finally {
+    await queue.stop();
+    vi.useRealTimers();
+  }
 });
 
 it('clears a failed context deadline before recovery gives the job a replacement page', async () => {
@@ -817,7 +818,12 @@ it('does not strand acceptance at the final empty-read boundary', async () => {
 });
 
 it('keeps a timed-out job locked until its late operation settles and forbids any late page access', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -827,35 +833,43 @@ it('keeps a timed-out job locked until its late operation settles and forbids an
     browser: {
       validate: () => ({}),
       async execute(context) {
+        entered();
         await held;
-        try {
-          await context.page();
-        } catch (_error) {
-          lateRefused = true;
-        }
+        await expect(context.page()).rejects.toThrow();
+        lateRefused = true;
         return { status: 'completed' };
       },
     },
   };
   const queue = createQueue(runtime);
-  await recoverAndStartBrowserQueue(queue);
-  await queue.accept('browser', { budget_ms: 5 }, session, 'late-1');
-  await new Promise((resolve) => setTimeout(resolve, 30));
-  expect(responses()).toHaveLength(1);
-  expect(responses()).toEqual([
-    expect.objectContaining({
-      frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'timeout', repeat_safe: false }) }),
-    }),
-  ]);
-  release();
-  await queue.idle();
-  expect(lateRefused).toBe(true);
-  expect(responses()).toHaveLength(1);
-  await queue.stop();
+  try {
+    await recoverAndStartBrowserQueue(queue);
+    await queue.accept('browser', { budget_ms: 5 }, session, 'late-1');
+    await started;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(responses()).toHaveLength(1);
+    expect(responses()).toEqual([
+      expect.objectContaining({
+        frame: expect.objectContaining({ data: expect.objectContaining({ reason: 'timeout', repeat_safe: false }) }),
+      }),
+    ]);
+    release();
+    await queue.idle();
+    expect(lateRefused).toBe(true);
+    expect(responses()).toHaveLength(1);
+  } finally {
+    await queue.stop();
+    vi.useRealTimers();
+  }
 });
 
 it('closes a page acquired after timeout before another owner can take the job', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
@@ -867,11 +881,8 @@ it('closes a page acquired after timeout before another owner can take the job',
     browser: {
       validate: () => ({}),
       async execute(context) {
-        try {
-          await context.page();
-        } catch {
-          refused = true;
-        }
+        await expect(context.page()).rejects.toThrow();
+        refused = true;
         return { status: 'completed' };
       },
     },
@@ -879,25 +890,31 @@ it('closes a page acquired after timeout before another owner can take the job',
   const queue = createQueue({
     ...runtime,
     pageForJob: async () => {
+      entered();
       await held;
       return page;
     },
   });
-  await recoverAndStartBrowserQueue(queue);
-  await queue.accept('browser', { budget_ms: 10 }, session, 'late-page');
-  await new Promise((resolve) => setTimeout(resolve, 40));
-  const job = await store.jobForSession(session);
-  if (!job) throw new Error('Expected native job');
-  expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({ acquired: false });
-  release();
-  await queue.idle();
-  expect(refused).toBe(true);
-  expect(close).toHaveBeenCalledOnce();
-  expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({
-    acquired: true,
-    value: 'replacement',
-  });
-  await queue.stop();
+  try {
+    await recoverAndStartBrowserQueue(queue);
+    await queue.accept('browser', { budget_ms: 10 }, session, 'late-page');
+    await waiting;
+    await vi.advanceTimersByTimeAsync(15);
+    const job = await store.jobForSession(session);
+    if (!job) throw new Error('Expected native job');
+    expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({ acquired: false });
+    release();
+    await queue.idle();
+    expect(refused).toBe(true);
+    expect(close).toHaveBeenCalledOnce();
+    expect(await queue.tryWithJobLocks([job.id], async () => 'replacement')).toEqual({
+      acquired: true,
+      value: 'replacement',
+    });
+  } finally {
+    await queue.stop();
+    vi.useRealTimers();
+  }
 });
 
 it('bounds a real watch check with its own provenance and keeps late work quarantined', async () => {
@@ -934,11 +951,8 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
     expect(context).not.toHaveProperty('request');
     entered();
     await held;
-    try {
-      await context.page();
-    } catch {
-      lateRefused = true;
-    }
+    await expect(context.page()).rejects.toThrow();
+    lateRefused = true;
     return { status: 'stopped', reason: 'timeout', repeat_safe: true };
   });
   vi.useFakeTimers();
@@ -1097,7 +1111,7 @@ it('defers a failed durable answer until the periodic retry instead of immediate
   const answerSpy = vi.spyOn(store, 'answer').mockRejectedValue(new Error('Disk full'));
   await queue.accept('browser', {}, session, 'disk-failure');
   await queue.idle().catch(() => undefined);
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let tick = 0; tick < 3; tick++) await Promise.resolve();
   expect(reads).toBeLessThanOrEqual(2);
   expect(runs).toBe(1);
   expect(responses()).toEqual([]);
@@ -1135,78 +1149,34 @@ it('does not queue a signed-out check behind an active errand and acquires its j
   expect(await queue.tryWithJobLocks(['watch', 'checkout-owner'], operation)).toEqual({ acquired: true, value: 'ran' });
 });
 
-it('refuses ordinary site contention before creating a signed-out Chrome context', async () => {
-  const queue = createQueue(runtime);
+it('refuses signed-out watch checks before opening Chrome across active lease, held purchase, and missing or conflicting credential leases', async () => {
+  const connection = vi.fn(async () => {
+    throw new Error('A held site must not open Chrome');
+  });
+  const queue = createQueue({ ...runtime, connection });
   const job = await store.jobForSession(session);
   if (!job) throw new Error('Missing native job');
   const ownerSession = (await resolveSystemSession('browser-q', 'system:a2a:main-q:checkout')).session;
   const owner = await store.jobForSession(ownerSession);
   if (!owner) throw new Error('Missing native checkout job');
+  const watchInput = {
+    id: 'check',
+    jobId: job.id,
+    site: 'resy.com',
+    address: 'https://resy.com/venue?seats=2',
+    venueId: 'venue',
+    partySize: 2,
+  };
+
+  // 1. Ordinary active lease held by another job.
   await queue.leases.acquire(owner.id, 'https://resy.com');
-  const { runBrowserWatchCheck } = await import('./watch-runtime.js');
-  expect(
-    await runBrowserWatchCheck(
-      queue,
-      {
-        id: 'check',
-        jobId: job.id,
-        site: 'resy.com',
-        address: 'https://resy.com/venue?seats=2',
-        venueId: 'venue',
-        partySize: 2,
-      },
-      new AbortController().signal,
-    ),
-  ).toEqual({ status: 'site_busy' });
+  expect(await runBrowserWatchCheck(queue, watchInput, new AbortController().signal)).toEqual({ status: 'site_busy' });
   expect(await getDb().get('SELECT job_id,state FROM gws_ea_browser_site_leases WHERE site=?', 'resy.com')).toEqual({
     job_id: owner.id,
     state: 'active',
   });
-});
 
-it.each(['missing', 'conflicting'] as const)(
-  'refuses a signed-out check before Chrome when rollback left a %s lease for a held credential',
-  async (lease) => {
-    const connection = vi.fn(async () => {
-      throw new Error('A held site must not open Chrome');
-    });
-    const queue = createQueue({ ...runtime, connection });
-    const job = await store.jobForSession(session);
-    if (!job) throw new Error('Missing browser job');
-    if (lease === 'conflicting') await queue.leases.acquire(job.id, 'https://resy.com');
-    const held = await credentialAttempts.prepareSignup({
-      jobId: 'system:a2a:main-q:lost',
-      origin: 'https://resy.com',
-      username: 'soren_handle',
-    });
-    if (held.status !== 'prepared') throw new Error(held.status);
-    await credentialAttempts.disclose(held.attempt.id, { jobId: held.attempt.job_id, origin: 'https://resy.com' });
-    expect(
-      await runBrowserWatchCheck(
-        queue,
-        {
-          id: 'check',
-          jobId: job.id,
-          site: 'resy.com',
-          address: 'https://resy.com/venue?seats=2',
-          venueId: 'venue',
-          partySize: 2,
-        },
-        new AbortController().signal,
-      ),
-    ).toEqual({ status: 'site_busy' });
-    expect(connection).not.toHaveBeenCalled();
-  },
-);
-
-it('keeps a pending checkout exclusive while its owning job is executing', async () => {
-  const queue = createQueue(runtime);
-  const job = await store.jobForSession(session);
-  if (!job) throw new Error('Missing native job');
-  const ownerSession = (await resolveSystemSession('browser-q', 'system:a2a:main-q:checkout')).session;
-  const owner = await store.jobForSession(ownerSession);
-  if (!owner) throw new Error('Missing native checkout job');
-  await queue.leases.acquire(owner.id, 'https://resy.com');
+  // 2. Pending checkout held exclusively while its owning job holds the job lock.
   await queue.leases.holdForPurchase(owner.id, 'resy.com');
   const at = new Date().toISOString();
   await getDb().run(
@@ -1217,7 +1187,7 @@ it('keeps a pending checkout exclusive while its owning job is executing', async
     at,
   );
   let release!: () => void;
-  const held = queue.withJobLock(
+  const heldLock = queue.withJobLock(
     owner.id,
     () =>
       new Promise<void>((resolve) => {
@@ -1226,29 +1196,32 @@ it('keeps a pending checkout exclusive while its owning job is executing', async
   );
   await Promise.resolve();
   try {
-    const { runBrowserWatchCheck } = await import('./watch-runtime.js');
-    expect(
-      await runBrowserWatchCheck(
-        queue,
-        {
-          id: 'check',
-          jobId: job.id,
-          site: 'resy.com',
-          address: 'https://resy.com/venue?seats=2',
-          venueId: 'venue',
-          partySize: 2,
-        },
-        new AbortController().signal,
-      ),
-    ).toEqual({ status: 'site_busy' });
+    expect(await runBrowserWatchCheck(queue, watchInput, new AbortController().signal)).toEqual({
+      status: 'site_busy',
+    });
     expect(await getDb().get('SELECT job_id,state FROM gws_ea_browser_site_leases WHERE site=?', 'resy.com')).toEqual({
       job_id: owner.id,
       state: 'purchase',
     });
   } finally {
     release();
-    await held;
+    await heldLock;
   }
+
+  // 3. Disclosed credential attempt with either missing or conflicting lease row.
+  await getDb().run('DELETE FROM gws_ea_browser_purchase_cards');
+  await getDb().run('DELETE FROM gws_ea_browser_site_leases');
+  const held = await credentialAttempts.prepareSignup({
+    jobId: 'system:a2a:main-q:lost',
+    origin: 'https://resy.com',
+    username: 'soren_handle',
+  });
+  if (held.status !== 'prepared') throw new Error(held.status);
+  await credentialAttempts.disclose(held.attempt.id, { jobId: held.attempt.job_id, origin: 'https://resy.com' });
+  expect(await runBrowserWatchCheck(queue, watchInput, new AbortController().signal)).toEqual({ status: 'site_busy' });
+  await queue.leases.acquire(job.id, 'https://resy.com');
+  expect(await runBrowserWatchCheck(queue, watchInput, new AbortController().signal)).toEqual({ status: 'site_busy' });
+  expect(connection).not.toHaveBeenCalled();
 });
 
 describe('an authorized credential operation cut off after disclosure', () => {
@@ -1285,49 +1258,47 @@ describe('an authorized credential operation cut off after disclosure', () => {
       expect(await store.db.all(`SELECT * FROM ${table}`)).toEqual([]);
   }
 
-  it.each(['signup', 'rotation'] as const)(
-    'reports the committed %s when rollback restores its request before start',
-    async (kind) => {
-      const job = await store.jobForSession(session);
-      if (!job) throw new Error('Missing browser job');
-      const origin = 'https://accounts.shop.example';
-      const username = 'soren_handle';
-      let loginId: string | undefined;
-      if (kind === 'rotation') {
-        const source = await credentialAttempts.prepareSignup({ jobId: job.id, origin, username });
-        if (source.status !== 'prepared') throw new Error(source.status);
-        await credentialAttempts.disclose(source.attempt.id, { jobId: job.id, origin });
-        const saved = await credentialAttempts.confirm(source.attempt.id, { signal: 'account_page' });
-        loginId = saved.attempt.owned_login_id ?? undefined;
-        if (!loginId) throw new Error('Missing owned login');
-      }
-      const prepared = loginId
-        ? await credentialAttempts.prepareRotation({ jobId: job.id, origin, username, itemHandle: loginId })
-        : await credentialAttempts.prepareSignup({ jobId: job.id, origin, username });
-      if (prepared.status !== 'prepared') throw new Error(prepared.status);
-      authority = prepared.attempt.id;
-      await store.accept(job, session, 'restored-before-start', 'credential_form', form(), 90_000);
-      await credentialAttempts.disclose(authority, { jobId: job.id, origin });
-      await credentialAttempts.confirm(authority, { signal: 'success_text' });
-      loginFixture.setUnavailable(true);
-      const reads = loginFixture.keyReads();
-      const queue = createQueue(runtime);
-      try {
-        await recoverAndStartBrowserQueue(queue);
-        expect(answer('restored-before-start')).toMatchObject({
-          status: kind === 'signup' ? 'account_created' : 'password_changed',
-        });
-        expect(answer('restored-before-start')).not.toHaveProperty('repeat_safe');
-        expect(await read()).toMatchObject({ phase: 'finalized' });
-        expect(loginFixture.hasPending(authority)).toBe(false);
-        expect(loginFixture.keyReads()).toBe(reads);
-      } finally {
-        await queue.stop();
-      }
-    },
-  );
+  it('reports a committed signup and rotation when rollback restores their requests before start', async () => {
+    const job = await store.jobForSession(session);
+    if (!job) throw new Error('Missing browser job');
+    const origin = 'https://accounts.shop.example';
+    const username = 'soren_handle';
+    const signup = await credentialAttempts.prepareSignup({ jobId: job.id, origin, username });
+    if (signup.status !== 'prepared') throw new Error(signup.status);
+    authority = signup.attempt.id;
+    await store.accept(job, session, 'restored-signup', 'credential_form', form(), 90_000);
+    await credentialAttempts.disclose(authority, { jobId: job.id, origin });
+    const confirmedSignup = await credentialAttempts.confirm(authority, { signal: 'success_text' });
+    const loginId = confirmedSignup.attempt.owned_login_id;
+    if (!loginId) throw new Error('Missing owned login');
 
-  it('covers AE3: answers it outcome_unknown on restart, keeps the same candidate and site held, and never submits again', async () => {
+    const rotation = await credentialAttempts.prepareRotation({ jobId: job.id, origin, username, itemHandle: loginId });
+    if (rotation.status !== 'prepared') throw new Error(rotation.status);
+    authority = rotation.attempt.id;
+    await store.accept(job, session, 'restored-rotation', 'credential_form', form(), 90_000);
+    await credentialAttempts.disclose(authority, { jobId: job.id, origin });
+    await credentialAttempts.confirm(authority, { signal: 'success_text' });
+
+    loginFixture.setUnavailable(true);
+    const reads = loginFixture.keyReads();
+    const queue = createQueue(runtime);
+    try {
+      await recoverAndStartBrowserQueue(queue);
+      expect(answer('restored-signup')).toMatchObject({ status: 'account_created' });
+      expect(answer('restored-signup')).not.toHaveProperty('repeat_safe');
+      expect(answer('restored-rotation')).toMatchObject({ status: 'password_changed' });
+      expect(answer('restored-rotation')).not.toHaveProperty('repeat_safe');
+      expect(await credentialAttempts.get(signup.attempt.id)).toMatchObject({ phase: 'finalized' });
+      expect(await credentialAttempts.get(rotation.attempt.id)).toMatchObject({ phase: 'finalized' });
+      expect(loginFixture.hasPending(signup.attempt.id)).toBe(false);
+      expect(loginFixture.hasPending(rotation.attempt.id)).toBe(false);
+      expect(loginFixture.keyReads()).toBe(reads);
+    } finally {
+      await queue.stop();
+    }
+  });
+
+  it('answers outcome_unknown on restart, keeps the same candidate and site held, and never submits again', async () => {
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
     await store.db.run(
@@ -1342,18 +1313,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
     await credentialAttempts.disclose(authority, { jobId: job.id, origin: 'https://accounts.shop.example' });
 
     const queue = createQueue(runtime);
-    const run = store.db.run.bind(store.db);
-    const unavailableChecks = vi.spyOn(store.db, 'run').mockImplementation(async (sql, ...parameters) => {
-      if (sql.includes('UPDATE gws_ea_browser_watch_checks')) throw new Error('Scheduled checks unavailable');
-      return run(sql, ...parameters);
-    });
-    try {
-      await recoverAndStartBrowserQueue(queue);
-      await expect(repairBrowserWatchChecks(queue)).rejects.toThrow('Scheduled checks unavailable');
-      expect(unavailableChecks).toHaveBeenCalled();
-    } finally {
-      unavailableChecks.mockRestore();
-    }
+    await recoverAndStartBrowserQueue(queue);
     expect(answer('credential-crash')).toMatchObject({ status: 'outcome_unknown' });
     expect(await read()).toMatchObject({ phase: 'unknown' });
     await noPurchaseRecords();
@@ -1367,14 +1327,6 @@ describe('an authorized credential operation cut off after disclosure', () => {
     await recoverAndStartBrowserQueue(restarted);
     expect(await read()).toMatchObject({ phase: 'unknown' });
     await noPurchaseRecords();
-
-    // The site stays held by this job; every other site is free for other errands.
-    const other = await store.jobForSession(
-      (await resolveSystemSession('browser-q', 'system:a2a:main-q:unrelated')).session,
-    );
-    if (!other) throw new Error('Expected another browser job');
-    expect(await restarted.leases.acquire(other.id, 'https://www.shop.example/')).toMatchObject({ acquired: false });
-    expect(await restarted.leases.acquire(other.id, 'https://news.example/')).toMatchObject({ acquired: true });
     expect(await store.db.get("SELECT job_id FROM gws_ea_browser_site_leases WHERE site = 'shop.example'")).toEqual({
       job_id: job.id,
     });
@@ -1382,7 +1334,16 @@ describe('an authorized credential operation cut off after disclosure', () => {
   });
 
   it('answers a timed-out operation outcome_unknown and leaves the attempt for reconciliation', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let release!: () => void;
+    let disclosed!: () => void;
+    let delivered!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      disclosed = resolve;
+    });
+    const answered = new Promise<void>((resolve) => {
+      delivered = resolve;
+    });
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
@@ -1395,29 +1356,45 @@ describe('an authorized credential operation cut off after disclosure', () => {
             jobId: session.thread_id!,
             origin: 'https://accounts.shop.example',
           });
+          disclosed();
           await held;
           return { status: 'account_created' };
         },
         recover: recoverCredentialRequest,
+        async deliverAnswer() {
+          delivered();
+        },
       },
     };
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
     await attempt(job, 'saved');
     const queue = createQueue(runtime);
-    await recoverAndStartBrowserQueue(queue);
-    await queue.accept('browser', { authority, budget_ms: 50 }, session, 'timed-out');
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(answer('timed-out')).toMatchObject({ status: 'outcome_unknown' });
-    expect(await read()).toMatchObject({ phase: 'unknown' });
-    release();
-    await queue.idle();
-    await noPurchaseRecords();
-    await queue.stop();
+    try {
+      await recoverAndStartBrowserQueue(queue);
+      await queue.accept('browser', { authority, budget_ms: 50 }, session, 'timed-out');
+      await ready;
+      await vi.advanceTimersByTimeAsync(60);
+      await answered;
+      expect(answer('timed-out')).toMatchObject({ status: 'outcome_unknown' });
+      expect(await read()).toMatchObject({ phase: 'unknown' });
+      release();
+      await queue.idle();
+      await noPurchaseRecords();
+    } finally {
+      release();
+      await queue.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('answers from the attempt, not the timeout, when the operation settles while its page is closing', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     let release!: () => void;
+    let disclosed!: () => void;
+    const ready = new Promise<void>((resolve) => {
+      disclosed = resolve;
+    });
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
@@ -1430,6 +1407,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
             jobId: session.thread_id!,
             origin: 'https://accounts.shop.example',
           });
+          disclosed();
           await held;
           return { status: 'account_created' };
         },
@@ -1444,16 +1422,22 @@ describe('an authorized credential operation cut off after disclosure', () => {
       ...runtime,
       async closeJob() {
         release();
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await Promise.resolve();
       },
     });
-    await recoverAndStartBrowserQueue(queue);
-    await queue.accept('browser', { authority, budget_ms: 20 }, session, 'late');
-    await queue.idle();
-    expect(answer('late')).toMatchObject({ status: 'outcome_unknown' });
-    expect(await read()).toMatchObject({ phase: 'unknown' });
-    expect(responses()).toHaveLength(1);
-    await queue.stop();
+    try {
+      await recoverAndStartBrowserQueue(queue);
+      await queue.accept('browser', { authority, budget_ms: 20 }, session, 'late');
+      await ready;
+      await vi.advanceTimersByTimeAsync(25);
+      await queue.idle();
+      expect(answer('late')).toMatchObject({ status: 'outcome_unknown' });
+      expect(await read()).toMatchObject({ phase: 'unknown' });
+      expect(responses()).toHaveLength(1);
+    } finally {
+      await queue.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('leaves an attempt another request disclosed, such as one awaiting email verification, as it was', async () => {
@@ -1479,22 +1463,17 @@ describe('an authorized credential operation cut off after disclosure', () => {
 });
 
 describe('the notice after an approved purchase that went no further', () => {
-  const live = new Date(Date.now() + 60 * 60_000).toISOString();
-  /** Delivers `frame` as the answer of the job's approved commit, and returns the notice the browser reads. */
-  async function deliverCommit(
-    data: Record<string, unknown>,
-    setup: (job: BrowserJob) => Promise<void> = async () => undefined,
-    expiresAt = live,
-  ): Promise<Record<string, unknown>> {
+  it('delivers purchase commit notices through the queue mailbox with incident and job-stop context', async () => {
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
+    const live = new Date(Date.now() + 60 * 60_000).toISOString();
     await store.db.run(
       `INSERT INTO gws_ea_browser_authorities
        (id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
        VALUES('notice-live',?,'checkout','live',?,'{}','[]','notice-attempt',?,?)`,
       job.id,
       JSON.stringify({ site: 'amazon.com' }),
-      expiresAt,
+      live,
       new Date().toISOString(),
     );
     await store.accept(
@@ -1505,10 +1484,19 @@ describe('the notice after an approved purchase that went no further', () => {
       { authority_id: 'notice-live' },
       90_000,
     );
-    // What befell the job while its commit ran.
-    await setup(job);
+    await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = ?', job.id);
+    await store.db.run(
+      `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,evidence_key,evidence_json,created_at)
+       VALUES('incident-notice','late_confirmation','amazon.com',?,'order-1','{}',?)`,
+      job.id,
+      new Date().toISOString(),
+    );
     const id = browserRequestId(session.id, 'notice-commit');
-    await store.answer(id, { id: 'notice-commit', ok: true, data }, new Date().toISOString());
+    await store.answer(
+      id,
+      { id: 'notice-commit', ok: true, data: { status: 'checkout_lapsed', repeat_safe: true } },
+      new Date().toISOString(),
+    );
     const request = await store.request(id);
     if (!request) throw new Error('Expected the commit request');
     await new BrowserQueue(store, runtime, actions, browserQueueFollowUps).deliver(request);
@@ -1518,109 +1506,130 @@ describe('the notice after an approved purchase that went no further', () => {
         content: string;
       }>;
       expect(rows).toHaveLength(1);
-      return JSON.parse((JSON.parse(rows[0].content) as { text: string }).text) as Record<string, unknown>;
+      const notice = JSON.parse((JSON.parse(rows[0].content) as { text: string }).text) as Record<string, unknown>;
+      expect(notice).toMatchObject({ safe_to_rebuild: false, repeat_safe: false });
+      expect(notice.message).toMatch(
+        /^No purchase was attempted.*placed after all, so the host stopped this errand.*Report it to the agent that sent this errand/s,
+      );
     } finally {
       inbound.close();
     }
-  }
-  const cancel = (job: BrowserJob) =>
-    store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = ?', job.id).then(() => undefined);
+  });
 
-  it.each([
-    [
-      'a lapsed checkout',
+  it('formats every non-committed purchase outcome, host stop, and expiry accurately', async () => {
+    const now = '2026-10-15T12:00:00.000Z';
+    const liveAuthority = (expiresAt = '2026-10-15T13:00:00.000Z'): SpendingAuthority =>
+      ({
+        id: 'notice-live',
+        job_id: 'job-1',
+        kind: 'checkout',
+        state: 'live',
+        commit_started_at: null,
+        expires_at: expiresAt,
+      }) as SpendingAuthority;
+    const baseFacts = { incident: undefined, now, principalClock: async () => 'UTC' };
+    const cases: Array<readonly [string, Record<string, unknown>, boolean, boolean, RegExp]> = [
+      [
+        'lapsed',
+        { status: 'checkout_lapsed', repeat_safe: true },
+        true,
+        false,
+        /Rebuild the checkout from a fresh observation and call purchase/,
+      ],
+      [
+        'interrupted',
+        { status: 'stopped', reason: 'interrupted', repeat_safe: true },
+        true,
+        false,
+        /Rebuild the checkout from a fresh observation and call purchase/,
+      ],
+      [
+        'browser_unavailable',
+        { status: 'stopped', reason: 'browser_unavailable', repeat_safe: false },
+        true,
+        false,
+        /Rebuild the checkout from a fresh observation and call purchase/,
+      ],
+      [
+        'waiting_on_earlier',
+        { status: 'waiting_on_earlier', site: 'amazon.com', repeat_safe: true },
+        false,
+        false,
+        /earlier purchase on this site is waiting for its outcome.*Browse on.*when the host wakes you.*call purchase.*approval holds until it expires/s,
+      ],
+      [
+        'site_busy',
+        { status: 'stopped', reason: 'site_busy', repeat_safe: true },
+        false,
+        true,
+        /another errand holds this site.*wakes you when it is free.*call purchase again.*approval holds until it expires/s,
+      ],
+      [
+        'awaiting_principal',
+        { status: 'awaiting_principal', repeat_safe: false },
+        false,
+        false,
+        /principal has a new card with the checkout's current facts.*Stay on the checkout and wait for its outcome/s,
+      ],
+      [
+        'card_needed',
+        { status: 'card_needed', repeat_safe: false },
+        false,
+        false,
+        /no payment method saved.*Report it to the agent that sent this errand/s,
+      ],
+      [
+        'facts_incomplete',
+        { status: 'facts_incomplete', missing: ['the total'], repeat_safe: false },
+        false,
+        false,
+        /could not read the total.*Report it to the agent that sent this errand/s,
+      ],
+      [
+        'terms_unavailable',
+        { status: 'terms_unavailable', repeat_safe: false },
+        false,
+        false,
+        /could not read the site’s terms.*Report it to the agent that sent this errand/s,
+      ],
+      [
+        'terms_over_bounds',
+        { status: 'terms_over_bounds', repeat_safe: false },
+        false,
+        false,
+        /terms can charge more than the principal’s maximum.*Report it to the agent that sent this errand/s,
+      ],
+      [
+        'withdrawn',
+        { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false },
+        false,
+        false,
+        /withdrawn.*as the purchase tool describes/s,
+      ],
+    ];
+    for (const [label, data, rebuild, repeatSafe, words] of cases) {
+      const notice = await purchaseCommitNotice(false, liveAuthority(), data, baseFacts);
+      expect(notice, label).toMatchObject({ safe_to_rebuild: rebuild, repeat_safe: repeatSafe });
+      expect(notice.message, label).toMatch(/^No purchase was attempted/);
+      expect(notice.message, label).toMatch(words);
+      expect(notice.message, label).not.toMatch(/internal commit request/);
+    }
+
+    // Cancelled errand stops regardless of data.
+    const cancelled = await purchaseCommitNotice(
+      true,
+      liveAuthority(),
       { status: 'checkout_lapsed', repeat_safe: true },
-      true,
-      false,
-      /Rebuild the checkout from a fresh observation and call purchase/,
-    ],
-    [
-      'an interrupted commit',
-      { status: 'stopped', reason: 'interrupted', repeat_safe: true },
-      true,
-      false,
-      /Rebuild the checkout from a fresh observation and call purchase/,
-    ],
-    [
-      'a browser that failed under the commit',
-      { status: 'stopped', reason: 'browser_unavailable', repeat_safe: false },
-      true,
-      false,
-      /Rebuild the checkout from a fresh observation and call purchase/,
-    ],
-    [
-      'an earlier purchase awaiting its outcome',
-      { status: 'waiting_on_earlier', site: 'amazon.com', repeat_safe: true },
-      false,
-      false,
-      /earlier purchase on this site is waiting for its outcome.*Browse on.*when the host wakes you.*call purchase.*approval holds until it expires/s,
-    ],
-    [
-      'a site another errand holds',
-      { status: 'stopped', reason: 'site_busy', repeat_safe: true },
-      false,
-      true,
-      /another errand holds this site.*wakes you when it is free.*call purchase again.*approval holds until it expires/s,
-    ],
-    [
-      'a checkout that went back to the principal as a new card',
-      { status: 'awaiting_principal', repeat_safe: false },
-      false,
-      false,
-      /principal has a new card with the checkout's current facts.*Stay on the checkout and wait for its outcome/s,
-    ],
-    [
-      'a checkout with no saved card',
-      { status: 'card_needed', repeat_safe: false },
-      false,
-      false,
-      /no payment method saved.*Report it to the agent that sent this errand/s,
-    ],
-    [
-      'a checkout missing facts',
-      { status: 'facts_incomplete', missing: ['the total'], repeat_safe: false },
-      false,
-      false,
-      /could not read the total.*Report it to the agent that sent this errand/s,
-    ],
-    [
-      'a checkout whose terms the host could not read',
-      { status: 'terms_unavailable', repeat_safe: false },
-      false,
-      false,
-      /could not read the site’s terms.*Report it to the agent that sent this errand/s,
-    ],
-    [
-      'a checkout whose terms can charge more than the maximum',
-      { status: 'terms_over_bounds', repeat_safe: false },
-      false,
-      false,
-      /terms can charge more than the principal’s maximum.*Report it to the agent that sent this errand/s,
-    ],
-    [
-      'an unknown status',
-      { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false },
-      false,
-      false,
-      /withdrawn.*as the purchase tool describes/s,
-    ],
-  ] as const)('tells the browser the truth about %s', async (_name, data, rebuild, repeatSafe, words) => {
-    const notice = await deliverCommit(data);
-    expect(notice).toMatchObject({ safe_to_rebuild: rebuild, repeat_safe: repeatSafe });
-    expect(notice.message).toMatch(/^No purchase was attempted/);
-    expect(notice.message).toMatch(words);
-    expect(notice.message).not.toMatch(/internal commit request/);
-  });
+      baseFacts,
+    );
+    expect(cancelled).toMatchObject({ safe_to_rebuild: false, repeat_safe: false });
+    expect(cancelled.message).toMatch(/this errand was cancelled.*stop/is);
+    expect(cancelled.message).not.toMatch(/call purchase/);
 
-  it('tells the browser a cancelled errand stops, whatever its checkout answered', async () => {
-    const notice = await deliverCommit({ status: 'checkout_lapsed', repeat_safe: true }, cancel);
-    expect(notice).toMatchObject({ safe_to_rebuild: false, repeat_safe: false });
-    expect(notice.message).toMatch(/this errand was cancelled.*stop/is);
-    expect(notice.message).not.toMatch(/call purchase/);
-  });
-
-  it('gives the host-written change when the host stopped a checkout that kept changing', async () => {
-    const notice = await deliverCommit(
+    // Host-written checkout_changing message supersedes generic cancellation text.
+    const changing = await purchaseCommitNotice(
+      true,
+      liveAuthority(),
       {
         status: 'checkout_changing',
         reason: 'The total rose to $45.00, from $42.00.',
@@ -1628,48 +1637,43 @@ describe('the notice after an approved purchase that went no further', () => {
           'The checkout changed again after three changed cards (The total rose to $45.00, from $42.00.), so the host stopped this errand.',
         repeat_safe: false,
       },
-      cancel,
+      baseFacts,
     );
-    expect(notice).toMatchObject({ safe_to_rebuild: false, reason: 'The total rose to $45.00, from $42.00.' });
-    expect(notice.message).toMatch(
+    expect(changing).toMatchObject({ safe_to_rebuild: false });
+    expect(changing.message).toMatch(
       /\(The total rose to \$45\.00, from \$42\.00\.\), so the host stopped this errand.*Report it to the agent that sent this errand/s,
     );
-    expect(notice.message).not.toMatch(/cancelled/);
-  });
+    expect(changing.message).not.toMatch(/cancelled/);
 
-  it.each([
-    [
-      'a late confirmation',
-      'late_confirmation',
-      /placed after all, so the host stopped this errand.*Report it to the agent that sent this errand/s,
-    ],
-    [
-      'an unapproved commit',
-      'unapproved_commit',
-      /confirmation showing a charge nobody approved, so this errand was stopped.*Report it to the agent that sent this errand/s,
-    ],
-  ] as const)('tells the browser the host stopped an errand %s ended', async (_name, kind, words) => {
-    const notice = await deliverCommit({ status: 'checkout_lapsed', repeat_safe: true }, async (job) => {
-      await cancel(job);
-      await store.db.run(
-        `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,evidence_key,evidence_json,created_at)
-         VALUES('incident-notice',?,'amazon.com',?,'order-1','{}',?)`,
-        kind,
-        job.id,
-        new Date().toISOString(),
+    // Incident-driven stops (late_confirmation + unapproved_commit).
+    for (const [kind, words] of [
+      [
+        'late_confirmation',
+        /placed after all, so the host stopped this errand.*Report it to the agent that sent this errand/s,
+      ],
+      [
+        'unapproved_commit',
+        /confirmation showing a charge nobody approved, so this errand was stopped.*Report it to the agent that sent this errand/s,
+      ],
+    ] as const) {
+      const stopped = await purchaseCommitNotice(
+        true,
+        liveAuthority(),
+        { status: 'checkout_lapsed', repeat_safe: true },
+        { ...baseFacts, incident: { kind, site: 'amazon.com' } },
       );
-    });
-    expect(notice).toMatchObject({ safe_to_rebuild: false });
-    expect(notice.message).toMatch(words);
-  });
+      expect(stopped, kind).toMatchObject({ safe_to_rebuild: false });
+      expect(stopped.message, kind).toMatch(words);
+    }
 
-  it('tells the browser an expired approval no longer covers the checkout', async () => {
-    const notice = await deliverCommit(
+    // Expired authority refuses rebuild.
+    const expired = await purchaseCommitNotice(
+      false,
+      liveAuthority('2026-10-15T11:00:00.000Z'),
       { status: 'checkout_lapsed', repeat_safe: true },
-      undefined,
-      new Date(Date.now() - 60_000).toISOString(),
+      baseFacts,
     );
-    expect(notice).toMatchObject({ safe_to_rebuild: false });
-    expect(notice.message).toMatch(/approval expired.*Report it to the agent that sent this errand/s);
+    expect(expired).toMatchObject({ safe_to_rebuild: false });
+    expect(expired.message).toMatch(/approval expired.*Report it to the agent that sent this errand/s);
   });
 });

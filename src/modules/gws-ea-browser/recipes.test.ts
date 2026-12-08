@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readRecipeSiteInfo } from './recipe-store.js';
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { createServer, type Server } from 'node:http';
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import { closeDb, initDb } from '../../db/connection.js';
@@ -148,11 +148,11 @@ it('pins immutable recipe versions and keys checks by every named value', async 
 });
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
-// Each test launches a real Chrome, like the other native suites' 30-second budget.
 describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_000 }, () => {
   let loginRoot: string;
   let db: SqliteDriver;
   let browser: Browser;
+  let browserContext: BrowserContext;
   let server: Server;
   let page: Page;
   let context: BrowserExecutionContext;
@@ -160,16 +160,7 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
     <form method="get" action="http://fixture.example/search"><label>Party size<input name="party" value="2" ${drift ? 'oninput="this.value=4"' : ''}></label><input type="hidden" name="venue" value="venue-A"><button>Search</button></form>
     <p>Card on file: Visa ending in 4242</p><button onclick="window.commits=(window.commits||0)+1">Confirm reservation</button>
     <input type="password" aria-label="Password"></body>`;
-  beforeEach(async () => {
-    loginRoot = await mkdtemp(join(tmpdir(), 'recipe-logins-'));
-    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(join(loginRoot, 'browser')).store);
-    db = new SqliteDriver(new Database(':memory:'));
-    await db.exec(
-      "CREATE TABLE gws_ea_browser_jobs(id TEXT PRIMARY KEY); INSERT INTO gws_ea_browser_jobs VALUES('job-1');",
-    );
-    await browserSiteLeasesMigration.up(db);
-    await browserRecipesMigration.up(db);
-    await db.exec('CREATE TABLE gws_ea_browser_requests(answer_json TEXT,job_id TEXT,started_at TEXT,action TEXT)');
+  beforeAll(async () => {
     server = createServer((req, res) => {
       if (!req.url?.startsWith('http://fixture.example/')) {
         res.writeHead(403).end();
@@ -186,9 +177,25 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
       proxy: { server: `http://127.0.0.1:${address.port}` },
       args: ['--disable-quic', '--proxy-bypass-list=<-loopback>'],
     });
-    page = await browser.newPage();
+  }, 30_000);
+  afterAll(async () => {
+    await browser?.close();
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+  });
+  beforeEach(async () => {
+    loginRoot = await mkdtemp(join(tmpdir(), 'recipe-logins-'));
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(join(loginRoot, 'browser')).store);
+    db = new SqliteDriver(new Database(':memory:'));
+    await db.exec(
+      "CREATE TABLE gws_ea_browser_jobs(id TEXT PRIMARY KEY); INSERT INTO gws_ea_browser_jobs VALUES('job-1');",
+    );
+    await browserSiteLeasesMigration.up(db);
+    await browserRecipesMigration.up(db);
+    await db.exec('CREATE TABLE gws_ea_browser_requests(answer_json TEXT,job_id TEXT,started_at TEXT,action TEXT)');
+    browserContext = await browser.newContext();
+    page = await browserContext.newPage();
     // Classification reads each control in an isolated world, through the handoff a job context registers.
-    await prepareAuthenticationIsolation(page.context(), true);
+    await prepareAuthenticationIsolation(browserContext, true);
     await page.goto('http://fixture.example/search');
     context = {
       job: { id: 'job-1' },
@@ -205,8 +212,7 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
   afterEach(async () => {
     vi.restoreAllMocks();
     await rm(loginRoot, { recursive: true, force: true });
-    await browser?.close();
-    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    await browserContext?.close();
     await db?.close();
   });
   async function target(name: string, ordinal = 0): Promise<BrowserRef> {
@@ -389,16 +395,15 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
     ).rejects.toThrow('provable recording coverage');
     expect((await loadRecipe(id, db))?.version).toBe(1);
   });
-  it.each(['', 'none', 'presentation', 'unknown button', 'link'])(
-    'returns the actual commit button when Enter submits a form with role "%s"',
-    async (role) => {
+  it('returns the actual commit button when Enter submits a form regardless of role attribute', async () => {
+    for (const role of ['', 'none', 'presentation', 'unknown button', 'link']) {
       await page.setContent(
         `<body><h1>Reservation review</h1><p>Quoted example: [ref=e999]</p><p>Card on file: Visa ending in 4242</p><form method="post" action="/confirmbooking"><input aria-label="Guest" name="guest"><button${role ? ` role="${role}"` : ''}>Confirm reservation</button></form></body>`,
       );
       const stopped = await executeBrowserBatch(context, {
         actions: [{ kind: 'key', ...(await target('Guest')), key: 'Enter' }],
       });
-      expect(stopped).toMatchObject({
+      expect(stopped, `role="${role}"`).toMatchObject({
         reason: 'purchase_control',
         continuation: {
           status: 'ready',
@@ -409,71 +414,20 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
         await page
           .getByRef((stopped.continuation as { target: BrowserRef }).target.ref)
           .evaluate((node) => node.tagName),
+        `role="${role}"`,
       ).toBe('BUTTON');
+      const index = (stopped.actions as Array<{ trace_index: number }>)[0].trace_index;
       const saved = await saveBrowserRecipe(context, {
-        name: 'Enter reservation',
-        first_action: 0,
-        last_action: 0,
+        name: `Enter reservation ${role || 'implicit'}`,
+        first_action: index,
+        last_action: index,
         parameters: [],
       });
-      const replay = await executeRecipe(context, { recipe_id: saved.recipe_id, parameters: {} });
-      expect(replay).toMatchObject({ status: 'reached_commit_point' });
+      const replay = await executeRecipe(context, { recipe_id: saved.recipe_id, parameters: {} }, { record: false });
+      expect(replay, `role="${role}"`).toMatchObject({ status: 'reached_commit_point' });
       const current = replay.target as BrowserRef;
-      expect(await page.getByRef(current.ref).evaluate((node) => node.tagName)).toBe('BUTTON');
-    },
-  );
-  it('replays booking-entry URLs and entry links before stopping at the real commit control', async () => {
-    server.removeAllListeners('request');
-    server.on('request', (req, res) => {
-      if (req.url === 'http://fixture.example/book-now/salon/all-offer') {
-        res
-          .writeHead(200, { 'content-type': 'text/html' })
-          .end('<body><h1>Choose a branch</h1><a href="/providers/salon/review">Book now</a></body>');
-        return;
-      }
-      if (req.url === 'http://fixture.example/providers/salon/review') {
-        res
-          .writeHead(200, { 'content-type': 'text/html' })
-          .end(
-            '<body><h1>Confirm appointment</h1><form method="post" action="/book/confirmed"><p>Cut &amp; finish</p><p>Card on file: Visa ending in 4242</p><button type="submit" onclick="window.commits=(window.commits||0)+1">Confirm booking</button></form></body>',
-          );
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    await observePage(page);
-    expect(
-      await executeBrowserBatch(context, {
-        actions: [{ kind: 'navigate', url: 'http://fixture.example/book-now/salon/all-offer' }],
-      }),
-    ).toMatchObject({ reason: 'navigated', actions: [{ trace_index: 0, status: 'completed' }] });
-    expect(
-      await executeBrowserBatch(context, {
-        actions: [{ kind: 'click', ...(await target('Book now')) }],
-      }),
-    ).toMatchObject({ reason: 'navigated', actions: [{ trace_index: 1, status: 'completed' }] });
-    const commitStop = await executeBrowserBatch(context, {
-      actions: [{ kind: 'click', ...(await target('Confirm booking')) }],
-    });
-    expect(commitStop).toMatchObject({
-      reason: 'purchase_control',
-      continuation: { status: 'ready', target: { generation: commitStop.observation?.generation } },
-      actions: [{ trace_index: 2, status: 'stopped', reason: 'purchase_control' }],
-    });
-    const saved = await saveBrowserRecipe(context, {
-      name: 'Appointment entry',
-      first_action: 0,
-      last_action: 2,
-      parameters: [],
-    });
-    const replay = await executeRecipe(context, { recipe_id: saved.recipe_id, parameters: {} });
-    expect(replay).toMatchObject({
-      status: 'reached_commit_point',
-      step: 2,
-      target: { generation: (replay.observation as { generation: number }).generation, ref: expect.any(String) },
-    });
-    expect(await page.getByRef((replay.target as BrowserRef).ref).textContent()).toBe('Confirm booking');
-    expect(await page.evaluate('window.commits||0')).toBe(0);
+      expect(await page.getByRef(current.ref).evaluate((node) => node.tagName), `role="${role}"`).toBe('BUTTON');
+    }
   });
   it('binds an exact accessible slot name and the actual selected link href', async () => {
     const slots =

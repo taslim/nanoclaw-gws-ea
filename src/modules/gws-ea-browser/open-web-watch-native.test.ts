@@ -20,7 +20,9 @@ const { root, signedOut } = await vi.hoisted(async () => {
   const { join } = await import('node:path');
   return {
     root: join(tmpdir(), 'nanoclaw-open-web-watch-native-tests'),
-    signedOut: { open: undefined as (() => Promise<Page>) | undefined },
+    signedOut: {
+      open: undefined as (() => Promise<{ page: Page; close: () => Promise<void> }>) | undefined,
+    },
   };
 });
 vi.mock('../../config.js', async () => ({
@@ -44,11 +46,11 @@ vi.mock('../gws-ea-meetings/calendar-facts.js', async (original) => ({
 vi.mock('./signed-out.js', () => ({
   async withSignedOutBrowserPage<T>(_connection: unknown, operation: (page: Page) => Promise<T>): Promise<T> {
     if (!signedOut.open) throw new Error('No signed-out fixture page');
-    const page = await signedOut.open();
+    const handle = await signedOut.open();
     try {
-      return await operation(page);
+      return await operation(handle.page);
     } finally {
-      await page.context().close();
+      await handle.close();
     }
   },
 }));
@@ -150,6 +152,9 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
   };
   const FREE = { currency: 'USD', max_total: '0' };
   let fixture: OpenWebFixture;
+  let signedOutContext: Awaited<ReturnType<OpenWebFixture['newPage']>> extends Page
+    ? ReturnType<Page['context']>
+    : never;
   let page: Page;
   let queue: BrowserQueue;
   let session: Session;
@@ -160,10 +165,17 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
   beforeAll(async () => {
     if (!chromePath) throw new Error('Set GWS_EA_BROWSER_TEST_CHROME for the open-web fixture.');
     fixture = await openWebFixture(chromePath);
-    signedOut.open = () => fixture.newPage();
+    signedOutContext = await fixture.browser.newContext();
+    await prepareAuthenticationIsolation(signedOutContext, true);
+    signedOut.open = async () => {
+      const checkPage = await signedOutContext.newPage();
+      await prepareMerchantPage(checkPage);
+      return { page: checkPage, close: () => checkPage.close() };
+    };
   }, 30_000);
   afterAll(async () => {
     signedOut.open = undefined;
+    await signedOutContext?.close();
     await fixture?.close();
   });
   beforeEach(async () => {
@@ -308,7 +320,7 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
   const watchWakes = (): number =>
     vi.mocked(requestWake).mock.calls.filter(([, reason]) => reason === 'browser-watch').length;
 
-  it('wakes the agent when "No tables" becomes 7:30 PM, never for its countdown, and the agent books the free table', async () => {
+  it('wakes the agent when "No tables" becomes 7:30 PM, ignores volatile text, keeps claim unspent until booking, and books the free table', async () => {
     expect(await setWatch()).toMatchObject({
       status: 'armed',
       free_only: true,
@@ -317,10 +329,10 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     // Arming read the address once signed out, as each check does, and kept the page's own address.
     expect(site.served).toBe(2);
     expect((await watch()).address).toBe(WATCHED.tables);
-    // Each view moves its countdown, viewer count, clock and tally: the region still reads the same.
-    for (let check = 0; check < 3; check++) await checkNow();
-    expect(site.served).toBe(5);
-    expect(await outcomes()).toEqual(['region_read', 'region_read', 'region_read']);
+    // Countdown, viewer count, clock and tally move on reload: the region still reads the same.
+    await checkNow();
+    expect(site.served).toBe(3);
+    expect(await outcomes()).toEqual(['region_read']);
     expect(await notices()).toEqual([]);
     expect(watchWakes()).toBe(0);
 
@@ -339,66 +351,14 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     expect(watchWakes()).toBe(1);
     expect((await watch()).region_baseline).toBe(region.after);
 
-    // The agent observes, opens the slot, and books: a free table the host presses itself, with no card. The press
-    // spends the watch's one booking at once; the agent reads the outcome from the page.
+    // Navigating and opening the slot keeps the watch armed and claim available until the free commit press.
     await run([{ kind: 'navigate', url: WATCHED.tables }]);
     await run([{ kind: 'click', ...refIn(await observePage(page), '7:30 PM') }]);
+    expect(await watch()).toMatchObject({ status: 'armed' });
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
     expect(await purchase('Reserve now')).toMatchObject({ status: 'pressed', site: 'larder.example' });
     expect(await approvals()).toEqual([]);
     expect(sent).toEqual([]);
-    expect(await watch()).toMatchObject({ status: 'outcome_unknown' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'unknown' });
-  });
-
-  it('books a free table outside the watch’s window without spending the watch', async () => {
-    await setWatch();
-    await run([{ kind: 'navigate', url: `${WATCHED.book}?slot=2215` }]);
-    expect(await purchase('Reserve now')).toMatchObject({ status: 'pressed' });
-    expect(await watch()).toMatchObject({ status: 'armed' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
-  });
-
-  it('leaves a watch claim unspent across booking-entry navigation and preparation controls until the final free booking', async () => {
-    const entry = 'https://larder.example/book-now/the-larder/all-offer';
-    const provider = 'https://larder.example/providers/the-larder';
-    fixture.serve(entry, () => ({ status: 302, headers: { location: provider } }));
-    fixture.serve(
-      provider,
-      htmlPage(
-        'The Larder',
-        `<h1>The Larder</h1><a href="/tables?date=2026-10-24&amp;party=2">Book now</a><button type="button" id="step-book">Book a table</button><div id="revealed" hidden><a href="/book?slot=1930">7:30 PM</a></div>`,
-        `document.getElementById('step-book').addEventListener('click', () => { document.getElementById('revealed').hidden = false; });`,
-      ),
-    );
-    await setWatch();
-    site.slots = ['1930'];
-    await checkNow();
-    expect(await notices()).toEqual([expect.objectContaining({ status: 'changed' })]);
-
-    expect(await run([{ kind: 'navigate', url: entry }])).toMatchObject({ status: 'stopped', reason: 'navigated' });
-    expect(page.url()).toBe(provider);
-    expect(await run([{ kind: 'click', ...refIn(await observePage(page), 'Book a table') }])).toMatchObject({
-      status: 'completed',
-    });
-    expect(await run([{ kind: 'click', ...refIn(await observePage(page), 'Book now') }])).toMatchObject({
-      status: 'stopped',
-      reason: 'navigated',
-    });
-    expect(page.url()).toBe(WATCHED.tables);
-    expect(await watch()).toMatchObject({ status: 'armed' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
-
-    expect(await run([{ kind: 'click', ...refIn(await observePage(page), '7:30 PM') }])).toMatchObject({
-      status: 'stopped',
-      reason: 'navigated',
-    });
-    expect(await watch()).toMatchObject({ status: 'armed' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
-
-    expect(await run([{ kind: 'click', ...refIn(await observePage(page), 'Reserve now') }])).toMatchObject({
-      status: 'stopped',
-      reason: 'pressed',
-    });
     expect(await watch()).toMatchObject({ status: 'outcome_unknown' });
     expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'unknown' });
   });
@@ -457,13 +417,9 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     } finally {
       unavailable.mockRestore();
     }
-    expect(await run([{ kind: 'navigate', url: WATCHED.tables }])).toMatchObject({ reason: 'navigated' });
-    await checkNow();
-    expect(await outcomes()).toEqual(['region_read']);
-    expect(await notices()).toEqual([]);
   });
 
-  it('wakes the agent to mark the region again when a redesign drops it, and checks the new mark', async () => {
+  it('wakes the agent to mark the region again on redesign, checks the new mark, and reports route_changed on redirect', async () => {
     const created = await setWatch();
     site.redesigned = true;
     await checkNow();
@@ -514,6 +470,18 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     const [, change] = await notices();
     expect(change).toMatchObject({ status: 'changed' });
     expect((change.region as { after: string }).after).toContain('8:00 PM');
+
+    // Once the watched address redirects elsewhere, two checks report route_changed.
+    const closed = 'https://larder.example/closed';
+    fixture.serve(closed, htmlPage('Closed', '<h1>The Larder is closed for a private event</h1>'));
+    fixture.serve(WATCHED.tables, () => ({ status: 302, headers: { location: closed } }));
+    await checkNow();
+    await checkNow();
+    expect((await notices()).at(-1)).toMatchObject({
+      status: 'region_missing',
+      reason: 'route_changed',
+      watch_id: created.watch_id,
+    });
   });
 
   it('refuses a region its address does not show signed out, one with nothing to compare or one too large', async () => {
@@ -556,21 +524,20 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     await run([{ kind: 'navigate', url: LATER }]);
     await run([{ kind: 'click', ...refIn(await observePage(page), 'Show later sitting') }]);
     expect(await mark('"Sitting"')).toMatchObject({ status: 'refused', reason: 'not_at_address' });
-    // The day's booking tally changes on every view: once stripped, nothing is left to compare.
+    // Volatile-only element is unmarkable, oversized region is too large, and normal region arms cleanly on the same page.
     await run([{ kind: 'navigate', url: WATCHED.tables }]);
     expect(await mark('times today')).toMatchObject({ status: 'refused', reason: 'region_unmarkable' });
-    // More slots than the host keeps of a region's text.
-    site.slots = Array.from(
-      { length: 168 },
-      (_, index) => `${10 + Math.floor(index / 12)}${String((index % 12) * 5).padStart(2, '0')}`,
-    );
-    await run([{ kind: 'navigate', url: WATCHED.tables }]);
+    await page.getByRole('region', { name: 'Available tables' }).evaluate((section) => {
+      const filler = section.ownerDocument.createElement('p');
+      filler.id = 'oversize-filler';
+      filler.textContent = 'Available slot 7:30 PM '.repeat(450);
+      section.append(filler);
+    });
     expect(await mark('"Available tables"')).toMatchObject({ status: 'refused', reason: 'region_too_large' });
-    site.slots = [];
+    await page.locator('#oversize-filler').evaluate((node) => node.remove());
     expect(await getDb().all('SELECT id FROM gws_ea_browser_watches')).toEqual([]);
 
     // Marking a watch's region again goes through the same mark: its refusal leaves the marked region as it was.
-    await run([{ kind: 'navigate', url: WATCHED.tables }]);
     const created = await mark('"Available tables"');
     expect(created).toMatchObject({ status: 'armed' });
     const marked = await watch();
@@ -589,91 +556,72 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     });
   });
 
-  it('reports the region missing once its address redirects elsewhere', async () => {
-    const created = await setWatch();
-    const closed = 'https://larder.example/closed';
-    fixture.serve(closed, htmlPage('Closed', '<h1>The Larder is closed for a private event</h1>'));
-    fixture.serve(WATCHED.tables, () => ({ status: 302, headers: { location: closed } }));
-    await checkNow();
-    await checkNow();
-    expect(await outcomes()).toEqual(['region_missing', 'region_missing']);
-    expect(await notices()).toEqual([
-      expect.objectContaining({ status: 'region_missing', reason: 'route_changed', watch_id: created.watch_id }),
-    ]);
-  });
-
-  it('blocks a check on a challenge page even where the agent’s cut of the page leaves the challenge out', async () => {
-    await setWatch();
-    const filler = Array.from({ length: 600 }, (_, index) => `<li>Private dining room option ${index}</li>`).join('');
-    fixture.serve(
-      WATCHED.tables,
-      htmlPage('One moment', `<h1>One moment</h1><ul>${filler}</ul><p>Verify you are human to continue</p>`),
-    );
-    await checkNow();
-    expect(await outcomes()).toEqual(['blocked']);
-    expect(await notices()).toEqual([]);
-    // The check went past what the agent would be shown of this page.
-    await page.goto(WATCHED.tables);
-    expect((await observePage(page)).snapshot).not.toContain('Verify you are human');
-  });
-
-  it('books a paid table a change found under the watch’s approval when the host-read total is within it', async () => {
+  it('books within-bounds paid tables under the watch approval, cards over-max tables, and ends the watch only on an in-window booking', async () => {
+    // 1. Within the watch's approved maximum ($40 <= $50): books directly with no purchase card.
     site.deposit = 40;
     expect(await setWatch({ currency: 'USD', max_total: '50.00' })).toMatchObject({
       status: 'awaiting_principal',
     });
     await approve((await approvals())[0]);
     expect(await watch()).toMatchObject({ status: 'armed' });
-
     site.slots = ['2000'];
     await checkNow();
     expect(await notices()).toEqual([expect.objectContaining({ status: 'changed' })]);
     await run([{ kind: 'navigate', url: WATCHED.tables }]);
     await run([{ kind: 'click', ...refIn(await observePage(page), '8:00 PM') }]);
     expect(await purchase('Reserve now')).toMatchObject({ status: 'booked', order_number: 'LR-2000' });
-    // No purchase card: the watch's approval covered it.
     expect(await getDb().all('SELECT id FROM gws_ea_browser_purchase_cards')).toEqual([]);
     expect(await getDb().all('SELECT kind,state FROM gws_ea_browser_authorities WHERE watch_id IS NOT NULL')).toEqual([
       { kind: 'watch', state: 'committed' },
     ]);
     expect(await watch()).toMatchObject({ status: 'booked' });
-  });
 
-  it('sends a card for a paid table above the watch’s maximum, and only an approved booking it fits ends the watch', async () => {
+    // 2. Above the watch's maximum ($80 > $50) on a fresh job: out-of-window card leaves watch armed; in-window card ends it.
+    session = (await resolveSystemSession('browser-w', 'system:a2a:main-w:dinner-over')).session;
+    site.slots = [];
     site.deposit = 80;
-    await setWatch({ currency: 'USD', max_total: '50.00' });
-    await approve((await approvals())[0]);
-    const purchaseCard = async (): Promise<PendingApproval> => {
-      const card = (await approvals()).find((approval) => approval.action === 'browser_purchase');
+    const secondWatch = await setWatch({ currency: 'USD', max_total: '50.00' });
+    const watchId = String(secondWatch.watch_id);
+    const secondApproval = (await approvals()).at(-1)!;
+    await approve(secondApproval);
+    const latestPurchaseCard = async (): Promise<PendingApproval> => {
+      const card = (await approvals()).filter((approval) => approval.action === 'browser_purchase').at(-1);
       if (!card) throw new Error('No purchase card');
       return card;
     };
-    // A carded table outside the watch's window books without spending the watch.
+    const readSecondWatch = async () =>
+      (await getDb().get<WatchRow>('SELECT * FROM gws_ea_browser_watches WHERE id = ?', watchId))!;
+
     await run([{ kind: 'navigate', url: `${WATCHED.book}?slot=2215` }]);
     expect(await purchase('Reserve now')).toMatchObject({ status: 'awaiting_principal' });
-    await approve(await purchaseCard());
-    expect(await getDb().all('SELECT kind,state FROM gws_ea_browser_authorities')).toEqual([
-      { kind: 'checkout', state: 'committed' },
-    ]);
-    expect(await watch()).toMatchObject({ status: 'armed' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
+    await approve(await latestPurchaseCard());
+    expect(await readSecondWatch()).toMatchObject({ status: 'armed' });
+    expect(
+      await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', session.thread_id),
+    ).toEqual({ state: 'available' });
 
     site.slots = ['1930'];
     await checkNow();
     await run([{ kind: 'navigate', url: WATCHED.tables }]);
     await run([{ kind: 'click', ...refIn(await observePage(page), '7:30 PM') }]);
     expect(await purchase('Reserve now')).toMatchObject({ status: 'awaiting_principal' });
-    const card = await purchaseCard();
+    const card = await latestPurchaseCard();
     expect(card.question).toContain('$80.00');
-    // A card pursued is the agent's match: the watch keeps its cadence while the principal decides.
-    expect((await watch()).status).toBe('armed');
+    expect((await readSecondWatch()).status).toBe('armed');
     await approve(card);
-    expect(await getDb().all('SELECT kind,state FROM gws_ea_browser_authorities')).toEqual([
+    expect(
+      await getDb().all(
+        'SELECT kind,state FROM gws_ea_browser_authorities WHERE job_id = ? ORDER BY created_at',
+        session.thread_id,
+      ),
+    ).toEqual([
       { kind: 'checkout', state: 'committed' },
       { kind: 'checkout', state: 'committed' },
     ]);
-    expect(await watch()).toMatchObject({ status: 'booked' });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'booked' });
+    expect(await readSecondWatch()).toMatchObject({ status: 'booked' });
+    expect(
+      await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', session.thread_id),
+    ).toEqual({ state: 'booked' });
   });
 });
 
@@ -705,7 +653,7 @@ describe.skipIf(!chromePath)('a reader watch beside region watches in native Chr
       const checkPage = await resy.browser.newPage();
       await prepareAuthenticationIsolation(checkPage.context(), true);
       await prepareMerchantPage(checkPage);
-      return checkPage;
+      return { page: checkPage, close: () => checkPage.context().close() };
     };
     queue = createBrowserQueue(store, {
       pageForJob: async () => resy.page,

@@ -202,3 +202,20 @@ it('ends quiet hours on the next local clock when a flight arrives during the wa
     (typeof at === 'number' ? at : Date.parse(at)) < arrival ? 'UTC' : 'Asia/Tokyo';
   expect(watchQuietUntil(watchSitePolicy('resy.com'), Date.parse('2026-11-10T03:15:00Z'), clock)).toBe(arrival);
 });
+
+it('never repeats an interval or drops below the site floor', () => {
+  const now = Date.parse('2026-10-15T12:00:00Z');
+  let previous: number | null = null;
+  for (let i = 0; i < 20; i++) {
+    const { interval } = nextWatchCheck(policy, {
+      now,
+      arrival: now + 60_000,
+      releases: [],
+      previous,
+      random: () => 0,
+    });
+    expect(interval).toBeGreaterThanOrEqual(policy.floorMs);
+    expect(interval).not.toBe(previous);
+    previous = interval;
+  }
+});
