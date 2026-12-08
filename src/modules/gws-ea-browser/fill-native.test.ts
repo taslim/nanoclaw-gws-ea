@@ -61,7 +61,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
   let proxy: HttpServer;
   let server: HttpsServer;
   let connection: ChromeConnection;
-  let anchorPage: Page;
   let page: Page;
   let certificateSession: CDPSession;
   let logins: ReturnType<typeof testLoginStore>;
@@ -333,9 +332,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       paths,
     );
     await prepareAuthenticationIsolation(connection.context);
-    const appeared = connection.context.waitForEvent('page');
-    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    anchorPage = await appeared;
   }, 30_000);
 
   beforeEach(async () => {
@@ -366,7 +362,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     await closeDb();
   });
   afterAll(async () => {
-    if (anchorPage && !anchorPage.isClosed()) await anchorPage.close();
     await connection?.close();
     for (const socket of sockets) socket.destroy();
     server?.closeAllConnections();

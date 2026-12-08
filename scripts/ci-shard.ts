@@ -35,6 +35,10 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/index.lifecycle.test.ts',
   'src/modules/gws-ea-browser/reservation-execution.test.ts',
   'src/modules/gws-ea-browser/resy-signature.test.ts',
+  'src/modules/gws-ea-browser/signed-out.test.ts',
+  'src/modules/gws-ea-browser/files-native.test.ts',
+  'src/modules/gws-ea-browser/authentication-submit.test.ts',
+  'src/modules/gws-ea-browser/sign-in-mail.test.ts',
 ]);
 
 export interface ShardPlan {

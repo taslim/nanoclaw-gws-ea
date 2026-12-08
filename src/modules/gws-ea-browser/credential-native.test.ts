@@ -255,7 +255,6 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
   let proxy: HttpServer;
   let server: HttpsServer;
   let connection: ChromeConnection;
-  let anchorPage: Page;
   let page: Page;
   let certificateSession: CDPSession;
   let attempts: CredentialAttempts;
@@ -439,9 +438,6 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
       paths,
     );
     await prepareAuthenticationIsolation(connection.context);
-    const appeared = connection.context.waitForEvent('page');
-    await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
-    anchorPage = await appeared;
   }, 30_000);
 
   beforeEach(async () => {
@@ -493,7 +489,6 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
     await closeDb();
   });
   afterAll(async () => {
-    if (anchorPage && !anchorPage.isClosed()) await anchorPage.close();
     await connection?.close();
     for (const socket of sockets) socket.destroy();
     server?.closeAllConnections();
