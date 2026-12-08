@@ -1,17 +1,39 @@
-import { errors, type ElementHandle } from 'playwright-core';
+import { errors, type ElementHandle, type Page } from 'playwright-core';
+
+import { readPageControlFacts, withVerifiedLabelClick, type VerifiedLabelClickOutcome } from './control-facts.js';
+import { classifyControlFacts } from './control-policy.js';
+
+export type NativeClickActionabilityCause =
+  'target_covered' | 'target_hidden' | 'target_disabled' | 'target_detached' | 'actionability_timeout';
+
+/**
+ * Typed non-forced click actionability stop carrying a closed-enum cause derived strictly from structured DOM probes
+ * (never by parsing raw Playwright error strings). Extends `errors.TimeoutError` so existing timeout callers retain
+ * identical semantics.
+ */
+export class NativeClickActionabilityError extends errors.TimeoutError {
+  readonly reason = 'not_actionable' as const;
+  constructor(readonly cause: NativeClickActionabilityCause) {
+    super(cause);
+  }
+}
 
 export interface NativeClickOptions {
   readonly timeout: number;
   readonly noWaitAfter?: true;
   readonly signal?: AbortSignal;
+  /** When supplied, allows isolated-world verified `<label>` redirect for covered/hidden checkbox/radio inputs. */
+  readonly page?: Page;
 }
 
 type ClickProbeResult =
   | { readonly kind: 'center' }
   | { readonly kind: 'position'; readonly x: number; readonly y: number }
   | { readonly kind: 'interactive_child_only' }
-  | { readonly kind: 'covered' }
-  | { readonly kind: 'not_visible' };
+  | { readonly kind: 'covered'; readonly mayHaveLabel?: boolean }
+  | { readonly kind: 'not_visible'; readonly mayHaveLabel?: boolean }
+  | { readonly kind: 'disabled' }
+  | { readonly kind: 'detached' };
 
 interface DomRectLike {
   readonly left: number;
@@ -23,6 +45,7 @@ interface DomRectLike {
 }
 
 interface DomNodeLike {
+  readonly assignedSlot?: DomElementLike | null;
   readonly parentNode: DomNodeLike | null;
   readonly host?: DomNodeLike | null;
 }
@@ -54,6 +77,7 @@ interface DomElementLike extends DomNodeLike {
   } | null;
   getAttribute(name: string): string | null;
   hasAttribute(name: string): boolean;
+  matches?(selector: string): boolean;
   getBoundingClientRect(): DomRectLike;
   getClientRects(): ArrayLike<DomRectLike>;
   scrollIntoView?(options?: {
@@ -148,6 +172,24 @@ function isValidPosition(
   );
 }
 
+function probeToCause(
+  probe: ClickProbeResult | undefined,
+  fallback: NativeClickActionabilityCause,
+): NativeClickActionabilityCause {
+  switch (probe?.kind) {
+    case 'detached':
+      return 'target_detached';
+    case 'disabled':
+      return 'target_disabled';
+    case 'covered':
+      return 'target_covered';
+    case 'not_visible':
+      return 'target_hidden';
+    default:
+      return fallback;
+  }
+}
+
 /**
  * Probes `element` in its own frame for a visible, uncovered hit-point where real browser hit-testing
  * lands on `element` or a non-interactive descendant of `element`. Returns a padding-box relative hint
@@ -161,17 +203,34 @@ async function probeClickablePoint(
   const result = await element.evaluate(
     (node, args) => {
       const el = node as unknown as DomElementLike;
-      if (!el || !el.isConnected) return { kind: 'not_visible' } as const;
+      if (!el || !el.isConnected) return { kind: 'detached' } as const;
+      const inputType = (el.getAttribute('type') ?? '').toLowerCase();
+      const mayHaveLabel = el.tagName === 'INPUT' && (inputType === 'checkbox' || inputType === 'radio');
+      const isDisabled = (target: DomElementLike): boolean => {
+        if (typeof target.matches === 'function' && target.matches(':disabled')) return true;
+        if (target.hasAttribute('disabled')) return true;
+        let current: DomNodeLike | null = target;
+        while (current) {
+          const asEl = current as Partial<DomElementLike>;
+          if (typeof asEl.getAttribute === 'function') {
+            const aria = asEl.getAttribute('aria-disabled');
+            if (aria && aria.trim().toLowerCase() === 'true') return true;
+          }
+          current = current.assignedSlot ?? current.parentNode ?? current.host ?? null;
+        }
+        return false;
+      };
+      if (isDisabled(el)) return { kind: 'disabled' } as const;
       if (args.scrollAlignment && typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ ...args.scrollAlignment, behavior: 'instant' });
       }
       const doc = el.ownerDocument;
-      if (!doc || typeof doc.elementFromPoint !== 'function') return { kind: 'not_visible' } as const;
+      if (!doc || typeof doc.elementFromPoint !== 'function') return { kind: 'not_visible', mayHaveLabel } as const;
       const box = el.getBoundingClientRect();
-      if (!(box.width > 0 && box.height > 0)) return { kind: 'not_visible' } as const;
+      if (!(box.width > 0 && box.height > 0)) return { kind: 'not_visible', mayHaveLabel } as const;
       const vw = doc.documentElement?.clientWidth || doc.defaultView?.innerWidth || 0;
       const vh = doc.documentElement?.clientHeight || doc.defaultView?.innerHeight || 0;
-      if (!(vw > 0 && vh > 0)) return { kind: 'not_visible' } as const;
+      if (!(vw > 0 && vh > 0)) return { kind: 'not_visible', mayHaveLabel } as const;
 
       // Playwright adds parseInt(borderLeftWidth, 10) and parseInt(borderTopWidth, 10) to `position`.
       // Use those exact border offsets when converting viewport coordinates into `position`, and use
@@ -229,7 +288,7 @@ async function probeClickablePoint(
           if (typeof asEl.tagName === 'string' && isInteractiveChild(el, asEl as DomElementLike)) {
             sawInteractive = true;
           }
-          current = current.parentNode ?? current.host ?? null;
+          current = current.assignedSlot ?? current.parentNode ?? current.host ?? null;
         }
         return 'other';
       };
@@ -293,7 +352,9 @@ async function probeClickablePoint(
         }
       }
 
-      return sawInteractiveChild ? ({ kind: 'interactive_child_only' } as const) : ({ kind: 'covered' } as const);
+      return sawInteractiveChild
+        ? ({ kind: 'interactive_child_only' } as const)
+        : ({ kind: 'covered', mayHaveLabel } as const);
     },
     { boxPoints: BOX_SAMPLE_POINTS, rectPoints: CLIENT_RECT_SAMPLE_POINTS, scrollAlignment },
   );
@@ -311,25 +372,115 @@ async function probeClickablePoint(
  */
 export async function nativeClick(element: ElementHandle, options: NativeClickOptions): Promise<void> {
   if (typeof element.evaluate !== 'function' || typeof element.scrollIntoViewIfNeeded !== 'function') {
-    await element.click(clickOptions(options, options.timeout));
+    try {
+      await element.click(clickOptions(options, options.timeout));
+    } catch (error) {
+      if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
+        throw new NativeClickActionabilityError('actionability_timeout');
+      }
+      throw error;
+    }
     return;
   }
 
   const deadline = Date.now() + Math.max(1, options.timeout);
   const remaining = (): number => deadline - Date.now();
   let attempt = 0;
+  let triedLabelRedirect = false;
+  let lastCause: NativeClickActionabilityCause = 'actionability_timeout';
+
+  const probeDiagnosticWithBudget = async (budgetMs: number): Promise<ClickProbeResult | undefined> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        probeClickablePoint(element).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), budgetMs);
+          onAbort = () => resolve(undefined);
+          options.signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
+  const throwActionabilityTimeout = async (
+    error: unknown,
+    hintCause: NativeClickActionabilityCause,
+  ): Promise<never> => {
+    if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
+      const budget = Math.min(250, remaining());
+      const finalProbe = budget > 0 ? await probeDiagnosticWithBudget(budget) : undefined;
+      throw new NativeClickActionabilityError(probeToCause(finalProbe, hintCause));
+    }
+    throw error;
+  };
+
+  const runClick = async (
+    position: { readonly x: number; readonly y: number } | undefined,
+    timeout: number,
+    hintCause: NativeClickActionabilityCause,
+  ): Promise<void> => {
+    if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+    try {
+      await element.click(clickOptions(options, timeout, position));
+    } catch (error) {
+      await throwActionabilityTimeout(error, hintCause);
+    }
+  };
+
+  const tryVerifiedLabelClick = async (): Promise<VerifiedLabelClickOutcome> => {
+    if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) {
+      return { status: 'not_attempted' };
+    }
+    triedLabelRedirect = true;
+    const page = options.page;
+    return withVerifiedLabelClick(page, element, async (verified) => {
+      const inputFacts = await readPageControlFacts(page, element).catch(() => undefined);
+      if (!inputFacts || classifyControlFacts(inputFacts, 'click') !== 'ordinary') return false;
+      const labelFacts = await readPageControlFacts(page, verified.handle).catch(() => undefined);
+      if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
+      if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+      const leftForLabel = Math.min(remaining(), Math.max(500, Math.floor(options.timeout / 2)));
+      if (leftForLabel <= 0) return false;
+      try {
+        await verified.handle.click(clickOptions(options, leftForLabel, verified.position));
+        return true;
+      } catch (error) {
+        if (error instanceof errors.TimeoutError) {
+          if (options.signal?.aborted) throw error;
+          if (remaining() > 0) return false;
+          throw new NativeClickActionabilityError(lastCause);
+        }
+        throw error;
+      }
+    });
+  };
 
   for (;;) {
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     const left = remaining();
     if (left <= 0) {
-      await element.click(clickOptions(options, 1));
+      await runClick(undefined, 1, lastCause);
       return;
     }
 
     let scrollAlignment: (typeof RETRY_SCROLL_ALIGNMENTS)[number] | undefined;
     if (attempt === 0) {
-      await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+      if (options.page) {
+        await element.scrollIntoViewIfNeeded({ timeout: Math.min(250, Math.max(1, left)) }).catch((error: unknown) => {
+          if (!(error instanceof errors.TimeoutError)) throw error;
+        });
+      } else {
+        try {
+          await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+        } catch (error) {
+          await throwActionabilityTimeout(error, 'actionability_timeout');
+        }
+      }
     } else if (attempt <= RETRY_SCROLL_ALIGNMENTS.length) {
       scrollAlignment = RETRY_SCROLL_ALIGNMENTS[attempt - 1];
     }
@@ -340,34 +491,50 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       probe = await probeClickablePoint(element, scrollAlignment);
     } catch (_error) {
       if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
-      await element.click(clickOptions(options, Math.max(1, remaining())));
+      await runClick(undefined, Math.max(1, remaining()), 'actionability_timeout');
       return;
     }
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     const afterProbe = remaining();
 
     switch (probe.kind) {
+      case 'detached':
+        throw new NativeClickActionabilityError('target_detached');
+      case 'disabled':
+        await runClick(undefined, Math.max(1, afterProbe), 'target_disabled');
+        return;
       case 'center':
       case 'interactive_child_only':
-        await element.click(clickOptions(options, Math.max(1, afterProbe)));
+        await runClick(undefined, Math.max(1, afterProbe), 'actionability_timeout');
         return;
       case 'position':
-        if (isValidPosition(probe)) {
-          await element.click(clickOptions(options, Math.max(1, afterProbe), probe));
-          return;
-        }
-        await element.click(clickOptions(options, Math.max(1, afterProbe)));
+        await runClick(isValidPosition(probe) ? probe : undefined, Math.max(1, afterProbe), 'actionability_timeout');
         return;
       case 'covered':
       case 'not_visible':
+        lastCause = probeToCause(probe, 'actionability_timeout');
+        if (
+          probe.mayHaveLabel !== false &&
+          (probe.kind === 'not_visible' || attempt >= RETRY_SCROLL_ALIGNMENTS.length)
+        ) {
+          const labelOutcome = await tryVerifiedLabelClick();
+          if (labelOutcome.status === 'clicked') {
+            if (labelOutcome.guard === 'allowed') return;
+            if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+            throw new NativeClickActionabilityError(
+              labelOutcome.guard === 'blocked' ? lastCause : 'actionability_timeout',
+            );
+          }
+        }
+        if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
         attempt++;
-        if (afterProbe <= 0) {
-          await element.click(clickOptions(options, 1));
+        if (remaining() <= 0) {
+          await runClick(undefined, 1, lastCause);
           return;
         }
         // Try alternative scroll alignments immediately before polling for transient covers.
         if (attempt > RETRY_SCROLL_ALIGNMENTS.length) {
-          await sleepAbortable(Math.min(COVERED_POLL_MS, afterProbe), options.signal);
+          await sleepAbortable(Math.min(COVERED_POLL_MS, remaining()), options.signal);
         }
         break;
     }

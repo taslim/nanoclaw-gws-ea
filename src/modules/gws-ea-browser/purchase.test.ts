@@ -747,6 +747,28 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     expect(submitted).toBe(1);
     expect(new URLSearchParams(orderBodies[0]).get('round_up')).toBe(kept ? 'on' : null);
   });
+  it('re-reads reviewed checkout totals when declining an optional add-on changes the price', async () => {
+    total = '99.00';
+    reviewChoices =
+      '<label><input type="checkbox" id="protect" name="protect" checked> Protect this order with shipping insurance ($14.00)</label>' +
+      `<script>document.getElementById('protect').addEventListener('change', (e) => { if (!e.target.checked) document.querySelector('#subtotals-marketplace-table td:last-child').textContent = '$85.00'; });</script>`;
+    await page.reload();
+    await buy('reread-total');
+    const [approval] = await approvals();
+    expect(approval.question).toContain('$85.00');
+    expect(approval.question).not.toContain('$99.00');
+  });
+  it('lapses checkout with zero phantom add-ons when an unselected required add-on decline option is disabled', async () => {
+    reviewChoices =
+      '<fieldset><legend>Ticket Protection</legend>' +
+      '<label><input type="radio" name="prot" value="yes" required> Yes, protect my ticket purchase for $14</label>' +
+      '<label><input type="radio" name="prot" value="no" required disabled> No, do not protect my ticket purchase.</label>' +
+      '</fieldset>';
+    await page.reload();
+    await buy('unsettled-decline');
+    expect(await request('unsettled-decline')).toMatchObject({ status: 'checkout_lapsed', repeat_safe: true });
+    expect(await approvals()).toEqual([]);
+  });
   it('keeps another job off a checkout while its principal card holds the site', async () => {
     await buy();
     const original = session;
@@ -889,6 +911,24 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
       expect((await grant()).state).toBe('committed');
     },
   );
+  it('retires pending_commits when the final pre-press consent check lapses before store.begin()', async () => {
+    const consentModule = await import('./consent.js');
+    const realPass = consentModule.runConsentPass;
+    let passCalls = 0;
+    vi.spyOn(consentModule, 'runConsentPass').mockImplementation(async (targetPage, control, options) => {
+      passCalls++;
+      if (passCalls === 3) return { status: 'unsettled', cause: 'actionability_timeout' };
+      return realPass(targetPage, control, options);
+    });
+    await buy('pre-press-lapse');
+    const [approval] = await approvals();
+    await click(approval);
+    await queue.idle();
+    expect(submitted).toBe(0);
+    expect(passCalls).toBe(3);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_pending_commits')).toEqual([]);
+    expect((await grant()).state).toBe('live');
+  });
   it('cancels an open card atomically and expires unanswered cards through the native lifecycle', async () => {
     await buy();
     const [row] = await approvals();

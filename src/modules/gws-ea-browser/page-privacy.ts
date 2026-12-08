@@ -84,6 +84,7 @@ export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
 }
 
 const documentSessions = new WeakMap<Page, Promise<CDPSession>>();
+const documentSessionCloseHooks = new WeakSet<Page>();
 interface DocumentTree {
   frame: { loaderId: string };
   childFrames?: DocumentTree[];
@@ -91,15 +92,44 @@ interface DocumentTree {
 async function documentTree(page: Page): Promise<DocumentTree> {
   let attached = documentSessions.get(page);
   if (!attached) {
-    attached = page.context().newCDPSession(page);
-    documentSessions.set(page, attached);
-    page.once('close', () => {
-      documentSessions.delete(page);
-      void attached?.then((session) => session.detach()).catch(() => undefined);
-    });
+    const created = page
+      .context()
+      .newCDPSession(page)
+      .then(
+        (session) => {
+          if (typeof session.once === 'function') {
+            session.once('close', () => {
+              if (documentSessions.get(page) === created) documentSessions.delete(page);
+            });
+          }
+          return session;
+        },
+        (error: unknown) => {
+          if (documentSessions.get(page) === created) documentSessions.delete(page);
+          throw error;
+        },
+      );
+    attached = created;
+    documentSessions.set(page, created);
+    if (!documentSessionCloseHooks.has(page)) {
+      documentSessionCloseHooks.add(page);
+      page.once('close', () => {
+        const active = documentSessions.get(page);
+        documentSessions.delete(page);
+        void active?.then((session) => session.detach?.()).catch(() => undefined);
+      });
+    }
   }
-  const session = await attached;
-  return (await session.send('Page.getFrameTree')).frameTree;
+  try {
+    const session = await attached;
+    return (await session.send('Page.getFrameTree')).frameTree;
+  } catch (error) {
+    if (documentSessions.get(page) === attached) {
+      documentSessions.delete(page);
+      void attached.then((session) => session.detach?.()).catch(() => undefined);
+    }
+    throw error;
+  }
 }
 
 /**

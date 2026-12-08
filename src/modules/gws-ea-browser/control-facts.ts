@@ -14,7 +14,7 @@ import {
   NUMERIC_INPUT_MODE,
   ONE_TIME_CODE_AUTOCOMPLETE,
 } from './authentication-signatures.js';
-import { isolationSelector } from './authentication-submit.js';
+import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-submit.js';
 import {
   bounded,
   installReaders,
@@ -55,12 +55,21 @@ export interface ToggledChoice {
   readonly label: string;
   /** A radio option's question: its group's legend or label. */
   readonly group?: string;
+  /** Sibling radio option labels or select option labels. */
   readonly options?: readonly string[];
+  /** Labels of enabled, non-placeholder options on a `<select>`. */
+  readonly selectableOptions?: readonly string[];
+  /** Current checked state for checkboxes, switches and radios. */
+  readonly checked?: boolean;
+  /** True only when the choice sits inside a visible, non-transactional cookie-preference dialog. */
+  readonly cookiePreference?: boolean;
 }
 
 export interface ControlFacts {
   name: string;
   visibleLabel?: string;
+  /** True whenever the control belongs to an enclosing `<form>` (even if its action is an inert `javascript:` stub). */
+  inForm?: boolean;
   formMethod?: string;
   formAction?: string;
   inputName?: string;
@@ -93,11 +102,14 @@ export interface ControlFacts {
   chatFrame?: boolean;
   region?: ControlRegion;
   toggles?: ToggledChoice;
-  /**
-   * The control is a field for payment details (a card number, security code or expiry, by its own name, label or
+  /** The control is a field for payment details (a card number, security code or expiry, by its own name, label or
    * autocomplete), or any field inside a processor's payment frame. Nothing is ever typed or chosen there.
    */
   cardEntry?: boolean;
+  /** Isolated-world `aria-expanded === 'true'`. */
+  ariaExpanded?: boolean;
+  /** Isolated-world nonempty `aria-activedescendant`. */
+  ariaActiveDescendant?: boolean;
 }
 
 /**
@@ -151,7 +163,7 @@ export const PAGE_VOCABULARY = {
   numericMode: NUMERIC_INPUT_MODE,
   /** An express-pay button. Pay Later messaging is text, never a button, so it is no payment method. */
   expressPay:
-    /\b(?:apple|google|shop|amazon|samsung)\s?pay\b|\bg\s?pay\b|\bpaypal\b|\bvenmo\b|\bklarna\b|\bafterpay\b|\baffirm\b|\bpay\s+with\s+link\b/iu,
+    /\b(?:apple|google|shop|amazon|samsung)\s?pay\b|\bg\s?pay\b|\bpaypal\b|\bvenmo\b|\bklarna\b|\bafterpay\b|^\s*affirm\s*$|\b(?:pay|finance|financing|split|checkout|monthly\s+payments?)\s+(?:over\s+time\s+)?with\s+affirm\b|\baffirm\s+(?:pay|financing|checkout|monthly\s+payments?)\b|\bpay\s+with\s+link\b/iu,
   orderWords: /\b(?:orders?|purchase|payment|pay|charged?|booking|reservation|subscription|checkout)\b/iu,
   /** A control that commits a booking or an order, in whose form free text is a booking or order note. */
   commitName:
@@ -161,6 +173,17 @@ export const PAGE_VOCABULARY = {
   /** A lookup field: a formless one holds a query, never free text. */
   search:
     /search|query|(?:^|[^a-z])q(?:[^a-z]|$)|find|look.?up|keyword|zip|postal|post.?code|location|city|address|destination|where/iu,
+  /** Inert no-op javascript: URL stubs treated as scripted buttons rather than blocked addresses. */
+  inertJavascript: /^javascript:\s*(?:void\s*\(\s*0?\s*\)\s*;?|;|\s*)$/iu,
+  /** Prose/speaking field deny-list checked before structured single-line field exclusions. */
+  proseField:
+    /(?:^|[^a-z])(?:message|msg|comment|reply|note|notes|subject|review|feedback|inquir\w*|enquir\w*|question|post|bio|description|chat|compose|body)(?:[^a-z]|$)/iu,
+  /** Standard single-line identity, address, date, and contact autocomplete tokens. */
+  structuredAutocomplete:
+    /^(?:(?:section-\S+\s+)?(?:shipping|billing)\s+)?(?:name|honorific-(?:prefix|suffix)|given-name|additional-name|family-name|nickname|username|organization(?:-title)?|street-address|address-line[1-3]|address-level[1-4]|country(?:-name)?|postal-code|bday(?:-(?:day|month|year))?|sex|tel(?:-(?:country-code|national|area-code|local|extension))?|email)$/iu,
+  /** Structured single-line identity, travel, address, date, and loyalty field names. */
+  structuredField:
+    /(?:^|[^a-z])(?:first.?name|last.?name|middle.?name|given.?name|family.?name|full.?name|surname|fname|lname|passenger|traveler|traveller|guest.?name|dob|birth.?date|date.?of.?birth|gender|sex|title|salutation|prefix|suffix|nationality|citizenship|passport|known.?traveler|ktn|redress|frequent.?flyer|loyalty|member(?:ship)?.?(?:id|number|no)|phone|mobile|e-?mail|street|apt|suite|unit|city|town|state|province|region|country|zip|post(?:al)?.?code|depart(?:ure)?|return|check.?in|check.?out|origin|destination|airport|flight|date|time|promo|coupon|voucher|discount|referral)(?:[^a-z]|$)/iu,
   accountField:
     /(?:^|[^a-z])(?:e-?mail|phone|mobile|tel|password|passwd|card.?number|cardnumber|cvc|cvv)(?:[^a-z]|$)/iu,
   signOut: /^(?:sign|log)[\s-]?(?:out|off)\b|^logout$/iu,
@@ -249,6 +272,7 @@ const ACCOUNT_PATH =
  */
 export const CHOICE_SOURCE = String.raw`
   const choiceParent = (node) => (node.parentNode instanceof ShadowRoot ? node.parentNode.host : node.parentElement);
+  const choiceFlatParent = (node) => (node && node.assignedSlot) || choiceParent(node);
   const choiceSquash = (value) => (value || '').replace(/\s+/gu, ' ').trim();
   const choiceRole = (element) => (element.getAttribute('role') || '').trim().toLowerCase();
   const choiceChildren = (node) => [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children];
@@ -264,8 +288,22 @@ export const CHOICE_SOURCE = String.raw`
     return list;
   };
   const choiceWithin = (root, element) => {
-    for (let current = element; current; current = choiceParent(current)) if (current === root) return true;
+    for (let current = element; current; current = choiceFlatParent(current)) if (current === root) return true;
     return false;
+  };
+  // The node's path from documentElement down across shadow and light children.
+  const choicePathOf = (target) => {
+    const steps = [];
+    let node = target;
+    if (!node || !node.isConnected) return null;
+    for (; node !== document.documentElement; node = choiceParent(node)) {
+      const parent = choiceParent(node);
+      if (!parent) return null;
+      const step = choiceChildren(parent).indexOf(node);
+      if (step < 0) return null;
+      steps.unshift(step);
+    }
+    return steps;
   };
   // A checkbox, a switch, a radio option or a select; null for anything else.
   const choiceKind = (element) => {
@@ -416,30 +454,170 @@ export const CHOICE_SOURCE = String.raw`
     return { text: '', from: [] };
   };
   const choiceGroup = (choice) => choiceQuestion(choice).text;
-  // Where a choice's wording, its question and its description link to, as absolute addresses: whose terms a box
-  // accepts (consent.ts).
-  const choiceLinks = (choice) => {
-    const from = [...choiceWording(choice).from, ...choiceNamed(choice, 'aria-describedby'),
-      ...(choiceKind(choice) === 'radio' ? choiceQuestion(choice).from : [])];
+  const extractLinks = (from) => {
     const links = new Set();
     for (const element of from.flatMap((source) => [source, ...choiceDescendants(source)]))
       if ((element instanceof HTMLAnchorElement || element instanceof HTMLAreaElement) && element.hasAttribute('href'))
         links.add(element.href);
     return [...links];
   };
+  const choiceOwnLinks = (choice) => extractLinks([...choiceWording(choice).from, ...choiceNamed(choice, 'aria-describedby')]);
+  // Where a choice's wording, its question and its description link to, as absolute addresses: whose terms a box
+  // accepts (consent.ts).
+  const choiceLinks = (choice) =>
+    extractLinks([
+      ...choiceWording(choice).from,
+      ...choiceNamed(choice, 'aria-describedby'),
+      ...(choiceKind(choice) === 'radio' ? choiceQuestion(choice).from : []),
+    ]);
   // What a click on node would toggle, as the classifier reads it.
-  const toggledChoice = (node) => {
+  const toggledChoice = (node, cookiePreference) => {
     const choice = toggledBy(node);
     const kind = choice && choiceKind(choice);
     if (!kind) return null;
+    const radioMembers = kind === 'radio' ? choiceMembers(choice) : null;
+    const checked =
+      kind === 'select'
+        ? undefined
+        : choice instanceof HTMLInputElement
+          ? choice.checked
+          : choice.getAttribute('aria-checked') === 'true';
     return {
       kind,
       label: choiceLabel(choice),
-      ...(kind === 'radio' ? { group: choiceGroup(choice) } : {}),
-      ...(kind === 'select' ? { options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)) } : {}),
+      ...(kind === 'radio' ? { group: choiceGroup(choice), options: radioMembers.map(choiceLabel) } : {}),
+      ...(kind === 'select'
+        ? {
+            options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)),
+            selectableOptions: Array.from(choice.options)
+              .filter((option) => !option.matches(':disabled') && option.value.trim() !== '')
+              .map((option) => choiceSquash(option.label || option.text)),
+          }
+        : {}),
+      ...(checked !== undefined ? { checked } : {}),
+      ...(cookiePreference && cookiePreference(choice) ? { cookiePreference: true } : {}),
     };
   };
 `;
+
+/**
+ * Isolated-world predicate for a visible, non-transactional cookie-preference dialog. Shared by control-facts.ts
+ * and consent.ts so both classify cookie-preference toggles against the exact same safety boundary.
+ */
+export const COOKIE_PREFERENCE_DIALOG_SOURCE = String.raw`
+  const COOKIE_PREFERENCE_SELECTOR =
+    '#onetrust-banner-sdk, #onetrust-pc-sdk, #CybotCookiebotDialog, #didomi-notice, #didomi-popup, #usercentrics-root, #usercentrics-cmp-ui, #truste-consent-track, #qc-cmp2-ui';
+  const COOKIE_PREFERENCE_WORDS = /\bcookies?\b|\btrackers\b|\btracking\s+technolog(?:y|ies)\b/iu;
+  const COOKIE_PREFERENCE_TITLE =
+    /\b(?:cookie|privacy|consent)\s+(?:preferences?|settings?|choices?|options?|center|centre|notice|banner|policy)\b|\bmanage\s+(?:your\s+)?cookies?\b|\bstrictly\s+necessary\b/iu;
+  const COOKIE_PREFERENCE_NAME = /cookie|consent|gdpr|ccpa|privacy|\bcmp\b/iu;
+  const cookiePreferenceDialog = (node, safety) => {
+    for (let current = choiceParent(node); current; current = choiceParent(current)) {
+      if (!(current instanceof HTMLElement)) continue;
+      const isDocumentBody = current === document.body || current === document.documentElement;
+      const sourcepointBody = isDocumentBody && window.parent !== window && current.matches('body:has([class*="sp_choice_type_"])');
+      if (isDocumentBody && !sourcepointBody) continue;
+      const platform = sourcepointBody || current.matches(COOKIE_PREFERENCE_SELECTOR);
+      const isDialog =
+        current instanceof HTMLDialogElement
+          ? current.open
+          : /^(?:alert)?dialog$/u.test(choiceRole(current)) || current.getAttribute('aria-modal') === 'true';
+      if (!platform && !isDialog) continue;
+      if (!choiceShown(current)) continue;
+      if (!platform) {
+        const text = choiceText(current);
+        const named = COOKIE_PREFERENCE_NAME.test(
+          [current.id, current.getAttribute('class') || '', current.getAttribute('aria-label') || ''].join(' '),
+        );
+        if (!COOKIE_PREFERENCE_WORDS.test(text) || (!COOKIE_PREFERENCE_TITLE.test(text) && !named)) continue;
+      }
+      return safety(current);
+    }
+    return false;
+  };
+`;
+
+/**
+ * Shared isolated-world safety predicates for cookie-preference dialogs and transaction containers. Both
+ * control-facts.ts and consent.ts interpolate this after CHOICE_SOURCE and `re`, keeping their boundaries identical.
+ */
+export const COOKIE_PREFERENCE_SAFETY_SOURCE = String.raw`
+  const cookieDialogGuards = (() => {
+    const BUTTON = 'button,input[type="submit" i],input[type="button" i],input[type="image" i],[role="button" i]';
+    const isField = (element) =>
+      element instanceof HTMLInputElement || element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement;
+    const describe = (element) =>
+      [element.name, element.id, element.getAttribute('autocomplete'), element.getAttribute('aria-label'), element.getAttribute('placeholder')]
+        .filter(Boolean)
+        .join(' ');
+    const labelsOf = (element) => (element.labels ? Array.from(element.labels, (label) => label.textContent).join(' ') : '');
+    const textEntry = (element) =>
+      (element instanceof HTMLInputElement && !re.noTextEntry.test(element.type)) ||
+      element instanceof HTMLSelectElement ||
+      element instanceof HTMLTextAreaElement;
+    const cardField = (element) =>
+      element instanceof HTMLInputElement &&
+      element.type !== 'hidden' &&
+      choiceShown(element) &&
+      re.cardField.test([element.name, element.id, element.getAttribute('autocomplete')].join(' '));
+    const cardEntryField = (element) => {
+      const said = [describe(element), labelsOf(element)].join(' ');
+      return textEntry(element) && re.cardEntry.test(said) && !re.giftCard.test(said);
+    };
+    const credentialField = (element) =>
+      element instanceof HTMLInputElement && re.credentialAutocomplete.test(element.getAttribute('autocomplete') || '');
+    const maskedField = (element) => element instanceof HTMLInputElement && element.type === 'password';
+    const accountField = (element) =>
+      element instanceof HTMLInputElement &&
+      !re.noTextEntry.test(element.type) &&
+      !element.disabled &&
+      !element.readOnly &&
+      choiceShown(element) &&
+      (/^(?:email|tel|password)$/u.test(element.type) || re.accountField.test(describe(element)));
+    const bookingField = (element) =>
+      isField(element) && element.type !== 'hidden' && re.bookingField.test([describe(element), labelsOf(element)].join(' '));
+    const buttonName = (element) => {
+      const value = element instanceof HTMLInputElement && /^(?:submit|button|reset)$/u.test(element.type) ? element.value : '';
+      return choiceSquash(
+        element.getAttribute('aria-label') ||
+          choiceReferenced(element) ||
+          element.getAttribute('title') ||
+          choiceText(element) ||
+          value ||
+          element.getAttribute('alt') ||
+          '',
+      );
+    };
+    const isTransaction = (rootEl) => {
+      const all = choiceDescendants(rootEl);
+      const words = choiceText(rootEl);
+      const due = (re.total.test(words) || re.charge.test(words)) && re.amount.test(words);
+      const payment =
+        re.savedCard.test(words) ||
+        all.some(cardField) ||
+        all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.expressPay.test(buttonName(el)));
+      return due && payment;
+    };
+    const isSafeCookieDialog = (dialogEl) => {
+      const all = choiceDescendants(dialogEl);
+      if (all.some((el) => el instanceof HTMLIFrameElement && choiceShown(el))) return false;
+      if (isTransaction(dialogEl)) return false;
+      if (all.some(bookingField)) return false;
+      if (all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.commitName.test(buttonName(el)))) return false;
+      if (all.some(accountField)) return false;
+      if (all.some((el) => cardEntryField(el) || credentialField(el) || maskedField(el))) return false;
+      return true;
+    };
+    return { isTransaction, isSafeCookieDialog };
+  })();
+`;
+
+/** Finds the DOM node at a shadow/light child-index path read in an isolated world; the world confirms identity. */
+export const WALK_NODE_SOURCE = `(steps) => {
+  let node = document.documentElement;
+  for (const step of steps) node = node && [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children][step];
+  return node || null;
+}`;
 
 const WORLD = 'gws-ea-control-facts';
 const LIBRARY = '__gwsEaControlFacts';
@@ -452,8 +630,11 @@ const READ_TIMEOUT_MS = 5_000;
  */
 const librarySource = String.raw`(sources) => {
   ${CHOICE_SOURCE}
+  ${COOKIE_PREFERENCE_DIALOG_SOURCE}
+  ${EXACT_NODE_HANDOFF_SOURCE}
   const re = {};
   for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
+  ${COOKIE_PREFERENCE_SAFETY_SOURCE}
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
   // Native getters avoid HTMLFormElement's named-control property clobbering.
   const formProperty = (form, name) => getter(HTMLFormElement, name).call(form);
@@ -467,7 +648,8 @@ const librarySource = String.raw`(sources) => {
   };
   const formOf = (node) => {
     const type = associated.find((candidate) => node instanceof candidate);
-    return type ? getter(type, 'form').call(node) : ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
+    if (type) return getter(type, 'form').call(node);
+    return ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
   };
   const shown = new Map();
   const visible = (element) => {
@@ -670,10 +852,17 @@ const librarySource = String.raw`(sources) => {
   // A verification code the site sent is no message: a field marked for one, or a numeric field holding digits.
   const codeField = (element) => element.autocomplete === 'one-time-code' ||
     (element.inputMode === 'numeric' && /^\d{1,10}$/u.test(element.value.trim()));
-  // Free text: a textarea, a contenteditable element, or a formless non-search text input.
+  // A structured single-line identity, travel, address, date, or loyalty input; prose/speaking names fail closed first.
+  const structuredTextField = (element) => {
+    const desc = [describe(element), labelsOf(element)].filter(Boolean).join(' ');
+    if (re.proseField.test(desc)) return false;
+    const autocomplete = (element.getAttribute('autocomplete') || '').trim();
+    return (autocomplete !== '' && re.structuredAutocomplete.test(autocomplete)) || re.structuredField.test(desc);
+  };
+  // Free text: a textarea, a contenteditable element, or a formless unstructured non-search text input.
   const freeTextField = (element) => element instanceof HTMLTextAreaElement || editableRoot(element) ||
     (element instanceof HTMLInputElement && element.type === 'text' && !formOf(element) && !searchLike(element) &&
-      !codeField(element));
+      !codeField(element) && !structuredTextField(element));
   const holdsText = (element) => visible(element) && !element.disabled && !element.readOnly &&
     squash(element instanceof HTMLElement && element.isContentEditable ? element.innerText : element.value) !== '';
   const accountField = (element) => element instanceof HTMLInputElement &&
@@ -713,6 +902,11 @@ const librarySource = String.raw`(sources) => {
       : [region, ...elements(region, (element) => element instanceof HTMLFormElement)];
     const transaction = around.some((facts) => facts.transaction);
     const rawHref = node instanceof HTMLAnchorElement || node instanceof HTMLAreaElement ? node.getAttribute('href') : null;
+    const trimmedHref = rawHref === null ? null : rawHref.trim();
+    const inertHref = trimmedHref !== null && (trimmedHref.startsWith('#') || re.inertJavascript.test(trimmedHref));
+    const rawFormAction = form ? (own('formaction') ? node.formAction : formProperty(form, 'action')) : undefined;
+    const formAction =
+      rawFormAction !== undefined && !re.inertJavascript.test(rawFormAction.trim()) ? rawFormAction : undefined;
     return {
       name: nameOf(node),
       visibleLabel: textOf(node),
@@ -723,14 +917,17 @@ const librarySource = String.raw`(sources) => {
       oneTimeCode: oneTimeCodeField(node),
       inputMode: node instanceof HTMLInputElement ? node.inputMode : '',
       maxLength: node instanceof HTMLInputElement ? node.maxLength : -1,
+      inForm: Boolean(form),
       formMethod: form ? (own('formmethod') ? node.formMethod : formProperty(form, 'method')) : undefined,
-      formAction: form ? (own('formaction') ? node.formAction : formProperty(form, 'action')) : undefined,
+      formAction,
       role: node.getAttribute('role') || '',
       tag: node.tagName.toLowerCase(),
       type: submitter || node instanceof HTMLSelectElement || node instanceof HTMLTextAreaElement ? node.type : node.getAttribute('type') || '',
-      href: rawHref === null ? null : node.href,
-      scripted: (rawHref !== null && rawHref.trim().startsWith('#')) || node.hasAttribute('onclick'),
-      toggles: toggledChoice(node),
+      href: rawHref === null || inertHref ? null : node.href,
+      scripted: inertHref || node.hasAttribute('onclick'),
+      ariaExpanded: node.getAttribute('aria-expanded') === 'true',
+      ariaActiveDescendant: Boolean((node.getAttribute('aria-activedescendant') || '').trim()),
+      toggles: toggledChoice(node, (choice) => cookiePreferenceDialog(choice, cookieDialogGuards.isSafeCookieDialog)),
       cardEntry: cardEntryField(node),
       region: {
         dialog: Boolean(dialog),
@@ -745,11 +942,12 @@ const librarySource = String.raw`(sources) => {
   };
   // The exact-node handoff: the host's selector dispatches one unguessable event on the chosen node.
   const slots = new Map();
+  const verifiedLabels = new Map();
   const arm = (eventName) => {
-    const slot = { count: 0, node: null, roots: [document] };
-    for (let index = 0; index < slot.roots.length; index++)
-      for (const element of slot.roots[index].querySelectorAll('*')) if (element.shadowRoot) slot.roots.push(element.shadowRoot);
+    const accept = exactNodeFilter();
+    const slot = { count: 0, node: null, roots: exactNodeRoots() };
     slot.listener = (event) => {
+      if (!accept(event)) return;
       slot.count++;
       slot.node = slot.count === 1 ? event.target : null;
     };
@@ -760,12 +958,106 @@ const librarySource = String.raw`(sources) => {
   const disarm = (eventName) => {
     const slot = slots.get(eventName);
     if (slot) for (const root of slot.roots) root.removeEventListener(eventName, slot.listener, true);
+    verifiedLabels.delete(eventName);
     return slots.delete(eventName);
   };
   const received = (eventName) => (slots.has(eventName) ? slots.get(eventName).count : 0);
   const read = (eventName) => {
     const slot = slots.get(eventName);
     return slot && slot.count === 1 && slot.node ? control(slot.node) : null;
+  };
+  // Verified associated <label> paths for an enabled checkbox/radio <input>, read solely with isolated-world prototypes.
+  const associatedLabelPaths = (eventName) => {
+    const slot = slots.get(eventName);
+    const el = slot && slot.count === 1 ? slot.node : null;
+    if (!(el instanceof HTMLInputElement) || !el.isConnected) return [];
+    if (el.type !== 'checkbox' && el.type !== 'radio') return [];
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return [];
+    const labelsGetter = getter(HTMLInputElement, 'labels');
+    const controlGetter = getter(HTMLLabelElement, 'control');
+    const rawLabels = labelsGetter ? Array.from(labelsGetter.call(el) || []) : [];
+    const valid = [];
+    for (const label of rawLabels) {
+      if (!(label instanceof HTMLLabelElement) || !label.isConnected) continue;
+      if (!controlGetter || controlGetter.call(label) !== el) continue;
+      if (!choiceShown(label)) continue;
+      if (choicePresses(label) || label.hasAttribute('onclick')) continue;
+      const rect = label.getBoundingClientRect();
+      if (!(rect.width >= 1 && rect.height >= 1)) continue;
+      let unsafeAncestor = false;
+      for (let current = choiceFlatParent(label); current; current = choiceFlatParent(current)) {
+        if (choicePresses(current) || current.hasAttribute('onclick') || choiceKind(current)) {
+          unsafeAncestor = true;
+          break;
+        }
+      }
+      if (unsafeAncestor) continue;
+      let unsafeDescendant = false;
+      for (const desc of choiceDescendants(label)) {
+        if (desc !== el && (choicePresses(desc) || choiceKind(desc) || desc.hasAttribute('onclick'))) {
+          unsafeDescendant = true;
+          break;
+        }
+      }
+      if (unsafeDescendant) continue;
+      const steps = choicePathOf(label);
+      if (steps) valid.push({ label, steps });
+    }
+    verifiedLabels.set(eventName, valid.map((entry) => entry.label));
+    return valid.map((entry) => entry.steps);
+  };
+  const confirmLabel = (labelEventName, inputEventName, index) => {
+    const slot = slots.get(labelEventName);
+    const list = verifiedLabels.get(inputEventName);
+    return Boolean(slot && slot.count === 1 && list && list[index] && slot.node === list[index]);
+  };
+  const hitElement = (x, y) => {
+    let element = document.elementFromPoint(x, y);
+    while (element && element.shadowRoot) {
+      const inner = element.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === element) break;
+      element = inner;
+    }
+    return element;
+  };
+  const labelPoint = (labelEventName, inputEventName, index) => {
+    const inputSlot = slots.get(inputEventName);
+    const labelSlot = slots.get(labelEventName);
+    const list = verifiedLabels.get(inputEventName);
+    const el = inputSlot && inputSlot.count === 1 ? inputSlot.node : null;
+    const label = labelSlot && labelSlot.count === 1 && list && list[index] && labelSlot.node === list[index] ? labelSlot.node : null;
+    if (!(el instanceof HTMLInputElement) || !(label instanceof HTMLLabelElement) || !label.isConnected) return null;
+    const rect = label.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    const style = getComputedStyle(label);
+    const pwBorderLeft = parseInt(style.borderLeftWidth || '', 10) || 0;
+    const pwBorderTop = parseInt(style.borderTopWidth || '', 10) || 0;
+    const borderLeft = parseFloat(style.borderLeftWidth || '') || 0;
+    const borderTop = parseFloat(style.borderTopWidth || '') || 0;
+    const borderRight = parseFloat(style.borderRightWidth || '') || 0;
+    const borderBottom = parseFloat(style.borderBottomWidth || '') || 0;
+    const padLeft = rect.left + borderLeft;
+    const padTop = rect.top + borderTop;
+    const padWidth = rect.width - borderLeft - borderRight;
+    const padHeight = rect.height - borderTop - borderBottom;
+    if (padWidth < 1 || padHeight < 1) return null;
+    for (const [fx, fy] of [[0.5, 0.5], [0.1, 0.5], [0.9, 0.5], [0.5, 0.2], [0.5, 0.8], [0.03, 0.5]]) {
+      const vx = padLeft + padWidth * fx;
+      const vy = padTop + padHeight * fy;
+      const landed = hitElement(vx, vy);
+      if (!landed || !choiceWithin(label, landed) || toggledBy(landed) !== el) continue;
+      let acts = false;
+      for (let current = landed; current && current !== label; current = choiceFlatParent(current)) {
+        if (current !== el && (choicePresses(current) || choiceKind(current) || current.hasAttribute('onclick'))) {
+          acts = true;
+          break;
+        }
+      }
+      const x = vx - rect.left - pwBorderLeft;
+      const y = vy - rect.top - pwBorderTop;
+      if (!acts && x > 0 && x < padWidth && y > 0 && y < padHeight) return { x, y };
+    }
+    return null;
   };
   // What a field holds as the page shows it: a select's chosen options, a typed field's value, an editable's words.
   const shownValue = (element) => {
@@ -813,7 +1105,116 @@ const librarySource = String.raw`(sources) => {
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
     };
   };
-  return { scan, arm, disarm, received, read, checkout, secretValue };
+  const submitGuards = (globalThis.__gwsEaSubmitGuards ||= new Map());
+  const suppressSubmit = (eventName) => {
+    const slot = slots.get(eventName);
+    if (!slot || slot.count !== 1 || !slot.node) return false;
+    const form = formOf(slot.node);
+    if (!form) return true;
+    const root = form.getRootNode();
+    const target = root instanceof ShadowRoot ? root : window;
+    const handler = (event) => {
+      if (event.target === form) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    target.addEventListener('submit', handler, true);
+    submitGuards.set(eventName, { target, handler });
+    return true;
+  };
+  const unsuppressSubmit = (eventName) => {
+    const entry = submitGuards.get(eventName);
+    if (entry) entry.target.removeEventListener('submit', entry.handler, true);
+    return submitGuards.delete(eventName);
+  };
+  const labelClickGuards = (globalThis.__gwsEaLabelClickGuards ||= new Map());
+  const armLabelClickGuard = (labelEventName, inputEventName, index) => {
+    const inputSlot = slots.get(inputEventName);
+    const labelSlot = slots.get(labelEventName);
+    const list = verifiedLabels.get(inputEventName);
+    const el = inputSlot && inputSlot.count === 1 ? inputSlot.node : null;
+    const label =
+      labelSlot && labelSlot.count === 1 && list && list[index] && labelSlot.node === list[index]
+        ? labelSlot.node
+        : null;
+    if (!(el instanceof HTMLInputElement) || !(label instanceof HTMLLabelElement) || !label.isConnected || !el.isConnected)
+      return false;
+    const controlGetter = getter(HTMLLabelElement, 'control');
+    if (!controlGetter || controlGetter.call(label) !== el) return false;
+    const root = label.getRootNode();
+    const target = root instanceof ShadowRoot ? root : window;
+    const entry = { target, blocked: false, handler: null };
+    const isLabelSafeNow = () => {
+      if (!label.isConnected || !el.isConnected) return false;
+      if (el.type !== 'checkbox' && el.type !== 'radio') return false;
+      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+      if (controlGetter.call(label) !== el) return false;
+      if (choicePresses(label) || label.hasAttribute('onclick')) return false;
+      for (let current = choiceFlatParent(label); current; current = choiceFlatParent(current)) {
+        if (choicePresses(current) || current.hasAttribute('onclick') || choiceKind(current)) return false;
+      }
+      for (const desc of choiceDescendants(label)) {
+        if (desc !== el && (choicePresses(desc) || choiceKind(desc) || desc.hasAttribute('onclick'))) return false;
+      }
+      return true;
+    };
+    const handler = (event) => {
+      const eventTarget = event.target instanceof Node ? event.target : null;
+      if (eventTarget === el) {
+        if (
+          !el.isConnected ||
+          (el.type !== 'checkbox' && el.type !== 'radio') ||
+          el.matches(':disabled') ||
+          el.getAttribute('aria-disabled') === 'true'
+        ) {
+          entry.blocked = true;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (eventTarget && choiceWithin(label, eventTarget)) {
+        const hit = eventTarget instanceof Element ? eventTarget : eventTarget.parentElement;
+        if (!isLabelSafeNow() || !hit || toggledBy(hit) !== el) {
+          entry.blocked = true;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      entry.blocked = true;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    entry.handler = handler;
+    target.addEventListener('click', handler, true);
+    labelClickGuards.set(labelEventName, entry);
+    return true;
+  };
+  const disarmLabelClickGuard = (labelEventName) => {
+    const entry = labelClickGuards.get(labelEventName);
+    if (!entry) return { blocked: true };
+    entry.target.removeEventListener('click', entry.handler, true);
+    labelClickGuards.delete(labelEventName);
+    return { blocked: entry.blocked };
+  };
+  return {
+    scan,
+    arm,
+    disarm,
+    received,
+    read,
+    checkout,
+    secretValue,
+    suppressSubmit,
+    unsuppressSubmit,
+    associatedLabelPaths,
+    confirmLabel,
+    labelPoint,
+    armLabelClickGuard,
+    disarmLabelClickGuard,
+  };
 }`;
 
 const vocabularySources: Readonly<Record<string, string>> = Object.fromEntries(
@@ -917,6 +1318,7 @@ interface PiercedNode {
 
 /** The page could not be read in an isolated world, so nothing about the control is known. */
 export class ControlFactsUnavailableError extends Error {
+  readonly cause = 'unreadable_control' as const;
   constructor() {
     super('The control could not be read in an isolated world');
   }
@@ -1079,11 +1481,18 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
   const group = text(choice.group);
   const options = Array.isArray(choice.options) ? choice.options.map(text) : undefined;
   if (options?.some((option) => option === undefined)) return undefined;
+  const selectableOptions = Array.isArray(choice.selectableOptions) ? choice.selectableOptions.map(text) : undefined;
+  if (selectableOptions?.some((option) => option === undefined)) return undefined;
+  const checked = typeof choice.checked === 'boolean' ? choice.checked : undefined;
+  const cookiePreference = typeof choice.cookiePreference === 'boolean' ? choice.cookiePreference : undefined;
   return {
     kind: choice.kind as ToggledChoice['kind'],
     label,
     ...(group !== undefined ? { group } : {}),
     ...(options ? { options: options.filter((option) => option !== undefined) } : {}),
+    ...(selectableOptions ? { selectableOptions: selectableOptions.filter((option) => option !== undefined) } : {}),
+    ...(checked !== undefined ? { checked } : {}),
+    ...(cookiePreference !== undefined ? { cookiePreference } : {}),
   };
 }
 
@@ -1117,6 +1526,7 @@ function parseControl(value: unknown): Omit<ControlFacts, 'transaction'> | undef
     maxLength: typeof facts.maxLength === 'number' ? facts.maxLength : -1,
     name,
     visibleLabel: text(facts.visibleLabel) ?? '',
+    ...(facts.inForm === true ? { inForm: true } : {}),
     ...(formMethod !== undefined ? { formMethod } : {}),
     ...(formAction !== undefined ? { formAction } : {}),
     role,
@@ -1124,6 +1534,8 @@ function parseControl(value: unknown): Omit<ControlFacts, 'transaction'> | undef
     type,
     href: text(facts.href) ?? null,
     scripted: flag(facts.scripted),
+    ...(facts.ariaExpanded === true ? { ariaExpanded: true } : {}),
+    ...(facts.ariaActiveDescendant === true ? { ariaActiveDescendant: true } : {}),
     ...(toggles ? { toggles } : {}),
     cardEntry: flag(facts.cardEntry),
     region: {
@@ -1207,6 +1619,64 @@ async function scanFrames(
   }
 }
 
+interface HandedIsolatedControl {
+  readonly session: CDPSession;
+  readonly hosted: ScannedFrame;
+  readonly eventName: string;
+  readonly selectorName: string;
+  call(
+    hosted: ScannedFrame,
+    expression: string,
+    timeoutMs?: number,
+  ): Promise<{
+    readonly exceptionDetails?: unknown;
+    readonly result: { readonly value?: unknown };
+  }>;
+}
+
+async function withHandedIsolatedElement<T>(
+  element: ElementHandle,
+  frame: Frame,
+  sessions: ReadonlyMap<Frame, CDPSession>,
+  frames: ReadonlyMap<string, ScannedFrame>,
+  selectorName: string,
+  run: (handed: HandedIsolatedControl) => Promise<T>,
+): Promise<T> {
+  let owner: Frame | null = frame;
+  while (owner && !sessions.has(owner)) owner = owner.parentFrame();
+  const session = owner ? sessions.get(owner) : undefined;
+  const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
+  if (!session || !candidates.length) throw new ControlFactsUnavailableError();
+  const eventName = `gws-ea-auth-${randomUUID()}`;
+  const call: HandedIsolatedControl['call'] = (hosted, expression, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
+    bounded(
+      session.send('Runtime.evaluate', {
+        contextId: hosted.context,
+        expression: `globalThis.${LIBRARY}.${expression}`,
+        returnByValue: true,
+      }),
+      timeoutMs,
+    );
+  try {
+    await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
+    const handed = await element.$(`${selectorName}=${eventName}`);
+    await handed?.dispose();
+    const counts = await Promise.all(
+      candidates.map(async (hosted) => {
+        const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
+        return answer.exceptionDetails ? undefined : answer.result.value;
+      }),
+    );
+    const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
+    if (held.length !== 1 || held[0].count !== 1) throw new ControlFactsUnavailableError();
+    return await run({ session, hosted: held[0].hosted, eventName, selectorName, call });
+  } finally {
+    await Promise.all(
+      candidates.map((hosted) => call(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
+    );
+  }
+}
+
 /**
  * Hands the exact element into the isolated world of the frame that holds it and reads it there. Every frame
  * its session hosts listens, so sibling frames with the same address are told apart by the node itself.
@@ -1219,44 +1689,16 @@ async function readHandedControl(
   selector: string,
   checkout: boolean,
 ): Promise<{ hosted: ScannedFrame; facts: Omit<ControlFacts, 'transaction'>; region?: CheckoutRegion }> {
-  let owner: Frame | null = frame;
-  while (owner && !sessions.has(owner)) owner = owner.parentFrame();
-  const session = owner ? sessions.get(owner) : undefined;
-  const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
-  if (!session || !candidates.length) throw new ControlFactsUnavailableError();
-  const eventName = `gws-ea-auth-${randomUUID()}`;
-  const call = (hosted: ScannedFrame, method: 'arm' | 'disarm' | 'received' | 'read' | 'checkout') =>
-    bounded(
-      session.send('Runtime.evaluate', {
-        contextId: hosted.context,
-        expression: `globalThis.${LIBRARY}.${method}(${JSON.stringify(eventName)})`,
-        returnByValue: true,
-      }),
-      method === 'read' || method === 'checkout' ? READ_TIMEOUT_MS : PROTOCOL_READ_TIMEOUT_MS,
-    );
-  try {
-    for (const hosted of candidates) await call(hosted, 'arm');
-    const handed = await element.$(`${selector}=${eventName}`);
-    await handed?.dispose();
-    const counts = await Promise.all(
-      candidates.map(async (hosted) => {
-        const answer = await call(hosted, 'received');
-        return answer.exceptionDetails ? undefined : answer.result.value;
-      }),
-    );
-    const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
-    if (held.length !== 1 || held[0].count !== 1) throw new ControlFactsUnavailableError();
-    const answer = await call(held[0].hosted, 'read');
+  return withHandedIsolatedElement(element, frame, sessions, frames, selector, async ({ hosted, eventName, call }) => {
+    const answer = await call(hosted, `read(${JSON.stringify(eventName)})`, READ_TIMEOUT_MS);
     const facts = answer.exceptionDetails ? undefined : parseControl(answer.result.value);
     if (!facts) throw new ControlFactsUnavailableError();
-    if (!checkout) return { hosted: held[0].hosted, facts };
-    const read = await call(held[0].hosted, 'checkout');
+    if (!checkout) return { hosted, facts };
+    const read = await call(hosted, `checkout(${JSON.stringify(eventName)})`, READ_TIMEOUT_MS);
     const region = read.exceptionDetails ? undefined : parseRegion(read.result.value);
     if (!region) throw new ControlFactsUnavailableError();
-    return { hosted: held[0].hosted, facts, region };
-  } finally {
-    await Promise.all(candidates.map((hosted) => call(hosted, 'disarm').catch(() => undefined)));
-  }
+    return { hosted, facts, region };
+  });
 }
 
 /**
@@ -1266,6 +1708,193 @@ async function readHandedControl(
  */
 export async function readPageControlFacts(page: Page, element: ElementHandle): Promise<ControlFacts> {
   return (await readIsolated(page, element, false)).facts;
+}
+
+/** Verified associated `<label>` target plus an isolated-world-verified padding-box click point. */
+export interface VerifiedLabelTarget {
+  readonly handle: ElementHandle;
+  readonly position: { readonly x: number; readonly y: number };
+}
+
+async function withOpenSessions<T>(
+  page: Page,
+  run: (sessions: Map<Frame, CDPSession>, frames: ReadonlyMap<string, ScannedFrame>) => Promise<T>,
+): Promise<T> {
+  const sessions = await openSessions(page);
+  try {
+    const frames = await hostedFrames(sessions.values());
+    return await run(sessions, frames);
+  } finally {
+    await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+  }
+}
+
+/** Outcome of a verified `<label>` click attempt, keeping dispatch distinct from guard status. */
+export type VerifiedLabelClickOutcome =
+  | { readonly status: 'not_attempted' }
+  | { readonly status: 'clicked'; readonly guard: 'allowed' | 'blocked' | 'unknown' };
+
+/**
+ * Resolves and confirms an associated `<label>` handle and isolated-world-verified safe click point for an enabled
+ * checkbox/radio `<input>`, installs an isolated-world capture-phase `click` guard binding dispatch atomically to
+ * that exact input (cancelling any click whose `label.control` mutated before or during dispatch), runs `run`, and
+ * cleans up the guard, label handle, and CDP sessions. Callback errors are always rethrown after cleanup; once `run`
+ * reports a dispatched click, guard-status read failures report `{ status: 'clicked', guard: 'unknown' }` so callers
+ * never dispatch a second click on the same control.
+ */
+export async function withVerifiedLabelClick(
+  page: Page,
+  element: ElementHandle,
+  run: (target: VerifiedLabelTarget) => Promise<boolean>,
+): Promise<VerifiedLabelClickOutcome> {
+  const selector = isolationSelector(page.context());
+  if (!selector) return { status: 'not_attempted' };
+  let frame: Frame | null;
+  let selectorName: string;
+  try {
+    frame = await element.ownerFrame();
+    if (!frame || frame.page() !== page) return { status: 'not_attempted' };
+    selectorName = await selector;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- isolated label verification fails closed without redirecting
+  } catch {
+    return { status: 'not_attempted' };
+  }
+  const activeFrame = frame;
+  const runOutcome: {
+    state: { readonly thrown: false } | { readonly thrown: true; readonly error: unknown };
+  } = { state: { thrown: false } };
+  let dispatched = false;
+  try {
+    return await withOpenSessions(page, (sessions, frames) =>
+      withHandedIsolatedElement(
+        element,
+        activeFrame,
+        sessions,
+        frames,
+        selectorName,
+        async ({ hosted, eventName: inputEvent, call }) => {
+          const pathAnswer = await call(hosted, `associatedLabelPaths(${JSON.stringify(inputEvent)})`);
+          const paths: unknown = pathAnswer.exceptionDetails ? undefined : pathAnswer.result.value;
+          if (!Array.isArray(paths) || !paths.length) return { status: 'not_attempted' };
+          for (let index = 0; index < paths.length; index++) {
+            const steps: unknown = paths[index];
+            if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
+            const found = await activeFrame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
+            const labelHandle = found.asElement();
+            if (!labelHandle) {
+              await found.dispose().catch(() => undefined);
+              continue;
+            }
+            const labelEvent = `gws-ea-auth-${randomUUID()}`;
+            let guardArmed = false;
+            try {
+              await call(hosted, `arm(${JSON.stringify(labelEvent)})`);
+              const labelHanded = await labelHandle.$(`${selectorName}=${labelEvent}`);
+              await labelHanded?.dispose();
+              const check = await call(
+                hosted,
+                `confirmLabel(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+              );
+              if (check.exceptionDetails || check.result.value !== true) continue;
+              await labelHandle.scrollIntoViewIfNeeded({ timeout: 250 }).catch(() => undefined);
+              const pointAnswer = await call(
+                hosted,
+                `labelPoint(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+              );
+              const rawPoint = pointAnswer.exceptionDetails ? undefined : record(pointAnswer.result.value);
+              const x = typeof rawPoint?.x === 'number' && Number.isFinite(rawPoint.x) ? rawPoint.x : undefined;
+              const y = typeof rawPoint?.y === 'number' && Number.isFinite(rawPoint.y) ? rawPoint.y : undefined;
+              if (x === undefined || y === undefined) continue;
+              const armed = await call(
+                hosted,
+                `armLabelClickGuard(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+              );
+              if (armed.exceptionDetails || armed.result.value !== true) continue;
+              guardArmed = true;
+              let clicked = false;
+              try {
+                clicked = await run({ handle: labelHandle, position: { x, y } });
+              } catch (error) {
+                runOutcome.state = { thrown: true, error };
+                throw error;
+              }
+              if (!clicked) {
+                return { status: 'not_attempted' };
+              }
+              dispatched = true;
+              const disarmed = await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`);
+              guardArmed = false;
+              const status = disarmed.exceptionDetails ? undefined : record(disarmed.result.value);
+              const guard: 'allowed' | 'blocked' | 'unknown' =
+                status?.blocked === false ? 'allowed' : status?.blocked === true ? 'blocked' : 'unknown';
+              return { status: 'clicked', guard };
+            } finally {
+              if (guardArmed) {
+                await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`).catch(() => undefined);
+              }
+              await call(hosted, `disarm(${JSON.stringify(labelEvent)})`).catch(() => undefined);
+              await labelHandle.dispose().catch(() => undefined);
+            }
+          }
+          return { status: 'not_attempted' };
+        },
+      ),
+    );
+  } catch {
+    if (runOutcome.state.thrown) throw runOutcome.state.error;
+    if (dispatched) return { status: 'clicked', guard: 'unknown' };
+    return { status: 'not_attempted' };
+  }
+}
+
+/**
+ * Installs a temporary isolated-world capture-phase `submit` listener on `form`'s root (`ShadowRoot` or `window`)
+ * while running `operation` (for example pressing Enter on an in-form picker control), preventing Chromium from
+ * implicitly submitting the form when page script omits `keydown.preventDefault()`. Fails closed with
+ * ControlFactsUnavailableError if the isolated world cannot attach to the control.
+ */
+export async function withSuppressedFormSubmit<T>(
+  page: Page,
+  element: ElementHandle,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const selector = isolationSelector(page.context());
+  const frame = await element.ownerFrame();
+  if (!selector || !frame || frame.page() !== page) throw new ControlFactsUnavailableError();
+  const selectorName = await selector;
+  return withOpenSessions(page, async (sessions, frames) => {
+    let targetSession: CDPSession | undefined;
+    let targetContext: number | undefined;
+    let suppressedEvent: string | undefined;
+    try {
+      await withHandedIsolatedElement(
+        element,
+        frame,
+        sessions,
+        frames,
+        selectorName,
+        async ({ session, hosted, eventName, call }) => {
+          const installed = await call(hosted, `suppressSubmit(${JSON.stringify(eventName)})`);
+          if (installed.exceptionDetails || installed.result.value !== true) throw new ControlFactsUnavailableError();
+          targetSession = session;
+          targetContext = hosted.context;
+          suppressedEvent = eventName;
+        },
+      );
+      return await operation();
+    } finally {
+      if (targetSession && targetContext !== undefined && suppressedEvent !== undefined) {
+        await bounded(
+          targetSession.send('Runtime.evaluate', {
+            contextId: targetContext,
+            expression: `globalThis.${LIBRARY}.unsuppressSubmit(${JSON.stringify(suppressedEvent)})`,
+            returnByValue: true,
+          }),
+          PROTOCOL_READ_TIMEOUT_MS,
+        ).catch(() => undefined);
+      }
+    }
+  });
 }
 
 /**

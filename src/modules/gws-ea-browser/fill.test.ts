@@ -142,10 +142,12 @@ function fixture(origin = 'https://www.shop.example') {
   } as unknown as BrowserExecutionContext;
   vi.spyOn(navigation, 'ensureBrowserNavigationGuard').mockResolvedValue({
     reason: () => undefined,
+    cause: () => undefined,
     clearReason: () => undefined,
     holdSubmissions: () => undefined,
     allowSubmissions: () => undefined,
     actionsSettled: async () => undefined,
+    runIsolated: async (operation) => operation(),
     runWithPolicy: async (_policy, operation) => operation(),
     duringAction: async (_budget, operation) => operation(),
   });
@@ -204,7 +206,12 @@ function fixture(origin = 'https://www.shop.example') {
     },
   );
   const nativeSubmit = vi.fn(async () => undefined);
-  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({ status: 'ready', agreements: [], addOns: [] });
+  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({
+    status: 'ready',
+    agreements: [],
+    addOns: [],
+    changed: false,
+  });
   vi.spyOn(nativeAuthentication, 'activateNativeCredentialControl').mockImplementation(
     async (_frame, _group, values, assertActive) => {
       await assertActive();

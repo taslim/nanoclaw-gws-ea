@@ -1,15 +1,17 @@
 import { expect, it, vi } from 'vitest';
-import type { Page } from 'playwright-core';
-import { readPageSecretValues } from './control-facts.js';
+import type { Frame, Page } from 'playwright-core';
+import { ControlFactsUnavailableError, readPageSecretValues } from './control-facts.js';
 import {
   BROWSER_SNAPSHOT_BUDGET,
   configureBrowserSiteInfo,
+  invalidateBrowserRefs,
   observePage,
   observePageChanges,
   pinBrowserRefs,
   snapshotBrowserStructure,
 } from './observe.js';
 import {
+  mainDocumentLoader,
   registerPageSecret,
   releasePageSecret,
   redactPageText,
@@ -262,7 +264,317 @@ it('reads a cut section within its ref, under the same budget, with refs the nex
   ).rejects.toMatchObject({ reason: 'stale_ref' });
   await expect(
     observePage(page, undefined, { within: { ref: 'e999', generation: within.generation } }),
-  ).rejects.toMatchObject({ reason: 'not_actionable' });
+  ).rejects.toMatchObject({ reason: 'stale_ref' });
+});
+
+it('resolves iframe refs nested inside unreffed accessibility containers', async () => {
+  const mainFrame = { url: () => 'https://example.com/' } as unknown as Frame;
+  const childFrame = { url: () => 'https://widget.example/' } as unknown as Frame;
+  const childEl = { ownerFrame: async () => childFrame, dispose: async () => undefined };
+  const iframeEl = { contentFrame: async () => childFrame, dispose: async () => undefined };
+  const page = {
+    url: () => 'https://example.com/',
+    on() {},
+    frames: () => [mainFrame, childFrame],
+    mainFrame: () => mainFrame,
+    locator: () => ({
+      ariaSnapshotJSON: async () => [
+        {
+          role: 'document',
+          children: [
+            {
+              role: 'main',
+              children: [
+                {
+                  role: 'generic',
+                  children: [
+                    {
+                      role: 'iframe',
+                      ref: 'e5',
+                      children: [{ role: 'button', name: 'Widget Go', ref: 'f2e17' }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }),
+    getByRef: (ref: string) => ({
+      elementHandle: async () => (ref === 'e5' ? iframeEl : ref === 'f2e17' ? childEl : null),
+    }),
+  } as unknown as Page;
+
+  const obs = await observePage(page);
+  const pinned = await pinBrowserRefs(page, [{ ref: 'f2e17', generation: obs.generation }]);
+  expect(pinned.get('f2e17')?.frame).toBe(childFrame);
+});
+
+it('retries snapshotBrowserStructure with fresh secret scans on transient frame races without poisoning state.generation', async () => {
+  const listeners = new Map<string, Array<(frame: Frame) => void>>();
+  const mainFrame = { url: () => 'https://example.com/' } as unknown as Frame;
+  const adFrame = { url: () => 'https://ads.example/' } as unknown as Frame;
+  const emitNav = (frame: Frame): void => {
+    for (const fn of listeners.get('framenavigated') ?? []) fn(frame);
+  };
+  let calls = 0;
+  const page = {
+    url: () => 'https://example.com/',
+    on(event: string, fn: (frame: Frame) => void) {
+      listeners.set(event, [...(listeners.get(event) ?? []), fn]);
+    },
+    frames: () => [mainFrame, adFrame],
+    mainFrame: () => mainFrame,
+    locator: () => ({
+      ariaSnapshotJSON: async () => {
+        calls++;
+        if (calls === 1) emitNav(adFrame);
+        return [{ role: 'button', name: 'Continue', ref: 'e1' }];
+      },
+    }),
+  } as unknown as Page;
+
+  const secretSpy = vi.mocked(readPageSecretValues);
+  secretSpy.mockClear();
+  const snap = await snapshotBrowserStructure(page);
+  expect(snap.generation).toBe(1);
+  expect(calls).toBe(2);
+  expect(secretSpy).toHaveBeenCalledTimes(2);
+
+  // Transient frame-disappear ControlFactsUnavailableError during secret scan retries and succeeds.
+  secretSpy.mockClear();
+  secretSpy.mockRejectedValueOnce(new ControlFactsUnavailableError());
+  const snap2 = await snapshotBrowserStructure(page);
+  expect(snap2.generation).toBe(2);
+  expect(secretSpy).toHaveBeenCalledTimes(2);
+
+  // Exhausting all 3 retries under continuous races throws stale_ref WITHOUT incrementing state.generation.
+  const racingPage = {
+    url: () => 'https://example.com/',
+    on(event: string, fn: (frame: Frame) => void) {
+      listeners.set(`race:${event}`, [...(listeners.get(`race:${event}`) ?? []), fn]);
+    },
+    frames: () => [mainFrame, adFrame],
+    mainFrame: () => mainFrame,
+    locator: () => ({
+      ariaSnapshotJSON: async () => {
+        for (const fn of listeners.get('race:framenavigated') ?? []) fn(adFrame);
+        return [{ role: 'button', name: 'Continue', ref: 'e1' }];
+      },
+    }),
+  } as unknown as Page;
+  await expect(snapshotBrowserStructure(racingPage)).rejects.toMatchObject({
+    reason: 'stale_ref',
+    cause: 'observation_raced',
+  });
+  // A subsequent clean snapshot starts at generation 1 (never poisoned by the failed retries).
+  let shouldRace = false;
+  (racingPage as unknown as { locator: () => { ariaSnapshotJSON: () => Promise<unknown> } }).locator = () => ({
+    ariaSnapshotJSON: async () => {
+      if (shouldRace) for (const fn of listeners.get('race:framenavigated') ?? []) fn(adFrame);
+      return [{ role: 'button', name: 'Continue', ref: 'e1' }];
+    },
+  });
+  shouldRace = false;
+  expect((await snapshotBrowserStructure(racingPage)).generation).toBe(1);
+});
+
+it('evicts rejected and closed CDP sessions from documentSessions without accumulating page close listeners', async () => {
+  let attempt = 0;
+  let pageCloseRegistrations = 0;
+  const closeListeners: Array<() => void> = [];
+  const page = {
+    once(event: string) {
+      if (event === 'close') pageCloseRegistrations++;
+    },
+    context: () => ({
+      newCDPSession: async () => {
+        attempt++;
+        if (attempt === 1) throw new Error('Target closed');
+        const id = `loader-${attempt}`;
+        return {
+          once: (event: string, fn: () => void) => {
+            if (event === 'close') closeListeners.push(fn);
+          },
+          detach: async () => undefined,
+          send: async () => ({ frameTree: { frame: { loaderId: id } } }),
+        };
+      },
+    }),
+  } as unknown as Page;
+
+  await expect(mainDocumentLoader(page)).rejects.toThrow('Target closed');
+  expect(await mainDocumentLoader(page)).toBe('loader-2');
+  // Emitting close evicts session 2 so the next call attaches session 3 without registering another page close listener.
+  closeListeners.forEach((fn) => fn());
+  expect(await mainDocumentLoader(page)).toBe('loader-3');
+  expect(pageCloseRegistrations).toBe(1);
+});
+
+it('rejects scoped within observations when the document or frame changes between pre-check and snapshot commit, and stops retries when aborted during backoff', async () => {
+  const navListeners: Array<(frame: Frame) => void> = [];
+  const mainFrame = { url: () => 'https://example.com/' } as unknown as Frame;
+  const childFrame = { url: () => 'https://child.example/' } as unknown as Frame;
+  const emitNav = (frame: Frame): void => navListeners.forEach((fn) => fn(frame));
+  let loaderId = 'doc-1';
+  let navOnNextSnapshot: 'none' | 'main' | 'child' = 'none';
+  const iframeEl = { contentFrame: async () => childFrame, dispose: async () => undefined };
+  const page = {
+    url: () => 'https://example.com/',
+    on(event: string, fn: (frame: Frame) => void) {
+      if (event === 'framenavigated') navListeners.push(fn);
+    },
+    once() {},
+    frames: () => [mainFrame, childFrame],
+    mainFrame: () => mainFrame,
+    context: () => ({
+      newCDPSession: async () => ({
+        once() {},
+        detach: async () => undefined,
+        send: async () => ({ frameTree: { frame: { loaderId } } }),
+      }),
+    }),
+    locator: () => ({
+      ariaSnapshotJSON: async () => {
+        if (navOnNextSnapshot === 'main') {
+          navOnNextSnapshot = 'none';
+          loaderId = 'doc-2';
+          emitNav(mainFrame);
+        } else if (navOnNextSnapshot === 'child') {
+          navOnNextSnapshot = 'none';
+          emitNav(childFrame);
+        }
+        return [
+          { role: 'region', name: 'Panel', ref: 'e1' },
+          { role: 'iframe', ref: 'e5', children: [{ role: 'region', name: 'Frame Panel', ref: 'f1e2' }] },
+        ];
+      },
+    }),
+    getByRef: (ref: string) => ({
+      elementHandle: async () => (ref === 'e5' ? iframeEl : null),
+    }),
+  } as unknown as Page;
+
+  // Main document changes during within snapshot -> rejected with document_changed even though e1 exists in new tree.
+  const first = await observePage(page);
+  navOnNextSnapshot = 'main';
+  await expect(
+    observePage(page, undefined, { within: { ref: 'e1', generation: first.generation }, continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
+
+  // Child iframe changes during within snapshot -> rejected with frame_changed even though f1e2 exists in new tree.
+  const second = await observePage(page);
+  navOnNextSnapshot = 'child';
+  await expect(
+    observePage(page, undefined, { within: { ref: 'f1e2', generation: second.generation }, continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'frame_changed' });
+
+  // Aborting signal during retry backoff stops immediately before running a second secret scan.
+  const secretSpy = vi.mocked(readPageSecretValues);
+  secretSpy.mockClear();
+  const controller = new AbortController();
+  secretSpy.mockImplementationOnce(async () => {
+    setTimeout(() => controller.abort(), 15);
+    throw new ControlFactsUnavailableError();
+  });
+  await expect(
+    snapshotBrowserStructure(page, { signal: controller.signal, remaining: () => 500 }),
+  ).rejects.toBeInstanceOf(ControlFactsUnavailableError);
+  expect(secretSpy).toHaveBeenCalledTimes(1);
+});
+
+it('supports document-scoped continuity for browser within/pins while rejecting navigated child iframes and invalidated refs', async () => {
+  const navListeners: Array<(frame: Frame) => void> = [];
+  const mainFrame = { url: () => 'https://example.com/' } as unknown as Frame;
+  const childFrame = { url: () => 'https://child.example/' } as unknown as Frame;
+  const emitNav = (frame: Frame): void => navListeners.forEach((fn) => fn(frame));
+  let loaderId: string | undefined = 'doc-1';
+  let tree: unknown = [
+    { role: 'button', name: 'Keep', ref: 'e1' },
+    { role: 'iframe', ref: 'e5', children: [{ role: 'button', name: 'Child', ref: 'f1e2' }] },
+  ];
+  const el = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+  const childEl = { ownerFrame: async () => childFrame, dispose: async () => undefined };
+  const iframeEl = { contentFrame: async () => childFrame, dispose: async () => undefined };
+  const page = {
+    url: () => 'https://example.com/',
+    on(event: string, fn: (frame: Frame) => void) {
+      if (event === 'framenavigated') navListeners.push(fn);
+    },
+    once() {},
+    frames: () => [mainFrame, childFrame],
+    mainFrame: () => mainFrame,
+    context: () => ({
+      newCDPSession: async () => ({
+        once() {},
+        detach: async () => undefined,
+        send: async () => ({ frameTree: { frame: { loaderId: loaderId ?? '' } } }),
+      }),
+    }),
+    locator: () => ({ ariaSnapshotJSON: async () => tree }),
+    getByRef: (ref: string) => ({
+      elementHandle: async () => (ref === 'e5' ? iframeEl : ref === 'f1e2' ? childEl : ref === 'e1' ? el : null),
+    }),
+  } as unknown as Page;
+
+  const g1 = await observePage(page);
+  const g2 = await observePage(page); // same document (e.g., after scroll)
+  expect(g2.generation).toBe(g1.generation + 1);
+
+  // Strict default rejects g1; document continuity accepts g1 for unchanged main and un-navigated child iframe refs.
+  await expect(pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }])).rejects.toMatchObject({
+    reason: 'stale_ref',
+    cause: 'generation_mismatch',
+  });
+  const docPinned = await pinBrowserRefs(
+    page,
+    [
+      { ref: 'e1', generation: g1.generation },
+      { ref: 'f1e2', generation: g1.generation },
+    ],
+    { continuity: 'document' },
+  );
+  expect(docPinned.get('e1')?.element).toBe(el);
+  expect(docPinned.get('f1e2')?.frame).toBe(childFrame);
+
+  // Child iframe f1 navigates (reusing f1e2 after lastRef reset) and scroll bumps generation to g3:
+  // { ref: 'f1e2', generation: g1 } MUST be rejected while main-frame e1 stays valid!
+  emitNav(childFrame);
+  const g3 = await observePage(page);
+  expect(g3.generation).toBe(g2.generation + 1);
+  await expect(
+    pinBrowserRefs(page, [{ ref: 'f1e2', generation: g1.generation }], { continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'frame_changed' });
+  expect(
+    (await pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }], { continuity: 'document' })).get('e1'),
+  ).toBeDefined();
+
+  // Removing e1 from the tree rejects g1 ref under document continuity.
+  tree = [{ role: 'button', name: 'New', ref: 'e9' }];
+  await observePage(page);
+  await expect(
+    pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }], { continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'ref_not_found' });
+
+  // Main navigation when mainDocument is undefined fails closed on earlier refs.
+  tree = [{ role: 'button', name: 'Keep', ref: 'e1' }];
+  loaderId = undefined;
+  const g5 = await observePage(page);
+  emitNav(mainFrame);
+  await observePage(page);
+  await expect(
+    pinBrowserRefs(page, [{ ref: 'e1', generation: g5.generation }], { continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
+
+  // invalidateBrowserRefs raises minValidGeneration so pre-invalidation refs fail closed even after re-observe.
+  loaderId = 'doc-2';
+  const g7 = await observePage(page);
+  invalidateBrowserRefs(page);
+  await observePage(page);
+  await expect(
+    pinBrowserRefs(page, [{ ref: 'e1', generation: g7.generation }], { continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
 });
 
 it('answers a later look with the changes alone when they are small, and with the snapshot otherwise', async () => {

@@ -3,6 +3,7 @@ import {
   classifyCredentialControlFacts,
   classifyCredentialNavigation,
   classifyNavigationUrl,
+  pressesControl,
   type ActionClass,
 } from './control-policy.js';
 import type { ControlFacts, ControlRegion } from './control-facts.js';
@@ -384,13 +385,100 @@ it('runs ordinary sign-in controls through the browser action and still refuses 
     formAction: form.action,
     transaction: false,
   }));
-  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({ status: 'ready', agreements: [], addOns: [] });
+  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({
+    status: 'ready',
+    agreements: [],
+    addOns: [],
+    changed: false,
+  });
   const arbitraryCallback = vi.fn(async () => undefined);
   await activateControl(page, element, arbitraryCallback);
   expect(arbitraryCallback).toHaveBeenCalledTimes(1);
   form.action = 'https://auth-dispatch.example/place-order';
   await expect(activateControl(page, element, arbitraryCallback)).rejects.toMatchObject({ reason: 'purchase_control' });
   expect(arbitraryCallback).toHaveBeenCalledTimes(1);
+});
+
+it('skips whole-form consent scans on clean in-form select changes while blocking submissions when sibling consent is pending', async () => {
+  const url = 'https://flights.example/search';
+  const fixture = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+  const { page } = fixture;
+  const element = {} as ElementHandle;
+  const consentSpy = vi
+    .spyOn(consentEngine, 'runConsentPass')
+    .mockResolvedValue({ status: 'ready', agreements: [], addOns: [], changed: false });
+  const pendingSpy = vi.spyOn(consentEngine, 'formHasPendingConsent').mockResolvedValue(false);
+  const suppressSpy = vi
+    .spyOn(isolatedFacts, 'withSuppressedFormSubmit')
+    .mockImplementation(async (_page, _element, operation) => operation());
+  const pagePrivacy = await import('./page-privacy.js');
+  const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(false);
+  vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue({
+    name: 'Passenger 1',
+    visibleLabel: 'Passenger 1',
+    role: 'combobox',
+    tag: 'select',
+    type: 'select-one',
+    href: null,
+    inForm: true,
+    formMethod: 'post',
+    formAction: url,
+    transaction: false,
+    toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult (16-64)', 'Senior (65+)'] },
+  });
+  const op = vi.fn(async () => undefined);
+  await activateControl(page, element, op, undefined, { kind: 'select' });
+  expect(op).toHaveBeenCalledTimes(1);
+  expect(secretSpy).toHaveBeenCalledTimes(1);
+  expect(pendingSpy).toHaveBeenCalledTimes(1);
+  expect(consentSpy).not.toHaveBeenCalled();
+  expect(suppressSpy).not.toHaveBeenCalled();
+
+  // When the form holds an unapproved sibling consent choice, submissions during the select change are suppressed
+  // and any document navigation or non-GET script submission is refused as consent_control.
+  pendingSpy.mockResolvedValueOnce(true);
+  const guard = await ensureBrowserNavigationGuard(page);
+  await activateControl(
+    page,
+    element,
+    async () => {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'change-nav',
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://flights.example/api/preferences', method: 'POST', headers: {} },
+      });
+      // Cross-origin GET child-frame form submissions (e.g. form.submit() targeting a named iframe) are also refused.
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'change-child-get',
+        frameId: 'child-target-frame',
+        resourceType: 'Document',
+        request: { url: 'https://partner.example/submit?agreed=1', method: 'GET', headers: {} },
+      });
+      await vi.waitFor(() => {
+        expect(fixture.answers.has('change-nav')).toBe(true);
+        expect(fixture.answers.has('change-child-get')).toBe(true);
+      });
+    },
+    undefined,
+    { kind: 'select', remaining: () => 50 },
+  );
+  expect(suppressSpy).toHaveBeenCalledTimes(1);
+  expect(fixture.answers.get('change-nav')).toBe('refused');
+  expect(fixture.answers.get('change-child-get')).toBe('refused');
+  expect(guard.reason()).toBe('consent_control');
+
+  secretSpy.mockResolvedValueOnce(true);
+  await expect(activateControl(page, element, op, undefined, { kind: 'select' })).rejects.toMatchObject({
+    reason: 'secret_field',
+  });
+  expect(op).toHaveBeenCalledTimes(1);
+});
+
+it('requires payment or exact-name context for Affirm express-pay buttons', () => {
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Affirm')).toBe(true);
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Pay with Affirm')).toBe(true);
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Relaxer with Affirm · ₦40000')).toBe(false);
 });
 
 it('lets a reviewed flow decide only what the open rule leaves ordinary', async () => {
@@ -555,6 +643,7 @@ function guardedPageFixture(url: string, frameTree: unknown, lookup?: () => Prom
   } as unknown as Page;
   const browser = {
     once: () => undefined,
+    version: () => '130.0.0.0',
     contexts: () => [{ pages: () => [page] }],
     newBrowserCDPSession: async () => gateSession,
   };
@@ -921,4 +1010,421 @@ it('refuses only script requests that are no GET, to a payment processor or a pu
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Appointment options')).toBe(false);
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Confirm appointment')).toBe(true);
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Complete appointment')).toBe(true);
+});
+
+it('isolates auxiliary guard refusals and diagnostic refusals without masking prior refusals or uncovered targets', async () => {
+  const { BrowserDiagnosticAttempt, captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } =
+    await import('./diagnostics.js');
+  const pageTargets = await import('./page-targets.js');
+  let uncoveredListener: (() => void) | undefined;
+  vi.spyOn(pageTargets, 'onUncoveredPageTarget').mockImplementation((_page, listener) => {
+    uncoveredListener = listener;
+  });
+  const fixture = guardedPageFixture('https://shop.example/deals', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  const attempt = new BrowserDiagnosticAttempt({ jobId: 'job-1', requestId: 'req-1', action: 'browser' });
+  attempt.observe(fixture.page);
+  let next = 0;
+  const pauseBlocked = async (url: string): Promise<void> => {
+    const requestId = `iso-${next++}`;
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      frameId: 'fixture-page',
+      resourceType: 'Document',
+      request: { url, method: 'GET', headers: {} },
+    });
+    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
+  };
+
+  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
+    // Refusal inside runIsolated + withoutBrowserDiagnosticRefusals does not leak into guard.reason() or diagnostics.
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+        await pauseBlocked('https://shop.example/checkout/placeorder');
+        captureBrowserDiagnosticRefusal(fixture.page)('action', undefined, 'blocked_address');
+      }),
+    );
+    expect(guard.reason()).toBeUndefined();
+
+    // An uncovered-target failure during BOTH runIsolated and withoutBrowserDiagnosticRefusals is never cleared
+    // and still records its structural frames_unready host-refusal diagnostic.
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+        uncoveredListener?.();
+      }),
+    );
+    expect(guard.reason()).toBe('blocked_address');
+    expect(guard.cause()).toBe('frames_unready');
+  });
+
+  // A caller-owned document capture started BEFORE runIsolated that finishes DURING runIsolated +
+  // withoutBrowserDiagnosticRefusals preserves BOTH guard.reason()/guard.cause() AND its diagnostic refusal,
+  // while an auxiliary blocked document started inside runIsolated does not leak either.
+  let releaseCallerDecision: (() => void) | undefined;
+  const callerDecisionGate = new Promise<void>((resolve) => {
+    releaseCallerDecision = resolve;
+  });
+  await guard.runWithPolicy(
+    {
+      leasedSite: 'shop.example',
+      beforeNavigate: async (url) => {
+        if (url.pathname === '/caller-delayed') {
+          await callerDecisionGate;
+          return 'blocked_address';
+        }
+        return 'ordinary';
+      },
+    },
+    async () => {
+      const callerRequestId = `iso-${next++}`;
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: callerRequestId,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://shop.example/caller-delayed', method: 'GET', headers: {} },
+      });
+      await guard.runIsolated(() =>
+        withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+          // Auxiliary refusal inside isolation must stay suppressed.
+          await pauseBlocked('https://shop.example/checkout/placeorder');
+          // Release caller-owned decision while still inside runIsolated + withoutBrowserDiagnosticRefusals.
+          releaseCallerDecision?.();
+          await vi.waitFor(() => expect(fixture.answers.has(callerRequestId)).toBe(true));
+        }),
+      );
+      expect(guard.reason()).toBe('blocked_address');
+      expect(guard.cause()).toBe('navigation_blocked');
+    },
+  );
+
+  // A structural frames_unready failure recorded first is never overwritten by a later caller refusal.
+  let releaseLateCaller: (() => void) | undefined;
+  const lateCallerGate = new Promise<void>((resolve) => {
+    releaseLateCaller = resolve;
+  });
+  await guard.runWithPolicy(
+    {
+      leasedSite: 'shop.example',
+      beforeNavigate: async (url) => {
+        if (url.pathname === '/late-after-uncovered') {
+          await lateCallerGate;
+          return 'blocked_address';
+        }
+        return 'ordinary';
+      },
+    },
+    async () => {
+      const lateId = `iso-${next++}`;
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: lateId,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://shop.example/late-after-uncovered', method: 'GET', headers: {} },
+      });
+      await guard.runIsolated(() =>
+        withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+          uncoveredListener?.();
+          releaseLateCaller?.();
+          await vi.waitFor(() => expect(fixture.answers.has(lateId)).toBe(true));
+        }),
+      );
+      expect(guard.reason()).toBe('blocked_address');
+      expect(guard.cause()).toBe('frames_unready');
+    },
+  );
+
+  // A pre-existing delayed user-action refusal survives a subsequent runIsolated call.
+  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
+    await pauseBlocked('https://shop.example/checkout/placeorder');
+    expect(guard.reason()).toBe('purchase_control');
+    await guard.runIsolated(async () => undefined);
+    expect(guard.reason()).toBe('purchase_control');
+  });
+
+  const diagnostics = attempt.finish();
+  const refusals = diagnostics.events.filter((event) => event.source === 'host_refusal');
+  expect(refusals).toHaveLength(5);
+  expect(refusals).toMatchObject([
+    { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
+    { category: 'document', rule: 'blocked_address', cause: 'navigation_blocked' },
+    { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
+    { category: 'document', rule: 'blocked_address', cause: 'navigation_blocked' },
+    { category: 'document', rule: 'purchase_control' },
+  ]);
+});
+
+describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter', () => {
+  it('allows benign percent characters in non-action query parameters while keeping malformed paths, keys and action params blocked', () => {
+    for (const url of [
+      'https://www.delta.com/flight-search/search?promo=20%',
+      'https://shop.example/search?discount=50%&q=100%',
+    ])
+      expect(classifyNavigationUrl(url, 'document'), url).toBe('ordinary');
+    for (const url of [
+      'https://shop.example/%E0%A4%A',
+      'https://shop.example/venues?action=%E0%A4%A',
+      'https://shop.example/venues?%E0%A4%A=1',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+    ])
+      expect(classifyNavigationUrl(url, 'document'), url).toBe('blocked_address');
+  });
+
+  it('suppresses only blocked_address from formAction on pressed non-submitting controls while keeping security, speaking, purchase and submitters enforced', () => {
+    expectClasses([
+      // Non-submitting type="button" inside a form with a blocked or malformed action is ordinary.
+      [button('Delta Main', { type: 'button', formAction: 'https://shop.example/%E0%A4%A' }), 'ordinary'],
+      [button('Delta Main', { type: 'button', formAction: 'javascript:alert(1)' }), 'ordinary'],
+      // Non-pressed fields and choices skip formAction entirely.
+      [
+        button('Cabin', { tag: 'select', type: 'select-one', formAction: 'https://shop.example/%E0%A4%A' }),
+        'ordinary',
+        'select',
+      ],
+      // Real submitters still block bad formAction.
+      [button('Continue', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' }), 'blocked_address'],
+      // Pressed non-submitting controls still enforce account_security, speaks_as_principal and purchase_control formActions.
+      [
+        button('Save', { type: 'button', formAction: 'https://shop.example/account/change-password' }),
+        'account_security',
+      ],
+      [
+        button('Save', { type: 'button', formAction: 'https://shop.example/reviews/new?action=post-review' }),
+        'speaks_as_principal',
+      ],
+      [
+        button('Continue', { type: 'button', formAction: 'https://shop.example/checkout/place-order' }),
+        'purchase_control',
+      ],
+      // Executable javascript href on a link remains blocked_address.
+      [link('Pay', 'javascript:fetch("/pay")'), 'blocked_address'],
+    ]);
+    // Credential classification still sees facts.formAction even on non-submitting controls.
+    expect(
+      classifyCredentialControlFacts(
+        button('Create account', { type: 'button', formAction: 'http://accounts.shop.example/signup' }),
+        'signup',
+        'shop.example',
+      ),
+    ).toBe('blocked_address');
+  });
+
+  it('refuses non-GET script requests targeting account_security or speaks_as_principal routes', () => {
+    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/account/change-password' })).toBe(true);
+    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/reviews/new?action=post-review' })).toBe(
+      true,
+    );
+    expect(refusedScriptRequest({ method: 'GET', url: 'https://shop.example/account/change-password' })).toBe(false);
+  });
+
+  it('treats Enter on open comboboxes and picker options as non-submitting while keeping free-text, account, closed combobox, and chat frames gated', async () => {
+    const cleanRegion = { region: region() };
+    const freeText = { region: region({ freeText: true }) };
+    const accountForm = { accountPage: true, region: region({ accountFields: true }) };
+    const openDivCombo = button('Gender', {
+      tag: 'div',
+      role: 'combobox',
+      type: '',
+      ariaExpanded: true,
+      ...cleanRegion,
+    });
+    const openInputCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      ...cleanRegion,
+    });
+    const activeDescCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaActiveDescendant: true,
+      ...cleanRegion,
+    });
+    const optionControl = button('Male', { tag: 'div', role: 'option', type: '', ...cleanRegion });
+    const freeTextOpenCombo = button('Topic', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      ...freeText,
+    });
+    const accountOpenCombo = button('Country', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      ...accountForm,
+    });
+    const closedInputCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: false,
+      ...freeText,
+    });
+    const chatOpenCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      chatFrame: true,
+    });
+
+    for (const control of [openDivCombo, openInputCombo, activeDescCombo, optionControl]) {
+      expect(pressesControl(control, 'submit'), control.name).toBe(false);
+      expect(classifyControlFacts(control, 'submit'), control.name).toBe('ordinary');
+    }
+    expect(pressesControl(freeTextOpenCombo, 'submit')).toBe(false);
+    expect(classifyControlFacts(freeTextOpenCombo, 'submit')).toBe('speaks_as_principal');
+    expect(classifyControlFacts(accountOpenCombo, 'submit')).toBe('account_security');
+    expect(pressesControl(closedInputCombo, 'submit')).toBe(true);
+    expect(classifyControlFacts(closedInputCombo, 'submit')).toBe('speaks_as_principal');
+    expect(classifyControlFacts(chatOpenCombo, 'submit')).toBe('speaks_as_principal');
+
+    // Native submitters, buttons, anchors, input options, and closed div comboboxes stay pressing on Enter,
+    // and form_submit always presses even on picker-roled controls.
+    const hostilePickers = [
+      button('Place order', {
+        tag: 'button',
+        type: 'submit',
+        role: 'combobox',
+        ariaExpanded: true,
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Place order', {
+        tag: 'button',
+        type: 'button',
+        role: 'combobox',
+        ariaExpanded: true,
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Buy now', { tag: 'a', type: '', role: 'option', href: 'https://shop.example/buy' }),
+      button('Buy now', {
+        tag: 'input',
+        type: 'submit',
+        role: 'option',
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Comment', { tag: 'input', type: 'text', role: 'option', ...freeText }),
+      button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: false, ...freeText }),
+    ];
+    for (const hostile of hostilePickers) {
+      expect(pressesControl(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).toBe(true);
+      expect(classifyControlFacts(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).not.toBe('ordinary');
+    }
+    expect(pressesControl(freeTextOpenCombo, 'form_submit')).toBe(true);
+    expect(classifyControlFacts(freeTextOpenCombo, 'form_submit')).toBe('speaks_as_principal');
+
+    // Every Enter press (even on an expanded formless combobox) and every inForm select/toggle (even with inert
+    // javascript: formAction stripped) still enforces pageFieldHoldsHostSecret.
+    const url = 'https://flights.example/passengers';
+    const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+    const element = {} as ElementHandle;
+    const pagePrivacy = await import('./page-privacy.js');
+    const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(true);
+    vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue(openInputCombo);
+    await expect(
+      activateControl(page, element, async () => undefined, undefined, { kind: 'submit' }),
+    ).rejects.toMatchObject({
+      reason: 'secret_field',
+    });
+    expect(secretSpy).toHaveBeenCalledTimes(1);
+
+    const inertFormSelect = button('Passenger 1', {
+      tag: 'select',
+      type: 'select-one',
+      inForm: true,
+      formAction: undefined,
+      toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult', 'Senior (65+)'] },
+    });
+    vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValueOnce(inertFormSelect);
+    await expect(
+      activateControl(page, element, async () => undefined, undefined, { kind: 'select' }),
+    ).rejects.toMatchObject({
+      reason: 'secret_field',
+    });
+    expect(secretSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('classifies detailed closed-enum causes for blocked_address and speaks_as_principal while omitting cause on single-cause stops', async () => {
+    const { classifyControlFactsDetailed } = await import('./control-policy.js');
+    expect(classifyControlFactsDetailed(button('Run', { href: 'javascript:alert(1)' }))).toEqual({
+      classification: 'blocked_address',
+      cause: 'control_address_blocked',
+    });
+    expect(
+      classifyControlFactsDetailed(button('Submit', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' })),
+    ).toEqual({
+      classification: 'blocked_address',
+      cause: 'control_address_blocked',
+    });
+    expect(classifyControlFactsDetailed(button('Send', { chatFrame: true }))).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'chat_frame',
+    });
+    expect(
+      classifyControlFactsDetailed(
+        button('Continue', {
+          region: {
+            dialog: false,
+            transaction: false,
+            modalOrder: false,
+            freeText: true,
+            commits: false,
+            accountFields: false,
+          },
+        }),
+      ),
+    ).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'free_text_region',
+    });
+    expect(classifyControlFactsDetailed(button('Post review'))).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'speaking_control',
+    });
+    expect(classifyControlFactsDetailed(button('Place order'))).toEqual({ classification: 'purchase_control' });
+    expect(classifyControlFactsDetailed(button('Change password'))).toEqual({ classification: 'account_security' });
+    expect(classifyControlFactsDetailed(button('Continue'))).toEqual({ classification: 'ordinary' });
+
+    // Expanded div comboboxes with bare speaking names or explicit purchase names still stop on Enter.
+    const postCombo = button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
+    expect(pressesControl(postCombo, 'submit')).toBe(false);
+    expect(classifyControlFactsDetailed(postCombo, 'submit')).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'speaking_control',
+    });
+    const orderCombo = button('Place order', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
+    expect(pressesControl(orderCombo, 'submit')).toBe(false);
+    expect(classifyControlFactsDetailed(orderCombo, 'submit')).toEqual({ classification: 'purchase_control' });
+    const registerCombo = button('Register', {
+      tag: 'div',
+      type: '',
+      role: 'combobox',
+      ariaExpanded: true,
+      moneyTerms: true,
+    });
+    expect(classifyControlFactsDetailed(registerCombo, 'submit')).toEqual({ classification: 'purchase_control' });
+    const cleanTxCombo = button('Country', {
+      tag: 'div',
+      type: '',
+      role: 'combobox',
+      ariaExpanded: true,
+      transaction: true,
+      region: {
+        dialog: false,
+        transaction: true,
+        modalOrder: false,
+        freeText: false,
+        commits: false,
+        accountFields: false,
+      },
+    });
+    expect(classifyControlFactsDetailed(cleanTxCombo, 'submit')).toEqual({ classification: 'ordinary' });
+  });
 });

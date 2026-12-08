@@ -4,6 +4,7 @@ import {
   BROWSER_DIAGNOSTIC_EVENT_LIMIT,
   BROWSER_DIAGNOSTIC_RESOURCES,
   BROWSER_DIAGNOSTIC_RULES,
+  NON_PUBLIC_SITE_SUFFIX,
   type BrowserDiagnostics,
   type BrowserDiagnosticEvent,
 } from './diagnostics.js';
@@ -11,7 +12,7 @@ import { getDb } from '../../db/connection.js';
 import type { MailboxSession } from '../../mailbox/types.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import { errandSource, hasBrowserAccess } from './access.js';
-import { OPERATIONAL_CODES } from './operational-codes.js';
+import { BROWSER_STOP_CAUSE_SET, OPERATIONAL_CODES, type BrowserStopCause } from './operational-codes.js';
 
 /** Metadata only. This boundary deliberately does not expose browser or mailbox content. */
 export interface BrowserEvidence {
@@ -38,6 +39,7 @@ export interface BrowserEvidence {
     deliveredAt: string | null;
     status: string | null;
     reason: string | null;
+    cause?: BrowserStopCause;
     diagnostics?: BrowserDiagnostics;
     recording?: { status: 'complete' | 'unavailable'; trace_indices: number[] };
   }>;
@@ -111,6 +113,9 @@ function record(value: unknown): Record<string, unknown> | undefined {
 function code(value: unknown): string | null {
   return typeof value === 'string' && OPERATIONAL_CODES.has(value) ? value : null;
 }
+function stopCause(value: unknown): BrowserStopCause | undefined {
+  return typeof value === 'string' && BROWSER_STOP_CAUSE_SET.has(value) ? (value as BrowserStopCause) : undefined;
+}
 function member<const T extends readonly string[]>(value: unknown, choices: T): T[number] | undefined {
   return typeof value === 'string' ? choices.find((choice) => choice === value) : undefined;
 }
@@ -127,6 +132,7 @@ function diagnosticSite(value: unknown): string | undefined {
     value.length <= 253 &&
     /^[a-z0-9]+(?:[a-z0-9.-]*[a-z0-9])?$/u.test(value) &&
     !value.includes('..') &&
+    !NON_PUBLIC_SITE_SUFFIX.test(value) &&
     getDomain(value, { allowPrivateDomains: true }) === value
     ? value
     : undefined;
@@ -170,8 +176,16 @@ function diagnosticEvent(raw: unknown): BrowserDiagnosticEvent | undefined {
     case 'host_refusal': {
       const category = member(event.category, ['address', 'document', 'action', 'target', 'download']);
       const rule = typeof event.rule === 'string' && BROWSER_DIAGNOSTIC_RULES.has(event.rule) ? event.rule : undefined;
+      const cause = stopCause(event.cause);
       return category
-        ? { ...common, ...request, source: event.source, category, ...(rule ? { rule } : {}) }
+        ? {
+            ...common,
+            ...request,
+            source: event.source,
+            category,
+            ...(rule ? { rule } : {}),
+            ...(cause ? { cause } : {}),
+          }
         : undefined;
     }
     case 'runtime_error': {
@@ -217,7 +231,7 @@ function diagnosticMetadata(raw: unknown, request: EvidenceRequest, job: Evidenc
 function resultMetadata(
   request: EvidenceRequest,
   job: EvidenceJob,
-): Pick<BrowserEvidence['requests'][number], 'status' | 'reason' | 'diagnostics' | 'recording'> {
+): Pick<BrowserEvidence['requests'][number], 'status' | 'reason' | 'cause' | 'diagnostics' | 'recording'> {
   const absent = { status: null, reason: null };
   if (!request.answer_json) return absent;
   let frame: Record<string, unknown> | undefined;
@@ -230,11 +244,13 @@ function resultMetadata(
   const error = frame?.ok === false ? record(frame.error) : undefined;
   const data = frame?.ok === true ? record(frame.data) : record(error?.metadata);
   const diagnostics = diagnosticMetadata(data?.diagnostics, request, job);
+  const cause = error ? undefined : stopCause(data?.cause);
   const recording = record(data?.recording);
   const recordingStatus = member(recording?.status, ['complete', 'unavailable']);
   return {
     status: frame?.ok === false ? 'error' : code(data?.status),
     reason: error ? code(error.code) : code(data?.reason),
+    ...(cause ? { cause } : {}),
     ...(diagnostics ? { diagnostics } : {}),
     ...(recordingStatus && Array.isArray(recording?.trace_indices)
       ? {

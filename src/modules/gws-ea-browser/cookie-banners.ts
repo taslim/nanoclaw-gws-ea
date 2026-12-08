@@ -16,10 +16,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { ElementHandle, Page } from 'playwright-core';
 
-import { isolationSelector } from './authentication-submit.js';
+import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-submit.js';
 import { BrowserActivationError } from './activation.js';
-import { activateControl, type ActivationIntent } from './commit-classifier.js';
-import { frameGone, record } from './control-facts.js';
+import { activateControl, ensureBrowserNavigationGuard, type ActivationIntent } from './commit-classifier.js';
+import { BrowserConsentStop } from './consent.js';
+import { frameGone, record, WALK_NODE_SOURCE } from './control-facts.js';
+import { withoutBrowserDiagnosticRefusals } from './diagnostics.js';
 import { nativeClick } from './native-click.js';
 import {
   bounded,
@@ -102,7 +104,7 @@ const BANNER_VOCABULARY = {
   /** An element named as a consent banner by its id, class or label. */
   bannerName: /cookie|consent|gdpr|ccpa|privacy|\bcmp\b/iu,
   reject: labels([
-    String.raw`(?:reject|decline|deny|refuse|disagree)(?:\s+(?:to\s+)?all)?(?:\s+(?:optional|non-?essential|additional))?(?:\s+cookies)?(?:\s*(?:and|&)\s*close)?`,
+    String.raw`(?:no,?\s+)?(?:reject|decline|deny|refuse|disagree)(?:\s+(?:to\s+)?all)?(?:\s+(?:optional|non-?essential|additional))?(?:\s+cookies)?(?:\s*(?:and|&)\s*close)?`,
     String.raw`(?:i\s+)?(?:do\s+not|don't)\s+(?:accept|agree|consent)|i\s+(?:decline|refuse)`,
     String.raw`continue\s+without\s+(?:accepting|agreeing)`,
     String.raw`(?:(?:accept|allow|use|continue\s+with)\s+)?(?:only\s+)?${necessary}(?:\s+cookies)?\s+only`,
@@ -450,12 +452,13 @@ const librarySource = String.raw`(sources) => {
     return steps;
   };
   // The exact-node handoff: the host's selector dispatches one unguessable event on the node it found.
+  ${EXACT_NODE_HANDOFF_SOURCE}
   const slots = new Map();
   const arm = (eventName) => {
-    const slot = { count: 0, node: null, roots: [document] };
-    for (let index = 0; index < slot.roots.length; index++)
-      for (const element of slot.roots[index].querySelectorAll('*')) if (element.shadowRoot) slot.roots.push(element.shadowRoot);
+    const accept = exactNodeFilter();
+    const slot = { count: 0, node: null, roots: exactNodeRoots() };
     slot.listener = (event) => {
+      if (!accept(event)) return;
       slot.count++;
       slot.node = event.target;
     };
@@ -486,13 +489,6 @@ const READER: IsolatedReader = {
   global: LIBRARY,
   source: `(${librarySource})(${JSON.stringify(librarySources)})`,
 };
-
-/** Finds the node at a path the isolated world read; the world then confirms it is the very node it chose. */
-const WALK = `(steps) => {
-  let node = document.documentElement;
-  for (const step of steps) node = node && [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children][step];
-  return node || null;
-}`;
 
 const PLATFORMS: ReadonlySet<unknown> = new Set(COOKIE_BANNER_RULES.map((rule) => rule.platform));
 const SELECTED: ReadonlySet<unknown> = new Set(['reject', 'settings', null]);
@@ -698,7 +694,7 @@ async function readBanners(page: Page): Promise<BannerRound> {
         const name = await selector;
         for (const frame of page.frames()) {
           if (withoutFragment(frame.url()) !== withoutFragment(banner.frame.url)) continue;
-          const found = await frame.evaluateHandle(`(${WALK})(${JSON.stringify(steps)})`);
+          const found = await frame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
           const element = found.asElement();
           if (!element) {
             await found.dispose();
@@ -759,24 +755,38 @@ async function press(
     const target = await round.handle(banner, control);
     element = target;
     if (!target) return 'failed';
-    await activateControl(
-      page,
-      target,
-      async () => {
-        await operation.assertActive?.();
-        await nativeClick(target, { timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS) });
-      },
-      undefined,
-      {
-        ...operation,
-        kind: 'click',
-        remaining: () => Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
-      },
+    const guard = await ensureBrowserNavigationGuard(page);
+    const scope = operation.scope ? { ...operation.scope, recordStops: false } : undefined;
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(page, async () => {
+        try {
+          await activateControl(
+            page,
+            target,
+            async () => {
+              await operation.assertActive?.();
+              await nativeClick(target, {
+                page,
+                timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
+              });
+            },
+            undefined,
+            {
+              ...operation,
+              ...(scope ? { scope } : {}),
+              kind: 'click',
+              remaining: () => Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
+            },
+          );
+        } finally {
+          await guard.actionsSettled();
+        }
+      }),
     );
     return 'pressed';
     // eslint-disable-next-line no-catch-all/no-catch-all -- a press that cannot complete is a reject that failed
   } catch (error) {
-    return error instanceof BrowserActivationError ? 'refused' : 'failed';
+    return error instanceof BrowserActivationError || error instanceof BrowserConsentStop ? 'refused' : 'failed';
   } finally {
     await element?.dispose().catch(() => undefined);
   }

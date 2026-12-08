@@ -4,6 +4,7 @@ import type { Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 
 import { BROWSER_ACTION_NAMES } from './actions.js';
+import { BROWSER_STOP_CAUSE_SET, type BrowserStopCause } from './operational-codes.js';
 import { pageHostnameIsPrivate } from './page-privacy.js';
 
 const manifest: unknown = createRequire(import.meta.url)('playwright-core/package.json');
@@ -39,6 +40,7 @@ export const BROWSER_DIAGNOSTIC_RULES: ReadonlySet<string> = new Set([
   'secret_field',
   'card_field',
   'stale_ref',
+  'not_actionable',
   'personal_data',
 ]);
 
@@ -58,7 +60,12 @@ interface RequestFacts {
 type BrowserDiagnosticFact =
   | (RequestFacts & { source: 'http_response'; status: number })
   | (RequestFacts & { source: 'transport_failure'; category: TransportCategory })
-  | (Partial<RequestFacts> & { source: 'host_refusal'; category: BrowserHostRefusal; rule?: string })
+  | (Partial<RequestFacts> & {
+      source: 'host_refusal';
+      category: BrowserHostRefusal;
+      rule?: string;
+      cause?: BrowserStopCause;
+    })
   | { source: 'runtime_error'; category: 'unavailable' | 'disconnected' | 'execution' };
 export type BrowserDiagnosticEvent = BrowserDiagnosticFact & {
   elapsed_ms: number;
@@ -86,12 +93,23 @@ function version(value: unknown): string | undefined {
     ? value
     : undefined;
 }
+export const NON_PUBLIC_SITE_SUFFIX = /\.(?:localhost|local|internal|home\.arpa)$/iu;
+
+function siteFromUrl(raw: string): string | undefined {
+  const url = URL.canParse(raw) ? new URL(raw) : undefined;
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:')) return undefined;
+  const site = getDomain(url.hostname, { allowPrivateDomains: true });
+  return site && !NON_PUBLIC_SITE_SUFFIX.test(site) ? site : undefined;
+}
+
+function safePageUrl(page: Page): string | undefined {
+  if (typeof page.url !== 'function') return undefined;
+  if (typeof page.isClosed === 'function' && page.isClosed()) return undefined;
+  return page.url();
+}
+
 function facts(input: { url: string; method: string; resource: string }): RequestFacts {
-  const url = URL.canParse(input.url) ? new URL(input.url) : undefined;
-  const site =
-    url && (url.protocol === 'http:' || url.protocol === 'https:')
-      ? getDomain(url.hostname, { allowPrivateDomains: true })
-      : null;
+  const site = siteFromUrl(input.url);
   return {
     ...(site ? { site } : {}),
     method: METHODS.has(input.method) ? input.method : 'OTHER',
@@ -126,6 +144,7 @@ function transportCategory(raw: string | undefined): TransportCategory {
 
 const current = new WeakMap<Page, DiagnosticEpoch>();
 const attached = new WeakSet<Page>();
+const suppressedRefusals = new WeakMap<Page, number>();
 
 /** Installed before a job page can act. Request object identity, never a URL match, binds its later events. */
 export function attachBrowserDiagnostics(page: Page): void {
@@ -208,6 +227,7 @@ function safeFact(event: BrowserDiagnosticFact): BrowserDiagnosticFact {
         category: event.category,
         ...request,
         ...(event.rule && BROWSER_DIAGNOSTIC_RULES.has(event.rule) ? { rule: event.rule } : {}),
+        ...(event.cause && BROWSER_STOP_CAUSE_SET.has(event.cause) ? { cause: event.cause } : {}),
       };
     case 'runtime_error':
       return { source: event.source, category: event.category };
@@ -298,15 +318,43 @@ export class BrowserDiagnosticAttempt {
   }
 }
 
+/** Runs auxiliary host work (such as cookie-banner presses) without recording user-action refusal diagnostics. */
+export async function withoutBrowserDiagnosticRefusals<T>(page: Page, operation: () => Promise<T>): Promise<T> {
+  suppressedRefusals.set(page, (suppressedRefusals.get(page) ?? 0) + 1);
+  try {
+    return await operation();
+  } finally {
+    const next = (suppressedRefusals.get(page) ?? 1) - 1;
+    if (next > 0) suppressedRefusals.set(page, next);
+    else suppressedRefusals.delete(page);
+  }
+}
+
 /** Capture at the decision's start, before awaiting policy/lease work. A late refusal is discarded. */
 export function captureBrowserDiagnosticRefusal(
   page: Page,
-): (category: BrowserHostRefusal, request?: { url: string; method: string; resource: string }, rule?: string) => void {
+): (
+  category: BrowserHostRefusal,
+  request?: { url: string; method: string; resource: string },
+  rule?: string,
+  cause?: BrowserStopCause,
+) => void {
   const epoch = current.get(page);
-  return (category, request, rule) => {
+  const suppressedAtStart = (suppressedRefusals.get(page) ?? 0) > 0;
+  const capturedUrl = safePageUrl(page);
+  return (category, request, rule, cause) => {
+    // Structural frame-coverage failures stop the active operation even when auxiliary refusal capture is suppressed.
+    if (cause !== 'frames_unready' && suppressedAtStart) return;
     if (!epoch || current.get(page) !== epoch) return;
+    const site = request ? undefined : siteFromUrl(capturedUrl ?? safePageUrl(page) ?? '');
     epoch.attempt.record(
-      { source: 'host_refusal', category, rule, ...(request ? facts(request) : {}) },
+      {
+        source: 'host_refusal',
+        category,
+        ...(rule ? { rule } : {}),
+        ...(cause ? { cause } : {}),
+        ...(request ? facts(request) : site ? { site } : {}),
+      },
       epoch.actionIndex,
     );
   };

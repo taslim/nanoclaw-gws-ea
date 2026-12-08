@@ -527,3 +527,90 @@ it('projects fresh bounded provenance and recording from both success and native
     (await readBrowserEvidence(thread)).requests.find((request) => request.id === success)?.diagnostics,
   ).toBeUndefined();
 });
+
+it('projects allowlisted closed-enum stop causes on requests and host_refusal events while stripping arbitrary strings', async () => {
+  const valid = await accept('valid-cause');
+  const tainted = await accept('tainted-cause');
+  await getDb().run(
+    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
+    JSON.stringify({
+      ok: true,
+      data: {
+        status: 'stopped',
+        reason: 'not_actionable',
+        cause: 'target_covered',
+        diagnostics: {
+          schema_version: 1,
+          job_id: thread,
+          request_id: valid,
+          action: 'browser',
+          runtime: { node: '22.0.0' },
+          events: [
+            {
+              source: 'host_refusal',
+              category: 'action',
+              site: 'ticketmaster.com',
+              rule: 'not_actionable',
+              cause: 'target_covered',
+              elapsed_ms: 12,
+            },
+          ],
+          omitted_events: 0,
+        },
+      },
+    }),
+    valid,
+  );
+  await getDb().run(
+    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
+    JSON.stringify({
+      ok: true,
+      data: {
+        status: 'stopped',
+        reason: 'not_actionable',
+        cause: canary,
+        diagnostics: {
+          schema_version: 1,
+          job_id: thread,
+          request_id: tainted,
+          action: 'browser',
+          runtime: { node: '22.0.0' },
+          events: [
+            {
+              source: 'host_refusal',
+              category: 'action',
+              site: 'ticketmaster.com',
+              rule: 'not_actionable',
+              cause: canary,
+              elapsed_ms: 14,
+            },
+          ],
+          omitted_events: 0,
+        },
+      },
+    }),
+    tainted,
+  );
+  const evidence = await readBrowserEvidence(thread);
+  expect(evidence.requests.find((request) => request.id === valid)).toMatchObject({
+    status: 'stopped',
+    reason: 'not_actionable',
+    cause: 'target_covered',
+    diagnostics: {
+      events: [
+        {
+          source: 'host_refusal',
+          category: 'action',
+          site: 'ticketmaster.com',
+          rule: 'not_actionable',
+          cause: 'target_covered',
+        },
+      ],
+    },
+  });
+  const stripped = evidence.requests.find((request) => request.id === tainted);
+  expect(stripped).toMatchObject({ status: 'stopped', reason: 'not_actionable' });
+  expect(stripped).not.toHaveProperty('cause');
+  expect(stripped?.diagnostics?.events[0]).not.toHaveProperty('cause');
+  expect(JSON.stringify(evidence)).not.toContain(canary);
+});

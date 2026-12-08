@@ -48,6 +48,7 @@ import {
 } from './cancel.js';
 import { BrowserSiteBusyError, ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
 import { consentStopsForAgent, runConsentPass } from './consent.js';
+import type { BrowserStopCause } from './operational-codes.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
 import {
   credentialAttempts,
@@ -107,7 +108,11 @@ export interface CredentialOperationDependencies {
 const DEFAULT_DEPENDENCIES: CredentialOperationDependencies = { attempts: credentialAttempts };
 
 type Outcome = Record<string, unknown>;
-const refused = (reason: string): Outcome => ({ status: 'refused', reason });
+const refused = (reason: string, cause?: BrowserStopCause): Outcome => ({
+  status: 'refused',
+  reason,
+  ...(cause ? { cause } : {}),
+});
 
 /** Live pages with a credential request hold; a closed page needs no transport cleanup. */
 const credentialHeldPages = new Map<string, Page>();
@@ -782,6 +787,8 @@ async function consentStop(
       };
     case 'add_on':
       return { outcome: refused('purchase_control') };
+    case 'unsettled':
+      return { outcome: refused('not_actionable', consent.cause) };
   }
 }
 
@@ -924,7 +931,7 @@ async function boundStep(
     return await step(refs);
   } catch (error) {
     if (error instanceof StepStop) return refused(error.reason);
-    if (error instanceof BrowserRefError) return refused(error.reason);
+    if (error instanceof BrowserRefError) return refused(error.reason, error.cause);
     if (error instanceof BrowserSiteBusyError || error instanceof ActionRefusal) throw error;
     // Playwright and protocol errors may carry page prose; only constant host prose crosses this boundary.
     throw forbidden(credentialFormMessage('cannotBind'));

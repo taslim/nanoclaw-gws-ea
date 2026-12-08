@@ -4,9 +4,10 @@ import { httpsOrigin, type CredentialKind } from './authentication-signatures.js
 import { consentClassChoice } from './consent.js';
 import type { ControlFacts } from './control-facts.js';
 import { merchantSignatures } from './merchant-signatures.js';
+import type { BrowserStopCause } from './operational-codes.js';
 
 /** `submit` is an Enter or a host submit, which presses the control it is aimed at. */
-export type ActivationKind = 'click' | 'submit' | 'select' | 'download';
+export type ActivationKind = 'click' | 'submit' | 'form_submit' | 'select' | 'download';
 
 /** What the open rule decides for every control and navigation. */
 export type ActionClass =
@@ -59,13 +60,29 @@ const preparation =
 const choiceRole =
   /^(?:checkbox|radio|switch|option|menuitemcheckbox|menuitemradio|tab|slider|spinbutton|combobox|listbox|textbox|searchbox)$/iu;
 
+const NATIVE_ACTIVATION_TAGS: ReadonlySet<string> = new Set(['a', 'button']);
+const NATIVE_BUTTON_INPUT_TYPES: ReadonlySet<string> = new Set(['submit', 'image', 'button', 'reset']);
+
+function isPickerControl(facts: ControlFacts): boolean {
+  const tag = facts.tag.trim().toLowerCase();
+  const type = facts.type.trim().toLowerCase();
+  const role = facts.role.trim().toLowerCase();
+  if (tag === 'select' || tag === 'option') return true;
+  if (NATIVE_ACTIVATION_TAGS.has(tag)) return false;
+  if (tag === 'input' && NATIVE_BUTTON_INPUT_TYPES.has(type)) return false;
+  if (role === 'option' || role === 'listbox') return tag !== 'input';
+  if (role === 'combobox') return facts.ariaExpanded === true || facts.ariaActiveDescendant === true;
+  return false;
+}
+
 /**
- * Whether the action presses the control: a button, a scripted link or click handler, or an Enter or host
- * submit. Choosing, typing into or focusing a field presses nothing; a link with an address is a navigation,
- * decided by its route.
+ * Whether the action presses the control: a button, a scripted link or click handler, an explicit `form_submit`,
+ * or an Enter press (excluding picker selection). Choosing, typing into or focusing a field presses nothing; a
+ * link with an address is a navigation, decided by its route.
  */
 export function pressesControl(facts: ControlFacts, kind: ActivationKind): boolean {
-  if (kind === 'submit') return true;
+  if (kind === 'form_submit') return true;
+  if (kind === 'submit') return !isPickerControl(facts);
   if (choiceRole.test(facts.role) || ['select', 'textarea', 'option', 'label'].includes(facts.tag)) return false;
   if (facts.tag === 'input') return ['submit', 'image', 'button', 'reset'].includes(facts.type);
   if (facts.href && !facts.scripted) return false;
@@ -77,57 +94,102 @@ export function pressesControl(facts: ControlFacts, kind: ActivationKind): boole
   );
 }
 
+export interface ControlClassification {
+  readonly classification: ActionClass;
+  readonly cause?: BrowserStopCause;
+}
+
+/** Maps a subtyped `ActionClass` to its default structural cause on either a control or navigation surface. */
+export function defaultStopCause(
+  classification: ActionClass,
+  surface: 'control' | 'navigation',
+): BrowserStopCause | undefined {
+  if (classification === 'blocked_address') {
+    return surface === 'control' ? 'control_address_blocked' : 'navigation_blocked';
+  }
+  if (classification === 'speaks_as_principal') return 'speaking_control';
+  return undefined;
+}
+
+/**
+ * The open rule with its closed-enum structural sub-cause for `blocked_address` and `speaks_as_principal`.
+ * Every control is decided fresh, in this order: blocked address, account security, speaking,
+ * consent-class controls, purchase vocabulary, a commit on a transaction page, then ordinary.
+ */
+export function classifyControlFactsDetailed(
+  facts: ControlFacts,
+  kind: ActivationKind = 'click',
+): ControlClassification {
+  const names = [facts.name, facts.visibleLabel ?? ''].map((name) => name.trim()).filter(Boolean);
+  const evidence = names.join(' ');
+  const pressed = pressesControl(facts, kind);
+  const activatesControl = pressed || kind === 'submit' || kind === 'form_submit';
+  const region = facts.region;
+  const submitsForm =
+    pressed && (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image');
+  const hrefRoute = facts.href
+    ? classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document')
+    : undefined;
+  const formRoute =
+    pressed && facts.formAction
+      ? classifyNavigationUrl(
+          facts.formAction,
+          submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
+        )
+      : undefined;
+  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address'))
+    return { classification: 'blocked_address', cause: 'control_address_blocked' };
+  const routes: ActionClass[] = [
+    ...(hrefRoute ? [hrefRoute] : []),
+    ...(formRoute && (submitsForm || formRoute !== 'blocked_address') ? [formRoute] : []),
+  ];
+  if (
+    security.test(evidence) ||
+    unrelatedSecurity.test(evidence) ||
+    routes.includes('account_security') ||
+    (activatesControl && facts.accountPage === true && region?.accountFields === true)
+  )
+    return { classification: 'account_security' };
+  if (activatesControl && facts.chatFrame === true)
+    return { classification: 'speaks_as_principal', cause: 'chat_frame' };
+  if (
+    speaking.test(evidence) ||
+    speakingName.test(evidence) ||
+    (activatesControl && names.some((name) => speakingPress.test(name))) ||
+    routes.includes('speaks_as_principal')
+  )
+    return { classification: 'speaks_as_principal', cause: 'speaking_control' };
+  if (activatesControl && region?.freeText === true && !region.commits)
+    return { classification: 'speaks_as_principal', cause: 'free_text_region' };
+  const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
+  if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction }))
+    return { classification: 'consent_control' };
+  const ordinaryEntryLink = Boolean(facts.href) && !facts.scripted && !inTransaction;
+  const labelCommits =
+    !activatesControl && !facts.href
+      ? false
+      : ordinaryEntryLink
+        ? commitPurchase.test(evidence)
+        : purchase.test(evidence);
+  if (
+    labelCommits ||
+    routes.includes('purchase_control') ||
+    (activatesControl && facts.moneyTerms === true && registration.test(evidence)) ||
+    (facts.feeTerms === true &&
+      names.some((name) => cancellation.test(name) || (bareCancel.test(name) && region?.dialog !== true)))
+  )
+    return { classification: 'purchase_control' };
+  if (pressed && inTransaction && !(names.length > 0 && names.every((name) => preparation.test(name))))
+    return { classification: 'purchase_control' };
+  return { classification: 'ordinary' };
+}
+
 /**
  * The open rule. Every control is decided fresh, in this order: blocked address, account security, speaking,
  * consent-class controls, purchase vocabulary, a commit on a transaction page, then ordinary.
  */
 export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind = 'click'): ActionClass {
-  const names = [facts.name, facts.visibleLabel ?? ''].map((name) => name.trim()).filter(Boolean);
-  const evidence = names.join(' ');
-  const pressed = pressesControl(facts, kind);
-  const region = facts.region;
-  const submitsForm = kind === 'submit' || (pressed && (facts.type === 'submit' || facts.type === 'image'));
-  const routes: ActionClass[] = [];
-  if (facts.href) routes.push(classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document'));
-  if (facts.formAction)
-    routes.push(
-      classifyNavigationUrl(
-        facts.formAction,
-        submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
-      ),
-    );
-  if (routes.includes('blocked_address')) return 'blocked_address';
-  if (
-    security.test(evidence) ||
-    unrelatedSecurity.test(evidence) ||
-    routes.includes('account_security') ||
-    (pressed && facts.accountPage === true && region?.accountFields === true)
-  )
-    return 'account_security';
-  if (
-    speaking.test(evidence) ||
-    speakingName.test(evidence) ||
-    (pressed && names.some((name) => speakingPress.test(name))) ||
-    routes.includes('speaks_as_principal') ||
-    (pressed && (facts.chatFrame === true || (region?.freeText === true && !region.commits)))
-  )
-    return 'speaks_as_principal';
-  if (facts.toggles && consentClassChoice(facts.toggles)) return 'consent_control';
-  const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
-  const ordinaryEntryLink = Boolean(facts.href) && !facts.scripted && !inTransaction;
-  const labelCommits =
-    !pressed && !facts.href ? false : ordinaryEntryLink ? commitPurchase.test(evidence) : purchase.test(evidence);
-  if (
-    labelCommits ||
-    routes.includes('purchase_control') ||
-    (pressed && facts.moneyTerms === true && registration.test(evidence)) ||
-    (facts.feeTerms === true &&
-      names.some((name) => cancellation.test(name) || (bareCancel.test(name) && region?.dialog !== true)))
-  )
-    return 'purchase_control';
-  if (pressed && inTransaction && !(names.length > 0 && names.every((name) => preparation.test(name))))
-    return 'purchase_control';
-  return 'ordinary';
+  return classifyControlFactsDetailed(facts, kind).classification;
 }
 
 const ACTION_PARAMETER = /^(?:action|operation|intent|command|do)$/iu;
@@ -162,13 +224,29 @@ function decodedPathSegments(url: URL): string[] | undefined {
 }
 
 function queryDecodes(url: URL): boolean {
-  try {
-    decodeURIComponent(url.search);
-    return true;
-  } catch (error) {
-    if (!(error instanceof URIError)) throw error;
-    return false;
+  if (!url.search || url.search === '?') return true;
+  for (const pair of url.search.slice(1).split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? undefined : pair.slice(eq + 1);
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/gu, ' '));
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      return false;
+    }
+    if (ACTION_PARAMETER.test(key) && rawValue !== undefined) {
+      try {
+        decodeURIComponent(rawValue.replace(/\+/gu, ' '));
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return false;
+      }
+    }
   }
+  return true;
 }
 
 function pathnameWords(segments: readonly string[]): string {

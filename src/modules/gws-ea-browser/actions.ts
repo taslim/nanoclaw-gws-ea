@@ -1,4 +1,5 @@
 import type { BrowserRef } from './observe.js';
+import type { BrowserStopCause } from './operational-codes.js';
 import type { Page } from 'playwright-core';
 import type { ResponseFrame } from '../../cli/frame.js';
 import type { Session } from '../../types.js';
@@ -141,6 +142,7 @@ export type BrowserActionResult = { index: number } & (
   | {
       status: 'stopped';
       reason: BrowserStopReason;
+      cause?: BrowserStopCause;
       trace_index?: number;
       consent?: readonly import('./consent.js').ConsentStopView[];
     }
@@ -153,10 +155,11 @@ export type BrowserCommitmentContinuation =
 
 /** Core batch outcomes are closed; domain tools keep their own native result contracts. */
 export type BrowserBatchResult = (
-  | { status: 'completed'; reason?: never; actions: BrowserActionResult[]; continuation?: never }
+  | { status: 'completed'; reason?: never; cause?: never; actions: BrowserActionResult[]; continuation?: never }
   | {
       status: 'stopped';
       reason: BrowserStopReason;
+      cause?: BrowserStopCause;
       actions?: BrowserActionResult[];
       /** Next step when `reason === 'purchase_control'`; grants no purchase authority. */
       continuation?: BrowserCommitmentContinuation;

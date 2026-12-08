@@ -141,3 +141,36 @@ export const OPERATIONAL_CODES: ReadonlySet<string> = new Set([
   'handler-error',
   'transport-error',
 ]);
+
+/**
+ * Coarse structural sub-causes emitted on the four subtyped stop families (`not_actionable`, `stale_ref`,
+ * `blocked_address`, `speaks_as_principal`). Single-cause stops omit `cause`. Disjoint from `OPERATIONAL_CODES`
+ * and free of imports so container tool tests, host diagnostics, evidence, and audit tools share one allowlist.
+ */
+export const BROWSER_STOP_CAUSES = [
+  // not_actionable
+  'target_covered',
+  'target_hidden',
+  'target_disabled',
+  'target_detached',
+  'unreadable_control',
+  'actionability_timeout',
+  // stale_ref
+  'generation_mismatch',
+  'document_changed',
+  'frame_changed',
+  'ref_not_found',
+  'observation_raced',
+  // blocked_address
+  'control_address_blocked',
+  'navigation_blocked',
+  'frames_unready',
+  // speaks_as_principal
+  'chat_frame',
+  'free_text_region',
+  'speaking_control',
+] as const;
+
+export type BrowserStopCause = (typeof BROWSER_STOP_CAUSES)[number];
+
+export const BROWSER_STOP_CAUSE_SET: ReadonlySet<string> = new Set(BROWSER_STOP_CAUSES);

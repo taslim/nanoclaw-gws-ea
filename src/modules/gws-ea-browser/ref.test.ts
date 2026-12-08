@@ -48,4 +48,10 @@ it('resolves a prefixed reference and still rejects it after its observation gen
   await expect(pinBrowserRefs(page, [{ ref: 'f2e17', generation: observation.generation }])).rejects.toMatchObject({
     reason: 'stale_ref',
   });
+  // Document-scoped continuity accepts an unchanged ref on the same un-navigated document.
+  const reused = await pinBrowserRefs(page, [{ ref: 'f2e17', generation: observation.generation }], {
+    continuity: 'document',
+  });
+  expect(reused.get('f2e17')?.element).toBe(element);
+  await disposeBrowserRefs(reused);
 });
