@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 import * as controlFacts from './control-facts.js';
-import { nativeClick } from './native-click.js';
+import { nativeClick, NativeClickActionabilityError } from './native-click.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -249,5 +249,63 @@ describe('nativeClick', () => {
     );
     expect(labelClick).not.toHaveBeenCalled();
     expect(labelDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('throws typed NativeClickActionabilityError causes from structured probe states without parsing Playwright error strings', async () => {
+    const covered = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'covered' }),
+      click: async () => {
+        throw new errors.TimeoutError('generic message mentioning disabled and detached');
+      },
+    });
+    await expect(nativeClick(covered, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_covered',
+    });
+
+    const hidden = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'not_visible' }),
+      click: async () => {
+        throw new errors.TimeoutError('generic message');
+      },
+    });
+    await expect(nativeClick(hidden, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_hidden',
+    });
+
+    const disabled = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'disabled' }),
+      click: async () => {
+        throw new errors.TimeoutError('generic message');
+      },
+    });
+    await expect(nativeClick(disabled, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_disabled',
+    });
+
+    const detached = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'detached' }),
+      click: async () => undefined,
+    });
+    const detachedError = await nativeClick(detached, { timeout: 120, noWaitAfter: true }).catch(
+      (error: unknown) => error,
+    );
+    expect(detachedError).toBeInstanceOf(NativeClickActionabilityError);
+    expect(detachedError).toBeInstanceOf(errors.TimeoutError);
+    expect((detachedError as NativeClickActionabilityError).cause).toBe('target_detached');
+
+    const fallback = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'center' }),
+      click: async () => {
+        throw new errors.TimeoutError('Element is covered by another element');
+      },
+    });
+    await expect(nativeClick(fallback, { timeout: 120, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'actionability_timeout',
+    });
   });
 });

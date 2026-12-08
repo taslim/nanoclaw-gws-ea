@@ -3,7 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import Ajv from 'ajv';
 
-import { OPERATIONAL_CODES } from '../../../../src/modules/gws-ea-browser/operational-codes.js';
+import {
+  BROWSER_STOP_CAUSES,
+  BROWSER_STOP_CAUSE_SET,
+  OPERATIONAL_CODES,
+} from '../../../../src/modules/gws-ea-browser/operational-codes.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
 import {
@@ -438,14 +442,23 @@ describe('the browser tools', () => {
     const named = new Set(descriptions.match(/\b[a-z]+(?:_[a-z]+)+\b/gu));
     expect(
       [...named].filter(
-        (name) => !OPERATIONAL_CODES.has(name) && !tools.has(name) && !fields.has(name) && !NOT_CODES.has(name),
+        (name) =>
+          !OPERATIONAL_CODES.has(name) &&
+          !BROWSER_STOP_CAUSE_SET.has(name) &&
+          !tools.has(name) &&
+          !fields.has(name) &&
+          !NOT_CODES.has(name),
       ),
     ).toEqual([]);
     for (const code of UNNAMED_CODES) expect(OPERATIONAL_CODES.has(code)).toBe(true);
+    for (const cause of BROWSER_STOP_CAUSES) expect(OPERATIONAL_CODES.has(cause)).toBe(false);
     expect(
       [...OPERATIONAL_CODES].filter(
         (code) => !UNNAMED_CODES.has(code) && !new RegExp(`(?<![\\w-])${code}(?![\\w-])`, 'u').test(descriptions),
       ),
+    ).toEqual([]);
+    expect(
+      BROWSER_STOP_CAUSES.filter((cause) => !new RegExp(`(?<![\\w-])${cause}(?![\\w-])`, 'u').test(descriptions)),
     ).toEqual([]);
   });
 
@@ -554,5 +567,21 @@ describe('a browser request that times out', () => {
     expect(purchase.tool.description).toContain('without pressing the commit control');
     expect(purchase.tool.description).toContain('with reason preparing');
     expect(runRecipe.tool.description).toContain('before a free or paid commit');
+  });
+
+  it('preserves closed-enum stop cause through request_status', async () => {
+    await timedOut(browser, { actions: [{ kind: 'click', ref: 'e4', generation: 1 }] });
+    const request = getUndeliveredMessages()[0];
+    const stopped = {
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_covered' }],
+      repeat_safe: false,
+    };
+    answer(request.id, stopped);
+    expect(await requestStatus.handler({ request_id: request.id })).toEqual({
+      content: [{ type: 'text', text: JSON.stringify(stopped) }],
+    });
   });
 });

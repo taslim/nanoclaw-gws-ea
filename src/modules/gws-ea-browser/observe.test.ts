@@ -364,7 +364,10 @@ it('retries snapshotBrowserStructure with fresh secret scans on transient frame 
       },
     }),
   } as unknown as Page;
-  await expect(snapshotBrowserStructure(racingPage)).rejects.toMatchObject({ reason: 'stale_ref' });
+  await expect(snapshotBrowserStructure(racingPage)).rejects.toMatchObject({
+    reason: 'stale_ref',
+    cause: 'observation_raced',
+  });
   // A subsequent clean snapshot starts at generation 1 (never poisoned by the failed retries).
   let shouldRace = false;
   (racingPage as unknown as { locator: () => { ariaSnapshotJSON: () => Promise<unknown> } }).locator = () => ({
@@ -446,6 +449,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
   // Strict default rejects g1; document continuity accepts g1 for unchanged main and un-navigated child iframe refs.
   await expect(pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }])).rejects.toMatchObject({
     reason: 'stale_ref',
+    cause: 'generation_mismatch',
   });
   const docPinned = await pinBrowserRefs(
     page,
@@ -465,7 +469,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
   expect(g3.generation).toBe(g2.generation + 1);
   await expect(
     pinBrowserRefs(page, [{ ref: 'f1e2', generation: g1.generation }], { continuity: 'document' }),
-  ).rejects.toMatchObject({ reason: 'stale_ref' });
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'frame_changed' });
   expect(
     (await pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }], { continuity: 'document' })).get('e1'),
   ).toBeDefined();
@@ -475,7 +479,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
   await observePage(page);
   await expect(
     pinBrowserRefs(page, [{ ref: 'e1', generation: g1.generation }], { continuity: 'document' }),
-  ).rejects.toMatchObject({ reason: 'stale_ref' });
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'ref_not_found' });
 
   // Main navigation when mainDocument is undefined fails closed on earlier refs.
   tree = [{ role: 'button', name: 'Keep', ref: 'e1' }];
@@ -485,7 +489,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
   await observePage(page);
   await expect(
     pinBrowserRefs(page, [{ ref: 'e1', generation: g5.generation }], { continuity: 'document' }),
-  ).rejects.toMatchObject({ reason: 'stale_ref' });
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
 
   // invalidateBrowserRefs raises minValidGeneration so pre-invalidation refs fail closed even after re-observe.
   loaderId = 'doc-2';
@@ -494,7 +498,7 @@ it('supports document-scoped continuity for browser within/pins while rejecting 
   await observePage(page);
   await expect(
     pinBrowserRefs(page, [{ ref: 'e1', generation: g7.generation }], { continuity: 'document' }),
-  ).rejects.toMatchObject({ reason: 'stale_ref' });
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
 });
 
 it('answers a later look with the changes alone when they are small, and with the snapshot otherwise', async () => {

@@ -142,6 +142,7 @@ function fixture(origin = 'https://www.shop.example') {
   } as unknown as BrowserExecutionContext;
   vi.spyOn(navigation, 'ensureBrowserNavigationGuard').mockResolvedValue({
     reason: () => undefined,
+    cause: () => undefined,
     clearReason: () => undefined,
     holdSubmissions: () => undefined,
     allowSubmissions: () => undefined,

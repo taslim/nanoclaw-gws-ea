@@ -3,6 +3,21 @@ import { errors, type ElementHandle, type Page } from 'playwright-core';
 import { readPageControlFacts, resolveVerifiedLabelHandle } from './control-facts.js';
 import { classifyControlFacts } from './control-policy.js';
 
+export type NativeClickActionabilityCause =
+  'target_covered' | 'target_hidden' | 'target_disabled' | 'target_detached' | 'actionability_timeout';
+
+/**
+ * Typed non-forced click actionability stop carrying a closed-enum cause derived strictly from structured DOM probes
+ * (never by parsing raw Playwright error strings). Extends `errors.TimeoutError` so existing timeout callers retain
+ * identical semantics.
+ */
+export class NativeClickActionabilityError extends errors.TimeoutError {
+  readonly reason = 'not_actionable' as const;
+  constructor(readonly cause: NativeClickActionabilityCause) {
+    super(cause);
+  }
+}
+
 export interface NativeClickOptions {
   readonly timeout: number;
   readonly noWaitAfter?: true;
@@ -16,7 +31,9 @@ type ClickProbeResult =
   | { readonly kind: 'position'; readonly x: number; readonly y: number }
   | { readonly kind: 'interactive_child_only' }
   | { readonly kind: 'covered' }
-  | { readonly kind: 'not_visible' };
+  | { readonly kind: 'not_visible' }
+  | { readonly kind: 'disabled' }
+  | { readonly kind: 'detached' };
 
 interface DomRectLike {
   readonly left: number;
@@ -60,6 +77,7 @@ interface DomElementLike extends DomNodeLike {
   } | null;
   getAttribute(name: string): string | null;
   hasAttribute(name: string): boolean;
+  matches?(selector: string): boolean;
   getBoundingClientRect(): DomRectLike;
   getClientRects(): ArrayLike<DomRectLike>;
   scrollIntoView?(options?: {
@@ -154,6 +172,24 @@ function isValidPosition(
   );
 }
 
+function probeToCause(
+  probe: ClickProbeResult | undefined,
+  fallback: NativeClickActionabilityCause,
+): NativeClickActionabilityCause {
+  switch (probe?.kind) {
+    case 'detached':
+      return 'target_detached';
+    case 'disabled':
+      return 'target_disabled';
+    case 'covered':
+      return 'target_covered';
+    case 'not_visible':
+      return 'target_hidden';
+    default:
+      return fallback;
+  }
+}
+
 /**
  * Probes `element` in its own frame for a visible, uncovered hit-point where real browser hit-testing
  * lands on `element` or a non-interactive descendant of `element`. Returns a padding-box relative hint
@@ -167,7 +203,22 @@ async function probeClickablePoint(
   const result = await element.evaluate(
     (node, args) => {
       const el = node as unknown as DomElementLike;
-      if (!el || !el.isConnected) return { kind: 'not_visible' } as const;
+      if (!el || !el.isConnected) return { kind: 'detached' } as const;
+      const isDisabled = (target: DomElementLike): boolean => {
+        if (typeof target.matches === 'function' && target.matches(':disabled')) return true;
+        if (target.hasAttribute('disabled')) return true;
+        let current: DomNodeLike | null = target;
+        while (current) {
+          const asEl = current as Partial<DomElementLike>;
+          if (typeof asEl.getAttribute === 'function') {
+            const aria = asEl.getAttribute('aria-disabled');
+            if (aria && aria.trim().toLowerCase() === 'true') return true;
+          }
+          current = current.assignedSlot ?? current.parentNode ?? current.host ?? null;
+        }
+        return false;
+      };
+      if (isDisabled(el)) return { kind: 'disabled' } as const;
       if (args.scrollAlignment && typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ ...args.scrollAlignment, behavior: 'instant' });
       }
@@ -317,7 +368,14 @@ async function probeClickablePoint(
  */
 export async function nativeClick(element: ElementHandle, options: NativeClickOptions): Promise<void> {
   if (typeof element.evaluate !== 'function' || typeof element.scrollIntoViewIfNeeded !== 'function') {
-    await element.click(clickOptions(options, options.timeout));
+    try {
+      await element.click(clickOptions(options, options.timeout));
+    } catch (error) {
+      if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
+        throw new NativeClickActionabilityError('actionability_timeout');
+      }
+      throw error;
+    }
     return;
   }
 
@@ -325,6 +383,23 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   const remaining = (): number => deadline - Date.now();
   let attempt = 0;
   let triedLabelRedirect = false;
+  let lastCause: NativeClickActionabilityCause = 'actionability_timeout';
+
+  const runClick = async (
+    position: { readonly x: number; readonly y: number } | undefined,
+    timeout: number,
+    hintCause: NativeClickActionabilityCause,
+  ): Promise<void> => {
+    try {
+      await element.click(clickOptions(options, timeout, position));
+    } catch (error) {
+      if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
+        const finalProbe = await probeClickablePoint(element).catch(() => undefined);
+        throw new NativeClickActionabilityError(probeToCause(finalProbe, hintCause));
+      }
+      throw error;
+    }
+  };
 
   const tryVerifiedLabelClick = async (): Promise<boolean> => {
     if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) return false;
@@ -336,12 +411,19 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
       const leftForLabel = remaining();
       if (leftForLabel <= 0 || options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
-      await nativeClick(labelHandle, {
-        timeout: leftForLabel,
-        ...(options.noWaitAfter ? { noWaitAfter: true } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
-      });
-      return true;
+      try {
+        await nativeClick(labelHandle, {
+          timeout: leftForLabel,
+          ...(options.noWaitAfter ? { noWaitAfter: true } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof NativeClickActionabilityError && remaining() > 0 && !options.signal?.aborted) {
+          return false;
+        }
+        throw error;
+      }
     } finally {
       await labelHandle.dispose().catch(() => undefined);
     }
@@ -351,7 +433,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     const left = remaining();
     if (left <= 0) {
-      await element.click(clickOptions(options, 1));
+      await runClick(undefined, 1, lastCause);
       return;
     }
 
@@ -362,7 +444,15 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
           if (!(error instanceof errors.TimeoutError)) throw error;
         });
       } else {
-        await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+        try {
+          await element.scrollIntoViewIfNeeded({ timeout: Math.max(1, left) });
+        } catch (error) {
+          if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
+            const finalProbe = await probeClickablePoint(element).catch(() => undefined);
+            throw new NativeClickActionabilityError(probeToCause(finalProbe, 'actionability_timeout'));
+          }
+          throw error;
+        }
       }
     } else if (attempt <= RETRY_SCROLL_ALIGNMENTS.length) {
       scrollAlignment = RETRY_SCROLL_ALIGNMENTS[attempt - 1];
@@ -374,30 +464,32 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       probe = await probeClickablePoint(element, scrollAlignment);
     } catch (_error) {
       if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
-      await element.click(clickOptions(options, Math.max(1, remaining())));
+      await runClick(undefined, Math.max(1, remaining()), 'actionability_timeout');
       return;
     }
     if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     const afterProbe = remaining();
 
     switch (probe.kind) {
+      case 'detached':
+        throw new NativeClickActionabilityError('target_detached');
+      case 'disabled':
+        await runClick(undefined, Math.max(1, afterProbe), 'target_disabled');
+        return;
       case 'center':
       case 'interactive_child_only':
-        await element.click(clickOptions(options, Math.max(1, afterProbe)));
+        await runClick(undefined, Math.max(1, afterProbe), 'actionability_timeout');
         return;
       case 'position':
-        if (isValidPosition(probe)) {
-          await element.click(clickOptions(options, Math.max(1, afterProbe), probe));
-          return;
-        }
-        await element.click(clickOptions(options, Math.max(1, afterProbe)));
+        await runClick(isValidPosition(probe) ? probe : undefined, Math.max(1, afterProbe), 'actionability_timeout');
         return;
       case 'covered':
       case 'not_visible':
+        lastCause = probeToCause(probe, 'actionability_timeout');
         if (await tryVerifiedLabelClick()) return;
         attempt++;
         if (remaining() <= 0) {
-          await element.click(clickOptions(options, 1));
+          await runClick(undefined, 1, lastCause);
           return;
         }
         // Try alternative scroll alignments immediately before polling for transient covers.

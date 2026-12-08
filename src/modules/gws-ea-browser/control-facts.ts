@@ -1100,6 +1100,7 @@ interface PiercedNode {
 
 /** The page could not be read in an isolated world, so nothing about the control is known. */
 export class ControlFactsUnavailableError extends Error {
+  readonly cause = 'unreadable_control' as const;
   constructor() {
     super('The control could not be read in an isolated world');
   }

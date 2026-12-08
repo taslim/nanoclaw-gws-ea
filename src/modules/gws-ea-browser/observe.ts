@@ -15,6 +15,7 @@ import {
   type BrowserReplayUrl,
 } from './page-privacy.js';
 import type { CookieBannerReport } from './cookie-banners.js';
+import type { BrowserStopCause } from './operational-codes.js';
 import { withinTime } from './page-targets.js';
 
 /** A challenge is a blocked public read, including when it changed a recipe checkpoint. */
@@ -361,25 +362,26 @@ async function frameCurrent(
   return true;
 }
 
-async function refsCurrent(
+async function refStalenessCause(
   page: Page,
   refs: readonly BrowserRef[],
   continuity: BrowserRefContinuity = 'strict',
-): Promise<boolean> {
+): Promise<BrowserStopCause | undefined> {
   const state = stateFor(page);
   const { structure, scope, generation, minValidGeneration } = state;
-  if (!structure || !scope) return false;
-  const roots = continuity === 'document' ? ariaNodes(structure.tree) : undefined;
+  if (!structure || !scope) return generation > 0 ? 'document_changed' : 'generation_mismatch';
+  if (!(await mainDocumentCurrent(page, scope))) return 'document_changed';
   for (const ref of refs) {
-    if (!BROWSER_REF_PATTERN.test(ref.ref)) return false;
+    if (!BROWSER_REF_PATTERN.test(ref.ref)) return 'ref_not_found';
     if (continuity === 'strict') {
-      if (ref.generation !== generation) return false;
+      if (ref.generation !== generation) return 'generation_mismatch';
     } else {
-      if (ref.generation < minValidGeneration || ref.generation > generation) return false;
-      if (!roots || !findRef(roots, ref.ref)) return false;
+      if (ref.generation > generation) return 'generation_mismatch';
+      if (ref.generation < minValidGeneration) {
+        return minValidGeneration > 1 ? 'document_changed' : 'generation_mismatch';
+      }
     }
   }
-  if (!(await mainDocumentCurrent(page, scope))) return false;
   const prefixMinGen = new Map<string, number>();
   for (const ref of refs) {
     const prefix = /^(f\d+)e\d+$/u.exec(ref.ref)?.[1];
@@ -391,9 +393,16 @@ async function refsCurrent(
     if (
       !(await frameCurrent(page, state, structure.tree, scope, prefix, continuity === 'document' ? minGen : undefined))
     )
-      return false;
+      return 'frame_changed';
   }
-  return state.generation === generation && state.scope === scope;
+  if (continuity === 'document') {
+    const roots = ariaNodes(structure.tree);
+    for (const ref of refs) {
+      if (!findRef(roots, ref.ref)) return 'ref_not_found';
+    }
+  }
+  if (state.generation !== generation || state.scope !== scope) return 'observation_raced';
+  return undefined;
 }
 
 /** The latest page read uncut, for host checks such as challenge detection; agents receive the compact snapshot. */
@@ -466,8 +475,10 @@ async function readPage(
   changes: boolean,
 ): Promise<PageRead> {
   const state = stateFor(page);
-  if (options.within && !(await refsCurrent(page, [options.within], options.continuity ?? 'strict')))
-    throw new BrowserRefError('stale_ref');
+  if (options.within) {
+    const staleCause = await refStalenessCause(page, [options.within], options.continuity ?? 'strict');
+    if (staleCause) throw new BrowserRefError('stale_ref', staleCause);
+  }
   const structure = await snapshotBrowserStructure(page, {
     remaining: options.remaining,
     signal: options.signal,
@@ -479,7 +490,7 @@ async function readPage(
   let delta: PageRead['delta'];
   if (options.within) {
     const part = findRef(roots, options.within.ref);
-    if (!part) throw new BrowserRefError('stale_ref');
+    if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
     snapshot = compactSnapshot([part], presentNodes([part]));
   } else {
     snapshot = compactSnapshot(roots, state.text);
@@ -585,7 +596,9 @@ export async function browserRefForElement(
 ): Promise<BrowserRef> {
   const state = stateFor(page);
   const { structure, scope, generation } = state;
-  if (!structure || !scope || !(await mainDocumentCurrent(page, scope))) throw new BrowserRefError('stale_ref');
+  if (!structure || !scope)
+    throw new BrowserRefError('stale_ref', generation > 0 ? 'document_changed' : 'generation_mismatch');
+  if (!(await mainDocumentCurrent(page, scope))) throw new BrowserRefError('stale_ref', 'document_changed');
   const refs = (tree: unknown): string[] => {
     if (Array.isArray(tree)) return tree.flatMap(refs);
     if (!isRecord(tree)) return [];
@@ -607,12 +620,13 @@ export async function browserRefForElement(
       )
       .catch(() => false);
     if (sameElement) {
-      if (state.generation !== generation || state.scope !== scope || !(await mainDocumentCurrent(page, scope)))
-        throw new BrowserRefError('stale_ref');
+      if (!(await mainDocumentCurrent(page, scope))) throw new BrowserRefError('stale_ref', 'document_changed');
+      if (state.generation !== generation || state.scope !== scope)
+        throw new BrowserRefError('stale_ref', 'observation_raced');
       return { ref, generation };
     }
   }
-  throw new BrowserRefError('not_actionable');
+  throw new BrowserRefError('not_actionable', 'target_detached');
 }
 
 /** An ancillary native snapshot replaces Playwright's ref map even if its caller later fails. */
@@ -667,7 +681,7 @@ export async function snapshotBrowserStructure(
         await sleep(SNAPSHOT_RETRY_DELAYS_MS[attempt]);
         continue;
       }
-      throw new BrowserRefError('stale_ref');
+      throw new BrowserRefError('stale_ref', 'observation_raced');
     }
     const previousScope = state.scope;
     const generation = ++state.generation;
@@ -693,11 +707,14 @@ export async function snapshotBrowserStructure(
     state.structure = structure;
     return structuredClone(structure);
   }
-  throw new BrowserRefError('stale_ref');
+  throw new BrowserRefError('stale_ref', 'observation_raced');
 }
 
 export class BrowserRefError extends Error {
-  constructor(readonly reason: 'stale_ref' | 'not_actionable') {
+  constructor(
+    readonly reason: 'stale_ref' | 'not_actionable',
+    readonly cause?: BrowserStopCause,
+  ) {
     super(reason);
   }
 }
@@ -708,15 +725,17 @@ export async function pinBrowserRefs(
   refs: readonly BrowserRef[],
   options?: { readonly continuity?: BrowserRefContinuity },
 ): Promise<Map<string, PinnedBrowserRef>> {
-  if (refs.length && !(await refsCurrent(page, refs, options?.continuity ?? 'strict')))
-    throw new BrowserRefError('stale_ref');
+  if (refs.length) {
+    const staleCause = await refStalenessCause(page, refs, options?.continuity ?? 'strict');
+    if (staleCause) throw new BrowserRefError('stale_ref', staleCause);
+  }
   const pinned = new Map<string, PinnedBrowserRef>();
   try {
     for (const ref of refs) {
       if (pinned.has(ref.ref)) continue;
       const element = await page.getByRef(ref.ref).elementHandle({ timeout: 1_000 });
       const frame = await element?.ownerFrame();
-      if (!element || !frame) throw new BrowserRefError('not_actionable');
+      if (!element || !frame) throw new BrowserRefError('not_actionable', 'target_detached');
       pinned.set(ref.ref, { ...ref, element, frame });
     }
     return pinned;

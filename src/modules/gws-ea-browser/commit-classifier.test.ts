@@ -1020,7 +1020,12 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
   });
 
   const diagnostics = attempt.finish();
-  expect(diagnostics.events.filter((event) => event.source === 'host_refusal')).toHaveLength(1);
+  const refusals = diagnostics.events.filter((event) => event.source === 'host_refusal');
+  expect(refusals).toHaveLength(2);
+  expect(refusals).toMatchObject([
+    { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
+    { category: 'document', rule: 'purchase_control' },
+  ]);
 });
 
 describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter', () => {
@@ -1141,5 +1146,47 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
       reason: 'secret_field',
     });
     expect(secretSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('classifies detailed closed-enum causes for blocked_address and speaks_as_principal while omitting cause on single-cause stops', async () => {
+    const { classifyControlFactsDetailed } = await import('./control-policy.js');
+    expect(classifyControlFactsDetailed(button('Run', { href: 'javascript:alert(1)' }))).toEqual({
+      classification: 'blocked_address',
+      cause: 'control_address_blocked',
+    });
+    expect(
+      classifyControlFactsDetailed(button('Submit', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' })),
+    ).toEqual({
+      classification: 'blocked_address',
+      cause: 'control_address_blocked',
+    });
+    expect(classifyControlFactsDetailed(button('Send', { chatFrame: true }))).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'chat_frame',
+    });
+    expect(
+      classifyControlFactsDetailed(
+        button('Continue', {
+          region: {
+            dialog: false,
+            transaction: false,
+            modalOrder: false,
+            freeText: true,
+            commits: false,
+            accountFields: false,
+          },
+        }),
+      ),
+    ).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'free_text_region',
+    });
+    expect(classifyControlFactsDetailed(button('Post review'))).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'speaking_control',
+    });
+    expect(classifyControlFactsDetailed(button('Place order'))).toEqual({ classification: 'purchase_control' });
+    expect(classifyControlFactsDetailed(button('Change password'))).toEqual({ classification: 'account_security' });
+    expect(classifyControlFactsDetailed(button('Continue'))).toEqual({ classification: 'ordinary' });
   });
 });

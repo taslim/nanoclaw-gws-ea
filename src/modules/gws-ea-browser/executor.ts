@@ -1,5 +1,10 @@
 import { classifyControlFacts, classifyNavigationUrl, pressesControl } from './control-policy.js';
-import { beginBrowserDiagnosticAction, captureBrowserDiagnosticRefusal } from './diagnostics.js';
+import {
+  beginBrowserDiagnosticAction,
+  BROWSER_DIAGNOSTIC_RULES,
+  captureBrowserDiagnosticRefusal,
+} from './diagnostics.js';
+import type { BrowserStopCause } from './operational-codes.js';
 import path from 'node:path';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
@@ -28,7 +33,7 @@ import type { PurchaseFacts } from './fingerprint.js';
 import type { FreePressAnswer, FreePressFacts } from './free-press.js';
 import { stopForUnapprovedCommit, type UnapprovedCommit } from './incidents.js';
 import { SiteLeaseStore } from './leases.js';
-import { nativeClick } from './native-click.js';
+import { nativeClick, NativeClickActionabilityError } from './native-click.js';
 import {
   BrowserRefError,
   browserStructureFacts,
@@ -257,7 +262,11 @@ function pressFacts({ status: _status, ...facts }: FreePressAnswer): FreePressFa
 }
 
 class BrowserBatchStop extends Error {
-  constructor(readonly reason: BrowserStopReason) {
+  constructor(
+    readonly reason: BrowserStopReason,
+    readonly cause?: BrowserStopCause,
+    readonly diagnosticRecorded?: boolean,
+  ) {
     super(reason);
   }
 }
@@ -287,8 +296,10 @@ async function nativeAction(
     await act({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()), noWaitAfter: true });
   } catch (error) {
     // With no wait after it, an action that timed out never ran: its control stayed covered, hidden or disabled.
-    if (error instanceof errors.TimeoutError && context.remaining() > 0 && !context.signal.aborted)
-      throw new BrowserBatchStop('not_actionable');
+    if (error instanceof errors.TimeoutError && context.remaining() > 0 && !context.signal.aborted) {
+      const cause = error instanceof NativeClickActionabilityError ? error.cause : 'actionability_timeout';
+      throw new BrowserBatchStop('not_actionable', cause);
+    }
     throw error;
   }
 }
@@ -363,35 +374,45 @@ export async function unapprovedCommit(
   return undefined;
 }
 
-type GuardReason = ReturnType<BrowserNavigationGuard['reason']>;
-
-function batchErrorReason(
+function batchErrorStop(
   error: unknown,
-  blocked: GuardReason,
+  guard: BrowserNavigationGuard,
   context: BrowserOperationContext,
   page: Page,
-): BrowserStopReason {
-  if (
-    error instanceof BrowserBatchStop ||
-    error instanceof BrowserActivationError ||
-    error instanceof BrowserRefError ||
-    error instanceof BrowserConsentStop
-  )
-    return error.reason;
-  if (blocked) return blocked;
-  if (error instanceof BrowserLocatorError) return 'stale_ref';
-  if (error instanceof ControlFactsUnavailableError) return 'not_actionable';
-  if (error instanceof errors.TimeoutError || context.signal.aborted || !context.remaining()) return 'timeout';
-  if (page.isClosed()) return 'window_closed';
+): { readonly reason: BrowserStopReason; readonly cause?: BrowserStopCause } {
+  if (error instanceof BrowserBatchStop || error instanceof BrowserActivationError || error instanceof BrowserRefError)
+    return { reason: error.reason, ...(error.cause ? { cause: error.cause } : {}) };
+  if (error instanceof BrowserConsentStop) return { reason: error.reason };
+  const blocked = guard.reason();
+  if (blocked) {
+    const blockedCause = guard.cause();
+    return { reason: blocked, ...(blockedCause ? { cause: blockedCause } : {}) };
+  }
+  if (error instanceof BrowserLocatorError) return { reason: 'stale_ref', cause: 'ref_not_found' };
+  if (error instanceof ControlFactsUnavailableError) return { reason: 'not_actionable', cause: error.cause };
+  if (error instanceof errors.TimeoutError || context.signal.aborted || !context.remaining())
+    return { reason: 'timeout' };
+  if (page.isClosed()) return { reason: 'window_closed' };
   if (
     error instanceof Error &&
     !(error instanceof TypeError) &&
     /(?:Execution context was destroyed|Cannot find context with specified id|Frame was detached)/u.test(error.message)
   )
-    return 'stale_ref';
+    return { reason: 'stale_ref', cause: 'frame_changed' };
   if (error instanceof Error && /(?:element is not attached|element was detached)/iu.test(error.message))
-    return 'not_actionable';
+    return { reason: 'not_actionable', cause: 'target_detached' };
   throw new BrowserExecutionError();
+}
+
+function diagnosticAlreadyRecorded(
+  error: unknown,
+  guard: BrowserNavigationGuard,
+  stopReason: BrowserStopReason,
+): boolean {
+  if (error instanceof BrowserBatchStop || error instanceof BrowserActivationError) {
+    return error.diagnosticRecorded === true;
+  }
+  return guard.reason() === stopReason;
 }
 
 export async function executeBrowserBatch(
@@ -435,6 +456,7 @@ async function executeBatch(
   // The guard starts each operation clean, before its readiness pass.
   const guard = await ensureBrowserNavigationGuard(page);
   let reason: BrowserStopReason | undefined;
+  let cause: BrowserStopCause | undefined;
   /** The wordings a consent stop names, with the stop ids the job asks the principal with. */
   let consent: readonly ConsentStopView[] | undefined;
   let unapproved: UnapprovedCommit | undefined;
@@ -501,13 +523,13 @@ async function executeBatch(
     beginBrowserDiagnosticAction(page, 0);
     const requestedRefs = actions.flatMap(browserActionRefs);
     if (options.targets) {
-      if (options.targets.length !== requestedRefs.length) throw new BrowserRefError('stale_ref');
+      if (options.targets.length !== requestedRefs.length) throw new BrowserRefError('stale_ref', 'ref_not_found');
       for (const [index, ref] of requestedRefs.entries()) {
         if (refs.has(ref.ref)) continue;
         const element = await resolveLocator(page, options.targets[index]);
         try {
           const frame = await element.ownerFrame();
-          if (!frame) throw new BrowserRefError('stale_ref');
+          if (!frame) throw new BrowserRefError('stale_ref', 'frame_changed');
           refs.set(ref.ref, { ...ref, element, frame });
         } catch (error) {
           await element.dispose();
@@ -518,7 +540,10 @@ async function executeBatch(
     // Before any action runs, the principal's personal data goes onto no site but where the errand's delegator
     // disclosed it: each field's value goes to the site of the frame the field is in.
     const dataStop = await personalDataStop(context.store.db, context.job.id, actions, refs);
-    if (dataStop) return { answer: { status: 'stopped', reason: dataStop, repeat_safe: true } };
+    if (dataStop) {
+      captureBrowserDiagnosticRefusal(page)('action', undefined, dataStop);
+      return { answer: { status: 'stopped', reason: dataStop, repeat_safe: true } };
+    }
     for (let index = 0; index < actions.length; index++) {
       const action = actions[index];
       controls = new Map();
@@ -567,12 +592,19 @@ async function executeBatch(
           case 'navigate': {
             const classification = classifyNavigationUrl(action.url, 'document');
             if (classification !== 'ordinary') {
+              const navCause: BrowserStopCause | undefined =
+                classification === 'blocked_address'
+                  ? 'navigation_blocked'
+                  : classification === 'speaks_as_principal'
+                    ? 'speaking_control'
+                    : undefined;
               captureBrowserDiagnosticRefusal(page)(
                 'address',
                 { url: action.url, method: 'GET', resource: 'document' },
                 classification,
+                navCause,
               );
-              throw new BrowserBatchStop(classification);
+              throw new BrowserBatchStop(classification, navCause, true);
             }
             const lease = options.siteAccess
               ? { acquired: (await options.siteAccess(new URL(action.url))) === 'ordinary', waitingJobs: [] }
@@ -702,7 +734,7 @@ async function executeBatch(
           case 'form_input': {
             for (const field of action.fields) {
               const pinned = refs.get(field.ref);
-              if (!pinned) throw new BrowserBatchStop('stale_ref');
+              if (!pinned) throw new BrowserBatchStop('stale_ref', 'ref_not_found');
               recordField(pinned, await refuseFieldEntry(page, pinned, field.value));
             }
             await fieldInput(
@@ -789,7 +821,7 @@ async function executeBatch(
         const recording = recordings.at(-1);
         if (recording?.index === index) recording.facts = enrichBrowserActionFacts(page, recording.prepared, controls);
         const blocked = guard.reason();
-        if (blocked) throw new BrowserBatchStop(blocked);
+        if (blocked) throw new BrowserBatchStop(blocked, guard.cause(), true);
         if (pressed) {
           const commit = await unapprovedCommit(context, page, site, confirmedBefore);
           if (commit) throw new UnapprovedCommitStop(commit);
@@ -798,28 +830,30 @@ async function executeBatch(
         // Later actions were aimed at the checkout as it stood before the press; the agent reads what it opened.
         if (press) {
           reason = press.status;
+          cause = undefined;
           break;
         }
         if (navigation !== before) {
           reason = 'navigated';
+          cause = undefined;
           break;
         }
       } catch (error) {
         const recording = recordings.at(-1);
         if (recording?.index === index) recording.facts = enrichBrowserActionFacts(page, recording.prepared, controls);
-        if (
-          error instanceof BrowserBatchStop ||
-          error instanceof BrowserRefError ||
-          error instanceof BrowserConsentStop
-        )
-          captureBrowserDiagnosticRefusal(page)('action', undefined, error.reason);
-        reason = batchErrorReason(error, guard.reason(), context, page);
+        const stop = batchErrorStop(error, guard, context, page);
+        reason = stop.reason;
+        cause = stop.cause;
+        if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
+          captureBrowserDiagnosticRefusal(page)('action', undefined, stop.reason, stop.cause);
+        }
         if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
         if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
         results[index] = {
           index,
           status: 'stopped',
           reason,
+          ...(cause ? { cause } : {}),
           ...(consent ? { consent } : {}),
           ...(trace ? { trace_index: trace.index } : {}),
         };
@@ -827,10 +861,13 @@ async function executeBatch(
       }
     }
   } catch (error) {
-    if (error instanceof BrowserRefError || error instanceof BrowserLocatorError)
-      captureBrowserDiagnosticRefusal(page)('target', undefined, 'stale_ref');
-    reason = batchErrorReason(error, guard.reason(), context, page);
-    results[0] = { index: 0, status: 'stopped', reason };
+    const stop = batchErrorStop(error, guard, context, page);
+    reason = stop.reason;
+    cause = stop.cause;
+    if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
+      captureBrowserDiagnosticRefusal(page)('target', undefined, stop.reason, stop.cause);
+    }
+    results[0] = { index: 0, status: 'stopped', reason, ...(cause ? { cause } : {}) };
   } finally {
     page.off('framenavigated', navigated);
     await disposeBrowserRefs(refs);
@@ -866,8 +903,17 @@ async function executeBatch(
           if (scopedWithin && withinError instanceof BrowserRefError) {
             if (!unapproved && (!reason || reason === 'navigated')) {
               reason = withinError.reason;
+              cause = withinError.cause;
+              captureBrowserDiagnosticRefusal(page)('target', undefined, reason, cause);
               const lastIndex = results.length - 1;
-              if (lastIndex >= 0) results[lastIndex] = { ...results[lastIndex], status: 'stopped', reason };
+              if (lastIndex >= 0) {
+                results[lastIndex] = {
+                  ...results[lastIndex],
+                  status: 'stopped',
+                  reason,
+                  ...(cause ? { cause } : {}),
+                };
+              }
             }
             if (!page.isClosed()) {
               observation = await observePage(page, context.assertActive, look).catch(() => undefined);
@@ -878,12 +924,24 @@ async function executeBatch(
         }
       } catch (error) {
         if (!unapproved) {
-          const failure = batchErrorReason(error, guard.reason(), context, page);
+          const failure = batchErrorStop(error, guard, context, page);
           if (!reason || reason === 'navigated') {
-            reason = failure;
+            reason = failure.reason;
+            cause = failure.cause;
+            if (
+              !diagnosticAlreadyRecorded(error, guard, failure.reason) &&
+              BROWSER_DIAGNOSTIC_RULES.has(failure.reason)
+            ) {
+              captureBrowserDiagnosticRefusal(page)('target', undefined, failure.reason, failure.cause);
+            }
             if (actions.at(-1)?.kind === 'observe' && results.at(-1)?.status === 'completed') {
               const lastIndex = results.length - 1;
-              results[lastIndex] = { ...results[lastIndex], status: 'stopped', reason };
+              results[lastIndex] = {
+                ...results[lastIndex],
+                status: 'stopped',
+                reason,
+                ...(cause ? { cause } : {}),
+              };
             }
           }
         }
@@ -891,16 +949,24 @@ async function executeBatch(
     }
     // Playwright waits only for main-frame navigations, so a refusal inside a frame can land after its action.
     const blocked = guard.reason();
-    if ((!reason || reason === 'navigated') && blocked) reason = blocked;
+    if ((!reason || reason === 'navigated') && blocked) {
+      reason = blocked;
+      cause = guard.cause();
+    }
     // The whole page, not the agent's cut of it, decides what the page shows.
     const pageText = observation ? observedPageText(page) : '';
-    if (observation && (!reason || reason === 'navigated') && hasBrowserChallenge(pageText)) reason = 'challenge';
+    if (observation && (!reason || reason === 'navigated') && hasBrowserChallenge(pageText)) {
+      reason = 'challenge';
+      cause = undefined;
+    }
     if (
       observation &&
       (!reason || reason === 'navigated') &&
       /(?:sign in to continue|log in to continue|please sign in)/iu.test(pageText)
-    )
+    ) {
       reason = 'sign_in_wall';
+      cause = undefined;
+    }
     continuation =
       reason === 'purchase_control'
         ? commitAttempted
@@ -933,7 +999,12 @@ async function executeBatch(
   return {
     answer: {
       ...(reason
-        ? { status: 'stopped' as const, reason, ...(continuation ? { continuation } : {}) }
+        ? {
+            status: 'stopped' as const,
+            reason,
+            ...(cause ? { cause } : {}),
+            ...(continuation ? { continuation } : {}),
+          }
         : { status: 'completed' as const }),
       ...(consent ? { consent } : {}),
       ...(press ? { press: pressFacts(press) } : {}),

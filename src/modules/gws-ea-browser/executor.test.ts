@@ -11,6 +11,9 @@ import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import './index.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
 import type { BrowserExecutionContext } from './actions.js';
+import { BrowserDiagnosticAttempt } from './diagnostics.js';
+import { ControlFactsUnavailableError } from './control-facts.js';
+import * as pageTargets from './page-targets.js';
 import { registerPageSecret } from './page-privacy.js';
 
 let loginRoot: string;
@@ -276,13 +279,160 @@ it('returns consistent stopped action status, fresh full-page observation, and c
     expect(vanished).toMatchObject({
       status: 'stopped',
       reason: 'stale_ref',
+      cause: 'ref_not_found',
       actions: [
         { index: 0, status: 'completed' },
-        { index: 1, status: 'stopped', reason: 'stale_ref' },
+        { index: 1, status: 'stopped', reason: 'stale_ref', cause: 'ref_not_found' },
       ],
     });
     expect(vanished.observation?.snapshot).toContain('button "Continue" [ref=e1]');
     expect(vanished.observation?.snapshot).not.toContain('Panel');
+  } finally {
+    await closeDb();
+  }
+});
+
+it('emits exactly one site-attributed host_refusal with closed-enum cause across all stop paths and omits cause on single-cause stops', async () => {
+  await runMigrations(await initTestDb());
+  try {
+    const mainFrame = { url: () => 'https://tickets.shop.example/checkout' };
+    let elementHandleResult: unknown = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+    let snapshotThrows: Error | undefined;
+    const page = {
+      url: () => 'https://tickets.shop.example/checkout',
+      context: () => ({
+        newCDPSession: async () => ({
+          on() {},
+          once() {},
+          detach: async () => undefined,
+          send: async (method: string) =>
+            method === 'Page.getFrameTree'
+              ? { frameTree: { frame: { loaderId: 'doc-1' } } }
+              : { targetInfo: { targetId: 'page' } },
+        }),
+        browser: () => ({
+          version: () => '155.0.0.0',
+          once() {},
+          newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }),
+        }),
+      }),
+      on() {},
+      off() {},
+      once() {},
+      frames: () => [mainFrame],
+      mainFrame: () => mainFrame,
+      isClosed: () => false,
+      mouse: { wheel: async () => undefined },
+      locator: () => ({
+        ariaSnapshotJSON: async () => {
+          if (snapshotThrows) {
+            const err = snapshotThrows;
+            snapshotThrows = undefined;
+            throw err;
+          }
+          return [{ role: 'button', name: 'Continue', ref: 'e1' }];
+        },
+      }),
+      getByRef: () => ({
+        elementHandle: async () => elementHandleResult,
+      }),
+    } as unknown as Page;
+    const context = {
+      job: { id: 'job-diag' },
+      request: { id: 'req-diag' },
+      page: async () => page,
+      assertActive: async () => undefined,
+      wakeWaiters: async () => undefined,
+      remaining: () => 90_000,
+      signal: new AbortController().signal,
+      store: { db: getDb() },
+    } as unknown as BrowserExecutionContext;
+
+    const runWithDiagnostics = async (actions: Record<string, unknown>[], requestId: string) => {
+      const diag = new BrowserDiagnosticAttempt({ jobId: 'job-diag', requestId, action: 'browser' });
+      diag.observe(page);
+      const result = await executeBrowserBatch(context, { actions }, { record: false });
+      const refusals = diag.finish().events.filter((event) => event.source === 'host_refusal');
+      return { result, refusals };
+    };
+
+    const initial = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
+    const gen = initial.observation!.generation;
+
+    // 1. Blocked navigate emits exactly 1 host_refusal (not 2) with cause: 'navigation_blocked'.
+    const blockedNav = await runWithDiagnostics([{ kind: 'navigate', url: 'javascript:alert(1)' }], 'nav-blocked');
+    expect(blockedNav.result).toMatchObject({
+      status: 'stopped',
+      reason: 'blocked_address',
+      cause: 'navigation_blocked',
+      actions: [{ index: 0, status: 'stopped', reason: 'blocked_address', cause: 'navigation_blocked' }],
+    });
+    expect(blockedNav.refusals).toHaveLength(1);
+    expect(blockedNav.refusals[0]).toMatchObject({
+      category: 'address',
+      rule: 'blocked_address',
+      cause: 'navigation_blocked',
+    });
+
+    // 2. pinBrowserRefs detached element emits rule: 'not_actionable' (not 'stale_ref') with cause: 'target_detached'.
+    elementHandleResult = null;
+    const detachedPin = await runWithDiagnostics([{ kind: 'click', ref: 'e1', generation: gen }], 'pin-detached');
+    expect(detachedPin.result).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_detached',
+      actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_detached' }],
+    });
+    expect(detachedPin.refusals).toHaveLength(1);
+    expect(detachedPin.refusals[0]).toMatchObject({
+      category: 'target',
+      site: 'shop.example',
+      rule: 'not_actionable',
+      cause: 'target_detached',
+    });
+    elementHandleResult = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+
+    // 3. Post-batch observe throwing ControlFactsUnavailableError emits 1 host_refusal with unreadable_control.
+    snapshotThrows = new ControlFactsUnavailableError();
+    const unreadableObserve = await runWithDiagnostics([{ kind: 'observe' }], 'obs-unreadable');
+    expect(unreadableObserve.result).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'unreadable_control',
+    });
+    expect(unreadableObserve.refusals).toHaveLength(1);
+    expect(unreadableObserve.refusals[0]).toMatchObject({
+      category: 'target',
+      site: 'shop.example',
+      rule: 'not_actionable',
+      cause: 'unreadable_control',
+    });
+
+    // 4. Pre-batch frames_unready emits 1 host_refusal with cause: 'frames_unready'.
+    vi.spyOn(pageTargets, 'pageTargetsReady').mockResolvedValueOnce(false);
+    const unready = await runWithDiagnostics([{ kind: 'observe' }], 'frames-unready');
+    expect(unready.result).toMatchObject({
+      status: 'stopped',
+      reason: 'blocked_address',
+      cause: 'frames_unready',
+      repeat_safe: true,
+    });
+    expect(unready.refusals).toHaveLength(1);
+    expect(unready.refusals[0]).toMatchObject({
+      category: 'document',
+      site: 'shop.example',
+      rule: 'blocked_address',
+      cause: 'frames_unready',
+    });
+
+    // 5. Single-cause stop (secret_field on screenshot) emits 1 host_refusal and omits cause.
+    registerPageSecret(page, 'secret-token');
+    const secretStop = await runWithDiagnostics([{ kind: 'screenshot' }], 'secret-stop');
+    expect(secretStop.result).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+    expect(secretStop.result).not.toHaveProperty('cause');
+    expect(secretStop.refusals).toHaveLength(1);
+    expect(secretStop.refusals[0]).toMatchObject({ category: 'action', rule: 'secret_field' });
+    expect(secretStop.refusals[0]).not.toHaveProperty('cause');
   } finally {
     await closeDb();
   }

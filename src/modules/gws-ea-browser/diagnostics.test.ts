@@ -196,3 +196,71 @@ it('retains host refusals and HTTP error responses by evicting routine 2xx respo
   );
   expect(result.events).toContainEqual(expect.objectContaining({ source: 'http_response', status: 500 }));
 });
+
+it('allowlists closed-enum refusal causes, records not_actionable, populates public page site, and strips private/canary values', () => {
+  const events = new EventEmitter();
+  let currentUrl = 'https://tickets.ticketmaster.com/event/123?secret=PRIVATE_CANARY';
+  const page = Object.assign(events, {
+    url: () => currentUrl,
+    isClosed: () => false,
+    context: () => ({ browser: () => ({ version: () => '155.0.0.0' }) }),
+  }) as unknown as Page;
+
+  const capture = attempt('request-causes');
+  capture.observe(page);
+  captureBrowserDiagnosticRefusal(page)('action', undefined, 'not_actionable', 'target_covered');
+  captureBrowserDiagnosticRefusal(page)(
+    'target',
+    undefined,
+    'stale_ref',
+    'PRIVATE_CANARY_not_a_valid_cause' as unknown as 'ref_not_found',
+  );
+  currentUrl = 'http://localhost:8080/internal/PRIVATE_CANARY';
+  captureBrowserDiagnosticRefusal(page)('action', undefined, 'not_actionable', 'target_hidden');
+  currentUrl = 'http://192.168.1.50/admin';
+  captureBrowserDiagnosticRefusal(page)('action', undefined, 'blocked_address', 'frames_unready');
+  currentUrl = 'https://secret-shop.fixture.example/checkout';
+  captureBrowserDiagnosticRefusal(page)('action', undefined, 'speaks_as_principal', 'chat_frame');
+  registerPageSecret(page, 'fixture');
+
+  const result = capture.finish();
+  expect(result.events).toMatchObject([
+    {
+      source: 'host_refusal',
+      category: 'action',
+      site: 'ticketmaster.com',
+      rule: 'not_actionable',
+      cause: 'target_covered',
+    },
+    {
+      source: 'host_refusal',
+      category: 'target',
+      site: 'ticketmaster.com',
+      rule: 'stale_ref',
+    },
+    {
+      source: 'host_refusal',
+      category: 'action',
+      rule: 'not_actionable',
+      cause: 'target_hidden',
+    },
+    {
+      source: 'host_refusal',
+      category: 'action',
+      rule: 'blocked_address',
+      cause: 'frames_unready',
+    },
+    {
+      source: 'host_refusal',
+      category: 'action',
+      rule: 'speaks_as_principal',
+      cause: 'chat_frame',
+    },
+  ]);
+  expect(result.events[1]).not.toHaveProperty('cause');
+  expect(result.events[2]).not.toHaveProperty('site');
+  expect(result.events[3]).not.toHaveProperty('site');
+  expect(result.events[4]).not.toHaveProperty('site');
+  expect(JSON.stringify(result)).not.toContain('PRIVATE_CANARY');
+  expect(JSON.stringify(result).toLowerCase()).not.toContain('fixture');
+});

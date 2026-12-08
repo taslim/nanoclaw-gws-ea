@@ -4,6 +4,7 @@ import { httpsOrigin, type CredentialKind } from './authentication-signatures.js
 import { consentClassChoice } from './consent.js';
 import type { ControlFacts } from './control-facts.js';
 import { merchantSignatures } from './merchant-signatures.js';
+import type { BrowserStopCause } from './operational-codes.js';
 
 /** `submit` is an Enter or a host submit, which presses the control it is aimed at. */
 export type ActivationKind = 'click' | 'submit' | 'select' | 'download';
@@ -88,11 +89,20 @@ export function pressesControl(facts: ControlFacts, kind: ActivationKind): boole
   );
 }
 
+export interface ControlClassification {
+  readonly classification: ActionClass;
+  readonly cause?: BrowserStopCause;
+}
+
 /**
- * The open rule. Every control is decided fresh, in this order: blocked address, account security, speaking,
+ * The open rule with its closed-enum structural sub-cause for `blocked_address` and `speaks_as_principal`.
+ * Every control is decided fresh, in this order: blocked address, account security, speaking,
  * consent-class controls, purchase vocabulary, a commit on a transaction page, then ordinary.
  */
-export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind = 'click'): ActionClass {
+export function classifyControlFactsDetailed(
+  facts: ControlFacts,
+  kind: ActivationKind = 'click',
+): ControlClassification {
   const names = [facts.name, facts.visibleLabel ?? ''].map((name) => name.trim()).filter(Boolean);
   const evidence = names.join(' ');
   const pressed = pressesControl(facts, kind);
@@ -108,7 +118,8 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
           submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
         )
       : undefined;
-  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address')) return 'blocked_address';
+  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address'))
+    return { classification: 'blocked_address', cause: 'control_address_blocked' };
   const routes: ActionClass[] = [
     ...(hrefRoute ? [hrefRoute] : []),
     ...(formRoute && (submitsForm || formRoute !== 'blocked_address') ? [formRoute] : []),
@@ -119,18 +130,21 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
     routes.includes('account_security') ||
     (pressed && facts.accountPage === true && region?.accountFields === true)
   )
-    return 'account_security';
+    return { classification: 'account_security' };
+  if ((pressed || kind === 'submit') && facts.chatFrame === true)
+    return { classification: 'speaks_as_principal', cause: 'chat_frame' };
   if (
     speaking.test(evidence) ||
     speakingName.test(evidence) ||
     (pressed && names.some((name) => speakingPress.test(name))) ||
-    routes.includes('speaks_as_principal') ||
-    ((pressed || kind === 'submit') && facts.chatFrame === true) ||
-    (pressed && region?.freeText === true && !region.commits)
+    routes.includes('speaks_as_principal')
   )
-    return 'speaks_as_principal';
+    return { classification: 'speaks_as_principal', cause: 'speaking_control' };
+  if (pressed && region?.freeText === true && !region.commits)
+    return { classification: 'speaks_as_principal', cause: 'free_text_region' };
   const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
-  if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction })) return 'consent_control';
+  if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction }))
+    return { classification: 'consent_control' };
   const ordinaryEntryLink = Boolean(facts.href) && !facts.scripted && !inTransaction;
   const labelCommits =
     !pressed && !facts.href ? false : ordinaryEntryLink ? commitPurchase.test(evidence) : purchase.test(evidence);
@@ -141,10 +155,18 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
     (facts.feeTerms === true &&
       names.some((name) => cancellation.test(name) || (bareCancel.test(name) && region?.dialog !== true)))
   )
-    return 'purchase_control';
+    return { classification: 'purchase_control' };
   if (pressed && inTransaction && !(names.length > 0 && names.every((name) => preparation.test(name))))
-    return 'purchase_control';
-  return 'ordinary';
+    return { classification: 'purchase_control' };
+  return { classification: 'ordinary' };
+}
+
+/**
+ * The open rule. Every control is decided fresh, in this order: blocked address, account security, speaking,
+ * consent-class controls, purchase vocabulary, a commit on a transaction page, then ordinary.
+ */
+export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind = 'click'): ActionClass {
+  return classifyControlFactsDetailed(facts, kind).classification;
 }
 
 const ACTION_PARAMETER = /^(?:action|operation|intent|command|do)$/iu;
