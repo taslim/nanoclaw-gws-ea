@@ -186,7 +186,7 @@ export async function activateControl(
   if (pressed || (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined))) {
     // A script-driven group submits without a form, so a held value refuses every press, not only its own form's.
     if (await pageFieldHoldsHostSecret(page)) throw new BrowserActivationError('secret_field');
-    await consentBeforeSubmission(page, element, intent);
+    if (pressed) await consentBeforeSubmission(page, element, intent);
   }
   const guard = await ensureBrowserNavigationGuard(page);
   await guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, operation);
@@ -245,6 +245,12 @@ export interface BrowserNavigationGuard {
   ): Promise<T>;
   /** Resolves once every ordinary action's script-request window on the page has closed. */
   actionsSettled(): Promise<void>;
+  /**
+   * Runs an auxiliary host action (such as rejecting a cookie banner) isolated from the caller's refusal state:
+   * awaits prior action windows, runs `operation`, awaits its own windows, and restores the prior refusal reason
+   * unless an uncovered page target occurred meanwhile.
+   */
+  runIsolated<T>(operation: () => Promise<T>): Promise<T>;
 }
 const navigationGuards = new WeakMap<Page, Promise<BrowserNavigationGuard>>();
 
@@ -418,8 +424,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   let generation = 0;
   // The site the job's lease admitted the page's top-level document to: what a document between operations is judged by.
   let leasedSite: string | undefined;
+  let uncoveredTargets = 0;
   // Any page-target setting that cannot reach a later frame stops the operation in progress.
   onUncoveredPageTarget(page, () => {
+    ++uncoveredTargets;
     blocked = 'blocked_address';
   });
   const browser = page.context().browser();
@@ -724,6 +732,17 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     async actionsSettled() {
       while (settling.size) await Promise.all(settling);
+    },
+    async runIsolated<T>(operation: () => Promise<T>): Promise<T> {
+      while (settling.size) await Promise.all(settling);
+      const priorBlocked = blocked;
+      const priorUncovered = uncoveredTargets;
+      try {
+        return await operation();
+      } finally {
+        while (settling.size) await Promise.all(settling);
+        if (uncoveredTargets === priorUncovered) blocked = priorBlocked;
+      }
     },
   };
 }

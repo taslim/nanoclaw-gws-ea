@@ -13,7 +13,7 @@ import { genericCheckoutSignature } from './generic-signature.js';
  * `secret_field`: a press while a field holds a password or code the host filled, which only the host's own sign-in
  * and credential paths submit.
  */
-export type ActivationRefusal = Exclude<ActionClass, 'ordinary'> | 'secret_field';
+export type ActivationRefusal = Exclude<ActionClass, 'ordinary'> | 'secret_field' | 'not_actionable';
 
 export class BrowserActivationError extends Error {
   constructor(readonly reason: ActivationRefusal) {
@@ -33,6 +33,7 @@ export async function consentBeforeSubmission(
   const consent = await runConsentPass(page, element, { scope: intent.scope, assertActive: intent.assertActive });
   if (consent.status === 'consent_required') throw new BrowserConsentStop(consent.stops);
   if (consent.status === 'add_on') throw new BrowserActivationError('purchase_control');
+  if (consent.status === 'unsettled') throw new BrowserActivationError('not_actionable');
 }
 
 /**

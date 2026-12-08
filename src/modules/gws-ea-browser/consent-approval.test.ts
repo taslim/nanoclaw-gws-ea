@@ -642,7 +642,12 @@ describe.skipIf(!chromePath)('an approved wording in native Chrome', { timeout: 
     expect(stopped.stops).toEqual([{ stop_id: stopId, site: 'join.example', wording: WORDING }]);
     expect(await ask(String(stopId), 'consent-1')).toMatchObject({ status: 'awaiting_principal' });
     await click((await approvals())[0]);
-    expect(await pass(page.locator('#join-button'))).toEqual({ status: 'ready', agreements: [], addOns: [] });
+    expect(await pass(page.locator('#join-button'))).toEqual({
+      status: 'ready',
+      agreements: [],
+      addOns: [],
+      changed: true,
+    });
     const states = await page.locator('input[type="checkbox"]').evaluateAll((boxes) =>
       boxes.map((node) => {
         const box = node as unknown as { name: string; checked: boolean };

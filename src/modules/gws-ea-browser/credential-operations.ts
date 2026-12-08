@@ -782,6 +782,8 @@ async function consentStop(
       };
     case 'add_on':
       return { outcome: refused('purchase_control') };
+    case 'unsettled':
+      return { outcome: refused('not_actionable') };
   }
 }
 

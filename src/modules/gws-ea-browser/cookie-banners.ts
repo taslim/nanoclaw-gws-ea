@@ -18,8 +18,10 @@ import type { ElementHandle, Page } from 'playwright-core';
 
 import { isolationSelector } from './authentication-submit.js';
 import { BrowserActivationError } from './activation.js';
-import { activateControl, type ActivationIntent } from './commit-classifier.js';
+import { activateControl, ensureBrowserNavigationGuard, type ActivationIntent } from './commit-classifier.js';
+import { BrowserConsentStop } from './consent.js';
 import { frameGone, record } from './control-facts.js';
+import { withoutBrowserDiagnosticRefusals } from './diagnostics.js';
 import { nativeClick } from './native-click.js';
 import {
   bounded,
@@ -102,7 +104,7 @@ const BANNER_VOCABULARY = {
   /** An element named as a consent banner by its id, class or label. */
   bannerName: /cookie|consent|gdpr|ccpa|privacy|\bcmp\b/iu,
   reject: labels([
-    String.raw`(?:reject|decline|deny|refuse|disagree)(?:\s+(?:to\s+)?all)?(?:\s+(?:optional|non-?essential|additional))?(?:\s+cookies)?(?:\s*(?:and|&)\s*close)?`,
+    String.raw`(?:no,?\s+)?(?:reject|decline|deny|refuse|disagree)(?:\s+(?:to\s+)?all)?(?:\s+(?:optional|non-?essential|additional))?(?:\s+cookies)?(?:\s*(?:and|&)\s*close)?`,
     String.raw`(?:i\s+)?(?:do\s+not|don't)\s+(?:accept|agree|consent)|i\s+(?:decline|refuse)`,
     String.raw`continue\s+without\s+(?:accepting|agreeing)`,
     String.raw`(?:(?:accept|allow|use|continue\s+with)\s+)?(?:only\s+)?${necessary}(?:\s+cookies)?\s+only`,
@@ -759,24 +761,37 @@ async function press(
     const target = await round.handle(banner, control);
     element = target;
     if (!target) return 'failed';
-    await activateControl(
-      page,
-      target,
-      async () => {
-        await operation.assertActive?.();
-        await nativeClick(target, { timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS) });
-      },
-      undefined,
-      {
-        ...operation,
-        kind: 'click',
-        remaining: () => Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
-      },
+    const guard = await ensureBrowserNavigationGuard(page);
+    const scope = operation.scope ? { ...operation.scope, recordStops: false } : undefined;
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(page, async () => {
+        try {
+          await activateControl(
+            page,
+            target,
+            async () => {
+              await operation.assertActive?.();
+              await nativeClick(target, {
+                timeout: Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
+              });
+            },
+            undefined,
+            {
+              ...operation,
+              ...(scope ? { scope } : {}),
+              kind: 'click',
+              remaining: () => Math.min(PRESS_TIMEOUT_MS, operation.remaining?.() ?? PRESS_TIMEOUT_MS),
+            },
+          );
+        } finally {
+          await guard.actionsSettled();
+        }
+      }),
     );
     return 'pressed';
     // eslint-disable-next-line no-catch-all/no-catch-all -- a press that cannot complete is a reject that failed
   } catch (error) {
-    return error instanceof BrowserActivationError ? 'refused' : 'failed';
+    return error instanceof BrowserActivationError || error instanceof BrowserConsentStop ? 'refused' : 'failed';
   } finally {
     await element?.dispose().catch(() => undefined);
   }

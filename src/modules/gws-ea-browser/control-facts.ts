@@ -55,7 +55,12 @@ export interface ToggledChoice {
   readonly label: string;
   /** A radio option's question: its group's legend or label. */
   readonly group?: string;
+  /** Sibling radio option labels or select option labels. */
   readonly options?: readonly string[];
+  /** Current checked state for checkboxes, switches and radios. */
+  readonly checked?: boolean;
+  /** True only when the choice sits inside a visible, non-transactional cookie-preference dialog. */
+  readonly cookiePreference?: boolean;
 }
 
 export interface ControlFacts {
@@ -151,7 +156,7 @@ export const PAGE_VOCABULARY = {
   numericMode: NUMERIC_INPUT_MODE,
   /** An express-pay button. Pay Later messaging is text, never a button, so it is no payment method. */
   expressPay:
-    /\b(?:apple|google|shop|amazon|samsung)\s?pay\b|\bg\s?pay\b|\bpaypal\b|\bvenmo\b|\bklarna\b|\bafterpay\b|\baffirm\b|\bpay\s+with\s+link\b/iu,
+    /\b(?:apple|google|shop|amazon|samsung)\s?pay\b|\bg\s?pay\b|\bpaypal\b|\bvenmo\b|\bklarna\b|\bafterpay\b|^\s*affirm\s*$|\b(?:pay|finance|financing|split|checkout|monthly\s+payments?)\s+(?:over\s+time\s+)?with\s+affirm\b|\baffirm\s+(?:pay|financing|checkout|monthly\s+payments?)\b|\bpay\s+with\s+link\b/iu,
   orderWords: /\b(?:orders?|purchase|payment|pay|charged?|booking|reservation|subscription|checkout)\b/iu,
   /** A control that commits a booking or an order, in whose form free text is a booking or order note. */
   commitName:
@@ -428,16 +433,62 @@ export const CHOICE_SOURCE = String.raw`
     return [...links];
   };
   // What a click on node would toggle, as the classifier reads it.
-  const toggledChoice = (node) => {
+  const toggledChoice = (node, cookiePreference) => {
     const choice = toggledBy(node);
     const kind = choice && choiceKind(choice);
     if (!kind) return null;
+    const radioMembers = kind === 'radio' ? choiceMembers(choice) : null;
+    const checked =
+      kind === 'select'
+        ? undefined
+        : choice instanceof HTMLInputElement
+          ? choice.checked
+          : choice.getAttribute('aria-checked') === 'true';
     return {
       kind,
       label: choiceLabel(choice),
-      ...(kind === 'radio' ? { group: choiceGroup(choice) } : {}),
+      ...(kind === 'radio' ? { group: choiceGroup(choice), options: radioMembers.map(choiceLabel) } : {}),
       ...(kind === 'select' ? { options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)) } : {}),
+      ...(checked !== undefined ? { checked } : {}),
+      ...(cookiePreference && cookiePreference(choice) ? { cookiePreference: true } : {}),
     };
+  };
+`;
+
+/**
+ * Isolated-world predicate for a visible, non-transactional cookie-preference dialog. Shared by control-facts.ts
+ * and consent.ts so both classify cookie-preference toggles against the exact same safety boundary.
+ */
+export const COOKIE_PREFERENCE_DIALOG_SOURCE = String.raw`
+  const COOKIE_PREFERENCE_SELECTOR =
+    '#onetrust-banner-sdk, #onetrust-pc-sdk, #CybotCookiebotDialog, #didomi-notice, #didomi-popup, #usercentrics-root, #usercentrics-cmp-ui, #truste-consent-track, #qc-cmp2-ui';
+  const COOKIE_PREFERENCE_WORDS = /\bcookies?\b|\btrackers\b|\btracking\s+technolog(?:y|ies)\b/iu;
+  const COOKIE_PREFERENCE_TITLE =
+    /\b(?:cookie|privacy|consent)\s+(?:preferences?|settings?|choices?|options?|center|centre|notice|banner|policy)\b|\bmanage\s+(?:your\s+)?cookies?\b|\bstrictly\s+necessary\b/iu;
+  const COOKIE_PREFERENCE_NAME = /cookie|consent|gdpr|ccpa|privacy|\bcmp\b/iu;
+  const cookiePreferenceDialog = (node, safety) => {
+    for (let current = choiceParent(node); current; current = choiceParent(current)) {
+      if (!(current instanceof HTMLElement)) continue;
+      const isDocumentBody = current === document.body || current === document.documentElement;
+      const sourcepointBody = isDocumentBody && window.parent !== window && current.matches('body:has([class*="sp_choice_type_"])');
+      if (isDocumentBody && !sourcepointBody) continue;
+      const platform = sourcepointBody || current.matches(COOKIE_PREFERENCE_SELECTOR);
+      const isDialog =
+        current instanceof HTMLDialogElement
+          ? current.open
+          : /^(?:alert)?dialog$/u.test(choiceRole(current)) || current.getAttribute('aria-modal') === 'true';
+      if (!platform && !isDialog) continue;
+      if (!choiceShown(current)) continue;
+      if (!platform) {
+        const text = choiceText(current);
+        const named = COOKIE_PREFERENCE_NAME.test(
+          [current.id, current.getAttribute('class') || '', current.getAttribute('aria-label') || ''].join(' '),
+        );
+        if (!COOKIE_PREFERENCE_WORDS.test(text) || (!COOKIE_PREFERENCE_TITLE.test(text) && !named)) continue;
+      }
+      return safety(current);
+    }
+    return false;
   };
 `;
 
@@ -452,6 +503,7 @@ const READ_TIMEOUT_MS = 5_000;
  */
 const librarySource = String.raw`(sources) => {
   ${CHOICE_SOURCE}
+  ${COOKIE_PREFERENCE_DIALOG_SOURCE}
   const re = {};
   for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
@@ -730,7 +782,15 @@ const librarySource = String.raw`(sources) => {
       type: submitter || node instanceof HTMLSelectElement || node instanceof HTMLTextAreaElement ? node.type : node.getAttribute('type') || '',
       href: rawHref === null ? null : node.href,
       scripted: (rawHref !== null && rawHref.trim().startsWith('#')) || node.hasAttribute('onclick'),
-      toggles: toggledChoice(node),
+      toggles: toggledChoice(node, (dialogEl) => {
+        const dialogAll = elements(dialogEl);
+        if (container(dialogEl).transaction) return false;
+        if (dialogAll.some(bookingField)) return false;
+        if (dialogAll.some((el) => el.matches(BUTTON) && visible(el) && re.commitName.test(nameOf(el)))) return false;
+        if (dialogAll.some(accountField)) return false;
+        if (dialogAll.some((el) => cardEntryField(el) || credentialField(el) || maskedField(el))) return false;
+        return true;
+      }),
       cardEntry: cardEntryField(node),
       region: {
         dialog: Boolean(dialog),
@@ -1079,11 +1139,15 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
   const group = text(choice.group);
   const options = Array.isArray(choice.options) ? choice.options.map(text) : undefined;
   if (options?.some((option) => option === undefined)) return undefined;
+  const checked = typeof choice.checked === 'boolean' ? choice.checked : undefined;
+  const cookiePreference = typeof choice.cookiePreference === 'boolean' ? choice.cookiePreference : undefined;
   return {
     kind: choice.kind as ToggledChoice['kind'],
     label,
     ...(group !== undefined ? { group } : {}),
     ...(options ? { options: options.filter((option) => option !== undefined) } : {}),
+    ...(checked !== undefined ? { checked } : {}),
+    ...(cookiePreference !== undefined ? { cookiePreference } : {}),
   };
 }
 

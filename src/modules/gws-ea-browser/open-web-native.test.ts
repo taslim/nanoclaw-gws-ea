@@ -335,7 +335,12 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
   it('unticks a pre-ticked offers box on a free booking with a real click on its label', async () => {
     await visit(CONSENT.offers);
     expect(await checked('#offers')).toBe(true);
-    expect(await pass(page.locator('#reserve'))).toEqual({ status: 'ready', agreements: [], addOns: [] });
+    expect(await pass(page.locator('#reserve'))).toEqual({
+      status: 'ready',
+      agreements: [],
+      addOns: [],
+      changed: true,
+    });
     expect(await checked('#offers')).toBe(false);
     // The box changed under a trusted click on its styled label, never a dispatched one.
     expect(await page.locator('body').getAttribute('data-trusted')).toBe('true');

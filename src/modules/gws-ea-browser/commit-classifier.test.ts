@@ -384,13 +384,58 @@ it('runs ordinary sign-in controls through the browser action and still refuses 
     formAction: form.action,
     transaction: false,
   }));
-  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({ status: 'ready', agreements: [], addOns: [] });
+  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({
+    status: 'ready',
+    agreements: [],
+    addOns: [],
+    changed: false,
+  });
   const arbitraryCallback = vi.fn(async () => undefined);
   await activateControl(page, element, arbitraryCallback);
   expect(arbitraryCallback).toHaveBeenCalledTimes(1);
   form.action = 'https://auth-dispatch.example/place-order';
   await expect(activateControl(page, element, arbitraryCallback)).rejects.toMatchObject({ reason: 'purchase_control' });
   expect(arbitraryCallback).toHaveBeenCalledTimes(1);
+});
+
+it('skips whole-form consent scans on non-submitting in-form select and toggle changes while keeping host-secret checks', async () => {
+  const url = 'https://flights.example/search';
+  const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+  const element = {} as ElementHandle;
+  const consentSpy = vi
+    .spyOn(consentEngine, 'runConsentPass')
+    .mockResolvedValue({ status: 'ready', agreements: [], addOns: [], changed: false });
+  const pagePrivacy = await import('./page-privacy.js');
+  const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(false);
+  vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue({
+    name: 'Passenger 1',
+    visibleLabel: 'Passenger 1',
+    role: 'combobox',
+    tag: 'select',
+    type: 'select-one',
+    href: null,
+    formMethod: 'post',
+    formAction: url,
+    transaction: false,
+    toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult (16-64)', 'Senior (65+)'] },
+  });
+  const op = vi.fn(async () => undefined);
+  await activateControl(page, element, op, undefined, { kind: 'select' });
+  expect(op).toHaveBeenCalledTimes(1);
+  expect(secretSpy).toHaveBeenCalledTimes(1);
+  expect(consentSpy).not.toHaveBeenCalled();
+
+  secretSpy.mockResolvedValueOnce(true);
+  await expect(activateControl(page, element, op, undefined, { kind: 'select' })).rejects.toMatchObject({
+    reason: 'secret_field',
+  });
+  expect(op).toHaveBeenCalledTimes(1);
+});
+
+it('requires payment or exact-name context for Affirm express-pay buttons', () => {
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Affirm')).toBe(true);
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Pay with Affirm')).toBe(true);
+  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Relaxer with Affirm · ₦40000')).toBe(false);
 });
 
 it('lets a reviewed flow decide only what the open rule leaves ordinary', async () => {
@@ -555,6 +600,7 @@ function guardedPageFixture(url: string, frameTree: unknown, lookup?: () => Prom
   } as unknown as Page;
   const browser = {
     once: () => undefined,
+    version: () => '130.0.0.0',
     contexts: () => [{ pages: () => [page] }],
     newBrowserCDPSession: async () => gateSession,
   };
@@ -921,4 +967,57 @@ it('refuses only script requests that are no GET, to a payment processor or a pu
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Appointment options')).toBe(false);
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Confirm appointment')).toBe(true);
   expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Complete appointment')).toBe(true);
+});
+
+it('isolates auxiliary guard refusals and diagnostic refusals without masking prior refusals or uncovered targets', async () => {
+  const { BrowserDiagnosticAttempt, captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } =
+    await import('./diagnostics.js');
+  const pageTargets = await import('./page-targets.js');
+  let uncoveredListener: (() => void) | undefined;
+  vi.spyOn(pageTargets, 'onUncoveredPageTarget').mockImplementation((_page, listener) => {
+    uncoveredListener = listener;
+  });
+  const fixture = guardedPageFixture('https://shop.example/deals', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  const attempt = new BrowserDiagnosticAttempt({ jobId: 'job-1', requestId: 'req-1', action: 'browser' });
+  attempt.observe(fixture.page);
+  let next = 0;
+  const pauseBlocked = async (url: string): Promise<void> => {
+    const requestId = `iso-${next++}`;
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      frameId: 'fixture-page',
+      resourceType: 'Document',
+      request: { url, method: 'GET', headers: {} },
+    });
+    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
+  };
+
+  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
+    // Refusal inside runIsolated + withoutBrowserDiagnosticRefusals does not leak into guard.reason() or diagnostics.
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+        await pauseBlocked('https://shop.example/checkout/placeorder');
+        captureBrowserDiagnosticRefusal(fixture.page)('action', undefined, 'blocked_address');
+      }),
+    );
+    expect(guard.reason()).toBeUndefined();
+
+    // An uncovered-target failure during runIsolated is never cleared.
+    await guard.runIsolated(async () => {
+      uncoveredListener?.();
+    });
+    expect(guard.reason()).toBe('blocked_address');
+  });
+
+  // A pre-existing delayed user-action refusal survives a subsequent runIsolated call.
+  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
+    await pauseBlocked('https://shop.example/checkout/placeorder');
+    expect(guard.reason()).toBe('purchase_control');
+    await guard.runIsolated(async () => undefined);
+    expect(guard.reason()).toBe('purchase_control');
+  });
+
+  const diagnostics = attempt.finish();
+  expect(diagnostics.events.filter((event) => event.source === 'host_refusal')).toHaveLength(1);
 });

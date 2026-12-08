@@ -112,8 +112,8 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
     (pressed && (facts.chatFrame === true || (region?.freeText === true && !region.commits)))
   )
     return 'speaks_as_principal';
-  if (facts.toggles && consentClassChoice(facts.toggles)) return 'consent_control';
   const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
+  if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction })) return 'consent_control';
   const ordinaryEntryLink = Boolean(facts.href) && !facts.scripted && !inTransaction;
   const labelCommits =
     !pressed && !facts.href ? false : ordinaryEntryLink ? commitPurchase.test(evidence) : purchase.test(evidence);

@@ -147,23 +147,25 @@ function stableId(prefix: string, value: string): string {
 interface CheckoutConsent {
   readonly agreements: readonly ConsentAgreement[];
   readonly addOns: readonly string[];
+  readonly changed: boolean;
 }
 
 /**
  * The consent engine's pass on the checkout's form: every choice the engine owns made, the agreements the principal
- * approved ticked, and what only the card can approve read for it. Inside a purchase the engine never stops: its
- * exceptions are the card's.
+ * approved ticked, and what only the card can approve read for it. Inside a purchase the engine stops only when a
+ * host-managed decline cannot settle on an unselected group.
  */
 async function checkoutConsent(
   context: BrowserExecutionContext,
   page: Page,
   element: ElementHandle,
-): Promise<CheckoutConsent> {
+): Promise<({ readonly status: 'ready' } & CheckoutConsent) | { readonly status: 'unsettled' }> {
   const consent = await runConsentPass(page, element, {
     purchase: true,
     scope: { jobId: context.job.id, db: context.store.db },
     assertActive: context.assertActive,
   });
+  if (consent.status === 'unsettled') return { status: 'unsettled' };
   if (consent.status !== 'ready') throw new Error(purchaseMessage('consentFacts'));
   return consent;
 }
@@ -178,8 +180,8 @@ function withConsent(facts: PurchaseFacts, consent: CheckoutConsent): PurchaseFa
 }
 
 /**
- * Consent pass first, re-reading a generic checkout so the card's facts and locked snapshot reflect the
- * post-consent DOM state (e.g., when unticking an optional extra updates the price or visible copy).
+ * Consent pass first, re-reading any generic checkout or any reviewed checkout whose choices changed so the card's
+ * facts and locked snapshot reflect the post-consent DOM state (e.g., when declining an add-on updates the total).
  */
 async function readWithConsent(
   context: BrowserExecutionContext,
@@ -188,7 +190,8 @@ async function readWithConsent(
   initial: PurchaseFacts,
 ): Promise<{ status: 'ready'; facts: PurchaseFacts } | Exclude<MerchantCheckoutRead, { status: 'ready' }>> {
   const consent = await checkoutConsent(context, page, element);
-  if (!initial.generic) return { status: 'ready', facts: withConsent(initial, consent) };
+  if (consent.status !== 'ready') return { status: 'checkout_lapsed' };
+  if (!initial.generic && !consent.changed) return { status: 'ready', facts: withConsent(initial, consent) };
   const after = await readMerchantPurchase(page, element);
   if ('element' in after && after.element !== element) await after.element.dispose();
   if (after.status !== 'ready') return after;
@@ -785,6 +788,7 @@ export async function executeAuthorizedPurchase(
           : undefined;
         // The consent check immediately before the press, inside the facts `begin()` checks.
         const consent = await checkoutConsent(context, page, element);
+        if (consent.status !== 'ready') throw new BrowserActivationError('not_actionable');
         const immediate = await readMerchantPurchase(page, element);
         if (immediate.status !== 'ready') throw new PurchaseAuthorityError('changed');
         await store.begin(context, authority.id, withConsent(immediate.facts, consent), commitClaim);
@@ -849,6 +853,7 @@ export async function executeAuthorizedPurchase(
           else if (beforeConfirmations) for (const existing of snapshot) beforeConfirmations.add(existing);
           // The same checks as the first press: consent, then the facts the press carries, under the same approval.
           const consent = await checkoutConsent(context, page, next);
+          if (consent.status !== 'ready') throw new BrowserActivationError('not_actionable');
           const immediate = await readMerchantPurchase(page, next);
           if (immediate.status !== 'ready') throw new PurchaseAuthorityError('changed');
           await store.continueCommit(context, authority.id, withConsent(immediate.facts, consent));

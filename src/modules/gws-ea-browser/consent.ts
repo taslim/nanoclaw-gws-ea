@@ -28,7 +28,9 @@ import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { isolationSelector } from './authentication-submit.js';
 import {
   CHOICE_SOURCE,
+  COOKIE_PREFERENCE_DIALOG_SOURCE,
   ControlFactsUnavailableError,
+  PAGE_VOCABULARY,
   frameGone,
   moneyTerms,
   record,
@@ -94,22 +96,32 @@ const TERMS_OWNER_VOCABULARY = {
 // Vocabulary is data: widen or narrow it here, never by changing the order the engine decides in.
 const CONSENT_VOCABULARY = {
   marketing:
-    /\b(?:marketing|newsletters?|offers?|promotions?|promotional|promos?|deals|discounts?|coupons?|news|announcements?|(?:e-?mail|sms|text|product|occasional|weekly|monthly)\s+updates?|updates?\s+(?:from|about|on)|keep\s+me\s+(?:informed|posted|updated|in\s+the\s+loop)|partners?|affiliates?|third[\s-]+part(?:y|ies)|sponsors?|advertis\w*|ads|surveys?|sms|text\s+messages?|texts|whatsapp|push\s+notifications?|(?:e-?mail|text|call|contact|message)\s+me|be\s+contacted|hear\s+from|mailing\s+list|subscribe\s+to|sign\s+me\s+up)\b/iu,
+    /\b(?:marketing|newsletters?|offers?|promotions?|promotional|promos?|deals|(?:receive|send(?:\s+me)?|e-?mail(?:\s+me)?|text(?:\s+me)?|exclusive|special|member|promotional|marketing)\s+(?:\w+\s+){0,2}(?:discounts?|coupons?)|(?:discounts?|coupons?)\s+(?:by|via)\s+(?:e-?mail|sms|text)|(?:receive|send(?:\s+me)?|e-?mail(?:\s+me)?|latest|product|company|brand|event)\s+news\b|\bnews\s+(?:and|&)\s+(?:offers?|updates?|promotions?|events?)|announcements?|(?:e-?mail|sms|text|product|occasional|weekly|monthly)\s+updates?|updates?\s+(?:from|about|on)|(?:keep\s+me|be\s+kept)\s+(?:informed|posted|updated|in\s+the\s+loop)|(?:share|sharing|disclose|sell|transfer)\b[^.;]{0,40}?\bpartners?|\bpartners?\s+(?:offers?|promotions?|marketing|e-?mails?|updates?|deals|ads|advertising)|(?:offers?|promotions?|marketing|e-?mails?|updates?|deals|communications?)\s+from\s+(?:our\s+|selected\s+|trusted\s+)?partners?|affiliates?|third[\s-]+part(?:y|ies)|sponsors?|advertis\w*|ads|(?:participate\s+in|receive|send(?:\s+me)?|invite\s+me\s+to|contact\s+me\s+for|e-?mail(?:\s+me)?(?:\s+about)?)\s+(?:\w+\s+){0,2}surveys?|sms|text\s+messages?|texts|whatsapp|push\s+notifications?|(?:e-?mail|text|call|contact|message)\s+me|be\s+contacted|hear\s+from|mailing\s+list|subscribe\s+to|sign\s+me\s+up)\b/iu,
   sharing:
     /\b(?:sell|shar(?:e|ing)|disclos(?:e|ing|ure)|transfer)\b[^.;]{0,40}?\b(?:data|information|info|details)\b|\bdata\s+(?:sharing|sales?)\b/iu,
   /** A paid extra or a donation. */
   addOn:
-    /\b(?:donat(?:e|es|ion|ions)|charit(?:y|ies|able)|round(?:ing)?\s+up|tip|gratuity|insurance|insure|protection\s+plan|protect\s+(?:this|my|your)\s+(?:order|purchase|trip|booking)|warrant(?:y|ies)|gift\s+wrap(?:ping)?|carbon\s+(?:offset|neutral)|add-?on|extended\s+(?:warranty|protection|coverage))\b/iu,
+    /\b(?:donat(?:e|es|ion|ions)|charit(?:y|ies|able)|round(?:ing)?\s+up|tip|gratuity|insurance|insure|protection\s+plan|(?:ticket|order|purchase|trip|travel|flight|event|shipping|delivery|package|damage|buyer)\s+protection|protect\s+(?:this|my|your)\s+(?:(?:\w+\s+){0,2})?(?:order|purchase|trip|booking|tickets?|flight|stay|event)|warrant(?:y|ies)|gift\s+wrap(?:ping)?|carbon\s+(?:offset|neutral)|add-?on|extended\s+(?:warranty|protection|coverage))\b/iu,
+  /** Add-on action verbs paired with a price on a standalone box. */
+  addOnVerb: /\b(?:add|include|upgrade|protect|insure|donate|tip|wrap)\b/iu,
+  /** Faceted search-filter price ranges outside a transaction region. */
+  priceFilter:
+    /\b(?:from|under|over|below|above|up\s+to|starting\s+(?:at|from))\s+(?:[$€£¥₹₩]\s?\d|\d[\d,.]*\s?(?:[€£¥]|usd|eur|gbp|cad|aud))|(?:[$€£¥₹₩]\s?\d[\d,.]*)\s*(?:[-–—]|to)\s*(?:[$€£¥₹₩]?\s?\d[\d,.]*|\+)|(?:[$€£¥₹₩]\s?\d[\d,.]*\+)/iu,
   /** Only a donation or a tip is an extra in a group of options; a priced option is what is bought. */
   donation: /\b(?:donat(?:e|es|ion|ions)|charit(?:y|ies|able)|round(?:ing)?\s+up|tip|gratuity)\b/iu,
   amount: /(?:[$€£¥₹₩]\s?\d|\d(?:[\d,.]*\d)?\s?(?:[€£¥]|\b(?:usd|eur|gbp|cad|aud|nzd|jpy|chf|inr|mxn|sgd|hkd)\b))/iu,
   waiver:
     /\b(?:waivers?|waive[sd]?|hold\s+harmless|indemnif\w*|releases?\s+(?:\w+\s+){0,4}?(?:from|of)\s+(?:all\s+|any\s+)?(?:liability|claims)|assum(?:e|es|ption\s+of)\s+(?:all\s+|the\s+)?risks?|liability|arbitration|class\s+action)\b/iu,
-  attestation:
-    /\b(?:i\s+am\s+(?:at\s+least\s+|over\s+|older\s+than\s+)?\d{2}|i'm\s+(?:at\s+least\s+|over\s+)?\d{2}|(?:at\s+least|over|aged?)\s+\d{2}\b|\d{2}\s*(?:\+|years?\s+(?:old|of\s+age)|or\s+(?:older|over))|(?:legal|drinking|minimum)\s+age|of\s+(?:legal\s+)?age|(?:certify|attest|declare|affirm|swear)\b|confirm\s+(?:that\s+)?(?:i|we|the|this|my|all)\b|under\s+penalty|true\s+and\s+(?:accurate|correct|complete)|eligib(?:le|ility))/iu,
-  acknowledges: /\b(?:acknowledge[sd]?|understand|accept(?:s|ed)?|agree[sd]?|consent|authori[sz]e)\b/iu,
+  /** Explicit clause or first-person legal attestation. */
+  explicitAttestation:
+    /\b(?:i\s+am\s+(?:at\s+least\s+|over\s+|older\s+than\s+)?\d{2}|i'm\s+(?:at\s+least\s+|over\s+)?\d{2}|(?:legal|drinking|minimum)\s+age|of\s+(?:legal\s+)?age|(?:(?:i|we)\s+(?:hereby\s+)?)?(?:certify|attest|declare|affirm|swear)\s+(?:that|to|under|i|we|my|the|this|all)\b|(?:i|we)\s+(?:hereby\s+)?(?:certify|attest|declare|affirm|swear)\b|confirm\s+(?:that\s+)?(?:i|we|the|this|my|all)\b|under\s+penalty|true\s+and\s+(?:accurate|correct|complete)|eligib(?:le|ility))/iu,
+  /** Standalone age-gate threshold ("21+", "over 18", "18 years old"), excluded only for multi-option select age bands. */
+  bareAge: /(?:at\s+least|over|aged?)\s+\d{2}\b|\d{2}\s*(?:\+|years?\s+(?:old|of\s+age)|or\s+(?:older|over))/iu,
+  acknowledges:
+    /\b(?:acknowledge[sd]?|understand|accepts?|(?:\b(?:i|we|you|have|has)\s+)accepted|agree[sd]?|consent|authori[sz]e)\b/iu,
   fee: /\b(?:fees?|charges?|charged|penalt(?:y|ies)|deposits?|non-?refundable|no-?shows?|cancell?ation|refunds?|surcharges?|pre-?authori[sz]ation)\b/iu,
-  consents: /\b(?:agree[sd]?|consent(?:s|ed)?|accept(?:s|ed)?|acknowledge[sd]?|authori[sz]e[sd]?)\b/iu,
+  consents:
+    /\b(?:agree[sd]?|consent(?:s|ed)?|accepts?|(?:i|we|you|have|has)\s+accepted|acknowledge[sd]?|authori[sz]e[sd]?)\b/iu,
   /** Words that say the opposite of what follows them; two make a double negative. */
   negation:
     /\b(?:do\s+not|does\s+not|did\s+not|would\s+not|rather\s+not|prefer\s+not|[a-z]+n't|not|never|no|none|opt[\s-]?out|unsubscribe|un-?(?:tick|check|select)|deselect|decline|refuse|stop|exclude|miss(?:ing)?|lose|losing)\b/giu,
@@ -120,9 +132,14 @@ const CONSENT_VOCABULARY = {
   billingDetails: /\bbilling\s+(?:address|details|info(?:rmation)?|name|phone|zip|post(?:al\s+)?code)\b/giu,
   /** A radio option or select option that declines. */
   declines:
-    /^(?:no\b|none\b|nope\b|not\s+now\b|never\b|decline|opt[\s-]?out|unsubscribe|i\s+(?:do\s+not|don't)\b|do\s+not\b|don't\b|\$?0(?:[.,]00)?$)/iu,
+    /^(?:no\b|none\b|nope\b|not\s+now\b|not\s+interested\b|never\b|decline\b|opt[\s-]?out\b|unsubscribe\b|continue\s+without\b|without\b|skip\b|prefer\s+not\s+to\b|i(?:'ll|\s+will)\s+(?:pass|risk)\b|i\s+(?:do\s+not|don't)\b|do\s+not\b|don't\b|\$?0(?:[.,]00)?$)/iu,
+  /** Genuinely inverted wording on an option ("No, do not opt out", "I don't want to miss out") that cannot auto-decline. */
+  invertedDecline:
+    /\b(?:do\s+not|does\s+not|did\s+not|would\s+not|rather\s+not|prefer\s+not|[a-z]+n't|not|never)\s+(?:(?:want|wish|like)\s+to\s+)?(?:opt[\s-]?out|unsubscribe|decline|refuse|exclude|un-?(?:tick|check|select)|deselect|miss(?:\s+out)?|not\b)|\bun-?(?:tick|check|select)\b[^.;]{0,40}?\b(?:do\s+not|don't|not|never)\b/iu,
   /** A radio option or select option that agrees. */
   affirms: /^(?:yes\b|yep\b|sure\b|ok(?:ay)?\b|i\s+(?:do|agree|accept|consent|confirm)\b|agree\b|accept\b|confirm\b)/iu,
+  /** Essential / strictly-necessary toggle wording inside a cookie-preference dialog. */
+  essentialCookie: /\b(?:strictly\s+)?(?:necessary|essential|required)\b/iu,
 } as const satisfies Record<string, RegExp>;
 
 /** Wording as the engine keys it: compatibility forms and spacing normalized, the words themselves unchanged. */
@@ -242,6 +259,10 @@ export interface ConsentPlace {
   /** The site the page belongs to, whatever frame holds the choice. */
   readonly site: string;
   readonly links: readonly string[];
+  /** Whether the choice sits inside a transaction/checkout region. */
+  readonly inTransaction?: boolean;
+  /** Internal: allow bare age-band labels inside multi-option select dropdowns whose label is not an age gate. */
+  readonly allowBareAge?: boolean;
 }
 
 /**
@@ -263,6 +284,38 @@ function negations(label: string): number {
   return [...label.replace(/\bno[\s-]?shows?\b/giu, 'noshow').matchAll(CONSENT_VOCABULARY.negation)].length;
 }
 
+function hasExternalLink(place: ConsentPlace | undefined): boolean {
+  const site = place?.site ?? '';
+  return (place?.links ?? []).some((link) => {
+    const linked = linkedSite(link);
+    return linked !== undefined && linked !== site;
+  });
+}
+
+function hasAttestation(words: string, allowBareAge: boolean): boolean {
+  return (
+    CONSENT_VOCABULARY.explicitAttestation.test(words) || (!allowBareAge && CONSENT_VOCABULARY.bareAge.test(words))
+  );
+}
+
+/**
+ * Whether a radio or select option cleanly declines without carrying a waiver, attestation, fee acknowledgement,
+ * third-party terms/links, or genuinely inverted double-negative wording. Never used on standalone checkboxes.
+ */
+function isCleanOptionDecline(label: string, place?: ConsentPlace): boolean {
+  const words = readable(label);
+  const vocabulary = CONSENT_VOCABULARY;
+  const startsDecline = vocabulary.declines.test(words);
+  const invertedOptOut = !startsDecline && classifyConsentLabel(label, place) === 'opt_out';
+  if (!startsDecline && !invertedOptOut) return false;
+  if (vocabulary.invertedDecline.test(words)) return false;
+  if (vocabulary.waiver.test(words)) return false;
+  if (hasAttestation(words, false)) return false;
+  if (vocabulary.acknowledges.test(words) && vocabulary.fee.test(words)) return false;
+  if (siteTerms.test(words) || hasExternalLink(place)) return false;
+  return true;
+}
+
 /**
  * What a box's wording asks, read for its meaning. The order decides the most binding reading first:
  * a double negative or a box bundling the site's terms with anything else cannot be read safely, an agreement
@@ -277,12 +330,16 @@ export function classifyConsentLabel(label: string, place?: ConsentPlace): Conse
   const priced = vocabulary.amount.test(words);
   const binding =
     vocabulary.waiver.test(words) ||
-    vocabulary.attestation.test(words) ||
+    hasAttestation(words, place?.allowBareAge === true) ||
     (vocabulary.acknowledges.test(words) && (vocabulary.fee.test(words) || priced));
+  const priceFilter =
+    place?.inTransaction !== true &&
+    vocabulary.priceFilter.test(words) &&
+    !vocabulary.addOn.test(words) &&
+    !vocabulary.addOnVerb.test(words);
   const money =
-    priced ||
     vocabulary.addOn.test(words) ||
-    (!marketing && moneyTerms.test(words.replace(vocabulary.billingDetails, ' ')));
+    (!priceFilter && (priced || (!marketing && moneyTerms.test(words.replace(vocabulary.billingDetails, ' ')))));
   const consenting = vocabulary.consents.test(words);
   if (!terms && !marketing && !money && !binding && !consenting) return 'functional';
   const negated = negations(words);
@@ -297,38 +354,99 @@ export function classifyConsentLabel(label: string, place?: ConsentPlace): Conse
   return 'agreement';
 }
 
-/** What a group of options asks, from its question, or from its options' own wording when the question says nothing. */
-function classifyGroup(question: string, options: readonly string[], place?: ConsentPlace): ConsentLabelKind {
+interface GroupAnalysis {
+  readonly kind: ConsentLabelKind;
+  readonly asked: ConsentLabelKind;
+  readonly optionKinds: readonly ConsentLabelKind[];
+  readonly cleanDeclines: readonly boolean[];
+  readonly hasAddOn: boolean;
+  readonly optionalBundled: boolean;
+}
+
+const GROUP_KIND_ORDER: readonly ConsentLabelKind[] = [
+  'double_negative',
+  'bundled',
+  'agreement',
+  'terms',
+  'marketing',
+  'opt_out',
+  'add_on',
+];
+
+/** Analyzes a radio or select group, checking both question and options with option-level decline awareness. */
+function analyzeGroup(
+  question: string,
+  options: readonly string[],
+  controlKind: 'radio' | 'select',
+  place?: ConsentPlace,
+  optionPlaces?: readonly ConsentPlace[],
+): GroupAnalysis {
   const asked = classifyConsentLabel(question, place);
-  const kinds =
-    asked === 'functional'
-      ? options.map((option) => {
-          const kind = classifyConsentLabel(option, place);
-          return kind === 'add_on' && !CONSENT_VOCABULARY.donation.test(readable(option)) ? 'functional' : kind;
-        })
-      : [asked === 'add_on' && !CONSENT_VOCABULARY.donation.test(readable(question)) ? 'functional' : asked];
-  const order: readonly ConsentLabelKind[] = [
-    'double_negative',
-    'bundled',
-    'agreement',
-    'terms',
-    'marketing',
-    'opt_out',
-    'add_on',
-  ];
-  return order.find((kind) => kinds.includes(kind)) ?? 'functional';
+  const cleanDeclines = options.map((option, index) => isCleanOptionDecline(option, optionPlaces?.[index] ?? place));
+  const hasAddOn =
+    CONSENT_VOCABULARY.addOn.test(readable(question)) ||
+    options.some((option, index) => !cleanDeclines[index] && CONSENT_VOCABULARY.addOn.test(readable(option)));
+  const allowBareAge = controlKind === 'select' && options.length >= 2 && asked === 'functional';
+  const optionKinds = options.map((option, index): ConsentLabelKind => {
+    if (cleanDeclines[index]) return 'functional';
+    if (CONSENT_VOCABULARY.invertedDecline.test(readable(option))) return 'double_negative';
+    const optPlace = optionPlaces?.[index] ?? place;
+    const raw = classifyConsentLabel(
+      option,
+      allowBareAge ? { site: optPlace?.site ?? '', links: optPlace?.links ?? [], allowBareAge: true } : optPlace,
+    );
+    return raw === 'add_on' && !hasAddOn ? 'functional' : raw;
+  });
+  const questionKind: ConsentLabelKind = asked === 'add_on' && !hasAddOn ? 'functional' : asked;
+  const allKinds = [questionKind, ...optionKinds];
+  const kind = GROUP_KIND_ORDER.find((candidate) => allKinds.includes(candidate)) ?? 'functional';
+  const declineCount = cleanDeclines.filter(Boolean).length;
+  const hasOptionalOffer =
+    hasAddOn ||
+    options.some(
+      (option, index) =>
+        !cleanDeclines[index] &&
+        (CONSENT_VOCABULARY.marketing.test(readable(option)) || CONSENT_VOCABULARY.sharing.test(readable(option))),
+    );
+  const mandatoryQuestion = asked === 'agreement' || asked === 'bundled' || asked === 'double_negative';
+  const optionalBundled =
+    kind === 'bundled' &&
+    !mandatoryQuestion &&
+    declineCount === 1 &&
+    hasOptionalOffer &&
+    !optionKinds.some((optionKind) => optionKind === 'agreement' || optionKind === 'double_negative');
+  return { kind, asked, optionKinds, cleanDeclines, hasAddOn, optionalBundled };
+}
+
+/** What a group of options asks, from its question and options. */
+function classifyGroup(
+  question: string,
+  options: readonly string[],
+  controlKind: 'radio' | 'select' = 'radio',
+  place?: ConsentPlace,
+): ConsentLabelKind {
+  return analyzeGroup(question, options, controlKind, place).kind;
 }
 
 /** Whether a click on this choice is the consent engine's to make: any choice but a functional one. */
-export function consentClassChoice(choice: ToggledChoice): boolean {
+export function consentClassChoice(choice: ToggledChoice, options?: { readonly inTransaction?: boolean }): boolean {
+  const place: ConsentPlace | undefined = options?.inTransaction
+    ? { site: '', links: [], inTransaction: true }
+    : undefined;
   switch (choice.kind) {
     case 'checkbox':
-    case 'switch':
-      return classifyConsentLabel(choice.label) !== 'functional';
+    case 'switch': {
+      const labelKind = classifyConsentLabel(choice.label, place);
+      if (choice.cookiePreference === true && choice.checked === true && labelKind === 'marketing') return false;
+      return labelKind !== 'functional';
+    }
     case 'radio':
-      return classifyGroup(choice.group ?? '', [choice.label]) !== 'functional';
+      return (
+        classifyGroup(choice.group ?? '', choice.options?.length ? choice.options : [choice.label], 'radio', place) !==
+        'functional'
+      );
     case 'select':
-      return classifyGroup(choice.label, choice.options ?? []) !== 'functional';
+      return classifyGroup(choice.label, choice.options ?? [], 'select', place) !== 'functional';
   }
 }
 
@@ -353,6 +471,8 @@ export interface ConsentChoice {
   readonly checked: boolean;
   readonly required: boolean;
   readonly disabled: boolean;
+  /** True only inside a visible, non-transactional cookie-preference dialog. */
+  readonly cookiePreference?: boolean;
   readonly options?: readonly ConsentOption[];
 }
 /** A choice to set: a box, switch or radio option to this state, or a select to this option. */
@@ -364,6 +484,7 @@ export interface ConsentItem {
   readonly wording: string;
   readonly kind: ConsentLabelKind;
 }
+export type ConsentUnsettledCause = 'target_disabled' | 'actionability_timeout';
 export type ConsentDecision =
   | {
       readonly status: 'ready';
@@ -374,7 +495,8 @@ export type ConsentDecision =
       readonly addOns: string[];
     }
   | { readonly status: 'consent_required'; readonly items: ConsentItem[] }
-  | { readonly status: 'add_on'; readonly addOns: string[] };
+  | { readonly status: 'add_on'; readonly addOns: string[] }
+  | { readonly status: 'unsettled'; readonly cause: ConsentUnsettledCause };
 export interface ConsentContext {
   /** The wordings the principal agreed to on this site and frame origin. */
   readonly granted: ReadonlySet<string>;
@@ -389,19 +511,45 @@ export interface ConsentContext {
 }
 
 /** The one option a test picks out, or undefined when none or several do. */
-function single(options: readonly ConsentOption[], test: (option: ConsentOption) => boolean): number | undefined {
-  const matching = options.flatMap((option, index) => (test(option) ? [index] : []));
+function single(
+  options: readonly ConsentOption[],
+  test: (option: ConsentOption, index: number) => boolean,
+): number | undefined {
+  const matching = options.flatMap((option, index) => (test(option, index) ? [index] : []));
   return matching.length === 1 ? matching[0] : undefined;
 }
-const declines = (option: ConsentOption): boolean =>
-  CONSENT_VOCABULARY.declines.test(readable(option.label)) || classifyConsentLabel(option.label) === 'opt_out';
 const affirms = (option: ConsentOption): boolean => CONSENT_VOCABULARY.affirms.test(readable(option.label));
+
+/**
+ * Inside a verified cookie-preference dialog, skip consent stops only for:
+ * (a) disabled essential/strictly-necessary cookie toggles lacking waiver, attestation, fee, add-on or non-cookie third-party terms;
+ * (b) optional already-unchecked non-opt-out toggles even when linked to external CMP/vendor privacy policies.
+ */
+function skipCookiePreferenceChoice(choice: ConsentChoice, kind: ConsentLabelKind, site: string): boolean {
+  if (choice.cookiePreference !== true) return false;
+  const words = readable(choice.label);
+  const vocabulary = CONSENT_VOCABULARY;
+  const dangerous =
+    vocabulary.waiver.test(words) ||
+    hasAttestation(words, false) ||
+    (vocabulary.acknowledges.test(words) && vocabulary.fee.test(words)) ||
+    vocabulary.addOn.test(words) ||
+    vocabulary.amount.test(words);
+  if (dangerous) return false;
+  if (choice.disabled && vocabulary.essentialCookie.test(words)) {
+    const nonCookieTerms = siteTerms.test(words) && !termsOwners(words).every((owner) => siteNamed(owner, site));
+    if (!nonCookieTerms) return true;
+  }
+  if (!choice.required && !choice.checked && kind !== 'opt_out') return true;
+  return false;
+}
 
 export function decideConsent(choices: readonly ConsentChoice[], context: ConsentContext): ConsentDecision {
   const set: ConsentSetting[] = [];
   const items: ConsentItem[] = [];
   const agreements: string[] = [];
   const addOns: string[] = [];
+  let unsettled: ConsentUnsettledCause | undefined;
   const held = (id: number, disabled: boolean): boolean => disabled || context.kept?.has(id) === true;
   /** Wording that needs the principal: a stop, or inside a purchase a line on the card. */
   const ask = (item: ConsentItem): void => {
@@ -416,6 +564,7 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
   for (const choice of choices) {
     if (choice.kind === 'checkbox' || choice.kind === 'switch') {
       const kind = classifyConsentLabel(choice.label, { site, links: choice.links });
+      if (skipCookiePreferenceChoice(choice, kind, site)) continue;
       const wording = normalizeConsentWording(choice.label);
       const granted = context.granted.has(wording);
       let want: boolean;
@@ -470,32 +619,41 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
       choice.kind === 'radio'
         ? group.map((option) => ({ label: option.label, selected: option.checked }))
         : (choice.options ?? []);
-    const kind = classifyGroup(
+    const optionPlaces: readonly ConsentPlace[] =
+      choice.kind === 'radio'
+        ? group.map((option) => ({ site, links: option.links }))
+        : options.map(() => ({ site, links: choice.links }));
+    const groupPlace: ConsentPlace = { site, links: group.flatMap((option) => option.links) };
+    const analysis = analyzeGroup(
       question,
       options.map((option) => option.label),
-      { site, links: group.flatMap((option) => option.links) },
+      choice.kind,
+      groupPlace,
+      optionPlaces,
     );
+    const { kind } = analysis;
     if (kind === 'functional') continue;
     const affirming = single(options, affirms);
+    const declining = single(options, (_option, index) => analysis.cleanDeclines[index]);
     const wording = normalizeConsentWording(question) || normalizeConsentWording(options[affirming ?? 0]?.label ?? '');
     const selected = options.findIndex((option) => option.selected);
     const required = group.some((option) => option.required);
     const granted = context.granted.has(wording);
     let target: number | undefined;
-    switch (kind) {
-      case 'terms':
+    if (kind === 'terms') {
+      target = affirming;
+    } else if (kind === 'marketing' || kind === 'opt_out' || kind === 'add_on' || analysis.optionalBundled) {
+      const affirmWording =
+        analysis.optionalBundled && affirming !== undefined
+          ? normalizeConsentWording(options[affirming].label) || wording
+          : wording;
+      const affirmGranted = analysis.optionalBundled ? context.granted.has(affirmWording) : granted;
+      if ((kind !== 'add_on' || analysis.optionalBundled) && affirmGranted && affirming !== undefined) {
         target = affirming;
-        break;
-      case 'marketing':
-      case 'opt_out':
-      case 'add_on':
-        if (kind !== 'add_on' && granted && affirming !== undefined) {
-          target = affirming;
-          agreed(wording);
-          break;
-        }
+        agreed(affirmWording);
+      } else {
         // A question asked the other way round ("Do you NOT want offers?") opts out with its Yes.
-        target = classifyConsentLabel(question) === 'opt_out' ? affirming : single(options, declines);
+        target = !analysis.optionalBundled && analysis.asked === 'opt_out' ? affirming : declining;
         if (target === undefined && selected !== -1) {
           if (kind === 'add_on') addOns.push(normalizeConsentWording(options[selected].label));
           else ask({ id: choice.id, wording, kind });
@@ -505,33 +663,56 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
           ask({ id: choice.id, wording, kind });
           continue;
         }
-        break;
-      case 'agreement':
-      case 'bundled':
-      case 'double_negative':
-        if (!granted || affirming === undefined) {
-          ask({ id: choice.id, wording, kind });
-          continue;
-        }
-        target = affirming;
-        agreed(wording);
-        break;
+      }
+    } else {
+      if (!granted || affirming === undefined) {
+        ask({ id: choice.id, wording, kind });
+        continue;
+      }
+      target = affirming;
+      agreed(wording);
     }
     if (target === undefined || target === selected) continue;
     const id = choice.kind === 'radio' ? group[target].id : choice.id;
-    if (
-      !held(
-        id,
-        group.some((option) => option.disabled),
-      )
-    )
+    const targetDisabled = choice.kind === 'radio' ? group[target].disabled : choice.disabled;
+    if (!held(id, targetDisabled)) {
       set.push(choice.kind === 'radio' ? { id, checked: true } : { id, option: target });
-    else if (kind === 'add_on') addOns.push(normalizeConsentWording(options[selected]?.label ?? wording));
-    else if (kind !== 'terms') ask({ id, wording, kind });
+    } else if (selected === -1) {
+      unsettled ??= targetDisabled ? 'target_disabled' : 'actionability_timeout';
+    } else {
+      const selectedLabel = normalizeConsentWording(options[selected].label);
+      const selectedKind = analysis.optionKinds[selected];
+      const selectedHasAddOn =
+        kind === 'add_on' ||
+        analysis.hasAddOn ||
+        selectedKind === 'add_on' ||
+        CONSENT_VOCABULARY.amount.test(readable(selectedLabel));
+      if (selectedHasAddOn) addOns.push(selectedLabel || wording);
+      if (
+        analysis.optionalBundled ||
+        selectedKind === 'bundled' ||
+        selectedKind === 'agreement' ||
+        selectedKind === 'double_negative'
+      ) {
+        const selectedWording = selectedLabel || wording;
+        if (!context.granted.has(selectedWording)) {
+          ask({
+            id: choice.kind === 'radio' ? group[selected].id : choice.id,
+            wording: selectedWording,
+            kind: selectedKind === 'agreement' || selectedKind === 'double_negative' ? selectedKind : 'bundled',
+          });
+        }
+      } else if (!selectedHasAddOn && kind !== 'terms') {
+        ask({ id, wording, kind });
+      }
+    }
   }
   if (!context.purchase) {
     if (items.length) return { status: 'consent_required', items };
+    if (unsettled) return { status: 'unsettled', cause: unsettled };
     if (addOns.length) return { status: 'add_on', addOns };
+  } else if (unsettled) {
+    return { status: 'unsettled', cause: unsettled };
   }
   return { status: 'ready', set, agreements, addOns };
 }
@@ -545,8 +726,11 @@ const SETTLE_MS = 200;
 const PRESS_TIMEOUT_MS = 2_000;
 
 /** The isolated-world half: plain JavaScript, its region rule a copy of the classifier's in control-facts. */
-const librarySource = String.raw`(() => {
+const librarySource = String.raw`(sources) => {
   ${CHOICE_SOURCE}
+  ${COOKIE_PREFERENCE_DIALOG_SOURCE}
+  const re = {};
+  for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
   const formElements = (form) => Array.from(getter(HTMLFormElement, 'elements').call(form));
   const associated = [HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLFieldSetElement,
@@ -559,6 +743,39 @@ const librarySource = String.raw`(() => {
   };
   const isField = (element) => element instanceof HTMLInputElement || element instanceof HTMLSelectElement ||
     element instanceof HTMLTextAreaElement;
+  const describe = (element) => [element.name, element.id, element.getAttribute('autocomplete'),
+    element.getAttribute('aria-label'), element.getAttribute('placeholder')].filter(Boolean).join(' ');
+  const labelsOf = (element) => (element.labels ? Array.from(element.labels, (label) => label.textContent).join(' ') : '');
+  const textEntry = (element) => (element instanceof HTMLInputElement && !re.noTextEntry.test(element.type)) ||
+    element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement;
+  const cardField = (element) => element instanceof HTMLInputElement && element.type !== 'hidden' && choiceShown(element) &&
+    re.cardField.test([element.name, element.id, element.getAttribute('autocomplete')].join(' '));
+  const cardEntryField = (element) => {
+    const said = [describe(element), labelsOf(element)].join(' ');
+    return textEntry(element) && re.cardEntry.test(said) && !re.giftCard.test(said);
+  };
+  const credentialField = (element) => element instanceof HTMLInputElement &&
+    re.credentialAutocomplete.test(element.getAttribute('autocomplete') || '');
+  const maskedField = (element) => element instanceof HTMLInputElement && element.type === 'password';
+  const accountField = (element) => element instanceof HTMLInputElement &&
+    !re.noTextEntry.test(element.type) && !element.disabled && !element.readOnly && choiceShown(element) &&
+    (/^(?:email|tel|password)$/u.test(element.type) || re.accountField.test(describe(element)));
+  const bookingField = (element) => isField(element) && element.type !== 'hidden' &&
+    re.bookingField.test([describe(element), labelsOf(element)].join(' '));
+  const buttonName = (element) => choiceSquash(element.getAttribute('aria-label') || choiceReferenced(element) || element.getAttribute('title') || choiceText(element));
+  const safeCookieDialog = (dialogEl) => {
+    const all = choiceDescendants(dialogEl);
+    const words = choiceText(dialogEl);
+    const due = (re.total.test(words) || re.charge.test(words)) && re.amount.test(words);
+    const payment = re.savedCard.test(words) || all.some(cardField) ||
+      all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.expressPay.test(buttonName(el)));
+    if (due && payment) return false;
+    if (all.some(bookingField)) return false;
+    if (all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.commitName.test(buttonName(el)))) return false;
+    if (all.some(accountField)) return false;
+    if (all.some((el) => cardEntryField(el) || credentialField(el) || maskedField(el))) return false;
+    return true;
+  };
   const editable = (element) => element instanceof HTMLElement && element.isContentEditable &&
     !(choiceParent(element) instanceof HTMLElement && choiceParent(element).isContentEditable);
   const BUTTON = 'button,input[type="submit" i],input[type="button" i],input[type="image" i],[role="button" i]';
@@ -650,6 +867,7 @@ const librarySource = String.raw`(() => {
           checked: choice instanceof HTMLInputElement ? choice.checked : kind !== 'select' && choice.getAttribute('aria-checked') === 'true',
           required: group.some((member) => member.required === true || member.getAttribute('aria-required') === 'true'),
           disabled: choice.matches(':disabled') || choice.getAttribute('aria-disabled') === 'true',
+          ...(cookiePreferenceDialog(choice, safeCookieDialog) ? { cookiePreference: true } : {}),
           hint: hint(choice),
         };
       }),
@@ -702,9 +920,33 @@ const librarySource = String.raw`(() => {
     return null;
   };
   return { arm, disarm, received, read, identify, shown, point };
-})()`;
+}`;
 
-const READER: IsolatedReader = { world: WORLD, global: LIBRARY, source: librarySource };
+const consentSafetySources: Readonly<Record<string, string>> = Object.fromEntries(
+  (
+    [
+      'total',
+      'charge',
+      'amount',
+      'savedCard',
+      'cardField',
+      'cardEntry',
+      'giftCard',
+      'noTextEntry',
+      'expressPay',
+      'commitName',
+      'bookingField',
+      'accountField',
+      'credentialAutocomplete',
+    ] as const
+  ).map((key) => [key, PAGE_VOCABULARY[key].source]),
+);
+
+const READER: IsolatedReader = {
+  world: WORLD,
+  global: LIBRARY,
+  source: `(${librarySource})(${JSON.stringify(consentSafetySources)})`,
+};
 
 /** Narrows the host's search for a choice's handle; the isolated world still confirms each node it is handed. */
 interface ChoiceHint {
@@ -793,6 +1035,7 @@ function parseRead(value: unknown): ConsentRead | undefined {
       checked: choice.checked,
       required: choice.required,
       disabled: choice.disabled,
+      ...(typeof choice.cookiePreference === 'boolean' ? { cookiePreference: choice.cookiePreference } : {}),
       ...(options ? { options: options.filter((option) => option !== undefined) } : {}),
       hint,
     };
@@ -1003,6 +1246,8 @@ export type ConsentPassResult =
       readonly agreements: readonly ConsentAgreement[];
       /** Inside a purchase: the paid extras the submission carries, for the card. */
       readonly addOns: readonly string[];
+      /** Whether the host clicked or changed any choice during the pass. */
+      readonly changed: boolean;
     }
   | {
       readonly status: 'consent_required';
@@ -1010,11 +1255,14 @@ export type ConsentPassResult =
       /** Whether the host had set a choice in the form before it stopped: false for a stop on its first read. */
       readonly hostChanged: boolean;
     }
-  | { readonly status: 'add_on'; readonly addOns: readonly string[] };
+  | { readonly status: 'add_on'; readonly addOns: readonly string[] }
+  | { readonly status: 'unsettled'; readonly cause: ConsentUnsettledCause };
 
 export interface ConsentScope {
   readonly jobId: string;
   readonly db: DbDriver;
+  /** When false (for example auxiliary cookie-banner presses), stops are not written to the job's table. */
+  readonly recordStops?: boolean;
 }
 export interface ConsentPassOptions {
   /** Inside a purchase: agreements join the card instead of stopping, and kept extras join its facts. */
@@ -1078,8 +1326,11 @@ export async function runConsentPass(
           status: 'ready',
           agreements: decision.agreements.map((wording) => ({ origin: round.read.origin, wording })),
           addOns: decision.addOns,
+          changed: hostChanged,
         };
       case 'add_on':
+        return decision;
+      case 'unsettled':
         return decision;
       case 'consent_required':
         return {
@@ -1189,7 +1440,7 @@ export async function recordConsentStops(
       kind !== 'double_negative'
     )
       continue;
-    if (!scope) {
+    if (!scope || scope.recordStops === false) {
       views.push({ stop_id: null, site: stop.site, wording: item.wording });
       continue;
     }

@@ -126,6 +126,7 @@ function transportCategory(raw: string | undefined): TransportCategory {
 
 const current = new WeakMap<Page, DiagnosticEpoch>();
 const attached = new WeakSet<Page>();
+const suppressedRefusals = new WeakMap<Page, number>();
 
 /** Installed before a job page can act. Request object identity, never a URL match, binds its later events. */
 export function attachBrowserDiagnostics(page: Page): void {
@@ -298,12 +299,26 @@ export class BrowserDiagnosticAttempt {
   }
 }
 
+/** Runs auxiliary host work (such as cookie-banner presses) without recording user-action refusal diagnostics. */
+export async function withoutBrowserDiagnosticRefusals<T>(page: Page, operation: () => Promise<T>): Promise<T> {
+  suppressedRefusals.set(page, (suppressedRefusals.get(page) ?? 0) + 1);
+  try {
+    return await operation();
+  } finally {
+    const next = (suppressedRefusals.get(page) ?? 1) - 1;
+    if (next > 0) suppressedRefusals.set(page, next);
+    else suppressedRefusals.delete(page);
+  }
+}
+
 /** Capture at the decision's start, before awaiting policy/lease work. A late refusal is discarded. */
 export function captureBrowserDiagnosticRefusal(
   page: Page,
 ): (category: BrowserHostRefusal, request?: { url: string; method: string; resource: string }, rule?: string) => void {
   const epoch = current.get(page);
+  const suppressedAtStart = (suppressedRefusals.get(page) ?? 0) > 0;
   return (category, request, rule) => {
+    if (suppressedAtStart || (suppressedRefusals.get(page) ?? 0) > 0) return;
     if (!epoch || current.get(page) !== epoch) return;
     epoch.attempt.record(
       { source: 'host_refusal', category, rule, ...(request ? facts(request) : {}) },

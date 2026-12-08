@@ -201,6 +201,133 @@ describe('the wording of a choice', () => {
     ).toBe(true);
     expect(consentClassChoice({ kind: 'select', label: 'Size', options: ['S', 'M', 'L'] })).toBe(false);
   });
+
+  it('distinguishes passenger age bands, search filters, brand names and passive amenities from real consents', () => {
+    for (const label of [
+      'Relaxer with Affirm · ₦40000',
+      'Pay over time with Affirm',
+      'Prem Econ, From $585',
+      'Under $200',
+      '$100 - $300',
+      'Apply IHG One Rewards Discount',
+      'Pets accepted',
+      'Credit cards accepted',
+      'Partner airlines',
+      'Very satisfied',
+      'Survey',
+    ])
+      expect(classifyConsentLabel(label), label).toBe('functional');
+
+    // Inside a transaction/checkout region, priced options remain gated as add-ons.
+    expect(classifyConsentLabel('Prem Econ, From $585', { site: SITE, links: [], inTransaction: true })).toBe('add_on');
+    expect(classifyConsentLabel('Add gift wrap ($4.99)')).toBe('add_on');
+    expect(classifyConsentLabel('Express shipping $12')).toBe('add_on');
+    expect(classifyConsentLabel('Email me promotional offers')).toBe('marketing');
+    expect(classifyConsentLabel('I hereby affirm that I am eligible')).toBe('agreement');
+    expect(classifyConsentLabel('21+')).toBe('agreement');
+    expect(classifyConsentLabel('I confirm I am 21 or older')).toBe('agreement');
+
+    // Multi-option passenger age-band selects stay functional; age-gate selects stay gated.
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Passenger 1',
+        options: ['Adult (16-64)', 'Senior (65+)', 'Child (2-11)'],
+      }),
+    ).toBe(false);
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Select passenger age',
+        options: ['16 years', '18+ years', 'Prefer not to say'],
+      }),
+    ).toBe(false);
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Are you 21 or older?',
+        options: ['Yes', 'No'],
+      }),
+    ).toBe(true);
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Age',
+        options: ['I confirm I am 21 or older', 'Under 21'],
+      }),
+    ).toBe(true);
+
+    // Ordinary priced selectors stay functional across consentClassChoice and decideConsent.
+    expect(
+      consentClassChoice({
+        kind: 'radio',
+        label: '1 bag ($35)',
+        group: 'Checked baggage',
+        options: ['0', '1 bag ($35)'],
+      }),
+    ).toBe(false);
+    expect(
+      consentClassChoice({
+        kind: 'radio',
+        label: 'Express ($15)',
+        group: 'Shipping speed',
+        options: ['No rush ($0)', 'Express ($15)'],
+      }),
+    ).toBe(false);
+    // Sibling radio labels keep consentClassChoice consistent with decideConsent on protection groups.
+    expect(
+      consentClassChoice({
+        kind: 'radio',
+        label: 'No, do not protect my ticket purchase.',
+        group: 'Highly Recommended',
+        options: ['Yes, protect my ticket purchase for $14', 'No, do not protect my ticket purchase.'],
+      }),
+    ).toBe(true);
+  });
+
+  it('allows unchecking marketing toggles inside a cookie-preference dialog while keeping other kinds refused', () => {
+    expect(
+      consentClassChoice({
+        kind: 'switch',
+        label: 'Marketing cookies',
+        checked: true,
+        cookiePreference: true,
+      }),
+    ).toBe(false);
+    // Toggling marketing ON, unchecking an inverted opt-out, or unchecking outside a cookie dialog stays refused.
+    expect(
+      consentClassChoice({
+        kind: 'switch',
+        label: 'Marketing cookies',
+        checked: false,
+        cookiePreference: true,
+      }),
+    ).toBe(true);
+    expect(
+      consentClassChoice({
+        kind: 'switch',
+        label: 'Do not sell or share my personal information',
+        checked: true,
+        cookiePreference: true,
+      }),
+    ).toBe(true);
+    expect(
+      consentClassChoice({
+        kind: 'checkbox',
+        label: 'I agree to the liability waiver',
+        checked: true,
+        cookiePreference: true,
+      }),
+    ).toBe(true);
+    expect(
+      consentClassChoice({
+        kind: 'switch',
+        label: 'Marketing cookies',
+        checked: true,
+        cookiePreference: false,
+      }),
+    ).toBe(true);
+  });
 });
 
 describe('the engine’s decision for a form', () => {
@@ -290,5 +417,218 @@ describe('the engine’s decision for a form', () => {
         status: 'consent_required',
         items: [{ id: 0, wording, kind }],
       });
+  });
+
+  it('auto-declines optional binary insurance and marketing radio pairs with emphatic decline wording', () => {
+    const insuranceYes: ConsentChoice = {
+      ...radio(
+        0,
+        'Highly Recommended',
+        'Yes, protect my ticket purchase for $14 and accept Allianz Terms of Service',
+        false,
+      ),
+      required: true,
+      links: ['https://allianz.example/terms'],
+    };
+    const insuranceNo: ConsentChoice = {
+      ...radio(
+        1,
+        'Highly Recommended',
+        'No, do not protect my ticket purchase. I understand this decision may put my $71.25 spent on tickets at risk.',
+        false,
+      ),
+      required: true,
+    };
+    expect(decide([insuranceYes, insuranceNo])).toEqual({
+      status: 'ready',
+      set: [{ id: 1, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+
+    const marketingYes: ConsentChoice = {
+      ...radio(2, '', 'Yes! I want to be kept updated.', false),
+      name: 'updates',
+      required: true,
+    };
+    const marketingNo: ConsentChoice = {
+      ...radio(3, '', "No, I don't want to hear from them.", false),
+      name: 'updates',
+      required: true,
+    };
+    expect(decide([marketingYes, marketingNo])).toEqual({
+      status: 'ready',
+      set: [{ id: 3, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+
+    // When Yes is disabled and No is enabled, the host still clicks No.
+    expect(decide([{ ...insuranceYes, disabled: true }, insuranceNo])).toEqual({
+      status: 'ready',
+      set: [{ id: 1, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+  });
+
+  it('keeps liability-waiver, fee-acknowledgement and inverted decline options gated as consent_required', () => {
+    const waiverPair: ConsentChoice[] = [
+      radio(0, 'Damage Waiver', 'Yes, add Damage Waiver ($25/day)'),
+      radio(1, 'Damage Waiver', 'No, decline Damage Waiver — I accept full financial liability'),
+    ];
+    expect(decide(waiverPair)).toMatchObject({ status: 'consent_required' });
+
+    const feePair: ConsentChoice[] = [
+      radio(0, 'Flex Fare', 'Yes, add Flex protection ($40)'),
+      radio(1, 'Flex Fare', 'Continue without Flex — I acknowledge a $150 non-refundable cancellation fee'),
+    ];
+    expect(decide(feePair)).toMatchObject({ status: 'consent_required' });
+
+    const invertedPair: ConsentChoice[] = [
+      radio(0, 'Offers', 'Yes, send me offers'),
+      radio(1, 'Offers', 'No, do not opt out'),
+    ];
+    expect(decide(invertedPair)).toMatchObject({ status: 'consent_required' });
+  });
+
+  it('leaves ordinary priced radio selectors untouched on submit', () => {
+    expect(decide([radio(0, 'Checked baggage', '0', false), radio(1, 'Checked baggage', '1 bag ($35)', true)])).toEqual(
+      {
+        status: 'ready',
+        set: [],
+        agreements: [],
+        addOns: [],
+      },
+    );
+    expect(
+      decide([radio(0, 'Shipping speed', 'No rush ($0)', false), radio(1, 'Shipping speed', 'Express ($15)', true)]),
+    ).toEqual({
+      status: 'ready',
+      set: [],
+      agreements: [],
+      addOns: [],
+    });
+  });
+
+  it('handles held declines without phantom add-ons when unselected and surfaces both add-on and bundled agreement when selected', () => {
+    const yesLabel = 'Yes, protect my ticket purchase for $14 and accept Allianz Terms of Service';
+    const noLabel = 'No, do not protect my ticket purchase.';
+    const bundledYes: ConsentChoice = {
+      ...radio(0, 'Ticket Protection', yesLabel, false),
+      required: true,
+      links: ['https://allianz.example/terms'],
+    };
+    const bundledNo: ConsentChoice = {
+      ...radio(1, 'Ticket Protection', noLabel, false),
+      required: true,
+    };
+
+    // Unselected + No disabled -> unsettled (target_disabled), zero addOns, zero consent_required items.
+    expect(
+      decideConsent([bundledYes, { ...bundledNo, disabled: true }], {
+        granted: new Set(),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'unsettled', cause: 'target_disabled' });
+    expect(
+      decideConsent([bundledYes, { ...bundledNo, disabled: true }], {
+        granted: new Set(),
+        purchase: true,
+        site: SITE,
+      }),
+    ).toEqual({ status: 'unsettled', cause: 'target_disabled' });
+
+    // Unselected + click failed to stick (kept) -> unsettled (actionability_timeout).
+    expect(
+      decideConsent([bundledYes, bundledNo], {
+        granted: new Set(),
+        purchase: false,
+        site: SITE,
+        kept: new Set([1]),
+      }),
+    ).toEqual({ status: 'unsettled', cause: 'actionability_timeout' });
+
+    // Reverted back to Yes (bundled third-party terms): purchase surfaces BOTH addOns and agreements; non-purchase stops with bundled consent_required.
+    expect(
+      decideConsent([{ ...bundledYes, checked: true }, bundledNo], {
+        granted: new Set(),
+        purchase: true,
+        site: SITE,
+        kept: new Set([1]),
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [],
+      agreements: [yesLabel],
+      addOns: [yesLabel],
+    });
+    expect(
+      decideConsent([{ ...bundledYes, checked: true }, bundledNo], {
+        granted: new Set(),
+        purchase: false,
+        site: SITE,
+        kept: new Set([1]),
+      }),
+    ).toEqual({
+      status: 'consent_required',
+      items: [{ id: 0, wording: yesLabel, kind: 'bundled' }],
+    });
+  });
+
+  it('skips disabled essential and optional unchecked CMP toggles inside cookie-preference dialogs while keeping waivers gated', () => {
+    const essential = box('Strictly Necessary Cookies', {
+      id: 0,
+      checked: true,
+      disabled: true,
+      required: true,
+      links: ['https://onetrust.example/privacy'],
+      cookiePreference: true,
+    });
+    const analytics = box('Analytics cookies (see OneTrust Privacy Policy)', {
+      id: 1,
+      checked: false,
+      required: false,
+      links: ['https://onetrust.example/privacy'],
+      cookiePreference: true,
+    });
+    const marketing = box('Marketing cookies', {
+      id: 2,
+      checked: true,
+      required: false,
+      cookiePreference: true,
+    });
+    expect(decide([essential, analytics, marketing])).toEqual({
+      status: 'ready',
+      set: [{ id: 2, checked: false }],
+      agreements: [],
+      addOns: [],
+    });
+
+    // A disabled third-party waiver hidden inside a modal mentioning cookies still stops with consent_required.
+    const hiddenWaiver = box('I agree to the Third-Party Liability Waiver', {
+      id: 3,
+      checked: true,
+      disabled: true,
+      cookiePreference: true,
+    });
+    expect(decide([essential, hiddenWaiver])).toEqual({
+      status: 'consent_required',
+      items: [{ id: 3, wording: 'I agree to the Third-Party Liability Waiver', kind: 'agreement' }],
+    });
+
+    // An unchecked inverted opt-out switch inside a cookie dialog still gets ticked ON to opt out.
+    const doNotSell = box('Do not sell or share my personal information', {
+      id: 4,
+      checked: false,
+      cookiePreference: true,
+    });
+    expect(decide([essential, doNotSell])).toEqual({
+      status: 'ready',
+      set: [{ id: 4, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
   });
 });

@@ -13,6 +13,7 @@ const kind = (text: string, name = ''): string | undefined => cookieBannerContro
 describe('cookie banner control labels', () => {
   it.each([
     'Reject All',
+    'No, reject all',
     'Reject all cookies',
     'Decline',
     'Deny',
