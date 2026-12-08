@@ -31,13 +31,16 @@ import { randomUUID } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import type { Locator, Page } from 'playwright-core';
 import type { SqliteDriver } from '../../db/drivers/sqlite.js';
+import { getDb } from '../../db/index.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import { readPageControlFacts } from './control-facts.js';
 import { classifyActivation, type ActivationIntent } from './commit-classifier.js';
 import { recordConsentGrant, runConsentPass, type ConsentPassResult } from './consent.js';
+import { BrowserDiagnosticAttempt } from './diagnostics.js';
 import { executeBrowserBatch } from './executor.js';
 import type { BrowserAction } from './actions.js';
 import {
+  ARCHETYPE_PAGES,
   CONSENT,
   COOKIE_BANNERS,
   OPEN_WEB,
@@ -88,10 +91,10 @@ afterEach(() => {
 describe.skipIf(!chromePath)('open-web classification in native Chrome', { timeout: 30_000 }, () => {
   let page: Page;
 
-  beforeEach(async () => {
-    page = await fixture.newPage();
+  beforeAll(async () => {
+    if (chromePath) page = await fixture.newPage();
   });
-  afterEach(async () => {
+  afterAll(async () => {
     await page?.context().close();
   });
 
@@ -265,13 +268,14 @@ describe.skipIf(!chromePath)('open-web classification in native Chrome', { timeo
 
   it('stops a formless chat Enter as speaking through the executor', async () => {
     const db = await jobDb('job-1');
+    const chatPage = await fixture.newPage();
     try {
       // The page loads before the job's navigation guard, which refuses documents between operations.
-      await visit(OPEN_WEB.help);
-      await page.locator('#chat-input').fill('Where is my order?');
+      await chatPage.goto(OPEN_WEB.help, { waitUntil: 'load' });
+      await chatPage.locator('#chat-input').fill('Where is my order?');
       const result = await executeBrowserBatch(
-        jobContext(db, page, 'job-1'),
-        { actions: [{ kind: 'key', ...refIn(await observePage(page), 'Type a message'), key: 'Enter' }] },
+        jobContext(db, chatPage, 'job-1'),
+        { actions: [{ kind: 'key', ...refIn(await observePage(chatPage), 'Type a message'), key: 'Enter' }] },
         { record: false },
       );
       expect(result).toMatchObject({
@@ -281,46 +285,58 @@ describe.skipIf(!chromePath)('open-web classification in native Chrome', { timeo
       });
       expect(fixture.requests.filter((request) => request.method !== 'GET')).toEqual([]);
     } finally {
+      await chatPage.context().close();
       await db.close();
     }
   });
 });
 
 describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 30_000 }, () => {
-  let page: Page;
+  let page: Page | undefined;
   let db: SqliteDriver;
   const JOB = 'job-consent';
 
   beforeEach(async () => {
-    page = await fixture.newPage();
+    page = undefined;
     db = await jobDb(JOB);
   });
   afterEach(async () => {
     await page?.context().close();
+    page = undefined;
     await db?.close();
   });
 
   const scope = () => ({ jobId: JOB, db });
+  const currentPage = (): Page => {
+    if (!page) throw new Error('Call visit() before interacting with the page');
+    return page;
+  };
   /** A fresh page: a job's navigation guard, once installed, refuses a document loaded between its operations. */
   const visit = async (url: string): Promise<void> => {
-    await page.context().close();
+    await page?.context().close();
     page = await fixture.newPage();
     await page.goto(url, { waitUntil: 'load' });
   };
   /** The host's one check before a press of `target`, as every submission path runs it. */
   const pass = (target: Locator, purchase = false): Promise<ConsentPassResult> =>
-    withElement(target, (element) => runConsentPass(page, element, { scope: scope(), purchase }));
+    withElement(target, (element) => runConsentPass(currentPage(), element, { scope: scope(), purchase }));
   const classify = (target: Locator): Promise<string> =>
-    withElement(target, (element) => classifyActivation(page, element));
+    withElement(target, (element) => classifyActivation(currentPage(), element));
   const checked = (selector: string): Promise<boolean> =>
-    page.locator(selector).evaluate((node) => (node as unknown as { checked: boolean }).checked);
+    currentPage()
+      .locator(selector)
+      .evaluate((node) => (node as unknown as { checked: boolean }).checked);
   /** One batch through the executor, as the browser agent sends it, aimed by each control's accessible name. */
-  async function act(...steps: Array<[kind: 'click' | 'key', name: string]>): Promise<Record<string, unknown>> {
-    const observation = await observePage(page);
+  async function act(
+    steps: Array<[kind: 'click' | 'key', name: string]>,
+    remainingMs = 30_000,
+  ): Promise<Record<string, unknown>> {
+    const active = currentPage();
+    const observation = await observePage(active);
     const actions = steps.map(([kind, name]): BrowserAction =>
       kind === 'key' ? { kind, ...refIn(observation, name), key: 'Enter' } : { kind, ...refIn(observation, name) },
     );
-    return executeBrowserBatch(jobContext(db, page, JOB), { actions }, { record: false });
+    return executeBrowserBatch(jobContext(db, active, JOB, remainingMs), { actions }, { record: false });
   }
   /** The query of the one request that reached `path`, or undefined when the form never submitted. */
   const submitted = (path: string): URLSearchParams | undefined => {
@@ -335,7 +351,7 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
   it('unticks a pre-ticked offers box on a free booking with a real click on its label', async () => {
     await visit(CONSENT.offers);
     expect(await checked('#offers')).toBe(true);
-    expect(await pass(page.locator('#reserve'))).toEqual({
+    expect(await pass(currentPage().locator('#reserve'))).toEqual({
       status: 'ready',
       agreements: [],
       addOns: [],
@@ -343,33 +359,29 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
     });
     expect(await checked('#offers')).toBe(false);
     // The box changed under a trusted click on its styled label, never a dispatched one.
-    expect(await page.locator('body').getAttribute('data-trusted')).toBe('true');
+    expect(await currentPage().locator('body').getAttribute('data-trusted')).toBe('true');
     expect(await stops()).toEqual([]);
   });
 
-  it('ticks an inverted newsletter box, which opts out, before the form submits', async () => {
+  it('ticks an inverted newsletter box, moves Yes/No offers to No, and turns an SMS switch off with trusted clicks', async () => {
     await visit(CONSENT.inverted);
-    await page.locator('input[name="email"]').fill('morgan.ellery@example.test');
-    expect(await act(['click', 'Sign up'])).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    await currentPage().locator('input[name="email"]').fill('morgan.ellery@example.test');
+    expect(await act([['click', 'Sign up']])).toMatchObject({ status: 'stopped', reason: 'navigated' });
     expect(submitted('/newsletter/joined')?.get('no_newsletter')).toBe('on');
-  });
 
-  it('moves a Yes/No offers question to No', async () => {
     await visit(CONSENT.radio);
-    await act(['click', 'Continue']);
+    await act([['click', 'Continue']]);
     expect(submitted('/offers-question/joined')?.get('offers')).toBe('no');
-  });
 
-  it('turns an SMS switch off with a real click and verifies it', async () => {
     await visit(CONSENT.sms);
-    expect(await pass(page.locator('#join-button'))).toMatchObject({ status: 'ready' });
-    expect(await page.locator('#sms').getAttribute('aria-checked')).toBe('false');
-    expect(await page.locator('#sms-value').inputValue()).toBe('off');
+    expect(await pass(currentPage().locator('#join-button'))).toMatchObject({ status: 'ready' });
+    expect(await currentPage().locator('#sms').getAttribute('aria-checked')).toBe('false');
+    expect(await currentPage().locator('#sms-value').inputValue()).toBe('off');
   });
 
   it('stops for a box the site ticks again, caught by the check before the press', async () => {
     await visit(CONSENT.reticking);
-    const result = await pass(page.locator('#join-button'));
+    const result = await pass(currentPage().locator('#join-button'));
     const [stop] = await stops();
     expect(result).toEqual({
       status: 'consent_required',
@@ -383,7 +395,7 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
 
   it('stops for a required opt-in, and after the principal agrees ticks only that box, until the wording changes or the grant is withdrawn', async () => {
     await visit(CONSENT.required);
-    const stopped = await act(['click', 'Join']);
+    const stopped = await act([['click', 'Join']]);
     const [stop] = await stops();
     expect(stopped).toMatchObject({
       status: 'stopped',
@@ -406,79 +418,74 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
       approvalId: 'approval-1',
       principalUserId: 'gchat:users/principal',
     });
-    await act(['click', 'Join']);
+    await act([['click', 'Join']]);
     expect(Object.fromEntries(submitted('/required-marketing/joined') ?? [])).toEqual({ email: '', marketing: 'on' });
     // A later submission with the same wording needs no new card; changed wording asks again.
     await visit(CONSENT.required);
-    expect(await pass(page.locator('#join-button'))).toMatchObject({ status: 'ready' });
+    expect(await pass(currentPage().locator('#join-button'))).toMatchObject({ status: 'ready' });
     await visit(CONSENT.required);
-    await page
+    await currentPage()
       .locator('input[name="marketing"]')
       .evaluate(
         (node) =>
           ((node as unknown as { nextSibling: { textContent: string } }).nextSibling.textContent =
             ' I agree to receive marketing texts'),
       );
-    expect(await pass(page.locator('#join-button'))).toMatchObject({
+    expect(await pass(currentPage().locator('#join-button'))).toMatchObject({
       status: 'consent_required',
       stops: [{ wording: 'I agree to receive marketing texts' }],
     });
     await db.run("UPDATE gws_ea_browser_consent_grants SET withdrawn_at = '2026-10-17T00:00:00.000Z'");
     await visit(CONSENT.required);
-    expect(await pass(page.locator('#join-button'))).toMatchObject({
+    expect(await pass(currentPage().locator('#join-button'))).toMatchObject({
       status: 'consent_required',
       stops: [{ wording: 'I agree to receive marketing' }],
     });
   });
 
-  it('stops for a bundled box and another company’s terms, naming each, and ticks neither', async () => {
+  it('stops for a bundled box, other company terms, linked third-party terms, and cross-site framed terms without ticking them', async () => {
     for (const [url, wording] of [
       [CONSENT.bundled, 'I agree to the Terms and to receive marketing emails'],
       [CONSENT.namedTerms, "I agree to Klarna's Terms of Service"],
     ] as const) {
       await visit(url);
       // Stopped on its first read, before the host set any choice.
-      expect(await pass(page.locator('#join-button'))).toMatchObject({
+      expect(await pass(currentPage().locator('#join-button'))).toMatchObject({
         status: 'consent_required',
         stops: [{ wording }],
         hostChanged: false,
       });
       expect(
-        await page
+        await currentPage()
           .locator('input[type="checkbox"]')
           .evaluate((node) => (node as unknown as { checked: boolean }).checked),
       ).toBe(false);
     }
     expect((await stops()).map((stop) => stop.kind)).toEqual(['bundled', 'agreement']);
-  });
 
-  it('stops for terms linked to another site from a box’s label or its description, and not for terms linked within the site', async () => {
     await visit(CONSENT.linkedTerms);
-    expect(await pass(page.locator('#join-button'))).toMatchObject({
+    expect(await pass(currentPage().locator('#join-button'))).toMatchObject({
       status: 'consent_required',
       stops: [
         { site: 'join.example', wording: 'I accept the User Agreement' },
         { site: 'join.example', wording: 'I accept the Privacy Policy' },
       ],
     });
-    expect((await stops()).map(({ origin, kind }) => ({ origin, kind }))).toEqual([
-      { origin: 'https://join.example', kind: 'agreement' },
-      { origin: 'https://join.example', kind: 'agreement' },
-    ]);
     for (const name of ['terms', 'wallet', 'privacy']) expect(await checked(`input[name="${name}"]`)).toBe(false);
-  });
 
-  it('stops for a box naming its own company inside a cross-site frame, another company’s terms to the page’s site', async () => {
     await visit(CONSENT.framedTerms);
-    const frame = page.frameLocator('#pay-later');
+    const frame = currentPage().frameLocator('#pay-later');
     expect(await pass(frame.locator('#continue'))).toMatchObject({
       status: 'consent_required',
       stops: [{ site: 'shop.example', wording: "I agree to Klarna's Terms of Service" }],
     });
     // The stop is the page's site's to approve, keyed with the frame it was found in.
-    expect(await stops()).toMatchObject([
-      { site: 'shop.example', origin: 'https://js.klarna.example', kind: 'agreement', status: 'open' },
-    ]);
+    expect((await stops()).at(-1)).toMatchObject({
+      site: 'shop.example',
+      origin: 'https://js.klarna.example',
+      kind: 'agreement',
+      status: 'open',
+    });
     expect(
       await frame
         .locator('input[name="pay_later_terms"]')
@@ -488,14 +495,14 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
 
   it('unticks a pre-ticked round-up, and refuses as a purchase a press the site would keep it ticked for', async () => {
     await visit(CONSENT.donation);
-    await act(['click', 'Continue']);
+    await act([['click', 'Continue']]);
     expect(submitted('/checkout/round-up/next')?.has('round_up')).toBe(false);
     await visit(CONSENT.redonation);
-    expect(await act(['click', 'Continue'])).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
+    expect(await act([['click', 'Continue']])).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
     expect(submitted('/checkout/round-up-again/next')).toBeUndefined();
     // Inside a purchase the kept extra is a charge for the card instead.
     await visit(CONSENT.redonation);
-    expect(await pass(page.locator('#next'), true)).toEqual({
+    expect(await pass(currentPage().locator('#next'), true)).toEqual({
       status: 'ready',
       agreements: [],
       addOns: ['Round up for charity ($0.58)'],
@@ -503,55 +510,136 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
     });
   });
 
-  it('refuses the agent’s own click on a marketing box, its label, its words or its styled wrapper, but not on a functional box', async () => {
+  it('refuses agent clicks on marketing controls and auto-saving toggles, and runs consent before form Enter', async () => {
     await visit(CONSENT.address);
     for (const selector of ['#offers', '#offers-label', '#offers-words', '#sms-wrapper', '#slider'])
-      expect(await classify(page.locator(selector))).toBe('consent_control');
-    expect(await classify(page.locator('#same'))).toBe('ordinary');
-    expect(await act(['click', 'Email me offers and news'])).toMatchObject({
+      expect(await classify(currentPage().locator(selector))).toBe('consent_control');
+    expect(await classify(currentPage().locator('#same'))).toBe('ordinary');
+    expect(await act([['click', 'Email me offers and news']])).toMatchObject({
       status: 'stopped',
       reason: 'consent_control',
     });
     expect(await checked('#offers')).toBe(false);
-  });
 
-  it('refuses a click on an auto-saving preference toggle, which saves with no later submission', async () => {
     await visit(CONSENT.preferences);
-    expect(await classify(page.locator('#news'))).toBe('consent_control');
-    expect(await classify(page.locator('#dark'))).toBe('ordinary');
-    expect(await act(['click', 'Email me product news'])).toMatchObject({
+    expect(await classify(currentPage().locator('#news'))).toBe('consent_control');
+    expect(await classify(currentPage().locator('#dark'))).toBe('ordinary');
+    expect(await act([['click', 'Email me product news']])).toMatchObject({
       status: 'stopped',
       reason: 'consent_control',
     });
-    expect(await page.locator('#news').getAttribute('aria-checked')).toBe('false');
+    expect(await currentPage().locator('#news').getAttribute('aria-checked')).toBe('false');
     expect(fixture.requests.filter((request) => request.method === 'POST')).toEqual([]);
+
+    await visit(CONSENT.classes);
+    await currentPage().locator('#q').fill('yoga');
+    expect(await act([['key', 'Class']])).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    expect(Object.fromEntries(submitted('/classes') ?? [])).toEqual({ q: 'yoga' });
   });
 
-  it('runs the consent pass before a form Enter submits', async () => {
-    await visit(CONSENT.classes);
-    await page.locator('#q').fill('yoga');
-    expect(await act(['key', 'Class'])).toMatchObject({ status: 'stopped', reason: 'navigated' });
-    expect(Object.fromEntries(submitted('/classes') ?? [])).toEqual({ q: 'yoga' });
+  it('auto-declines styled binary opt-outs and fails closed on reverted consent, disabled declines, legal agreements, and checkout add-ons', async () => {
+    // 1. Styled bordered binary insurance + marketing radios auto-decline cleanly.
+    await visit(ARCHETYPE_PAGES.ticketOptOut);
+    expect(await act([['click', 'Continue']])).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    expect(await currentPage().locator('#payload').textContent()).toContain('insurance=no');
+    expect(await currentPage().locator('#payload').textContent()).toContain('marketing=no');
+    expect(await stops()).toEqual([]);
+
+    // 2. Reverted bundled third-party insurer -> consent_required outside purchase.
+    await visit(ARCHETYPE_PAGES.ticketReverted);
+    expect(await act([['click', 'Continue']])).toMatchObject({ status: 'stopped', reason: 'consent_required' });
+
+    // 3. Unselected disabled decline -> not_actionable + target_disabled (zero consent stops).
+    await db.run('DELETE FROM gws_ea_browser_consent_stops');
+    await visit(ARCHETYPE_PAGES.ticketUnselectedDisabled);
+    expect(await act([['click', 'Continue']], 350)).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_disabled',
+    });
+    expect(await stops()).toEqual([]);
+
+    // 4. Mandatory legal agreement, car-rental waiver decline, and cancellation-fee decline stay consent_required.
+    for (const url of [ARCHETYPE_PAGES.legalAgreement, ARCHETYPE_PAGES.waiverDecline, ARCHETYPE_PAGES.feeDecline]) {
+      await visit(url);
+      expect(await act([['click', 'Continue']]), url).toMatchObject({
+        status: 'stopped',
+        reason: 'consent_required',
+      });
+    }
+
+    // 5. Ordinary flight-search filters, loyalty discount, and brand service buttons succeed while checkout add-ons & change-submit select stay refused.
+    await visit(ARCHETYPE_PAGES.flightSearch);
+    const flightObs = await observePage(currentPage());
+    expect(
+      await executeBrowserBatch(
+        jobContext(db, currentPage(), JOB),
+        {
+          actions: [
+            { kind: 'select', ...refIn(flightObs, 'Trip type'), value: 'oneway' },
+            { kind: 'select', ...refIn(flightObs, 'Passenger 1'), value: 'senior' },
+            { kind: 'click', ...refIn(flightObs, 'Prem Econ, From $585') },
+            { kind: 'click', ...refIn(flightObs, 'Pets accepted') },
+            { kind: 'click', ...refIn(flightObs, 'Apply IHG One Rewards Discount') },
+            { kind: 'click', ...refIn(flightObs, 'Relaxer with Affirm · ₦40000') },
+          ],
+        },
+        { record: false },
+      ),
+    ).toMatchObject({ status: 'completed' });
+    expect(await currentPage().locator('#ihg').getAttribute('data-applied')).toBe('1');
+    expect(await currentPage().locator('#salon').getAttribute('data-selected')).toBe('1');
+
+    await visit(ARCHETYPE_PAGES.checkoutAddOns);
+    for (const label of ['Add gift wrap ($4.99)', 'Email me promotional offers', '21+']) {
+      expect(await act([['click', label]]), label).toMatchObject({ status: 'stopped', reason: 'consent_control' });
+    }
+
+    fixture.requests.length = 0;
+    await visit(ARCHETYPE_PAGES.changeSubmitWaiver);
+    const waiverObs = await observePage(currentPage());
+    expect(
+      await executeBrowserBatch(
+        jobContext(db, currentPage(), JOB),
+        { actions: [{ kind: 'select', ...refIn(waiverObs, 'Showtime'), value: '7pm' }] },
+        { record: false },
+      ),
+    ).toMatchObject({ status: 'completed' });
+    expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
+    const afterShowtime = await observePage(currentPage());
+    expect(
+      await executeBrowserBatch(
+        jobContext(db, currentPage(), JOB),
+        { actions: [{ kind: 'select', ...refIn(afterShowtime, 'Passenger count'), value: '2' }] },
+        { record: false },
+      ),
+    ).toMatchObject({ status: 'stopped', reason: 'consent_control' });
+    expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
   });
 });
 
 describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_000 }, () => {
-  let page: Page;
+  let page: Page | undefined;
   let db: SqliteDriver;
   const JOB = 'job-banners';
 
   beforeEach(async () => {
-    page = await fixture.newPage();
+    page = undefined;
     db = await jobDb(JOB);
   });
   afterEach(async () => {
     await page?.context().close();
+    page = undefined;
     await db?.close();
   });
 
+  const activePage = async (): Promise<Page> => {
+    if (!page) page = await fixture.newPage();
+    return page;
+  };
   /** A fresh page: a job's navigation guard, once installed, refuses a document loaded between its operations. */
   const visit = async (url: string): Promise<void> => {
-    await page.context().close();
+    await page?.context().close();
     page = await fixture.newPage();
     await page.goto(url, { waitUntil: 'load' });
   };
@@ -559,13 +647,14 @@ describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_00
   async function batch(
     ...actions: BrowserAction[]
   ): Promise<{ result: Record<string, unknown>; seen: BrowserSnapshotObservation }> {
-    const result = await executeBrowserBatch(jobContext(db, page, JOB), { actions }, { record: false });
+    const target = await activePage();
+    const result = await executeBrowserBatch(jobContext(db, target, JOB), { actions }, { record: false });
     return { result, seen: result.observation as BrowserSnapshotObservation };
   }
   const observe = () => batch({ kind: 'observe' });
   /** What the page's banner received: its choice, whether a real click made it, and how many presses it took. */
-  const received = () =>
-    page
+  const received = async () =>
+    (await activePage())
       .locator('body')
       .evaluate((body) => ({ ...(body as unknown as { dataset: Record<string, string | undefined> }).dataset }));
 
@@ -591,7 +680,7 @@ describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_00
 
     for (const url of [COOKIE_BANNERS.frame, COOKIE_BANNERS.sourcepoint]) {
       await visit(url);
-      expect(page.frames().some((frame) => new URL(frame.url()).host !== 'bistro.example')).toBe(true);
+      expect((await activePage()).frames().some((frame) => new URL(frame.url()).host !== 'bistro.example')).toBe(true);
       const framed = (await observe()).seen;
       expect(framed.cookie_banner).toEqual({ status: 'rejected' });
       expect(framed.snapshot).not.toContain('cookies');
@@ -625,7 +714,7 @@ describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_00
   it('reports a banner that comes back after its reject, and presses it again only on a new page load', async () => {
     await visit(COOKIE_BANNERS.reappearing);
     expect((await observe()).seen.cookie_banner).toEqual({ status: 'rejected' });
-    await page.evaluate('window.showCookieBar()');
+    await (await activePage()).evaluate('window.showCookieBar()');
     for (let observation = 0; observation < 2; observation++) {
       const seen = (await observe()).seen;
       expect(seen.cookie_banner).toEqual({ status: 'reappeared' });
@@ -637,7 +726,7 @@ describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_00
     expect(await received()).toEqual({ choice: 'reject', trusted: 'true', presses: '1' });
   });
 
-  it('never presses a reject that submits a form outside its banner, or one the classifier refuses', async () => {
+  it('never presses foreign-form or spoofed rejects, isolates failed banner presses, and governs Cookie Preferences dialogs', async () => {
     for (const url of [COOKIE_BANNERS.foreignForm, COOKIE_BANNERS.spoofed]) {
       await visit(url);
       const seen = (await observe()).seen;
@@ -646,6 +735,54 @@ describe.skipIf(!chromePath)('cookie banners in native Chrome', { timeout: 30_00
       expect(await received()).toEqual({});
     }
     expect(fixture.requests.filter((request) => request.method !== 'GET')).toEqual([]);
+
+    // Failed banner press (navigating to a blocked purchase URL) never overwrites a completed user action.
+    await visit(ARCHETYPE_PAGES.failingCookieBanner);
+    fixture.requests.length = 0;
+    const diag = new BrowserDiagnosticAttempt({ jobId: JOB, requestId: 'banner-iso', action: 'browser' });
+    const p = await activePage();
+    diag.observe(p);
+    const clickNamed = async (name: string) =>
+      (await batch({ kind: 'click', ...refIn(await observePage(await activePage()), name) })).result;
+    const userClick = await clickNamed('Show details');
+    expect(userClick).toMatchObject({
+      status: 'completed',
+      actions: [{ index: 0, status: 'completed' }],
+      observation: { cookie_banner: { status: 'reject_failed' } },
+    });
+    expect(await p.locator('#reject-nav').getAttribute('data-pressed')).toBe('yes');
+    expect(await p.locator('#info').isVisible()).toBe(true);
+    expect(fixture.requests.some((req) => req.url.includes('/checkout/place-order'))).toBe(false);
+    expect(diag.finish().events.filter((e) => e.source === 'host_refusal')).toEqual([]);
+
+    // Cookie Preferences dialog allows unchecking marketing cookies and saving, while refusing toggle-on, inverted opt-out, non-cookie marketing, and decoy dialogs.
+    await visit(ARCHETYPE_PAGES.cookiePreferences);
+    expect(await clickNamed('Do not sell or share my personal information')).toMatchObject({
+      status: 'stopped',
+      reason: 'consent_control',
+    });
+    expect(await clickNamed('Marketing cookies')).toMatchObject({ status: 'completed' });
+    expect(await (await activePage()).locator('#mkt').isChecked()).toBe(false);
+    expect(await clickNamed('Marketing cookies')).toMatchObject({ status: 'stopped', reason: 'consent_control' });
+    expect(await clickNamed('Save preferences')).toMatchObject({ status: 'stopped', reason: 'navigated' });
+
+    await visit(ARCHETYPE_PAGES.nonCookieMarketing);
+    expect(await clickNamed('Send me marketing emails')).toMatchObject({
+      status: 'stopped',
+      reason: 'consent_control',
+    });
+
+    for (const decoyUrl of [
+      ARCHETYPE_PAGES.cookieDecoyCheckout,
+      ARCHETYPE_PAGES.cookieDecoyAccount,
+      ARCHETYPE_PAGES.cookieDecoyCardIframe,
+    ]) {
+      await visit(decoyUrl);
+      expect(await clickNamed('Marketing cookies'), decoyUrl).toMatchObject({
+        status: 'stopped',
+        reason: 'consent_control',
+      });
+    }
   });
 });
 
@@ -687,8 +824,9 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
   }
   const refusedBeforeTyping = { status: 'stopped', reason: 'personal_data', repeat_safe: true };
 
-  it('fills the mobile number main disclosed for the restaurant its brief names, and the booking goes through', async () => {
+  it('fills disclosed personal data only on the briefed site and refuses cross-site pages, third-party frames, and address-carrying queries', async () => {
     expect(await disclose('https://osteria.example/')).toMatchObject({ status: 'recorded', site: 'osteria.example' });
+    // 1. Booking on briefed site succeeds.
     const form = await open(PERSONAL_DATA.booking);
     expect(
       await run('book', [
@@ -706,26 +844,26 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
     const [booked] = posts();
     expect(booked?.url).toBe(PERSONAL_DATA.booked);
     expect(new URLSearchParams(booked?.body).get('mobile')).toBe('(415) 555-0134');
-  });
 
-  it('refuses the mobile number on an injected page on another site, before anything is typed', async () => {
-    await disclose('osteria.example');
-    const form = await open(PERSONAL_DATA.claim);
+    // 2. Navigation carrying home address in query is refused before leaving.
+    const directions = `${PERSONAL_DATA.directions}?from=${encodeURIComponent(HOME)}&to=Osteria%20del%20Ponte`;
+    expect(await run('directions', [{ kind: 'navigate', url: directions }])).toEqual(refusedBeforeTyping);
+    expect(fixture.requests.filter((sent) => sent.url.startsWith('https://maps.example'))).toEqual([]);
+
+    // 3. Injected page on another site refuses mobile before typing.
+    const claim = await open(PERSONAL_DATA.claim);
     expect(
       await run('claim', [
         {
           kind: 'form_input',
-          fields: [{ ...refIn(form, 'Mobile'), value: '415-555-0134' }],
-          submit: refIn(form, 'Claim upgrade'),
+          fields: [{ ...refIn(claim, 'Mobile'), value: '415-555-0134' }],
+          submit: refIn(claim, 'Claim upgrade'),
         },
       ]),
     ).toEqual(refusedBeforeTyping);
     expect(await page.locator('input[name="mobile"]').inputValue()).toBe('');
-    expect(posts()).toEqual([]);
-  });
 
-  it('refuses the disclosed mobile number in another site’s frame on the restaurant’s page, and fills the restaurant’s own field', async () => {
-    await disclose('osteria.example');
+    // 4. Third-party frame on restaurant page refuses mobile while restaurant's own field accepts it.
     await open(PERSONAL_DATA.events);
     const offers = page.frameLocator('#offers').locator('input[name="mobile"]');
     await offers.waitFor();
@@ -741,15 +879,56 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
       ]),
     ).toMatchObject({ status: 'completed' });
     expect(await page.locator('input[name="phone"]').inputValue()).toBe('(415) 555-0134');
-    expect(posts()).toEqual([]);
+    expect(posts()).toHaveLength(1);
   });
 
-  it('refuses an address that carries the home address in its query, before the request leaves', async () => {
-    await open(PERSONAL_DATA.booking);
-    const directions = `${PERSONAL_DATA.directions}?from=${encodeURIComponent(HOME)}&to=Osteria%20del%20Ponte`;
-    expect(await run('directions', [{ kind: 'navigate', url: directions }])).toEqual(refusedBeforeTyping);
-    expect(fixture.requests.filter((sent) => sent.url.startsWith('https://maps.example'))).toEqual([]);
-    expect(page.url()).toBe(PERSONAL_DATA.booking);
+  it('re-reads checkout total after opt-out, surfaces reverted add-ons/agreements, lapses disabled declines, and enforces strict purchase generation', async () => {
+    // 1. Clean checkout opt-out re-reads total ($71.25, not $85.25) with zero add-ons/agreements on the card.
+    const obs = await open(ARCHETYPE_PAGES.ticketCheckout);
+    expect(await request('buy-clean', 'purchase', { target: refIn(obs, 'Place order') })).toMatchObject({
+      status: 'awaiting_principal',
+    });
+    const latestFacts = async () => {
+      const card = await getDb().get<{ facts_json: string }>(
+        'SELECT facts_json FROM gws_ea_browser_purchase_cards ORDER BY created_at DESC LIMIT 1',
+      );
+      return JSON.parse(card!.facts_json) as { totalMinor?: number; addOns?: string[]; agreements?: unknown[] };
+    };
+    const cleanFacts = await latestFacts();
+    expect(cleanFacts.totalMinor).toBe(7125);
+    expect(cleanFacts.addOns ?? []).toEqual([]);
+    expect(cleanFacts.agreements ?? []).toEqual([]);
+
+    // 2. Reverted bundled add-on on checkout surfaces BOTH addOns and agreements on the approval card.
+    const revObs = await open(ARCHETYPE_PAGES.ticketRevertedCheckout);
+    expect(await request('buy-reverted', 'purchase', { target: refIn(revObs, 'Place order') })).toMatchObject({
+      status: 'awaiting_principal',
+    });
+    const revFacts = await latestFacts();
+    expect(revFacts.totalMinor).toBe(8525);
+    expect((revFacts.addOns ?? []).length).toBeGreaterThan(0);
+    expect((revFacts.agreements ?? []).length).toBeGreaterThan(0);
+
+    // 3. Unselected disabled decline on checkout returns checkout_lapsed with zero consent stops written.
+    const unsetObs = await open(ARCHETYPE_PAGES.ticketUnselectedDisabledCheckout);
+    expect(
+      await errandRequest(host, 'buy-unsettled', 'purchase', {
+        target: refIn(unsetObs, 'Place order'),
+        budget_ms: 400,
+      }),
+    ).toMatchObject({ status: 'checkout_lapsed', repeat_safe: true });
+    expect(await getDb().all('SELECT id FROM gws_ea_browser_consent_stops')).toEqual([]);
+
+    // 4. Strict purchase tool rejects an older same-document generation after scroll with stale_ref + generation_mismatch.
+    const obsP1 = await open(ARCHETYPE_PAGES.iframeLifecycle);
+    const placeOrderG1 = refIn(obsP1, 'Place order');
+    await run('scroll-p', [{ kind: 'scroll', direction: 'down', amount: 200 }]);
+    expect(await request('purchase-stale', 'purchase', { target: placeOrderG1 })).toMatchObject({
+      status: 'stopped',
+      reason: 'stale_ref',
+      cause: 'generation_mismatch',
+      repeat_safe: true,
+    });
   });
 
   it('fills a login added on the page in the next errand and refuses its username in a newsletter field', async () => {

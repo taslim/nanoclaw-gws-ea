@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { errors, type Page } from 'playwright-core';
-import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { createSession } from '../../db/sessions.js';
 import '../gws-ea-profile/index.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import './index.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
-import type { BrowserExecutionContext } from './actions.js';
+import type { BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
+import * as actionTargets from './action-targets.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
 import * as pageTargets from './page-targets.js';
@@ -438,6 +440,218 @@ it('emits exactly one site-attributed host_refusal with closed-enum cause across
     expect(secretStop.refusals).toHaveLength(1);
     expect(secretStop.refusals[0]).toMatchObject({ category: 'action', rule: 'secret_field' });
     expect(secretStop.refusals[0]).not.toHaveProperty('cause');
+  } finally {
+    await closeDb();
+  }
+});
+
+it('runs an action once when recording fails or stalls, does not mask internal TypeError, and stops watch downloads', async () => {
+  await runMigrations(await initTestDb());
+  try {
+    const db = getDb();
+    const now = new Date().toISOString();
+    for (const id of ['main', 'browser'])
+      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now });
+    await createSession({
+      id: 'sess-rec',
+      agent_group_id: 'browser',
+      messaging_group_id: null,
+      thread_id: 'job-rec',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'idle',
+      last_active: null,
+      created_at: now,
+    });
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs(id,thread_id,browser_session_id,source_agent_group_id,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
+      'job-rec',
+      'job-rec',
+      'sess-rec',
+      'main',
+      now,
+      now,
+    );
+    const mainFrame = { url: () => 'https://news.example/details', isDetached: () => false };
+    let wheelThrows = false;
+    let wheelCount = 0;
+    const page = {
+      url: () => 'https://news.example/details',
+      context: () => ({
+        newCDPSession: async () => ({
+          on() {},
+          once() {},
+          detach: async () => undefined,
+          send: async (method: string) =>
+            method === 'Page.getFrameTree'
+              ? { frameTree: { frame: { loaderId: 'doc-rec' } } }
+              : { targetInfo: { targetId: 'page-rec' } },
+        }),
+        browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
+      }),
+      on() {},
+      off() {},
+      once() {},
+      frames: () => [mainFrame],
+      mainFrame: () => mainFrame,
+      isClosed: () => false,
+      mouse: {
+        wheel: async () => {
+          if (wheelThrows) throw new TypeError('private-runtime-sentinel');
+          wheelCount++;
+        },
+      },
+      locator: () => ({
+        ariaSnapshotJSON: async () => [
+          { role: 'link', name: 'Download receipt', ref: 'e1' },
+          { role: 'button', name: 'Continue', ref: 'e2' },
+        ],
+      }),
+      getByRef: () => ({
+        elementHandle: async () => ({ ownerFrame: async () => mainFrame, dispose: async () => undefined }),
+      }),
+    } as unknown as Page;
+    let remainingMs = 90_000;
+    const context = {
+      kind: 'request',
+      job: { id: 'job-rec' },
+      request: { id: 'req-rec' },
+      page: async () => page,
+      assertActive: async () => undefined,
+      wakeWaiters: async () => undefined,
+      remaining: () => remainingMs,
+      signal: new AbortController().signal,
+      store: { db },
+    } as unknown as BrowserExecutionContext;
+
+    // 1. Recording reservation, preparation, and completion failures still execute the action once without leaking details.
+    for (const phase of ['reservation', 'preparation', 'completion'] as const) {
+      await db.run('DELETE FROM gws_ea_browser_action_trace');
+      wheelCount = 0;
+      const get = db.get.bind(db);
+      const run = db.run.bind(db);
+      const getSpy = vi.spyOn(db, 'get').mockImplementation(async (sql, ...params) => {
+        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace'))
+          throw new Error('private-storage-sentinel');
+        return get(sql, ...params);
+      });
+      const runSpy = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace'))
+          throw new Error('private-storage-sentinel');
+        return run(sql, ...params);
+      });
+      const prepSpy =
+        phase === 'preparation'
+          ? vi.spyOn(actionTargets, 'prepareBrowserActionFacts').mockImplementation(() => {
+              throw new TypeError('private-preparation-sentinel');
+            })
+          : undefined;
+      try {
+        const result = await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] });
+        expect(result, phase).toMatchObject({
+          status: 'completed',
+          actions: [{ status: 'completed' }],
+          recording: { status: 'unavailable' },
+        });
+        expect(wheelCount, phase).toBe(1);
+        expect(JSON.stringify(result)).not.toContain('sentinel');
+        const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
+        expect(rows, phase).toHaveLength(phase === 'reservation' ? 0 : 1);
+        for (const row of rows) expect(JSON.parse(row.step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
+        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
+          phase === 'reservation' ? undefined : 0,
+        );
+      } finally {
+        getSpy.mockRestore();
+        runSpy.mockRestore();
+        prepSpy?.mockRestore();
+      }
+    }
+
+    // 2. Stalled recording reservation or completion answers within the recording budget instead of blocking.
+    remainingMs = 1_040;
+    for (const phase of ['reservation', 'completion'] as const) {
+      await db.run('DELETE FROM gws_ea_browser_action_trace');
+      wheelCount = 0;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pending: Promise<unknown>[] = [];
+      const get = db.get.bind(db);
+      const run = db.run.bind(db);
+      const getSpy = vi.spyOn(db, 'get').mockImplementation((sql, ...params) => {
+        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace')) {
+          const work = held.then(() => get(sql, ...params));
+          pending.push(work);
+          return work;
+        }
+        return get(sql, ...params);
+      });
+      const runSpy = vi.spyOn(db, 'run').mockImplementation((sql, ...params) => {
+        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace')) {
+          const work = held.then(() => run(sql, ...params));
+          pending.push(work);
+          return work;
+        }
+        return run(sql, ...params);
+      });
+      try {
+        const result = await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] });
+        expect(result, phase).toMatchObject({
+          status: 'completed',
+          recording: { status: 'unavailable' },
+          actions: [{ status: 'completed' }],
+        });
+        expect(wheelCount, phase).toBe(1);
+        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
+          phase === 'reservation' ? undefined : 0,
+        );
+      } finally {
+        release();
+        await Promise.all(pending);
+        getSpy.mockRestore();
+        runSpy.mockRestore();
+      }
+      const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
+      expect(rows, phase).toHaveLength(1);
+      if (phase === 'reservation')
+        expect(JSON.parse(rows[0].step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
+    }
+    remainingMs = 90_000;
+
+    // 3. An internal TypeError surfaces as an unexpected failure rather than an actionability refusal.
+    wheelThrows = true;
+    await expect(
+      executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] }, { record: false }),
+    ).rejects.toThrow('The browser action failed unexpectedly.');
+    wheelThrows = false;
+    expect(
+      await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] }, { record: false }),
+    ).toMatchObject({ status: 'completed' });
+
+    // 4. A watch_check batch stops at download with read_only without executing later actions.
+    const obs = (await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false }))
+      .observation!;
+    const watch: BrowserWatchExecutionContext = { ...context, kind: 'watch_check', check: { id: 'check-download' } };
+    const watchResult = await executeBrowserBatch(
+      watch,
+      {
+        actions: [
+          { kind: 'download', ref: 'e1', generation: obs.generation },
+          { kind: 'scroll', direction: 'down' },
+        ],
+      },
+      { record: false },
+    );
+    expect(watchResult).toMatchObject({
+      status: 'stopped',
+      reason: 'read_only',
+      actions: [
+        { index: 0, status: 'stopped', reason: 'read_only' },
+        { index: 1, status: 'not_executed' },
+      ],
+    });
   } finally {
     await closeDb();
   }
