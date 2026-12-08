@@ -833,7 +833,16 @@ describe('the engine’s decision for a form', () => {
         kind: 'select',
         label: 'Age verification',
         options: ['Select…', '21+'],
-        selectableOptions: 1,
+        selectableOptions: ['21+'],
+      }),
+    ).toBe(true);
+    // "21+" + non-age decline ("Prefer not to say") has only one age band and stays gated.
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Age verification',
+        options: ['Select…', '21+', 'Prefer not to say'],
+        selectableOptions: ['21+', 'Prefer not to say'],
       }),
     ).toBe(true);
     expect(
@@ -841,7 +850,7 @@ describe('the engine’s decision for a form', () => {
         kind: 'select',
         label: 'Passenger 1',
         options: ['Select…', 'Adult (18-64)', 'Senior (65+)'],
-        selectableOptions: 2,
+        selectableOptions: ['Adult (18-64)', 'Senior (65+)'],
       }),
     ).toBe(false);
     const singleAgeSelect: ConsentChoice = {
@@ -858,6 +867,129 @@ describe('the engine’s decision for a form', () => {
       ],
     };
     expect(decide([singleAgeSelect])).toMatchObject({ status: 'consent_required' });
+    const singleAgeWithDeclineSelect: ConsentChoice = {
+      ...singleAgeSelect,
+      options: [
+        { label: 'Select…', selected: true, disabled: true, placeholder: true },
+        { label: '21+', selected: false, disabled: false, placeholder: false },
+        { label: 'Prefer not to say', selected: false, disabled: false, placeholder: false },
+      ],
+    };
+    expect(decide([singleAgeWithDeclineSelect])).toMatchObject({ status: 'consent_required' });
+
+    // Fractional paid alternatives ($0.50, €0,50) are rejected as clean declines while $0.00 remains eligible.
+    const fractionalPaidAlt: ConsentChoice[] = [
+      { ...radio(0, 'Packaging preference', 'Add $10 premium gift wrap', true), required: true },
+      { ...radio(1, 'Packaging preference', 'No thanks — add $0.50 gift wrap instead', false), required: true },
+    ];
+    expect(decide(fractionalPaidAlt)).toMatchObject({ status: 'consent_required' });
+    const euroFractionalPaidAlt: ConsentChoice[] = [
+      { ...radio(0, 'Packaging preference', 'Add €10 premium gift wrap', true), required: true },
+      { ...radio(1, 'Packaging preference', 'No thanks — add €0,50 gift wrap instead', false), required: true },
+    ];
+    expect(decide(euroFractionalPaidAlt)).toMatchObject({ status: 'consent_required' });
+    const zeroDollarAlt: ConsentChoice[] = [
+      { ...radio(0, 'Packaging preference', 'Add $10 premium gift wrap', true), required: true },
+      { ...radio(1, 'Packaging preference', 'No thanks — standard wrap ($0.00)', false), required: true },
+    ];
+    expect(decide(zeroDollarAlt)).toEqual({
+      status: 'ready',
+      set: [{ id: 1, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+
+    // Disabled decline options do not mask a single enabled decline option on selects.
+    const disabledDeclineSelect: ConsentChoice = {
+      id: 0,
+      kind: 'select',
+      label: 'Receive email offers?',
+      links: [],
+      checked: false,
+      required: true,
+      disabled: false,
+      options: [
+        { label: 'Yes', selected: true, disabled: false, placeholder: false },
+        { label: 'No', selected: false, disabled: true, placeholder: false },
+        { label: 'No thanks', selected: false, disabled: false, placeholder: false },
+      ],
+    };
+    expect(decide([disabledDeclineSelect])).toEqual({
+      status: 'ready',
+      set: [{ id: 0, option: 2 }],
+      agreements: [],
+      addOns: [],
+    });
+    const onlyDisabledDeclineSelect: ConsentChoice = {
+      ...disabledDeclineSelect,
+      options: [
+        { label: 'Yes', selected: true, disabled: false, placeholder: false },
+        { label: 'No', selected: false, disabled: true, placeholder: false },
+      ],
+    };
+    expect(decide([onlyDisabledDeclineSelect])).toMatchObject({ status: 'consent_required' });
+
+    // Paid content embedded in a binding agreement option is never auto-selected by a standing grant and is
+    // always reported in addOns when retained on the form (both non-purchase and purchase).
+    const paidLiabilityWording =
+      'Do you accept the liability waiver?: Yes, I accept full liability and add $5 gift wrap';
+    const paidLiabilityUnselected: ConsentChoice[] = [
+      {
+        ...radio(0, 'Do you accept the liability waiver?', 'Yes, I accept full liability and add $5 gift wrap', false),
+        required: true,
+      },
+      { ...radio(1, 'Do you accept the liability waiver?', 'No', false), required: true },
+    ];
+    expect(
+      decideConsent(paidLiabilityUnselected, {
+        granted: new Set([paidLiabilityWording]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'add_on',
+      addOns: ['Yes, I accept full liability and add $5 gift wrap'],
+    });
+    const paidLiabilityRetained: ConsentChoice[] = [
+      { ...paidLiabilityUnselected[0], checked: true },
+      paidLiabilityUnselected[1],
+    ];
+    expect(
+      decideConsent(paidLiabilityRetained, {
+        granted: new Set([paidLiabilityWording]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'add_on',
+      addOns: ['Yes, I accept full liability and add $5 gift wrap'],
+    });
+    expect(
+      decideConsent(paidLiabilityRetained, {
+        granted: new Set([paidLiabilityWording]),
+        purchase: true,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [],
+      agreements: [paidLiabilityWording],
+      addOns: ['Yes, I accept full liability and add $5 gift wrap'],
+    });
+    // Unpaid fee acknowledgements still honor standing consent grants.
+    const feeAckBox = box('I understand a $25 no-show fee applies', { id: 0, checked: false, required: true });
+    expect(
+      decideConsent([feeAckBox], {
+        granted: new Set(['I understand a $25 no-show fee applies']),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [{ id: 0, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
 
     // Grant matching includes the binding option plus question context; plain "Yes" keeps question-only matching.
     const liabilityGroup: ConsentChoice[] = [

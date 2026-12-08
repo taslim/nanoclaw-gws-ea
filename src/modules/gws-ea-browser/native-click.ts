@@ -1,6 +1,6 @@
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
-import { readPageControlFacts, withVerifiedLabelClick } from './control-facts.js';
+import { readPageControlFacts, withVerifiedLabelClick, type VerifiedLabelClickOutcome } from './control-facts.js';
 import { classifyControlFacts } from './control-policy.js';
 
 export type NativeClickActionabilityCause =
@@ -432,8 +432,10 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
     }
   };
 
-  const tryVerifiedLabelClick = async (): Promise<boolean> => {
-    if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) return false;
+  const tryVerifiedLabelClick = async (): Promise<VerifiedLabelClickOutcome> => {
+    if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) {
+      return { status: 'not_attempted' };
+    }
     triedLabelRedirect = true;
     const page = options.page;
     return withVerifiedLabelClick(page, element, async (verified) => {
@@ -441,14 +443,17 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       if (!inputFacts || classifyControlFacts(inputFacts, 'click') !== 'ordinary') return false;
       const labelFacts = await readPageControlFacts(page, verified.handle).catch(() => undefined);
       if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
+      if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
       const leftForLabel = Math.min(remaining(), Math.max(500, Math.floor(options.timeout / 2)));
-      if (leftForLabel <= 0 || options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+      if (leftForLabel <= 0) return false;
       try {
         await verified.handle.click(clickOptions(options, leftForLabel, verified.position));
         return true;
       } catch (error) {
-        if (error instanceof errors.TimeoutError && remaining() > 0 && !options.signal?.aborted) {
-          return false;
+        if (error instanceof errors.TimeoutError) {
+          if (options.signal?.aborted) throw error;
+          if (remaining() > 0) return false;
+          throw new NativeClickActionabilityError(lastCause);
         }
         throw error;
       }
@@ -510,10 +515,17 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
         lastCause = probeToCause(probe, 'actionability_timeout');
         if (
           probe.mayHaveLabel !== false &&
-          (probe.kind === 'not_visible' || attempt >= RETRY_SCROLL_ALIGNMENTS.length) &&
-          (await tryVerifiedLabelClick())
-        )
-          return;
+          (probe.kind === 'not_visible' || attempt >= RETRY_SCROLL_ALIGNMENTS.length)
+        ) {
+          const labelOutcome = await tryVerifiedLabelClick();
+          if (labelOutcome.status === 'clicked') {
+            if (labelOutcome.guard === 'allowed') return;
+            if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
+            throw new NativeClickActionabilityError(
+              labelOutcome.guard === 'blocked' ? lastCause : 'actionability_timeout',
+            );
+          }
+        }
         if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
         attempt++;
         if (remaining() <= 0) {

@@ -550,6 +550,11 @@ describe.skipIf(!chromePath)(
           loc.ariaSnapshotJSON = async (opts) => {
             snapshotCalls++;
             if (snapshotCalls === 1) {
+              await page.waitForFunction(
+                `Boolean(document.querySelector('#work-frame')?.contentWindow?.location.href.includes(${JSON.stringify(ARCHETYPE_PAGES.childFrameV1)}))`,
+                undefined,
+                { timeout: 5_000 },
+              );
               const adNavigated = page.waitForEvent('framenavigated', {
                 predicate: (frame) => frame.url().includes('/archetypes/ad?n=2'),
                 timeout: 5_000,

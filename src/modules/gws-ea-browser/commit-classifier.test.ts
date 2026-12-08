@@ -1046,6 +1046,46 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
     expect(guard.cause()).toBe('frames_unready');
   });
 
+  // A caller-owned document capture started BEFORE runIsolated that finishes DURING runIsolated +
+  // withoutBrowserDiagnosticRefusals preserves BOTH guard.reason()/guard.cause() AND its diagnostic refusal,
+  // while an auxiliary blocked document started inside runIsolated does not leak either.
+  let releaseCallerDecision: (() => void) | undefined;
+  const callerDecisionGate = new Promise<void>((resolve) => {
+    releaseCallerDecision = resolve;
+  });
+  await guard.runWithPolicy(
+    {
+      leasedSite: 'shop.example',
+      beforeNavigate: async (url) => {
+        if (url.pathname === '/caller-delayed') {
+          await callerDecisionGate;
+          return 'blocked_address';
+        }
+        return 'ordinary';
+      },
+    },
+    async () => {
+      const callerRequestId = `iso-${next++}`;
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: callerRequestId,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://shop.example/caller-delayed', method: 'GET', headers: {} },
+      });
+      await guard.runIsolated(() =>
+        withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+          // Auxiliary refusal inside isolation must stay suppressed.
+          await pauseBlocked('https://shop.example/checkout/placeorder');
+          // Release caller-owned decision while still inside runIsolated + withoutBrowserDiagnosticRefusals.
+          releaseCallerDecision?.();
+          await vi.waitFor(() => expect(fixture.answers.has(callerRequestId)).toBe(true));
+        }),
+      );
+      expect(guard.reason()).toBe('blocked_address');
+      expect(guard.cause()).toBe('navigation_blocked');
+    },
+  );
+
   // A pre-existing delayed user-action refusal survives a subsequent runIsolated call.
   await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
     await pauseBlocked('https://shop.example/checkout/placeorder');
@@ -1056,9 +1096,10 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
 
   const diagnostics = attempt.finish();
   const refusals = diagnostics.events.filter((event) => event.source === 'host_refusal');
-  expect(refusals).toHaveLength(2);
+  expect(refusals).toHaveLength(3);
   expect(refusals).toMatchObject([
     { category: 'document', rule: 'blocked_address', cause: 'frames_unready' },
+    { category: 'document', rule: 'blocked_address', cause: 'navigation_blocked' },
     { category: 'document', rule: 'purchase_control' },
   ]);
 });
@@ -1301,5 +1342,40 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     expect(classifyControlFactsDetailed(button('Place order'))).toEqual({ classification: 'purchase_control' });
     expect(classifyControlFactsDetailed(button('Change password'))).toEqual({ classification: 'account_security' });
     expect(classifyControlFactsDetailed(button('Continue'))).toEqual({ classification: 'ordinary' });
+
+    // Expanded div comboboxes with bare speaking names or explicit purchase names still stop on Enter.
+    const postCombo = button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
+    expect(pressesControl(postCombo, 'submit')).toBe(false);
+    expect(classifyControlFactsDetailed(postCombo, 'submit')).toEqual({
+      classification: 'speaks_as_principal',
+      cause: 'speaking_control',
+    });
+    const orderCombo = button('Place order', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
+    expect(pressesControl(orderCombo, 'submit')).toBe(false);
+    expect(classifyControlFactsDetailed(orderCombo, 'submit')).toEqual({ classification: 'purchase_control' });
+    const registerCombo = button('Register', {
+      tag: 'div',
+      type: '',
+      role: 'combobox',
+      ariaExpanded: true,
+      moneyTerms: true,
+    });
+    expect(classifyControlFactsDetailed(registerCombo, 'submit')).toEqual({ classification: 'purchase_control' });
+    const cleanTxCombo = button('Country', {
+      tag: 'div',
+      type: '',
+      role: 'combobox',
+      ariaExpanded: true,
+      transaction: true,
+      region: {
+        dialog: false,
+        transaction: true,
+        modalOrder: false,
+        freeText: false,
+        commits: false,
+        accountFields: false,
+      },
+    });
+    expect(classifyControlFactsDetailed(cleanTxCombo, 'submit')).toEqual({ classification: 'ordinary' });
   });
 });

@@ -1,4 +1,4 @@
-import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
+import { captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } from './diagnostics.js';
 import type { CDPSession, ElementHandle, Frame, Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { SiteLeaseStore } from './leases.js';
@@ -489,10 +489,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   let generation = 0;
   // The site the job's lease admitted the page's top-level document to: what a document between operations is judged by.
   let leasedSite: string | undefined;
-  let uncoveredTargets = 0;
+  let isolatedDepth = 0;
   // Any page-target setting that cannot reach a later frame stops the operation in progress.
   onUncoveredPageTarget(page, () => {
-    ++uncoveredTargets;
     blocked = { reason: 'blocked_address', cause: 'frames_unready' };
     captureBrowserDiagnosticRefusal(page)('document', undefined, 'blocked_address', 'frames_unready');
   });
@@ -516,6 +515,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const unregister = gate.register(targetInfo.targetId, {
     capture() {
       const recordRefusal = captureBrowserDiagnosticRefusal(page);
+      const isolatedCapture = isolatedDepth > 0;
       const scopes = [...policies];
       const holds = [...submissionHolds.values()];
       // Inside an operation, a free press's dialog admits its checkout origin's routes as the press did.
@@ -525,7 +525,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const pageUrl = page.url();
       const leased = leasedSite;
       const record = (classification: NavigationRefusal, cause?: BrowserStopCause): void => {
-        if (pausedIn === generation) {
+        if (!isolatedCapture && pausedIn === generation) {
           blocked = { reason: classification, ...(cause ? { cause } : {}) };
         }
       };
@@ -638,7 +638,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             ? 'consent_control'
             : undefined);
         if (rule) {
-          if (rule === 'consent_control') blocked = { reason: 'consent_control' };
+          if (rule === 'consent_control' && isolatedDepth === 0) blocked = { reason: 'consent_control' };
           captureBrowserDiagnosticRefusal(page)(
             'action',
             { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
@@ -681,7 +681,8 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     async runWithPolicy(scope, operation) {
       const outermost = !policies.length;
-      if (outermost) {
+      const resetsGeneration = outermost && isolatedDepth === 0;
+      if (resetsGeneration) {
         // A new operation starts clean, before readiness can report a frame it could not reach.
         blocked = undefined;
         ++generation;
@@ -705,7 +706,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         const index = policies.lastIndexOf(scope);
         if (index !== -1) policies.splice(index, 1);
         if (strips && --stripping === 0) await pageSession.send('Fetch.disable').catch(() => undefined);
-        if (outermost) ++generation;
+        if (resetsGeneration) ++generation;
       }
     },
     async duringAction(budgetMs, action, options) {
@@ -821,13 +822,17 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     async runIsolated<T>(operation: () => Promise<T>): Promise<T> {
       while (settling.size) await Promise.all(settling);
-      const priorBlocked = blocked;
-      const priorUncovered = uncoveredTargets;
+      ++isolatedDepth;
       try {
-        return await operation();
+        return await withoutBrowserDiagnosticRefusals(page, async () => {
+          try {
+            return await operation();
+          } finally {
+            while (settling.size) await Promise.all(settling);
+          }
+        });
       } finally {
-        while (settling.size) await Promise.all(settling);
-        if (uncoveredTargets === priorUncovered) blocked = priorBlocked;
+        --isolatedDepth;
       }
     },
   };

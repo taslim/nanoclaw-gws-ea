@@ -123,6 +123,7 @@ export function classifyControlFactsDetailed(
   const names = [facts.name, facts.visibleLabel ?? ''].map((name) => name.trim()).filter(Boolean);
   const evidence = names.join(' ');
   const pressed = pressesControl(facts, kind);
+  const activatesControl = pressed || kind === 'submit' || kind === 'form_submit';
   const region = facts.region;
   const submitsForm =
     pressed && (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image');
@@ -146,32 +147,34 @@ export function classifyControlFactsDetailed(
     security.test(evidence) ||
     unrelatedSecurity.test(evidence) ||
     routes.includes('account_security') ||
-    ((pressed || kind === 'submit' || kind === 'form_submit') &&
-      facts.accountPage === true &&
-      region?.accountFields === true)
+    (activatesControl && facts.accountPage === true && region?.accountFields === true)
   )
     return { classification: 'account_security' };
-  if ((pressed || kind === 'submit' || kind === 'form_submit') && facts.chatFrame === true)
+  if (activatesControl && facts.chatFrame === true)
     return { classification: 'speaks_as_principal', cause: 'chat_frame' };
   if (
     speaking.test(evidence) ||
     speakingName.test(evidence) ||
-    (pressed && names.some((name) => speakingPress.test(name))) ||
+    (activatesControl && names.some((name) => speakingPress.test(name))) ||
     routes.includes('speaks_as_principal')
   )
     return { classification: 'speaks_as_principal', cause: 'speaking_control' };
-  if ((pressed || kind === 'submit' || kind === 'form_submit') && region?.freeText === true && !region.commits)
+  if (activatesControl && region?.freeText === true && !region.commits)
     return { classification: 'speaks_as_principal', cause: 'free_text_region' };
   const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
   if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction }))
     return { classification: 'consent_control' };
   const ordinaryEntryLink = Boolean(facts.href) && !facts.scripted && !inTransaction;
   const labelCommits =
-    !pressed && !facts.href ? false : ordinaryEntryLink ? commitPurchase.test(evidence) : purchase.test(evidence);
+    !activatesControl && !facts.href
+      ? false
+      : ordinaryEntryLink
+        ? commitPurchase.test(evidence)
+        : purchase.test(evidence);
   if (
     labelCommits ||
     routes.includes('purchase_control') ||
-    (pressed && facts.moneyTerms === true && registration.test(evidence)) ||
+    (activatesControl && facts.moneyTerms === true && registration.test(evidence)) ||
     (facts.feeTerms === true &&
       names.some((name) => cancellation.test(name) || (bareCancel.test(name) && region?.dialog !== true)))
   )

@@ -57,8 +57,8 @@ export interface ToggledChoice {
   readonly group?: string;
   /** Sibling radio option labels or select option labels. */
   readonly options?: readonly string[];
-  /** Number of enabled, non-placeholder options on a `<select>`. */
-  readonly selectableOptions?: number;
+  /** Labels of enabled, non-placeholder options on a `<select>`. */
+  readonly selectableOptions?: readonly string[];
   /** Current checked state for checkboxes, switches and radios. */
   readonly checked?: boolean;
   /** True only when the choice sits inside a visible, non-transactional cookie-preference dialog. */
@@ -489,9 +489,9 @@ export const CHOICE_SOURCE = String.raw`
       ...(kind === 'select'
         ? {
             options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)),
-            selectableOptions: Array.from(choice.options).filter(
-              (option) => !option.matches(':disabled') && option.value.trim() !== '',
-            ).length,
+            selectableOptions: Array.from(choice.options)
+              .filter((option) => !option.matches(':disabled') && option.value.trim() !== '')
+              .map((option) => choiceSquash(option.label || option.text)),
           }
         : {}),
       ...(checked !== undefined ? { checked } : {}),
@@ -1481,12 +1481,8 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
   const group = text(choice.group);
   const options = Array.isArray(choice.options) ? choice.options.map(text) : undefined;
   if (options?.some((option) => option === undefined)) return undefined;
-  const selectableOptions =
-    typeof choice.selectableOptions === 'number' &&
-    Number.isInteger(choice.selectableOptions) &&
-    choice.selectableOptions >= 0
-      ? choice.selectableOptions
-      : undefined;
+  const selectableOptions = Array.isArray(choice.selectableOptions) ? choice.selectableOptions.map(text) : undefined;
+  if (selectableOptions?.some((option) => option === undefined)) return undefined;
   const checked = typeof choice.checked === 'boolean' ? choice.checked : undefined;
   const cookiePreference = typeof choice.cookiePreference === 'boolean' ? choice.cookiePreference : undefined;
   return {
@@ -1494,7 +1490,7 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
     label,
     ...(group !== undefined ? { group } : {}),
     ...(options ? { options: options.filter((option) => option !== undefined) } : {}),
-    ...(selectableOptions !== undefined ? { selectableOptions } : {}),
+    ...(selectableOptions ? { selectableOptions: selectableOptions.filter((option) => option !== undefined) } : {}),
     ...(checked !== undefined ? { checked } : {}),
     ...(cookiePreference !== undefined ? { cookiePreference } : {}),
   };
@@ -1733,32 +1729,41 @@ async function withOpenSessions<T>(
   }
 }
 
+/** Outcome of a verified `<label>` click attempt, keeping dispatch distinct from guard status. */
+export type VerifiedLabelClickOutcome =
+  | { readonly status: 'not_attempted' }
+  | { readonly status: 'clicked'; readonly guard: 'allowed' | 'blocked' | 'unknown' };
+
 /**
  * Resolves and confirms an associated `<label>` handle and isolated-world-verified safe click point for an enabled
  * checkbox/radio `<input>`, installs an isolated-world capture-phase `click` guard binding dispatch atomically to
  * that exact input (cancelling any click whose `label.control` mutated before or during dispatch), runs `run`, and
- * cleans up the guard, label handle, and CDP sessions. Returns true only when `run` returns true and the guard
- * observed no target mismatch.
+ * cleans up the guard, label handle, and CDP sessions. Callback errors are always rethrown after cleanup; once `run`
+ * reports a dispatched click, guard-status read failures report `{ status: 'clicked', guard: 'unknown' }` so callers
+ * never dispatch a second click on the same control.
  */
 export async function withVerifiedLabelClick(
   page: Page,
   element: ElementHandle,
   run: (target: VerifiedLabelTarget) => Promise<boolean>,
-): Promise<boolean> {
+): Promise<VerifiedLabelClickOutcome> {
   const selector = isolationSelector(page.context());
-  if (!selector) return false;
+  if (!selector) return { status: 'not_attempted' };
   let frame: Frame | null;
   let selectorName: string;
   try {
     frame = await element.ownerFrame();
-    if (!frame || frame.page() !== page) return false;
+    if (!frame || frame.page() !== page) return { status: 'not_attempted' };
     selectorName = await selector;
     // eslint-disable-next-line no-catch-all/no-catch-all -- isolated label verification fails closed without redirecting
   } catch {
-    return false;
+    return { status: 'not_attempted' };
   }
   const activeFrame = frame;
-  let inRun = false;
+  const runOutcome: {
+    state: { readonly thrown: false } | { readonly thrown: true; readonly error: unknown };
+  } = { state: { thrown: false } };
+  let dispatched = false;
   try {
     return await withOpenSessions(page, (sessions, frames) =>
       withHandedIsolatedElement(
@@ -1770,7 +1775,7 @@ export async function withVerifiedLabelClick(
         async ({ hosted, eventName: inputEvent, call }) => {
           const pathAnswer = await call(hosted, `associatedLabelPaths(${JSON.stringify(inputEvent)})`);
           const paths: unknown = pathAnswer.exceptionDetails ? undefined : pathAnswer.result.value;
-          if (!Array.isArray(paths) || !paths.length) return false;
+          if (!Array.isArray(paths) || !paths.length) return { status: 'not_attempted' };
           for (let index = 0; index < paths.length; index++) {
             const steps: unknown = paths[index];
             if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
@@ -1807,16 +1812,22 @@ export async function withVerifiedLabelClick(
               if (armed.exceptionDetails || armed.result.value !== true) continue;
               guardArmed = true;
               let clicked = false;
-              inRun = true;
               try {
                 clicked = await run({ handle: labelHandle, position: { x, y } });
-              } finally {
-                inRun = false;
+              } catch (error) {
+                runOutcome.state = { thrown: true, error };
+                throw error;
               }
+              if (!clicked) {
+                return { status: 'not_attempted' };
+              }
+              dispatched = true;
               const disarmed = await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`);
               guardArmed = false;
               const status = disarmed.exceptionDetails ? undefined : record(disarmed.result.value);
-              return clicked && status?.blocked === false;
+              const guard: 'allowed' | 'blocked' | 'unknown' =
+                status?.blocked === false ? 'allowed' : status?.blocked === true ? 'blocked' : 'unknown';
+              return { status: 'clicked', guard };
             } finally {
               if (guardArmed) {
                 await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`).catch(() => undefined);
@@ -1825,13 +1836,14 @@ export async function withVerifiedLabelClick(
               await labelHandle.dispose().catch(() => undefined);
             }
           }
-          return false;
+          return { status: 'not_attempted' };
         },
       ),
     );
-  } catch (error) {
-    if (inRun) throw error;
-    return false;
+  } catch {
+    if (runOutcome.state.thrown) throw runOutcome.state.error;
+    if (dispatched) return { status: 'clicked', guard: 'unknown' };
+    return { status: 'not_attempted' };
   }
 }
 

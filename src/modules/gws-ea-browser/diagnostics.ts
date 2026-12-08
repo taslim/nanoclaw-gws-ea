@@ -344,7 +344,7 @@ export function captureBrowserDiagnosticRefusal(
   const capturedUrl = safePageUrl(page);
   return (category, request, rule, cause) => {
     // Structural frame-coverage failures stop the active operation even when auxiliary refusal capture is suppressed.
-    if (cause !== 'frames_unready' && (suppressedAtStart || (suppressedRefusals.get(page) ?? 0) > 0)) return;
+    if (cause !== 'frames_unready' && suppressedAtStart) return;
     if (!epoch || current.get(page) !== epoch) return;
     const site = request ? undefined : siteFromUrl(capturedUrl ?? safePageUrl(page) ?? '');
     epoch.attempt.record(

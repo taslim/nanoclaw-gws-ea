@@ -195,7 +195,9 @@ describe('nativeClick', () => {
     const page = {} as unknown as Page;
 
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      run({ handle: labelEl, position: { x: 12, y: 12 } }),
+      (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
+        ? { status: 'clicked', guard: 'allowed' }
+        : { status: 'not_attempted' },
     );
     vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Window seat',
@@ -233,7 +235,9 @@ describe('nativeClick', () => {
     const page = {} as unknown as Page;
 
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      run({ handle: labelEl, position: { x: 10, y: 10 } }),
+      (await run({ handle: labelEl, position: { x: 10, y: 10 } }))
+        ? { status: 'clicked', guard: 'allowed' }
+        : { status: 'not_attempted' },
     );
     vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Window seat',
@@ -269,7 +273,9 @@ describe('nativeClick', () => {
     const page = {} as unknown as Page;
 
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
-      run({ handle: labelEl, position: { x: 12, y: 12 } }),
+      (await run({ handle: labelEl, position: { x: 12, y: 12 } }))
+        ? { status: 'clicked', guard: 'allowed' }
+        : { status: 'not_attempted' },
     );
     vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Send me offers',
@@ -308,28 +314,82 @@ describe('nativeClick', () => {
     });
     expect(Date.now() - start).toBeLessThan(500);
 
-    // Cancellation occurring while label lookup runs aborts before any final fallback click.
-    const controller = new AbortController();
-    const fallbackClick = vi.fn(async () => undefined);
-    const hiddenInput = fakeElement({
+    // Cancellation occurring while label lookup runs aborts deterministically before any final fallback click.
+    let now = 1_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      const controller = new AbortController();
+      const fallbackClick = vi.fn(async () => undefined);
+      const hiddenInput = fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'not_visible', mayHaveLabel: true }),
+        click: fallbackClick,
+      });
+      const labelLookup = vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async () => {
+        now += 100;
+        controller.abort();
+        return { status: 'not_attempted' };
+      });
+      await expect(
+        nativeClick(hiddenInput, {
+          page: {} as unknown as Page,
+          timeout: 40,
+          noWaitAfter: true,
+          signal: controller.signal,
+        }),
+      ).rejects.toThrow('Click aborted');
+      expect(labelLookup).toHaveBeenCalledTimes(1);
+      expect(fallbackClick).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('never falls back to clicking the original input after a label click dispatches or throws a detach error', async () => {
+    const page = {} as unknown as Page;
+
+    // 1. Dispatched label click whose guard status read failed fails closed without a second click on the input.
+    let probes = 0;
+    const inputClickAfterUnknown = vi.fn(async () => undefined);
+    const inputEl1 = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        probes += 1;
+        return probes === 1 ? { kind: 'not_visible', mayHaveLabel: true } : { kind: 'center' };
+      },
+      click: inputClickAfterUnknown,
+    });
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockResolvedValueOnce({ status: 'clicked', guard: 'unknown' });
+    await expect(nativeClick(inputEl1, { page, timeout: 1_000, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'actionability_timeout',
+    });
+    expect(inputClickAfterUnknown).not.toHaveBeenCalled();
+
+    // 2. Dispatched label click blocked by the capture-phase guard fails closed with lastCause without re-clicking.
+    const inputClickAfterBlocked = vi.fn(async () => undefined);
+    const inputEl2 = fakeElement({
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => ({ kind: 'not_visible', mayHaveLabel: true }),
-      click: fallbackClick,
+      click: inputClickAfterBlocked,
     });
-    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      controller.abort();
-      return false;
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockResolvedValueOnce({ status: 'clicked', guard: 'blocked' });
+    await expect(nativeClick(inputEl2, { page, timeout: 1_000, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_hidden',
     });
-    await expect(
-      nativeClick(hiddenInput, {
-        page: {} as unknown as Page,
-        timeout: 40,
-        noWaitAfter: true,
-        signal: controller.signal,
-      }),
-    ).rejects.toThrow('Click aborted');
-    expect(fallbackClick).not.toHaveBeenCalled();
+    expect(inputClickAfterBlocked).not.toHaveBeenCalled();
+
+    // 3. Callback error (e.g. detached label) propagates directly without falling back to the original input.
+    const inputClickAfterThrow = vi.fn(async () => undefined);
+    const inputEl3 = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'not_visible', mayHaveLabel: true }),
+      click: inputClickAfterThrow,
+    });
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockRejectedValueOnce(new Error('Label detached during click'));
+    await expect(nativeClick(inputEl3, { page, timeout: 1_000, noWaitAfter: true })).rejects.toThrow(
+      'Label detached during click',
+    );
+    expect(inputClickAfterThrow).not.toHaveBeenCalled();
   });
 
   it('throws typed NativeClickActionabilityError causes from structured probe states without parsing Playwright error strings', async () => {
