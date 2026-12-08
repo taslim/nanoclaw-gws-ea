@@ -3,6 +3,7 @@ import {
   classifyCredentialControlFacts,
   classifyCredentialNavigation,
   classifyNavigationUrl,
+  pressesControl,
   type ActionClass,
 } from './control-policy.js';
 import type { ControlFacts, ControlRegion } from './control-facts.js';
@@ -1020,4 +1021,125 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
 
   const diagnostics = attempt.finish();
   expect(diagnostics.events.filter((event) => event.source === 'host_refusal')).toHaveLength(1);
+});
+
+describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter', () => {
+  it('allows benign percent characters in non-action query parameters while keeping malformed paths, keys and action params blocked', () => {
+    for (const url of [
+      'https://www.delta.com/flight-search/search?promo=20%',
+      'https://shop.example/search?discount=50%&q=100%',
+    ])
+      expect(classifyNavigationUrl(url, 'document'), url).toBe('ordinary');
+    for (const url of [
+      'https://shop.example/%E0%A4%A',
+      'https://shop.example/venues?action=%E0%A4%A',
+      'https://shop.example/venues?%E0%A4%A=1',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+    ])
+      expect(classifyNavigationUrl(url, 'document'), url).toBe('blocked_address');
+  });
+
+  it('suppresses only blocked_address from formAction on pressed non-submitting controls while keeping security, speaking, purchase and submitters enforced', () => {
+    expectClasses([
+      // Non-submitting type="button" inside a form with a blocked or malformed action is ordinary.
+      [button('Delta Main', { type: 'button', formAction: 'https://shop.example/%E0%A4%A' }), 'ordinary'],
+      [button('Delta Main', { type: 'button', formAction: 'javascript:alert(1)' }), 'ordinary'],
+      // Non-pressed fields and choices skip formAction entirely.
+      [
+        button('Cabin', { tag: 'select', type: 'select-one', formAction: 'https://shop.example/%E0%A4%A' }),
+        'ordinary',
+        'select',
+      ],
+      // Real submitters still block bad formAction.
+      [button('Continue', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' }), 'blocked_address'],
+      // Pressed non-submitting controls still enforce account_security, speaks_as_principal and purchase_control formActions.
+      [
+        button('Save', { type: 'button', formAction: 'https://shop.example/account/change-password' }),
+        'account_security',
+      ],
+      [
+        button('Save', { type: 'button', formAction: 'https://shop.example/reviews/new?action=post-review' }),
+        'speaks_as_principal',
+      ],
+      [
+        button('Continue', { type: 'button', formAction: 'https://shop.example/checkout/place-order' }),
+        'purchase_control',
+      ],
+      // Executable javascript href on a link remains blocked_address.
+      [link('Pay', 'javascript:fetch("/pay")'), 'blocked_address'],
+    ]);
+    // Credential classification still sees facts.formAction even on non-submitting controls.
+    expect(
+      classifyCredentialControlFacts(
+        button('Create account', { type: 'button', formAction: 'http://accounts.shop.example/signup' }),
+        'signup',
+        'shop.example',
+      ),
+    ).toBe('blocked_address');
+  });
+
+  it('refuses non-GET script requests targeting account_security or speaks_as_principal routes', () => {
+    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/account/change-password' })).toBe(true);
+    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/reviews/new?action=post-review' })).toBe(
+      true,
+    );
+    expect(refusedScriptRequest({ method: 'GET', url: 'https://shop.example/account/change-password' })).toBe(false);
+  });
+
+  it('treats Enter on open comboboxes and picker options as non-submitting while keeping closed comboboxes and chat frames gated', async () => {
+    const freeText = { region: region({ freeText: true }) };
+    const openDivCombo = button('Gender', { tag: 'div', role: 'combobox', type: '', ariaExpanded: true, ...freeText });
+    const openInputCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      ...freeText,
+    });
+    const activeDescCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaActiveDescendant: true,
+      ...freeText,
+    });
+    const optionControl = button('Male', { tag: 'div', role: 'option', type: '', ...freeText });
+    const closedInputCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: false,
+      ...freeText,
+    });
+    const chatOpenCombo = button('Gender', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      chatFrame: true,
+    });
+
+    for (const control of [openDivCombo, openInputCombo, activeDescCombo, optionControl]) {
+      expect(pressesControl(control, 'submit'), control.name).toBe(false);
+      expect(classifyControlFacts(control, 'submit'), control.name).toBe('ordinary');
+    }
+    expect(pressesControl(closedInputCombo, 'submit')).toBe(true);
+    expect(classifyControlFacts(closedInputCombo, 'submit')).toBe('speaks_as_principal');
+    expect(classifyControlFacts(chatOpenCombo, 'submit')).toBe('speaks_as_principal');
+
+    // Every Enter press (even on an expanded formless combobox) still enforces pageFieldHoldsHostSecret.
+    const url = 'https://flights.example/passengers';
+    const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+    const element = {} as ElementHandle;
+    const pagePrivacy = await import('./page-privacy.js');
+    const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(true);
+    vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue(openInputCombo);
+    await expect(
+      activateControl(page, element, async () => undefined, undefined, { kind: 'submit' }),
+    ).rejects.toMatchObject({
+      reason: 'secret_field',
+    });
+    expect(secretSpy).toHaveBeenCalledTimes(1);
+  });
 });

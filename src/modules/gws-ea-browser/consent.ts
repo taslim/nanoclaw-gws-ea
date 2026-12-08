@@ -737,7 +737,8 @@ const librarySource = String.raw`(sources) => {
     HTMLOutputElement, HTMLObjectElement];
   const formOf = (node) => {
     const type = associated.find((candidate) => node instanceof candidate);
-    if (type) return getter(type, 'form').call(node);
+    const native = type ? getter(type, 'form').call(node) : null;
+    if (native) return native;
     for (let current = node; current; current = choiceParent(current)) if (current instanceof HTMLFormElement) return current;
     return null;
   };

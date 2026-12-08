@@ -98,11 +98,14 @@ export interface ControlFacts {
   chatFrame?: boolean;
   region?: ControlRegion;
   toggles?: ToggledChoice;
-  /**
-   * The control is a field for payment details (a card number, security code or expiry, by its own name, label or
+  /** The control is a field for payment details (a card number, security code or expiry, by its own name, label or
    * autocomplete), or any field inside a processor's payment frame. Nothing is ever typed or chosen there.
    */
   cardEntry?: boolean;
+  /** Isolated-world `aria-expanded === 'true'`. */
+  ariaExpanded?: boolean;
+  /** Isolated-world nonempty `aria-activedescendant`. */
+  ariaActiveDescendant?: boolean;
 }
 
 /**
@@ -166,6 +169,17 @@ export const PAGE_VOCABULARY = {
   /** A lookup field: a formless one holds a query, never free text. */
   search:
     /search|query|(?:^|[^a-z])q(?:[^a-z]|$)|find|look.?up|keyword|zip|postal|post.?code|location|city|address|destination|where/iu,
+  /** Inert no-op javascript: URL stubs treated as scripted buttons rather than blocked addresses. */
+  inertJavascript: /^javascript:\s*(?:void\s*\(\s*0?\s*\)\s*;?|;|\s*)$/iu,
+  /** Prose/speaking field deny-list checked before structured single-line field exclusions. */
+  proseField:
+    /(?:^|[^a-z])(?:message|msg|comment|reply|note|notes|subject|review|feedback|inquir\w*|enquir\w*|question|post|bio|description|chat|compose|body)(?:[^a-z]|$)/iu,
+  /** Standard single-line identity, address, date, and contact autocomplete tokens. */
+  structuredAutocomplete:
+    /^(?:(?:section-\S+\s+)?(?:shipping|billing)\s+)?(?:name|honorific-(?:prefix|suffix)|given-name|additional-name|family-name|nickname|username|organization(?:-title)?|street-address|address-line[1-3]|address-level[1-4]|country(?:-name)?|postal-code|bday(?:-(?:day|month|year))?|sex|tel(?:-(?:country-code|national|area-code|local|extension))?|email)$/iu,
+  /** Structured single-line identity, travel, address, date, and loyalty field names. */
+  structuredField:
+    /(?:^|[^a-z])(?:first.?name|last.?name|middle.?name|given.?name|family.?name|full.?name|surname|fname|lname|passenger|traveler|traveller|guest.?name|dob|birth.?date|date.?of.?birth|gender|sex|title|salutation|prefix|suffix|nationality|citizenship|passport|known.?traveler|ktn|redress|frequent.?flyer|loyalty|member(?:ship)?.?(?:id|number|no)|phone|mobile|e-?mail|street|apt|suite|unit|city|town|state|province|region|country|zip|post(?:al)?.?code|depart(?:ure)?|return|check.?in|check.?out|origin|destination|airport|flight|date|time|promo|coupon|voucher|discount|referral)(?:[^a-z]|$)/iu,
   accountField:
     /(?:^|[^a-z])(?:e-?mail|phone|mobile|tel|password|passwd|card.?number|cardnumber|cvc|cvv)(?:[^a-z]|$)/iu,
   signOut: /^(?:sign|log)[\s-]?(?:out|off)\b|^logout$/iu,
@@ -519,7 +533,8 @@ const librarySource = String.raw`(sources) => {
   };
   const formOf = (node) => {
     const type = associated.find((candidate) => node instanceof candidate);
-    return type ? getter(type, 'form').call(node) : ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
+    const native = type ? getter(type, 'form').call(node) : null;
+    return native || ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
   };
   const shown = new Map();
   const visible = (element) => {
@@ -722,10 +737,17 @@ const librarySource = String.raw`(sources) => {
   // A verification code the site sent is no message: a field marked for one, or a numeric field holding digits.
   const codeField = (element) => element.autocomplete === 'one-time-code' ||
     (element.inputMode === 'numeric' && /^\d{1,10}$/u.test(element.value.trim()));
-  // Free text: a textarea, a contenteditable element, or a formless non-search text input.
+  // A structured single-line identity, travel, address, date, or loyalty input; prose/speaking names fail closed first.
+  const structuredTextField = (element) => {
+    const desc = [describe(element), labelsOf(element)].filter(Boolean).join(' ');
+    if (re.proseField.test(desc)) return false;
+    const autocomplete = (element.getAttribute('autocomplete') || '').trim();
+    return (autocomplete !== '' && re.structuredAutocomplete.test(autocomplete)) || re.structuredField.test(desc);
+  };
+  // Free text: a textarea, a contenteditable element, or a formless unstructured non-search text input.
   const freeTextField = (element) => element instanceof HTMLTextAreaElement || editableRoot(element) ||
     (element instanceof HTMLInputElement && element.type === 'text' && !formOf(element) && !searchLike(element) &&
-      !codeField(element));
+      !codeField(element) && !structuredTextField(element));
   const holdsText = (element) => visible(element) && !element.disabled && !element.readOnly &&
     squash(element instanceof HTMLElement && element.isContentEditable ? element.innerText : element.value) !== '';
   const accountField = (element) => element instanceof HTMLInputElement &&
@@ -765,6 +787,11 @@ const librarySource = String.raw`(sources) => {
       : [region, ...elements(region, (element) => element instanceof HTMLFormElement)];
     const transaction = around.some((facts) => facts.transaction);
     const rawHref = node instanceof HTMLAnchorElement || node instanceof HTMLAreaElement ? node.getAttribute('href') : null;
+    const trimmedHref = rawHref === null ? null : rawHref.trim();
+    const inertHref = trimmedHref !== null && (trimmedHref.startsWith('#') || re.inertJavascript.test(trimmedHref));
+    const rawFormAction = form ? (own('formaction') ? node.formAction : formProperty(form, 'action')) : undefined;
+    const formAction =
+      rawFormAction !== undefined && !re.inertJavascript.test(rawFormAction.trim()) ? rawFormAction : undefined;
     return {
       name: nameOf(node),
       visibleLabel: textOf(node),
@@ -776,12 +803,14 @@ const librarySource = String.raw`(sources) => {
       inputMode: node instanceof HTMLInputElement ? node.inputMode : '',
       maxLength: node instanceof HTMLInputElement ? node.maxLength : -1,
       formMethod: form ? (own('formmethod') ? node.formMethod : formProperty(form, 'method')) : undefined,
-      formAction: form ? (own('formaction') ? node.formAction : formProperty(form, 'action')) : undefined,
+      formAction,
       role: node.getAttribute('role') || '',
       tag: node.tagName.toLowerCase(),
       type: submitter || node instanceof HTMLSelectElement || node instanceof HTMLTextAreaElement ? node.type : node.getAttribute('type') || '',
-      href: rawHref === null ? null : node.href,
-      scripted: (rawHref !== null && rawHref.trim().startsWith('#')) || node.hasAttribute('onclick'),
+      href: rawHref === null || inertHref ? null : node.href,
+      scripted: inertHref || node.hasAttribute('onclick'),
+      ariaExpanded: node.getAttribute('aria-expanded') === 'true',
+      ariaActiveDescendant: Boolean((node.getAttribute('aria-activedescendant') || '').trim()),
       toggles: toggledChoice(node, (dialogEl) => {
         const dialogAll = elements(dialogEl);
         if (container(dialogEl).transaction) return false;
@@ -873,7 +902,28 @@ const librarySource = String.raw`(sources) => {
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
     };
   };
-  return { scan, arm, disarm, received, read, checkout, secretValue };
+  const submitGuards = new Map();
+  const suppressSubmit = (eventName) => {
+    const slot = slots.get(eventName);
+    if (!slot || slot.count !== 1 || !slot.node) return false;
+    const form = formOf(slot.node);
+    if (!form) return true;
+    const handler = (event) => {
+      if (event.target === form) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    };
+    window.addEventListener('submit', handler, true);
+    submitGuards.set(eventName, handler);
+    return true;
+  };
+  const unsuppressSubmit = (eventName) => {
+    const handler = submitGuards.get(eventName);
+    if (handler) window.removeEventListener('submit', handler, true);
+    return submitGuards.delete(eventName);
+  };
+  return { scan, arm, disarm, received, read, checkout, secretValue, suppressSubmit, unsuppressSubmit };
 }`;
 
 const vocabularySources: Readonly<Record<string, string>> = Object.fromEntries(
@@ -1188,6 +1238,8 @@ function parseControl(value: unknown): Omit<ControlFacts, 'transaction'> | undef
     type,
     href: text(facts.href) ?? null,
     scripted: flag(facts.scripted),
+    ...(facts.ariaExpanded === true ? { ariaExpanded: true } : {}),
+    ...(facts.ariaActiveDescendant === true ? { ariaActiveDescendant: true } : {}),
     ...(toggles ? { toggles } : {}),
     cardEntry: flag(facts.cardEntry),
     region: {
@@ -1330,6 +1382,80 @@ async function readHandedControl(
  */
 export async function readPageControlFacts(page: Page, element: ElementHandle): Promise<ControlFacts> {
   return (await readIsolated(page, element, false)).facts;
+}
+
+/**
+ * Installs a temporary isolated-world capture-phase `submit` listener on `window` for `element`'s enclosing
+ * `<form>` while running `operation` (for example pressing Enter on an expanded `<input role="combobox">`),
+ * preventing Chromium from implicitly submitting the form when page script omits `keydown.preventDefault()`.
+ * Fails closed with ControlFactsUnavailableError if the isolated world cannot attach to the control.
+ */
+export async function withSuppressedFormSubmit<T>(
+  page: Page,
+  element: ElementHandle,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const selector = isolationSelector(page.context());
+  const frame = await element.ownerFrame();
+  if (!selector || !frame || frame.page() !== page) throw new ControlFactsUnavailableError();
+  const sessions = await openSessions(page);
+  let targetSession: CDPSession | undefined;
+  let targetContext: number | undefined;
+  const eventName = `gws-ea-auth-${randomUUID()}`;
+  try {
+    const frames = await hostedFrames(sessions.values());
+    let owner: Frame | null = frame;
+    while (owner && !sessions.has(owner)) owner = owner.parentFrame();
+    const session = owner ? sessions.get(owner) : undefined;
+    const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
+    if (!session || !candidates.length) throw new ControlFactsUnavailableError();
+    const call = (
+      hosted: ScannedFrame,
+      method: 'arm' | 'disarm' | 'received' | 'suppressSubmit' | 'unsuppressSubmit',
+    ) =>
+      bounded(
+        session.send('Runtime.evaluate', {
+          contextId: hosted.context,
+          expression: `globalThis.${LIBRARY}.${method}(${JSON.stringify(eventName)})`,
+          returnByValue: true,
+        }),
+        PROTOCOL_READ_TIMEOUT_MS,
+      );
+    const selectorName = await selector;
+    try {
+      for (const hosted of candidates) await call(hosted, 'arm');
+      const handed = await element.$(`${selectorName}=${eventName}`);
+      await handed?.dispose();
+      const counts = await Promise.all(
+        candidates.map(async (hosted) => {
+          const answer = await call(hosted, 'received');
+          return answer.exceptionDetails ? undefined : answer.result.value;
+        }),
+      );
+      const held = candidates.flatMap((hosted, index) =>
+        counts[index] === 0 ? [] : [{ hosted, count: counts[index] }],
+      );
+      if (held.length !== 1 || held[0].count !== 1) throw new ControlFactsUnavailableError();
+      const installed = await call(held[0].hosted, 'suppressSubmit');
+      if (installed.exceptionDetails || installed.result.value !== true) throw new ControlFactsUnavailableError();
+      targetSession = session;
+      targetContext = held[0].hosted.context;
+    } finally {
+      await Promise.all(candidates.map((hosted) => call(hosted, 'disarm').catch(() => undefined)));
+    }
+    return await operation();
+  } finally {
+    if (targetSession && targetContext !== undefined) {
+      await targetSession
+        .send('Runtime.evaluate', {
+          contextId: targetContext,
+          expression: `globalThis.${LIBRARY}.unsuppressSubmit(${JSON.stringify(eventName)})`,
+          returnByValue: true,
+        })
+        .catch(() => undefined);
+    }
+    await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+  }
 }
 
 /**

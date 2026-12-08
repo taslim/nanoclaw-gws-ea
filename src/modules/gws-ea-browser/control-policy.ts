@@ -59,13 +59,24 @@ const preparation =
 const choiceRole =
   /^(?:checkbox|radio|switch|option|menuitemcheckbox|menuitemradio|tab|slider|spinbutton|combobox|listbox|textbox|searchbox)$/iu;
 
+/** Whether an Enter press on this control selects a picker item rather than submitting a form. */
+export function isPickerControl(facts: ControlFacts): boolean {
+  const role = facts.role.trim().toLowerCase();
+  if (role === 'option' || role === 'listbox' || facts.tag === 'select' || facts.tag === 'option') return true;
+  if (role === 'combobox') {
+    if (facts.tag !== 'input') return true;
+    return facts.ariaExpanded === true || facts.ariaActiveDescendant === true;
+  }
+  return false;
+}
+
 /**
  * Whether the action presses the control: a button, a scripted link or click handler, or an Enter or host
- * submit. Choosing, typing into or focusing a field presses nothing; a link with an address is a navigation,
- * decided by its route.
+ * submit (excluding picker selection). Choosing, typing into or focusing a field presses nothing; a link with an
+ * address is a navigation, decided by its route.
  */
 export function pressesControl(facts: ControlFacts, kind: ActivationKind): boolean {
-  if (kind === 'submit') return true;
+  if (kind === 'submit') return !isPickerControl(facts);
   if (choiceRole.test(facts.role) || ['select', 'textarea', 'option', 'label'].includes(facts.tag)) return false;
   if (facts.tag === 'input') return ['submit', 'image', 'button', 'reset'].includes(facts.type);
   if (facts.href && !facts.scripted) return false;
@@ -86,17 +97,22 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
   const evidence = names.join(' ');
   const pressed = pressesControl(facts, kind);
   const region = facts.region;
-  const submitsForm = kind === 'submit' || (pressed && (facts.type === 'submit' || facts.type === 'image'));
-  const routes: ActionClass[] = [];
-  if (facts.href) routes.push(classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document'));
-  if (facts.formAction)
-    routes.push(
-      classifyNavigationUrl(
-        facts.formAction,
-        submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
-      ),
-    );
-  if (routes.includes('blocked_address')) return 'blocked_address';
+  const submitsForm = pressed && (kind === 'submit' || facts.type === 'submit' || facts.type === 'image');
+  const hrefRoute = facts.href
+    ? classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document')
+    : undefined;
+  const formRoute =
+    pressed && facts.formAction
+      ? classifyNavigationUrl(
+          facts.formAction,
+          submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
+        )
+      : undefined;
+  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address')) return 'blocked_address';
+  const routes: ActionClass[] = [
+    ...(hrefRoute ? [hrefRoute] : []),
+    ...(formRoute && (submitsForm || formRoute !== 'blocked_address') ? [formRoute] : []),
+  ];
   if (
     security.test(evidence) ||
     unrelatedSecurity.test(evidence) ||
@@ -109,7 +125,8 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
     speakingName.test(evidence) ||
     (pressed && names.some((name) => speakingPress.test(name))) ||
     routes.includes('speaks_as_principal') ||
-    (pressed && (facts.chatFrame === true || (region?.freeText === true && !region.commits)))
+    ((pressed || kind === 'submit') && facts.chatFrame === true) ||
+    (pressed && region?.freeText === true && !region.commits)
   )
     return 'speaks_as_principal';
   const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
@@ -162,13 +179,29 @@ function decodedPathSegments(url: URL): string[] | undefined {
 }
 
 function queryDecodes(url: URL): boolean {
-  try {
-    decodeURIComponent(url.search);
-    return true;
-  } catch (error) {
-    if (!(error instanceof URIError)) throw error;
-    return false;
+  if (!url.search || url.search === '?') return true;
+  for (const pair of url.search.slice(1).split('&')) {
+    if (!pair) continue;
+    const eq = pair.indexOf('=');
+    const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+    const rawValue = eq === -1 ? undefined : pair.slice(eq + 1);
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/gu, ' '));
+    } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+      return false;
+    }
+    if (ACTION_PARAMETER.test(key) && rawValue !== undefined) {
+      try {
+        decodeURIComponent(rawValue.replace(/\+/gu, ' '));
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+        return false;
+      }
+    }
   }
+  return true;
 }
 
 function pathnameWords(segments: readonly string[]): string {

@@ -1,4 +1,4 @@
-import { classifyControlFacts, classifyNavigationUrl } from './control-policy.js';
+import { classifyControlFacts, classifyNavigationUrl, pressesControl } from './control-policy.js';
 import { beginBrowserDiagnosticAction, captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import path from 'node:path';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
@@ -74,7 +74,12 @@ import {
   type BrowserBatch,
   type BrowserCommitmentContinuation,
 } from './actions.js';
-import { ControlFactsUnavailableError, readPageControlFacts, type ControlFacts } from './control-facts.js';
+import {
+  ControlFactsUnavailableError,
+  readPageControlFacts,
+  withSuppressedFormSubmit,
+  type ControlFacts,
+} from './control-facts.js';
 import { entryRefusal } from './authentication-signatures.js';
 import { givenAddressStop } from './web-address.js';
 import { BrowserLocatorError, resolveLocator } from './locators.js';
@@ -646,19 +651,32 @@ async function executeBatch(
               const keyPress = (): Promise<void> =>
                 nativeAction(context, (options) => target.element.press(action.key, options));
               if (ENTER_KEY.test(action.key)) {
-                const formSubmit = await browserKeyboardSubmitTarget(target.element);
-                try {
-                  // A field's Enter submits its form through the form's own submit control; a formless field's
-                  // Enter is the field's own press.
-                  const submitElement = formSubmit.asElement();
-                  pressed = await activatePress(
-                    submitElement ?? target.element,
-                    keyPress,
-                    intent('submit', target),
-                    submitElement,
-                  );
-                } finally {
-                  await formSubmit.dispose();
+                if (!pressesControl(facts, 'submit')) {
+                  // Picker Enter selects an option rather than submitting its form; cancel implicit HTML5 submission
+                  // on <input role="combobox"> in an isolated world while still checking unapproved commits afterward.
+                  const guardedKeyPress =
+                    facts.tag === 'input' &&
+                    facts.role.trim().toLowerCase() === 'combobox' &&
+                    facts.formAction !== undefined
+                      ? () => withSuppressedFormSubmit(page, target.element, keyPress)
+                      : keyPress;
+                  await activatePress(target.element, guardedKeyPress, intent('submit', target), null);
+                  pressed = true;
+                } else {
+                  const formSubmit = await browserKeyboardSubmitTarget(target.element);
+                  try {
+                    // A field's Enter submits its form through the form's own submit control; a formless field's
+                    // Enter is the field's own press.
+                    const submitElement = formSubmit.asElement();
+                    pressed = await activatePress(
+                      submitElement ?? target.element,
+                      keyPress,
+                      intent('submit', target),
+                      submitElement,
+                    );
+                  } finally {
+                    await formSubmit.dispose();
+                  }
                 }
               } else if (SPACE_KEY.test(action.key))
                 pressed = await activatePress(target.element, keyPress, intent('click', target));

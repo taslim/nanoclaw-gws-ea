@@ -182,8 +182,12 @@ export async function activateControl(
     recordRefusal('action', undefined, classification);
     throw new BrowserActivationError(classification);
   }
-  // Anything that can submit a form: a press, or a choice inside one, which page script may submit on change.
-  if (pressed || (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined))) {
+  // Anything that can submit a form: a press, an Enter key, or a choice inside one, which page script may submit on change.
+  if (
+    pressed ||
+    intent.kind === 'submit' ||
+    (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined))
+  ) {
     // A script-driven group submits without a form, so a held value refuses every press, not only its own form's.
     if (await pageFieldHoldsHostSecret(page)) throw new BrowserActivationError('secret_field');
     if (pressed) await consentBeforeSubmission(page, element, intent);
@@ -369,20 +373,30 @@ const ACTION_SETTLE_MS = 1_000;
 const NAVIGATION_START_MS = 250;
 const NAVIGATION_POLL_MS = 50;
 
-/** A payment processor is always refused; a purchase route only where no admission covers it as its own. */
+/** Payment processors and security/speaking/purchase submission routes are refused unless covered by a purchase admission. */
+function refusedScriptRule(
+  request: { method: string; url: string },
+  admissions: Iterable<ApprovedPress> = [],
+): 'purchase_control' | 'account_security' | 'speaks_as_principal' | undefined {
+  if (request.method.toUpperCase() === 'GET') return undefined;
+  if (!URL.canParse(request.url)) return 'purchase_control';
+  const url = new URL(request.url);
+  const host = url.hostname.toLowerCase();
+  if (paymentProcessorHost(host)) return 'purchase_control';
+  const nav = classifyNavigationUrl(url.href, 'submission');
+  if (nav === 'account_security' || nav === 'speaks_as_principal') return nav;
+  if (!isPurchaseSubmissionUrl(url.href)) return undefined;
+  for (const admission of admissions)
+    if (admission.matches(url) && admission.classify(url) === 'purchase_control') return undefined;
+  return 'purchase_control';
+}
+
+/** A payment processor or security/speaking route is always refused; a purchase route only without an admission. */
 export function refusedScriptRequest(
   request: { method: string; url: string },
   admissions: Iterable<ApprovedPress> = [],
 ): boolean {
-  if (request.method.toUpperCase() === 'GET') return false;
-  if (!URL.canParse(request.url)) return true;
-  const url = new URL(request.url);
-  const host = url.hostname.toLowerCase();
-  if (paymentProcessorHost(host)) return true;
-  if (!isPurchaseSubmissionUrl(url.href)) return false;
-  for (const admission of admissions)
-    if (admission.matches(url) && admission.classify(url) === 'purchase_control') return false;
-  return true;
+  return refusedScriptRule(request, admissions) !== undefined;
 }
 
 // Every request type but Document: documents are decided, and stripped, at the document gate. These are
@@ -557,14 +571,14 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const coverScripts = (): Promise<void> => {
     covering ??= coverPageTargets(page, async (session) => {
       session.on('Fetch.requestPaused', (event) => {
-        const refused = refusedScriptRequest(event.request, admissions.keys());
-        if (refused)
+        const rule = refusedScriptRule(event.request, admissions.keys());
+        if (rule)
           captureBrowserDiagnosticRefusal(page)(
             'action',
             { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
-            'purchase_control',
+            rule,
           );
-        const answered = refused
+        const answered = rule
           ? session.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
           : session.send('Fetch.continueRequest', { requestId: event.requestId });
         void answered.catch(() => undefined);
