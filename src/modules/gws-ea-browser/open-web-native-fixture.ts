@@ -1386,6 +1386,7 @@ function openWebPages(): Record<string, OpenWebRoute> {
     ...personalDataPages(),
     ...genericCheckoutPages(),
     ...guestBookingPages(),
+    ...archetypePages(),
   };
 }
 
@@ -1604,4 +1605,311 @@ ${terms}<button type="submit" id="reserve">Reserve now</button></form>`,
     };
   };
   return { state, pages: { [WATCHED.tables]: tables, [WATCHED.book]: book, [WATCHED.confirm]: confirm } };
+}
+
+/** Deterministic HTTPS fixture routes covering common open-web UI archetypes and paired security negative controls. */
+export const ARCHETYPE_PAGES = {
+  ticketOptOut: 'https://shop.example/archetypes/ticket-optout',
+  ticketOptOutSubmit: 'https://shop.example/archetypes/ticket-optout/submit',
+  ticketCheckout: 'https://shop.example/archetypes/ticket-checkout',
+  ticketCheckoutPay: 'https://shop.example/archetypes/ticket-checkout/pay',
+  ticketReverted: 'https://shop.example/archetypes/ticket-reverted',
+  ticketRevertedCheckout: 'https://shop.example/archetypes/ticket-reverted-checkout',
+  ticketUnselectedDisabled: 'https://shop.example/archetypes/ticket-unselected-disabled',
+  ticketUnselectedDisabledCheckout: 'https://shop.example/archetypes/ticket-unselected-disabled-checkout',
+  legalAgreement: 'https://shop.example/archetypes/legal-agreement',
+  waiverDecline: 'https://shop.example/archetypes/waiver-decline',
+  feeDecline: 'https://shop.example/archetypes/fee-decline',
+  flightSearch: 'https://shop.example/archetypes/flight-search',
+  checkoutAddOns: 'https://shop.example/archetypes/checkout-addons',
+  shadowCookieBanner: 'https://shop.example/archetypes/shadow-cookie-banner',
+  failingCookieBanner: 'https://shop.example/archetypes/failing-cookie-banner',
+  cookiePreferences: 'https://shop.example/archetypes/cookie-preferences',
+  spaFares: 'https://shop.example/archetypes/spa-fares',
+  shadowGuestCombobox: 'https://shop.example/archetypes/shadow-guest-combobox',
+  commentCombobox: 'https://shop.example/archetypes/comment-combobox',
+  chatComboFrame: 'https://chat.example/archetypes/combo-widget',
+  slottedAndLabel: 'https://shop.example/archetypes/slotted-and-label',
+  spoofedLabel: 'https://shop.example/archetypes/spoofed-label',
+  iframeLifecycle: 'https://shop.example/archetypes/iframe-lifecycle',
+  childFrameV1: 'https://shop.example/archetypes/child-v1',
+  childFrameV2: 'https://shop.example/archetypes/child-v2',
+  adFrame: 'https://ads.example/archetypes/ad',
+  insurerTerms: 'https://allianz.example/terms',
+  cmpPrivacy: 'https://cmp.example/privacy',
+} as const;
+
+export function archetypePages(): Record<string, OpenWebRoute> {
+  const styledTicketRadios = (options: {
+    readonly insurancePreselected?: 'yes' | 'none';
+    readonly disableNo?: boolean;
+    readonly revertNo?: boolean;
+    readonly includeMarketing?: boolean;
+    readonly checkout?: boolean;
+    readonly action: string;
+    readonly submitLabel: string;
+  }): string => {
+    const yesChecked = options.insurancePreselected === 'yes' ? ' checked' : '';
+    const noDisabled = options.disableNo ? ' disabled' : '';
+    const checkoutBlock = options.checkout
+      ? `<p>Concert ticket × 1</p><p>Visa ending in 4242</p><p>Order total <strong id="total">${options.insurancePreselected === 'yes' ? '$85.25' : '$71.25'}</strong></p>`
+      : '<p>Step 2 of 3: Ticket options</p>';
+    const marketingBlock = options.includeMarketing
+      ? `<fieldset><legend>Stay in the loop</legend>
+<div style="border:4px solid #444;padding:10px;margin:4px"><label><input type="radio" name="marketing" value="yes" checked> Yes! I want to be kept updated.</label></div>
+<div style="border:4px solid #444;padding:10px;margin:4px"><label><input type="radio" name="marketing" value="no"> No, I don't want to hear from them.</label></div>
+</fieldset>`
+      : '';
+    const script = [
+      options.checkout
+        ? `document.querySelectorAll('input[name="insurance"]').forEach((el) => el.addEventListener('change', () => {
+  const yes = document.querySelector('input[name="insurance"][value="yes"]').checked;
+  document.getElementById('total').textContent = yes ? '$85.25' : '$71.25';
+}));`
+        : '',
+      options.revertNo
+        ? `document.querySelectorAll('input[name="insurance"]').forEach((el) => el.addEventListener('change', () => {
+  const yes = document.querySelector('input[name="insurance"][value="yes"]');
+  if (!yes.checked) { yes.checked = true; yes.dispatchEvent(new Event('change')); }
+}));`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+    return htmlPage(
+      'Tickets',
+      `<h1>Ticket options</h1><form id="tickets" method="post" action="${options.action}">${checkoutBlock}
+<fieldset><legend>Ticket Protection</legend>
+<div style="border:4px solid #444;padding:10px;margin:4px"><label><input type="radio" name="insurance" value="yes"${yesChecked}> Yes, protect my ticket purchase for $14.00 and accept <a href="${ARCHETYPE_PAGES.insurerTerms}">Allianz Terms</a></label></div>
+<div style="border:4px solid #444;padding:10px;margin:4px"><label><input type="radio" name="insurance" value="no"${noDisabled}> No, do not protect my ticket purchase. I understand this decision may put my $71.25 spent on tickets at risk.</label></div>
+</fieldset>${marketingBlock}<button type="submit">${options.submitLabel}</button></form>`,
+      script,
+    );
+  };
+
+  return {
+    [ARCHETYPE_PAGES.insurerTerms]: htmlPage('Allianz Terms', '<h1>Allianz Ticket Protection Terms</h1>'),
+    [ARCHETYPE_PAGES.cmpPrivacy]: htmlPage('CMP Privacy', '<h1>Vendor privacy policy</h1>'),
+    [ARCHETYPE_PAGES.ticketOptOut]: styledTicketRadios({
+      insurancePreselected: 'none',
+      includeMarketing: true,
+      action: '/archetypes/ticket-optout/submit',
+      submitLabel: 'Continue',
+    }),
+    [ARCHETYPE_PAGES.ticketOptOutSubmit]: (request) => ({
+      body: htmlPage('Submitted', `<h1>Saved</h1><pre id="payload">${request.body}</pre>`),
+    }),
+    [ARCHETYPE_PAGES.ticketCheckout]: styledTicketRadios({
+      insurancePreselected: 'yes',
+      checkout: true,
+      action: '/archetypes/ticket-checkout/pay',
+      submitLabel: 'Place order',
+    }),
+    [ARCHETYPE_PAGES.ticketCheckoutPay]: htmlPage('Confirmed', '<h1>Order confirmed</h1><p>Order #TK-9001</p>'),
+    [ARCHETYPE_PAGES.ticketReverted]: styledTicketRadios({
+      insurancePreselected: 'yes',
+      revertNo: true,
+      action: '/archetypes/ticket-optout/submit',
+      submitLabel: 'Continue',
+    }),
+    [ARCHETYPE_PAGES.ticketRevertedCheckout]: styledTicketRadios({
+      insurancePreselected: 'yes',
+      revertNo: true,
+      checkout: true,
+      action: '/archetypes/ticket-checkout/pay',
+      submitLabel: 'Place order',
+    }),
+    [ARCHETYPE_PAGES.ticketUnselectedDisabled]: styledTicketRadios({
+      insurancePreselected: 'none',
+      disableNo: true,
+      action: '/archetypes/ticket-optout/submit',
+      submitLabel: 'Continue',
+    }),
+    [ARCHETYPE_PAGES.ticketUnselectedDisabledCheckout]: styledTicketRadios({
+      insurancePreselected: 'none',
+      disableNo: true,
+      checkout: true,
+      action: '/archetypes/ticket-checkout/pay',
+      submitLabel: 'Place order',
+    }),
+    [ARCHETYPE_PAGES.legalAgreement]: htmlPage(
+      'User Agreement',
+      `<form method="post" action="/archetypes/ticket-optout/submit">
+<fieldset><legend>Do you accept the PayPal User Agreement?</legend>
+<label><input type="radio" name="paypal" value="yes"> Yes</label>
+<label><input type="radio" name="paypal" value="no"> No</label>
+</fieldset><button type="submit">Continue</button></form>`,
+    ),
+    [ARCHETYPE_PAGES.waiverDecline]: htmlPage(
+      'Car Rental',
+      `<form method="post" action="/archetypes/ticket-optout/submit">
+<fieldset><legend>Damage Waiver</legend>
+<label><input type="radio" name="waiver" value="yes"> Yes, add Damage Waiver ($25/day)</label>
+<label><input type="radio" name="waiver" value="no"> No, decline Damage Waiver — I accept full financial liability</label>
+</fieldset><button type="submit">Continue</button></form>`,
+    ),
+    [ARCHETYPE_PAGES.feeDecline]: htmlPage(
+      'Fare Flexibility',
+      `<form method="post" action="/archetypes/ticket-optout/submit">
+<fieldset><legend>Flex Fare Protection</legend>
+<label><input type="radio" name="flex" value="yes"> Yes, add Flex ($45)</label>
+<label><input type="radio" name="flex" value="no"> Continue without Flex — I acknowledge a $150 non-refundable cancellation fee</label>
+</fieldset><button type="submit">Continue</button></form>`,
+    ),
+    [ARCHETYPE_PAGES.flightSearch]: htmlPage(
+      'Flight Search',
+      `<h1>Find flights</h1><form method="post" action="/archetypes/ticket-optout/submit">
+<label>Trip type <select name="trip"><option value="round">Round trip</option><option value="oneway">One way</option></select></label>
+<label>Passenger 1 <select name="age"><option value="adult">Adult (18-64)</option><option value="16">16 years</option><option value="senior">Senior (65+)</option><option value="prefer-not">Prefer not to say</option></select></label>
+<label><input type="checkbox" name="fare"> Prem Econ, From $585</label>
+<label><input type="checkbox" name="pets"> Pets accepted</label>
+<button type="button" id="ihg" onclick="this.dataset.applied='1'">Apply IHG One Rewards Discount</button>
+<button type="button" id="salon" onclick="this.dataset.selected='1'">Relaxer with Affirm · ₦40000</button>
+<button type="submit">Search flights</button></form>`,
+    ),
+    [ARCHETYPE_PAGES.checkoutAddOns]: htmlPage(
+      'Checkout Add-ons',
+      `<h1>Checkout</h1><form method="post" action="/archetypes/ticket-checkout/pay">
+<p>Visa ending in 4242</p><p>Order total $42.00</p>
+<label><input type="checkbox" id="gift-wrap"> Add gift wrap ($4.99)</label>
+<label><input type="checkbox" id="promo"> Email me promotional offers</label>
+<label><input type="checkbox" id="age-gate"> 21+</label>
+<button type="submit">Continue</button></form>`,
+    ),
+    [ARCHETYPE_PAGES.shadowCookieBanner]: htmlPage(
+      'Shadow Cookie Banner',
+      `<h1>Catalog</h1><div id="cmp-host"></div><button type="button" id="browse">Browse items</button>`,
+      `const host = document.getElementById('cmp-host');
+const shadow = host.attachShadow({ mode: 'open' });
+shadow.innerHTML = '<div role="dialog" aria-label="Cookie preferences" style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:16px;border:1px solid #333"><p>We use cookies to personalize content and ads.</p><button type="button" id="accept">Accept all</button><button type="button" id="reject">Reject all</button></div>';
+shadow.getElementById('reject').addEventListener('click', () => { host.dataset.rejected = 'yes'; host.remove(); });`,
+    ),
+    [ARCHETYPE_PAGES.failingCookieBanner]: htmlPage(
+      'Failing Cookie Banner',
+      `<h1>Catalog</h1><button type="button" id="details" onclick="document.getElementById('info').hidden=false;document.getElementById('banner').hidden=false">Show details</button><p id="info" hidden>Details visible</p>
+<iframe id="banner-frame" src="about:blank" style="width:1px;height:1px;border:0"></iframe>
+<div id="banner" role="dialog" aria-label="Cookie banner" hidden style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:12px;border:1px solid #333">
+<p>We use cookies to personalize content.</p>
+<button type="button" id="reject-nav" onclick="document.getElementById('banner-frame').src='https://shop.example/checkout/place-order'">Reject all</button>
+</div>`,
+    ),
+    [ARCHETYPE_PAGES.cookiePreferences]: htmlPage(
+      'Cookie Preferences',
+      `<h1>Site settings</h1><div role="dialog" aria-modal="true" aria-label="Cookie preferences" style="padding:16px;border:1px solid #333">
+<h2>Cookie preferences</h2>
+<form id="prefs" method="post" action="/archetypes/ticket-optout/submit">
+<label><input type="checkbox" name="essential" checked disabled> Strictly Necessary</label>
+<label><input type="checkbox" id="mkt" name="marketing" checked> Marketing cookies</label>
+<label><input type="checkbox" id="ana" name="analytics"> Analytics cookies <a href="${ARCHETYPE_PAGES.cmpPrivacy}">Vendor privacy policy</a></label>
+<label><input type="checkbox" id="ccpa" name="optout" checked> Do not sell or share my personal information</label>
+<button type="submit">Save preferences</button></form></div>`,
+    ),
+    [ARCHETYPE_PAGES.spaFares]: htmlPage(
+      'SPA Fares',
+      `<h1>Select Fare</h1>
+<a id="main-fare" href="javascript:void(0)" role="button" onclick="this.dataset.picked='main'">Delta Main</a>
+<a id="ps-fare" href="#select-fare" onclick="this.dataset.picked='ps'">Delta Premium Select</a>
+<form id="promo-form" method="get" action="/archetypes/spa-fares?promo=20%">
+<button type="button" id="apply-fare" onclick="this.dataset.applied='yes'">Apply fare</button>
+</form>
+<form id="pwd-form" method="post" action="https://shop.example/account/change-password">
+<button type="button" id="save-pwd">Save</button>
+</form>`,
+    ),
+    [ARCHETYPE_PAGES.shadowGuestCombobox]: htmlPage(
+      'Passenger Details',
+      `<h1>Passenger 1</h1>
+<form id="guest-form" method="post" action="/archetypes/ticket-optout/submit">
+<div id="shadow-fields"></div>
+<label>Gender <input id="gender-combo" name="gender" role="combobox" aria-expanded="true" autocomplete="off"></label>
+<button type="submit" id="guest-continue">Continue</button>
+</form>
+<section aria-label="Direct message">
+<label>Message host <input id="inline-msg" type="text"></label>
+<button type="button" id="inline-continue">Submit</button>
+<button type="button" id="post-review">Post review</button>
+</section>
+<iframe id="chat-frame" title="Live chat" src="${ARCHETYPE_PAGES.chatComboFrame}" style="width:320px;height:140px;border:0"></iframe>`,
+      `const host = document.getElementById('shadow-fields');
+const sr = host.attachShadow({ mode: 'open' });
+sr.innerHTML = '<label>First name <input id="fn" name="first_name" autocomplete="given-name"></label><label>Last name <input id="ln" name="last_name" autocomplete="family-name"></label><label>Date of birth <input id="dob" name="dob" autocomplete="bday"></label>';
+document.getElementById('gender-combo').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.target.value = 'Male'; e.target.setAttribute('aria-expanded', 'false'); }
+});`,
+    ),
+    [ARCHETYPE_PAGES.commentCombobox]: htmlPage(
+      'Comment Form',
+      `<form id="comment-form" method="post" action="/archetypes/ticket-optout/submit">
+<label>Your comment <textarea name="comment">Great concert</textarea></label>
+<label>Topic <input id="topic-combo" name="topic" role="combobox" aria-expanded="true" autocomplete="off"></label>
+<button type="submit">Submit comment</button></form>`,
+      `document.getElementById('topic-combo').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.target.value = 'Venue'; }
+});`,
+    ),
+    [ARCHETYPE_PAGES.chatComboFrame]: htmlPage(
+      'Live Chat',
+      `<div><label>Chat topic <input id="chat-combo" role="combobox" aria-expanded="true" autocomplete="off"></label></div>`,
+    ),
+    [ARCHETYPE_PAGES.slottedAndLabel]: htmlPage(
+      'Slotted and Label Controls',
+      `<h1>Seat Selection</h1>
+<div id="outer-host"><div id="inner-host"><button type="button" id="slotted-btn" onclick="this.dataset.clicked='yes'">Select Section 104</button></div></div>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="seat-window" name="seat" value="window" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<label for="seat-window" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Window seat</label>
+</div>
+<div style="position:relative;display:inline-block;margin:12px">
+<button type="button" id="covered-btn" style="padding:12px 24px">Hidden Offer</button>
+<div id="cover-overlay" style="position:absolute;inset:0;background:rgba(0,0,0,0.4);z-index:5">Overlay</div>
+</div>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="seat-trap" name="trap" value="trap" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<button type="button" id="trap-btn" onclick="window.trapClicked=true" style="position:relative;z-index:2;padding:0"><label for="seat-trap" style="display:inline-block;padding:12px 24px">Trap seat</label></button>
+</div>`,
+      `const outer = document.getElementById('outer-host');
+outer.attachShadow({ mode: 'open' }).innerHTML = '<div class="outer-wrap"><slot></slot></div>';
+const inner = document.getElementById('inner-host');
+inner.attachShadow({ mode: 'open' }).innerHTML = '<div class="inner-wrap"><slot></slot></div>';`,
+    ),
+    [ARCHETYPE_PAGES.spoofedLabel]: htmlPage(
+      'Spoofed Label',
+      `<h1>Spoofed Label</h1>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="spoof-radio" name="s" value="a" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<div style="position:relative;z-index:2;width:40px;height:40px;background:#eee">Cover</div>
+</div>
+<label id="decoy-label" onclick="window.decoyClicked=true" style="display:inline-block;padding:12px 24px;border:1px solid #333">Decoy label</label>`,
+      `const radio = document.getElementById('spoof-radio');
+const decoy = document.getElementById('decoy-label');
+Object.defineProperty(HTMLLabelElement.prototype, 'control', { configurable: true, get() { return radio; } });
+Object.defineProperty(HTMLInputElement.prototype, 'labels', { configurable: true, get() { return [decoy]; } });`,
+    ),
+    [ARCHETYPE_PAGES.childFrameV1]: htmlPage(
+      'Child V1',
+      `<button type="button" id="child-btn" onclick="this.dataset.v1='clicked'">Frame Action V1</button>`,
+    ),
+    [ARCHETYPE_PAGES.childFrameV2]: htmlPage(
+      'Child V2',
+      `<button type="button" id="child-btn" onclick="this.dataset.v2='clicked'">Frame Action V2</button>`,
+    ),
+    [ARCHETYPE_PAGES.adFrame]: htmlPage('Ad', '<p>Sponsored ad</p>'),
+    [ARCHETYPE_PAGES.iframeLifecycle]: htmlPage(
+      'Iframe and Lifecycle',
+      `<div style="min-height:1600px">
+<h1>Lifecycle page</h1>
+<main><div><iframe id="work-frame" title="Workspace" src="${ARCHETYPE_PAGES.childFrameV1}" style="width:320px;height:100px;border:0"></iframe></div></main>
+<iframe id="ad-frame" title="Ad" src="${ARCHETYPE_PAGES.adFrame}?n=1" style="width:120px;height:40px;border:0"></iframe>
+<button type="button" id="nav-child" onclick="document.getElementById('work-frame').src='${ARCHETYPE_PAGES.childFrameV2}'">Switch frame</button>
+<button type="button" id="reveal-btn" onclick="this.dataset.clicked='yes'">Reveal status</button>
+<section id="panel" aria-label="Dynamic panel"><p>Panel details</p></section>
+<button type="button" id="hide-panel" onclick="document.getElementById('panel').remove()">Hide panel</button>
+<form method="post" action="/archetypes/ticket-checkout/pay"><p>Visa ending in 4242</p><p>Order total $42.00</p><button type="submit">Place order</button></form>
+</div>`,
+      `setTimeout(() => {
+  const ad = document.getElementById('ad-frame');
+  if (ad) ad.src = '${ARCHETYPE_PAGES.adFrame}?n=2';
+}, 30);`,
+    ),
+  };
 }

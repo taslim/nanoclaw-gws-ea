@@ -85,7 +85,8 @@ import {
   readMerchantPurchaseEvidence,
   type FreeCheckout,
 } from './merchant-read.js';
-import { disposeBrowserRefs, observePage, pinBrowserRefs, readBrowserRef } from './observe.js';
+import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
+import { BrowserRefError, disposeBrowserRefs, observePage, pinBrowserRefs, readBrowserRef } from './observe.js';
 import { browserAvailability } from './availability.js';
 
 import { writeBrowserNotice } from './notices.js';
@@ -1069,6 +1070,15 @@ export async function executeBrowserPurchase(
   } catch (error) {
     if (error instanceof BrowserSiteBusyError)
       return { status: 'site_purchase_blocked', reason: 'site_busy', repeat_safe: true };
+    if (error instanceof BrowserRefError) {
+      captureBrowserDiagnosticRefusal(page)('target', undefined, error.reason, error.cause);
+      return {
+        status: 'stopped',
+        reason: error.reason,
+        ...(error.cause ? { cause: error.cause } : {}),
+        repeat_safe: true,
+      };
+    }
     const refused = framesUnreadyStop(error);
     if (refused) return refused;
     throw error;
