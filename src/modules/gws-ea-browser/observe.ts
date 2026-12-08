@@ -497,6 +497,18 @@ async function readPage(
   let snapshot: string;
   let delta: PageRead['delta'];
   if (options.within) {
+    if (options.within.generation < state.minValidGeneration) {
+      throw new BrowserRefError('stale_ref', 'document_changed');
+    }
+    const withinPrefix = /^(f\d+)e\d+$/u.exec(options.within.ref)?.[1];
+    if (withinPrefix) {
+      if (
+        !state.scope ||
+        !(await frameCurrent(page, state, structure.tree, state.scope, withinPrefix, options.within.generation))
+      ) {
+        throw new BrowserRefError('stale_ref', 'frame_changed');
+      }
+    }
     const part = findRef(roots, options.within.ref);
     if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
     snapshot = compactSnapshot([part], presentNodes([part]));
@@ -658,6 +670,16 @@ function nextSnapshotRetryDelay(
   return (options?.remaining?.() ?? 1_000) > delay ? delay : undefined;
 }
 
+async function waitSnapshotRetry(
+  attempt: number,
+  options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
+): Promise<boolean> {
+  const delay = nextSnapshotRetryDelay(attempt, options);
+  if (delay === undefined) return false;
+  await sleep(delay, undefined, { signal: options?.signal }).catch(() => undefined);
+  return !options?.signal?.aborted && (options?.remaining?.() ?? 1) > 0;
+}
+
 /** Structured host checkpoints replace native refs just like agent observations do. */
 export async function snapshotBrowserStructure(
   page: Page,
@@ -670,10 +692,7 @@ export async function snapshotBrowserStructure(
     try {
       await collectSecretFields(page);
     } catch (error) {
-      const delay =
-        error instanceof ControlFactsUnavailableError ? nextSnapshotRetryDelay(attempt, options) : undefined;
-      if (delay !== undefined) {
-        await sleep(delay);
+      if (error instanceof ControlFactsUnavailableError && (await waitSnapshotRetry(attempt, options))) {
         continue;
       }
       throw error;
@@ -686,9 +705,7 @@ export async function snapshotBrowserStructure(
     const tree: unknown = await page.locator('body').ariaSnapshotJSON({ mode: 'ai' });
     // Any frame's navigation during the read may have brought a document the secret-field scan never saw.
     if (document !== browserDocumentIdentity(page)) {
-      const delay = nextSnapshotRetryDelay(attempt, options);
-      if (delay !== undefined) {
-        await sleep(delay);
+      if (await waitSnapshotRetry(attempt, options)) {
         continue;
       }
       throw new BrowserRefError('stale_ref', 'observation_raced');

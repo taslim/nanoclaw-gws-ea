@@ -57,6 +57,8 @@ export interface ToggledChoice {
   readonly group?: string;
   /** Sibling radio option labels or select option labels. */
   readonly options?: readonly string[];
+  /** Number of enabled, non-placeholder options on a `<select>`. */
+  readonly selectableOptions?: number;
   /** Current checked state for checkboxes, switches and radios. */
   readonly checked?: boolean;
   /** True only when the choice sits inside a visible, non-transactional cookie-preference dialog. */
@@ -484,7 +486,14 @@ export const CHOICE_SOURCE = String.raw`
       kind,
       label: choiceLabel(choice),
       ...(kind === 'radio' ? { group: choiceGroup(choice), options: radioMembers.map(choiceLabel) } : {}),
-      ...(kind === 'select' ? { options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)) } : {}),
+      ...(kind === 'select'
+        ? {
+            options: Array.from(choice.options, (option) => choiceSquash(option.label || option.text)),
+            selectableOptions: Array.from(choice.options).filter(
+              (option) => !option.matches(':disabled') && option.value.trim() !== '',
+            ).length,
+          }
+        : {}),
       ...(checked !== undefined ? { checked } : {}),
       ...(cookiePreference && cookiePreference(choice) ? { cookiePreference: true } : {}),
     };
@@ -639,8 +648,8 @@ const librarySource = String.raw`(sources) => {
   };
   const formOf = (node) => {
     const type = associated.find((candidate) => node instanceof candidate);
-    const native = type ? getter(type, 'form').call(node) : null;
-    return native || ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
+    if (type) return getter(type, 'form').call(node);
+    return ancestry(node).find((element) => element instanceof HTMLFormElement) || null;
   };
   const shown = new Map();
   const visible = (element) => {
@@ -1096,7 +1105,7 @@ const librarySource = String.raw`(sources) => {
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
     };
   };
-  const submitGuards = new Map();
+  const submitGuards = (globalThis.__gwsEaSubmitGuards ||= new Map());
   const suppressSubmit = (eventName) => {
     const slot = slots.get(eventName);
     if (!slot || slot.count !== 1 || !slot.node) return false;
@@ -1119,6 +1128,77 @@ const librarySource = String.raw`(sources) => {
     if (entry) entry.target.removeEventListener('submit', entry.handler, true);
     return submitGuards.delete(eventName);
   };
+  const labelClickGuards = (globalThis.__gwsEaLabelClickGuards ||= new Map());
+  const armLabelClickGuard = (labelEventName, inputEventName, index) => {
+    const inputSlot = slots.get(inputEventName);
+    const labelSlot = slots.get(labelEventName);
+    const list = verifiedLabels.get(inputEventName);
+    const el = inputSlot && inputSlot.count === 1 ? inputSlot.node : null;
+    const label =
+      labelSlot && labelSlot.count === 1 && list && list[index] && labelSlot.node === list[index]
+        ? labelSlot.node
+        : null;
+    if (!(el instanceof HTMLInputElement) || !(label instanceof HTMLLabelElement) || !label.isConnected || !el.isConnected)
+      return false;
+    const controlGetter = getter(HTMLLabelElement, 'control');
+    if (!controlGetter || controlGetter.call(label) !== el) return false;
+    const root = label.getRootNode();
+    const target = root instanceof ShadowRoot ? root : window;
+    const entry = { target, blocked: false, handler: null };
+    const isLabelSafeNow = () => {
+      if (!label.isConnected || !el.isConnected) return false;
+      if (el.type !== 'checkbox' && el.type !== 'radio') return false;
+      if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return false;
+      if (controlGetter.call(label) !== el) return false;
+      if (choicePresses(label) || label.hasAttribute('onclick')) return false;
+      for (let current = choiceFlatParent(label); current; current = choiceFlatParent(current)) {
+        if (choicePresses(current) || current.hasAttribute('onclick') || choiceKind(current)) return false;
+      }
+      for (const desc of choiceDescendants(label)) {
+        if (desc !== el && (choicePresses(desc) || choiceKind(desc) || desc.hasAttribute('onclick'))) return false;
+      }
+      return true;
+    };
+    const handler = (event) => {
+      const eventTarget = event.target instanceof Node ? event.target : null;
+      if (eventTarget === el) {
+        if (
+          !el.isConnected ||
+          (el.type !== 'checkbox' && el.type !== 'radio') ||
+          el.matches(':disabled') ||
+          el.getAttribute('aria-disabled') === 'true'
+        ) {
+          entry.blocked = true;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (eventTarget && choiceWithin(label, eventTarget)) {
+        const hit = eventTarget instanceof Element ? eventTarget : eventTarget.parentElement;
+        if (!isLabelSafeNow() || !hit || toggledBy(hit) !== el) {
+          entry.blocked = true;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        return;
+      }
+      entry.blocked = true;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    };
+    entry.handler = handler;
+    target.addEventListener('click', handler, true);
+    labelClickGuards.set(labelEventName, entry);
+    return true;
+  };
+  const disarmLabelClickGuard = (labelEventName) => {
+    const entry = labelClickGuards.get(labelEventName);
+    if (!entry) return { blocked: true };
+    entry.target.removeEventListener('click', entry.handler, true);
+    labelClickGuards.delete(labelEventName);
+    return { blocked: entry.blocked };
+  };
   return {
     scan,
     arm,
@@ -1132,6 +1212,8 @@ const librarySource = String.raw`(sources) => {
     associatedLabelPaths,
     confirmLabel,
     labelPoint,
+    armLabelClickGuard,
+    disarmLabelClickGuard,
   };
 }`;
 
@@ -1399,6 +1481,12 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
   const group = text(choice.group);
   const options = Array.isArray(choice.options) ? choice.options.map(text) : undefined;
   if (options?.some((option) => option === undefined)) return undefined;
+  const selectableOptions =
+    typeof choice.selectableOptions === 'number' &&
+    Number.isInteger(choice.selectableOptions) &&
+    choice.selectableOptions >= 0
+      ? choice.selectableOptions
+      : undefined;
   const checked = typeof choice.checked === 'boolean' ? choice.checked : undefined;
   const cookiePreference = typeof choice.cookiePreference === 'boolean' ? choice.cookiePreference : undefined;
   return {
@@ -1406,6 +1494,7 @@ function parseToggled(value: unknown): ToggledChoice | null | undefined {
     label,
     ...(group !== undefined ? { group } : {}),
     ...(options ? { options: options.filter((option) => option !== undefined) } : {}),
+    ...(selectableOptions !== undefined ? { selectableOptions } : {}),
     ...(checked !== undefined ? { checked } : {}),
     ...(cookiePreference !== undefined ? { cookiePreference } : {}),
   };
@@ -1646,42 +1735,53 @@ async function withOpenSessions<T>(
 
 /**
  * Resolves and confirms an associated `<label>` handle and isolated-world-verified safe click point for an enabled
- * checkbox/radio `<input>` exclusively inside a CDP isolated world (using native `HTMLInputElement.prototype.labels`
- * and `HTMLLabelElement.prototype.control` getters, rejecting disabled inputs, `<label onclick>`, interactive
- * ancestors/descendants, and confirming exact node identity and hit target). Returns undefined on any failure.
+ * checkbox/radio `<input>`, installs an isolated-world capture-phase `click` guard binding dispatch atomically to
+ * that exact input (cancelling any click whose `label.control` mutated before or during dispatch), runs `run`, and
+ * cleans up the guard, label handle, and CDP sessions. Returns true only when `run` returns true and the guard
+ * observed no target mismatch.
  */
-export async function resolveVerifiedLabelHandle(
+export async function withVerifiedLabelClick(
   page: Page,
   element: ElementHandle,
-): Promise<VerifiedLabelTarget | undefined> {
+  run: (target: VerifiedLabelTarget) => Promise<boolean>,
+): Promise<boolean> {
   const selector = isolationSelector(page.context());
-  if (!selector) return undefined;
+  if (!selector) return false;
+  let frame: Frame | null;
+  let selectorName: string;
   try {
-    const frame = await element.ownerFrame();
-    if (!frame || frame.page() !== page) return undefined;
-    const selectorName = await selector;
+    frame = await element.ownerFrame();
+    if (!frame || frame.page() !== page) return false;
+    selectorName = await selector;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- isolated label verification fails closed without redirecting
+  } catch {
+    return false;
+  }
+  const activeFrame = frame;
+  let inRun = false;
+  try {
     return await withOpenSessions(page, (sessions, frames) =>
       withHandedIsolatedElement(
         element,
-        frame,
+        activeFrame,
         sessions,
         frames,
         selectorName,
         async ({ hosted, eventName: inputEvent, call }) => {
           const pathAnswer = await call(hosted, `associatedLabelPaths(${JSON.stringify(inputEvent)})`);
           const paths: unknown = pathAnswer.exceptionDetails ? undefined : pathAnswer.result.value;
-          if (!Array.isArray(paths) || !paths.length) return undefined;
+          if (!Array.isArray(paths) || !paths.length) return false;
           for (let index = 0; index < paths.length; index++) {
             const steps: unknown = paths[index];
             if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
-            const found = await frame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
+            const found = await activeFrame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
             const labelHandle = found.asElement();
             if (!labelHandle) {
               await found.dispose().catch(() => undefined);
               continue;
             }
             const labelEvent = `gws-ea-auth-${randomUUID()}`;
-            let verified: VerifiedLabelTarget | undefined;
+            let guardArmed = false;
             try {
               await call(hosted, `arm(${JSON.stringify(labelEvent)})`);
               const labelHanded = await labelHandle.$(`${selectorName}=${labelEvent}`);
@@ -1690,30 +1790,48 @@ export async function resolveVerifiedLabelHandle(
                 hosted,
                 `confirmLabel(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
               );
-              if (!check.exceptionDetails && check.result.value === true) {
-                await labelHandle.scrollIntoViewIfNeeded({ timeout: 250 }).catch(() => undefined);
-                const pointAnswer = await call(
-                  hosted,
-                  `labelPoint(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
-                );
-                const rawPoint = pointAnswer.exceptionDetails ? undefined : record(pointAnswer.result.value);
-                const x = typeof rawPoint?.x === 'number' && Number.isFinite(rawPoint.x) ? rawPoint.x : undefined;
-                const y = typeof rawPoint?.y === 'number' && Number.isFinite(rawPoint.y) ? rawPoint.y : undefined;
-                if (x !== undefined && y !== undefined) verified = { handle: labelHandle, position: { x, y } };
+              if (check.exceptionDetails || check.result.value !== true) continue;
+              await labelHandle.scrollIntoViewIfNeeded({ timeout: 250 }).catch(() => undefined);
+              const pointAnswer = await call(
+                hosted,
+                `labelPoint(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+              );
+              const rawPoint = pointAnswer.exceptionDetails ? undefined : record(pointAnswer.result.value);
+              const x = typeof rawPoint?.x === 'number' && Number.isFinite(rawPoint.x) ? rawPoint.x : undefined;
+              const y = typeof rawPoint?.y === 'number' && Number.isFinite(rawPoint.y) ? rawPoint.y : undefined;
+              if (x === undefined || y === undefined) continue;
+              const armed = await call(
+                hosted,
+                `armLabelClickGuard(${JSON.stringify(labelEvent)}, ${JSON.stringify(inputEvent)}, ${index})`,
+              );
+              if (armed.exceptionDetails || armed.result.value !== true) continue;
+              guardArmed = true;
+              let clicked = false;
+              inRun = true;
+              try {
+                clicked = await run({ handle: labelHandle, position: { x, y } });
+              } finally {
+                inRun = false;
               }
+              const disarmed = await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`);
+              guardArmed = false;
+              const status = disarmed.exceptionDetails ? undefined : record(disarmed.result.value);
+              return clicked && status?.blocked === false;
             } finally {
+              if (guardArmed) {
+                await call(hosted, `disarmLabelClickGuard(${JSON.stringify(labelEvent)})`).catch(() => undefined);
+              }
               await call(hosted, `disarm(${JSON.stringify(labelEvent)})`).catch(() => undefined);
-              if (!verified) await labelHandle.dispose().catch(() => undefined);
+              await labelHandle.dispose().catch(() => undefined);
             }
-            if (verified) return verified;
           }
-          return undefined;
+          return false;
         },
       ),
     );
-    // eslint-disable-next-line no-catch-all/no-catch-all -- isolated label verification fails closed without redirecting
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (inRun) throw error;
+    return false;
   }
 }
 

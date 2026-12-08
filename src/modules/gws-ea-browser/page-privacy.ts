@@ -84,6 +84,7 @@ export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
 }
 
 const documentSessions = new WeakMap<Page, Promise<CDPSession>>();
+const documentSessionCloseHooks = new WeakSet<Page>();
 interface DocumentTree {
   frame: { loaderId: string };
   childFrames?: DocumentTree[];
@@ -110,10 +111,14 @@ async function documentTree(page: Page): Promise<DocumentTree> {
       );
     attached = created;
     documentSessions.set(page, created);
-    page.once('close', () => {
-      if (documentSessions.get(page) === created) documentSessions.delete(page);
-      void created.then((session) => session.detach?.()).catch(() => undefined);
-    });
+    if (!documentSessionCloseHooks.has(page)) {
+      documentSessionCloseHooks.add(page);
+      page.once('close', () => {
+        const active = documentSessions.get(page);
+        documentSessions.delete(page);
+        void active?.then((session) => session.detach?.()).catch(() => undefined);
+      });
+    }
   }
   try {
     const session = await attached;

@@ -222,6 +222,21 @@ describe.skipIf(!chromePath)(
         for (const label of ['Add gift wrap ($4.99)', 'Email me promotional offers', '21+']) {
           expect(await clickNamed(page, label), label).toMatchObject({ status: 'stopped', reason: 'consent_control' });
         }
+
+        // Non-submitting select beside a sibling checked waiver succeeds without premature consent_required,
+        // while a change-triggered POST submission from a select is blocked and never reaches the server.
+        fixture.requests.length = 0;
+        await go(page, ARCHETYPE_PAGES.changeSubmitWaiver);
+        const waiverObs = await observePage(page);
+        expect(await batch(page, [{ kind: 'select', ...refIn(waiverObs, 'Showtime'), value: '7pm' }])).toMatchObject({
+          status: 'completed',
+        });
+        expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
+        const afterShowtime = await observePage(page);
+        expect(
+          await batch(page, [{ kind: 'select', ...refIn(afterShowtime, 'Passenger count'), value: '2' }]),
+        ).toMatchObject({ status: 'stopped', reason: 'consent_control' });
+        expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
       });
     });
 
@@ -236,8 +251,10 @@ describe.skipIf(!chromePath)(
         });
         expect(await page.locator('#cmp-host').count()).toBe(0);
 
-        // Failed banner press (navigating to a blocked purchase URL) never overwrites a completed user action.
+        // Failed banner press (navigating to a blocked purchase URL) never overwrites a completed user action
+        // and the blocked iframe request never reaches the fixture server.
         await go(page, ARCHETYPE_PAGES.failingCookieBanner);
+        fixture.requests.length = 0;
         const diag = new BrowserDiagnosticAttempt({ jobId: 'job-arch', requestId: 'banner-iso', action: 'browser' });
         diag.observe(page);
         const userClick = await clickNamed(page, 'Show details');
@@ -248,6 +265,7 @@ describe.skipIf(!chromePath)(
         });
         expect(await page.locator('#reject-nav').getAttribute('data-pressed')).toBe('yes');
         expect(await page.locator('#info').isVisible()).toBe(true);
+        expect(fixture.requests.some((req) => req.url.includes('/checkout/place-order'))).toBe(false);
         expect(diag.finish().events.filter((e) => e.source === 'host_refusal')).toEqual([]);
       });
 
@@ -363,20 +381,29 @@ describe.skipIf(!chromePath)(
           cause: 'free_text_region',
         });
 
-        // Continuing the Shadow-DOM structured guest form succeeds (formOf pierces shadow DOM, freeText is false).
+        // Continuing the Shadow-DOM structured guest form submits all four guest values cleanly.
         expect(await clickNamed(page, 'Continue')).toMatchObject({ status: 'stopped', reason: 'navigated' });
+        const guestPayload = await page.locator('#payload').textContent();
+        expect(guestPayload).toContain('first_name=Morgan');
+        expect(guestPayload).toContain('last_name=Ellery');
+        expect(guestPayload).toContain('dob=1990-05-12');
+        expect(guestPayload).toContain('gender=Male');
 
-        // Negative: expanded <input role="combobox"> inside a comment form without preventDefault() cannot submit the form.
+        // Negative: expanded <input role="combobox"> inside a comment form with a nonempty textarea stays refused
+        // as speaks_as_principal (free_text_region) so a keydown handler cannot POST the comment.
         fixture.requests.length = 0;
         await go(page, ARCHETYPE_PAGES.commentCombobox);
         const commentObs = await observePage(page);
         expect(await batch(page, [{ kind: 'key', ...refIn(commentObs, 'Topic'), key: 'Enter' }])).toMatchObject({
-          status: 'completed',
+          status: 'stopped',
+          reason: 'speaks_as_principal',
+          cause: 'free_text_region',
         });
         expect(page.url()).toBe(ARCHETYPE_PAGES.commentCombobox);
         expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
 
         // Combobox inside inert-action form and Shadow-DOM form suppress implicit submit;
+        // a default-type button inside a ShadowRoot nested in a purchase form keeps its null form owner;
         // native submit button claiming role="combobox" remains gated as purchase_control;
         // formless structured guest input succeeds while message-labeled structured input stops as free_text_region.
         await go(page, ARCHETYPE_PAGES.hostileComboboxForms);
@@ -389,6 +416,10 @@ describe.skipIf(!chromePath)(
           status: 'completed',
         });
         expect(await page.evaluate('window.shadowSubmitted')).toBeUndefined();
+        expect(await batch(page, [{ kind: 'click', ...refIn(hObs, 'Open calendar') }])).toMatchObject({
+          status: 'completed',
+        });
+        expect(await page.evaluate('window.calendarOpened')).toBe(true);
         expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Place order'), key: 'Enter' }])).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
@@ -484,16 +515,64 @@ describe.skipIf(!chromePath)(
           await batch(page, [{ kind: 'click', ref: onclickRadioRef!, generation: descObs.generation }]),
         ).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
         expect(await page.evaluate('window.labelOnclickFired')).toBeUndefined();
+
+        // Dispatch-time label.for swaps (both on mousedown and in a bubble-phase click listener) fail closed
+        // without toggling the unclassified target checkbox.
+        for (const [labelName, checkboxId] of [
+          ['Swap on mousedown', '#waiver-md'],
+          ['Swap on click', '#waiver-ck'],
+        ] as const) {
+          const swapObs = await observePage(page);
+          const swapLine = swapObs.snapshot
+            .split('\n')
+            .find((line) => line.includes('radio') && line.includes(labelName));
+          const swapRef = swapLine && /\[ref=((?:f\d+)?e\d+)\]/u.exec(swapLine)?.[1];
+          expect(swapRef, labelName).toBeDefined();
+          expect(
+            await batch(page, [{ kind: 'click', ref: swapRef!, generation: swapObs.generation }]),
+            labelName,
+          ).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+          expect(await page.locator(checkboxId).isChecked(), labelName).toBe(false);
+        }
       });
     });
 
     describe('iframe container ref paths, same-document scroll continuity, child-iframe aliasing, vanished within, and strict purchase generation lock', () => {
       it('supports unreffed iframe clicks, background ad churn, and same-doc scroll continuity while rejecting navigated child iframes, vanished within, and stale purchase generations', async () => {
         const page = await open();
-        // 1. Navigate with background ad-iframe reload settles cleanly via bounded snapshot retries.
-        const nav = await go(page, ARCHETYPE_PAGES.iframeLifecycle);
+        // 1. Navigate with a deterministic mid-snapshot ad-iframe reload settles cleanly via bounded snapshot retries.
+        const origLocator = page.locator.bind(page);
+        let snapshotCalls = 0;
+        const locatorSpy = vi.spyOn(page, 'locator').mockImplementation(((selector: string, ...rest: unknown[]) => {
+          const loc = origLocator(selector, ...(rest as []));
+          if (selector !== 'body') return loc;
+          const origAria = loc.ariaSnapshotJSON.bind(loc);
+          loc.ariaSnapshotJSON = async (opts) => {
+            snapshotCalls++;
+            if (snapshotCalls === 1) {
+              const adNavigated = page.waitForEvent('framenavigated', {
+                predicate: (frame) => frame.url().includes('/archetypes/ad?n=2'),
+                timeout: 5_000,
+              });
+              await page.evaluate(
+                `document.getElementById('ad-frame').src = ${JSON.stringify(`${ARCHETYPE_PAGES.adFrame}?n=2`)}`,
+              );
+              await adNavigated;
+            }
+            return origAria(opts);
+          };
+          return loc;
+        }) as typeof page.locator);
+        let nav: BrowserBatchResult;
+        try {
+          nav = await go(page, ARCHETYPE_PAGES.iframeLifecycle);
+        } finally {
+          locatorSpy.mockRestore();
+        }
+        expect(snapshotCalls).toBe(2);
         expect(nav).toMatchObject({ status: 'stopped', reason: 'navigated' });
-        const g1 = await observePage(page);
+        expect(nav.observation?.snapshot).toContain('Frame Action V1');
+        const g1 = nav.observation as { generation: number; snapshot: string };
 
         // 2. Click inside iframe nested under unreffed <main><div> containers succeeds.
         const childRef = refIn(g1, 'Frame Action V1');

@@ -911,6 +911,24 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
       expect((await grant()).state).toBe('committed');
     },
   );
+  it('retires pending_commits when the final pre-press consent check lapses before store.begin()', async () => {
+    const consentModule = await import('./consent.js');
+    const realPass = consentModule.runConsentPass;
+    let passCalls = 0;
+    vi.spyOn(consentModule, 'runConsentPass').mockImplementation(async (targetPage, control, options) => {
+      passCalls++;
+      if (passCalls === 3) return { status: 'unsettled', cause: 'actionability_timeout' };
+      return realPass(targetPage, control, options);
+    });
+    await buy('pre-press-lapse');
+    const [approval] = await approvals();
+    await click(approval);
+    await queue.idle();
+    expect(submitted).toBe(0);
+    expect(passCalls).toBe(3);
+    expect(await getDb().all('SELECT * FROM gws_ea_browser_pending_commits')).toEqual([]);
+    expect((await grant()).state).toBe('live');
+  });
   it('cancels an open card atomically and expires unanswered cards through the native lifecycle', async () => {
     await buy();
     const [row] = await approvals();

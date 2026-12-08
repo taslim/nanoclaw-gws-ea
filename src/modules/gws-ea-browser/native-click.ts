@@ -1,6 +1,6 @@
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
-import { readPageControlFacts, resolveVerifiedLabelHandle } from './control-facts.js';
+import { readPageControlFacts, withVerifiedLabelClick } from './control-facts.js';
 import { classifyControlFacts } from './control-policy.js';
 
 export type NativeClickActionabilityCause =
@@ -389,12 +389,31 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   let triedLabelRedirect = false;
   let lastCause: NativeClickActionabilityCause = 'actionability_timeout';
 
+  const probeDiagnosticWithBudget = async (budgetMs: number): Promise<ClickProbeResult | undefined> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      return await Promise.race([
+        probeClickablePoint(element).catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), budgetMs);
+          onAbort = () => resolve(undefined);
+          options.signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+    }
+  };
+
   const throwActionabilityTimeout = async (
     error: unknown,
     hintCause: NativeClickActionabilityCause,
   ): Promise<never> => {
     if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
-      const finalProbe = await probeClickablePoint(element).catch(() => undefined);
+      const budget = Math.min(250, remaining());
+      const finalProbe = budget > 0 ? await probeDiagnosticWithBudget(budget) : undefined;
       throw new NativeClickActionabilityError(probeToCause(finalProbe, hintCause));
     }
     throw error;
@@ -405,6 +424,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
     timeout: number,
     hintCause: NativeClickActionabilityCause,
   ): Promise<void> => {
+    if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
     try {
       await element.click(clickOptions(options, timeout, position));
     } catch (error) {
@@ -415,10 +435,11 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   const tryVerifiedLabelClick = async (): Promise<boolean> => {
     if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) return false;
     triedLabelRedirect = true;
-    const verified = await resolveVerifiedLabelHandle(options.page, element);
-    if (!verified) return false;
-    try {
-      const labelFacts = await readPageControlFacts(options.page, verified.handle).catch(() => undefined);
+    const page = options.page;
+    return withVerifiedLabelClick(page, element, async (verified) => {
+      const inputFacts = await readPageControlFacts(page, element).catch(() => undefined);
+      if (!inputFacts || classifyControlFacts(inputFacts, 'click') !== 'ordinary') return false;
+      const labelFacts = await readPageControlFacts(page, verified.handle).catch(() => undefined);
       if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
       const leftForLabel = Math.min(remaining(), Math.max(500, Math.floor(options.timeout / 2)));
       if (leftForLabel <= 0 || options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
@@ -431,9 +452,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
         }
         throw error;
       }
-    } finally {
-      await verified.handle.dispose().catch(() => undefined);
-    }
+    });
   };
 
   for (;;) {
@@ -495,6 +514,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
           (await tryVerifiedLabelClick())
         )
           return;
+        if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
         attempt++;
         if (remaining() <= 0) {
           await runClick(undefined, 1, lastCause);

@@ -399,13 +399,18 @@ it('runs ordinary sign-in controls through the browser action and still refuses 
   expect(arbitraryCallback).toHaveBeenCalledTimes(1);
 });
 
-it('skips whole-form consent scans on non-submitting in-form select and toggle changes while keeping host-secret checks', async () => {
+it('skips whole-form consent scans on clean in-form select changes while blocking submissions when sibling consent is pending', async () => {
   const url = 'https://flights.example/search';
-  const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+  const fixture = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+  const { page } = fixture;
   const element = {} as ElementHandle;
   const consentSpy = vi
     .spyOn(consentEngine, 'runConsentPass')
     .mockResolvedValue({ status: 'ready', agreements: [], addOns: [], changed: false });
+  const pendingSpy = vi.spyOn(consentEngine, 'formHasPendingConsent').mockResolvedValue(false);
+  const suppressSpy = vi
+    .spyOn(isolatedFacts, 'withSuppressedFormSubmit')
+    .mockImplementation(async (_page, _element, operation) => operation());
   const pagePrivacy = await import('./page-privacy.js');
   const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(false);
   vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue({
@@ -415,6 +420,7 @@ it('skips whole-form consent scans on non-submitting in-form select and toggle c
     tag: 'select',
     type: 'select-one',
     href: null,
+    inForm: true,
     formMethod: 'post',
     formAction: url,
     transaction: false,
@@ -424,7 +430,32 @@ it('skips whole-form consent scans on non-submitting in-form select and toggle c
   await activateControl(page, element, op, undefined, { kind: 'select' });
   expect(op).toHaveBeenCalledTimes(1);
   expect(secretSpy).toHaveBeenCalledTimes(1);
+  expect(pendingSpy).toHaveBeenCalledTimes(1);
   expect(consentSpy).not.toHaveBeenCalled();
+  expect(suppressSpy).not.toHaveBeenCalled();
+
+  // When the form holds an unapproved sibling consent choice, submissions during the select change are suppressed
+  // and any document navigation or non-GET script submission is refused as consent_control.
+  pendingSpy.mockResolvedValueOnce(true);
+  const guard = await ensureBrowserNavigationGuard(page);
+  await activateControl(
+    page,
+    element,
+    async () => {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'change-nav',
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://flights.example/api/preferences', method: 'POST', headers: {} },
+      });
+      await vi.waitFor(() => expect(fixture.answers.has('change-nav')).toBe(true));
+    },
+    undefined,
+    { kind: 'select', remaining: () => 50 },
+  );
+  expect(suppressSpy).toHaveBeenCalledTimes(1);
+  expect(fixture.answers.get('change-nav')).toBe('refused');
+  expect(guard.reason()).toBe('consent_control');
 
   secretSpy.mockResolvedValueOnce(true);
   await expect(activateControl(page, element, op, undefined, { kind: 'select' })).rejects.toMatchObject({
@@ -1004,11 +1035,15 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
     );
     expect(guard.reason()).toBeUndefined();
 
-    // An uncovered-target failure during runIsolated is never cleared.
-    await guard.runIsolated(async () => {
-      uncoveredListener?.();
-    });
+    // An uncovered-target failure during BOTH runIsolated and withoutBrowserDiagnosticRefusals is never cleared
+    // and still records its structural frames_unready host-refusal diagnostic.
+    await guard.runIsolated(() =>
+      withoutBrowserDiagnosticRefusals(fixture.page, async () => {
+        uncoveredListener?.();
+      }),
+    );
     expect(guard.reason()).toBe('blocked_address');
+    expect(guard.cause()).toBe('frames_unready');
   });
 
   // A pre-existing delayed user-action refusal survives a subsequent runIsolated call.
@@ -1092,24 +1127,46 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     expect(refusedScriptRequest({ method: 'GET', url: 'https://shop.example/account/change-password' })).toBe(false);
   });
 
-  it('treats Enter on open comboboxes and picker options as non-submitting while keeping closed comboboxes and chat frames gated', async () => {
+  it('treats Enter on open comboboxes and picker options as non-submitting while keeping free-text, account, closed combobox, and chat frames gated', async () => {
+    const cleanRegion = { region: region() };
     const freeText = { region: region({ freeText: true }) };
-    const openDivCombo = button('Gender', { tag: 'div', role: 'combobox', type: '', ariaExpanded: true, ...freeText });
+    const accountForm = { accountPage: true, region: region({ accountFields: true }) };
+    const openDivCombo = button('Gender', {
+      tag: 'div',
+      role: 'combobox',
+      type: '',
+      ariaExpanded: true,
+      ...cleanRegion,
+    });
     const openInputCombo = button('Gender', {
       tag: 'input',
       role: 'combobox',
       type: 'text',
       ariaExpanded: true,
-      ...freeText,
+      ...cleanRegion,
     });
     const activeDescCombo = button('Gender', {
       tag: 'input',
       role: 'combobox',
       type: 'text',
       ariaActiveDescendant: true,
+      ...cleanRegion,
+    });
+    const optionControl = button('Male', { tag: 'div', role: 'option', type: '', ...cleanRegion });
+    const freeTextOpenCombo = button('Topic', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
       ...freeText,
     });
-    const optionControl = button('Male', { tag: 'div', role: 'option', type: '', ...freeText });
+    const accountOpenCombo = button('Country', {
+      tag: 'input',
+      role: 'combobox',
+      type: 'text',
+      ariaExpanded: true,
+      ...accountForm,
+    });
     const closedInputCombo = button('Gender', {
       tag: 'input',
       role: 'combobox',
@@ -1129,6 +1186,9 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
       expect(pressesControl(control, 'submit'), control.name).toBe(false);
       expect(classifyControlFacts(control, 'submit'), control.name).toBe('ordinary');
     }
+    expect(pressesControl(freeTextOpenCombo, 'submit')).toBe(false);
+    expect(classifyControlFacts(freeTextOpenCombo, 'submit')).toBe('speaks_as_principal');
+    expect(classifyControlFacts(accountOpenCombo, 'submit')).toBe('account_security');
     expect(pressesControl(closedInputCombo, 'submit')).toBe(true);
     expect(classifyControlFacts(closedInputCombo, 'submit')).toBe('speaks_as_principal');
     expect(classifyControlFacts(chatOpenCombo, 'submit')).toBe('speaks_as_principal');
@@ -1167,8 +1227,8 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
       expect(pressesControl(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).toBe(true);
       expect(classifyControlFacts(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).not.toBe('ordinary');
     }
-    expect(pressesControl(openDivCombo, 'form_submit')).toBe(true);
-    expect(classifyControlFacts(openDivCombo, 'form_submit')).toBe('speaks_as_principal');
+    expect(pressesControl(freeTextOpenCombo, 'form_submit')).toBe(true);
+    expect(classifyControlFacts(freeTextOpenCombo, 'form_submit')).toBe('speaks_as_principal');
 
     // Every Enter press (even on an expanded formless combobox) and every inForm select/toggle (even with inert
     // javascript: formAction stripped) still enforces pageFieldHoldsHostSecret.

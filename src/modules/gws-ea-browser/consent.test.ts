@@ -805,4 +805,102 @@ describe('the engine’s decision for a form', () => {
     ];
     expect(decide(declineOwnTermsLink)).toMatchObject({ status: 'consent_required' });
   });
+
+  it('rejects paid-alternative decline options, disabled age-placeholder selects, and question-only grants for binding options', () => {
+    // A decline candidate that affirmatively adds a priced alternative is never treated as a clean decline.
+    const packaging: ConsentChoice[] = [
+      { ...radio(0, 'Packaging preference', 'Add $10 premium gift wrap', true), required: true },
+      { ...radio(1, 'Packaging preference', 'No thanks — add $5 gift wrap instead', false), required: true },
+    ];
+    expect(decide(packaging)).toMatchObject({
+      status: 'consent_required',
+      items: [
+        { id: 0, kind: 'double_negative', wording: 'Packaging preference: No thanks — add $5 gift wrap instead' },
+      ],
+    });
+    const paidAltUnselected: ConsentChoice[] = [
+      { ...radio(0, 'Packaging preference', 'Add $10 premium gift wrap', false), required: true },
+      { ...radio(1, 'Packaging preference', 'No, standard wrap for $5', false), required: true },
+    ];
+    expect(decide(paidAltUnselected)).toMatchObject({
+      status: 'consent_required',
+      items: [{ id: 0, kind: 'double_negative', wording: 'Packaging preference: No, standard wrap for $5' }],
+    });
+
+    // Disabled/empty placeholder + single enabled "21+" option stays gated in both consentClassChoice and decideConsent.
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Age verification',
+        options: ['Select…', '21+'],
+        selectableOptions: 1,
+      }),
+    ).toBe(true);
+    expect(
+      consentClassChoice({
+        kind: 'select',
+        label: 'Passenger 1',
+        options: ['Select…', 'Adult (18-64)', 'Senior (65+)'],
+        selectableOptions: 2,
+      }),
+    ).toBe(false);
+    const singleAgeSelect: ConsentChoice = {
+      id: 0,
+      kind: 'select',
+      label: 'Age verification',
+      links: [],
+      checked: false,
+      required: true,
+      disabled: false,
+      options: [
+        { label: 'Select…', selected: true, disabled: true, placeholder: true },
+        { label: '21+', selected: false, disabled: false, placeholder: false },
+      ],
+    };
+    expect(decide([singleAgeSelect])).toMatchObject({ status: 'consent_required' });
+
+    // Grant matching includes the binding option plus question context; plain "Yes" keeps question-only matching.
+    const liabilityGroup: ConsentChoice[] = [
+      { ...radio(0, 'Receive email offers?', 'Yes, I accept full liability', false), required: true },
+      { ...radio(1, 'Receive email offers?', 'No', false), required: true },
+    ];
+    expect(
+      decideConsent(liabilityGroup, {
+        granted: new Set(['Receive email offers?']),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'consent_required',
+      items: [{ id: 0, wording: 'Receive email offers?: Yes, I accept full liability', kind: 'agreement' }],
+    });
+    expect(
+      decideConsent(liabilityGroup, {
+        granted: new Set(['Receive email offers?: Yes, I accept full liability']),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [{ id: 0, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+    const plainYesAgreement: ConsentChoice[] = [
+      { ...radio(0, 'Do you accept the PayPal User Agreement?', 'Yes', false), required: true },
+      { ...radio(1, 'Do you accept the PayPal User Agreement?', 'No', false), required: true },
+    ];
+    expect(
+      decideConsent(plainYesAgreement, {
+        granted: new Set(['Do you accept the PayPal User Agreement?']),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [{ id: 0, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+  });
 });

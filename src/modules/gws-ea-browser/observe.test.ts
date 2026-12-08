@@ -380,11 +380,14 @@ it('retries snapshotBrowserStructure with fresh secret scans on transient frame 
   expect((await snapshotBrowserStructure(racingPage)).generation).toBe(1);
 });
 
-it('evicts rejected and closed CDP sessions from documentSessions so the next mainDocumentLoader succeeds', async () => {
+it('evicts rejected and closed CDP sessions from documentSessions without accumulating page close listeners', async () => {
   let attempt = 0;
+  let pageCloseRegistrations = 0;
   const closeListeners: Array<() => void> = [];
   const page = {
-    once() {},
+    once(event: string) {
+      if (event === 'close') pageCloseRegistrations++;
+    },
     context: () => ({
       newCDPSession: async () => {
         attempt++;
@@ -403,9 +406,82 @@ it('evicts rejected and closed CDP sessions from documentSessions so the next ma
 
   await expect(mainDocumentLoader(page)).rejects.toThrow('Target closed');
   expect(await mainDocumentLoader(page)).toBe('loader-2');
-  // Emitting close evicts session 2 so the next call attaches session 3.
+  // Emitting close evicts session 2 so the next call attaches session 3 without registering another page close listener.
   closeListeners.forEach((fn) => fn());
   expect(await mainDocumentLoader(page)).toBe('loader-3');
+  expect(pageCloseRegistrations).toBe(1);
+});
+
+it('rejects scoped within observations when the document or frame changes between pre-check and snapshot commit, and stops retries when aborted during backoff', async () => {
+  const navListeners: Array<(frame: Frame) => void> = [];
+  const mainFrame = { url: () => 'https://example.com/' } as unknown as Frame;
+  const childFrame = { url: () => 'https://child.example/' } as unknown as Frame;
+  const emitNav = (frame: Frame): void => navListeners.forEach((fn) => fn(frame));
+  let loaderId = 'doc-1';
+  let navOnNextSnapshot: 'none' | 'main' | 'child' = 'none';
+  const iframeEl = { contentFrame: async () => childFrame, dispose: async () => undefined };
+  const page = {
+    url: () => 'https://example.com/',
+    on(event: string, fn: (frame: Frame) => void) {
+      if (event === 'framenavigated') navListeners.push(fn);
+    },
+    once() {},
+    frames: () => [mainFrame, childFrame],
+    mainFrame: () => mainFrame,
+    context: () => ({
+      newCDPSession: async () => ({
+        once() {},
+        detach: async () => undefined,
+        send: async () => ({ frameTree: { frame: { loaderId } } }),
+      }),
+    }),
+    locator: () => ({
+      ariaSnapshotJSON: async () => {
+        if (navOnNextSnapshot === 'main') {
+          navOnNextSnapshot = 'none';
+          loaderId = 'doc-2';
+          emitNav(mainFrame);
+        } else if (navOnNextSnapshot === 'child') {
+          navOnNextSnapshot = 'none';
+          emitNav(childFrame);
+        }
+        return [
+          { role: 'region', name: 'Panel', ref: 'e1' },
+          { role: 'iframe', ref: 'e5', children: [{ role: 'region', name: 'Frame Panel', ref: 'f1e2' }] },
+        ];
+      },
+    }),
+    getByRef: (ref: string) => ({
+      elementHandle: async () => (ref === 'e5' ? iframeEl : null),
+    }),
+  } as unknown as Page;
+
+  // Main document changes during within snapshot -> rejected with document_changed even though e1 exists in new tree.
+  const first = await observePage(page);
+  navOnNextSnapshot = 'main';
+  await expect(
+    observePage(page, undefined, { within: { ref: 'e1', generation: first.generation }, continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'document_changed' });
+
+  // Child iframe changes during within snapshot -> rejected with frame_changed even though f1e2 exists in new tree.
+  const second = await observePage(page);
+  navOnNextSnapshot = 'child';
+  await expect(
+    observePage(page, undefined, { within: { ref: 'f1e2', generation: second.generation }, continuity: 'document' }),
+  ).rejects.toMatchObject({ reason: 'stale_ref', cause: 'frame_changed' });
+
+  // Aborting signal during retry backoff stops immediately before running a second secret scan.
+  const secretSpy = vi.mocked(readPageSecretValues);
+  secretSpy.mockClear();
+  const controller = new AbortController();
+  secretSpy.mockImplementationOnce(async () => {
+    setTimeout(() => controller.abort(), 15);
+    throw new ControlFactsUnavailableError();
+  });
+  await expect(
+    snapshotBrowserStructure(page, { signal: controller.signal, remaining: () => 500 }),
+  ).rejects.toBeInstanceOf(ControlFactsUnavailableError);
+  expect(secretSpy).toHaveBeenCalledTimes(1);
 });
 
 it('supports document-scoped continuity for browser within/pins while rejecting navigated child iframes and invalidated refs', async () => {

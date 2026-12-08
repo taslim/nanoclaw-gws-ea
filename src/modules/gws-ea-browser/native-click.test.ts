@@ -179,10 +179,9 @@ describe('nativeClick', () => {
     expect(brokenProbeClick.mock.calls[0]?.[0]?.position).toBeUndefined();
   });
 
-  it('redirects a covered or hidden checkbox/radio to its isolated-world-verified ordinary label and disposes the label handle', async () => {
+  it('redirects a covered or hidden checkbox/radio through the dispatch-guarded verified label click', async () => {
     const inputClick = vi.fn(async () => undefined);
     const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => undefined);
-    const labelDispose = vi.fn(async () => undefined);
     const inputEl = fakeElement({
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => ({ kind: 'covered' }),
@@ -192,15 +191,13 @@ describe('nativeClick', () => {
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => ({ kind: 'center' }),
       click: labelClick,
-      dispose: labelDispose,
     } as unknown as ElementHandle;
     const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
-      handle: labelEl,
-      position: { x: 12, y: 12 },
-    });
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
+      run({ handle: labelEl, position: { x: 12, y: 12 } }),
+    );
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Window seat',
       visibleLabel: 'Window seat',
       role: '',
@@ -214,7 +211,6 @@ describe('nativeClick', () => {
     expect(inputClick).not.toHaveBeenCalled();
     expect(labelClick).toHaveBeenCalledTimes(1);
     expect(labelClick.mock.calls[0]?.[0]?.position).toEqual({ x: 12, y: 12 });
-    expect(labelDispose).toHaveBeenCalledTimes(1);
   });
 
   it('caps label-redirect timeout and retries scroll alignments before giving up on a covered input', async () => {
@@ -223,7 +219,6 @@ describe('nativeClick', () => {
     const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
       throw new errors.TimeoutError('Label temporarily covered');
     });
-    const labelDispose = vi.fn(async () => undefined);
     const inputEl = fakeElement({
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => {
@@ -234,15 +229,13 @@ describe('nativeClick', () => {
     });
     const labelEl = {
       click: labelClick,
-      dispose: labelDispose,
     } as unknown as ElementHandle;
     const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
-      handle: labelEl,
-      position: { x: 10, y: 10 },
-    });
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
+      run({ handle: labelEl, position: { x: 10, y: 10 } }),
+    );
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Window seat',
       visibleLabel: 'Window seat',
       role: '',
@@ -256,15 +249,13 @@ describe('nativeClick', () => {
     expect(labelClick).toHaveBeenCalledTimes(1);
     expect(labelClick.mock.calls[0]?.[0]?.timeout).toBeLessThanOrEqual(1_000);
     expect(inputClick).toHaveBeenCalledTimes(1);
-    expect(labelDispose).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses label redirect when the verified label classifies as non-ordinary (such as consent_control)', async () => {
+  it('refuses label redirect when the verified label or input classifies as non-ordinary (such as consent_control)', async () => {
     const inputClick = vi.fn(async () => {
       throw new errors.TimeoutError('Element is covered');
     });
     const labelClick = vi.fn(async () => undefined);
-    const labelDispose = vi.fn(async () => undefined);
     const inputEl = fakeElement({
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => ({ kind: 'covered' }),
@@ -274,15 +265,13 @@ describe('nativeClick', () => {
       scrollIntoViewIfNeeded: async () => undefined,
       evaluate: async () => ({ kind: 'center' }),
       click: labelClick,
-      dispose: labelDispose,
     } as unknown as ElementHandle;
     const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
-      handle: labelEl,
-      position: { x: 12, y: 12 },
-    });
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async (_page, _el, run) =>
+      run({ handle: labelEl, position: { x: 12, y: 12 } }),
+    );
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
       name: 'Send me offers',
       visibleLabel: 'Send me offers',
       role: '',
@@ -297,7 +286,50 @@ describe('nativeClick', () => {
       errors.TimeoutError,
     );
     expect(labelClick).not.toHaveBeenCalled();
-    expect(labelDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds post-timeout diagnostic probes and rechecks cancellation before the final fallback click', async () => {
+    // A hung renderer probe after click timeout falls back to hintCause within the remaining budget.
+    let evalCalls = 0;
+    const hungAfterClick = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        evalCalls += 1;
+        if (evalCalls === 1) return { kind: 'disabled' };
+        return new Promise<never>(() => undefined);
+      },
+      click: async () => {
+        throw new errors.TimeoutError('Element is disabled');
+      },
+    });
+    const start = Date.now();
+    await expect(nativeClick(hungAfterClick, { timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_disabled',
+    });
+    expect(Date.now() - start).toBeLessThan(500);
+
+    // Cancellation occurring while label lookup runs aborts before any final fallback click.
+    const controller = new AbortController();
+    const fallbackClick = vi.fn(async () => undefined);
+    const hiddenInput = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => ({ kind: 'not_visible', mayHaveLabel: true }),
+      click: fallbackClick,
+    });
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      controller.abort();
+      return false;
+    });
+    await expect(
+      nativeClick(hiddenInput, {
+        page: {} as unknown as Page,
+        timeout: 40,
+        noWaitAfter: true,
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow('Click aborted');
+    expect(fallbackClick).not.toHaveBeenCalled();
   });
 
   it('throws typed NativeClickActionabilityError causes from structured probe states without parsing Playwright error strings', async () => {

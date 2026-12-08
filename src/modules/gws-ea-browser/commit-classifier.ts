@@ -14,7 +14,12 @@ import {
   withApprovedPress,
   type ApprovedPress,
 } from './activation.js';
-import { paymentProcessorHost, readPageControlFacts, type ControlFacts } from './control-facts.js';
+import {
+  paymentProcessorHost,
+  readPageControlFacts,
+  withSuppressedFormSubmit,
+  type ControlFacts,
+} from './control-facts.js';
 import {
   classifyControlFactsDetailed,
   classifyNavigationUrl,
@@ -28,7 +33,7 @@ import {
   type ReviewedMerchantFlow,
 } from './control-policy.js';
 import type { BrowserStopCause } from './operational-codes.js';
-import type { ConsentScope } from './consent.js';
+import { formHasPendingConsent, type ConsentScope } from './consent.js';
 import {
   closeFreeDialog,
   currentFreeDialog,
@@ -195,16 +200,47 @@ export async function activateControl(
     intent.kind === 'form_submit' ||
     ((facts.inForm === true || facts.formAction !== undefined) &&
       (intent.kind === 'select' || facts.toggles !== undefined));
+  let preventChangeSubmission = false;
   if (maySubmitOnChange) {
     // A script-driven group submits without a form, so a held value refuses every press, not only its own form's.
     if (await pageFieldHoldsHostSecret(page)) {
       recordRefusal('action', undefined, 'secret_field');
       throw new BrowserActivationError('secret_field', undefined, true);
     }
-    if (pressed) await consentBeforeSubmission(page, element, intent);
+    if (pressed) {
+      await consentBeforeSubmission(page, element, intent);
+    } else if (facts.inForm === true || facts.formAction !== undefined) {
+      preventChangeSubmission = await formHasPendingConsent(page, element, {
+        scope: intent.scope,
+        ignoreTargetChoice: facts.toggles?.cookiePreference === true && facts.toggles.checked === true,
+      });
+    }
   }
   const guard = await ensureBrowserNavigationGuard(page);
-  await guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, operation);
+  const budget = intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS;
+  if (preventChangeSubmission) {
+    await guard.actionsSettled();
+    const ownerFrame = typeof element.ownerFrame === 'function' ? await element.ownerFrame().catch(() => null) : null;
+    const ownerUrl = ownerFrame?.url();
+    const ownerOrigin = ownerUrl && URL.canParse(ownerUrl) ? new URL(ownerUrl).origin : undefined;
+    await guard.runWithPolicy(
+      {
+        classify(url, document) {
+          if (document?.topLevel !== false || document?.method?.toUpperCase() !== 'GET') return 'consent_control';
+          return ownerOrigin !== undefined && url.origin === ownerOrigin ? 'consent_control' : 'ordinary';
+        },
+      },
+      async () => {
+        await guard.duringAction(budget, () => withSuppressedFormSubmit(page, element, operation), {
+          blockNonGetScripts: true,
+        });
+        // Keep the policy and non-GET script block bound solely to this change window without leaking to the next action.
+        await guard.actionsSettled();
+      },
+    );
+  } else {
+    await guard.duringAction(budget, operation);
+  }
   return { ordinaryPress: pressed };
 }
 
@@ -257,7 +293,11 @@ export interface BrowserNavigationGuard {
   duringAction<T>(
     budgetMs: number,
     action: () => Promise<T>,
-    options?: { readonly waitForRequests?: boolean; readonly purchaseAdmission?: ApprovedPress },
+    options?: {
+      readonly waitForRequests?: boolean;
+      readonly purchaseAdmission?: ApprovedPress;
+      readonly blockNonGetScripts?: boolean;
+    },
   ): Promise<T>;
   /** Resolves once every ordinary action's script-request window on the page has closed. */
   actionsSettled(): Promise<void>;
@@ -574,6 +614,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   // pauses. Credential holds instead use the browser-level gate, which covers a new target's first request.
   const scriptSessions = new Set<CDPSession>();
   let actions = 0;
+  let blockedNonGetScriptActions = 0;
   // The checkouts whose own purchase routes the open windows admit, each counted by the windows admitting it.
   const admissions = new Map<ApprovedPress, number>();
   let covering: Promise<void> | undefined;
@@ -591,14 +632,20 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const coverScripts = (): Promise<void> => {
     covering ??= coverPageTargets(page, async (session) => {
       session.on('Fetch.requestPaused', (event) => {
-        const rule = refusedScriptRule(event.request, admissions.keys());
-        if (rule)
+        const rule =
+          refusedScriptRule(event.request, admissions.keys()) ??
+          (blockedNonGetScriptActions > 0 && event.request.method.toUpperCase() !== 'GET'
+            ? 'consent_control'
+            : undefined);
+        if (rule) {
+          if (rule === 'consent_control') blocked = { reason: 'consent_control' };
           captureBrowserDiagnosticRefusal(page)(
             'action',
             { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
             rule,
             rule === 'speaks_as_principal' ? 'speaking_control' : undefined,
           );
+        }
         const answered = rule
           ? session.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
           : session.send('Fetch.continueRequest', { requestId: event.requestId });
@@ -726,10 +773,12 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       page.on('requestfinished', ended);
       page.on('framenavigated', committed);
       // A session that cannot take the setting is closing with its target.
+      if (options?.blockNonGetScripts) blockedNonGetScriptActions++;
       if (actions++ === 0)
         await Promise.all([...scriptSessions].map((session) => pauseScripts(session).catch(() => undefined)));
       const close = async (): Promise<void> => {
         unadmit();
+        if (options?.blockNonGetScripts) blockedNonGetScriptActions--;
         page.off('request', started);
         page.off('requestfailed', ended);
         page.off('requestfinished', ended);

@@ -146,7 +146,9 @@ export function classifyControlFactsDetailed(
     security.test(evidence) ||
     unrelatedSecurity.test(evidence) ||
     routes.includes('account_security') ||
-    (pressed && facts.accountPage === true && region?.accountFields === true)
+    ((pressed || kind === 'submit' || kind === 'form_submit') &&
+      facts.accountPage === true &&
+      region?.accountFields === true)
   )
     return { classification: 'account_security' };
   if ((pressed || kind === 'submit' || kind === 'form_submit') && facts.chatFrame === true)
@@ -158,7 +160,7 @@ export function classifyControlFactsDetailed(
     routes.includes('speaks_as_principal')
   )
     return { classification: 'speaks_as_principal', cause: 'speaking_control' };
-  if (pressed && region?.freeText === true && !region.commits)
+  if ((pressed || kind === 'submit' || kind === 'form_submit') && region?.freeText === true && !region.commits)
     return { classification: 'speaks_as_principal', cause: 'free_text_region' };
   const inTransaction = region?.transaction === true || (region?.modalOrder === true && facts.transaction);
   if (facts.toggles && consentClassChoice(facts.toggles, { inTransaction }))

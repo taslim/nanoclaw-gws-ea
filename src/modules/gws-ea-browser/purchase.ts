@@ -781,7 +781,10 @@ export async function executeAuthorizedPurchase(
           : undefined;
         // The consent check immediately before the press, inside the facts `begin()` checks.
         const consent = await checkoutConsent(context, page, element);
-        if (consent.status !== 'ready') throw new BrowserActivationError('not_actionable');
+        if (consent.status !== 'ready') {
+          await store.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
+          throw new BrowserActivationError('not_actionable');
+        }
         const immediate = await readMerchantPurchase(page, element);
         if (immediate.status !== 'ready') throw new PurchaseAuthorityError('changed');
         await store.begin(context, authority.id, withConsent(immediate.facts, consent), commitClaim);

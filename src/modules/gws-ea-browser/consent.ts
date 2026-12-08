@@ -323,6 +323,31 @@ function classifyLabel(words: string, place: ConsentPlace | undefined, allowBare
   return 'agreement';
 }
 
+const ZERO_AMOUNT =
+  /^(?:[$€£¥₹₩]\s?0(?:[.,]0+)?|0(?:[.,]0+)?\s?(?:[€£¥]|usd|eur|gbp|cad|aud|nzd|jpy|chf|inr|mxn|sgd|hkd))$/iu;
+const LEADING_DECLINE_PREFIX = /^(?:no(?:\s+thanks?|\s+thank\s+you)?|nope)[\s,;:—–-]*/iu;
+const LEADING_CLAUSE_NEGATION =
+  /^(?:(?:i\s+)?(?:do\s+not|does\s+not|did\s+not|don't|won't|would\s+not|rather\s+not|prefer\s+not)|continue\s+without|without|not|never|skip|decline|refuse|no)\b/iu;
+const PAID_ALTERNATIVE_CLAUSE =
+  /\b(?:add(?:ing)?|includ(?:e|ing)|upgrad(?:e|ing)|donat(?:e|ing)|tip(?:ping)?|buy(?:ing)?|choos(?:e|ing)|select(?:ing)?|pick(?:ing)?|switch(?:ing)?\s+to|pay(?:ing)?|wrap(?:ping)?|instead|just|only)\b|\bfor\s+(?:[$€£¥₹₩]\s?\d|\d)/iu;
+
+function hasNonZeroAmount(text: string): boolean {
+  const matches = text.match(new RegExp(CONSENT_VOCABULARY.amount.source, 'giu')) ?? [];
+  return matches.some((match) => !ZERO_AMOUNT.test(match.trim()));
+}
+
+function hasPaidAlternative(words: string): boolean {
+  if (!hasNonZeroAmount(words)) return false;
+  const remainder = words.replace(LEADING_DECLINE_PREFIX, '').trim();
+  for (const clause of remainder.split(/[.;—–-]+|,\s+/u)) {
+    const trimmed = clause.trim();
+    if (!trimmed || !hasNonZeroAmount(trimmed)) continue;
+    if (LEADING_CLAUSE_NEGATION.test(trimmed)) continue;
+    if (CONSENT_VOCABULARY.addOn.test(trimmed) || PAID_ALTERNATIVE_CLAUSE.test(trimmed)) return true;
+  }
+  return false;
+}
+
 function isCleanOptionDecline(
   words: string,
   place: ConsentPlace | undefined,
@@ -336,6 +361,7 @@ function isCleanOptionDecline(
   if (vocabulary.waiver.test(words)) return false;
   if (hasAttestation(words, false)) return false;
   if (vocabulary.acknowledges.test(words) && vocabulary.fee.test(words)) return false;
+  if (hasPaidAlternative(words)) return false;
   if (siteTerms.test(words) || hasExternalLink(place)) return false;
   return true;
 }
@@ -376,10 +402,12 @@ function analyzeGroup(
   place?: ConsentPlace,
   optionPlaces?: readonly ConsentPlace[],
   declineOptionPlaces?: readonly ConsentPlace[],
+  selectableOptionCount?: number,
 ): GroupAnalysis {
   const questionWords = readable(question);
   const asked = classifyLabel(questionWords, place, false);
-  const allowBareAge = controlKind === 'select' && options.length >= 2 && asked === 'functional';
+  const selectableCount = selectableOptionCount ?? options.length;
+  const allowBareAge = controlKind === 'select' && selectableCount >= 2 && asked === 'functional';
   const normalizedOptions = options.map((option) => readable(option));
   const preclassified: Array<ConsentLabelKind | undefined> = normalizedOptions.map((words, index) => {
     if (CONSENT_VOCABULARY.declines.test(words)) return undefined;
@@ -420,8 +448,9 @@ function classifyGroup(
   options: readonly string[],
   controlKind: 'radio' | 'select' = 'radio',
   place?: ConsentPlace,
+  selectableOptionCount?: number,
 ): ConsentLabelKind {
-  return analyzeGroup(question, options, controlKind, place).kind;
+  return analyzeGroup(question, options, controlKind, place, undefined, undefined, selectableOptionCount).kind;
 }
 
 /** Whether a click on this choice is the consent engine's to make: any choice but a functional one. */
@@ -442,7 +471,9 @@ export function consentClassChoice(choice: ToggledChoice, options?: { readonly i
         'functional'
       );
     case 'select':
-      return classifyGroup(choice.label, choice.options ?? [], 'select', place) !== 'functional';
+      return (
+        classifyGroup(choice.label, choice.options ?? [], 'select', place, choice.selectableOptions) !== 'functional'
+      );
   }
 }
 
@@ -451,6 +482,8 @@ export function consentClassChoice(choice: ToggledChoice, options?: { readonly i
 export interface ConsentOption {
   readonly label: string;
   readonly selected: boolean;
+  readonly disabled?: boolean;
+  readonly placeholder?: boolean;
 }
 /** One choice in the form, as the isolated world reads it. */
 export interface ConsentChoice {
@@ -631,6 +664,10 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
         ? group.map((option) => ({ site, links: option.ownLinks ?? option.links, ...txFlag }))
         : optionPlaces;
     const groupPlace: ConsentPlace = { site, links: group.flatMap((option) => option.links), ...txFlag };
+    const selectableOptionCount =
+      choice.kind === 'select'
+        ? options.filter((option) => option.disabled !== true && option.placeholder !== true).length
+        : undefined;
     const analysis = analyzeGroup(
       question,
       options.map((option) => option.label),
@@ -638,12 +675,28 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
       groupPlace,
       optionPlaces,
       declineOptionPlaces,
+      selectableOptionCount,
     );
     const { kind } = analysis;
     if (kind === 'functional') continue;
     const affirming = single(options, affirms);
     const declining = single(options, (_option, index) => analysis.cleanDeclines[index]);
-    const wording = normalizeConsentWording(question) || normalizeConsentWording(options[affirming ?? 0]?.label ?? '');
+    const questionWording = normalizeConsentWording(question);
+    const isBindingOptionKind = (optionKind: ConsentLabelKind): boolean =>
+      optionKind === 'agreement' || optionKind === 'bundled' || optionKind === 'double_negative';
+    const combineWording = (base: string, extra: string): string =>
+      base && extra && extra !== base ? `${base}: ${extra}` : extra || base;
+    const affirmingOptionKind = affirming !== undefined ? analysis.optionKinds[affirming] : undefined;
+    const bindingOptionWordings = options
+      .filter((_option, index) => isBindingOptionKind(analysis.optionKinds[index]))
+      .map((option) => normalizeConsentWording(option.label))
+      .filter(Boolean);
+    const bindingContext =
+      affirming !== undefined && affirmingOptionKind !== undefined && isBindingOptionKind(affirmingOptionKind)
+        ? normalizeConsentWording(options[affirming].label)
+        : bindingOptionWordings.join(' / ');
+    const baseWording = questionWording || normalizeConsentWording(options[affirming ?? 0]?.label ?? '');
+    const wording = bindingContext ? combineWording(questionWording, bindingContext) : baseWording;
     const selected = options.findIndex((option) => option.selected);
     const required = group.some((option) => option.required);
     const granted = context.granted.has(wording);
@@ -653,7 +706,7 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
     } else if (kind === 'marketing' || kind === 'opt_out' || kind === 'add_on' || analysis.optionalBundled) {
       const affirmWording =
         analysis.optionalBundled && affirming !== undefined
-          ? normalizeConsentWording(options[affirming].label) || wording
+          ? combineWording(questionWording, normalizeConsentWording(options[affirming].label))
           : wording;
       const affirmGranted = analysis.optionalBundled ? context.granted.has(affirmWording) : granted;
       if (kind !== 'add_on' && !analysis.hasAddOn && affirmGranted && affirming !== undefined) {
@@ -673,7 +726,7 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
         }
       }
     } else {
-      if (!granted || affirming === undefined) {
+      if (!granted || affirming === undefined || affirmingOptionKind === 'add_on') {
         ask({ id: choice.id, wording, kind });
         continue;
       }
@@ -747,8 +800,7 @@ const librarySource = String.raw`(sources) => {
     HTMLOutputElement, HTMLObjectElement];
   const formOf = (node) => {
     const type = associated.find((candidate) => node instanceof candidate);
-    const native = type ? getter(type, 'form').call(node) : null;
-    if (native) return native;
+    if (type) return getter(type, 'form').call(node);
     for (let current = node; current; current = choiceParent(current)) if (current instanceof HTMLFormElement) return current;
     return null;
   };
@@ -839,9 +891,12 @@ const librarySource = String.raw`(sources) => {
       const group = choiceMembers(choice);
       return choice instanceof HTMLInputElement && choice.name ? 'name:' + choice.name : 'group:' + choices.indexOf(group[0]);
     };
+    const targetChoice = toggledBy(control.nodes[0]);
+    const targetChoiceId = targetChoice ? choices.indexOf(targetChoice) : -1;
     return {
       origin: location.origin,
       inTransaction,
+      targetChoiceId,
       form: form ? { action: getter(HTMLFormElement, 'action').call(form), method: getter(HTMLFormElement, 'method').call(form) } : null,
       fields: (form ? formElements(form) : members.filter(isField)).map((field) => ({ name: field.name || '', type: field.type || '' })),
       choices: choices.map((choice, id) => {
@@ -854,7 +909,10 @@ const librarySource = String.raw`(sources) => {
           links: choiceLinks(choice),
           ...(kind === 'radio' ? { ownLinks: choiceOwnLinks(choice), group: choiceGroup(choice), name: groupName(choice) } : {}),
           ...(kind === 'select' ? { options: Array.from(choice.options, (option) => ({
-            label: choiceSquash(option.label || option.text), selected: option.selected })) } : {}),
+            label: choiceSquash(option.label || option.text),
+            selected: option.selected,
+            disabled: option.matches(':disabled'),
+            placeholder: option.value.trim() === '' })) } : {}),
           checked: choice instanceof HTMLInputElement ? choice.checked : kind !== 'select' && choice.getAttribute('aria-checked') === 'true',
           required: group.some((member) => member.required === true || member.getAttribute('aria-required') === 'true'),
           disabled: choice.matches(':disabled') || choice.getAttribute('aria-disabled') === 'true',
@@ -1004,6 +1062,7 @@ interface ChoiceHint {
 interface ConsentRead {
   readonly origin: string;
   readonly inTransaction: boolean;
+  readonly targetChoiceId: number;
   readonly form: { readonly action: string; readonly method: string } | null;
   readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
   readonly choices: ReadonlyArray<ConsentChoice & { readonly hint: ChoiceHint }>;
@@ -1071,7 +1130,12 @@ function parseRead(value: unknown): ConsentRead | undefined {
           const optionLabel = text(option?.label);
           return optionLabel === undefined || typeof option?.selected !== 'boolean'
             ? undefined
-            : { label: optionLabel, selected: option.selected };
+            : {
+                label: optionLabel,
+                selected: option.selected,
+                ...(typeof option.disabled === 'boolean' ? { disabled: option.disabled } : {}),
+                ...(typeof option.placeholder === 'boolean' ? { placeholder: option.placeholder } : {}),
+              };
         })
       : undefined;
     if (options?.some((option) => option === undefined)) return undefined;
@@ -1095,6 +1159,7 @@ function parseRead(value: unknown): ConsentRead | undefined {
   return {
     origin,
     inTransaction: read.inTransaction === true,
+    targetChoiceId: integer(read.targetChoiceId) ?? -1,
     form: form === null || action === undefined || method === undefined ? null : { action, method },
     fields: fields.filter((field) => field !== undefined),
     choices: choices.filter((choice) => choice !== undefined),
@@ -1352,6 +1417,41 @@ function fingerprint(read: ConsentRead): string {
     fields: read.fields.map((field) => `${field.type}:${field.name}`).sort(),
   };
   return createHash('sha256').update(JSON.stringify(shape)).digest('hex');
+}
+
+/**
+ * Read-only check of whether `control`'s form holds any unapproved or unset consent choice (zero clicks, zero DB
+ * writes). Used to guard non-pressed in-form select/toggle/picker changes against change-triggered submissions.
+ */
+export async function formHasPendingConsent(
+  page: Page,
+  control: ElementHandle,
+  options: { readonly scope?: ConsentScope; readonly ignoreTargetChoice?: boolean } = {},
+): Promise<boolean> {
+  const site = siteOf(page);
+  const round = await readRound(page, control);
+  try {
+    const choices =
+      options.ignoreTargetChoice && round.read.targetChoiceId >= 0
+        ? round.read.choices.filter((choice) => choice.id !== round.read.targetChoiceId)
+        : round.read.choices;
+    let granted: Set<string>;
+    try {
+      granted = await liveConsentGrants(options.scope?.db ?? getDb(), site, round.read.origin);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- absent DB fails closed to empty grants
+    } catch {
+      granted = new Set();
+    }
+    const decision = decideConsent(choices, {
+      granted,
+      purchase: false,
+      inTransaction: round.read.inTransaction,
+      site,
+    });
+    return decision.status !== 'ready' || decision.set.length > 0;
+  } finally {
+    await round.close();
+  }
 }
 
 /**

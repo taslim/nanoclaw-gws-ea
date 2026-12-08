@@ -1621,6 +1621,7 @@ export const ARCHETYPE_PAGES = {
   waiverDecline: 'https://shop.example/archetypes/waiver-decline',
   feeDecline: 'https://shop.example/archetypes/fee-decline',
   flightSearch: 'https://shop.example/archetypes/flight-search',
+  changeSubmitWaiver: 'https://shop.example/archetypes/change-submit-waiver',
   checkoutAddOns: 'https://shop.example/archetypes/checkout-addons',
   shadowCookieBanner: 'https://shop.example/archetypes/shadow-cookie-banner',
   failingCookieBanner: 'https://shop.example/archetypes/failing-cookie-banner',
@@ -1773,6 +1774,17 @@ export function archetypePages(): Record<string, OpenWebRoute> {
 <button type="button" id="salon" onclick="this.dataset.selected='1'">Relaxer with Affirm · ₦40000</button>
 <button type="submit">Search flights</button></form>`,
     ),
+    [ARCHETYPE_PAGES.changeSubmitWaiver]: htmlPage(
+      'Change Submit Waiver',
+      `<h1>Ticket Booking</h1><form id="waiver-form" method="post" action="/archetypes/ticket-optout/submit">
+<label>Showtime <select id="showtime-select" name="showtime"><option value="3pm">3:00 PM</option><option value="7pm">7:00 PM</option></select></label>
+<label>Passenger count <select id="count-select" name="count"><option value="1">1</option><option value="2">2</option></select></label>
+<label><input type="checkbox" id="checked-waiver" name="waiver" checked> I accept full liability for all damages</label>
+<button type="submit">Continue</button></form>`,
+      `document.getElementById('count-select').addEventListener('change', () => {
+  void fetch('/archetypes/ticket-optout/submit', { method: 'POST', body: 'waiver=on&count=2' });
+});`,
+    ),
     [ARCHETYPE_PAGES.checkoutAddOns]: htmlPage(
       'Checkout Add-ons',
       `<h1>Checkout</h1><form method="post" action="/archetypes/ticket-checkout/pay">
@@ -1827,6 +1839,9 @@ shadow.getElementById('reject').addEventListener('click', () => { host.dataset.r
       `<h1>Passenger 1</h1>
 <form id="guest-form" method="post" action="/archetypes/ticket-optout/submit">
 <div id="shadow-fields"></div>
+<input type="hidden" id="mirror-fn" name="first_name">
+<input type="hidden" id="mirror-ln" name="last_name">
+<input type="hidden" id="mirror-dob" name="dob">
 <label>Gender <input id="gender-combo" name="gender" role="combobox" aria-expanded="true" autocomplete="off"></label>
 <button type="submit" id="guest-continue">Continue</button>
 </form>
@@ -1839,6 +1854,11 @@ shadow.getElementById('reject').addEventListener('click', () => { host.dataset.r
       `const host = document.getElementById('shadow-fields');
 const sr = host.attachShadow({ mode: 'open' });
 sr.innerHTML = '<label>First name <input id="fn" name="first_name" autocomplete="given-name"></label><label>Last name <input id="ln" name="last_name" autocomplete="family-name"></label><label>Date of birth <input id="dob" name="dob" autocomplete="bday"></label>';
+document.getElementById('guest-form').addEventListener('submit', () => {
+  document.getElementById('mirror-fn').value = sr.getElementById('fn').value;
+  document.getElementById('mirror-ln').value = sr.getElementById('ln').value;
+  document.getElementById('mirror-dob').value = sr.getElementById('dob').value;
+});
 document.getElementById('gender-combo').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.target.value = 'Male'; e.target.setAttribute('aria-expanded', 'false'); }
 });`,
@@ -1889,6 +1909,7 @@ document.getElementById('gender-combo').addEventListener('keydown', (e) => {
 <div id="shadow-form-host"></div>
 <form id="commit-combo-form" method="post" action="/archetypes/ticket-checkout/pay">
 <p>Order total $99.00 · Visa ending in 4242</p>
+<div id="shadow-cal-host"></div>
 <button type="submit" id="hostile-submit-combo" role="combobox" aria-expanded="true">Place order</button>
 </form>
 <section role="region" aria-label="Formless guest">
@@ -1907,7 +1928,10 @@ sh.innerHTML = '<form id="sh-form" method="post" action="/archetypes/ticket-opto
 sh.getElementById('sh-form').addEventListener('submit', () => { window.shadowSubmitted = true; });
 sh.getElementById('sh-combo').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.target.value = 'ShadowChoice'; }
-});`,
+});
+const calHost = document.getElementById('shadow-cal-host').attachShadow({ mode: 'open' });
+calHost.innerHTML = '<button id="shadow-cal-btn">Open calendar</button>';
+calHost.getElementById('shadow-cal-btn').addEventListener('click', () => { window.calendarOpened = true; });`,
     ),
     [ARCHETYPE_PAGES.labelDescendantTrap]: htmlPage(
       'Label Descendant Trap',
@@ -1919,7 +1943,19 @@ sh.getElementById('sh-combo').addEventListener('keydown', (e) => {
 <div style="position:relative;display:inline-block;margin:12px">
 <input type="radio" id="r-onclick" name="t2" value="1" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
 <label for="r-onclick" onclick="window.labelOnclickFired=true" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Onclick label</label>
+</div>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="r-swap-md" name="t3" value="1" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<label id="lbl-swap-md" for="r-swap-md" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Swap on mousedown</label>
+<input type="checkbox" id="waiver-md">
+</div>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="r-swap-ck" name="t4" value="1" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<label id="lbl-swap-ck" for="r-swap-ck" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Swap on click</label>
+<input type="checkbox" id="waiver-ck">
 </div>`,
+      `document.getElementById('lbl-swap-md').addEventListener('mousedown', (e) => { e.currentTarget.setAttribute('for', 'waiver-md'); });
+document.getElementById('lbl-swap-ck').addEventListener('click', (e) => { e.currentTarget.setAttribute('for', 'waiver-ck'); });`,
     ),
     [ARCHETYPE_PAGES.commentCombobox]: htmlPage(
       'Comment Form',
@@ -1928,7 +1964,10 @@ sh.getElementById('sh-combo').addEventListener('keydown', (e) => {
 <label>Topic <input id="topic-combo" name="topic" role="combobox" aria-expanded="true" autocomplete="off"></label>
 <button type="submit">Submit comment</button></form>`,
       `document.getElementById('topic-combo').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter') { e.target.value = 'Venue'; }
+  if (e.key === 'Enter') {
+    e.target.value = 'Venue';
+    void fetch('/archetypes/ticket-optout/submit', { method: 'POST', body: 'comment=Great+concert' });
+  }
 });`,
     ),
     [ARCHETYPE_PAGES.chatComboFrame]: htmlPage(
@@ -1990,10 +2029,6 @@ Object.defineProperty(HTMLInputElement.prototype, 'labels', { configurable: true
 <button type="button" id="hide-panel" onclick="document.getElementById('panel').remove()">Hide panel</button>
 <form method="post" action="/archetypes/ticket-checkout/pay"><p>Visa ending in 4242</p><p>Order total $42.00</p><button type="submit">Place order</button></form>
 </div>`,
-      `setTimeout(() => {
-  const ad = document.getElementById('ad-frame');
-  if (ad) ad.src = '${ARCHETYPE_PAGES.adFrame}?n=2';
-}, 30);`,
     ),
   };
 }
