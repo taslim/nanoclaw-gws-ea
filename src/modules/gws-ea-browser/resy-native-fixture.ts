@@ -172,9 +172,10 @@ export async function resyFixture(
     args: ['--ignore-certificate-errors'],
   });
   const openPage = async (): Promise<Page> => {
-    const context = await browser.newContext();
-    await prepareAuthenticationIsolation(context, true);
-    return context.newPage();
+    const nextPage = await browser.newPage();
+    // Classification reads each control in an isolated world, through the handoff a job context registers.
+    await prepareAuthenticationIsolation(nextPage.context(), true);
+    return nextPage;
   };
   const page = await openPage();
   return {
