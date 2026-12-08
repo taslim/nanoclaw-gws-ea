@@ -75,9 +75,7 @@ interface RefScope {
 export type BrowserRefContinuity = 'strict' | 'document';
 interface PageObservationState {
   generation: number;
-  /** Earliest generation whose unchanged same-document refs remain valid under document continuity. */
   minValidGeneration: number;
-  /** Per-frame validity floor bumped whenever that frame's navigation count advances, preventing f<N>e<M> aliasing. */
   readonly frameMinValidGeneration: WeakMap<Frame, { navCount: number; minGen: number }>;
   /** The agent's last whole-page snapshot and its address, which a delta is measured from. */
   url: string;
@@ -362,15 +360,25 @@ async function frameCurrent(
   return true;
 }
 
+async function mainScopeStalenessCause(
+  page: Page,
+  state: PageObservationState,
+): Promise<'document_changed' | 'generation_mismatch' | undefined> {
+  if (!state.structure || !state.scope) return state.generation > 0 ? 'document_changed' : 'generation_mismatch';
+  if (!(await mainDocumentCurrent(page, state.scope))) return 'document_changed';
+  return undefined;
+}
+
 async function refStalenessCause(
   page: Page,
   refs: readonly BrowserRef[],
   continuity: BrowserRefContinuity = 'strict',
 ): Promise<BrowserStopCause | undefined> {
   const state = stateFor(page);
+  const scopeCause = await mainScopeStalenessCause(page, state);
+  if (scopeCause) return scopeCause;
   const { structure, scope, generation, minValidGeneration } = state;
-  if (!structure || !scope) return generation > 0 ? 'document_changed' : 'generation_mismatch';
-  if (!(await mainDocumentCurrent(page, scope))) return 'document_changed';
+  if (!structure || !scope) return 'document_changed';
   for (const ref of refs) {
     if (!BROWSER_REF_PATTERN.test(ref.ref)) return 'ref_not_found';
     if (continuity === 'strict') {
@@ -595,10 +603,10 @@ export async function browserRefForElement(
   target?: { role?: string; name?: string },
 ): Promise<BrowserRef> {
   const state = stateFor(page);
+  const scopeCause = await mainScopeStalenessCause(page, state);
+  if (scopeCause) throw new BrowserRefError('stale_ref', scopeCause);
   const { structure, scope, generation } = state;
-  if (!structure || !scope)
-    throw new BrowserRefError('stale_ref', generation > 0 ? 'document_changed' : 'generation_mismatch');
-  if (!(await mainDocumentCurrent(page, scope))) throw new BrowserRefError('stale_ref', 'document_changed');
+  if (!structure || !scope) throw new BrowserRefError('stale_ref', 'document_changed');
   const refs = (tree: unknown): string[] => {
     if (Array.isArray(tree)) return tree.flatMap(refs);
     if (!isRecord(tree)) return [];
@@ -641,6 +649,15 @@ export function invalidateBrowserRefs(page: Page): void {
 const SNAPSHOT_MAX_ATTEMPTS = 3;
 const SNAPSHOT_RETRY_DELAYS_MS = [75, 150] as const;
 
+function nextSnapshotRetryDelay(
+  attempt: number,
+  options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
+): number | undefined {
+  if (attempt + 1 >= SNAPSHOT_MAX_ATTEMPTS || options?.signal?.aborted) return undefined;
+  const delay = SNAPSHOT_RETRY_DELAYS_MS[attempt];
+  return (options?.remaining?.() ?? 1_000) > delay ? delay : undefined;
+}
+
 /** Structured host checkpoints replace native refs just like agent observations do. */
 export async function snapshotBrowserStructure(
   page: Page,
@@ -653,13 +670,10 @@ export async function snapshotBrowserStructure(
     try {
       await collectSecretFields(page);
     } catch (error) {
-      if (
-        error instanceof ControlFactsUnavailableError &&
-        attempt + 1 < SNAPSHOT_MAX_ATTEMPTS &&
-        !options?.signal?.aborted &&
-        (options?.remaining?.() ?? 1_000) > SNAPSHOT_RETRY_DELAYS_MS[attempt]
-      ) {
-        await sleep(SNAPSHOT_RETRY_DELAYS_MS[attempt]);
+      const delay =
+        error instanceof ControlFactsUnavailableError ? nextSnapshotRetryDelay(attempt, options) : undefined;
+      if (delay !== undefined) {
+        await sleep(delay);
         continue;
       }
       throw error;
@@ -671,14 +685,10 @@ export async function snapshotBrowserStructure(
     };
     const tree: unknown = await page.locator('body').ariaSnapshotJSON({ mode: 'ai' });
     // Any frame's navigation during the read may have brought a document the secret-field scan never saw.
-    // Retry boundedly with a fresh secret scan without committing state.generation until identity matches.
     if (document !== browserDocumentIdentity(page)) {
-      if (
-        attempt + 1 < SNAPSHOT_MAX_ATTEMPTS &&
-        !options?.signal?.aborted &&
-        (options?.remaining?.() ?? 1_000) > SNAPSHOT_RETRY_DELAYS_MS[attempt]
-      ) {
-        await sleep(SNAPSHOT_RETRY_DELAYS_MS[attempt]);
+      const delay = nextSnapshotRetryDelay(attempt, options);
+      if (delay !== undefined) {
+        await sleep(delay);
         continue;
       }
       throw new BrowserRefError('stale_ref', 'observation_raced');

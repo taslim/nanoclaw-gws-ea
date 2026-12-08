@@ -20,7 +20,7 @@ import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-s
 import { BrowserActivationError } from './activation.js';
 import { activateControl, ensureBrowserNavigationGuard, type ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop } from './consent.js';
-import { frameGone, record } from './control-facts.js';
+import { frameGone, record, WALK_NODE_SOURCE } from './control-facts.js';
 import { withoutBrowserDiagnosticRefusals } from './diagnostics.js';
 import { nativeClick } from './native-click.js';
 import {
@@ -490,13 +490,6 @@ const READER: IsolatedReader = {
   source: `(${librarySource})(${JSON.stringify(librarySources)})`,
 };
 
-/** Finds the node at a path the isolated world read; the world then confirms it is the very node it chose. */
-const WALK = `(steps) => {
-  let node = document.documentElement;
-  for (const step of steps) node = node && [...(node.shadowRoot ? node.shadowRoot.children : []), ...node.children][step];
-  return node || null;
-}`;
-
 const PLATFORMS: ReadonlySet<unknown> = new Set(COOKIE_BANNER_RULES.map((rule) => rule.platform));
 const SELECTED: ReadonlySet<unknown> = new Set(['reject', 'settings', null]);
 
@@ -701,7 +694,7 @@ async function readBanners(page: Page): Promise<BannerRound> {
         const name = await selector;
         for (const frame of page.frames()) {
           if (withoutFragment(frame.url()) !== withoutFragment(banner.frame.url)) continue;
-          const found = await frame.evaluateHandle(`(${WALK})(${JSON.stringify(steps)})`);
+          const found = await frame.evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`);
           const element = found.asElement();
           if (!element) {
             await found.dispose();

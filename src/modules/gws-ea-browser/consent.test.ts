@@ -578,7 +578,7 @@ describe('the engine’s decision for a form', () => {
   });
 
   it('skips disabled essential and optional unchecked CMP toggles inside cookie-preference dialogs while keeping waivers gated', () => {
-    const essential = box('Strictly Necessary Cookies', {
+    const essential = box('Strictly Necessary Cookies — always active (our Privacy Policy)', {
       id: 0,
       checked: true,
       disabled: true,
@@ -606,7 +606,7 @@ describe('the engine’s decision for a form', () => {
       addOns: [],
     });
 
-    // A disabled third-party waiver hidden inside a modal mentioning cookies still stops with consent_required.
+    // A disabled third-party waiver or named third-party terms inside a modal mentioning cookies stays gated.
     const hiddenWaiver = box('I agree to the Third-Party Liability Waiver', {
       id: 3,
       checked: true,
@@ -616,6 +616,23 @@ describe('the engine’s decision for a form', () => {
     expect(decide([essential, hiddenWaiver])).toEqual({
       status: 'consent_required',
       items: [{ id: 3, wording: 'I agree to the Third-Party Liability Waiver', kind: 'agreement' }],
+    });
+    const namedThirdPartyTerms = box('Strictly Necessary Cookies (see Partner Corp Terms of Service)', {
+      id: 5,
+      checked: true,
+      disabled: true,
+      required: true,
+      cookiePreference: true,
+    });
+    expect(decide([namedThirdPartyTerms])).toEqual({
+      status: 'consent_required',
+      items: [
+        {
+          id: 5,
+          wording: 'Strictly Necessary Cookies (see Partner Corp Terms of Service)',
+          kind: 'bundled',
+        },
+      ],
     });
 
     // An unchecked inverted opt-out switch inside a cookie dialog still gets ticked ON to opt out.

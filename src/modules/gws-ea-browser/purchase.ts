@@ -151,11 +151,6 @@ interface CheckoutConsent {
   readonly changed: boolean;
 }
 
-/**
- * The consent engine's pass on the checkout's form: every choice the engine owns made, the agreements the principal
- * approved ticked, and what only the card can approve read for it. Inside a purchase the engine stops only when a
- * host-managed decline cannot settle on an unselected group.
- */
 async function checkoutConsent(
   context: BrowserExecutionContext,
   page: Page,
@@ -180,10 +175,6 @@ function withConsent(facts: PurchaseFacts, consent: CheckoutConsent): PurchaseFa
   };
 }
 
-/**
- * Consent pass first, re-reading any generic checkout or any reviewed checkout whose choices changed so the card's
- * facts and locked snapshot reflect the post-consent DOM state (e.g., when declining an add-on updates the total).
- */
 async function readWithConsent(
   context: BrowserExecutionContext,
   page: Page,

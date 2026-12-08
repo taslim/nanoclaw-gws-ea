@@ -244,7 +244,9 @@ describe.skipIf(!chromePath)(
         expect(userClick).toMatchObject({
           status: 'completed',
           actions: [{ index: 0, status: 'completed' }],
+          observation: { cookie_banner: { status: 'reject_failed' } },
         });
+        expect(await page.locator('#reject-nav').getAttribute('data-pressed')).toBe('yes');
         expect(await page.locator('#info').isVisible()).toBe(true);
         expect(diag.finish().events.filter((e) => e.source === 'host_refusal')).toEqual([]);
       });

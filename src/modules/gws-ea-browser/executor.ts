@@ -1,8 +1,9 @@
-import { classifyControlFacts, classifyNavigationUrl, pressesControl } from './control-policy.js';
+import { classifyControlFacts, classifyNavigationUrl, defaultStopCause, pressesControl } from './control-policy.js';
 import {
   beginBrowserDiagnosticAction,
   BROWSER_DIAGNOSTIC_RULES,
   captureBrowserDiagnosticRefusal,
+  type BrowserHostRefusal,
 } from './diagnostics.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import path from 'node:path';
@@ -404,6 +405,23 @@ function batchErrorStop(
   throw new BrowserExecutionError();
 }
 
+interface BatchStopState {
+  readonly reason: BrowserStopReason;
+  readonly cause?: BrowserStopCause;
+}
+
+function recordStopDiagnostic(
+  page: Page,
+  category: BrowserHostRefusal,
+  error: unknown,
+  guard: BrowserNavigationGuard,
+  stop: BatchStopState,
+): void {
+  if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
+    captureBrowserDiagnosticRefusal(page)(category, undefined, stop.reason, stop.cause);
+  }
+}
+
 function diagnosticAlreadyRecorded(
   error: unknown,
   guard: BrowserNavigationGuard,
@@ -455,8 +473,7 @@ async function executeBatch(
   const images: Array<{ mime_type: 'image/png'; data: string }> = [];
   // The guard starts each operation clean, before its readiness pass.
   const guard = await ensureBrowserNavigationGuard(page);
-  let reason: BrowserStopReason | undefined;
-  let cause: BrowserStopCause | undefined;
+  let stop: BatchStopState | undefined;
   /** The wordings a consent stop names, with the stop ids the job asks the principal with. */
   let consent: readonly ConsentStopView[] | undefined;
   let unapproved: UnapprovedCommit | undefined;
@@ -540,10 +557,7 @@ async function executeBatch(
     // Before any action runs, the principal's personal data goes onto no site but where the errand's delegator
     // disclosed it: each field's value goes to the site of the frame the field is in.
     const dataStop = await personalDataStop(context.store.db, context.job.id, actions, refs);
-    if (dataStop) {
-      captureBrowserDiagnosticRefusal(page)('action', undefined, dataStop);
-      return { answer: { status: 'stopped', reason: dataStop, repeat_safe: true } };
-    }
+    if (dataStop) return { answer: { status: 'stopped', reason: dataStop, repeat_safe: true } };
     for (let index = 0; index < actions.length; index++) {
       const action = actions[index];
       controls = new Map();
@@ -592,12 +606,7 @@ async function executeBatch(
           case 'navigate': {
             const classification = classifyNavigationUrl(action.url, 'document');
             if (classification !== 'ordinary') {
-              const navCause: BrowserStopCause | undefined =
-                classification === 'blocked_address'
-                  ? 'navigation_blocked'
-                  : classification === 'speaks_as_principal'
-                    ? 'speaking_control'
-                    : undefined;
+              const navCause = defaultStopCause(classification, 'navigation');
               captureBrowserDiagnosticRefusal(page)(
                 'address',
                 { url: action.url, method: 'GET', resource: 'document' },
@@ -829,31 +838,25 @@ async function executeBatch(
         results[index] = { index, status: 'completed', ...data, ...(trace ? { trace_index: trace.index } : {}) };
         // Later actions were aimed at the checkout as it stood before the press; the agent reads what it opened.
         if (press) {
-          reason = press.status;
-          cause = undefined;
+          stop = { reason: press.status };
           break;
         }
         if (navigation !== before) {
-          reason = 'navigated';
-          cause = undefined;
+          stop = { reason: 'navigated' };
           break;
         }
       } catch (error) {
         const recording = recordings.at(-1);
         if (recording?.index === index) recording.facts = enrichBrowserActionFacts(page, recording.prepared, controls);
-        const stop = batchErrorStop(error, guard, context, page);
-        reason = stop.reason;
-        cause = stop.cause;
-        if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
-          captureBrowserDiagnosticRefusal(page)('action', undefined, stop.reason, stop.cause);
-        }
+        stop = batchErrorStop(error, guard, context, page);
+        recordStopDiagnostic(page, 'action', error, guard, stop);
         if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
         if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
         results[index] = {
           index,
           status: 'stopped',
-          reason,
-          ...(cause ? { cause } : {}),
+          reason: stop.reason,
+          ...(stop.cause ? { cause: stop.cause } : {}),
           ...(consent ? { consent } : {}),
           ...(trace ? { trace_index: trace.index } : {}),
         };
@@ -861,17 +864,29 @@ async function executeBatch(
       }
     }
   } catch (error) {
-    const stop = batchErrorStop(error, guard, context, page);
-    reason = stop.reason;
-    cause = stop.cause;
-    if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
-      captureBrowserDiagnosticRefusal(page)('target', undefined, stop.reason, stop.cause);
-    }
-    results[0] = { index: 0, status: 'stopped', reason, ...(cause ? { cause } : {}) };
+    stop = batchErrorStop(error, guard, context, page);
+    recordStopDiagnostic(page, 'target', error, guard, stop);
+    results[0] = { index: 0, status: 'stopped', reason: stop.reason, ...(stop.cause ? { cause: stop.cause } : {}) };
   } finally {
     page.off('framenavigated', navigated);
     await disposeBrowserRefs(refs);
   }
+  const applyPostBatchStop = (nextStop: BatchStopState, error: unknown, markClosingObserve: boolean): void => {
+    if (unapproved || (stop && stop.reason !== 'navigated')) return;
+    stop = nextStop;
+    recordStopDiagnostic(page, 'target', error, guard, nextStop);
+    if (markClosingObserve) {
+      const lastIndex = results.length - 1;
+      if (lastIndex >= 0) {
+        results[lastIndex] = {
+          ...results[lastIndex],
+          status: 'stopped',
+          reason: nextStop.reason,
+          ...(nextStop.cause ? { cause: nextStop.cause } : {}),
+        };
+      }
+    }
+  };
   let observation;
   let continuation: BrowserCommitmentContinuation | undefined;
   try {
@@ -889,32 +904,21 @@ async function executeBatch(
           closing?.kind === 'observe' && closing.within && results.at(-1)?.status === 'completed'
             ? closing.within
             : undefined;
-        // An observe action asks to see the page, as a free press's answer or a stale_ref recovery does; after any
-        // other action, only what changed may be enough.
+        const needsFullSnapshot = closing?.kind === 'observe' || Boolean(press) || stop?.reason === 'stale_ref';
         try {
-          observation =
-            closing?.kind === 'observe' || press || reason === 'stale_ref'
-              ? await observePage(page, context.assertActive, {
-                  ...look,
-                  ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
-                })
-              : await observePageChanges(page, context.assertActive, look);
+          observation = needsFullSnapshot
+            ? await observePage(page, context.assertActive, {
+                ...look,
+                ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
+              })
+            : await observePageChanges(page, context.assertActive, look);
         } catch (withinError) {
           if (scopedWithin && withinError instanceof BrowserRefError) {
-            if (!unapproved && (!reason || reason === 'navigated')) {
-              reason = withinError.reason;
-              cause = withinError.cause;
-              captureBrowserDiagnosticRefusal(page)('target', undefined, reason, cause);
-              const lastIndex = results.length - 1;
-              if (lastIndex >= 0) {
-                results[lastIndex] = {
-                  ...results[lastIndex],
-                  status: 'stopped',
-                  reason,
-                  ...(cause ? { cause } : {}),
-                };
-              }
-            }
+            applyPostBatchStop(
+              { reason: withinError.reason, ...(withinError.cause ? { cause: withinError.cause } : {}) },
+              withinError,
+              true,
+            );
             if (!page.isClosed()) {
               observation = await observePage(page, context.assertActive, look).catch(() => undefined);
             }
@@ -925,50 +929,31 @@ async function executeBatch(
       } catch (error) {
         if (!unapproved) {
           const failure = batchErrorStop(error, guard, context, page);
-          if (!reason || reason === 'navigated') {
-            reason = failure.reason;
-            cause = failure.cause;
-            if (
-              !diagnosticAlreadyRecorded(error, guard, failure.reason) &&
-              BROWSER_DIAGNOSTIC_RULES.has(failure.reason)
-            ) {
-              captureBrowserDiagnosticRefusal(page)('target', undefined, failure.reason, failure.cause);
-            }
-            if (actions.at(-1)?.kind === 'observe' && results.at(-1)?.status === 'completed') {
-              const lastIndex = results.length - 1;
-              results[lastIndex] = {
-                ...results[lastIndex],
-                status: 'stopped',
-                reason,
-                ...(cause ? { cause } : {}),
-              };
-            }
-          }
+          const closingObserve = actions.at(-1)?.kind === 'observe' && results.at(-1)?.status === 'completed';
+          applyPostBatchStop(failure, error, closingObserve);
         }
       }
     }
     // Playwright waits only for main-frame navigations, so a refusal inside a frame can land after its action.
     const blocked = guard.reason();
-    if ((!reason || reason === 'navigated') && blocked) {
-      reason = blocked;
-      cause = guard.cause();
+    if ((!stop || stop.reason === 'navigated') && blocked) {
+      const blockedCause = guard.cause();
+      stop = { reason: blocked, ...(blockedCause ? { cause: blockedCause } : {}) };
     }
     // The whole page, not the agent's cut of it, decides what the page shows.
     const pageText = observation ? observedPageText(page) : '';
-    if (observation && (!reason || reason === 'navigated') && hasBrowserChallenge(pageText)) {
-      reason = 'challenge';
-      cause = undefined;
+    if (observation && (!stop || stop.reason === 'navigated') && hasBrowserChallenge(pageText)) {
+      stop = { reason: 'challenge' };
     }
     if (
       observation &&
-      (!reason || reason === 'navigated') &&
+      (!stop || stop.reason === 'navigated') &&
       /(?:sign in to continue|log in to continue|please sign in)/iu.test(pageText)
     ) {
-      reason = 'sign_in_wall';
-      cause = undefined;
+      stop = { reason: 'sign_in_wall' };
     }
     continuation =
-      reason === 'purchase_control'
+      stop?.reason === 'purchase_control'
         ? commitAttempted
           ? await resolveObservedCommitTarget(page, capturedCommit, observation?.generation)
           : { status: 'refused' }
@@ -998,11 +983,11 @@ async function executeBatch(
   }
   return {
     answer: {
-      ...(reason
+      ...(stop
         ? {
             status: 'stopped' as const,
-            reason,
-            ...(cause ? { cause } : {}),
+            reason: stop.reason,
+            ...(stop.cause ? { cause: stop.cause } : {}),
             ...(continuation ? { continuation } : {}),
           }
         : { status: 'completed' as const }),

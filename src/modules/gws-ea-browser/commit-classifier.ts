@@ -18,6 +18,7 @@ import { paymentProcessorHost, readPageControlFacts, type ControlFacts } from '.
 import {
   classifyControlFactsDetailed,
   classifyNavigationUrl,
+  defaultStopCause,
   isPurchaseSubmissionUrl,
   pressesControl,
   reviewedMerchantFlow,
@@ -75,12 +76,7 @@ async function activationDispatch(
     return { classification: generic.classification, ...(generic.cause ? { cause: generic.cause } : {}), facts, flow };
   const reviewed = flow && (await flow.classifyControl(page, element, facts));
   if (reviewed) {
-    const reviewedCause: BrowserStopCause | undefined =
-      reviewed === 'blocked_address'
-        ? 'control_address_blocked'
-        : reviewed === 'speaks_as_principal'
-          ? 'speaking_control'
-          : undefined;
+    const reviewedCause = defaultStopCause(reviewed, 'control');
     return { classification: reviewed, ...(reviewedCause ? { cause: reviewedCause } : {}), facts, flow };
   }
   return { classification: 'ordinary', facts };
@@ -193,12 +189,11 @@ export async function activateControl(
     recordRefusal('action', undefined, classification, dispatch.cause);
     throw new BrowserActivationError(classification, dispatch.cause, true);
   }
-  // Anything that can submit a form: a press, an Enter key, or a choice inside one, which page script may submit on change.
-  if (
+  const maySubmitOnChange =
     pressed ||
     intent.kind === 'submit' ||
-    (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined))
-  ) {
+    (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined));
+  if (maySubmitOnChange) {
     // A script-driven group submits without a form, so a held value refuses every press, not only its own form's.
     if (await pageFieldHoldsHostSecret(page)) {
       recordRefusal('action', undefined, 'secret_field');
@@ -388,7 +383,6 @@ const ACTION_SETTLE_MS = 1_000;
 const NAVIGATION_START_MS = 250;
 const NAVIGATION_POLL_MS = 50;
 
-/** Payment processors and security/speaking/purchase submission routes are refused unless covered by a purchase admission. */
 function refusedScriptRule(
   request: { method: string; url: string },
   admissions: Iterable<ApprovedPress> = [],
@@ -445,8 +439,7 @@ function withoutReferrer(headers: Record<string, string>): Array<{ name: string;
 }
 
 async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuard> {
-  let blocked: NavigationRefusal | undefined;
-  let blockedCause: BrowserStopCause | undefined;
+  let blocked: { readonly reason: NavigationRefusal; readonly cause?: BrowserStopCause } | undefined;
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   // Each outermost operation, and each span between them, is its own generation. A decision is
@@ -458,8 +451,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   // Any page-target setting that cannot reach a later frame stops the operation in progress.
   onUncoveredPageTarget(page, () => {
     ++uncoveredTargets;
-    blocked = 'blocked_address';
-    blockedCause = 'frames_unready';
+    blocked = { reason: 'blocked_address', cause: 'frames_unready' };
     captureBrowserDiagnosticRefusal(page)('document', undefined, 'blocked_address', 'frames_unready');
   });
   const browser = page.context().browser();
@@ -492,8 +484,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const leased = leasedSite;
       const record = (classification: NavigationRefusal, cause?: BrowserStopCause): void => {
         if (pausedIn === generation) {
-          blocked = classification;
-          blockedCause = cause;
+          blocked = { reason: classification, ...(cause ? { cause } : {}) };
         }
       };
       // A hold without a site refuses everything quietly; one with a site records what tried to leave it. The gate
@@ -556,12 +547,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
               ? { allow: true, headers: withoutReferrer(document.headers) }
               : { allow: true };
           }
-          const docCause: BrowserStopCause | undefined =
-            classification === 'blocked_address'
-              ? 'navigation_blocked'
-              : classification === 'speaks_as_principal'
-                ? 'speaking_control'
-                : undefined;
+          const docCause =
+            classification === 'site_busy' || classification === 'read_only'
+              ? undefined
+              : defaultStopCause(classification, 'navigation');
           record(classification, docCause);
           recordRefusal(
             'document',
@@ -630,11 +619,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   });
   let stripping = 0;
   return {
-    reason: () => blocked,
-    cause: () => blockedCause,
+    reason: () => blocked?.reason,
+    cause: () => blocked?.cause,
     clearReason() {
       blocked = undefined;
-      blockedCause = undefined;
     },
     holdSubmissions(authority, onSite) {
       submissionHolds.set(authority, onSite && { onSite, forms: sentForms(onSite.values) });
@@ -647,7 +635,6 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       if (outermost) {
         // A new operation starts clean, before readiness can report a frame it could not reach.
         blocked = undefined;
-        blockedCause = undefined;
         ++generation;
       }
       if (scope.leasedSite !== undefined) leasedSite = scope.leasedSite;
@@ -660,8 +647,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           });
         // An operation can act only in frames that exist now, so every page-target setting covers each first.
         if (!(await pageTargetsReady(page))) {
-          blocked = 'blocked_address';
-          blockedCause = 'frames_unready';
+          blocked = { reason: 'blocked_address', cause: 'frames_unready' };
           captureBrowserDiagnosticRefusal(page)('document', undefined, 'blocked_address', 'frames_unready');
           throw new BrowserFramesUnreadyError();
         }
@@ -785,16 +771,12 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     async runIsolated<T>(operation: () => Promise<T>): Promise<T> {
       while (settling.size) await Promise.all(settling);
       const priorBlocked = blocked;
-      const priorCause = blockedCause;
       const priorUncovered = uncoveredTargets;
       try {
         return await operation();
       } finally {
         while (settling.size) await Promise.all(settling);
-        if (uncoveredTargets === priorUncovered) {
-          blocked = priorBlocked;
-          blockedCause = priorCause;
-        }
+        if (uncoveredTargets === priorUncovered) blocked = priorBlocked;
       }
     },
   };

@@ -1790,7 +1790,7 @@ shadow.getElementById('reject').addEventListener('click', () => { host.dataset.r
 <iframe id="banner-frame" src="about:blank" style="width:1px;height:1px;border:0"></iframe>
 <div id="banner" role="dialog" aria-label="Cookie banner" hidden style="position:fixed;bottom:0;left:0;right:0;background:#fff;padding:12px;border:1px solid #333">
 <p>We use cookies to personalize content.</p>
-<button type="button" id="reject-nav" onclick="document.getElementById('banner-frame').src='https://shop.example/checkout/place-order'">Reject all</button>
+<button type="button" id="reject-nav" onclick="this.dataset.pressed='yes';document.getElementById('banner-frame').src='https://shop.example/checkout/place-order'">Reject all</button>
 </div>`,
     ),
     [ARCHETYPE_PAGES.cookiePreferences]: htmlPage(

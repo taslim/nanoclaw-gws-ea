@@ -93,7 +93,7 @@ function version(value: unknown): string | undefined {
     ? value
     : undefined;
 }
-const NON_PUBLIC_SITE_SUFFIX = /\.(?:localhost|local|internal|home\.arpa)$/iu;
+export const NON_PUBLIC_SITE_SUFFIX = /\.(?:localhost|local|internal|home\.arpa)$/iu;
 
 function siteFromUrl(raw: string): string | undefined {
   const url = URL.canParse(raw) ? new URL(raw) : undefined;

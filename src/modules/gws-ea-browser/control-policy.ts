@@ -60,8 +60,7 @@ const preparation =
 const choiceRole =
   /^(?:checkbox|radio|switch|option|menuitemcheckbox|menuitemradio|tab|slider|spinbutton|combobox|listbox|textbox|searchbox)$/iu;
 
-/** Whether an Enter press on this control selects a picker item rather than submitting a form. */
-export function isPickerControl(facts: ControlFacts): boolean {
+function isPickerControl(facts: ControlFacts): boolean {
   const role = facts.role.trim().toLowerCase();
   if (role === 'option' || role === 'listbox' || facts.tag === 'select' || facts.tag === 'option') return true;
   if (role === 'combobox') {
@@ -92,6 +91,18 @@ export function pressesControl(facts: ControlFacts, kind: ActivationKind): boole
 export interface ControlClassification {
   readonly classification: ActionClass;
   readonly cause?: BrowserStopCause;
+}
+
+/** Maps a subtyped `ActionClass` to its default structural cause on either a control or navigation surface. */
+export function defaultStopCause(
+  classification: ActionClass,
+  surface: 'control' | 'navigation',
+): BrowserStopCause | undefined {
+  if (classification === 'blocked_address') {
+    return surface === 'control' ? 'control_address_blocked' : 'navigation_blocked';
+  }
+  if (classification === 'speaks_as_principal') return 'speaking_control';
+  return undefined;
 }
 
 /**

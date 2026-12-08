@@ -4,6 +4,7 @@ import {
   BROWSER_DIAGNOSTIC_EVENT_LIMIT,
   BROWSER_DIAGNOSTIC_RESOURCES,
   BROWSER_DIAGNOSTIC_RULES,
+  NON_PUBLIC_SITE_SUFFIX,
   type BrowserDiagnostics,
   type BrowserDiagnosticEvent,
 } from './diagnostics.js';
@@ -131,7 +132,7 @@ function diagnosticSite(value: unknown): string | undefined {
     value.length <= 253 &&
     /^[a-z0-9]+(?:[a-z0-9.-]*[a-z0-9])?$/u.test(value) &&
     !value.includes('..') &&
-    !/\.(?:localhost|local|internal|home\.arpa)$/iu.test(value) &&
+    !NON_PUBLIC_SITE_SUFFIX.test(value) &&
     getDomain(value, { allowPrivateDomains: true }) === value
     ? value
     : undefined;

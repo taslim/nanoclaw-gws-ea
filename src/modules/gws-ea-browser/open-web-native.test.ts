@@ -499,6 +499,7 @@ describe.skipIf(!chromePath)('the consent engine in native Chrome', { timeout: 3
       status: 'ready',
       agreements: [],
       addOns: ['Round up for charity ($0.58)'],
+      changed: true,
     });
   });
 

@@ -262,8 +262,6 @@ export interface ConsentPlace {
   readonly links: readonly string[];
   /** Whether the choice sits inside a transaction/checkout region. */
   readonly inTransaction?: boolean;
-  /** Internal: allow bare age-band labels inside multi-option select dropdowns whose label is not an age gate. */
-  readonly allowBareAge?: boolean;
 }
 
 /**
@@ -272,13 +270,7 @@ export interface ConsentPlace {
  */
 function siteOwnTerms(words: string, place: ConsentPlace | undefined): boolean {
   const site = place?.site ?? '';
-  return (
-    termsOwners(words).every((owner) => siteNamed(owner, site)) &&
-    (place?.links ?? []).every((link) => {
-      const linked = linkedSite(link);
-      return linked === undefined || linked === site;
-    })
-  );
+  return termsOwners(words).every((owner) => siteNamed(owner, site)) && !hasExternalLink(place);
 }
 
 function negations(label: string): number {
@@ -299,39 +291,14 @@ function hasAttestation(words: string, allowBareAge: boolean): boolean {
   );
 }
 
-/**
- * Whether a radio or select option cleanly declines without carrying a waiver, attestation, fee acknowledgement,
- * third-party terms/links, or genuinely inverted double-negative wording. Never used on standalone checkboxes.
- */
-function isCleanOptionDecline(label: string, place?: ConsentPlace): boolean {
-  const words = readable(label);
-  const vocabulary = CONSENT_VOCABULARY;
-  const startsDecline = vocabulary.declines.test(words);
-  const invertedOptOut = !startsDecline && classifyConsentLabel(label, place) === 'opt_out';
-  if (!startsDecline && !invertedOptOut) return false;
-  if (vocabulary.invertedDecline.test(words)) return false;
-  if (vocabulary.waiver.test(words)) return false;
-  if (hasAttestation(words, false)) return false;
-  if (vocabulary.acknowledges.test(words) && vocabulary.fee.test(words)) return false;
-  if (siteTerms.test(words) || hasExternalLink(place)) return false;
-  return true;
-}
-
-/**
- * What a box's wording asks, read for its meaning. The order decides the most binding reading first:
- * a double negative or a box bundling the site's terms with anything else cannot be read safely, an agreement
- * outranks an extra, an extra outranks marketing, and a box with no consent vocabulary is functional. Terms
- * that name or link to another party than the site the page belongs to are an agreement.
- */
-export function classifyConsentLabel(label: string, place?: ConsentPlace): ConsentLabelKind {
-  const words = readable(label);
+function classifyLabel(words: string, place: ConsentPlace | undefined, allowBareAge: boolean): ConsentLabelKind {
   const vocabulary = CONSENT_VOCABULARY;
   const terms = siteTerms.test(words);
   const marketing = vocabulary.marketing.test(words) || vocabulary.sharing.test(words);
   const priced = vocabulary.amount.test(words);
   const binding =
     vocabulary.waiver.test(words) ||
-    hasAttestation(words, place?.allowBareAge === true) ||
+    hasAttestation(words, allowBareAge) ||
     (vocabulary.acknowledges.test(words) && (vocabulary.fee.test(words) || priced));
   const priceFilter =
     place?.inTransaction !== true &&
@@ -355,6 +322,33 @@ export function classifyConsentLabel(label: string, place?: ConsentPlace): Conse
   return 'agreement';
 }
 
+function isCleanOptionDecline(
+  words: string,
+  place: ConsentPlace | undefined,
+  preclassified?: ConsentLabelKind,
+): boolean {
+  const vocabulary = CONSENT_VOCABULARY;
+  const startsDecline = vocabulary.declines.test(words);
+  const invertedOptOut = !startsDecline && (preclassified ?? classifyLabel(words, place, false)) === 'opt_out';
+  if (!startsDecline && !invertedOptOut) return false;
+  if (vocabulary.invertedDecline.test(words)) return false;
+  if (vocabulary.waiver.test(words)) return false;
+  if (hasAttestation(words, false)) return false;
+  if (vocabulary.acknowledges.test(words) && vocabulary.fee.test(words)) return false;
+  if (siteTerms.test(words) || hasExternalLink(place)) return false;
+  return true;
+}
+
+/**
+ * What a box's wording asks, read for its meaning. The order decides the most binding reading first:
+ * a double negative or a box bundling the site's terms with anything else cannot be read safely, an agreement
+ * outranks an extra, an extra outranks marketing, and a box with no consent vocabulary is functional. Terms
+ * that name or link to another party than the site the page belongs to are an agreement.
+ */
+export function classifyConsentLabel(label: string, place?: ConsentPlace): ConsentLabelKind {
+  return classifyLabel(readable(label), place, false);
+}
+
 interface GroupAnalysis {
   readonly kind: ConsentLabelKind;
   readonly asked: ConsentLabelKind;
@@ -374,7 +368,6 @@ const GROUP_KIND_ORDER: readonly ConsentLabelKind[] = [
   'add_on',
 ];
 
-/** Analyzes a radio or select group, checking both question and options with option-level decline awareness. */
 function analyzeGroup(
   question: string,
   options: readonly string[],
@@ -382,44 +375,44 @@ function analyzeGroup(
   place?: ConsentPlace,
   optionPlaces?: readonly ConsentPlace[],
 ): GroupAnalysis {
-  const asked = classifyConsentLabel(question, place);
-  const cleanDeclines = options.map((option, index) => isCleanOptionDecline(option, optionPlaces?.[index] ?? place));
-  const hasAddOn =
-    CONSENT_VOCABULARY.addOn.test(readable(question)) ||
-    options.some((option, index) => !cleanDeclines[index] && CONSENT_VOCABULARY.addOn.test(readable(option)));
+  const questionWords = readable(question);
+  const asked = classifyLabel(questionWords, place, false);
   const allowBareAge = controlKind === 'select' && options.length >= 2 && asked === 'functional';
-  const optionKinds = options.map((option, index): ConsentLabelKind => {
+  const normalizedOptions = options.map((option) => readable(option));
+  const preclassified: Array<ConsentLabelKind | undefined> = normalizedOptions.map((words, index) => {
+    if (CONSENT_VOCABULARY.declines.test(words)) return undefined;
+    return classifyLabel(words, optionPlaces?.[index] ?? place, allowBareAge);
+  });
+  const cleanDeclines = normalizedOptions.map((words, index) =>
+    isCleanOptionDecline(words, optionPlaces?.[index] ?? place, preclassified[index]),
+  );
+  const hasAddOn =
+    CONSENT_VOCABULARY.addOn.test(questionWords) ||
+    normalizedOptions.some((words, index) => !cleanDeclines[index] && CONSENT_VOCABULARY.addOn.test(words));
+  const optionKinds = normalizedOptions.map((words, index): ConsentLabelKind => {
     if (cleanDeclines[index]) return 'functional';
-    if (CONSENT_VOCABULARY.invertedDecline.test(readable(option))) return 'double_negative';
-    const optPlace = optionPlaces?.[index] ?? place;
-    const raw = classifyConsentLabel(
-      option,
-      allowBareAge ? { site: optPlace?.site ?? '', links: optPlace?.links ?? [], allowBareAge: true } : optPlace,
-    );
+    if (CONSENT_VOCABULARY.invertedDecline.test(words)) return 'double_negative';
+    const raw = preclassified[index] ?? classifyLabel(words, optionPlaces?.[index] ?? place, allowBareAge);
     return raw === 'add_on' && !hasAddOn ? 'functional' : raw;
   });
   const questionKind: ConsentLabelKind = asked === 'add_on' && !hasAddOn ? 'functional' : asked;
   const allKinds = [questionKind, ...optionKinds];
   const kind = GROUP_KIND_ORDER.find((candidate) => allKinds.includes(candidate)) ?? 'functional';
   const declineCount = cleanDeclines.filter(Boolean).length;
-  const hasOptionalOffer =
-    hasAddOn ||
-    options.some(
-      (option, index) =>
-        !cleanDeclines[index] &&
-        (CONSENT_VOCABULARY.marketing.test(readable(option)) || CONSENT_VOCABULARY.sharing.test(readable(option))),
-    );
   const mandatoryQuestion = asked === 'agreement' || asked === 'bundled' || asked === 'double_negative';
   const optionalBundled =
     kind === 'bundled' &&
     !mandatoryQuestion &&
     declineCount === 1 &&
-    hasOptionalOffer &&
-    !optionKinds.some((optionKind) => optionKind === 'agreement' || optionKind === 'double_negative');
+    !optionKinds.some((optionKind) => optionKind === 'agreement' || optionKind === 'double_negative') &&
+    (hasAddOn ||
+      normalizedOptions.some(
+        (words, index) =>
+          !cleanDeclines[index] && (CONSENT_VOCABULARY.marketing.test(words) || CONSENT_VOCABULARY.sharing.test(words)),
+      ));
   return { kind, asked, optionKinds, cleanDeclines, hasAddOn, optionalBundled };
 }
 
-/** What a group of options asks, from its question and options. */
 function classifyGroup(
   question: string,
   options: readonly string[],
@@ -850,6 +843,11 @@ const librarySource = String.raw`(sources) => {
     if (!control || control.nodes.length !== 1 || !control.nodes[0].isConnected) return null;
     const { form, members } = regionOf(control.nodes[0]);
     choices = members.filter((element) => choiceKind(element));
+    const safeDialogCache = new Map();
+    const isSafeCookieDialog = (dialogEl) => {
+      if (!safeDialogCache.has(dialogEl)) safeDialogCache.set(dialogEl, safeCookieDialog(dialogEl));
+      return safeDialogCache.get(dialogEl);
+    };
     const groupName = (choice) => {
       const group = choiceMembers(choice);
       return choice instanceof HTMLInputElement && choice.name ? 'name:' + choice.name : 'group:' + choices.indexOf(group[0]);
@@ -872,13 +870,12 @@ const librarySource = String.raw`(sources) => {
           checked: choice instanceof HTMLInputElement ? choice.checked : kind !== 'select' && choice.getAttribute('aria-checked') === 'true',
           required: group.some((member) => member.required === true || member.getAttribute('aria-required') === 'true'),
           disabled: choice.matches(':disabled') || choice.getAttribute('aria-disabled') === 'true',
-          ...(cookiePreferenceDialog(choice, safeCookieDialog) ? { cookiePreference: true } : {}),
+          ...(cookiePreferenceDialog(choice, isSafeCookieDialog) ? { cookiePreference: true } : {}),
           hint: hint(choice),
         };
       }),
     };
   };
-  // Candidate click targets for one choice: the choice itself, its associated labels, and any styled single-choice wrappers.
   const targetPaths = (choiceId) => {
     const choice = choices[choiceId];
     if (!choice || !choice.isConnected) return [];
@@ -1198,20 +1195,28 @@ async function choiceHandles(
   dispose(): Promise<void>;
 }> {
   const rawPaths: unknown = await round.call(`targetPaths(${choice.id})`);
-  const handles: ElementHandle[] = [];
+  const validSteps: number[][] = [];
   if (Array.isArray(rawPaths)) {
     for (const entry of rawPaths) {
       const item = record(entry);
       const steps: unknown = item?.steps;
-      if (!Array.isArray(steps) || !steps.every((step) => Number.isInteger(step))) continue;
+      if (Array.isArray(steps) && steps.every((step): step is number => Number.isInteger(step))) {
+        validSteps.push(steps);
+      }
+    }
+  }
+  const walked = await Promise.all(
+    validSteps.map(async (steps) => {
       const found = await round.frame
         .evaluateHandle(`(${WALK_NODE_SOURCE})(${JSON.stringify(steps)})`)
         .catch(() => null);
       const element = found?.asElement();
-      if (element) handles.push(element);
-      else await found?.dispose().catch(() => undefined);
-    }
-  }
+      if (element) return element;
+      await found?.dispose().catch(() => undefined);
+      return null;
+    }),
+  );
+  const handles: ElementHandle[] = walked.filter((element): element is ElementHandle => element !== null);
   const eventName = `gws-ea-auth-${randomUUID()}`;
   const dispose = async (): Promise<void> => {
     await round.call(`disarm(${JSON.stringify(eventName)})`).catch(() => undefined);
