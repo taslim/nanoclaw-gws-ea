@@ -1,3 +1,7 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -7,7 +11,24 @@ import {
   parseShardSpec,
   SHELL_TEST_FILES,
   shardNeedsShells,
+  splitShardFiles,
 } from './ci-shard.js';
+
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
+
+function findTestFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...findTestFiles(full));
+    } else if (entry.name.endsWith('.test.ts')) {
+      results.push(path.relative(ROOT, full).replaceAll('\\', '/'));
+    }
+  }
+  return results;
+}
 
 describe('ci-shard', () => {
   it('partitions every file into exactly one shard deterministically regardless of input order', () => {
@@ -77,5 +98,37 @@ describe('ci-shard', () => {
     const plan = buildShardPlan(chromeFiles, timings, 4);
     const counts = plan.shards.map((shard) => shard.length);
     expect(Math.max(...counts) - Math.min(...counts)).toBeLessThanOrEqual(1);
+  });
+
+  it('splits shard files into disjoint parallel and sequential Chrome lists', () => {
+    const sample = [
+      'src/a.test.ts',
+      'src/modules/gws-ea-browser/fill-native.test.ts',
+      'src/b.test.ts',
+      'src/modules/gws-ea-browser/open-web-native.test.ts',
+    ];
+    expect(splitShardFiles(sample)).toEqual({
+      parallelFiles: ['src/a.test.ts', 'src/b.test.ts'],
+      chromeFiles: [
+        'src/modules/gws-ea-browser/fill-native.test.ts',
+        'src/modules/gws-ea-browser/open-web-native.test.ts',
+      ],
+    });
+  });
+
+  it('registers every host test file that launches native Chrome in CHROME_HEAVY_FILES', () => {
+    for (const file of CHROME_HEAVY_FILES) {
+      expect(existsSync(path.join(ROOT, file)), `missing Chrome suite: ${file}`).toBe(true);
+    }
+    const testFiles = ['src', 'setup', 'scripts', '.claude'].flatMap((dir) =>
+      existsSync(path.join(ROOT, dir)) ? findTestFiles(path.join(ROOT, dir)) : [],
+    );
+    const missing = testFiles.filter(
+      (file) =>
+        file !== 'scripts/ci-shard.test.ts' &&
+        !CHROME_HEAVY_FILES.has(file) &&
+        /\bprocess\.env\.GWS_EA_BROWSER_TEST_CHROME\b/u.test(readFileSync(path.join(ROOT, file), 'utf8')),
+    );
+    expect(missing).toEqual([]);
   });
 });

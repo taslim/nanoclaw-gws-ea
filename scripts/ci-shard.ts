@@ -14,9 +14,10 @@ const DEFAULT_WEIGHT_MS = 1_000;
 export const SHELL_TEST_FILES = new Set<string>(['src/gws-ea/cli-completion.test.ts', 'src/gws-ea/cutover.test.ts']);
 
 /**
- * Heavy suites that launch real native Chrome processes. Spreading them evenly
- * across shards prevents one 4-core runner from launching 4+ Chrome instances
- * simultaneously and starving Playwright timeouts.
+ * Suites that launch real native Chrome processes. Spreading them evenly across
+ * shards and running each shard's Chrome subset sequentially under Xvfb prevents
+ * multiple Chrome processes from competing for 4-core CPU and a single Xvfb
+ * display (starving Playwright actionability and navigation settle windows).
  */
 export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/open-web-native.test.ts',
@@ -39,6 +40,12 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/files-native.test.ts',
   'src/modules/gws-ea-browser/authentication-submit.test.ts',
   'src/modules/gws-ea-browser/sign-in-mail.test.ts',
+  'src/modules/gws-ea-web/kit/kit.test.ts',
+  'src/modules/gws-ea-browser/management-native.test.ts',
+  'scripts/browser-live-check/probes.test.ts',
+  'src/modules/gws-ea-browser/chrome-processes.test.ts',
+  'src/modules/gws-ea-browser/connection.test.ts',
+  'src/modules/gws-ea-connections/device-sign-in.test.ts',
 ]);
 
 export interface ShardPlan {
@@ -153,6 +160,22 @@ export function shardNeedsShells(shardFiles: readonly string[]): boolean {
   return shardFiles.some((file) => SHELL_TEST_FILES.has(file));
 }
 
+export function splitShardFiles(shardFiles: readonly string[]): {
+  readonly parallelFiles: readonly string[];
+  readonly chromeFiles: readonly string[];
+} {
+  const parallelFiles: string[] = [];
+  const chromeFiles: string[] = [];
+  for (const file of shardFiles) {
+    if (CHROME_HEAVY_FILES.has(file)) {
+      chromeFiles.push(file);
+    } else {
+      parallelFiles.push(file);
+    }
+  }
+  return { parallelFiles, chromeFiles };
+}
+
 export function parseShardSpec(spec: string): { index: number; total: number } {
   const match = /^(\d+)\/(\d+)$/.exec(spec.trim());
   if (!match) {
@@ -179,9 +202,11 @@ function discoverVitestFiles(): string[] {
 }
 
 function main(args: readonly string[]): void {
-  const [command, arg, outFile] = args;
+  const [command, arg, outFile, chromeOutFile] = args;
   if (!command || !arg) {
-    throw new Error('Usage: ci-shard.ts <plan|files|needs-shells|verify> <index/total | total> [outFile]');
+    throw new Error(
+      'Usage: ci-shard.ts <plan|files|needs-shells|verify> <index/total | total> [parallelOutFile] [chromeOutFile]',
+    );
   }
 
   const files = discoverVitestFiles();
@@ -192,9 +217,15 @@ function main(args: readonly string[]): void {
     const plan = buildShardPlan(files, timings, total);
     for (let i = 0; i < total; i++) {
       const shardFiles = plan.shards[i]!;
+      const { parallelFiles, chromeFiles } = splitShardFiles(shardFiles);
       const weightS = (plan.weightsMs[i]! / 1000).toFixed(1);
+      const chromeWeightS = (
+        chromeFiles.reduce((sum, file) => sum + (timings[file] ?? DEFAULT_WEIGHT_MS), 0) / 1000
+      ).toFixed(1);
       const shells = shardNeedsShells(shardFiles) ? ' [shells]' : '';
-      process.stdout.write(`shard ${i + 1}/${total}: ${shardFiles.length} files, est ${weightS}s${shells}\n`);
+      process.stdout.write(
+        `shard ${i + 1}/${total}: ${shardFiles.length} files (${parallelFiles.length} parallel + ${chromeFiles.length} chrome), est ${weightS}s (${chromeWeightS}s chrome)${shells}\n`,
+      );
     }
     return;
   }
@@ -204,12 +235,16 @@ function main(args: readonly string[]): void {
   const shardFiles = plan.shards[index - 1]!;
 
   if (command === 'plan') {
-    if (!outFile) {
-      throw new Error('Usage: ci-shard.ts plan <index/total> <outFile>');
+    if (!outFile || !chromeOutFile) {
+      throw new Error('Usage: ci-shard.ts plan <index/total> <parallelOutFile> <chromeOutFile>');
     }
-    writeFileSync(outFile, `${shardFiles.join('\n')}\n`, 'utf8');
+    const { parallelFiles, chromeFiles } = splitShardFiles(shardFiles);
+    writeFileSync(outFile, parallelFiles.length > 0 ? `${parallelFiles.join('\n')}\n` : '', 'utf8');
+    writeFileSync(chromeOutFile, chromeFiles.length > 0 ? `${chromeFiles.join('\n')}\n` : '', 'utf8');
     process.stdout.write(`needs_shells=${shardNeedsShells(shardFiles) ? 'true' : 'false'}\n`);
     process.stdout.write(`file_count=${shardFiles.length}\n`);
+    process.stdout.write(`parallel_count=${parallelFiles.length}\n`);
+    process.stdout.write(`chrome_count=${chromeFiles.length}\n`);
     return;
   }
 

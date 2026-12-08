@@ -717,6 +717,10 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
       let closed = false;
       let closedJobs = 0;
       let clickCount = 0;
+      let markClicked!: () => void;
+      const clicked = new Promise<void>((resolve) => {
+        markClicked = resolve;
+      });
       const events = new EventEmitter();
       const mainFrame = {
         url: () => currentUrl,
@@ -733,6 +737,7 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
         evaluate: async () => ({ kind: 'center' }),
         click: async () => {
           clickCount++;
+          markClicked();
         },
       };
       const page = {
@@ -824,12 +829,17 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
       const held = new Promise<void>((resolve) => {
         release = resolve;
       });
+      let markReaderStarted!: () => void;
+      const readerStarted = new Promise<void>((resolve) => {
+        markReaderStarted = resolve;
+      });
       let stall = true;
       let stalledCalls = 0;
       configureBrowserSiteInfo({
         recipes: async () => {
           if (stalled === 'catalog' && stall) {
             stalledCalls++;
+            markReaderStarted();
             await held;
           }
           return { recipes: [] };
@@ -837,23 +847,28 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
         vault: async () => {
           if (stalled === 'vault' && stall) {
             stalledCalls++;
+            markReaderStarted();
             await held;
           }
           return { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] };
         },
       });
 
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
       await queue.start();
       try {
         const targetUrl = `https://${stalled}.example/faq`;
         const navRequestId = `queued-nav-${stalled}`;
         await queue.accept(
           'browser',
-          { actions: [{ kind: 'navigate', url: targetUrl }], budget_ms: 1_200 },
+          { actions: [{ kind: 'navigate', url: targetUrl }], budget_ms: 2_000 },
           session,
           navRequestId,
         );
-        await queue.idle();
+        const navIdle = queue.idle();
+        await readerStarted;
+        await vi.advanceTimersByTimeAsync(1_000);
+        await navIdle;
 
         const navFrame = answers.get(navRequestId);
         expect(navFrame, stalled).toMatchObject({ ok: true });
@@ -886,7 +901,10 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
           session,
           clickRequestId,
         );
-        await queue.idle();
+        const clickIdle = queue.idle();
+        await clicked;
+        await vi.advanceTimersByTimeAsync(1_000);
+        await clickIdle;
 
         const clickFrame = answers.get(clickRequestId);
         expect(clickFrame, stalled).toMatchObject({ ok: true });
@@ -911,8 +929,11 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
         stall = false;
         release();
         closed = true;
-        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        const settled = (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await settled;
         await queue.stop();
+        vi.useRealTimers();
         configureBrowserSiteInfo({ recipes: readRecipeSiteInfo, vault: readVaultSiteInfo });
       }
     }
