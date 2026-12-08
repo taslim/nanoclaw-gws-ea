@@ -7,7 +7,7 @@ import { merchantSignatures } from './merchant-signatures.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
 /** `submit` is an Enter or a host submit, which presses the control it is aimed at. */
-export type ActivationKind = 'click' | 'submit' | 'select' | 'download';
+export type ActivationKind = 'click' | 'submit' | 'form_submit' | 'select' | 'download';
 
 /** What the open rule decides for every control and navigation. */
 export type ActionClass =
@@ -60,22 +60,28 @@ const preparation =
 const choiceRole =
   /^(?:checkbox|radio|switch|option|menuitemcheckbox|menuitemradio|tab|slider|spinbutton|combobox|listbox|textbox|searchbox)$/iu;
 
+const NATIVE_ACTIVATION_TAGS: ReadonlySet<string> = new Set(['a', 'button']);
+const NATIVE_BUTTON_INPUT_TYPES: ReadonlySet<string> = new Set(['submit', 'image', 'button', 'reset']);
+
 function isPickerControl(facts: ControlFacts): boolean {
+  const tag = facts.tag.trim().toLowerCase();
+  const type = facts.type.trim().toLowerCase();
   const role = facts.role.trim().toLowerCase();
-  if (role === 'option' || role === 'listbox' || facts.tag === 'select' || facts.tag === 'option') return true;
-  if (role === 'combobox') {
-    if (facts.tag !== 'input') return true;
-    return facts.ariaExpanded === true || facts.ariaActiveDescendant === true;
-  }
+  if (tag === 'select' || tag === 'option') return true;
+  if (NATIVE_ACTIVATION_TAGS.has(tag)) return false;
+  if (tag === 'input' && NATIVE_BUTTON_INPUT_TYPES.has(type)) return false;
+  if (role === 'option' || role === 'listbox') return tag !== 'input';
+  if (role === 'combobox') return facts.ariaExpanded === true || facts.ariaActiveDescendant === true;
   return false;
 }
 
 /**
- * Whether the action presses the control: a button, a scripted link or click handler, or an Enter or host
- * submit (excluding picker selection). Choosing, typing into or focusing a field presses nothing; a link with an
- * address is a navigation, decided by its route.
+ * Whether the action presses the control: a button, a scripted link or click handler, an explicit `form_submit`,
+ * or an Enter press (excluding picker selection). Choosing, typing into or focusing a field presses nothing; a
+ * link with an address is a navigation, decided by its route.
  */
 export function pressesControl(facts: ControlFacts, kind: ActivationKind): boolean {
+  if (kind === 'form_submit') return true;
   if (kind === 'submit') return !isPickerControl(facts);
   if (choiceRole.test(facts.role) || ['select', 'textarea', 'option', 'label'].includes(facts.tag)) return false;
   if (facts.tag === 'input') return ['submit', 'image', 'button', 'reset'].includes(facts.type);
@@ -118,7 +124,8 @@ export function classifyControlFactsDetailed(
   const evidence = names.join(' ');
   const pressed = pressesControl(facts, kind);
   const region = facts.region;
-  const submitsForm = pressed && (kind === 'submit' || facts.type === 'submit' || facts.type === 'image');
+  const submitsForm =
+    pressed && (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image');
   const hrefRoute = facts.href
     ? classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document')
     : undefined;
@@ -142,7 +149,7 @@ export function classifyControlFactsDetailed(
     (pressed && facts.accountPage === true && region?.accountFields === true)
   )
     return { classification: 'account_security' };
-  if ((pressed || kind === 'submit') && facts.chatFrame === true)
+  if ((pressed || kind === 'submit' || kind === 'form_submit') && facts.chatFrame === true)
     return { classification: 'speaks_as_principal', cause: 'chat_frame' };
   if (
     speaking.test(evidence) ||

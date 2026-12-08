@@ -415,28 +415,24 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   const tryVerifiedLabelClick = async (): Promise<boolean> => {
     if (triedLabelRedirect || !options.page || options.signal?.aborted || remaining() <= 0) return false;
     triedLabelRedirect = true;
-    const labelHandle = await resolveVerifiedLabelHandle(options.page, element);
-    if (!labelHandle) return false;
+    const verified = await resolveVerifiedLabelHandle(options.page, element);
+    if (!verified) return false;
     try {
-      const labelFacts = await readPageControlFacts(options.page, labelHandle).catch(() => undefined);
+      const labelFacts = await readPageControlFacts(options.page, verified.handle).catch(() => undefined);
       if (!labelFacts || classifyControlFacts(labelFacts, 'click') !== 'ordinary') return false;
-      const leftForLabel = remaining();
+      const leftForLabel = Math.min(remaining(), Math.max(500, Math.floor(options.timeout / 2)));
       if (leftForLabel <= 0 || options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
       try {
-        await nativeClick(labelHandle, {
-          timeout: leftForLabel,
-          ...(options.noWaitAfter ? { noWaitAfter: true } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-        });
+        await verified.handle.click(clickOptions(options, leftForLabel, verified.position));
         return true;
       } catch (error) {
-        if (error instanceof NativeClickActionabilityError && remaining() > 0 && !options.signal?.aborted) {
+        if (error instanceof errors.TimeoutError && remaining() > 0 && !options.signal?.aborted) {
           return false;
         }
         throw error;
       }
     } finally {
-      await labelHandle.dispose().catch(() => undefined);
+      await verified.handle.dispose().catch(() => undefined);
     }
   };
 
@@ -493,7 +489,12 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
       case 'covered':
       case 'not_visible':
         lastCause = probeToCause(probe, 'actionability_timeout');
-        if (probe.mayHaveLabel !== false && (await tryVerifiedLabelClick())) return;
+        if (
+          probe.mayHaveLabel !== false &&
+          (probe.kind === 'not_visible' || attempt >= RETRY_SCROLL_ALIGNMENTS.length) &&
+          (await tryVerifiedLabelClick())
+        )
+          return;
         attempt++;
         if (remaining() <= 0) {
           await runClick(undefined, 1, lastCause);

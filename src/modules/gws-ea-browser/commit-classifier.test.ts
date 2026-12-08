@@ -1133,7 +1133,45 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     expect(classifyControlFacts(closedInputCombo, 'submit')).toBe('speaks_as_principal');
     expect(classifyControlFacts(chatOpenCombo, 'submit')).toBe('speaks_as_principal');
 
-    // Every Enter press (even on an expanded formless combobox) still enforces pageFieldHoldsHostSecret.
+    // Native submitters, buttons, anchors, input options, and closed div comboboxes stay pressing on Enter,
+    // and form_submit always presses even on picker-roled controls.
+    const hostilePickers = [
+      button('Place order', {
+        tag: 'button',
+        type: 'submit',
+        role: 'combobox',
+        ariaExpanded: true,
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Place order', {
+        tag: 'button',
+        type: 'button',
+        role: 'combobox',
+        ariaExpanded: true,
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Buy now', { tag: 'a', type: '', role: 'option', href: 'https://shop.example/buy' }),
+      button('Buy now', {
+        tag: 'input',
+        type: 'submit',
+        role: 'option',
+        transaction: true,
+        region: region({ transaction: true }),
+      }),
+      button('Comment', { tag: 'input', type: 'text', role: 'option', ...freeText }),
+      button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: false, ...freeText }),
+    ];
+    for (const hostile of hostilePickers) {
+      expect(pressesControl(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).toBe(true);
+      expect(classifyControlFacts(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).not.toBe('ordinary');
+    }
+    expect(pressesControl(openDivCombo, 'form_submit')).toBe(true);
+    expect(classifyControlFacts(openDivCombo, 'form_submit')).toBe('speaks_as_principal');
+
+    // Every Enter press (even on an expanded formless combobox) and every inForm select/toggle (even with inert
+    // javascript: formAction stripped) still enforces pageFieldHoldsHostSecret.
     const url = 'https://flights.example/passengers';
     const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
     const element = {} as ElementHandle;
@@ -1146,6 +1184,21 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
       reason: 'secret_field',
     });
     expect(secretSpy).toHaveBeenCalledTimes(1);
+
+    const inertFormSelect = button('Passenger 1', {
+      tag: 'select',
+      type: 'select-one',
+      inForm: true,
+      formAction: undefined,
+      toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult', 'Senior (65+)'] },
+    });
+    vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValueOnce(inertFormSelect);
+    await expect(
+      activateControl(page, element, async () => undefined, undefined, { kind: 'select' }),
+    ).rejects.toMatchObject({
+      reason: 'secret_field',
+    });
+    expect(secretSpy).toHaveBeenCalledTimes(2);
   });
 
   it('classifies detailed closed-enum causes for blocked_address and speaks_as_principal while omitting cause on single-cause stops', async () => {

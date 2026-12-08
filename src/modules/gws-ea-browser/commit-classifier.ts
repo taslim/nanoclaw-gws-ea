@@ -192,7 +192,9 @@ export async function activateControl(
   const maySubmitOnChange =
     pressed ||
     intent.kind === 'submit' ||
-    (facts.formAction !== undefined && (intent.kind === 'select' || facts.toggles !== undefined));
+    intent.kind === 'form_submit' ||
+    ((facts.inForm === true || facts.formAction !== undefined) &&
+      (intent.kind === 'select' || facts.toggles !== undefined));
   if (maySubmitOnChange) {
     // A script-driven group submits without a form, so a held value refuses every press, not only its own form's.
     if (await pageFieldHoldsHostSecret(page)) {

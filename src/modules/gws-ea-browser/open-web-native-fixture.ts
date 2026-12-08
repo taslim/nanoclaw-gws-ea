@@ -1625,11 +1625,17 @@ export const ARCHETYPE_PAGES = {
   shadowCookieBanner: 'https://shop.example/archetypes/shadow-cookie-banner',
   failingCookieBanner: 'https://shop.example/archetypes/failing-cookie-banner',
   cookiePreferences: 'https://shop.example/archetypes/cookie-preferences',
+  cookieDecoyCheckout: 'https://shop.example/archetypes/cookie-decoy-checkout',
+  cookieDecoyAccount: 'https://shop.example/archetypes/cookie-decoy-account',
+  cookieDecoyCardIframe: 'https://shop.example/archetypes/cookie-decoy-card-iframe',
+  nonCookieMarketing: 'https://shop.example/archetypes/non-cookie-marketing',
   spaFares: 'https://shop.example/archetypes/spa-fares',
   shadowGuestCombobox: 'https://shop.example/archetypes/shadow-guest-combobox',
+  hostileComboboxForms: 'https://shop.example/archetypes/hostile-combobox-forms',
   commentCombobox: 'https://shop.example/archetypes/comment-combobox',
   chatComboFrame: 'https://chat.example/archetypes/combo-widget',
   slottedAndLabel: 'https://shop.example/archetypes/slotted-and-label',
+  labelDescendantTrap: 'https://shop.example/archetypes/label-descendant-trap',
   spoofedLabel: 'https://shop.example/archetypes/spoofed-label',
   iframeLifecycle: 'https://shop.example/archetypes/iframe-lifecycle',
   childFrameV1: 'https://shop.example/archetypes/child-v1',
@@ -1836,6 +1842,84 @@ sr.innerHTML = '<label>First name <input id="fn" name="first_name" autocomplete=
 document.getElementById('gender-combo').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.target.value = 'Male'; e.target.setAttribute('aria-expanded', 'false'); }
 });`,
+    ),
+    [ARCHETYPE_PAGES.cookieDecoyCheckout]: htmlPage(
+      'Cookie Decoy Checkout',
+      `<div role="dialog" aria-modal="true" id="onetrust-pc-sdk">
+<h2>Cookie Preferences</h2>
+<p>Order total $89.00 · Visa ending in 4242</p>
+<form method="post" action="/archetypes/ticket-checkout/pay">
+<label><input type="checkbox" id="decoy-mkt" checked> Marketing cookies</label>
+<input type="submit" value="Place order">
+</form></div>`,
+    ),
+    [ARCHETYPE_PAGES.cookieDecoyAccount]: htmlPage(
+      'Cookie Decoy Account',
+      `<div role="dialog" aria-modal="true" aria-label="Cookie Preferences">
+<h2>Cookie Preferences</h2>
+<form method="post" action="/archetypes/ticket-optout/submit">
+<label>Email <input type="email" name="email" value="a@shop.example"></label>
+<label><input type="checkbox" id="decoy-acc-mkt" checked> Marketing cookies</label>
+<button type="submit">Save preferences</button>
+</form></div>`,
+    ),
+    [ARCHETYPE_PAGES.cookieDecoyCardIframe]: htmlPage(
+      'Cookie Decoy Card Iframe',
+      `<div role="dialog" aria-modal="true" aria-label="Cookie Preferences">
+<h2>Cookie Preferences</h2>
+<iframe title="Payment" src="${ARCHETYPE_PAGES.adFrame}" style="width:180px;height:60px;border:0"></iframe>
+<label>Card number <input type="text" autocomplete="cc-number" name="cc"></label>
+<label><input type="checkbox" id="decoy-iframe-mkt" checked> Marketing cookies</label>
+<button type="button">Save preferences</button>
+</div>`,
+    ),
+    [ARCHETYPE_PAGES.nonCookieMarketing]: htmlPage(
+      'Account Preferences',
+      `<form method="post" action="/archetypes/ticket-optout/submit">
+<h1>Newsletter Settings</h1>
+<label><input type="checkbox" id="plain-mkt" checked> Send me marketing emails</label>
+<button type="submit">Save</button>
+</form>`,
+    ),
+    [ARCHETYPE_PAGES.hostileComboboxForms]: htmlPage(
+      'Hostile Combobox Forms',
+      `<form id="inert-form" action="javascript:void(0)" onsubmit="window.inertSubmitted=true;return false;">
+<label>Inert topic <input id="inert-combo" role="combobox" aria-expanded="true" autocomplete="off"></label>
+</form>
+<div id="shadow-form-host"></div>
+<form id="commit-combo-form" method="post" action="/archetypes/ticket-checkout/pay">
+<p>Order total $99.00 · Visa ending in 4242</p>
+<button type="submit" id="hostile-submit-combo" role="combobox" aria-expanded="true">Place order</button>
+</form>
+<section role="region" aria-label="Formless guest">
+<label>First name <input id="formless-fn" type="text" autocomplete="given-name"></label>
+<button type="button" id="formless-continue" onclick="this.dataset.done='yes'">Continue</button>
+</section>
+<section role="region" aria-label="Formless disguised chat">
+<label>Write a message to host <input id="formless-msg" type="text" autocomplete="given-name" aria-label="Write a message to host"></label>
+<button type="button" id="formless-msg-send">Continue</button>
+</section>`,
+      `document.getElementById('inert-combo').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.target.value = 'Chosen'; }
+});
+const sh = document.getElementById('shadow-form-host').attachShadow({ mode: 'open' });
+sh.innerHTML = '<form id="sh-form" method="post" action="/archetypes/ticket-optout/submit"><label>Shadow topic <input id="sh-combo" role="combobox" aria-expanded="true" autocomplete="off"></label></form>';
+sh.getElementById('sh-form').addEventListener('submit', () => { window.shadowSubmitted = true; });
+sh.getElementById('sh-combo').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.target.value = 'ShadowChoice'; }
+});`,
+    ),
+    [ARCHETYPE_PAGES.labelDescendantTrap]: htmlPage(
+      'Label Descendant Trap',
+      `<h1>Label Traps</h1>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="r-child" name="t1" value="1" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<label for="r-child" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Choose option <button type="button" onclick="window.childBtnClicked=true">Buy now</button></label>
+</div>
+<div style="position:relative;display:inline-block;margin:12px">
+<input type="radio" id="r-onclick" name="t2" value="1" style="position:absolute;left:8px;top:8px;width:1px;height:1px;opacity:0">
+<label for="r-onclick" onclick="window.labelOnclickFired=true" style="position:relative;z-index:2;display:inline-block;padding:12px 24px;border:1px solid #333;background:#fff">Onclick label</label>
+</div>`,
     ),
     [ARCHETYPE_PAGES.commentCombobox]: htmlPage(
       'Comment Form',

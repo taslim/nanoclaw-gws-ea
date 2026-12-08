@@ -509,7 +509,7 @@ async function executeBatch(
     scope: { jobId: context.job.id, db: context.store.db },
     assertActive: context.assertActive,
     remaining: context.remaining,
-    ...(freePress && (kind === 'click' || kind === 'submit') ? { freePress } : {}),
+    ...(freePress && (kind === 'click' || kind === 'submit' || kind === 'form_submit') ? { freePress } : {}),
   });
   /** Whether a press ran, keeping a free checkout's press for the answer. */
   const pressedBy = (result: ActivationResult): boolean => {
@@ -694,11 +694,9 @@ async function executeBatch(
               if (ENTER_KEY.test(action.key)) {
                 if (!pressesControl(facts, 'submit')) {
                   // Picker Enter selects an option rather than submitting its form; cancel implicit HTML5 submission
-                  // on <input role="combobox"> in an isolated world while still checking unapproved commits afterward.
+                  // in an isolated world whenever the control sits in a form while still checking unapproved commits.
                   const guardedKeyPress =
-                    facts.tag === 'input' &&
-                    facts.role.trim().toLowerCase() === 'combobox' &&
-                    facts.formAction !== undefined
+                    facts.inForm === true || facts.formAction !== undefined
                       ? () => withSuppressedFormSubmit(page, target.element, keyPress)
                       : keyPress;
                   await activatePress(target.element, guardedKeyPress, intent('submit', target), null);
@@ -759,7 +757,7 @@ async function executeBatch(
                   nativeAction(context, (options) =>
                     nativeClick(submit.element, { ...options, page, signal: context.signal }),
                   ),
-                intent('submit', submit),
+                intent('form_submit', submit),
               );
             }
             break;

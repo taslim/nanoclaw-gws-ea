@@ -196,7 +196,10 @@ describe('nativeClick', () => {
     } as unknown as ElementHandle;
     const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce(labelEl);
+    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
+      handle: labelEl,
+      position: { x: 12, y: 12 },
+    });
     vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
       name: 'Window seat',
       visibleLabel: 'Window seat',
@@ -210,6 +213,49 @@ describe('nativeClick', () => {
     await nativeClick(inputEl, { page, timeout: 2_000, noWaitAfter: true });
     expect(inputClick).not.toHaveBeenCalled();
     expect(labelClick).toHaveBeenCalledTimes(1);
+    expect(labelClick.mock.calls[0]?.[0]?.position).toEqual({ x: 12, y: 12 });
+    expect(labelDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps label-redirect timeout and retries scroll alignments before giving up on a covered input', async () => {
+    let probes = 0;
+    const inputClick = vi.fn(async () => undefined);
+    const labelClick = vi.fn<(options?: ClickOpts) => Promise<void>>(async () => {
+      throw new errors.TimeoutError('Label temporarily covered');
+    });
+    const labelDispose = vi.fn(async () => undefined);
+    const inputEl = fakeElement({
+      scrollIntoViewIfNeeded: async () => undefined,
+      evaluate: async () => {
+        probes += 1;
+        return probes <= 4 ? { kind: 'covered', mayHaveLabel: true } : { kind: 'center' };
+      },
+      click: inputClick,
+    });
+    const labelEl = {
+      click: labelClick,
+      dispose: labelDispose,
+    } as unknown as ElementHandle;
+    const page = {} as unknown as Page;
+
+    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
+      handle: labelEl,
+      position: { x: 10, y: 10 },
+    });
+    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
+      name: 'Window seat',
+      visibleLabel: 'Window seat',
+      role: '',
+      tag: 'label',
+      type: '',
+      href: null,
+      transaction: false,
+    });
+
+    await nativeClick(inputEl, { page, timeout: 2_000, noWaitAfter: true });
+    expect(labelClick).toHaveBeenCalledTimes(1);
+    expect(labelClick.mock.calls[0]?.[0]?.timeout).toBeLessThanOrEqual(1_000);
+    expect(inputClick).toHaveBeenCalledTimes(1);
     expect(labelDispose).toHaveBeenCalledTimes(1);
   });
 
@@ -232,7 +278,10 @@ describe('nativeClick', () => {
     } as unknown as ElementHandle;
     const page = {} as unknown as Page;
 
-    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce(labelEl);
+    vi.spyOn(controlFacts, 'resolveVerifiedLabelHandle').mockResolvedValueOnce({
+      handle: labelEl,
+      position: { x: 12, y: 12 },
+    });
     vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValueOnce({
       name: 'Send me offers',
       visibleLabel: 'Send me offers',

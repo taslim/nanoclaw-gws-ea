@@ -29,6 +29,7 @@ import { EXACT_NODE_HANDOFF_SOURCE, isolationSelector } from './authentication-s
 import {
   CHOICE_SOURCE,
   COOKIE_PREFERENCE_DIALOG_SOURCE,
+  COOKIE_PREFERENCE_SAFETY_SOURCE,
   ControlFactsUnavailableError,
   PAGE_VOCABULARY,
   WALK_NODE_SOURCE,
@@ -119,10 +120,10 @@ const CONSENT_VOCABULARY = {
   /** Standalone age-gate threshold ("21+", "over 18", "18 years old"), excluded only for multi-option select age bands. */
   bareAge: /(?:at\s+least|over|aged?)\s+\d{2}\b|\d{2}\s*(?:\+|years?\s+(?:old|of\s+age)|or\s+(?:older|over))/iu,
   acknowledges:
-    /\b(?:acknowledge[sd]?|understand|accepts?|(?:\b(?:i|we|you|have|has)\s+)accepted|agree[sd]?|consent|authori[sz]e)\b/iu,
+    /\b(?:acknowledge[sd]?|understand|accepts?|(?:\b(?:i|we|you|have|has|(?:read|understood|reviewed)\s+and)\s+)accepted|agree[sd]?|consent|authori[sz]e)\b/iu,
   fee: /\b(?:fees?|charges?|charged|penalt(?:y|ies)|deposits?|non-?refundable|no-?shows?|cancell?ation|refunds?|surcharges?|pre-?authori[sz]ation)\b/iu,
   consents:
-    /\b(?:agree[sd]?|consent(?:s|ed)?|accepts?|(?:i|we|you|have|has)\s+accepted|acknowledge[sd]?|authori[sz]e[sd]?)\b/iu,
+    /\b(?:agree[sd]?|consent(?:s|ed)?|accepts?|(?:\b(?:i|we|you|have|has|(?:read|understood|reviewed)\s+and)\s+)accepted|acknowledge[sd]?|authori[sz]e[sd]?)\b/iu,
   /** Words that say the opposite of what follows them; two make a double negative. */
   negation:
     /\b(?:do\s+not|does\s+not|did\s+not|would\s+not|rather\s+not|prefer\s+not|[a-z]+n't|not|never|no|none|opt[\s-]?out|unsubscribe|un-?(?:tick|check|select)|deselect|decline|refuse|stop|exclude|miss(?:ing)?|lose|losing)\b/giu,
@@ -374,6 +375,7 @@ function analyzeGroup(
   controlKind: 'radio' | 'select',
   place?: ConsentPlace,
   optionPlaces?: readonly ConsentPlace[],
+  declineOptionPlaces?: readonly ConsentPlace[],
 ): GroupAnalysis {
   const questionWords = readable(question);
   const asked = classifyLabel(questionWords, place, false);
@@ -384,7 +386,7 @@ function analyzeGroup(
     return classifyLabel(words, optionPlaces?.[index] ?? place, allowBareAge);
   });
   const cleanDeclines = normalizedOptions.map((words, index) =>
-    isCleanOptionDecline(words, optionPlaces?.[index] ?? place, preclassified[index]),
+    isCleanOptionDecline(words, declineOptionPlaces?.[index] ?? optionPlaces?.[index] ?? place, preclassified[index]),
   );
   const hasAddOn =
     CONSENT_VOCABULARY.addOn.test(questionWords) ||
@@ -462,6 +464,8 @@ export interface ConsentChoice {
   readonly name?: string;
   /** The addresses its wording, question and description link to. */
   readonly links: readonly string[];
+  /** For radio options, links from the option's own wording and aria-describedby only (excluding fieldset legend). */
+  readonly ownLinks?: readonly string[];
   readonly checked: boolean;
   readonly required: boolean;
   readonly disabled: boolean;
@@ -500,6 +504,8 @@ export interface ConsentContext {
    */
   readonly site: string;
   readonly purchase: boolean;
+  /** True when the control's form/region is a transaction surface (always true when `purchase` is true). */
+  readonly inTransaction?: boolean;
   /** Choices the host already set that did not hold. */
   readonly kept?: ReadonlySet<number>;
 }
@@ -534,7 +540,8 @@ function skipCookiePreferenceChoice(choice: ConsentChoice, kind: ConsentLabelKin
     const nonCookieTerms = siteTerms.test(words) && !termsOwners(words).every((owner) => siteNamed(owner, site));
     if (!nonCookieTerms) return true;
   }
-  if (!choice.required && !choice.checked && kind !== 'opt_out') return true;
+  if (!choice.required && !choice.checked && kind !== 'opt_out' && kind !== 'double_negative' && negations(words) === 0)
+    return true;
   return false;
 }
 
@@ -554,10 +561,12 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
     if (context.purchase) agreements.push(wording);
   };
   const { site } = context;
+  const inTransaction = context.purchase || context.inTransaction === true;
+  const txFlag = inTransaction ? { inTransaction: true as const } : {};
   const decidedGroups = new Set<string>();
   for (const choice of choices) {
     if (choice.kind === 'checkbox' || choice.kind === 'switch') {
-      const kind = classifyConsentLabel(choice.label, { site, links: choice.links });
+      const kind = classifyConsentLabel(choice.label, { site, links: choice.links, ...txFlag });
       if (skipCookiePreferenceChoice(choice, kind, site)) continue;
       const wording = normalizeConsentWording(choice.label);
       const granted = context.granted.has(wording);
@@ -615,15 +624,20 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
         : (choice.options ?? []);
     const optionPlaces: readonly ConsentPlace[] =
       choice.kind === 'radio'
-        ? group.map((option) => ({ site, links: option.links }))
-        : options.map(() => ({ site, links: choice.links }));
-    const groupPlace: ConsentPlace = { site, links: group.flatMap((option) => option.links) };
+        ? group.map((option) => ({ site, links: option.links, ...txFlag }))
+        : options.map(() => ({ site, links: choice.links, ...txFlag }));
+    const declineOptionPlaces: readonly ConsentPlace[] =
+      choice.kind === 'radio'
+        ? group.map((option) => ({ site, links: option.ownLinks ?? option.links, ...txFlag }))
+        : optionPlaces;
+    const groupPlace: ConsentPlace = { site, links: group.flatMap((option) => option.links), ...txFlag };
     const analysis = analyzeGroup(
       question,
       options.map((option) => option.label),
       choice.kind,
       groupPlace,
       optionPlaces,
+      declineOptionPlaces,
     );
     const { kind } = analysis;
     if (kind === 'functional') continue;
@@ -642,7 +656,7 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
           ? normalizeConsentWording(options[affirming].label) || wording
           : wording;
       const affirmGranted = analysis.optionalBundled ? context.granted.has(affirmWording) : granted;
-      if ((kind !== 'add_on' || analysis.optionalBundled) && affirmGranted && affirming !== undefined) {
+      if (kind !== 'add_on' && !analysis.hasAddOn && affirmGranted && affirming !== undefined) {
         target = affirming;
         agreed(affirmWording);
       } else {
@@ -726,6 +740,7 @@ const librarySource = String.raw`(sources) => {
   ${EXACT_NODE_HANDOFF_SOURCE}
   const re = {};
   for (const key of Object.keys(sources)) re[key] = new RegExp(sources[key], 'iu');
+  ${COOKIE_PREFERENCE_SAFETY_SOURCE}
   const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
   const formElements = (form) => Array.from(getter(HTMLFormElement, 'elements').call(form));
   const associated = [HTMLButtonElement, HTMLInputElement, HTMLSelectElement, HTMLTextAreaElement, HTMLFieldSetElement,
@@ -739,39 +754,6 @@ const librarySource = String.raw`(sources) => {
   };
   const isField = (element) => element instanceof HTMLInputElement || element instanceof HTMLSelectElement ||
     element instanceof HTMLTextAreaElement;
-  const describe = (element) => [element.name, element.id, element.getAttribute('autocomplete'),
-    element.getAttribute('aria-label'), element.getAttribute('placeholder')].filter(Boolean).join(' ');
-  const labelsOf = (element) => (element.labels ? Array.from(element.labels, (label) => label.textContent).join(' ') : '');
-  const textEntry = (element) => (element instanceof HTMLInputElement && !re.noTextEntry.test(element.type)) ||
-    element instanceof HTMLSelectElement || element instanceof HTMLTextAreaElement;
-  const cardField = (element) => element instanceof HTMLInputElement && element.type !== 'hidden' && choiceShown(element) &&
-    re.cardField.test([element.name, element.id, element.getAttribute('autocomplete')].join(' '));
-  const cardEntryField = (element) => {
-    const said = [describe(element), labelsOf(element)].join(' ');
-    return textEntry(element) && re.cardEntry.test(said) && !re.giftCard.test(said);
-  };
-  const credentialField = (element) => element instanceof HTMLInputElement &&
-    re.credentialAutocomplete.test(element.getAttribute('autocomplete') || '');
-  const maskedField = (element) => element instanceof HTMLInputElement && element.type === 'password';
-  const accountField = (element) => element instanceof HTMLInputElement &&
-    !re.noTextEntry.test(element.type) && !element.disabled && !element.readOnly && choiceShown(element) &&
-    (/^(?:email|tel|password)$/u.test(element.type) || re.accountField.test(describe(element)));
-  const bookingField = (element) => isField(element) && element.type !== 'hidden' &&
-    re.bookingField.test([describe(element), labelsOf(element)].join(' '));
-  const buttonName = (element) => choiceSquash(element.getAttribute('aria-label') || choiceReferenced(element) || element.getAttribute('title') || choiceText(element));
-  const safeCookieDialog = (dialogEl) => {
-    const all = choiceDescendants(dialogEl);
-    const words = choiceText(dialogEl);
-    const due = (re.total.test(words) || re.charge.test(words)) && re.amount.test(words);
-    const payment = re.savedCard.test(words) || all.some(cardField) ||
-      all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.expressPay.test(buttonName(el)));
-    if (due && payment) return false;
-    if (all.some(bookingField)) return false;
-    if (all.some((el) => el.matches(BUTTON) && choiceShown(el) && re.commitName.test(buttonName(el)))) return false;
-    if (all.some(accountField)) return false;
-    if (all.some((el) => cardEntryField(el) || credentialField(el) || maskedField(el))) return false;
-    return true;
-  };
   const editable = (element) => element instanceof HTMLElement && element.isContentEditable &&
     !(choiceParent(element) instanceof HTMLElement && choiceParent(element).isContentEditable);
   const BUTTON = 'button,input[type="submit" i],input[type="button" i],input[type="image" i],[role="button" i]';
@@ -788,7 +770,7 @@ const librarySource = String.raw`(sources) => {
   // what it presses (a field for a button, a control to press for a field), bounded by an open dialog.
   const regionOf = (node) => {
     const form = formOf(node);
-    if (form) return { form, members: [...new Set([...choiceDescendants(form), ...formElements(form)])] };
+    if (form) return { form, root: form, members: [...new Set([...choiceDescendants(form), ...formElements(form)])] };
     const limit = dialogOf(node) || document.body || document.documentElement;
     const entry = isField(node) || editable(node);
     let region = limit;
@@ -809,7 +791,7 @@ const librarySource = String.raw`(sources) => {
         }
     };
     visit(region);
-    return { form: null, members };
+    return { form: null, root: region, members };
   };
   // The exact-node handoff: each handed node, in the order the host handed it.
   const slots = new Map();
@@ -841,11 +823,16 @@ const librarySource = String.raw`(sources) => {
   const read = (controlEvent) => {
     const control = slots.get(controlEvent);
     if (!control || control.nodes.length !== 1 || !control.nodes[0].isConnected) return null;
-    const { form, members } = regionOf(control.nodes[0]);
+    const { form, root, members } = regionOf(control.nodes[0]);
+    const dialog = dialogOf(control.nodes[0]);
+    const inTransaction = Boolean(
+      (root && cookieDialogGuards.isTransaction(root)) || (dialog && cookieDialogGuards.isTransaction(dialog)),
+    );
     choices = members.filter((element) => choiceKind(element));
     const safeDialogCache = new Map();
     const isSafeCookieDialog = (dialogEl) => {
-      if (!safeDialogCache.has(dialogEl)) safeDialogCache.set(dialogEl, safeCookieDialog(dialogEl));
+      if (!safeDialogCache.has(dialogEl))
+        safeDialogCache.set(dialogEl, cookieDialogGuards.isSafeCookieDialog(dialogEl));
       return safeDialogCache.get(dialogEl);
     };
     const groupName = (choice) => {
@@ -854,6 +841,7 @@ const librarySource = String.raw`(sources) => {
     };
     return {
       origin: location.origin,
+      inTransaction,
       form: form ? { action: getter(HTMLFormElement, 'action').call(form), method: getter(HTMLFormElement, 'method').call(form) } : null,
       fields: (form ? formElements(form) : members.filter(isField)).map((field) => ({ name: field.name || '', type: field.type || '' })),
       choices: choices.map((choice, id) => {
@@ -864,7 +852,7 @@ const librarySource = String.raw`(sources) => {
           kind,
           label: choiceLabel(choice),
           links: choiceLinks(choice),
-          ...(kind === 'radio' ? { group: choiceGroup(choice), name: groupName(choice) } : {}),
+          ...(kind === 'radio' ? { ownLinks: choiceOwnLinks(choice), group: choiceGroup(choice), name: groupName(choice) } : {}),
           ...(kind === 'select' ? { options: Array.from(choice.options, (option) => ({
             label: choiceSquash(option.label || option.text), selected: option.selected })) } : {}),
           checked: choice instanceof HTMLInputElement ? choice.checked : kind !== 'select' && choice.getAttribute('aria-checked') === 'true',
@@ -1015,6 +1003,7 @@ interface ChoiceHint {
 }
 interface ConsentRead {
   readonly origin: string;
+  readonly inTransaction: boolean;
   readonly form: { readonly action: string; readonly method: string } | null;
   readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
   readonly choices: ReadonlyArray<ConsentChoice & { readonly hint: ChoiceHint }>;
@@ -1071,6 +1060,9 @@ function parseRead(value: unknown): ConsentRead | undefined {
       typeof choice.disabled !== 'boolean'
     )
       return undefined;
+    const ownLinksRaw: unknown = choice.ownLinks;
+    const ownLinkList = Array.isArray(ownLinksRaw) ? ownLinksRaw.map((link: unknown) => text(link)) : undefined;
+    if (ownLinkList?.some((link) => link === undefined)) return undefined;
     const group = text(choice.group);
     const name = text(choice.name);
     const options = Array.isArray(choice.options)
@@ -1088,6 +1080,7 @@ function parseRead(value: unknown): ConsentRead | undefined {
       kind: choice.kind as ConsentChoice['kind'],
       label,
       links: linkList.filter((link) => link !== undefined),
+      ...(ownLinkList ? { ownLinks: ownLinkList.filter((link) => link !== undefined) } : {}),
       ...(group !== undefined ? { group } : {}),
       ...(name !== undefined ? { name } : {}),
       checked: choice.checked,
@@ -1101,6 +1094,7 @@ function parseRead(value: unknown): ConsentRead | undefined {
   if (fields.some((field) => field === undefined) || choices.some((choice) => choice === undefined)) return undefined;
   return {
     origin,
+    inTransaction: read.inTransaction === true,
     form: form === null || action === undefined || method === undefined ? null : { action, method },
     fields: fields.filter((field) => field !== undefined),
     choices: choices.filter((choice) => choice !== undefined),
@@ -1222,9 +1216,15 @@ async function choiceHandles(
     await round.call(`disarm(${JSON.stringify(eventName)})`).catch(() => undefined);
     await Promise.all(handles.map((handle) => handle.dispose().catch(() => undefined)));
   };
-  await round.call(`arm(${JSON.stringify(eventName)})`);
-  for (const handle of handles) await round.hand(handle, eventName);
-  const roles: unknown = await round.call(`identify(${JSON.stringify(eventName)}, ${choice.id})`);
+  let roles: unknown;
+  try {
+    await round.call(`arm(${JSON.stringify(eventName)})`);
+    for (const handle of handles) await round.hand(handle, eventName);
+    roles = await round.call(`identify(${JSON.stringify(eventName)}, ${choice.id})`);
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
   const targets: Array<{ handle: ElementHandle; index: number; role: 'choice' | 'label' | 'wrapper' }> = [];
   if (Array.isArray(roles) && roles.length === handles.length)
     handles.forEach((handle, index) => {
@@ -1373,6 +1373,7 @@ export async function runConsentPass(
     decideConsent(round.read.choices, {
       granted: await liveConsentGrants(scope?.db ?? getDb(), site, round.read.origin),
       purchase,
+      inTransaction: purchase || round.read.inTransaction,
       site,
       ...(kept ? { kept } : {}),
     });

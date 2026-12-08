@@ -647,5 +647,162 @@ describe('the engine’s decision for a form', () => {
       agreements: [],
       addOns: [],
     });
+
+    // Unchecked double-negative and negated privacy-linked opt-outs stay fail-closed inside cookie dialogs.
+    const privacyOptOut = box('Do not sell or share my personal information (see Privacy Policy)', {
+      id: 6,
+      checked: false,
+      required: false,
+      cookiePreference: true,
+    });
+    const doubleNegCookie = box('Do not opt out of advertising cookies', {
+      id: 7,
+      checked: false,
+      required: false,
+      cookiePreference: true,
+    });
+    expect(decide([essential, privacyOptOut])).toEqual({
+      status: 'consent_required',
+      items: [
+        {
+          id: 6,
+          wording: 'Do not sell or share my personal information (see Privacy Policy)',
+          kind: 'double_negative',
+        },
+      ],
+    });
+    expect(decide([essential, doubleNegCookie])).toEqual({
+      status: 'consent_required',
+      items: [{ id: 7, wording: 'Do not opt out of advertising cookies', kind: 'double_negative' }],
+    });
+  });
+
+  it('never lets a standing consent grant opt into or hide a bundled paid add-on', () => {
+    const yesLabel = 'Yes, protect my ticket purchase for $14.00 and accept Allianz Terms';
+    const noLabel = 'No, do not protect my ticket purchase.';
+    const unselectedBundled: ConsentChoice[] = [
+      { ...radio(0, 'Ticket Protection', yesLabel, false), required: true },
+      { ...radio(1, 'Ticket Protection', noLabel, false), required: true },
+    ];
+    // Even with a standing grant for the bundled wording, the host declines first rather than selecting the paid extra.
+    expect(
+      decideConsent(unselectedBundled, {
+        granted: new Set([yesLabel]),
+        purchase: false,
+        site: SITE,
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [{ id: 1, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+    // If the site keeps Yes selected despite the standing grant, the paid extra still triggers add_on / purchase card.
+    const revertedBundled: ConsentChoice[] = [
+      { ...radio(0, 'Ticket Protection', yesLabel, true), required: true },
+      { ...radio(1, 'Ticket Protection', noLabel, false), required: true },
+    ];
+    expect(
+      decideConsent(revertedBundled, {
+        granted: new Set([yesLabel]),
+        purchase: false,
+        site: SITE,
+        kept: new Set([1]),
+      }),
+    ).toEqual({
+      status: 'add_on',
+      addOns: [yesLabel],
+    });
+    expect(
+      decideConsent(revertedBundled, {
+        granted: new Set([yesLabel]),
+        purchase: true,
+        site: SITE,
+        kept: new Set([1]),
+      }),
+    ).toEqual({
+      status: 'ready',
+      set: [],
+      agreements: [],
+      addOns: [yesLabel],
+    });
+  });
+
+  it('propagates inTransaction into decideConsent, preserves read-and-accepted fee clauses, and isolates legend links from clean radio declines', () => {
+    // Price-filter-shaped paid extras on a checkout or purchase form are still unticked and disclosed.
+    const checkoutExtra = box('Express courier from $20', { id: 0, checked: true });
+    expect(decideConsent([checkoutExtra], { granted: new Set(), purchase: true, site: SITE })).toEqual({
+      status: 'ready',
+      set: [{ id: 0, checked: false }],
+      agreements: [],
+      addOns: [],
+    });
+    expect(
+      decideConsent([checkoutExtra], { granted: new Set(), purchase: false, inTransaction: true, site: SITE }),
+    ).toEqual({
+      status: 'ready',
+      set: [{ id: 0, checked: false }],
+      agreements: [],
+      addOns: [],
+    });
+
+    // "read and accepted" fee clauses stay gated as agreement.
+    expect(classifyConsentLabel('I have read and accepted the $50 cancellation fee')).toBe('agreement');
+    expect(classifyConsentLabel('Reviewed and accepted the non-refundable deposit')).toBe('agreement');
+
+    // A legend info link to an external insurer does not taint a clean "No" decline, while affirming options
+    // and decline options carrying their own external links stay gated.
+    const legendLink = 'https://allianz.example/info';
+    const withLegendLink: ConsentChoice[] = [
+      {
+        ...radio(0, 'Ticket Protection', 'Yes, protect my tickets ($14.00)', false),
+        links: [legendLink],
+        ownLinks: [],
+        required: true,
+      },
+      {
+        ...radio(1, 'Ticket Protection', 'No, do not protect my tickets', false),
+        links: [legendLink],
+        ownLinks: [],
+        required: true,
+      },
+    ];
+    expect(decide(withLegendLink)).toEqual({
+      status: 'ready',
+      set: [{ id: 1, checked: true }],
+      agreements: [],
+      addOns: [],
+    });
+    const declineOwnExternalLink: ConsentChoice[] = [
+      {
+        ...radio(0, 'Ticket Protection', 'Yes, protect my tickets ($14.00)', false),
+        links: [legendLink],
+        ownLinks: [],
+        required: true,
+      },
+      {
+        ...radio(1, 'Ticket Protection', 'No, decline coverage', false),
+        links: [legendLink],
+        ownLinks: [legendLink],
+        required: true,
+      },
+    ];
+    // External link on the decline option itself disqualifies auto-decline (never clicks id: 1).
+    expect(decide(declineOwnExternalLink)).toEqual({ status: 'ready', set: [], agreements: [], addOns: [] });
+    const declineOwnTermsLink: ConsentChoice[] = [
+      {
+        ...radio(0, 'Ticket Protection', 'Yes, protect my tickets ($14.00)', false),
+        links: [legendLink],
+        ownLinks: [],
+        required: true,
+      },
+      {
+        ...radio(1, 'Ticket Protection', 'No, decline coverage (Privacy Policy)', false),
+        links: [legendLink],
+        ownLinks: [legendLink],
+        required: true,
+      },
+    ];
+    expect(decide(declineOwnTermsLink)).toMatchObject({ status: 'consent_required' });
   });
 });

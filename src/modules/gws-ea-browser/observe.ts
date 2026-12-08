@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { ElementHandle, Frame, Page } from 'playwright-core';
+import { errors, type ElementHandle, type Frame, type Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
@@ -743,7 +743,13 @@ export async function pinBrowserRefs(
   try {
     for (const ref of refs) {
       if (pinned.has(ref.ref)) continue;
-      const element = await page.getByRef(ref.ref).elementHandle({ timeout: 1_000 });
+      let element: ElementHandle | null;
+      try {
+        element = await page.getByRef(ref.ref).elementHandle({ timeout: 1_000 });
+      } catch (error) {
+        if (error instanceof errors.TimeoutError && !page.isClosed()) element = null;
+        else throw error;
+      }
       const frame = await element?.ownerFrame();
       if (!element || !frame) throw new BrowserRefError('not_actionable', 'target_detached');
       pinned.set(ref.ref, { ...ref, element, frame });

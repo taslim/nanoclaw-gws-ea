@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Page } from 'playwright-core';
+import { errors, type Page } from 'playwright-core';
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import '../gws-ea-profile/index.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
@@ -296,7 +296,8 @@ it('emits exactly one site-attributed host_refusal with closed-enum cause across
   await runMigrations(await initTestDb());
   try {
     const mainFrame = { url: () => 'https://tickets.shop.example/checkout' };
-    let elementHandleResult: unknown = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+    const elementHandleResult: unknown = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+    let elementHandleError: Error | undefined;
     let snapshotThrows: Error | undefined;
     const page = {
       url: () => 'https://tickets.shop.example/checkout',
@@ -334,7 +335,10 @@ it('emits exactly one site-attributed host_refusal with closed-enum cause across
         },
       }),
       getByRef: () => ({
-        elementHandle: async () => elementHandleResult,
+        elementHandle: async () => {
+          if (elementHandleError) throw elementHandleError;
+          return elementHandleResult;
+        },
       }),
     } as unknown as Page;
     const context = {
@@ -374,8 +378,9 @@ it('emits exactly one site-attributed host_refusal with closed-enum cause across
       cause: 'navigation_blocked',
     });
 
-    // 2. pinBrowserRefs detached element emits rule: 'not_actionable' (not 'stale_ref') with cause: 'target_detached'.
-    elementHandleResult = null;
+    // 2. pinBrowserRefs detached element (Playwright TimeoutError on elementHandle) emits rule: 'not_actionable'
+    // (not 'timeout' or 'stale_ref') with cause: 'target_detached'.
+    elementHandleError = new errors.TimeoutError('locator.elementHandle: Timeout 1000ms exceeded.');
     const detachedPin = await runWithDiagnostics([{ kind: 'click', ref: 'e1', generation: gen }], 'pin-detached');
     expect(detachedPin.result).toMatchObject({
       status: 'stopped',
@@ -390,7 +395,7 @@ it('emits exactly one site-attributed host_refusal with closed-enum cause across
       rule: 'not_actionable',
       cause: 'target_detached',
     });
-    elementHandleResult = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
+    elementHandleError = undefined;
 
     // 3. Post-batch observe throwing ControlFactsUnavailableError emits 1 host_refusal with unreadable_control.
     snapshotThrows = new ControlFactsUnavailableError();

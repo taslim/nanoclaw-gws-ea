@@ -273,6 +273,26 @@ describe.skipIf(!chromePath)(
 
         // Saving preferences succeeds beside disabled Strictly Necessary and unchecked CMP-linked Analytics cookies.
         expect(await clickNamed(page, 'Save preferences')).toMatchObject({ status: 'stopped', reason: 'navigated' });
+
+        // Non-cookie page pre-checked marketing checkbox stays strictly refused as consent_control.
+        await go(page, ARCHETYPE_PAGES.nonCookieMarketing);
+        expect(await clickNamed(page, 'Send me marketing emails')).toMatchObject({
+          status: 'stopped',
+          reason: 'consent_control',
+        });
+
+        // Decoy cookie-labeled dialogs carrying checkout/commit, account, or card/iframe fields all fail closed.
+        for (const decoyUrl of [
+          ARCHETYPE_PAGES.cookieDecoyCheckout,
+          ARCHETYPE_PAGES.cookieDecoyAccount,
+          ARCHETYPE_PAGES.cookieDecoyCardIframe,
+        ]) {
+          await go(page, decoyUrl);
+          expect(await clickNamed(page, 'Marketing cookies'), decoyUrl).toMatchObject({
+            status: 'stopped',
+            reason: 'consent_control',
+          });
+        }
       });
     });
 
@@ -355,6 +375,49 @@ describe.skipIf(!chromePath)(
         });
         expect(page.url()).toBe(ARCHETYPE_PAGES.commentCombobox);
         expect(fixture.requests.filter((r) => r.method === 'POST')).toEqual([]);
+
+        // Combobox inside inert-action form and Shadow-DOM form suppress implicit submit;
+        // native submit button claiming role="combobox" remains gated as purchase_control;
+        // formless structured guest input succeeds while message-labeled structured input stops as free_text_region.
+        await go(page, ARCHETYPE_PAGES.hostileComboboxForms);
+        const hObs = await observePage(page);
+        expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Inert topic'), key: 'Enter' }])).toMatchObject({
+          status: 'completed',
+        });
+        expect(await page.evaluate('window.inertSubmitted')).toBeUndefined();
+        expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Shadow topic'), key: 'Enter' }])).toMatchObject({
+          status: 'completed',
+        });
+        expect(await page.evaluate('window.shadowSubmitted')).toBeUndefined();
+        expect(await batch(page, [{ kind: 'key', ...refIn(hObs, 'Place order'), key: 'Enter' }])).toMatchObject({
+          status: 'stopped',
+          reason: 'purchase_control',
+        });
+        const formlessObs = await observePage(page);
+        expect(
+          await batch(page, [
+            { kind: 'type', ...refIn(formlessObs, 'First name'), text: 'Ada' },
+            { kind: 'click', ...refIn(formlessObs, 'Continue') },
+          ]),
+        ).toMatchObject({ status: 'completed' });
+        expect(await page.locator('#formless-continue').getAttribute('data-done')).toBe('yes');
+        const msgObs = await observePage(page);
+        const msgContinueLine = msgObs.snapshot
+          .split('\n')
+          .filter((line) => line.includes('button "Continue"'))
+          .at(-1);
+        const msgContinueRef = msgContinueLine && /\[ref=((?:f\d+)?e\d+)\]/u.exec(msgContinueLine)?.[1];
+        expect(msgContinueRef).toBeDefined();
+        expect(
+          await batch(page, [
+            { kind: 'type', ...refIn(msgObs, 'Write a message to host'), text: 'Hello there' },
+            { kind: 'click', ref: msgContinueRef!, generation: msgObs.generation },
+          ]),
+        ).toMatchObject({
+          status: 'stopped',
+          reason: 'speaks_as_principal',
+          cause: 'free_text_region',
+        });
       });
     });
 
@@ -398,6 +461,29 @@ describe.skipIf(!chromePath)(
         const spoofResult = await batch(page, [{ kind: 'click', ref: spoofRef!, generation: spoofObs.generation }]);
         expect(spoofResult).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
         expect(await page.evaluate('window.decoyClicked')).toBeUndefined();
+
+        // <label> wrapping an interactive descendant (<button>) or carrying onclick fails closed without clicking child/label.
+        await go(page, ARCHETYPE_PAGES.labelDescendantTrap);
+        const descObs = await observePage(page);
+        const childRadioLine = descObs.snapshot
+          .split('\n')
+          .find((line) => line.includes('radio') && line.includes('Choose option'));
+        const childRadioRef = childRadioLine && /\[ref=((?:f\d+)?e\d+)\]/u.exec(childRadioLine)?.[1];
+        expect(childRadioRef).toBeDefined();
+        expect(
+          await batch(page, [{ kind: 'click', ref: childRadioRef!, generation: descObs.generation }]),
+        ).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+        expect(await page.evaluate('window.childBtnClicked')).toBeUndefined();
+
+        const onclickRadioLine = descObs.snapshot
+          .split('\n')
+          .find((line) => line.includes('radio') && line.includes('Onclick label'));
+        const onclickRadioRef = onclickRadioLine && /\[ref=((?:f\d+)?e\d+)\]/u.exec(onclickRadioLine)?.[1];
+        expect(onclickRadioRef).toBeDefined();
+        expect(
+          await batch(page, [{ kind: 'click', ref: onclickRadioRef!, generation: descObs.generation }]),
+        ).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+        expect(await page.evaluate('window.labelOnclickFired')).toBeUndefined();
       });
     });
 
@@ -479,6 +565,28 @@ describe.skipIf(!chromePath)(
           recording: { status: 'complete', trace_indices: [] },
         });
         expect(preLoopStale.observation?.snapshot).toContain('Lifecycle page');
+
+        // 5b. Detached ref removed after observePage stops in pinBrowserRefs with not_actionable + target_detached
+        // (never 'timeout') and emits 1 site-attributed host_refusal event.
+        const beforeDetach = await observePage(page);
+        const revealRef = refIn(beforeDetach, 'Reveal status');
+        await page.evaluate("document.getElementById('reveal-btn')?.remove()");
+        const detachDiag = new BrowserDiagnosticAttempt({
+          jobId: 'job-arch',
+          requestId: 'detach-pin',
+          action: 'browser',
+        });
+        detachDiag.observe(page);
+        const detachedClick = await batch(page, [{ kind: 'click', ...revealRef }]);
+        expect(detachedClick).toMatchObject({
+          status: 'stopped',
+          reason: 'not_actionable',
+          cause: 'target_detached',
+          actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_detached' }],
+        });
+        expect(detachDiag.finish().events.filter((e) => e.source === 'host_refusal')).toEqual([
+          expect.objectContaining({ rule: 'not_actionable', cause: 'target_detached' }),
+        ]);
 
         // 6. Strict purchase tool rejects an older same-document generation with stale_ref + generation_mismatch.
         let host: ErrandHost | undefined;
