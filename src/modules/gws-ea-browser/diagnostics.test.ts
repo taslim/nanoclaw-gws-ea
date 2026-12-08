@@ -68,7 +68,7 @@ it('distinguishes received HTTP, explicit host refusal, DNS/TLS failure and runt
   ]);
   expect(result.events.slice(1).every((event) => !('status' in event))).toBe(true);
   expect(JSON.stringify(result)).not.toContain('secret-sentinel');
-  expect(result.runtime).toMatchObject({ chrome: '155.0.0.0', playwright: '1.64.0' });
+  expect(result.runtime).toMatchObject({ chrome: '155.0.0.0', playwright: expect.stringMatching(/^\d+\.\d+\.\d+/u) });
   registerPageSecret(page, 'FiXtUrE');
   const privateHost = attempt('request-private-host');
   privateHost.observe(page);

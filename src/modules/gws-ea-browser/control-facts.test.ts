@@ -59,6 +59,14 @@ describe('PAGE_VOCABULARY SPA and structured-field rules', () => {
     // Unlabeled input matches neither structured token nor field name so it stays treated as free text.
     expect(structuredAc.test('')).toBe(false);
     expect(structured.test('')).toBe(false);
+
+    // Express-pay buttons require exact or payment context; appointment options are not commits.
+    expect(PAGE_VOCABULARY.expressPay.test('Affirm')).toBe(true);
+    expect(PAGE_VOCABULARY.expressPay.test('Pay with Affirm')).toBe(true);
+    expect(PAGE_VOCABULARY.expressPay.test('Relaxer with Affirm · ₦40000')).toBe(false);
+    expect(PAGE_VOCABULARY.commitName.test('Appointment options')).toBe(false);
+    expect(PAGE_VOCABULARY.commitName.test('Confirm appointment')).toBe(true);
+    expect(PAGE_VOCABULARY.commitName.test('Complete appointment')).toBe(true);
   });
 });
 

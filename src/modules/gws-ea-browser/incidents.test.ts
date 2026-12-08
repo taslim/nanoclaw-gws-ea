@@ -73,8 +73,20 @@ afterEach(async () => {
 });
 
 describe('an unapproved commit', () => {
-  it('is recorded with its job stop in one transaction and told to main at once, once', async () => {
-    await principalReachable();
+  it('stops atomically, queues when unreachable, delivers once on sweep, deduplicates replays, and refuses zero-charge evidence', async () => {
+    const { job: rsvp } = await errand('main-p', 'rsvp');
+    await expect(
+      stopForUnapprovedCommit(context(rsvp), {
+        site: 'events.example',
+        evidence: { ...EVIDENCE, charged: { amountMinor: 0, currency: 'USD' } },
+      }),
+    ).rejects.toThrow('A confirmation without a charge is no unapproved commit');
+    expect(await incidents()).toEqual([]);
+    expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', rsvp.id)).toEqual({
+      cancelled: 0,
+    });
+
+    // Unreachable principal queues the incident atomically with job cancellation, then delivers once via sweep.
     const { job } = await errand('main-p', 'reorder');
     expect(await stopForUnapprovedCommit(context(job), { site: 'shop.example', evidence: EVIDENCE })).toEqual({
       site: 'shop.example',
@@ -82,18 +94,24 @@ describe('an unapproved commit', () => {
       charged: '$42.00',
     });
     expect(await incidents()).toEqual([
-      { kind: 'unapproved_commit', site: 'shop.example', job_id: job.id, notified_at: expect.any(String) },
+      { kind: 'unapproved_commit', site: 'shop.example', job_id: job.id, notified_at: null },
     ]);
     expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', job.id)).toEqual({
       cancelled: 1,
     });
+    expect(await notes(main)).toEqual([]);
+
+    await principalReachable();
+    await notifyPendingIncidents();
+    expect(await incidents()).toMatchObject([{ notified_at: expect.any(String) }]);
     const told = await notes(main);
     expect(told).toHaveLength(1);
     expect(told[0]).toContain(`Browser job ${job.id} was stopped`);
     expect(told[0]).toContain('$42.00');
     expect(told[0]).toContain('SO-48213');
     expect(vi.mocked(requestWake).mock.calls.some(([woken]) => woken.id === main.id)).toBe(true);
-    // The same evidence again records nothing new and tells no one again.
+
+    // Replaying the same evidence records nothing new and tells no one again.
     const again = await recordIncidentWithStop(new BrowserStore(), job.thread_id, {
       kind: 'unapproved_commit',
       site: 'shop.example',
@@ -127,32 +145,5 @@ describe('an unapproved commit', () => {
     expect(told[0]).toContain(`Browser job ${job.id} was stopped`);
     expect(await notes(main)).toEqual([]);
     expect(vi.mocked(requestWake).mock.calls.some(([woken]) => woken.id === desk.id)).toBe(true);
-  });
-
-  it('keeps an incident whose notice could not go out, and the sweep tells of it once it can', async () => {
-    const { job } = await errand('main-p', 'reorder');
-    await stopForUnapprovedCommit(context(job), { site: 'shop.example', evidence: EVIDENCE });
-    expect(await incidents()).toMatchObject([{ notified_at: null }]);
-    expect(await notes(main)).toEqual([]);
-    await principalReachable();
-    await notifyPendingIncidents();
-    expect(await incidents()).toMatchObject([{ notified_at: expect.any(String) }]);
-    expect(await notes(main)).toHaveLength(1);
-    await notifyPendingIncidents();
-    expect(await notes(main)).toHaveLength(1);
-  });
-
-  it('refuses evidence that shows no charge', async () => {
-    const { job } = await errand('main-p', 'rsvp');
-    await expect(
-      stopForUnapprovedCommit(context(job), {
-        site: 'events.example',
-        evidence: { ...EVIDENCE, charged: { amountMinor: 0, currency: 'USD' } },
-      }),
-    ).rejects.toThrow('A confirmation without a charge is no unapproved commit');
-    expect(await incidents()).toEqual([]);
-    expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', job.id)).toEqual({
-      cancelled: 0,
-    });
   });
 });

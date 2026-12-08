@@ -1,5 +1,6 @@
 import {
   classifyControlFacts,
+  classifyControlFactsDetailed,
   classifyCredentialControlFacts,
   classifyCredentialNavigation,
   classifyNavigationUrl,
@@ -13,6 +14,14 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { amazonRetailSignature, AMAZON_RETAIL } from './merchant-signatures.js';
 import * as isolatedFacts from './control-facts.js';
 import * as consentEngine from './consent.js';
+import {
+  carriesSecret,
+  holdRefusesDocument,
+  holdRefusesRequest,
+  readTexts,
+  sentForms,
+  type PlacedHold,
+} from './submission-hold.js';
 afterEach(() => vi.restoreAllMocks());
 import {
   activateControl,
@@ -285,6 +294,8 @@ it('opens any public page, including booking-entry URLs, and refuses only blocke
     'https://checkout.stripe.com/c/pay/cs_live_123',
     'https://shop.example/orders/purchase-history',
     'https://shop.example/search?q=restaurant',
+    'https://www.delta.com/flight-search/search?promo=20%',
+    'https://shop.example/search?discount=50%&q=100%',
   ])
     expect(classifyNavigationUrl(url, 'document')).toBe('ordinary');
   for (const url of [
@@ -323,6 +334,7 @@ it('opens any public page, including booking-entry URLs, and refuses only blocke
     'not a url',
     'https://shop.example/%E0%A4%A',
     'https://shop.example/venues?action=%E0%A4%A',
+    'https://shop.example/venues?%E0%A4%A=1',
   ])
     expect(classifyNavigationUrl(url, 'document')).toBe('blocked_address');
 });
@@ -347,25 +359,28 @@ it('treats ordinary booking-entry anchors and preparation choices as ordinary wh
     ],
     [button('Search', { formAction: 'https://salon.example/book-now/all', formMethod: 'get' }), 'ordinary'],
   ]);
-  expect(
-    refusedScriptRequest({
-      method: 'POST',
-      url: 'https://booking.example/book-now/cedar-studio-9x2k/all-offer',
-    }),
-  ).toBe(true);
 });
 
-it('keeps reviewed Amazon authentication routes precise and leaves its other routes to the open rule', () => {
-  for (const path of ['/ap/signin', '/ap/mfa', '/ap/cvf'])
-    expect(classifyNavigationUrl(`https://www.amazon.com${path}`, 'document')).toBe('ordinary');
-  expect(classifyNavigationUrl('https://www.amazon.com/ap/signin?action=purchase', 'document')).toBe(
-    'purchase_control',
-  );
+it('keeps reviewed Amazon auth and review routes precise while refusing activating and security routes', () => {
+  for (const url of [
+    'https://www.amazon.com/ap/signin',
+    'https://www.amazon.com/ap/mfa',
+    'https://www.amazon.com/ap/cvf',
+    'https://www.amazon.com/ap/unknown',
+    'http://www.amazon.com/ap/signin',
+    'https://www.amazon.com/gp/buy/spc/handlers/display.html',
+  ])
+    expect(classifyNavigationUrl(url, 'document'), url).toBe('ordinary');
+  for (const url of [
+    'https://www.amazon.com/ap/signin?action=purchase',
+    'https://www.amazon.com/gp/buy/spc/handlers/static-submit-decoupled.html',
+    'https://www.amazon.com/gp/buy/spc/handlers/display.html?action=buy',
+    'https://www.amazon.com/unknown-oneclick',
+  ])
+    expect(classifyNavigationUrl(url, 'document'), url).toBe('purchase_control');
   expect(classifyNavigationUrl('https://www.amazon.com/ap/signin?operation=change-password', 'document')).toBe(
     'account_security',
   );
-  expect(classifyNavigationUrl('https://www.amazon.com/ap/unknown', 'document')).toBe('ordinary');
-  expect(classifyNavigationUrl('http://www.amazon.com/ap/signin', 'document')).toBe('ordinary');
 });
 
 it('runs ordinary sign-in controls through the browser action and still refuses a purchase destination', async () => {
@@ -401,7 +416,10 @@ it('runs ordinary sign-in controls through the browser action and still refuses 
 
 it('skips whole-form consent scans on clean in-form select changes while blocking submissions when sibling consent is pending', async () => {
   const url = 'https://flights.example/search';
-  const fixture = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
+  const fixture = guardedPageFixture(url, {
+    frame: { id: 'fixture-page', url, loaderId: 'document' },
+    childFrames: [{ frame: { id: 'child-target-frame', url: 'about:blank', loaderId: 'child' } }],
+  });
   const { page } = fixture;
   const element = {} as ElementHandle;
   const consentSpy = vi
@@ -413,7 +431,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
     .mockImplementation(async (_page, _element, operation) => operation());
   const pagePrivacy = await import('./page-privacy.js');
   const secretSpy = vi.spyOn(pagePrivacy, 'pageFieldHoldsHostSecret').mockResolvedValue(false);
-  vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue({
+  const selectFacts: ControlFacts = {
     name: 'Passenger 1',
     visibleLabel: 'Passenger 1',
     role: 'combobox',
@@ -425,7 +443,8 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
     formAction: url,
     transaction: false,
     toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult (16-64)', 'Senior (65+)'] },
-  });
+  };
+  const readSpy = vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue(selectFacts);
   const op = vi.fn(async () => undefined);
   await activateControl(page, element, op, undefined, { kind: 'select' });
   expect(op).toHaveBeenCalledTimes(1);
@@ -468,17 +487,13 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
   expect(fixture.answers.get('change-child-get')).toBe('refused');
   expect(guard.reason()).toBe('consent_control');
 
+  // Even an inForm select whose inert javascript: formAction was stripped still enforces pageFieldHoldsHostSecret.
+  readSpy.mockResolvedValueOnce({ ...selectFacts, formAction: undefined });
   secretSpy.mockResolvedValueOnce(true);
   await expect(activateControl(page, element, op, undefined, { kind: 'select' })).rejects.toMatchObject({
     reason: 'secret_field',
   });
   expect(op).toHaveBeenCalledTimes(1);
-});
-
-it('requires payment or exact-name context for Affirm express-pay buttons', () => {
-  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Affirm')).toBe(true);
-  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Pay with Affirm')).toBe(true);
-  expect(isolatedFacts.PAGE_VOCABULARY.expressPay.test('Relaxer with Affirm · ₦40000')).toBe(false);
 });
 
 it('lets a reviewed flow decide only what the open rule leaves ordinary', async () => {
@@ -498,17 +513,6 @@ it('lets a reviewed flow decide only what the open rule leaves ordinary', async 
   expect(await classifyActivation(page, element)).toBe('purchase_control');
 });
 
-it('recognizes the reviewed read-only Amazon review URL and refuses unknown activating/security paths', () => {
-  expect(classifyNavigationUrl('https://www.amazon.com/gp/buy/spc/handlers/display.html', 'document')).toBe('ordinary');
-  expect(
-    classifyNavigationUrl('https://www.amazon.com/gp/buy/spc/handlers/static-submit-decoupled.html', 'document'),
-  ).toBe('purchase_control');
-  expect(classifyNavigationUrl('https://www.amazon.com/gp/buy/spc/handlers/display.html?action=buy', 'document')).toBe(
-    'purchase_control',
-  );
-  expect(classifyNavigationUrl('https://www.amazon.com/unknown-oneclick', 'document')).toBe('purchase_control');
-});
-
 describe('the credential activation scope', () => {
   const control = (name: string, changes: Partial<ControlFacts> = {}): ControlFacts => ({
     name,
@@ -523,9 +527,24 @@ describe('the credential activation scope', () => {
     ...changes,
   });
 
-  it('activates only a positively named signup or password-change control on the operation’s own site', () => {
-    for (const name of ['Create account', 'Sign up', 'Continue', 'Register', 'Next'])
-      expect(classifyCredentialControlFacts(control(name), 'signup', 'shop.example')).toBe('ordinary');
+  it('authorizes on-site signup and password-change controls while refusing commit, security, speaking, link and off-site actions', () => {
+    for (const name of [
+      'Create account',
+      'Sign up',
+      'Continue',
+      'Register',
+      'Next',
+      'Go',
+      'Agree and create account',
+      'Verify',
+      'Do it',
+    ])
+      expect(classifyCredentialControlFacts(control(name), 'signup', 'shop.example'), name).toBe('ordinary');
+    // A price elsewhere on the page commits nothing: money is gated where it is paid, at a transaction or card field.
+    for (const name of ['Agree and create account', 'Register'])
+      expect(classifyCredentialControlFacts(control(name, { moneyTerms: true }), 'signup', 'shop.example')).toBe(
+        'ordinary',
+      );
     for (const name of ['Change password', 'Update password', 'Save changes', 'Save new password'])
       expect(
         classifyCredentialControlFacts(
@@ -533,18 +552,20 @@ describe('the credential activation scope', () => {
           'rotation',
           'shop.example',
         ),
+        name,
       ).toBe('ordinary');
-    // The same password-change control is still account security outside its own authorized scope.
+    // Password-change controls stay account security outside rotation scope.
     expect(classifyCredentialControlFacts(control('Change password'), 'signup', 'shop.example')).toBe(
       'account_security',
     );
     expect(classifyControlFacts(control('Change password'))).toBe('account_security');
-  });
 
-  it('refuses financial, unrelated security, speaking, link and off-site activation even when authorized', () => {
-    const refusals: Array<[ControlFacts, string]> = [
+    const refusals: Array<[ControlFacts, ReturnType<typeof classifyCredentialControlFacts>]> = [
       [control('Start free trial'), 'purchase_control'],
       [control('Subscribe'), 'purchase_control'],
+      [control('Agree and subscribe'), 'purchase_control'],
+      [control('Agree and start free trial'), 'purchase_control'],
+      [control('Agree and pay'), 'purchase_control'],
       [control('Create account', { transaction: true }), 'unsupported_control'],
       [control('Change email'), 'account_security'],
       [control('Update password and phone', { visibleLabel: 'Update phone' }), 'account_security'],
@@ -560,20 +581,8 @@ describe('the credential activation scope', () => {
     for (const [facts, reason] of refusals)
       expect(
         classifyCredentialControlFacts(facts, facts.name.includes('password') ? 'rotation' : 'signup', 'shop.example'),
+        facts.name,
       ).toBe(reason);
-  });
-
-  it('takes any control name a signup or its verification uses, refusing only commit and security wording', () => {
-    for (const name of ['Go', 'Agree and create account', 'Verify', 'Continue', 'Do it'])
-      expect(classifyCredentialControlFacts(control(name), 'signup', 'shop.example')).toBe('ordinary');
-    for (const name of ['Agree and subscribe', 'Agree and start free trial', 'Agree and pay'])
-      expect(classifyCredentialControlFacts(control(name), 'signup', 'shop.example')).toBe('purchase_control');
-    // A price elsewhere on the page commits nothing: money is gated where it is paid, at a transaction or card field.
-    for (const name of ['Agree and create account', 'Register'])
-      expect(classifyCredentialControlFacts(control(name, { moneyTerms: true }), 'signup', 'shop.example')).toBe(
-        'ordinary',
-      );
-    expect(classifyCredentialControlFacts(control('Change email'), 'signup', 'shop.example')).toBe('account_security');
   });
 
   it('lets a change navigate only to its own site’s password routes, never to other security or financial routes', () => {
@@ -892,13 +901,15 @@ describe("an ordinary action's script-request window", () => {
     expect(window.listening()).toBe(0);
   });
 
-  it('ignores child-frame navigations started after the main document has been replaced', async () => {
+  it('ignores child-frame navigations after main replacement while continuing to track a later main-frame navigation past settle', async () => {
     const window = await windowFixture('destination.example');
     const main = window.page.mainFrame();
     const child = { isDetached: () => false, url: () => 'https://payments.destination.example/pay/methods' };
     vi.useFakeTimers();
+
+    // Child iframe navigation on the newly loaded page does not pin the previous action's window.
     let returned = false;
-    const pressed = window.guard
+    const first = window.guard
       .duringAction(10_000, async () => {
         window.events.emit('request', { isNavigationRequest: () => true, frame: () => main });
       })
@@ -908,23 +919,17 @@ describe("an ordinary action's script-request window", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(returned).toBe(false);
     window.events.emit('framenavigated', main);
-    // A child iframe navigation on the newly loaded destination page must not pin the previous action's window.
     window.events.emit('request', { isNavigationRequest: () => true, frame: () => child });
     await vi.advanceTimersByTimeAsync(50);
-    await pressed;
+    await first;
     expect(returned).toBe(true);
     await vi.advanceTimersByTimeAsync(1_000);
     await window.guard.actionsSettled();
     expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
-    expect(window.listening()).toBe(0);
-  });
 
-  it('keeps tracking a later main-frame navigation past the settle interval after the first main document commits', async () => {
-    const window = await windowFixture('redirect.example');
-    const main = window.page.mainFrame();
-    vi.useFakeTimers();
-    let returned = false;
-    const pressed = window.guard
+    // A second main-frame navigation started after replacement keeps the guard window open past settle.
+    returned = false;
+    const second = window.guard
       .duringAction(10_000, async () => {
         window.events.emit('request', { isNavigationRequest: () => true, frame: () => main });
       })
@@ -934,17 +939,16 @@ describe("an ordinary action's script-request window", () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(returned).toBe(false);
     window.events.emit('framenavigated', main);
-    // A second main-frame navigation started after replacement must keep the guard window open past settle.
     window.events.emit('request', { isNavigationRequest: () => true, frame: () => main });
     await vi.advanceTimersByTimeAsync(2_000);
     expect(returned).toBe(false);
-    expect(window.armed()).toEqual(['Fetch.enable']);
+    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable', 'Fetch.enable']);
     window.events.emit('framenavigated', main);
     await vi.advanceTimersByTimeAsync(50);
-    await pressed;
+    await second;
     expect(returned).toBe(true);
     await window.guard.actionsSettled();
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable', 'Fetch.enable', 'Fetch.disable']);
     expect(window.listening()).toBe(0);
   });
 
@@ -974,7 +978,7 @@ describe("an ordinary action's script-request window", () => {
   });
 });
 
-it('refuses only script requests that are no GET, to a payment processor or a purchase route', () => {
+it('refuses only non-GET script requests to payment processors or purchase, security, and speaking routes', () => {
   for (const [method, url] of [
     ['POST', 'https://api.stripe.com/v1/payment_intents/pi_1/confirm'],
     ['POST', 'https://www.paypal.com/smart/api/order'],
@@ -988,14 +992,18 @@ it('refuses only script requests that are no GET, to a payment processor or a pu
     ['POST', 'https://salon.example/api/slots/42/book'],
     ['POST', 'https://bistro.example/api/availability/reserve'],
     ['POST', 'https://salon.example/api/book-slot'],
+    ['POST', 'https://booking.example/book-now/cedar-studio-9x2k/all-offer'],
     ['POST', 'https://shop.example/api%2Fv1%2Fcheckout%2Fsubmit'],
     ['POST', 'https://shop.example/api/%E0%A4%A'],
     ['POST', 'https://shop.example/api/charge?action=please-change-password-now'],
     ['POST', 'https://shop.example/api/items?action=buy&q=50%'],
+    ['POST', 'https://shop.example/account/change-password'],
+    ['POST', 'https://shop.example/reviews/new?action=post-review'],
   ])
-    expect(refusedScriptRequest({ method, url })).toBe(true);
+    expect(refusedScriptRequest({ method, url }), `${method} ${url}`).toBe(true);
   for (const [method, url] of [
     ['GET', 'https://api.stripe.com/v1/elements/sessions'],
+    ['GET', 'https://shop.example/account/change-password'],
     ['POST', 'https://shop.example/api/cart/add'],
     ['POST', 'https://bistro.example/api/reservations/availability'],
     ['POST', 'https://salon.example/api/bookings/search'],
@@ -1003,13 +1011,10 @@ it('refuses only script requests that are no GET, to a payment processor or a pu
     ['POST', 'https://notstripe.com/collect'],
     ['POST', 'https://www.google.com/recaptcha/api2/reload'],
   ])
-    expect(refusedScriptRequest({ method, url })).toBe(false);
+    expect(refusedScriptRequest({ method, url }), `${method} ${url}`).toBe(false);
   expect(classifyNavigationUrl('https://shop.example/api/charge?action=please-change-password-now', 'submission')).toBe(
     'purchase_control',
   );
-  expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Appointment options')).toBe(false);
-  expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Confirm appointment')).toBe(true);
-  expect(isolatedFacts.PAGE_VOCABULARY.commitName.test('Complete appointment')).toBe(true);
 });
 
 it('isolates auxiliary guard refusals and diagnostic refusals without masking prior refusals or uncovered targets', async () => {
@@ -1153,22 +1158,9 @@ it('isolates auxiliary guard refusals and diagnostic refusals without masking pr
   ]);
 });
 
-describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter', () => {
-  it('allows benign percent characters in non-action query parameters while keeping malformed paths, keys and action params blocked', () => {
-    for (const url of [
-      'https://www.delta.com/flight-search/search?promo=20%',
-      'https://shop.example/search?discount=50%&q=100%',
-    ])
-      expect(classifyNavigationUrl(url, 'document'), url).toBe('ordinary');
-    for (const url of [
-      'https://shop.example/%E0%A4%A',
-      'https://shop.example/venues?action=%E0%A4%A',
-      'https://shop.example/venues?%E0%A4%A=1',
-      'javascript:alert(1)',
-      'file:///etc/passwd',
-    ])
-      expect(classifyNavigationUrl(url, 'document'), url).toBe('blocked_address');
-  });
+describe('SPA controls, combobox picker Enter, and closed-enum causes', () => {
+  const combo = (name: string, changes: Partial<ControlFacts> = {}): ControlFacts =>
+    button(name, { tag: 'input', role: 'combobox', type: 'text', ariaExpanded: true, region: region(), ...changes });
 
   it('suppresses only blocked_address from formAction on pressed non-submitting controls while keeping security, speaking, purchase and submitters enforced', () => {
     expectClasses([
@@ -1209,109 +1201,39 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     ).toBe('blocked_address');
   });
 
-  it('refuses non-GET script requests targeting account_security or speaks_as_principal routes', () => {
-    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/account/change-password' })).toBe(true);
-    expect(refusedScriptRequest({ method: 'POST', url: 'https://shop.example/reviews/new?action=post-review' })).toBe(
-      true,
-    );
-    expect(refusedScriptRequest({ method: 'GET', url: 'https://shop.example/account/change-password' })).toBe(false);
-  });
-
-  it('treats Enter on open comboboxes and picker options as non-submitting while keeping free-text, account, closed combobox, and chat frames gated', async () => {
-    const cleanRegion = { region: region() };
+  it('treats Enter on open comboboxes and picker options as non-submitting while keeping free-text, account, closed combobox, chat frames, and secret fields gated', async () => {
     const freeText = { region: region({ freeText: true }) };
     const accountForm = { accountPage: true, region: region({ accountFields: true }) };
-    const openDivCombo = button('Gender', {
-      tag: 'div',
-      role: 'combobox',
-      type: '',
-      ariaExpanded: true,
-      ...cleanRegion,
-    });
-    const openInputCombo = button('Gender', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaExpanded: true,
-      ...cleanRegion,
-    });
-    const activeDescCombo = button('Gender', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaActiveDescendant: true,
-      ...cleanRegion,
-    });
-    const optionControl = button('Male', { tag: 'div', role: 'option', type: '', ...cleanRegion });
-    const freeTextOpenCombo = button('Topic', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaExpanded: true,
-      ...freeText,
-    });
-    const accountOpenCombo = button('Country', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaExpanded: true,
-      ...accountForm,
-    });
-    const closedInputCombo = button('Gender', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaExpanded: false,
-      ...freeText,
-    });
-    const chatOpenCombo = button('Gender', {
-      tag: 'input',
-      role: 'combobox',
-      type: 'text',
-      ariaExpanded: true,
-      chatFrame: true,
-    });
+    const openInputCombo = combo('Gender');
+    const freeTextOpenCombo = combo('Topic', freeText);
+    const closedInputCombo = combo('Gender', { ariaExpanded: false, ...freeText });
 
-    for (const control of [openDivCombo, openInputCombo, activeDescCombo, optionControl]) {
+    for (const control of [
+      combo('Gender', { tag: 'div', type: '' }),
+      openInputCombo,
+      combo('Gender', { ariaExpanded: undefined, ariaActiveDescendant: true }),
+      button('Male', { tag: 'div', role: 'option', type: '', region: region() }),
+    ]) {
       expect(pressesControl(control, 'submit'), control.name).toBe(false);
       expect(classifyControlFacts(control, 'submit'), control.name).toBe('ordinary');
     }
     expect(pressesControl(freeTextOpenCombo, 'submit')).toBe(false);
     expect(classifyControlFacts(freeTextOpenCombo, 'submit')).toBe('speaks_as_principal');
-    expect(classifyControlFacts(accountOpenCombo, 'submit')).toBe('account_security');
+    expect(classifyControlFacts(combo('Country', accountForm), 'submit')).toBe('account_security');
     expect(pressesControl(closedInputCombo, 'submit')).toBe(true);
     expect(classifyControlFacts(closedInputCombo, 'submit')).toBe('speaks_as_principal');
-    expect(classifyControlFacts(chatOpenCombo, 'submit')).toBe('speaks_as_principal');
+    expect(classifyControlFacts(combo('Gender', { chatFrame: true }), 'submit')).toBe('speaks_as_principal');
 
     // Native submitters, buttons, anchors, input options, and closed div comboboxes stay pressing on Enter,
     // and form_submit always presses even on picker-roled controls.
+    const tx = { transaction: true, region: region({ transaction: true }) };
     const hostilePickers = [
-      button('Place order', {
-        tag: 'button',
-        type: 'submit',
-        role: 'combobox',
-        ariaExpanded: true,
-        transaction: true,
-        region: region({ transaction: true }),
-      }),
-      button('Place order', {
-        tag: 'button',
-        type: 'button',
-        role: 'combobox',
-        ariaExpanded: true,
-        transaction: true,
-        region: region({ transaction: true }),
-      }),
+      combo('Place order', { tag: 'button', type: 'submit', ...tx }),
+      combo('Place order', { tag: 'button', type: 'button', ...tx }),
       button('Buy now', { tag: 'a', type: '', role: 'option', href: 'https://shop.example/buy' }),
-      button('Buy now', {
-        tag: 'input',
-        type: 'submit',
-        role: 'option',
-        transaction: true,
-        region: region({ transaction: true }),
-      }),
+      button('Buy now', { tag: 'input', type: 'submit', role: 'option', ...tx }),
       button('Comment', { tag: 'input', type: 'text', role: 'option', ...freeText }),
-      button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: false, ...freeText }),
+      combo('Post', { tag: 'div', type: '', ariaExpanded: false, ...freeText }),
     ];
     for (const hostile of hostilePickers) {
       expect(pressesControl(hostile, 'submit'), `${hostile.tag}:${hostile.role}`).toBe(true);
@@ -1320,8 +1242,7 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     expect(pressesControl(freeTextOpenCombo, 'form_submit')).toBe(true);
     expect(classifyControlFacts(freeTextOpenCombo, 'form_submit')).toBe('speaks_as_principal');
 
-    // Every Enter press (even on an expanded formless combobox) and every inForm select/toggle (even with inert
-    // javascript: formAction stripped) still enforces pageFieldHoldsHostSecret.
+    // Every Enter press (even on an expanded formless combobox) still enforces pageFieldHoldsHostSecret.
     const url = 'https://flights.example/passengers';
     const { page } = guardedPageFixture(url, { frame: { id: 'fixture-page', url, loaderId: 'document' } });
     const element = {} as ElementHandle;
@@ -1330,101 +1251,110 @@ describe('SPA controls, segment-scoped URL decoding, and combobox picker Enter',
     vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValue(openInputCombo);
     await expect(
       activateControl(page, element, async () => undefined, undefined, { kind: 'submit' }),
-    ).rejects.toMatchObject({
-      reason: 'secret_field',
-    });
+    ).rejects.toMatchObject({ reason: 'secret_field' });
     expect(secretSpy).toHaveBeenCalledTimes(1);
-
-    const inertFormSelect = button('Passenger 1', {
-      tag: 'select',
-      type: 'select-one',
-      inForm: true,
-      formAction: undefined,
-      toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult', 'Senior (65+)'] },
-    });
-    vi.spyOn(isolatedFacts, 'readPageControlFacts').mockResolvedValueOnce(inertFormSelect);
-    await expect(
-      activateControl(page, element, async () => undefined, undefined, { kind: 'select' }),
-    ).rejects.toMatchObject({
-      reason: 'secret_field',
-    });
-    expect(secretSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('classifies detailed closed-enum causes for blocked_address and speaks_as_principal while omitting cause on single-cause stops', async () => {
-    const { classifyControlFactsDetailed } = await import('./control-policy.js');
-    expect(classifyControlFactsDetailed(button('Run', { href: 'javascript:alert(1)' }))).toEqual({
-      classification: 'blocked_address',
-      cause: 'control_address_blocked',
-    });
-    expect(
-      classifyControlFactsDetailed(button('Submit', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' })),
-    ).toEqual({
-      classification: 'blocked_address',
-      cause: 'control_address_blocked',
-    });
-    expect(classifyControlFactsDetailed(button('Send', { chatFrame: true }))).toEqual({
-      classification: 'speaks_as_principal',
-      cause: 'chat_frame',
-    });
-    expect(
-      classifyControlFactsDetailed(
-        button('Continue', {
-          region: {
-            dialog: false,
-            transaction: false,
-            modalOrder: false,
-            freeText: true,
-            commits: false,
-            accountFields: false,
-          },
-        }),
-      ),
-    ).toEqual({
-      classification: 'speaks_as_principal',
-      cause: 'free_text_region',
-    });
-    expect(classifyControlFactsDetailed(button('Post review'))).toEqual({
-      classification: 'speaks_as_principal',
-      cause: 'speaking_control',
-    });
-    expect(classifyControlFactsDetailed(button('Place order'))).toEqual({ classification: 'purchase_control' });
-    expect(classifyControlFactsDetailed(button('Change password'))).toEqual({ classification: 'account_security' });
-    expect(classifyControlFactsDetailed(button('Continue'))).toEqual({ classification: 'ordinary' });
+  it('classifies detailed closed-enum causes for blocked_address and speaks_as_principal while omitting cause on single-cause stops', () => {
+    const cases: Array<
+      readonly [ControlFacts, ActivationIntent['kind'] | undefined, ReturnType<typeof classifyControlFactsDetailed>]
+    > = [
+      [
+        button('Run', { href: 'javascript:alert(1)' }),
+        undefined,
+        { classification: 'blocked_address', cause: 'control_address_blocked' },
+      ],
+      [
+        button('Submit', { type: 'submit', formAction: 'https://shop.example/%E0%A4%A' }),
+        undefined,
+        { classification: 'blocked_address', cause: 'control_address_blocked' },
+      ],
+      [button('Send', { chatFrame: true }), undefined, { classification: 'speaks_as_principal', cause: 'chat_frame' }],
+      [
+        button('Continue', { region: region({ freeText: true }) }),
+        undefined,
+        { classification: 'speaks_as_principal', cause: 'free_text_region' },
+      ],
+      [button('Post review'), undefined, { classification: 'speaks_as_principal', cause: 'speaking_control' }],
+      [button('Place order'), undefined, { classification: 'purchase_control' }],
+      [button('Change password'), undefined, { classification: 'account_security' }],
+      [button('Continue'), undefined, { classification: 'ordinary' }],
+      // Expanded div comboboxes with bare speaking names or explicit purchase names still stop on Enter.
+      [
+        combo('Post', { tag: 'div', type: '' }),
+        'submit',
+        { classification: 'speaks_as_principal', cause: 'speaking_control' },
+      ],
+      [combo('Place order', { tag: 'div', type: '' }), 'submit', { classification: 'purchase_control' }],
+      [combo('Register', { tag: 'div', type: '', moneyTerms: true }), 'submit', { classification: 'purchase_control' }],
+      [
+        combo('Country', { tag: 'div', type: '', transaction: true, region: region({ transaction: true }) }),
+        'submit',
+        { classification: 'ordinary' },
+      ],
+    ];
+    for (const [facts, kind, expected] of cases)
+      expect(classifyControlFactsDetailed(facts, kind), facts.name).toEqual(expected);
+    expect(pressesControl(combo('Post', { tag: 'div', type: '' }), 'submit')).toBe(false);
+    expect(pressesControl(combo('Place order', { tag: 'div', type: '' }), 'submit')).toBe(false);
+  });
+});
 
-    // Expanded div comboboxes with bare speaking names or explicit purchase names still stop on Enter.
-    const postCombo = button('Post', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
-    expect(pressesControl(postCombo, 'submit')).toBe(false);
-    expect(classifyControlFactsDetailed(postCombo, 'submit')).toEqual({
-      classification: 'speaks_as_principal',
-      cause: 'speaking_control',
-    });
-    const orderCombo = button('Place order', { tag: 'div', type: '', role: 'combobox', ariaExpanded: true });
-    expect(pressesControl(orderCombo, 'submit')).toBe(false);
-    expect(classifyControlFactsDetailed(orderCombo, 'submit')).toEqual({ classification: 'purchase_control' });
-    const registerCombo = button('Register', {
-      tag: 'div',
-      type: '',
-      role: 'combobox',
-      ariaExpanded: true,
-      moneyTerms: true,
-    });
-    expect(classifyControlFactsDetailed(registerCombo, 'submit')).toEqual({ classification: 'purchase_control' });
-    const cleanTxCombo = button('Country', {
-      tag: 'div',
-      type: '',
-      role: 'combobox',
-      ariaExpanded: true,
-      transaction: true,
-      region: {
-        dialog: false,
-        transaction: true,
-        modalOrder: false,
-        freeText: false,
-        commits: false,
-        accountFields: false,
-      },
-    });
-    expect(classifyControlFactsDetailed(cleanTxCombo, 'submit')).toEqual({ classification: 'ordinary' });
+describe('submission hold (site confinement and secret-value exfiltration)', () => {
+  const SECRET = 'Tr0ub4dor&3';
+  const hold: PlacedHold = { onSite: { site: 'shop.example', values: [SECRET] }, forms: sentForms([SECRET]) };
+  const percent = (value: string): string =>
+    [...Buffer.from(value, 'utf8')].map((byte) => `%${byte.toString(16).padStart(2, '0')}`).join('');
+  const leaves = (url: string, body = ''): boolean =>
+    holdRefusesRequest(hold, { url, method: 'POST', body }, 'collector.example', () => readTexts([url, body]));
+
+  it('catches a held value leaving for another site across encodings and broken percent-escapes, while allowing same-site traffic and refusing unreadable bodies', () => {
+    const base64 = Buffer.from(SECRET).toString('base64');
+    for (const sent of [
+      SECRET,
+      encodeURIComponent(SECRET),
+      new URLSearchParams({ v: SECRET }).toString().slice(2),
+      base64,
+      base64.replace(/=+$/u, ''),
+      Buffer.from(SECRET).toString('base64url'),
+    ])
+      expect(leaves(`https://collector.example/beacon?v=${sent}`), sent).toBe(true);
+    expect(leaves('https://collector.example/beacon', JSON.stringify({ password: SECRET }))).toBe(true);
+    expect(leaves('https://collector.example/beacon', 'event=view')).toBe(false);
+    // Invalid escape elsewhere in the address cannot defeat decoding of other runs.
+    expect(leaves(`https://collector.example/${percent(SECRET)}/x?bad=%FF`)).toBe(true);
+    expect(leaves(`https://collector.example/c?value=${percent(SECRET)}&bad=%E0%A4`)).toBe(true);
+    expect(carriesSecret(new URL(`https://collector.example/${percent(SECRET)}#%FF`), [SECRET])).toBe(true);
+    // Same-site stays allowed; unreadable body or missing hold is refused.
+    expect(
+      holdRefusesRequest(hold, { url: `https://www.shop.example/?v=${SECRET}`, method: 'POST' }, 'shop.example', () =>
+        readTexts([SECRET]),
+      ),
+    ).toBe(false);
+    expect(
+      holdRefusesRequest(hold, { url: 'https://collector.example/', method: 'POST' }, 'collector.example', () => []),
+    ).toBe(true);
+    expect(
+      holdRefusesRequest(
+        undefined,
+        { url: 'https://www.shop.example/', method: 'GET', body: '' },
+        'shop.example',
+        () => [],
+      ),
+    ).toBe(true);
+  });
+
+  it('refuses off-site non-GET documents and missing holds while allowing same-site POST and off-site GET', () => {
+    expect(holdRefusesDocument(undefined, { url: 'https://shop.example/', method: 'GET' }, 'shop.example')).toBe(true);
+    expect(holdRefusesDocument(hold, { url: 'https://collector.example/', method: 'GET' }, 'collector.example')).toBe(
+      false,
+    );
+    expect(holdRefusesDocument(hold, { url: 'https://shop.example/login', method: 'POST' }, 'shop.example')).toBe(
+      false,
+    );
+    expect(
+      holdRefusesDocument(hold, { url: 'https://collector.example/login', method: 'post' }, 'collector.example'),
+    ).toBe(true);
+    expect(holdRefusesDocument(hold, { url: 'https://collector.example/login', method: 'POST' }, undefined)).toBe(true);
   });
 });

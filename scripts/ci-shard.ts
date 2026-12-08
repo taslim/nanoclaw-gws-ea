@@ -35,7 +35,6 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/index.lifecycle.test.ts',
   'src/modules/gws-ea-browser/reservation-execution.test.ts',
   'src/modules/gws-ea-browser/queue.test.ts',
-  'src/modules/gws-ea-browser/document-gate.test.ts',
   'src/modules/gws-ea-browser/resy-signature.test.ts',
 ]);
 

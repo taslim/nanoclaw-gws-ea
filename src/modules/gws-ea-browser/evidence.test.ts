@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 const root = await vi.hoisted(async () => {
@@ -17,6 +19,7 @@ import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../
 import {
   destroySessionMailbox,
   resolveSystemSession,
+  sessionDir,
   withExistingMailboxSession,
   writeSessionMessage,
 } from '../../session-manager.js';
@@ -55,6 +58,9 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+async function setAnswer(id: string, frame: unknown): Promise<void> {
+  await getDb().run('UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?', JSON.stringify(frame), id);
+}
 async function accept(requestId: string, action = 'browser'): Promise<string> {
   const job = await store.jobForSession(session);
   if (!job) throw new Error('Expected native browser job');
@@ -189,7 +195,7 @@ it('uses each request’s own immutable outbound timestamp and projects metadata
   expect(JSON.stringify(evidence)).not.toContain(canary);
 });
 
-it('does not guess missing or ambiguous emissions, and never exports arbitrary result or error strings', async () => {
+it('does not guess missing or ambiguous emissions, allowlists operational codes, and strips private/continuation payloads', async () => {
   const content = JSON.stringify({ action: 'browser', requestId: 'ambiguous', text: canary });
   await outbound('ambiguous', content);
   vi.setSystemTime(new Date(at(1)));
@@ -197,16 +203,25 @@ it('does not guess missing or ambiguous emissions, and never exports arbitrary r
   const ambiguous = await accept('ambiguous');
   const internal = await accept('host-internal', 'browser_purchase_commit');
   const erroneous = await accept('error');
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { status: canary, reason: canary } }),
-    ambiguous,
-  );
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: false, error: { code: 'forbidden', message: canary } }),
-    erroneous,
-  );
+  const unconfirmed = await accept('unconfirmed', 'purchase');
+  const batchStop = await accept('batch-stop', 'browser');
+  const preparing = await accept('preparing', 'purchase');
+  const changed = await accept('changed', 'purchase');
+  await setAnswer(ambiguous, { ok: true, data: { status: canary, reason: canary } });
+  await setAnswer(erroneous, { ok: false, error: { code: 'forbidden', message: canary } });
+  await setAnswer(unconfirmed, { ok: true, data: { status: 'unconfirmed', attempt_id: canary } });
+  await setAnswer(batchStop, {
+    ok: true,
+    data: {
+      status: 'stopped',
+      reason: 'purchase_control',
+      continuation: { status: 'ready', target: { ref: canary, generation: 7 } },
+      observation: { snapshot: canary },
+    },
+  });
+  await setAnswer(preparing, { ok: true, data: { status: 'not_a_purchase', reason: 'preparing', message: canary } });
+  await setAnswer(changed, { ok: true, data: { status: 'not_a_purchase', reason: 'changed', message: canary } });
+
   const evidence = await readBrowserEvidence(thread);
   expect(evidence.requests.find((request) => request.id === ambiguous)).toMatchObject({
     emittedAt: null,
@@ -218,84 +233,58 @@ it('does not guess missing or ambiguous emissions, and never exports arbitrary r
     status: 'error',
     reason: 'forbidden',
   });
-  expect(JSON.stringify(evidence)).not.toContain(canary);
-});
-
-it('records an unconfirmed purchase as its operational code, never its attempt id', async () => {
-  // The agent-runner's description test holds every code with an underscore that a browser tool names to this same
-  // list; `unconfirmed` has none, so its place in the list is proven here.
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { status: 'unconfirmed', attempt_id: canary } }),
-    await accept('unconfirmed', 'purchase'),
-  );
-  const evidence = await readBrowserEvidence(thread);
-  expect(evidence.requests).toMatchObject([{ status: 'unconfirmed', reason: null }]);
-  expect(JSON.stringify(evidence)).not.toContain(canary);
-});
-
-it('projects purchase preparation and changed reasons as operational codes without exposing continuation targets', async () => {
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({
-      ok: true,
-      data: {
-        status: 'stopped',
-        reason: 'purchase_control',
-        continuation: { status: 'ready', target: { ref: canary, generation: 7 } },
-        observation: { snapshot: canary },
-      },
-    }),
-    await accept('batch-stop', 'browser'),
-  );
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { status: 'not_a_purchase', reason: 'preparing', message: canary } }),
-    await accept('preparing', 'purchase'),
-  );
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { status: 'not_a_purchase', reason: 'changed', message: canary } }),
-    await accept('changed', 'purchase'),
-  );
-  const evidence = await readBrowserEvidence(thread);
-  expect(evidence.requests.map(({ requestId, status, reason }) => [requestId, status, reason])).toEqual(
+  expect(evidence.requests.find((request) => request.id === unconfirmed)).toMatchObject({
+    status: 'unconfirmed',
+    reason: null,
+  });
+  expect(
+    evidence.requests
+      .filter((request) => ['batch-stop', 'preparing', 'changed'].includes(request.requestId))
+      .map(({ requestId, status, reason }) => [requestId, status, reason]),
+  ).toEqual(
     expect.arrayContaining([
       ['batch-stop', 'stopped', 'purchase_control'],
       ['preparing', 'not_a_purchase', 'preparing'],
       ['changed', 'not_a_purchase', 'changed'],
     ]),
   );
-  expect(evidence.requests).toHaveLength(3);
   expect(JSON.stringify(evidence)).not.toContain(canary);
   expect(JSON.stringify(evidence)).not.toContain('continuation');
 });
 
 it('leaves truncated mailbox timing unavailable and never provisions an absent mailbox', async () => {
   await accept('old-request');
-  await withExistingMailboxSession(session.agent_group_id, session.id, async (mailbox) => {
-    for (let index = 0; index < 2_000; index++) {
-      await mailbox.insertMessage({
-        id: `inbound-${index}`,
-        timestamp: at(0),
-        kind: 'chat',
-        platformId: null,
-        channelType: 'agent',
-        threadId: thread,
-        content: canary,
-        processAfter: null,
-        recurrence: null,
-      });
-      await mailbox.writeDirect({
-        id: index === 0 ? 'old-request' : `outbound-${index}`,
-        kind: 'system',
-        channelType: null,
-        platformId: null,
-        threadId: null,
-        content: JSON.stringify({ action: 'browser', requestId: `request-${index}` }),
-      });
-    }
-  });
+  await withExistingMailboxSession(session.agent_group_id, session.id, async () => undefined);
+  const folder = sessionDir(session.agent_group_id, session.id);
+  const inboundDb = new Database(path.join(folder, 'inbound.db'));
+  const outboundDb = new Database(path.join(folder, 'outbound.db'));
+  try {
+    const insertIn = inboundDb.prepare(
+      'INSERT INTO messages_in (id, seq, kind, timestamp, trigger, channel_type, thread_id, content) VALUES (?, ?, ?, ?, 1, ?, ?, ?)',
+    );
+    const insertOut = outboundDb.prepare(
+      'INSERT INTO messages_out (id, seq, timestamp, kind, content) VALUES (?, ?, ?, ?, ?)',
+    );
+    inboundDb.transaction(() => {
+      for (let index = 0; index < 2_000; index++) {
+        insertIn.run(`inbound-${index}`, (index + 1) * 2, 'chat', at(0), 'agent', thread, canary);
+      }
+    })();
+    outboundDb.transaction(() => {
+      for (let index = 0; index < 2_000; index++) {
+        insertOut.run(
+          index === 0 ? 'old-request' : `outbound-${index}`,
+          index * 2 + 1,
+          at(0),
+          'system',
+          JSON.stringify({ action: 'browser', requestId: `request-${index}` }),
+        );
+      }
+    })();
+  } finally {
+    inboundDb.close();
+    outboundDb.close();
+  }
   expect(await readBrowserEvidence(thread)).toMatchObject({
     job: { firstInboundAt: null },
     requests: [{ emittedAt: null }],
@@ -307,7 +296,7 @@ it('leaves truncated mailbox timing unavailable and never provisions an absent m
     requests: [{ emittedAt: null }],
   });
   expect(fs.readdirSync(root, { recursive: true }).sort()).toEqual(files);
-}, 30_000);
+});
 
 it('refuses unknown, unstarted, foreign and closed origins without creating jobs or mailbox files', async () => {
   const before = fs.readdirSync(root, { recursive: true }).sort();
@@ -390,21 +379,29 @@ it('attributes shared watch checks only to persisted consumer watches for this j
   expect(await readBrowserEvidence(thread)).toMatchObject({ watchNextCheckAt: null });
 });
 
-it('projects fresh bounded provenance and recording from both success and native error envelopes', async () => {
+it('projects bounded provenance, recording, and closed-enum stop causes from success and error envelopes while stripping arbitrary strings', async () => {
+  const diagBase = (requestId: string, events: unknown[], extra: Record<string, unknown> = {}) => ({
+    schema_version: 1,
+    job_id: thread,
+    request_id: requestId,
+    action: 'browser',
+    runtime: { node: '22.0.0' },
+    events,
+    omitted_events: 0,
+    ...extra,
+  });
   const success = await accept('provenance');
   const failure = await accept('provenance-error');
+  const validCause = await accept('valid-cause');
+  const taintedCause = await accept('tainted-cause');
+
   for (const [id, ok] of [
     [success, true],
     [failure, false],
   ] as const) {
-    const diagnostics = {
-      schema_version: 1,
-      job_id: thread,
-      request_id: id,
-      action: 'browser',
-      action_index: 0,
-      runtime: { playwright: '1.64.0', chrome: '155.0.0.0', node: '22.0.0', headers: canary },
-      events: [
+    const diagnostics = diagBase(
+      id,
+      [
         {
           source: 'http_response',
           site: 'fixture.example',
@@ -439,27 +436,66 @@ it('projects fresh bounded provenance and recording from both success and native
         },
         { source: canary, elapsed_ms: 8 },
       ],
-      omitted_events: 2,
-      screenshot: canary,
-    };
+      {
+        action_index: 0,
+        runtime: { playwright: '1.64.0', chrome: '155.0.0.0', node: '22.0.0', headers: canary },
+        omitted_events: 2,
+        screenshot: canary,
+      },
+    );
     const metadata = { diagnostics, recording: { status: 'unavailable', trace_indices: [2, 3], page: canary } };
-    await getDb().run(
-      'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-      JSON.stringify(
-        ok
-          ? { ok, data: { status: 'stopped', reason: 'challenge', ...metadata, observation: canary } }
-          : { ok, error: { code: 'handler-error', message: canary, metadata } },
-      ),
+    await setAnswer(
       id,
+      ok
+        ? { ok, data: { status: 'stopped', reason: 'challenge', ...metadata, observation: canary } }
+        : { ok, error: { code: 'handler-error', message: canary, metadata } },
     );
   }
+  await setAnswer(validCause, {
+    ok: true,
+    data: {
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      diagnostics: diagBase(validCause, [
+        {
+          source: 'host_refusal',
+          category: 'action',
+          site: 'ticketmaster.com',
+          rule: 'not_actionable',
+          cause: 'target_covered',
+          elapsed_ms: 12,
+        },
+      ]),
+    },
+  });
+  await setAnswer(taintedCause, {
+    ok: true,
+    data: {
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: canary,
+      diagnostics: diagBase(taintedCause, [
+        {
+          source: 'host_refusal',
+          category: 'action',
+          site: 'ticketmaster.com',
+          rule: 'not_actionable',
+          cause: canary,
+          elapsed_ms: 14,
+        },
+      ]),
+    },
+  });
+
   const evidence = await readBrowserEvidence(thread);
-  for (const request of evidence.requests) {
+  for (const id of [success, failure]) {
+    const request = evidence.requests.find((candidate) => candidate.id === id);
     expect(request).toMatchObject({
       diagnostics: {
         schema_version: 1,
         job_id: thread,
-        request_id: request.id,
+        request_id: id,
         action: 'browser',
         action_index: 0,
         runtime: { playwright: '1.64.0', chrome: '155.0.0.0', node: '22.0.0' },
@@ -493,106 +529,7 @@ it('projects fresh bounded provenance and recording from both success and native
       recording: { status: 'unavailable', trace_indices: [2, 3] },
     });
   }
-  expect(evidence.requests.map(({ status, reason }) => [status, reason])).toEqual(
-    expect.arrayContaining([
-      ['stopped', 'challenge'],
-      ['error', 'handler-error'],
-    ]),
-  );
-  expect(JSON.stringify(evidence)).not.toContain(canary);
-  expect(JSON.stringify(evidence)).not.toMatch(/screenshot|headers|raw_error|observation|body|https:/u);
-  const diagnostics = {
-    schema_version: 1,
-    job_id: thread,
-    request_id: success,
-    action: 'browser',
-    runtime: { node: '22.0.0' },
-    events: Array.from({ length: 70 }, () => ({ source: 'runtime_error', category: 'execution', elapsed_ms: 1 })),
-    omitted_events: 2,
-  };
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { diagnostics } }),
-    success,
-  );
-  const bounded = (await readBrowserEvidence(thread)).requests.find((request) => request.id === success);
-  expect(bounded?.diagnostics?.events).toHaveLength(64);
-  expect(bounded?.diagnostics?.omitted_events).toBe(8);
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({ ok: true, data: { diagnostics: { ...diagnostics, job_id: canary } } }),
-    success,
-  );
-  expect(
-    (await readBrowserEvidence(thread)).requests.find((request) => request.id === success)?.diagnostics,
-  ).toBeUndefined();
-});
-
-it('projects allowlisted closed-enum stop causes on requests and host_refusal events while stripping arbitrary strings', async () => {
-  const valid = await accept('valid-cause');
-  const tainted = await accept('tainted-cause');
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({
-      ok: true,
-      data: {
-        status: 'stopped',
-        reason: 'not_actionable',
-        cause: 'target_covered',
-        diagnostics: {
-          schema_version: 1,
-          job_id: thread,
-          request_id: valid,
-          action: 'browser',
-          runtime: { node: '22.0.0' },
-          events: [
-            {
-              source: 'host_refusal',
-              category: 'action',
-              site: 'ticketmaster.com',
-              rule: 'not_actionable',
-              cause: 'target_covered',
-              elapsed_ms: 12,
-            },
-          ],
-          omitted_events: 0,
-        },
-      },
-    }),
-    valid,
-  );
-  await getDb().run(
-    'UPDATE gws_ea_browser_requests SET answer_json=? WHERE id=?',
-    JSON.stringify({
-      ok: true,
-      data: {
-        status: 'stopped',
-        reason: 'not_actionable',
-        cause: canary,
-        diagnostics: {
-          schema_version: 1,
-          job_id: thread,
-          request_id: tainted,
-          action: 'browser',
-          runtime: { node: '22.0.0' },
-          events: [
-            {
-              source: 'host_refusal',
-              category: 'action',
-              site: 'ticketmaster.com',
-              rule: 'not_actionable',
-              cause: canary,
-              elapsed_ms: 14,
-            },
-          ],
-          omitted_events: 0,
-        },
-      },
-    }),
-    tainted,
-  );
-  const evidence = await readBrowserEvidence(thread);
-  expect(evidence.requests.find((request) => request.id === valid)).toMatchObject({
+  expect(evidence.requests.find((request) => request.id === validCause)).toMatchObject({
     status: 'stopped',
     reason: 'not_actionable',
     cause: 'target_covered',
@@ -608,9 +545,30 @@ it('projects allowlisted closed-enum stop causes on requests and host_refusal ev
       ],
     },
   });
-  const stripped = evidence.requests.find((request) => request.id === tainted);
+  const stripped = evidence.requests.find((request) => request.id === taintedCause);
   expect(stripped).toMatchObject({ status: 'stopped', reason: 'not_actionable' });
   expect(stripped).not.toHaveProperty('cause');
   expect(stripped?.diagnostics?.events[0]).not.toHaveProperty('cause');
+  expect(evidence.requests.map(({ status, reason }) => [status, reason])).toEqual(
+    expect.arrayContaining([
+      ['stopped', 'challenge'],
+      ['error', 'handler-error'],
+    ]),
+  );
   expect(JSON.stringify(evidence)).not.toContain(canary);
+  expect(JSON.stringify(evidence)).not.toMatch(/screenshot|headers|raw_error|observation|body|https:/u);
+
+  const overflow = diagBase(
+    success,
+    Array.from({ length: 70 }, () => ({ source: 'runtime_error', category: 'execution', elapsed_ms: 1 })),
+    { omitted_events: 2 },
+  );
+  await setAnswer(success, { ok: true, data: { diagnostics: overflow } });
+  const bounded = (await readBrowserEvidence(thread)).requests.find((request) => request.id === success);
+  expect(bounded?.diagnostics?.events).toHaveLength(64);
+  expect(bounded?.diagnostics?.omitted_events).toBe(8);
+  await setAnswer(success, { ok: true, data: { diagnostics: { ...overflow, job_id: canary } } });
+  expect(
+    (await readBrowserEvidence(thread)).requests.find((request) => request.id === success)?.diagnostics,
+  ).toBeUndefined();
 });

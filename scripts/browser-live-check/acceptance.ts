@@ -804,8 +804,8 @@ async function summarize(run: string): Promise<void> {
   if (report.status !== 'passed') process.exitCode = 1;
 }
 
-async function main(): Promise<void> {
-  const { command, flags } = parseArgs(process.argv.slice(2));
+export async function runAcceptanceCommand(argv: string[]): Promise<void> {
+  const { command, flags } = parseArgs(argv);
   if (command === 'help' || command === '--help') {
     process.stdout.write(
       'Post-merge owner dogfood acceptance. See scripts/browser-live-check/README.md.\nCommands: begin, observe, start, capture, scenario, scan, soak, summarize.\n',
@@ -972,7 +972,7 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  await main().catch((error: unknown) => {
+  await runAcceptanceCommand(process.argv.slice(2)).catch((error: unknown) => {
     process.stderr.write(`${error instanceof Error ? error.message : 'Browser acceptance command failed'}\n`);
     process.exitCode = 1;
   });
