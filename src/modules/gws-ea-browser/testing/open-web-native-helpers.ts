@@ -16,21 +16,23 @@ import {
 } from '../../../db/index.js';
 import { SqliteDriver } from '../../../db/drivers/sqlite.js';
 import { getDeliveryAction, setDeliveryAdapter } from '../../../delivery.js';
-import { resolveSession, resolveSystemSession } from '../../../session-manager.js';
-import type { Session } from '../../../types.js';
+import { resolveSession, resolveSystemSession, withExistingMailboxSession } from '../../../session-manager.js';
+import type { PendingApproval, Session } from '../../../types.js';
+import { handleApprovalsResponse } from '../../approvals/response-handler.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../../gws-ea-profile/db.js';
 import { upsertUser } from '../../permissions/db/users.js';
 import { upsertUserDm } from '../../permissions/db/user-dms.js';
 import '../../gws-ea-profile/index.js';
 import '../index.js';
-import type { BrowserExecutionContext } from '../actions.js';
+import type { BrowserAction, BrowserExecutionContext } from '../actions.js';
 import { configureBrowserCancellation } from '../cancel.js';
 import { BrowserStore } from '../db.js';
 import { setBrowserAdmissionReady } from '../group.js';
 import { createBrowserQueue } from '../index.js';
 import { prepareMerchantPage } from '../merchant-read.js';
 import { browserConsentMigration, browserRecipesMigration, browserSiteLeasesMigration } from '../migration.js';
-import type { OpenWebFixture } from '../open-web-native-fixture.js';
+import { observePage } from '../observe.js';
+import { refIn, type OpenWebFixture } from '../open-web-native-fixture.js';
 import { registerBrowserPurchaseDelivery, resumeBrowserPurchaseCommits } from '../purchase.js';
 import type { BrowserQueue } from '../queue.js';
 import { registerReservationGuaranteeDelivery } from '../reservation-guarantee.js';
@@ -67,7 +69,7 @@ export async function jobDb(...jobs: string[]): Promise<SqliteDriver> {
 }
 
 /** Job `job`'s request context over `page`, as the queue builds one. */
-export function jobContext(db: SqliteDriver, page: Page, job: string): BrowserExecutionContext {
+export function jobContext(db: SqliteDriver, page: Page, job: string, remainingMs = 30_000): BrowserExecutionContext {
   return {
     job: { id: job, thread_id: job },
     request: { id: `request-${randomUUID()}` },
@@ -76,7 +78,7 @@ export function jobContext(db: SqliteDriver, page: Page, job: string): BrowserEx
     page: async () => page,
     assertActive: async () => undefined,
     wakeWaiters: async () => undefined,
-    remaining: () => 30_000,
+    remaining: () => remainingMs,
     signal: new AbortController().signal,
   } as unknown as BrowserExecutionContext;
 }
@@ -209,4 +211,86 @@ export async function errandRequest(
   await host.queue.accept(action, content, host.errand, id);
   await host.queue.idle();
   return answerOf(host, id);
+}
+
+/** Shared errand-host query and approval helpers for native purchase test suites. */
+export function createErrandHelpers(fixture: () => OpenWebFixture, getHost: () => ErrandHost) {
+  const posts = (): string[] =>
+    fixture()
+      .requests.filter((request) => request.method !== 'GET')
+      .map((request) => request.url);
+  const cards = (): Array<{ pictures: unknown; files: readonly OutboundFile[] | undefined }> => {
+    const host = getHost();
+    return host.sent.flatMap((content, index) => {
+      const card = JSON.parse(content) as { type?: string; pictures?: unknown };
+      return card.type === 'ask_question' ? [{ pictures: card.pictures, files: host.attached[index] }] : [];
+    });
+  };
+  const answer = (id: string): Promise<Record<string, unknown>> => answerOf(getHost(), id);
+  const run = (id: string, actions: BrowserAction[]) => errandRequest(getHost(), id, 'browser', { actions });
+  const open = (url: string): Promise<Record<string, unknown>> =>
+    run(`open-${randomUUID()}`, [{ kind: 'navigate', url }]);
+  const purchase = async (name: string, id = `purchase-${randomUUID()}`): Promise<Record<string, unknown>> => {
+    const host = getHost();
+    const handler = getDeliveryAction('purchase');
+    if (!handler) throw new Error('purchase delivery missing');
+    await handler(
+      { action: 'purchase', requestId: id, target: refIn(await observePage(host.page), name) },
+      host.errand,
+    );
+    await host.queue.idle();
+    return answer(id);
+  };
+  const approvals = (): Promise<PendingApproval[]> =>
+    getDb().all<PendingApproval>('SELECT * FROM pending_approvals ORDER BY created_at');
+  const approve = async (approval: PendingApproval): Promise<void> => {
+    await handleApprovalsResponse({
+      questionId: approval.approval_id,
+      value: 'approve',
+      userId: PRINCIPAL,
+      channelType: 'gchat',
+      platformId: 'spaces/principal',
+      threadId: null,
+    });
+    await getHost().queue.idle();
+  };
+  const authorities = () =>
+    getDb().all<{ state: string; facts_json: string; outcome_json: string | null }>(
+      'SELECT state,facts_json,outcome_json FROM gws_ea_browser_authorities ORDER BY created_at',
+    );
+  const attempts = () =>
+    getDb().all<{
+      site: string;
+      platform: string | null;
+      account_key: string | null;
+      resolution: string | null;
+      merchant_record_id: string | null;
+    }>(
+      'SELECT site,platform,account_key,resolution,merchant_record_id FROM gws_ea_browser_purchase_attempts ORDER BY attempted_at',
+    );
+  const blocks = () => getDb().all<{ site: string }>('SELECT site FROM gws_ea_browser_purchase_blocks ORDER BY site');
+  const texts = async (into: Session): Promise<string[]> =>
+    (await withExistingMailboxSession(into.agent_group_id, into.id, (mailbox) =>
+      mailbox
+        .getInboundHistory(100)
+        .map((message) => (JSON.parse(message.content) as { text?: string }).text ?? '')
+        .reverse(),
+    )) ?? [];
+  const unconfirmedNotes = async (): Promise<string[]> =>
+    (await texts(getHost().main)).filter((text) => text.includes('so it is unconfirmed'));
+  return {
+    posts,
+    cards,
+    answer,
+    run,
+    open,
+    purchase,
+    approvals,
+    approve,
+    authorities,
+    attempts,
+    blocks,
+    texts,
+    unconfirmedNotes,
+  };
 }

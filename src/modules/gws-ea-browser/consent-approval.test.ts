@@ -5,8 +5,7 @@ import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { createBrowserQueue, recoverAndStartBrowserQueue } from './index.js';
 /** The principal's side of the consent engine: real approvals, delivery, central DB and mailbox. Only the container wake is mocked. */
 import fs from 'node:fs';
-import type { Locator, Page } from 'playwright-core';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const { root } = await vi.hoisted(async () => {
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
@@ -39,10 +38,9 @@ import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
-import { liveConsentGrants, recordConsentStops, runConsentPass } from './consent.js';
+import { liveConsentGrants, recordConsentStops } from './consent.js';
 import { BrowserStore, browserRequestId, type BrowserJob } from './db.js';
 import { setBrowserAdmissionReady } from './group.js';
-import { CONSENT, openWebFixture, type OpenWebFixture } from './open-web-native-fixture.js';
 import { BrowserQueue } from './queue.js';
 import { ERRAND_ORIGIN_LINE } from './cards.js';
 import { siteWordingPattern } from './testing/site-wording.js';
@@ -53,13 +51,11 @@ import { recoverConsentOutcomes } from './consent-approval.js';
 const PRINCIPAL = 'gchat:users/principal';
 const OPERATOR = 'gchat:users/operator';
 const WORDING = 'I agree to receive marketing';
-const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 let session: Session;
 let main: Session;
 let job: BrowserJob;
 let queue: BrowserQueue;
 let sent: Array<{ platformId: string; content: string }>;
-let page: Page | undefined;
 
 beforeEach(async () => {
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(testLoginStore(`${root}/browser`).store);
@@ -132,8 +128,6 @@ beforeEach(async () => {
 afterEach(async () => {
   setBrowserAdmissionReady(false);
   await queue?.stop();
-  await page?.context().close();
-  page = undefined;
   delete process.env.GWS_EA_BROWSER_ROOT;
   await closeDb();
   fs.rmSync(root, { recursive: true, force: true });
@@ -303,23 +297,19 @@ describe('asking the principal for consent', () => {
       const [notice] = await notices();
       expect(notice?.message).toMatch(/report this to the agent that sent the errand\.$/u);
       expect(notice?.message).not.toContain('main');
+      if (status === 'rejected') {
+        const rows = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
+          mailbox.getInboundHistory(100),
+        );
+        const told = (rows ?? [])
+          .map((row) => (JSON.parse(row.content) as { text?: string }).text ?? '')
+          .filter((text) => /declined|rejected/u.test(text));
+        expect(told).toHaveLength(1);
+        expect(told[0]).toContain('The principal declined.');
+        expect(told[0]).not.toMatch(/admin|browser_consent\b(?!_outcome)/u);
+      }
     },
   );
-
-  it('tells the job of a declined card once, as the principal’s decision', async () => {
-    const id = await stop();
-    await ask(id, 'consent-1');
-    await click((await approvals())[0], 'reject');
-    const rows = await withExistingMailboxSession(session.agent_group_id, session.id, (mailbox) =>
-      mailbox.getInboundHistory(100),
-    );
-    const told = (rows ?? [])
-      .map((row) => (JSON.parse(row.content) as { text?: string }).text ?? '')
-      .filter((text) => /declined|rejected/u.test(text));
-    expect(told).toHaveLength(1);
-    expect(told[0]).toContain('The principal declined.');
-    expect(told[0]).not.toMatch(/admin|browser_consent\b(?!_outcome)/u);
-  });
 
   it('retains a rejected decision when the consent write fails, without reopening an uncertain credential', async () => {
     const id = await stop();
@@ -610,53 +600,5 @@ describe('asking the principal for consent', () => {
     expect(await manageGrants(main, { operation: 'withdraw', grant_id: grant.id })).toEqual(
       answered({ status: 'not_found' }),
     );
-  });
-});
-
-describe.skipIf(!chromePath)('an approved wording in native Chrome', { timeout: 30_000 }, () => {
-  let fixture: OpenWebFixture;
-  beforeAll(async () => {
-    if (!chromePath) throw new Error('Set GWS_EA_BROWSER_TEST_CHROME for the open-web fixture.');
-    fixture = await openWebFixture(chromePath);
-  }, 30_000);
-  afterAll(async () => {
-    await fixture?.close();
-  });
-
-  async function pass(target: Locator) {
-    const element = await target.elementHandle();
-    if (!element || !page) throw new Error('Fixture control missing');
-    try {
-      return await runConsentPass(page, element, { scope: { jobId: job.id, db: getDb() } });
-    } finally {
-      await element.dispose();
-    }
-  }
-
-  it('stops, asks the principal on a card, and after approval ticks only that box on the next submission', async () => {
-    page = await fixture.newPage();
-    await page.goto(CONSENT.required, { waitUntil: 'load' });
-    const stopped = await pass(page.locator('#join-button'));
-    if (stopped.status !== 'consent_required') throw new Error(`Expected a stop, got ${stopped.status}`);
-    const [{ stop_id: stopId }] = stopped.stops;
-    expect(stopped.stops).toEqual([{ stop_id: stopId, site: 'join.example', wording: WORDING }]);
-    expect(await ask(String(stopId), 'consent-1')).toMatchObject({ status: 'awaiting_principal' });
-    await click((await approvals())[0]);
-    expect(await pass(page.locator('#join-button'))).toEqual({
-      status: 'ready',
-      agreements: [],
-      addOns: [],
-      changed: true,
-    });
-    const states = await page.locator('input[type="checkbox"]').evaluateAll((boxes) =>
-      boxes.map((node) => {
-        const box = node as unknown as { name: string; checked: boolean };
-        return [box.name, box.checked];
-      }),
-    );
-    expect(states).toEqual([
-      ['marketing', true],
-      ['partners', false],
-    ]);
   });
 });

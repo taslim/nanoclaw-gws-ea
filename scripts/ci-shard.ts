@@ -25,6 +25,7 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/open-web-native.purchases.test.ts',
   'src/modules/gws-ea-browser/open-web-native.purchases-flow.test.ts',
   'src/modules/gws-ea-browser/purchase.test.ts',
+  'src/modules/gws-ea-browser/document-gate-native.test.ts',
   'src/modules/gws-ea-browser/credential-native.test.ts',
   'src/modules/gws-ea-browser/fill-native.test.ts',
   'src/modules/gws-ea-browser/open-web-watch-native.test.ts',

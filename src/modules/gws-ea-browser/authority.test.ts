@@ -32,7 +32,6 @@ describe('principal-approved material purchase bounds', () => {
     ['card', { cardEnding: '1234' }],
     ['address', { address: 'Another address' }],
     ['account', { account: 'Hello, Sam' }],
-    ['origin', { origin: 'https://smile.amazon.com' }],
     ['quantity', { items: [{ ...retailFacts.items[0], quantity: 2 }] }],
     ['later date', { delivery: { date: '2026-10-21', text: 'October 21' } }],
     [

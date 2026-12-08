@@ -61,8 +61,16 @@ export function freeResyTable(): ResyFixtureState {
 }
 export async function resyFixture(
   chromePath: string,
-  state: ResyFixtureState,
-): Promise<{ browser: Browser; page: Page; submitted: () => number; close: () => Promise<void> }> {
+  initialState: ResyFixtureState,
+): Promise<{
+  browser: Browser;
+  page: Page;
+  newPage: () => Promise<Page>;
+  setState: (next: ResyFixtureState) => void;
+  submitted: () => number;
+  close: () => Promise<void>;
+}> {
+  let state = initialState;
   const root = mkdtempSync(join(tmpdir(), 'nanoclaw-resy-fixture-'));
   const sockets = new Set<Socket>();
   let submitted = 0;
@@ -163,12 +171,20 @@ export async function resyFixture(
     proxy: { server: `http://127.0.0.1:${proxyAddress.port}` },
     args: ['--ignore-certificate-errors'],
   });
-  const page = await browser.newPage();
-  // Classification reads each control in an isolated world, through the handoff a job context registers.
-  await prepareAuthenticationIsolation(page.context(), true);
+  const openPage = async (): Promise<Page> => {
+    const context = await browser.newContext();
+    await prepareAuthenticationIsolation(context, true);
+    return context.newPage();
+  };
+  const page = await openPage();
   return {
     browser,
     page,
+    newPage: openPage,
+    setState(next) {
+      state = next;
+      submitted = 0;
+    },
     submitted: () => submitted,
     async close() {
       await browser.close();

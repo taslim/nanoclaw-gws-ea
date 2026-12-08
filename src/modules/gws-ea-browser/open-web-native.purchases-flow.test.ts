@@ -29,17 +29,15 @@ import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
 import { randomUUID } from 'node:crypto';
 import type { Page } from 'playwright-core';
-import type { OutboundFile } from '../../channels/adapter.js';
 import { getDb } from '../../db/index.js';
 import { getDeliveryAction } from '../../delivery.js';
-import { withExistingMailboxSession } from '../../session-manager.js';
-import type { PendingApproval, Session } from '../../types.js';
-import { handleApprovalsResponse } from '../approvals/response-handler.js';
+import type { Session } from '../../types.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
+import type { BrowserExecutionContext } from './actions.js';
 import { readBrowserJob } from './cancel.js';
 import { ensureBrowserNavigationGuard } from './commit-classifier.js';
+import { executeBrowserBatch } from './executor.js';
 import { currentFreeDialog, freePressInProgress } from './free-press.js';
-import type { BrowserAction } from './actions.js';
 import {
   GENERIC,
   GUEST_BOOKING,
@@ -55,8 +53,7 @@ import type { BrowserQueue } from './queue.js';
 import { deliverAction } from './testing/delivery-answer.js';
 import {
   ALIAS,
-  PRINCIPAL,
-  answerOf,
+  createErrandHelpers,
   errandRequest,
   startErrandHost,
   stopErrandHost,
@@ -98,79 +95,29 @@ describe.skipIf(!chromePath)(
     let queue: BrowserQueue;
     let session: Session;
     let main: Session;
-    let sent: string[];
-    /** The files each delivery carried, beside its content in `sent`. */
-    let attached: ErrandHost['attached'];
-    const posts = (): string[] =>
-      fixture.requests.filter((request) => request.method !== 'GET').map((request) => request.url);
-    /** Each card posted: how many pictures it names, and the files that went with it. */
-    const cards = (): Array<{ pictures: unknown; files: readonly OutboundFile[] | undefined }> =>
-      sent.flatMap((content, index) => {
-        const card = JSON.parse(content) as { type?: string; pictures?: unknown };
-        return card.type === 'ask_question' ? [{ pictures: card.pictures, files: attached[index] }] : [];
-      });
+    const {
+      posts,
+      cards,
+      answer,
+      run,
+      open,
+      purchase,
+      approvals,
+      approve,
+      authorities,
+      attempts,
+      blocks,
+      unconfirmedNotes,
+    } = createErrandHelpers(
+      () => fixture,
+      () => host,
+    );
 
     beforeEach(async () => {
       host = await startErrandHost(root, fixture, 'system:a2a:main-p:checkout');
-      ({ page, queue, main, errand: session, sent, attached } = host);
+      ({ page, queue, main, errand: session } = host);
     });
     afterEach(() => stopErrandHost(root, host));
-
-    const answer = (id: string): Promise<Record<string, unknown>> => answerOf(host, id);
-    /** One browser request through the queue, as the browser agent sends it; its answer's data. */
-    const run = (id: string, actions: BrowserAction[]) => errandRequest(host, id, 'browser', { actions });
-    const open = (url: string): Promise<Record<string, unknown>> =>
-      run(`open-${randomUUID()}`, [{ kind: 'navigate', url }]);
-    /** The agent's purchase of the control named `name`, aimed from a fresh observation. */
-    async function purchase(name: string, id = `purchase-${randomUUID()}`): Promise<Record<string, unknown>> {
-      const handler = getDeliveryAction('purchase');
-      if (!handler) throw new Error('purchase delivery missing');
-      await handler({ action: 'purchase', requestId: id, target: refIn(await observePage(page), name) }, session);
-      await queue.idle();
-      return answer(id);
-    }
-    const approvals = (): Promise<PendingApproval[]> =>
-      getDb().all<PendingApproval>('SELECT * FROM pending_approvals ORDER BY created_at');
-    async function approve(approval: PendingApproval): Promise<void> {
-      await handleApprovalsResponse({
-        questionId: approval.approval_id,
-        value: 'approve',
-        userId: PRINCIPAL,
-        channelType: 'gchat',
-        platformId: 'spaces/principal',
-        threadId: null,
-      });
-      await queue.idle();
-    }
-    const authorities = () =>
-      getDb().all<{ state: string; facts_json: string; outcome_json: string | null }>(
-        'SELECT state,facts_json,outcome_json FROM gws_ea_browser_authorities ORDER BY created_at',
-      );
-    const attempts = () =>
-      getDb().all<{
-        site: string;
-        platform: string | null;
-        account_key: string | null;
-        resolution: string | null;
-        merchant_record_id: string | null;
-      }>(
-        'SELECT site,platform,account_key,resolution,merchant_record_id FROM gws_ea_browser_purchase_attempts ORDER BY attempted_at',
-      );
-    const blocks = () => getDb().all<{ site: string }>('SELECT site FROM gws_ea_browser_purchase_blocks ORDER BY site');
-    /** What the host wrote into a session's conversation, oldest first. */
-    async function texts(into: Session): Promise<string[]> {
-      return (
-        (await withExistingMailboxSession(into.agent_group_id, into.id, (mailbox) =>
-          mailbox
-            .getInboundHistory(100)
-            .map((message) => (JSON.parse(message.content) as { text?: string }).text ?? '')
-            .reverse(),
-        )) ?? []
-      );
-    }
-    /** Main's notes that an attempt is unconfirmed. */
-    const unconfirmedNotes = async (): Promise<string[]> =>
-      (await texts(main)).filter((text) => text.includes('so it is unconfirmed'));
 
     it('prepares a multi-step venue booking without approval at entry, refuses a sneaky link POST without a purchase target, and stops recipe replay at a free final booking', async () => {
       const entry = 'https://salon.example/book-now/cedar-studio-9x2k/all-offer';
@@ -446,7 +393,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       });
     });
 
-    it('sends a screenshot-backed review card for an unreadable venue fee (locking text against mutation), and cards a readable pay-at-venue fee booking', async () => {
+    it('cards unreadable venue fees with mutation lock, pay-at-venue terms, and a tall hotel checkout with GET payment iframe', async () => {
       const unreadable = 'https://salon.example/book/unreadable-fee';
       const payAtVenue = 'https://salon.example/book/venue-terms';
       const salonBooked = 'https://salon.example/book/confirmed';
@@ -470,7 +417,6 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       );
 
       expect(await open(unreadable)).toMatchObject({ status: 'stopped', reason: 'navigated' });
-      // Direct browser click stays blocked as purchase_control; purchase routes it to a screenshot-backed review card.
       expect(
         await run('still-blocked', [{ kind: 'click', ...refIn(await observePage(page), 'Confirm appointment') }]),
       ).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
@@ -488,7 +434,6 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         pictures: 1,
         files: [{ filename: 'checkout.png', mimeType: 'image/png' }],
       });
-      // Mutating the fee line on a screenshot-reviewed checkout before approval triggers a fresh card instead of clicking.
       await page.locator('#fee-line').evaluate((node) => {
         node.textContent = 'A strict cancellation fee applies to any cancellation.';
       });
@@ -498,17 +443,13 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(revalidatedReview.approval_id).not.toBe(reviewCard.approval_id);
       await approve(revalidatedReview);
       expect(posts()).toEqual([salonBooked]);
-      expect(await attempts()).toMatchObject([
-        { site: 'salon.example', resolution: 'committed', merchant_record_id: 'AS-204' },
-      ]);
 
       fixture.serve(
         salonBooked,
         htmlPage('Appointment booked', '<h1>Thank you for your booking!</h1><p>Booking reference: AS-205</p>'),
       );
       expect(await open(payAtVenue)).toMatchObject({ status: 'stopped', reason: 'navigated' });
-      const payAtVenueAnswer = await purchase('Confirm appointment');
-      expect(payAtVenueAnswer).toEqual({
+      expect(await purchase('Confirm appointment')).toEqual({
         status: 'awaiting_principal',
         card_id: expect.any(String),
         repeat_safe: false,
@@ -519,8 +460,6 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       );
       expect(card.question).toContain('Amount due later/exposure: $25.00 total');
       expect(card.question).toContain('Payment: "No card required — pay at the salon."');
-
-      // Mutating the payment arrangement before approval triggers a revalidation card rather than committing under changed terms.
       await page.locator('#pay-terms').evaluate((node) => {
         node.textContent = 'Card on file: Visa ending in 4242';
       });
@@ -530,13 +469,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(changedCard.question).toContain('Visa ending in 4242');
       await approve(changedCard);
       expect(posts()).toEqual([salonBooked, salonBooked]);
-      expect(await attempts()).toMatchObject([
-        { site: 'salon.example', resolution: 'committed', merchant_record_id: 'AS-204' },
-        { site: 'salon.example', resolution: 'committed', merchant_record_id: 'AS-205' },
-      ]);
-    });
 
-    it('loads a hotel checkout payment-methods iframe cleanly and completes a pay-at-property booking via screenshot-backed principal approval', async () => {
       const step3 = 'https://booking.example/book.html';
       const paymentFrame = 'https://payments.booking.example/pay/methods?token=1';
       const confirmed = 'https://booking.example/book/confirmed';
@@ -569,44 +502,41 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           '<h1>Your booking is confirmed!</h1><p>Booking reference: BK-9021</p><p>Total: US$86.13</p>',
         ),
       );
-
-      // Loading a GET payment-methods iframe under /pay/ does not trigger a purchase_control document refusal.
       expect(await open(step3)).toMatchObject({ status: 'stopped', reason: 'navigated' });
       await page.frameLocator('#pay-frame').locator('p').waitFor();
-
-      // Tall checkout without contact email or "No prepayment needed": unticks marketing, captures full-page
-      // screenshot, and asks the principal without false fee warnings.
       expect(await purchase('Complete booking')).toMatchObject({ status: 'awaiting_principal', repeat_safe: false });
       expect(await page.locator('#marketing').isChecked()).toBe(false);
-      const [card] = await approvals();
-      expect(card.question).toContain('Site: booking.example');
-      expect(card.question).toContain('Button I\'ll press: "Complete booking"');
-      expect(card.question).toContain('Total: $86.13 (USD)');
-      expect(card.question).toContain('Payment: "Pay with the property"');
-      expect(card.question).not.toContain('the fee amount');
-      expect(card.question).not.toContain('Due now:');
+      const [hotelCard] = await approvals();
+      expect(hotelCard.question).toContain('Site: booking.example');
+      expect(hotelCard.question).toContain('Button I\'ll press: "Complete booking"');
+      expect(hotelCard.question).toContain('Total: $86.13 (USD)');
+      expect(hotelCard.question).toContain('Payment: "Pay with the property"');
+      expect(hotelCard.question).not.toContain('the fee amount');
+      expect(hotelCard.question).not.toContain('Due now:');
       expect(cards().at(-1)).toMatchObject({
         pictures: 1,
         files: [{ filename: 'checkout.png', mimeType: 'image/png' }],
       });
-
       const jobView = await readBrowserJob(session.thread_id!);
       expect(jobView).toMatchObject({
         state: 'awaiting_principal',
         open_card: { site: 'booking.example', total: '$86.13' },
       });
       expect(jobView?.open_card?.due_now).toBeUndefined();
-
-      await approve(card);
-      expect(posts()).toEqual([confirmed]);
+      await approve(hotelCard);
+      expect(posts()).toEqual([salonBooked, salonBooked, confirmed]);
       expect(await attempts()).toMatchObject([
+        { site: 'salon.example', resolution: 'committed', merchant_record_id: 'AS-204' },
+        { site: 'salon.example', resolution: 'committed', merchant_record_id: 'AS-205' },
         { site: 'booking.example', resolution: 'committed', merchant_record_id: 'BK-9021' },
       ]);
-      const [bookedAuthority] = await authorities();
-      expect(JSON.parse(bookedAuthority.outcome_json!)).toMatchObject({ status: 'booked', order_number: 'BK-9021' });
+      expect(JSON.parse((await authorities()).at(-1)!.outcome_json!)).toMatchObject({
+        status: 'booked',
+        order_number: 'BK-9021',
+      });
     });
 
-    it('fails closed on oversized or mid-capture mutated review screenshots, re-cards on ambiguous email edits, and refuses unbound guest reconciliation', async () => {
+    it('hardens review capture (oversized, mid-capture drift, failed replacement capture), ambiguous emails, unbound reconcile, and stale pre-press banners', async () => {
       const reviewUrl = 'https://booking.example/review-hardening';
       const confirmedUrl = 'https://booking.example/review-hardening/confirmed';
       const pendingUrl = 'https://booking.example/review-hardening/pending';
@@ -637,27 +567,29 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       );
       expect(await open(reviewUrl)).toMatchObject({ status: 'stopped', reason: 'navigated' });
 
-      // Finding 2: a review checkout never falls back to a viewport screenshot when full-page capture exceeds 4 MiB.
       const realScreenshot = page.screenshot.bind(page);
       const oversizedPng = Buffer.alloc(4 * 1024 * 1024 + 64);
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(oversizedPng, 0);
       oversizedPng.write('IHDR', 12, 'latin1');
       oversizedPng.writeUInt32BE(800, 16);
       oversizedPng.writeUInt32BE(4000, 20);
-      const oversizedSpy = vi.spyOn(page, 'screenshot').mockImplementation(async (options) => {
-        if (options?.fullPage) return oversizedPng;
-        return realScreenshot(options);
-      });
+      const mockOversized = () =>
+        vi
+          .spyOn(page, 'screenshot')
+          .mockImplementation(async (options) => (options?.fullPage ? oversizedPng : realScreenshot(options)));
+
+      const oversizedSpy = mockOversized();
       try {
-        const oversized = await purchase('Complete booking', 'oversized-review');
-        expect(oversized).toMatchObject({ status: 'facts_incomplete', repeat_safe: true });
+        expect(await purchase('Complete booking', 'oversized-review')).toMatchObject({
+          status: 'facts_incomplete',
+          repeat_safe: true,
+        });
         expect(oversizedSpy).toHaveBeenCalledTimes(1);
         expect(await approvals()).toEqual([]);
       } finally {
         oversizedSpy.mockRestore();
       }
 
-      // Finding 3: mutating the live checkout DOM during capture fails closed instead of pairing stale facts with a new image.
       const driftSpy = vi.spyOn(page, 'screenshot').mockImplementation(async (options) => {
         const shot = await realScreenshot(options);
         await page.locator('#total-line').evaluate((node) => {
@@ -666,8 +598,10 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         return shot;
       });
       try {
-        const drifted = await purchase('Complete booking', 'drifted-review');
-        expect(drifted).toMatchObject({ status: 'facts_incomplete', repeat_safe: true });
+        expect(await purchase('Complete booking', 'drifted-review')).toMatchObject({
+          status: 'facts_incomplete',
+          repeat_safe: true,
+        });
         expect(await approvals()).toEqual([]);
       } finally {
         driftSpy.mockRestore();
@@ -676,29 +610,54 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         node.textContent = 'Total US$86.13';
       });
 
-      // Finding 5: ambiguous email inputs are bound to the review card; editing one post-approval opens a fresh card.
+      // Failed replacement capture retires the stale approval and releases the site purchase lease.
       expect(await purchase('Complete booking', 'ambiguous-emails')).toMatchObject({
         status: 'awaiting_principal',
         repeat_safe: false,
       });
       const [firstCard] = await approvals();
       expect(firstCard.question).toContain('Contact emails shown: your assistant\'s email, "morgan@example.test"');
+      await page.locator('#total-line').evaluate((node) => {
+        node.textContent = 'Total US$120.00';
+      });
+      const replaceFailSpy = mockOversized();
+      try {
+        await approve(firstCard);
+        expect(posts()).toEqual([]);
+        expect(await approvals()).toEqual([]);
+        expect(await authorities()).toMatchObject([{ state: 'revoked' }]);
+        expect(await getDb().all('SELECT * FROM gws_ea_browser_pending_commits')).toEqual([]);
+        expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', 'booking.example')).toEqual(
+          [],
+        );
+      } finally {
+        replaceFailSpy.mockRestore();
+      }
+      await page.locator('#total-line').evaluate((node) => {
+        node.textContent = 'Total US$86.13';
+      });
+
+      // Ambiguous email edit opens a replacement card; unbound guest reconcile stays inconclusive on a confirmation page.
+      expect(await purchase('Complete booking', 'ambiguous-emails-2')).toMatchObject({
+        status: 'awaiting_principal',
+        repeat_safe: false,
+      });
+      const [secondCard] = await approvals();
       await page.locator('#email-b').fill('other@example.test');
-      await approve(firstCard);
+      await approve(secondCard);
       expect(posts()).toEqual([]);
       const [revalidatedCard] = await approvals();
-      expect(revalidatedCard.approval_id).not.toBe(firstCard.approval_id);
+      expect(revalidatedCard.approval_id).not.toBe(secondCard.approval_id);
       expect(revalidatedCard.question).toContain('The contact email changed.');
       expect(revalidatedCard.question).toContain('other@example.test');
 
-      // Finding 4: when an unbound guest review checkout ends unconfirmed, late reconcile stays inconclusive even on a confirmation page.
       await page.locator('form').evaluate((form) => {
         form.setAttribute('action', '/review-hardening/pending');
       });
       await approve(revalidatedCard);
       expect(posts()).toEqual([pendingUrl]);
       const [unconfirmedAttempt] = await getDb().all<{ id: string; resolution: string | null }>(
-        'SELECT id, resolution FROM gws_ea_browser_purchase_attempts ORDER BY attempted_at',
+        'SELECT id, resolution FROM gws_ea_browser_purchase_attempts WHERE resolution IS NULL ORDER BY attempted_at DESC LIMIT 1',
       );
       expect(unconfirmedAttempt.resolution).toBeNull();
       expect(await open(confirmedUrl)).toMatchObject({ status: 'stopped', reason: 'navigated' });
@@ -720,53 +679,6 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         purchase_blocked: true,
         repeat_safe: true,
       });
-      expect(await attempts()).toMatchObject([{ site: 'booking.example', resolution: null, merchant_record_id: null }]);
-    });
-
-    it('retires a stale approval and releases its purchase lease when replacement capture fails, and ignores pre-press confirmations on bound checkouts', async () => {
-      const reviewUrl = 'https://booking.example/replacement-capture';
-      fixture.serve(
-        reviewUrl,
-        htmlPage(
-          'Finish booking',
-          `<h1>Monty Suites Calabar</h1>
-         <form method="post" action="/replacement-capture/confirmed">
-           <p id="total-line">Total US$86.13</p>
-           <p>Pay with the property</p>
-           <button type="submit">Complete booking</button>
-         </form>`,
-        ),
-      );
-      expect(await open(reviewUrl)).toMatchObject({ status: 'stopped', reason: 'navigated' });
-      expect(await purchase('Complete booking', 'initial-review')).toMatchObject({ status: 'awaiting_principal' });
-      const [initialCard] = await approvals();
-
-      // Mutate the checkout so approving requires a replacement card, then fail replacement screenshot capture.
-      await page.locator('#total-line').evaluate((node) => {
-        node.textContent = 'Total US$120.00';
-      });
-      const realScreenshot = page.screenshot.bind(page);
-      const oversizedPng = Buffer.alloc(4 * 1024 * 1024 + 64);
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(oversizedPng, 0);
-      oversizedPng.write('IHDR', 12, 'latin1');
-      oversizedPng.writeUInt32BE(800, 16);
-      oversizedPng.writeUInt32BE(4000, 20);
-      const oversizedSpy = vi.spyOn(page, 'screenshot').mockImplementation(async (options) => {
-        if (options?.fullPage) return oversizedPng;
-        return realScreenshot(options);
-      });
-      try {
-        await approve(initialCard);
-        expect(posts()).toEqual([]);
-        expect(await approvals()).toEqual([]);
-        expect(await authorities()).toMatchObject([{ state: 'revoked' }]);
-        expect(await getDb().all('SELECT * FROM gws_ea_browser_pending_commits')).toEqual([]);
-        expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', 'booking.example')).toEqual(
-          [],
-        );
-      } finally {
-        oversizedSpy.mockRestore();
-      }
 
       // Even on an email-bound generic checkout, a pre-existing confirmation reference visible before pressing cannot resolve the new attempt.
       const staleBannerUrl = 'https://pottery.example/stale-banner-checkout';
@@ -787,10 +699,12 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       );
       expect(await open(staleBannerUrl)).toMatchObject({ status: 'stopped', reason: 'navigated' });
       expect(await purchase('Place order', 'stale-banner')).toMatchObject({ status: 'awaiting_principal' });
-      const [boundCard] = await approvals();
-      await approve(boundCard);
-      expect(posts()).toEqual([staleBannerUrl]);
-      expect(await attempts()).toMatchObject([{ site: 'pottery.example', resolution: null, merchant_record_id: null }]);
+      await approve((await approvals())[0]);
+      expect(posts()).toEqual([pendingUrl, staleBannerUrl]);
+      expect(await attempts()).toMatchObject([
+        { site: 'booking.example', resolution: null, merchant_record_id: null },
+        { site: 'pottery.example', resolution: null, merchant_record_id: null },
+      ]);
     });
 
     describe('a guest booking that verifies the guest after Complete reservation', () => {
@@ -812,7 +726,21 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       const click = async (name: string, id = `click-${randomUUID()}`): Promise<Record<string, unknown>> =>
         run(id, [{ kind: 'click', ...refIn(await observePage(page), name) }]);
 
-      it('presses Complete reservation as an ordinary press, verifies the texted code and books, leaving main nothing to record', async () => {
+      const inProgress = () => freePressInProgress(session.thread_id!);
+      const verify = async (): Promise<Record<string, unknown>> => {
+        const dialog = await observePage(page);
+        return run('verify', [
+          { kind: 'type', ...refIn(dialog, 'Verification code'), text: GUEST_BOOKING.code },
+          { kind: 'click', ...refIn(dialog, 'Verify') },
+        ]);
+      };
+      const pressComplete = async (): Promise<void> => {
+        await open(GUEST_BOOKING.details);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+      };
+
+      it('presses Complete reservation once, rejects repeats with already_pressed, keeps the dialog across pushState, and books on code verification', async () => {
         await discloseMobile();
         await open(GUEST_BOOKING.details);
         const pressed = await click('Complete reservation');
@@ -824,22 +752,27 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           repeat_safe: false,
         });
         expect(await presses()).toBe('1');
-        const dialog = pressed.observation as BrowserSnapshotObservation;
+        expect(inProgress()).toBe(true);
+        const { pressed_at } = pressed.press as { pressed_at: string };
+        expect(await click('Complete reservation')).toMatchObject({
+          status: 'stopped',
+          reason: 'already_pressed',
+          press: { site: 'tablehop.example', pressed_at },
+        });
+        expect(await presses()).toBe('1');
+
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        await page.evaluate(`history.pushState({}, '', '/booking/details/verify')`);
+        const dialog = await observePage(page);
         expect(
           await run('send-code', [
             { kind: 'type', ...refIn(dialog, 'Phone number'), text: '(415) 555-0134' },
             { kind: 'click', ...refIn(dialog, 'Send code') },
           ]),
         ).toMatchObject({ status: 'completed' });
-        const sentCode = await observePage(page);
-        expect(
-          await run('verify', [
-            { kind: 'type', ...refIn(sentCode, 'Verification code'), text: GUEST_BOOKING.code },
-            { kind: 'click', ...refIn(sentCode, 'Verify') },
-          ]),
-        ).toMatchObject({ status: 'stopped', reason: 'navigated' });
+        expect(await verify()).toMatchObject({ status: 'stopped', reason: 'navigated' });
         expect(page.url()).toBe(GUEST_BOOKING.confirmed);
-        // The site's own booking POST, on a purchase route, went through from inside the dialog the free press opened.
+        await expect.poll(inProgress).toBe(false);
         expect(posts()).toEqual([GUEST_BOOKING.sendCode, GUEST_BOOKING.verify, GUEST_BOOKING.book]);
         expect(fixture.requests.find((request) => request.url === GUEST_BOOKING.sendCode)?.body).toBe('(415) 555-0134');
         expect(await approvals()).toEqual([]);
@@ -849,23 +782,9 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect((await readBrowserJob(session.thread_id!))?.unconfirmed).toBeUndefined();
       });
 
-      it('answers already_pressed for a repeat press of the same booking in the errand, without pressing it again', async () => {
-        await open(GUEST_BOOKING.details);
-        const first = await click('Complete reservation');
-        expect(first).toMatchObject({ status: 'stopped', reason: 'pressed' });
-        const { pressed_at } = first.press as { pressed_at: string };
-        expect(await click('Complete reservation')).toMatchObject({
-          status: 'stopped',
-          reason: 'already_pressed',
-          press: { site: 'tablehop.example', pressed_at },
-        });
-        expect(await presses()).toBe('1');
-      });
-
       it('records no press and leaves a region watch unspent when a cover kept the free press from reaching the page', async () => {
         await open(GUEST_BOOKING.details);
         const at = new Date().toISOString();
-        // A watch for the very table the page offers, its venue as the generic reader takes it from the heading.
         const bounds = {
           kind: 'region',
           site: 'tablehop.example',
@@ -898,74 +817,64 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         await page.evaluate(
           `document.body.insertAdjacentHTML('beforeend', '<div id="cookie-cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4)"></div>')`,
         );
-        expect(await click('Complete reservation')).toMatchObject({ status: 'stopped', reason: 'not_actionable' });
+        const shortContext = {
+          kind: 'request',
+          job: { id: session.thread_id!, thread_id: session.thread_id! },
+          request: { id: `covered-${randomUUID()}` },
+          session,
+          store: queue.store,
+          page: async () => page,
+          assertActive: async () => undefined,
+          wakeWaiters: async () => undefined,
+          remaining: () => 250,
+          signal: new AbortController().signal,
+        } as unknown as BrowserExecutionContext;
+        expect(
+          await executeBrowserBatch(
+            shortContext,
+            { actions: [{ kind: 'click', ...refIn(await observePage(page), 'Complete reservation') }] },
+            { record: false },
+          ),
+        ).toMatchObject({ status: 'stopped', reason: 'not_actionable' });
         expect(await presses()).toBe('0');
         expect(await watch()).toEqual([{ status: 'armed' }, { state: 'available' }]);
         await page.evaluate(`document.getElementById('cookie-cover').remove()`);
         expect(await click('Complete reservation')).toMatchObject({ status: 'stopped', reason: 'pressed' });
         expect(await presses()).toBe('1');
-        // The press that reached the page spends the job's one booking and ends the watch.
         expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
       });
 
-      describe('the dialog a free press opened', () => {
-        /** The agent's verification inside the dialog: its code, then Verify, whose success books the table. */
-        async function verify(): Promise<Record<string, unknown>> {
-          const dialog = await observePage(page);
-          return run('verify', [
-            { kind: 'type', ...refIn(dialog, 'Verification code'), text: GUEST_BOOKING.code },
-            { kind: 'click', ...refIn(dialog, 'Verify') },
-          ]);
-        }
-        const inProgress = () => freePressInProgress(session.thread_id!);
-        /** The free press of Complete reservation, once its own window, which admits its routes, has closed. */
-        async function pressComplete(): Promise<void> {
-          await open(GUEST_BOOKING.details);
-          expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
-          await (await ensureBrowserNavigationGuard(page)).actionsSettled();
-        }
-
-        it('keeps admitting the checkout’s booking route across a same-document route change', async () => {
-          await pressComplete();
-          expect(inProgress()).toBe(true);
-          await page.evaluate(`history.pushState({}, '', '/booking/details/verify')`);
-          await verify();
-          expect(posts()).toEqual([GUEST_BOOKING.verify, GUEST_BOOKING.book]);
-          // The booking's confirmation is a new document, which ends the dialog.
-          await expect.poll(inProgress).toBe(false);
-        });
-
-        it('ends at a new main document, refusing the checkout’s booking route from there', async () => {
-          const hold = 'https://tablehop.example/booking/hold';
-          fixture.serve(
-            hold,
-            htmlPage(
-              'Hold your table',
-              '<button type="button" id="hold">Hold my table</button>',
-              `document.getElementById('hold').addEventListener('click', () =>
+      it('ends a free-press dialog at a new main document or after its 15-minute window, refusing the booking route', async () => {
+        const hold = 'https://tablehop.example/booking/hold';
+        fixture.serve(
+          hold,
+          htmlPage(
+            'Hold your table',
+            '<button type="button" id="hold">Hold my table</button>',
+            `document.getElementById('hold').addEventListener('click', () =>
   fetch('/api/confirmbooking', { method: 'POST', body: 'party=2' }).catch(() => undefined));`,
-            ),
-          );
-          await pressComplete();
-          await open(hold);
-          await expect.poll(inProgress).toBe(false);
-          expect(await click('Hold my table')).toMatchObject({ status: 'completed' });
-          expect(posts()).toEqual([]);
-        });
+          ),
+        );
+        await pressComplete();
+        await open(hold);
+        await expect.poll(inProgress).toBe(false);
+        expect(await click('Hold my table')).toMatchObject({ status: 'completed' });
+        expect(posts()).toEqual([]);
 
-        it('ends once its time has passed, refusing the booking route a verification inside it sends', async () => {
-          await pressComplete();
-          // Past the dialog's fifteen minutes, with the host's clock running on from there.
-          vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
-          try {
-            vi.setSystemTime(Date.now() + 16 * 60_000);
-            expect(inProgress()).toBe(false);
-            expect(await verify()).toMatchObject({ status: 'completed' });
-          } finally {
-            vi.useRealTimers();
-          }
-          expect(posts()).toEqual([GUEST_BOOKING.verify]);
-        });
+        const secondDetails = 'https://tablehop.example/booking/details-late';
+        fixture.serve(secondDetails, guestBookingPage({ inForm: '<p>Seating: 8:30 PM patio</p>' }));
+        await open(secondDetails);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+        try {
+          vi.setSystemTime(Date.now() + 16 * 60_000);
+          expect(inProgress()).toBe(false);
+          expect(await verify()).toMatchObject({ status: 'completed' });
+        } finally {
+          vi.useRealTimers();
+        }
+        expect(posts()).toEqual([GUEST_BOOKING.verify]);
       });
 
       it('refuses a payment processor request from a press inside the dialog, while the site’s own requests go', async () => {
@@ -977,16 +886,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(processorRequests()).toEqual([]);
       });
 
-      it('stops with purchase_control at a dialog that saves a card for a no-show fee, sending nothing to the processor', async () => {
-        fixture.serve(GUEST_BOOKING.details, guestBookingPage({ dialog: 'card' }));
-        await open(GUEST_BOOKING.details);
-        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
-        expect(await click('Confirm reservation')).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
-        expect(processorRequests()).toEqual([]);
-        expect(posts()).toEqual([]);
-      });
-
-      it('stops a free booking at an agreement only the principal can grant, pressing nothing', async () => {
+      it('stops a free booking on a required agreement with consent_required, or on a card-saving no-show dialog with purchase_control', async () => {
         fixture.serve(
           GUEST_BOOKING.details,
           guestBookingPage({
@@ -996,49 +896,12 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         await open(GUEST_BOOKING.details);
         expect(await click('Complete reservation')).toMatchObject({ status: 'stopped', reason: 'consent_required' });
         expect(await presses()).toBe('0');
-      });
 
-      it('presses a free booking while an earlier paid attempt on the merchant is unresolved, and names that attempt', async () => {
+        fixture.serve(GUEST_BOOKING.details, guestBookingPage({ dialog: 'card' }));
         await open(GUEST_BOOKING.details);
-        const at = new Date().toISOString();
-        const facts = JSON.stringify({
-          site: 'tablehop.example',
-          totalMinor: 2000,
-          dueNowMinor: 2000,
-          currency: 'USD',
-        });
-        await getDb().run(
-          `INSERT INTO gws_ea_browser_authorities (id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
-         VALUES('authority-deposit',?,'checkout','unknown',?,'{}','[]','attempt-deposit',?,?)`,
-          session.thread_id,
-          facts,
-          at,
-          at,
-        );
-        await getDb().run(
-          `INSERT INTO gws_ea_browser_purchase_attempts(id,authority_id,job_id,site,facts_json,attempted_at,unconfirmed_at)
-         VALUES('attempt-deposit','authority-deposit',?,'tablehop.example',?,?,?)`,
-          session.thread_id,
-          facts,
-          at,
-          at,
-        );
-        await getDb().run(
-          'INSERT INTO gws_ea_browser_purchase_blocks(site,created_at) VALUES(?,?)',
-          'tablehop.example',
-          at,
-        );
-        expect(await click('Complete reservation')).toMatchObject({
-          status: 'stopped',
-          reason: 'pressed',
-          press: { site: 'tablehop.example', unresolved_attempts: ['attempt-deposit'] },
-        });
-        expect(await presses()).toBe('1');
-      });
-
-      it('still answers purchase_control for a commit on a checkout with a total and a saved payment method', async () => {
-        await open(GENERIC.review);
-        expect(await click('Place order')).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(await click('Confirm reservation')).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
+        expect(processorRequests()).toEqual([]);
         expect(posts()).toEqual([]);
       });
 

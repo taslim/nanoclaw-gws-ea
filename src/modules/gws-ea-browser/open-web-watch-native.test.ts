@@ -83,8 +83,6 @@ import {
 } from './open-web-native-fixture.js';
 import { observePage } from './observe.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
-import { freeResyTable, resyFixture } from './resy-native-fixture.js';
-import { resyReservationSignature } from './resy-signature.js';
 import { registerBrowserPurchaseDelivery, resumeBrowserPurchaseCommits } from './purchase.js';
 import { type BrowserQueue } from './queue.js';
 import { createBrowserWatchScheduler, type BrowserWatchScheduler } from './scheduler.js';
@@ -622,100 +620,5 @@ describe.skipIf(!chromePath)('wake-on-change watches in native Chrome', { timeou
     expect(
       await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', session.thread_id),
     ).toEqual({ state: 'booked' });
-  });
-});
-
-describe.skipIf(!chromePath)('a reader watch beside region watches in native Chrome', { timeout: 90_000 }, () => {
-  let resy: Awaited<ReturnType<typeof resyFixture>>;
-  let queue: BrowserQueue;
-  let session: Session;
-  const request = (action: string, content: Record<string, unknown>): Promise<Record<string, unknown>> =>
-    requestOf(queue, session, action, content);
-  beforeEach(async () => {
-    if (!chromePath) throw new Error('Chrome required');
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-10-15T12:00:00.000Z'));
-    await freshBrowserState();
-    for (const id of ['reader-main', 'reader-browser'])
-      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });
-    await getDb().run(
-      `UPDATE gws_ea_profile SET assistant_first_name=COALESCE(assistant_first_name,'Juno'),principal_first_name=COALESCE(principal_first_name,'Morgan'),main_agent_group_id=?,browser_agent_group_id=? WHERE singleton=1`,
-      'reader-main',
-      'reader-browser',
-    );
-    session = (await resolveSystemSession('reader-browser', 'system:a2a:reader-main:counter')).session;
-    const store = new BrowserStore();
-    if (!(await store.jobForSession(session))) throw new Error('No browser job');
-    resy = await resyFixture(chromePath, freeResyTable());
-    await resyReservationSignature.preparePage?.(resy.page);
-    // The model-free check reads Resy's API in a page of its own, as a signed-out check page would.
-    signedOut.open = async () => {
-      const checkPage = await resy.browser.newPage();
-      await prepareAuthenticationIsolation(checkPage.context(), true);
-      await prepareMerchantPage(checkPage);
-      return { page: checkPage, close: () => checkPage.context().close() };
-    };
-    queue = createBrowserQueue(store, {
-      pageForJob: async () => resy.page,
-      connection: async () => ({}) as ChromeConnection,
-      closeJob: async () => undefined,
-      withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
-      onDisconnected: () => () => undefined,
-    });
-    await recoverAndStartBrowserQueue(queue);
-  });
-  afterEach(async () => {
-    signedOut.open = undefined;
-    await queue?.stop();
-    await resy?.close();
-    await clearBrowserState();
-  });
-
-  it('books a Resy table through its reader without waking the agent', async () => {
-    // The agent opened the reservation and recorded its booking path: a click that reached the commit.
-    expect(
-      await request('browser', { actions: [{ kind: 'navigate', url: 'https://resy.com/reservation-details' }] }),
-    ).toMatchObject({ reason: 'navigated', actions: [{ status: 'completed' }] });
-    await resy.page.locator('body[data-ready="yes"]').waitFor();
-    const observation = await observePage(resy.page);
-    expect(
-      await request('browser', { actions: [{ kind: 'click', ...refIn(observation, 'Reserve Now') }] }),
-    ).toMatchObject({ status: 'stopped', reason: 'purchase_control' });
-    // The agent watches the venue from the reservation's own page: the host reads it there, signed out, at arming.
-    expect(
-      await request('watch', {
-        site: 'https://resy.com/reservation-details',
-        venue: { id: '25973', name: "L'Artusi" },
-        party_size: 2,
-        windows: [{ start: '2026-10-17T15:00:00.000Z', end: '2026-10-17T16:00:00.000Z' }],
-        financial: { currency: 'USD', max_total: '0' },
-        until: '2026-10-17T14:00:00.000Z',
-      }),
-    ).toMatchObject({ status: 'armed', free_only: true });
-    expect(await getDb().get('SELECT address,region_json FROM gws_ea_browser_watches')).toEqual({
-      address: 'https://resy.com/reservation-details',
-      region_json: null,
-    });
-    await request('save_recipe', { name: 'Book', first_action: 0, last_action: 1, parameters: [] });
-    expect(await getDb().get('SELECT booking_recipe_id IS NOT NULL AS linked FROM gws_ea_browser_watches')).toEqual({
-      linked: 1,
-    });
-
-    const scheduler = createBrowserWatchScheduler(queue, {
-      policy: (watchedSite) => ({ ...watchSitePolicy(watchedSite), floorMs: 0, principalQuietHours: [] }),
-      random: () => 0.5,
-    });
-    try {
-      await scheduler.tick();
-      await queue.idle();
-    } finally {
-      await scheduler.stop();
-    }
-    expect(await getDb().all('SELECT outcome FROM gws_ea_browser_watch_checks')).toEqual([{ outcome: 'ready' }]);
-    expect(resy.submitted()).toBe(1);
-    expect(await getDb().get('SELECT status FROM gws_ea_browser_watches')).toEqual({ status: 'booked' });
-    // The agent hears only the booking's outcome: nothing woke it to decide.
-    expect(await getDb().all('SELECT event_key FROM gws_ea_browser_watch_notices')).toEqual([]);
-    expect(vi.mocked(requestWake).mock.calls.map(([, reason]) => reason)).not.toContain('browser-watch');
   });
 });

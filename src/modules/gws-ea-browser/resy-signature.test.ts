@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { Frame, Page, Response } from 'playwright-core';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { resyReservationSignature } from './resy-signature.js';
 import { ensureBrowserNavigationGuard } from './commit-classifier.js';
 
@@ -242,89 +242,94 @@ function checkoutFixture(policy: string[] = []): ResyFixtureState {
     },
   };
 }
-async function loadFixture(state: ResyFixtureState): Promise<Awaited<ReturnType<typeof resyFixture>>> {
-  if (!chromePath) throw new Error('Set GWS_EA_BROWSER_TEST_CHROME for the owned TLS fixture');
-  const fixture = await resyFixture(chromePath, state);
-  await resyReservationSignature.preparePage?.(fixture.page);
-  await fixture.page.goto('https://resy.com/reservation-details');
-  await fixture.page.locator('body[data-ready="yes"]').waitFor();
-  return fixture;
-}
-// Each test generates a TLS key and launches a real Chrome, like the other native suites' 30-second budget.
 describe.skipIf(!chromePath)('source-backed Resy checkout in owned native Chrome', { timeout: 30_000 }, () => {
+  let fixture: Awaited<ReturnType<typeof resyFixture>>;
+  let activePage: Page | undefined;
+
+  beforeAll(async () => {
+    if (!chromePath) throw new Error('Set GWS_EA_BROWSER_TEST_CHROME for the owned TLS fixture');
+    fixture = await resyFixture(chromePath, checkoutFixture());
+    await fixture.page.context().close();
+  }, 30_000);
+  afterAll(async () => {
+    await fixture?.close();
+  });
+  afterEach(async () => {
+    await activePage?.context().close();
+    activePage = undefined;
+  });
+
+  async function loadPage(state: ResyFixtureState): Promise<Page> {
+    fixture.setState(state);
+    const page = await fixture.newPage();
+    activePage = page;
+    await resyReservationSignature.preparePage?.(page);
+    await page.goto('https://resy.com/reservation-details');
+    await page.locator('body[data-ready="yes"]').waitFor();
+    return page;
+  }
+
   it('settles fresh checkout captures after a second guarded navigation to the same document', async () => {
-    const fixture = await loadFixture(checkoutFixture());
-    try {
-      expect((await resyReservationSignature.readPurchase(fixture.page)).status).toBe('ready');
-      const guard = await ensureBrowserNavigationGuard(fixture.page);
-      await guard.runWithPolicy({ classify: () => 'ordinary' }, async () => {
-        await fixture.page.goto('https://resy.com/reservation-details');
-        await fixture.page.locator('body[data-ready="yes"]').waitFor();
-        expect((await resyReservationSignature.readPurchase(fixture.page)).status).toBe('ready');
-      });
-    } finally {
-      await fixture.close();
-    }
+    const page = await loadPage(checkoutFixture());
+    expect((await resyReservationSignature.readPurchase(page)).status).toBe('ready');
+    const guard = await ensureBrowserNavigationGuard(page);
+    await guard.runWithPolicy({ classify: () => 'ordinary' }, async () => {
+      await page.goto('https://resy.com/reservation-details');
+      await page.locator('body[data-ready="yes"]').waitFor();
+      expect((await resyReservationSignature.readPurchase(page)).status).toBe('ready');
+    });
   });
   it('reads explicit free facts and binds native commit result to the exact book token/card', async () => {
-    const fixture = await loadFixture(checkoutFixture());
-    try {
-      const checkout = await resyReservationSignature.readPurchase(fixture.page);
-      expect(checkout.status).toBe('ready');
-      if (checkout.status !== 'ready') throw new Error(checkout.status);
-      expect(checkout.facts).toMatchObject({
-        totalMinor: 0,
-        dueNowMinor: 0,
-        commitments: [],
-        cardEnding: null,
-        noCommitmentTerms: expect.any(String),
-        account: 'resy:72',
-        reservation: { partySize: 2, venueId: '25973' },
-      });
-      expect(JSON.stringify(checkout.facts)).not.toContain('secret-book-token');
-      const waiting = resyReservationSignature.waitForResult(fixture.page, 3000);
-      await checkout.element.click();
-      await waiting;
-      // A full confirmation navigation cannot erase the already bound native receipt.
-      await fixture.page.goto('https://resy.com/confirmation');
-      await fixture.page.locator('body[data-ready="yes"]').waitFor();
-      expect(fixture.submitted()).toBe(1);
-      expect(await resyReservationSignature.readEvidence(fixture.page)).toMatchObject({
-        resolution: 'committed',
-        recordId: '90123',
-        account: 'resy:72',
-        source: 'https://api.resy.com/3/book',
-        checkoutReference: checkout.facts.checkoutReference,
-      });
-      expect(redactPageText(fixture.page, 'secret-reservation-bearer')).toBe('[redacted]');
-      // Reading a new checkout cannot reuse the previous commit's expected binding.
-      await resyReservationSignature.readPurchase(fixture.page);
-      expect(await resyReservationSignature.readEvidence(fixture.page)).toBeUndefined();
-    } finally {
-      await fixture.close();
-    }
+    const page = await loadPage(checkoutFixture());
+    const checkout = await resyReservationSignature.readPurchase(page);
+    expect(checkout.status).toBe('ready');
+    if (checkout.status !== 'ready') throw new Error(checkout.status);
+    expect(checkout.facts).toMatchObject({
+      totalMinor: 0,
+      dueNowMinor: 0,
+      commitments: [],
+      cardEnding: null,
+      noCommitmentTerms: expect.any(String),
+      account: 'resy:72',
+      reservation: { partySize: 2, venueId: '25973' },
+    });
+    expect(JSON.stringify(checkout.facts)).not.toContain('secret-book-token');
+    const waiting = resyReservationSignature.waitForResult(page, 3000);
+    await checkout.element.click();
+    await waiting;
+    // A full confirmation navigation cannot erase the already bound native receipt.
+    await page.goto('https://resy.com/confirmation');
+    await page.locator('body[data-ready="yes"]').waitFor();
+    expect(fixture.submitted()).toBe(1);
+    expect(await resyReservationSignature.readEvidence(page)).toMatchObject({
+      resolution: 'committed',
+      recordId: '90123',
+      account: 'resy:72',
+      source: 'https://api.resy.com/3/book',
+      checkoutReference: checkout.facts.checkoutReference,
+    });
+    expect(redactPageText(page, 'secret-reservation-bearer')).toBe('[redacted]');
+    // Reading a new checkout cannot reuse the previous commit's expected binding.
+    await resyReservationSignature.readPurchase(page);
+    expect(await resyReservationSignature.readEvidence(page)).toBeUndefined();
   });
   it('reads a complete per-person policy and multiplies maximum exposure once', async () => {
-    const fixture = await loadFixture(
+    const page = await loadPage(
       checkoutFixture(['We have a 24-hour cancellation/no-show policy of $25 per person for guests booking with us.']),
     );
-    try {
-      const checkout = await resyReservationSignature.readPurchase(fixture.page);
-      expect(checkout).toMatchObject({
-        status: 'ready',
-        facts: {
-          totalMinor: 5000,
-          dueNowMinor: 0,
-          cardEnding: '4242',
-          commitments: [{ amountMinor: 2500, perPerson: true, cancellationDeadline: '2026-10-16T15:00:00.000Z' }],
-        },
-      });
-      expect(await resyReservationSignature.readReservationPolicy?.(fixture.page, '25973')).toMatchObject({
-        commitments: [{ amountMinor: 2500, perPerson: true, cancellationBeforeMs: 86_400_000 }],
-      });
-    } finally {
-      await fixture.close();
-    }
+    const checkout = await resyReservationSignature.readPurchase(page);
+    expect(checkout).toMatchObject({
+      status: 'ready',
+      facts: {
+        totalMinor: 5000,
+        dueNowMinor: 0,
+        cardEnding: '4242',
+        commitments: [{ amountMinor: 2500, perPerson: true, cancellationDeadline: '2026-10-16T15:00:00.000Z' }],
+      },
+    });
+    expect(await resyReservationSignature.readReservationPolicy?.(page, '25973')).toMatchObject({
+      commitments: [{ amountMinor: 2500, perPerson: true, cancellationBeforeMs: 86_400_000 }],
+    });
   });
   it('uses the published upper-bound fee grammar and refuses a calendar-day cutoff variant', async () => {
     const state = checkoutFixture([
@@ -334,97 +339,95 @@ describe.skipIf(!chromePath)('source-backed Resy checkout in owned native Chrome
       .venues[0].slots[0];
     slot.payment.cancellation_fee = 50;
     (state.details.cancellation as { fee: { amount: number } }).fee.amount = 50;
-    const fixture = await loadFixture(state);
-    try {
-      expect(await resyReservationSignature.readPurchase(fixture.page)).toMatchObject({
-        status: 'ready',
-        facts: { totalMinor: 10_000, commitments: [{ amountMinor: 5000, perPerson: true }] },
-      });
-      slot.payment.secs_cancel_cut_off = 86400;
-      slot.payment.time_cancel_cut_off = '17:00:00';
-      await fixture.page.reload();
-      await fixture.page.locator('body[data-ready="yes"]').waitFor();
-      expect(await resyReservationSignature.readPurchase(fixture.page)).toMatchObject({ status: 'terms_unavailable' });
-      expect(fixture.submitted()).toBe(0);
-    } finally {
-      await fixture.close();
-    }
+    const page = await loadPage(state);
+    expect(await resyReservationSignature.readPurchase(page)).toMatchObject({
+      status: 'ready',
+      facts: { totalMinor: 10_000, commitments: [{ amountMinor: 5000, perPerson: true }] },
+    });
+    slot.payment.secs_cancel_cut_off = 86400;
+    slot.payment.time_cancel_cut_off = '17:00:00';
+    await page.reload();
+    await page.locator('body[data-ready="yes"]').waitFor();
+    expect(await resyReservationSignature.readPurchase(page)).toMatchObject({ status: 'terms_unavailable' });
+    expect(fixture.submitted()).toBe(0);
   });
   it('binds the actual native commit node even when page code overrides matches', async () => {
-    const fixture = await loadFixture(checkoutFixture());
-    try {
-      const unknown = await fixture.page.locator('#unknown').elementHandle();
-      if (!unknown) throw new Error('Fixture control missing');
-      await unknown.evaluate((node) => {
-        node.textContent = 'Reserve Now';
-        node.matches = () => true;
-      });
-      expect(await resyReservationSignature.readPurchase(fixture.page, unknown)).toEqual({
-        status: 'facts_incomplete',
-        missing: ['the checkout page in the form the site normally shows it'],
-      });
-      expect(fixture.submitted()).toBe(0);
-    } finally {
-      await fixture.close();
-    }
+    const page = await loadPage(checkoutFixture());
+    const unknown = await page.locator('#unknown').elementHandle();
+    if (!unknown) throw new Error('Fixture control missing');
+    await unknown.evaluate((node) => {
+      node.textContent = 'Reserve Now';
+      node.matches = () => true;
+    });
+    expect(await resyReservationSignature.readPurchase(page, unknown)).toEqual({
+      status: 'facts_incomplete',
+      missing: ['the checkout page in the form the site normally shows it'],
+    });
+    expect(fixture.submitted()).toBe(0);
   });
-  it.each([
-    'double-confirm',
-    'missing-total',
-    'unknown-policy',
-    'party-drift',
-    'time-drift',
-    'hidden-deposit',
-    'structured-hold',
-  ])('refuses %s before a native commit', async (scenario) => {
-    const state = checkoutFixture();
-    if (scenario === 'double-confirm')
-      (state.details.config as Record<string, unknown>).double_confirmation = ['A further confirmation is needed'];
-    if (scenario === 'missing-total')
-      delete (state.details.payment as { amounts: Record<string, unknown> }).amounts.total;
-    if (scenario === 'unknown-policy') {
-      state.policy.push('Your card will be charged a monthly membership fee.');
-      (state.details.cancellation as { display: { policy: string[] } }).display.policy = state.policy;
-    }
-    if (scenario === 'party-drift') state.partyLabel = '4 Guests, Bar Counter';
-    if (scenario === 'time-drift') state.dateLabel = 'Sat, Oct 17, 2026 1:00 PM';
-    if (scenario === 'hidden-deposit') state.extraTerms = '<p>A $100 deposit will be charged later.</p>';
-    if (scenario === 'structured-hold') (state.details.payment as Record<string, unknown>).hold_amount = 100;
-    const fixture = await loadFixture(state);
-    try {
-      expect(await resyReservationSignature.readPurchase(fixture.page)).toMatchObject({
+  it('refuses double-confirm, missing-total, unknown-policy, party/time drift, hidden-deposit, and structured-hold before a native commit', async () => {
+    const page = await loadPage(checkoutFixture());
+    const scenarios = [
+      'double-confirm',
+      'missing-total',
+      'unknown-policy',
+      'party-drift',
+      'time-drift',
+      'hidden-deposit',
+      'structured-hold',
+    ] as const;
+    for (const scenario of scenarios) {
+      const state = checkoutFixture();
+      if (scenario === 'double-confirm')
+        (state.details.config as Record<string, unknown>).double_confirmation = ['A further confirmation is needed'];
+      if (scenario === 'missing-total')
+        delete (state.details.payment as { amounts: Record<string, unknown> }).amounts.total;
+      if (scenario === 'unknown-policy') {
+        state.policy.push('Your card will be charged a monthly membership fee.');
+        (state.details.cancellation as { display: { policy: string[] } }).display.policy = state.policy;
+      }
+      if (scenario === 'party-drift') state.partyLabel = '4 Guests, Bar Counter';
+      if (scenario === 'time-drift') state.dateLabel = 'Sat, Oct 17, 2026 1:00 PM';
+      if (scenario === 'hidden-deposit') state.extraTerms = '<p>A $100 deposit will be charged later.</p>';
+      if (scenario === 'structured-hold') (state.details.payment as Record<string, unknown>).hold_amount = 100;
+      fixture.setState(state);
+      await page.goto('https://resy.com/reservation-details');
+      await page.locator('body[data-ready="yes"]').waitFor();
+      expect(await resyReservationSignature.readPurchase(page), scenario).toMatchObject({
         status: 'terms_unavailable',
       });
-      expect(fixture.submitted()).toBe(0);
-    } finally {
-      await fixture.close();
+      expect(fixture.submitted(), scenario).toBe(0);
     }
   });
-  it.each(['book token', 'payment method'])('does not accept a different %s as the approved result', async (drift) => {
-    const state = checkoutFixture();
-    if (drift === 'book token') state.bookToken = 'different-book-token';
-    const fixture = await loadFixture(state);
-    try {
-      const checkout = await resyReservationSignature.readPurchase(fixture.page);
-      if (checkout.status !== 'ready') throw new Error(checkout.status);
-      const result = expect(resyReservationSignature.waitForResult(fixture.page, 250)).rejects.toThrow(
-        'result is unavailable',
-      );
-      if (drift === 'book token') await checkout.element.click();
-      else
-        await fixture.page.evaluate(async () => {
-          await fetch('https://api.resy.com/3/book', {
-            method: 'POST',
-            body: new URLSearchParams({
-              book_token: 'secret-book-token',
-              struct_payment_method: JSON.stringify({ id: 102 }),
-            }),
-          });
-        });
-      await result;
-      expect(await resyReservationSignature.readEvidence(fixture.page)).toBeUndefined();
-    } finally {
-      await fixture.close();
-    }
+  it('does not accept a different book token or payment method as the approved result', async () => {
+    const tokenState = checkoutFixture();
+    tokenState.bookToken = 'different-book-token';
+    const page = await loadPage(tokenState);
+    const tokenCheckout = await resyReservationSignature.readPurchase(page);
+    if (tokenCheckout.status !== 'ready') throw new Error(tokenCheckout.status);
+    const tokenWait = expect(resyReservationSignature.waitForResult(page, 250)).rejects.toThrow(
+      'result is unavailable',
+    );
+    await tokenCheckout.element.click();
+    await tokenWait;
+    expect(await resyReservationSignature.readEvidence(page)).toBeUndefined();
+
+    fixture.setState(checkoutFixture());
+    await page.goto('https://resy.com/reservation-details');
+    await page.locator('body[data-ready="yes"]').waitFor();
+    const payCheckout = await resyReservationSignature.readPurchase(page);
+    if (payCheckout.status !== 'ready') throw new Error(payCheckout.status);
+    const payWait = expect(resyReservationSignature.waitForResult(page, 250)).rejects.toThrow('result is unavailable');
+    await page.evaluate(async () => {
+      await fetch('https://api.resy.com/3/book', {
+        method: 'POST',
+        body: new URLSearchParams({
+          book_token: 'secret-book-token',
+          struct_payment_method: JSON.stringify({ id: 102 }),
+        }),
+      });
+    });
+    await payWait;
+    expect(await resyReservationSignature.readEvidence(page)).toBeUndefined();
   });
 });
