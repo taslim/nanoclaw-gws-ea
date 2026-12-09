@@ -6,8 +6,14 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
-import { heldCredentialSites, SiteLeaseStore } from './leases.js';
-import { browserSiteLeasesMigration } from './migration.js';
+import {
+  hasActiveTakeoverOnSite,
+  heldCredentialSites,
+  heldTakeoverSites,
+  SiteLeaseStore,
+  takeoverSiteHeldByOther,
+} from './leases.js';
+import { browserSiteLeasesMigration, browserTakeoverMigration } from './migration.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -235,6 +241,149 @@ describe('persistent browser site leases', () => {
         releasedSites: [],
       });
       expect(await leases.owned('first', 'shop.example')).toBe(true);
+    });
+  });
+
+  describe('while a principal takeover holds sites', () => {
+    beforeEach(async () => {
+      await db.exec(`
+        CREATE TABLE gws_ea_browser_jobs (
+          id TEXT PRIMARY KEY,
+          cancelled INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO gws_ea_browser_jobs (id) VALUES ('first'), ('second'), ('third');
+      `);
+      await browserTakeoverMigration.up(db);
+    });
+
+    async function seedActiveTakeover(
+      id: string,
+      jobId: string,
+      site: string,
+      leasedSites: readonly string[] = [site],
+    ) {
+      const now = '2026-12-08T10:00:00.000Z';
+      await db.run(
+        `INSERT INTO gws_ea_browser_challenge_stops
+         (id, job_id, site, url, fallback_url, document_loader, status, takeover_id, leased_sites_json, created_at, activated_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, 'loader-1', 'active', ?, ?, ?, ?, '2026-12-08T10:10:00.000Z')`,
+        id,
+        jobId,
+        site,
+        `https://${site}/challenge`,
+        `https://${site}/challenge`,
+        `tok-${id}`,
+        JSON.stringify(leasedSites),
+        now,
+        now,
+      );
+    }
+
+    it('protects takeover-held sites and coexisting purchase holds during release while freeing other sites', async () => {
+      await leases.acquire('first', 'https://challenge.example/');
+      await leases.acquire('first', 'https://checkout.example/');
+      await leases.holdForPurchase('first', 'checkout.example');
+      await leases.acquire('first', 'https://news.example/');
+      await seedActiveTakeover('stop-1', 'first', 'challenge.example');
+
+      expect(await heldTakeoverSites('first', db)).toEqual(new Set(['challenge.example']));
+      expect(await takeoverSiteHeldByOther('second', 'challenge.example', db)).toBe(true);
+      expect(await takeoverSiteHeldByOther('first', 'challenge.example', db)).toBe(false);
+      expect(await hasActiveTakeoverOnSite('challenge.example', db)).toBe(true);
+      expect(await hasActiveTakeoverOnSite('news.example', db)).toBe(false);
+
+      expect(await leases.acquire('second', 'https://challenge.example/')).toMatchObject({ acquired: false });
+      // Mirrors BrowserQueue.releaseJobLeases: releases non-purchase leases while preserving takeover and purchase holds.
+      const nonPurchase = await db.all<{ site: string }>(
+        "SELECT site FROM gws_ea_browser_site_leases WHERE job_id = 'first' AND state <> 'purchase'",
+      );
+      for (const row of nonPurchase) expect(await leases.release('first', row.site)).toEqual([]);
+      expect(await leases.release('first', 'challenge.example')).toEqual([]);
+      expect(await leases.release('first', undefined, '2099-01-01T00:00:00.000Z')).toEqual([]);
+      expect(await leases.owned('first', 'challenge.example')).toBe(true);
+      expect(await leases.owned('first', 'checkout.example')).toBe(true);
+      expect(await leases.owned('first', 'news.example')).toBe(false);
+      expect(await leases.acquire('second', 'https://news.example/')).toMatchObject({ acquired: true });
+
+      // Entering a wait on another site never evicts an idle takeover-held lease.
+      await leases.markIdle('first', 'challenge.example');
+      expect(await leases.acquire('first', 'https://news.example/')).toMatchObject({
+        acquired: false,
+        releasedSites: [],
+      });
+      expect(await leases.owned('first', 'challenge.example')).toBe(true);
+
+      // Once takeover ends, non-purchase release wakes waiters without clobbering coexisting purchase holds.
+      await db.run("UPDATE gws_ea_browser_challenge_stops SET status = 'handed_back' WHERE id = 'stop-1'");
+      expect(await heldTakeoverSites('first', db)).toEqual(new Set());
+      expect(await hasActiveTakeoverOnSite('challenge.example', db)).toBe(false);
+      expect(await leases.releaseNonPurchaseSites('first', ['challenge.example', 'checkout.example'])).toEqual([
+        'second',
+      ]);
+      expect(await leases.owned('first', 'challenge.example')).toBe(false);
+      expect(await leases.owned('first', 'checkout.example')).toBe(true);
+      expect(
+        await db.get<{ state: string }>(
+          "SELECT state FROM gws_ea_browser_site_leases WHERE site = 'checkout.example' AND job_id = 'first'",
+        ),
+      ).toEqual({ state: 'purchase' });
+    });
+
+    it('blocks another job even if the takeover site lease row is absent, matching credential holds', async () => {
+      await seedActiveTakeover('stop-orphan', 'first', 'orphan.example');
+      expect(await leases.acquire('second', 'https://orphan.example/')).toMatchObject({ acquired: false });
+      expect(await db.all('SELECT * FROM gws_ea_browser_site_leases')).toEqual([]);
+    });
+
+    it('acquires cross-site redirect leases via tryAcquireForTakeover without waiter enrollment or idle eviction, and refuses when takeover is inactive', async () => {
+      await leases.acquire('first', 'https://start.example/');
+      await leases.acquire('first', 'https://keep-idle.example/');
+      await leases.markIdle('first', 'keep-idle.example');
+      await leases.acquire('second', 'https://busy.example/');
+      await seedActiveTakeover('stop-redir', 'first', 'start.example');
+
+      // Busy site owned by another job is rejected cleanly with zero site_waiters and zero idle eviction.
+      expect(await leases.tryAcquireForTakeover('first', 'https://busy.example/step')).toEqual({
+        acquired: false,
+        site: 'busy.example',
+        reason: 'site_busy',
+      });
+      expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'first'")).toEqual([]);
+      expect(await leases.owned('first', 'keep-idle.example')).toBe(true);
+
+      // Credential-held site by another job is also rejected cleanly without waiter enrollment.
+      const signup = await attempts.prepareSignup({
+        jobId: 'second',
+        origin: 'https://auth.cred-busy.example',
+        username: 'a@example.test',
+      });
+      if (signup.status !== 'prepared') throw new Error(signup.status);
+      await attempts.disclose(signup.attempt.id, { jobId: 'second', origin: 'https://auth.cred-busy.example' });
+      expect(await leases.tryAcquireForTakeover('first', 'https://cred-busy.example/step')).toEqual({
+        acquired: false,
+        site: 'cred-busy.example',
+        reason: 'site_busy',
+      });
+      expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'first'")).toEqual([]);
+
+      // Unowned site is acquired and appended to leased_sites_json.
+      expect(await leases.tryAcquireForTakeover('first', 'https://redirect.example/verify')).toEqual({
+        acquired: true,
+        site: 'redirect.example',
+      });
+      expect(await leases.owned('first', 'redirect.example')).toBe(true);
+      expect(await heldTakeoverSites('first', db)).toEqual(new Set(['start.example', 'redirect.example']));
+      expect(await hasActiveTakeoverOnSite('redirect.example', db)).toBe(true);
+
+      // Once takeover is no longer active, tryAcquireForTakeover refuses and acquires nothing.
+      await db.run("UPDATE gws_ea_browser_challenge_stops SET status = 'handed_back' WHERE id = 'stop-redir'");
+      expect(await leases.tryAcquireForTakeover('first', 'https://late.example/')).toEqual({
+        acquired: false,
+        site: 'late.example',
+        reason: 'no_active_takeover',
+      });
+      expect(await leases.owned('first', 'late.example')).toBe(false);
+      expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'first'")).toEqual([]);
     });
   });
 });

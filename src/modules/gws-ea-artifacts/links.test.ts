@@ -507,3 +507,149 @@ it.each(['/', '/other', '/artifact', '/artifactsx', '/%61rtifacts/public/2222222
     expect(deliver).not.toHaveBeenCalled();
   },
 );
+
+it('allows host-authored live /browser/<id> links only to the principal, blocks container-originated sends and unknown IDs, and allows existing terminal IDs only on host-authored terminal card edits', async () => {
+  const { recordChallengeStop, claimTakeover, settleTakeover } = await import('../gws-ea-browser/takeover-store.js');
+  const { testLoginStore } = await import('../gws-ea-browser/testing/login-store.js');
+  const loginStores = await import('../gws-ea-browser/login-store.js');
+  vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(path.join(ROOT, 'browser-links')).store);
+
+  const now = new Date().toISOString();
+  await createAgentGroup({ id: 'browser', name: 'Browser', folder: 'browser', agent_provider: null, created_at: now });
+  await createSession({
+    id: 'browser-session',
+    agent_group_id: 'browser',
+    messaging_group_id: null,
+    thread_id: 'job-link-1',
+    agent_provider: null,
+    status: 'active',
+    container_status: 'idle',
+    last_active: now,
+    created_at: now,
+  });
+  await getDb().run(
+    `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+     VALUES ('job-link-1', 'job-link-1', 'browser-session', 'main', 0, ?, ?)`,
+    now,
+    now,
+  );
+
+  const stop = await recordChallengeStop(getDb(), {
+    jobId: 'job-link-1',
+    site: 'shop.example',
+    url: 'https://shop.example/check',
+    fallbackUrl: 'https://shop.example/check',
+    documentLoader: 'loader-link-1',
+  });
+  const claimed = await claimTakeover(getDb(), { stopId: stop.id, jobId: 'job-link-1' });
+  if (!claimed.ok) throw new Error('expected claim');
+  const liveUrl = `https://aya.example.com/browser/${claimed.stop.takeover_id}`;
+  const bogusUrl = `https://aya.example.com/browser/${'B'.repeat(32)}`;
+
+  // Host-authored live /browser/<id> to principal is allowed.
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [liveUrl],
+        recipients: ['principal@example.com'],
+        hostAuthored: true,
+      })
+    ).allowed,
+  ).toBe(true);
+
+  // Judge outbound delivery boundary: sourceSessionId present refuses even toward principal DM, absent allows.
+  const { judgeArtifactSend } = await import('./links.js');
+  await upsertUser({ id: 'gchat:principal-u', kind: 'human', display_name: 'Principal', created_at: now });
+  await bindVerifiedPrincipalUser('gchat:principal-u', now);
+  await getDb().run(
+    `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, unknown_sender_policy, created_at)
+     VALUES ('mg-principal-dm', 'gchat', 'dm-principal', 'gchat', 'Principal DM', 'drop', ?)`,
+    now,
+  );
+  await getDb().run(
+    `INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES ('gchat:principal-u', 'gchat', 'mg-principal-dm', ?)`,
+    now,
+  );
+  expect(
+    (
+      await judgeArtifactSend({
+        channelType: 'gchat',
+        platformId: 'dm-principal',
+        instance: 'gchat',
+        threadId: null,
+        kind: 'chat',
+        content: JSON.stringify({ text: `Open: ${liveUrl}` }),
+        files: undefined,
+        sourceSessionId: 'session',
+      })
+    ).effect,
+  ).toBe('refuse');
+  expect(
+    (
+      await judgeArtifactSend({
+        channelType: 'gchat',
+        platformId: 'dm-principal',
+        instance: 'gchat',
+        threadId: null,
+        kind: 'chat',
+        content: JSON.stringify({ text: `Open: ${liveUrl}` }),
+        files: undefined,
+      })
+    ).effect,
+  ).toBe('allow');
+
+  // Container-originated send (hostAuthored omitted / false) is refused even toward principal.
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [liveUrl],
+        recipients: ['principal@example.com'],
+      })
+    ).allowed,
+  ).toBe(false);
+
+  // Non-principal recipient is refused even when host-authored.
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [liveUrl],
+        recipients: ['juno@example.com'],
+        hostAuthored: true,
+      })
+    ).allowed,
+  ).toBe(false);
+
+  // Unknown ID is refused even on host-authored terminalCardEdit.
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [bogusUrl],
+        recipients: ['principal@example.com'],
+        hostAuthored: true,
+        terminalCardEdit: true,
+      })
+    ).allowed,
+  ).toBe(false);
+
+  // Once settled, live send is refused while host-authored terminalCardEdit on existing DB row is allowed.
+  await settleTakeover(getDb(), { stopId: stop.id, targetStatus: 'handed_back' });
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [liveUrl],
+        recipients: ['principal@example.com'],
+        hostAuthored: true,
+      })
+    ).allowed,
+  ).toBe(false);
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [liveUrl],
+        recipients: ['principal@example.com'],
+        hostAuthored: true,
+        terminalCardEdit: true,
+      })
+    ).allowed,
+  ).toBe(true);
+});

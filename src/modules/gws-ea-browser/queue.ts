@@ -24,13 +24,16 @@ import {
 } from './actions.js';
 import { BrowserOperation } from './operation.js';
 import { BrowserStore, markBrowserRequestCommitStarted, type BrowserRequest } from './db.js';
-import { SiteLeaseStore } from './leases.js';
+import { SiteLeaseStore, isTakeoverSettlingForJob } from './leases.js';
 import { browserAvailability } from './availability.js';
 
 import { reconcileBrowserRoutes } from './reconcile.js';
 import { writeBrowserNotice } from './notices.js';
 import { browserAdmissionReady } from './group.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
+import { clearTakeoverGrace, hasActiveTakeover } from './takeover-store.js';
+
+const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['request_takeover', 'list_watches', 'cancel_watch']);
 
 export const BROWSER_REQUEST_BUDGET_MS = 90_000;
 export const BROWSER_REQUEST_MAX_BUDGET_MS = 100_000;
@@ -312,6 +315,14 @@ export class BrowserQueue {
         await this.finish(started, stopped('timeout', true));
         return;
       }
+      if (
+        !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
+        (isTakeoverSettlingForJob(request.job_id) || (await hasActiveTakeover(this.store.db, request.job_id)))
+      ) {
+        await operation.finish();
+        await this.finish(started, stopped('takeover_active', true));
+        return;
+      }
       this.running.set(request.id, operation);
       diagnostics = new BrowserDiagnosticAttempt({
         jobId: request.job_id,
@@ -365,7 +376,16 @@ export class BrowserQueue {
       diagnostics?.finish();
       this.diagnosticAttempts.delete(request.id);
       this.running.delete(request.id);
-      if (diagnostics) await this.releaseJobLeases(request.job_id, request.id);
+      if (diagnostics) {
+        if (
+          !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
+          !isTakeoverSettlingForJob(request.job_id) &&
+          !(await hasActiveTakeover(this.store.db, request.job_id))
+        ) {
+          await clearTakeoverGrace(this.store.db, request.job_id);
+        }
+        await this.releaseJobLeases(request.job_id, request.id);
+      }
     }
   }
 

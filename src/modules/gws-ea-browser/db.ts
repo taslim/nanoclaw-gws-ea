@@ -71,6 +71,27 @@ export class BrowserStore {
     );
   }
 
+  /** Keeps a job's page alive during an active takeover and its post-handback or post-expiry wake grace. */
+  async hasTakeoverPageHold(jobId: string, now = new Date()): Promise<boolean> {
+    if (!(await this.db.hasTable('gws_ea_browser_challenge_stops'))) return false;
+    return Boolean(
+      await this.db.get<{ present: number }>(
+        `SELECT 1 AS present
+         FROM gws_ea_browser_challenge_stops s
+         JOIN gws_ea_browser_jobs j ON j.id = s.job_id
+         WHERE s.job_id = ?
+           AND j.cancelled = 0
+           AND (
+             s.status = 'active'
+             OR (s.status IN ('handed_back', 'expired') AND s.grace_until IS NOT NULL AND s.grace_until > ?)
+           )
+         LIMIT 1`,
+        jobId,
+        now.toISOString(),
+      ),
+    );
+  }
+
   /** The delegator's recorded reservation scope; it grants no financial authority. */
   async reservationBounds(jobId: string): Promise<PurchaseBounds['reservation']> {
     const row = await this.db.get<{ bounds_json: string }>(

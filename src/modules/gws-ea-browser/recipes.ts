@@ -1,7 +1,7 @@
 import { linkWatchBookingRecipe } from './watch-recipes.js';
 import { type BrowserRecipeParameter, loadRecipe } from './recipe-store.js';
 import { checkpoint as recordedCheckpoint, type BrowserRecipeStep, type RecipeCheckpoint } from './recording.js';
-import { type BrowserAction, type BrowserBatchOptions } from './actions.js';
+import { type BrowserAction, type BrowserBatchOptions, type BrowserChallengeStopView } from './actions.js';
 import { checkpointUrl, resolveLocator, type StructuredBrowserLocator } from './locators.js';
 import { randomUUID } from 'node:crypto';
 import type { Page } from 'playwright-core';
@@ -272,12 +272,18 @@ export async function executeRecipe(
     options.record === false || context.kind === 'watch_check' ? {} : { recording: structuredClone(recording) };
   const activeInputs = new Map<string, ActiveUrlInput>();
   const activeHrefs = new Map<string, string>();
-  const failed = async (step: number, expected: unknown, found: unknown): Promise<Record<string, unknown>> => ({
+  const failed = async (
+    step: number,
+    expected: unknown,
+    found: unknown,
+    challenge?: BrowserChallengeStopView,
+  ): Promise<Record<string, unknown>> => ({
     status: 'checkpoint_failed',
     ...coverage(),
     step,
     expected: redactPageData(page, expected),
     found: redactPageData(page, found),
+    ...(challenge ? { challenge } : {}),
     ...(!page.isClosed()
       ? {
           observation: await observePage(page, context.assertActive, {
@@ -343,7 +349,7 @@ export async function executeRecipe(
       );
     }
     if (result.status === 'stopped' && result.reason !== 'navigated')
-      return failed(index, { action: action.kind }, { reason: result.reason });
+      return failed(index, { action: action.kind }, { reason: result.reason }, result.challenge);
     if (step.getSubmissionFields) {
       for (const binding of recipe.parameters
         .filter((candidate) => candidate.kind === 'value' && candidate.step <= index)

@@ -18,11 +18,157 @@ import type { CookieBannerReport } from './cookie-banners.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { withinTime } from './page-targets.js';
 
+const PASSIVE_CAPTCHA_FOOTER =
+  /\bprotected by (?:re)?captcha\b|\bprotected by hcaptcha\b|\brecaptcha\b[^.\n]{0,80}\b(?:privacy policy|terms of service)\b/giu;
+const INTERACTIVE_CHALLENGE_TEXT =
+  /(?:verify (?:that )?you(?: are|'re|’re) human|complete (?:the |this )?(?:security check|captcha|verification|challenge)|prove you(?: are|'re|’re) (?:not a robot|human)|i(?:'m|’m| am) not a robot|press (?:and|&) hold|checking your browser|slide (?:to|the) (?:verify|puzzle|complete)|drag the (?:slider|puzzle|tile)|solve (?:this |the )?(?:puzzle|captcha|challenge)|unusual traffic[^.\n]{0,160}(?:captcha|verify|human|robot|checkbox))/iu;
+
 /** A challenge is a blocked public read, including when it changed a recipe checkpoint. */
 export function hasBrowserChallenge(snapshot: string): boolean {
-  return /(?:captcha|verify (?:that )?you are human|access denied|unusual traffic|checking your browser)/iu.test(
-    snapshot,
+  const cleaned = snapshot.replace(PASSIVE_CAPTCHA_FOOTER, '');
+  return /(?:captcha|verify (?:that )?you(?: are|'re|’re) human|access denied|unusual traffic|checking your browser)/iu.test(
+    cleaned,
   );
+}
+
+function isChallengeFrameUrl(rawUrl: string): boolean {
+  if (!URL.canParse(rawUrl)) return false;
+  const url = new URL(rawUrl);
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+  const host = url.hostname.toLowerCase();
+  const pathname = url.pathname.toLowerCase();
+  if (host === 'challenges.cloudflare.com') return true;
+  if (pathname.startsWith('/cdn-cgi/challenge-platform/')) return true;
+  if (host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com')) {
+    return pathname.includes('captcha') || pathname.includes('hcaptcha');
+  }
+  if (host === 'www.google.com' || host === 'google.com' || host === 'www.recaptcha.net' || host === 'recaptcha.net') {
+    if (/^\/recaptcha\/(?:api2|enterprise)\/bframe\b/u.test(pathname)) return true;
+    if (/^\/recaptcha\/(?:api2|enterprise)\/anchor\b/u.test(pathname)) {
+      return url.searchParams.get('size')?.toLowerCase() !== 'invisible';
+    }
+  }
+  if (
+    host === 'arkoselabs.com' ||
+    host.endsWith('.arkoselabs.com') ||
+    host === 'funcaptcha.com' ||
+    host.endsWith('.funcaptcha.com')
+  ) {
+    return true;
+  }
+  if (host === 'captcha-delivery.com' || host.endsWith('.captcha-delivery.com')) return true;
+  if (
+    host === 'perimeterx.net' ||
+    host.endsWith('.perimeterx.net') ||
+    host === 'px-cdn.net' ||
+    host.endsWith('.px-cdn.net') ||
+    host === 'px-cloud.net' ||
+    host.endsWith('.px-cloud.net')
+  ) {
+    return pathname.includes('captcha') || pathname.includes('px-captcha');
+  }
+  if (host === 'geetest.com' || host.endsWith('.geetest.com')) return pathname.includes('captcha');
+  return false;
+}
+
+const INTERACTIVE_CHALLENGE_WIDGET_EXPRESSION = `(() => {
+  const visible = (element) => {
+    const style = window.getComputedStyle(element);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const widgetSelector =
+    '.cf-turnstile, [data-turnstile-sitekey], .h-captcha, .g-recaptcha:not([data-size="invisible"]), #px-captcha, #arkose-enforcement, #FunCaptcha, [data-arkose-public-key], form#challenge-form, #cf-challenge-running, #challenge-stage';
+  for (const el of document.querySelectorAll(widgetSelector)) {
+    if (visible(el)) return true;
+  }
+  const iframePattern =
+    /(?:hcaptcha|turnstile|recaptcha|arkose|funcaptcha|datadome|px-captcha|perimeterx|security challenge|human verification|captcha)/iu;
+  for (const frame of document.querySelectorAll('iframe')) {
+    if (!visible(frame)) continue;
+    const src = frame.getAttribute('src') ?? '';
+    if (/[?&]size=invisible\\b/iu.test(src)) continue;
+    const label = [
+      frame.getAttribute('title') ?? '',
+      frame.getAttribute('name') ?? '',
+      frame.getAttribute('id') ?? '',
+      src,
+    ].join(' ');
+    if (iframePattern.test(label)) return true;
+  }
+  return false;
+})()`;
+
+async function isVisibleChallengeFrame(page: Page, frame: Frame): Promise<boolean> {
+  if (typeof page.mainFrame === 'function' && frame === page.mainFrame()) return true;
+  let current: Frame | null = frame;
+  while (current && (typeof page.mainFrame !== 'function' || current !== page.mainFrame())) {
+    if (typeof current.frameElement !== 'function') break;
+    let handle: ElementHandle | undefined;
+    /* eslint-disable no-catch-all/no-catch-all -- detached or transient frame handles must not abort observation */
+    try {
+      handle = await current.frameElement();
+      if (!handle) return false;
+      if (typeof handle.isVisible === 'function' && !(await handle.isVisible())) return false;
+      if (typeof handle.boundingBox === 'function') {
+        const box = await handle.boundingBox();
+        if (!box || box.width <= 0 || box.height <= 0) return false;
+      }
+      if (typeof handle.evaluate === 'function') {
+        const opaque = await handle.evaluate((element) => {
+          const doc = (
+            element as {
+              ownerDocument?: {
+                defaultView?: {
+                  getComputedStyle?: (el: unknown) => { display: string; visibility: string; opacity: string };
+                };
+              };
+            }
+          ).ownerDocument;
+          const style = doc?.defaultView?.getComputedStyle?.(element);
+          if (!style) return true;
+          return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+        });
+        if (!opaque) return false;
+      }
+    } catch {
+      return false;
+    } finally {
+      if (handle && typeof handle.dispose === 'function') {
+        await handle.dispose().catch(() => undefined);
+      }
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+    current = typeof current.parentFrame === 'function' ? current.parentFrame() : null;
+  }
+  return true;
+}
+
+/**
+ * True only when the page presents a recognized interactive challenge widget/iframe (hCaptcha,
+ * Cloudflare Turnstile, reCAPTCHA, Arkose, DataDome, PerimeterX) or an interactive verification
+ * interstitial. Excludes static HTTP 403 "Access Denied" pages and passive "Protected by reCAPTCHA" footers.
+ */
+export async function isInteractiveChallenge(page: Page, pageText: string): Promise<boolean> {
+  if (page.isClosed()) return false;
+  if (typeof page.frames === 'function') {
+    for (const frame of page.frames()) {
+      if (isChallengeFrameUrl(frame.url()) && (await isVisibleChallengeFrame(page, frame))) return true;
+    }
+  }
+  if (typeof page.evaluate === 'function') {
+    /* eslint-disable no-catch-all/no-catch-all -- detached or transient DOM context must not abort observation */
+    try {
+      const hasVisibleWidget = await page.evaluate<boolean>(INTERACTIVE_CHALLENGE_WIDGET_EXPRESSION);
+      if (hasVisibleWidget) return true;
+    } catch {
+      // ignore detached or transient evaluation errors
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  const cleaned = pageText.replace(PASSIVE_CAPTCHA_FOOTER, '');
+  return INTERACTIVE_CHALLENGE_TEXT.test(cleaned);
 }
 
 interface BrowserObservationBase {
@@ -656,6 +802,16 @@ export function invalidateBrowserRefs(page: Page): void {
   state.minValidGeneration = state.generation;
   state.scope = undefined;
   state.structure = undefined;
+}
+
+/** Clears refs, delta baseline, and cached site metadata so the next observation emits a full snapshot. */
+export function resetPageObservation(page: Page): void {
+  invalidateBrowserRefs(page);
+  const state = stateFor(page);
+  state.url = '';
+  state.presented = '';
+  state.text = '';
+  state.siteOriginsKey = undefined;
 }
 
 const SNAPSHOT_MAX_ATTEMPTS = 3;

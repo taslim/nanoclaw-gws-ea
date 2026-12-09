@@ -1,8 +1,9 @@
-import type { RequestListener } from 'node:http';
+import type { IncomingMessage, RequestListener } from 'node:http';
+import type { Duplex } from 'node:stream';
 import type { GuardedAction } from '../../guard/index.js';
 import { WEB_PUBLIC_PATHS } from '../../gws-ea/web-cloudflare.js';
 import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
-import type { WebIdentity } from './access.js';
+import type { VerifiedWebIdentity, WebIdentity } from './access.js';
 import type { AppMark } from './kit/app-logos.js';
 import type { PageIconName } from './kit/html.js';
 import type { WebPolicyFile } from './policy.js';
@@ -11,6 +12,12 @@ export type WebMethod = 'GET' | 'HEAD' | 'POST';
 /** `/` matches only the root; any other path matches itself and everything below it. */
 export type WebMountPath = '/' | `/${string}`;
 export type WebHandlerFactory = (config: WebPolicyFile, identity: WebIdentity) => RequestListener;
+
+export interface WebUpgradeHandler {
+  readonly handle: (request: IncomingMessage, socket: Duplex, head: Buffer, identity: VerifiedWebIdentity) => void;
+  readonly close: () => Promise<void> | void;
+}
+export type WebUpgradeFactory = (config: WebPolicyFile) => WebUpgradeHandler;
 
 interface WebMountBase {
   readonly name: string;
@@ -22,6 +29,8 @@ interface WebMountBase {
 export interface PrincipalSubpathLinkContext {
   /** True only for host-authored terminal edits of an already-posted approval card (`operation: 'edit'`). */
   readonly terminalCardEdit?: boolean;
+  /** True only when the outbound message originated on the host (`sourceSessionId === undefined`). */
+  readonly hostAuthored?: boolean;
 }
 
 /** What a page shows on its Home tile. */
@@ -50,6 +59,8 @@ export interface AttentionItem {
 export interface PrincipalPageMount extends WebMountBase {
   readonly audience: 'principal';
   readonly handler: WebHandlerFactory;
+  /** Optional principal-authenticated WebSocket upgrade lifecycle under `path`. */
+  readonly upgrade?: WebUpgradeFactory;
   readonly title: string;
   /** Marks the page in the phone's tab bar. */
   readonly icon?: PageIconName;

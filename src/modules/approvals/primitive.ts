@@ -347,6 +347,8 @@ export interface RequestApprovalOptions {
   expiresAt?: string;
   /** Host-authored context replacing the inferred conversation origin. */
   originLine?: string;
+  /** Options offered on the card; defaults to the standard three-button approval set. */
+  options?: readonly RawOption[];
   /**
    * Posted on the card's own message where the channel attaches files. Their
    * bytes live only for this one posting: never in the approval row, the
@@ -409,7 +411,8 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
   const asking = await requestOrigin(session.agent_group_id, origin, target.messagingGroup, opts.originLine);
   const question = asking ? `${opts.question}\n\n${asking.line}` : opts.question;
   const approvalId = `appr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const normalizedOptions = normalizeOptions(APPROVAL_OPTIONS);
+  const rawOptions = opts.options === undefined ? APPROVAL_OPTIONS : [...opts.options];
+  const normalizedOptions = normalizeOptions(rawOptions);
   const approver = target.userId;
   await createPendingApproval({
     approval_id: approvalId,
@@ -445,7 +448,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
           questionId: approvalId,
           title,
           question,
-          options: APPROVAL_OPTIONS,
+          options: rawOptions,
           ...(pictures.length === 0 ? {} : { pictures: pictures.length }),
           ...(opts.requirePictures ? { requirePictures: true } : {}),
         }),

@@ -162,13 +162,15 @@ export async function bindPageSecretDocuments(page: Page, value: string): Promis
   for (const loader of loaders) state.secretDocumentLoaders.add(loader);
   if (loaders.size) state.unboundSecretDocuments.delete(value);
 }
+const SECRET_URL_PARAM_SOURCE =
+  '(?:[\\w-]*(?:token|code|key|ticket|auth|secret|credential|signature|reservation)|cf_chl_[\\w-]*|session|sid|jwt|nonce|otp|[\\w-]*captcha[\\w-]*response)';
+const SECRET_URL_PARAM_NAME = new RegExp(`^${SECRET_URL_PARAM_SOURCE}$`, 'iu');
+const SECRET_URL_PATTERN = new RegExp(`https?:\\/\\/[^\\s"<>]*(?:[?&#]${SECRET_URL_PARAM_SOURCE}=)[^\\s"<>]*`, 'giu');
+
 function redactText(text: string, secrets: readonly string[]): string {
   let result = text;
   for (const value of secrets) result = result.split(value).join('[redacted]');
-  return result.replace(
-    /https?:\/\/[^\s"<>]*(?:[?&#](?:[\w-]*token|code|key|ticket|auth|secret|credential|signature|reservation)=)[^\s"<>]*/giu,
-    '[redacted URL]',
-  );
+  return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
 }
 
 export function redactPageText(page: Page, text: string): string {
@@ -176,6 +178,29 @@ export function redactPageText(page: Page, text: string): string {
     text,
     [...stateFor(page).secrets].sort((a, b) => b.length - a.length),
   );
+}
+
+/**
+ * Strips credentials, fragments, and secret-bearing query parameters from an HTTP(S) URL so fallback
+ * and challenge metadata keep a usable address without leaking tokens or host-registered secrets.
+ */
+export function sanitizeBrowserUrl(page: Page, rawUrl: string): string | undefined {
+  if (!URL.canParse(rawUrl)) return undefined;
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  parsed.username = '';
+  parsed.password = '';
+  parsed.hash = '';
+  for (const [key, value] of [...parsed.searchParams.entries()]) {
+    if (SECRET_URL_PARAM_NAME.test(key) || redactPageText(page, value) !== value || redactPageText(page, key) !== key) {
+      parsed.searchParams.delete(key);
+    }
+  }
+  const scrubbed = parsed.href;
+  if (redactPageText(page, scrubbed) === scrubbed) return scrubbed;
+  const withoutQuery = `${parsed.origin}${parsed.pathname}`;
+  if (redactPageText(page, withoutQuery) === withoutQuery) return withoutQuery;
+  return redactPageText(page, parsed.origin) === parsed.origin ? parsed.origin : undefined;
 }
 
 /** Case-insensitive: URL parsing lowercases the hostname a diagnostic records. */
@@ -210,12 +235,14 @@ export function browserPageReplayUrl(page: Page): BrowserReplayUrl | undefined {
 }
 
 /** Registers each secret field's value for redaction and taints the current documents; true when it found one. */
-export async function collectSecretFields(page: Page): Promise<boolean> {
+export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
-  const values = await readPageSecretValues(page);
+  const values = await readPageSecretValues(page, options);
   for (const value of values) {
     registerPageRedaction(page, value);
     stateFor(page).unboundSecretDocuments.add(value);
+  }
+  for (const value of values) {
     await bindPageSecretDocuments(page, value);
   }
   return values.length > 0;

@@ -158,6 +158,27 @@ it("shows main a job's unconfirmed purchase with the attempt id it records the o
   );
 });
 
+it('renders active browser takeover state on linked browser jobs', async () => {
+  const { recordChallengeStop, claimTakeover } = await import('../gws-ea-browser/takeover-store.js');
+  const matter = (
+    await openMatter({
+      title: 'Buy concert tickets',
+      openLoop: 'Waiting on check.',
+      links: [{ kind: 'job', reference: THREAD }],
+    })
+  ).matter;
+  const stop = await recordChallengeStop(getDb(), {
+    jobId: THREAD,
+    site: 'tickets.example',
+    url: 'https://tickets.example/check',
+    fallbackUrl: 'https://tickets.example/check',
+    documentLoader: 'loader-matter',
+  });
+  const claimed = await claimTakeover(getDb(), { stopId: stop.id, jobId: THREAD });
+  expect(claimed.ok).toBe(true);
+  expect(await renderMatter(matter)).toMatch(/security check awaiting the principal: tickets\.example, until .+/u);
+});
+
 it('cancels jobs linked to closed matters during startup reconciliation', async () => {
   const matter = (
     await openMatter({ title: 'Find a table', openLoop: 'Pending.', links: [{ kind: 'job', reference: THREAD }] })

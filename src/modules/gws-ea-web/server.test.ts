@@ -8,12 +8,22 @@ import {
   type RequestListener,
   type Server,
 } from 'node:http';
+import { connect as netConnect, type Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WebSocket, WebSocketServer } from 'ws';
 import { DENY, defineGuardedAction } from '../../guard/index.js';
-import { createWebIdentity } from './access.js';
+import { createWebIdentity, createWebIdentityDetails } from './access.js';
 import type { ArtifactReadersMount, PrincipalPageMount, PublicMount, WebMount } from './mounts.js';
 import type { WebPolicyFile } from './policy.js';
-import { createWebHandler, principalGate, type WebRoute } from './server.js';
+import {
+  createWebHandler,
+  createWebUpgradeHandler,
+  principalGate,
+  principalUpgradeGate,
+  type WebRoute,
+  type WebUpgradeRoute,
+} from './server.js';
 
 vi.mock('../../log.js', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 vi.mock('../gws-ea-profile/db.js', () => ({
@@ -379,4 +389,254 @@ it('refuses a public mount on a wrong Host header or a method it does not serve'
     expect(await status('/oauth-client/x', { method }), method).toBe(405);
   expect(documents).not.toHaveBeenCalled();
   expect(gate).not.toHaveBeenCalled();
+});
+
+async function upgradeFixture(
+  options: {
+    ready?: () => boolean;
+    onVerify?: (token: string | undefined) => Promise<{ email: string; expiresAtMs: number } | undefined>;
+  } = {},
+) {
+  const policy = JSON.parse(fs.readFileSync(path.join(root, 'policy.json'), 'utf8')) as WebPolicyFile;
+  const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8192 });
+  const receivedIdentities: Array<{ email: string; expiresAtMs: number }> = [];
+  const handle = vi.fn((request, socket, head, verifiedIdentity) => {
+    receivedIdentities.push(verifiedIdentity);
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      ws.on('message', (data) => ws.send(`echo:${String(data)}`));
+    });
+  });
+  const browserMount: PrincipalPageMount = {
+    name: 'browser',
+    audience: 'principal',
+    path: '/browser',
+    methods: ['GET', 'HEAD', 'POST'],
+    title: 'Browser',
+    summary: async () => ({ line: 'ready' }),
+    linkGuard,
+    handler: () => (_request, response) => response.end('browser'),
+    upgrade: () => ({
+      handle,
+      close: async () => {
+        for (const client of wss.clients) client.terminate();
+        await new Promise<void>((resolve) => wss.close(() => resolve()));
+      },
+    }),
+  };
+  const inFlightSockets = new Set<Duplex>();
+  const identityDetails = createWebIdentityDetails(
+    policy,
+    options.onVerify ??
+      (async (token) => {
+        if (token) verified.push(token);
+        return token === 'principal'
+          ? { email: 'morgan@example.com', expiresAtMs: Date.now() + 60_000 }
+          : token === 'reader'
+            ? { email: 'juno@example.com', expiresAtMs: Date.now() + 60_000 }
+            : undefined;
+      }),
+  );
+  const gate = vi.fn(principalUpgradeGate(identityDetails));
+  const routes: WebUpgradeRoute[] = [{ mount: browserMount, upgrade: browserMount.upgrade!(policy) }];
+  const upgradeHandler = createWebUpgradeHandler({
+    hostname: HOST,
+    routes,
+    principal: gate,
+    isReady: options.ready ?? (() => true),
+    inFlightSockets,
+  });
+  server = createServer((_request, response) => response.writeHead(404).end());
+  server.on('upgrade', (request, socket, head) => upgradeHandler(request, socket, head));
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No fixture port');
+  const closeWss = async (): Promise<void> => {
+    for (const client of wss.clients) client.terminate();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  };
+  return { port: address.port, handle, gate, receivedIdentities, inFlightSockets, closeWss };
+}
+
+function rawUpgradeRequest(
+  port: number,
+  requestPath: string,
+  headers: Readonly<Record<string, string | undefined>>,
+  method = 'GET',
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect({ host: '127.0.0.1', port });
+    let data = '';
+    socket.on('connect', () => {
+      const lines = [`${method} ${requestPath} HTTP/1.1`];
+      for (const [name, value] of Object.entries(headers)) {
+        if (value !== undefined) lines.push(`${name}: ${value}`);
+      }
+      socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+    });
+    socket.on('data', (chunk: Buffer) => {
+      data += chunk.toString('utf8');
+    });
+    socket.on('close', () => resolve(data));
+    socket.on('error', (error: NodeJS.ErrnoException) => (error.code === 'ECONNRESET' ? resolve(data) : reject(error)));
+  });
+}
+
+it('upgrades authenticated principal WebSocket requests with valid Host, Origin, and Fetch Metadata', async () => {
+  const { port, handle, receivedIdentities, closeWss } = await upgradeFixture();
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/abc/ws`, {
+      headers: {
+        host: HOST,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'sec-fetch-mode': 'websocket',
+        'cf-access-jwt-assertion': 'principal',
+      },
+    });
+    const echoed = await new Promise<string>((resolve, reject) => {
+      ws.on('open', () => ws.send('hello'));
+      ws.on('message', (data) => resolve(String(data)));
+      ws.on('error', reject);
+    });
+    expect(echoed).toBe('echo:hello');
+    expect(handle).toHaveBeenCalledTimes(1);
+    expect(receivedIdentities).toHaveLength(1);
+    expect(receivedIdentities[0]?.email).toBe('morgan@example.com');
+    ws.close();
+    await new Promise<void>((resolve) => ws.once('close', () => resolve()));
+  } finally {
+    await closeWss();
+  }
+});
+
+it('refuses CSWSH, missing/opaque Origin, bad Host, traversal, and cross-site Fetch Metadata with raw 404 before auth', async () => {
+  const { port, handle, gate, closeWss } = await upgradeFixture();
+  const baseHeaders = {
+    Host: HOST,
+    Upgrade: 'websocket',
+    Connection: 'Upgrade',
+    'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version': '13',
+    Origin: `https://${HOST}`,
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'websocket',
+    'cf-access-jwt-assertion': 'principal',
+  };
+  try {
+    const badCases: Array<{
+      label: string;
+      path?: string;
+      method?: string;
+      headers: Record<string, string | undefined>;
+    }> = [
+      { label: 'opaque null origin', headers: { ...baseHeaders, Origin: 'null' } },
+      { label: 'missing origin', headers: { ...baseHeaders, Origin: undefined } },
+      { label: 'cross-site origin', headers: { ...baseHeaders, Origin: 'https://evil.example' } },
+      { label: 'http origin', headers: { ...baseHeaders, Origin: `http://${HOST}` } },
+      { label: 'wrong host', headers: { ...baseHeaders, Host: 'other.example.com' } },
+      { label: 'encoded slash traversal', path: '/browser%2f..%2flogins/ws', headers: baseHeaders },
+      { label: 'dot segment traversal', path: '/browser/../logins/ws', headers: baseHeaders },
+      { label: 'unregistered mount', path: '/logins/ws', headers: baseHeaders },
+      { label: 'cross-site sec-fetch-site', headers: { ...baseHeaders, 'Sec-Fetch-Site': 'cross-site' } },
+      { label: 'wrong sec-fetch-mode', headers: { ...baseHeaders, 'Sec-Fetch-Mode': 'navigate' } },
+      { label: 'non-GET method', method: 'POST', headers: baseHeaders },
+    ];
+    for (const testCase of badCases) {
+      const response = await rawUpgradeRequest(
+        port,
+        testCase.path ?? '/browser/abc/ws',
+        testCase.headers,
+        testCase.method,
+      );
+      expect(response, testCase.label).toContain('HTTP/1.1 404 Not Found\r\n');
+      expect(response, testCase.label).toContain('Cache-Control: no-store\r\n');
+    }
+    expect(gate).not.toHaveBeenCalled();
+    expect(handle).not.toHaveBeenCalled();
+    expect(verified).toEqual([]);
+  } finally {
+    await closeWss();
+  }
+});
+
+it('rejects non-principal JWT or unready server on WebSocket upgrade with raw 404', async () => {
+  let ready = true;
+  const { port, handle, closeWss } = await upgradeFixture({ ready: () => ready });
+  const baseHeaders = {
+    Host: HOST,
+    Upgrade: 'websocket',
+    Connection: 'Upgrade',
+    'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version': '13',
+    Origin: `https://${HOST}`,
+    'Sec-Fetch-Site': 'same-origin',
+    'Sec-Fetch-Mode': 'websocket',
+  };
+  try {
+    for (const token of ['reader', 'invalid', undefined]) {
+      const response = await rawUpgradeRequest(port, '/browser/abc/ws', {
+        ...baseHeaders,
+        'cf-access-jwt-assertion': token,
+      });
+      expect(response, String(token)).toContain('HTTP/1.1 404 Not Found\r\n');
+    }
+    ready = false;
+    const unreadyResponse = await rawUpgradeRequest(port, '/browser/abc/ws', {
+      ...baseHeaders,
+      'cf-access-jwt-assertion': 'principal',
+    });
+    expect(unreadyResponse).toContain('HTTP/1.1 404 Not Found\r\n');
+    expect(handle).not.toHaveBeenCalled();
+  } finally {
+    await closeWss();
+  }
+});
+
+it('handles TCP reset mid-async principal verification without crashing or calling mount upgrade handler', async () => {
+  let enteredResolve: (() => void) | undefined;
+  const entered = new Promise<void>((resolve) => {
+    enteredResolve = resolve;
+  });
+  let releaseVerify: (() => void) | undefined;
+  const verifyGate = new Promise<void>((resolve) => {
+    releaseVerify = resolve;
+  });
+  const { port, handle, inFlightSockets, closeWss } = await upgradeFixture({
+    onVerify: async () => {
+      enteredResolve?.();
+      await verifyGate;
+      return { email: 'morgan@example.com', expiresAtMs: Date.now() + 60_000 };
+    },
+  });
+  try {
+    const client: Socket = netConnect({ host: '127.0.0.1', port });
+    await new Promise<void>((resolve) => client.once('connect', resolve));
+    client.write(
+      [
+        'GET /browser/abc/ws HTTP/1.1',
+        `Host: ${HOST}`,
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+        'Sec-WebSocket-Version: 13',
+        `Origin: https://${HOST}`,
+        'Sec-Fetch-Site: same-origin',
+        'Sec-Fetch-Mode: websocket',
+        'cf-access-jwt-assertion: principal',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+    await entered;
+    expect(inFlightSockets.size).toBe(1);
+    client.resetAndDestroy();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseVerify?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(handle).not.toHaveBeenCalled();
+    expect(inFlightSockets.size).toBe(0);
+  } finally {
+    releaseVerify?.();
+    await closeWss();
+  }
 });

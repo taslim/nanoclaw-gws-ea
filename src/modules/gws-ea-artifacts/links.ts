@@ -17,6 +17,8 @@ interface ArtifactLinkCheckRequest {
   readonly nonPrincipalChatMembers?: boolean;
   /** True only when `judgeArtifactSend` checks a host-authored `chat-sdk` terminal approval card edit. */
   readonly terminalCardEdit?: boolean;
+  /** True only when the outbound message originated on the host (`send.sourceSessionId === undefined`). */
+  readonly hostAuthored?: boolean;
 }
 type ArtifactLinkCheck = { readonly allowed: true } | { readonly allowed: false; readonly reason: string };
 const URLS = /https?:\/\/[^\s<>"'`\\]+/giu;
@@ -105,6 +107,7 @@ export async function checkArtifactLinksOpenable(request: ArtifactLinkCheckReque
         page.allowSubpathLink !== undefined &&
         (await page.allowSubpathLink(url.pathname, {
           ...(request.terminalCardEdit === true ? { terminalCardEdit: true } : {}),
+          ...(request.hostAuthored === true ? { hostAuthored: true } : {}),
         }));
       if (!principalOnly || (written !== exact && !canonicalSubpathAllowed))
         return {
@@ -220,6 +223,7 @@ export async function judgeArtifactSend(send: OutboundSend): Promise<OutboundGua
     texts,
     ...audience,
     ...(isTerminalApprovalCardEdit(send) ? { terminalCardEdit: true } : {}),
+    ...(send.sourceSessionId === undefined ? { hostAuthored: true } : {}),
   });
   return checked.allowed ? { effect: 'allow' } : { effect: 'refuse', reason: checked.reason };
 }

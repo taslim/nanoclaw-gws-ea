@@ -31,6 +31,10 @@ export type WebPolicy =
 
 const HOST = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const ID = /^[a-zA-Z0-9_-]{1,256}$/u;
+
+export function isValidWebHostname(value: string): boolean {
+  return HOST.test(value);
+}
 export function parseWebPolicyFile(value: unknown): WebPolicyFile | undefined {
   if (
     !isRecord(value) ||

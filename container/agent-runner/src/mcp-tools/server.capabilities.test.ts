@@ -92,6 +92,7 @@ const BROWSER_TOOLS = [
   'list_watches',
   'purchase',
   'request_consent',
+  'request_takeover',
   'run_recipe',
   'save_recipe',
   'sign_in_code',

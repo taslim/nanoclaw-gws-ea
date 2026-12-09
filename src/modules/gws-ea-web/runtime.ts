@@ -1,10 +1,18 @@
 import { createServer, type RequestListener, type Server } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { readWebOperatorConfig, reconcileWebAccessEmails, type WEB_PUBLIC_PATHS } from '../../gws-ea/web-cloudflare.js';
 import { log } from '../../log.js';
-import { createWebIdentity, type WebIdentity } from './access.js';
-import { webAdmissionEmails, type WebMount } from './mounts.js';
+import { createWebIdentityDetails, type WebIdentity, type WebIdentityDetails } from './access.js';
+import { webAdmissionEmails, type WebMount, type WebUpgradeHandler } from './mounts.js';
 import { WEB_POLICY_VERSIONS, readWebPolicy, webPolicyDigest, type WebPolicyFile } from './policy.js';
-import { createWebHandler, principalGate, unavailableWebHandler } from './server.js';
+import {
+  createWebHandler,
+  createWebUpgradeHandler,
+  principalGate,
+  principalUpgradeGate,
+  unavailableWebHandler,
+  type WebUpgradeRoute,
+} from './server.js';
 
 export interface WebHealth {
   readonly policyVersions: readonly number[];
@@ -15,6 +23,7 @@ export interface WebHealth {
 }
 export interface WebRuntimeDependencies {
   readonly reconcileAccess?: typeof reconcileWebAccessEmails;
+  readonly identityDetails?: (config: WebPolicyFile) => WebIdentityDetails;
 }
 export interface WebReadiness {
   readonly verifyAdmission: (config: WebPolicyFile) => Promise<void>;
@@ -50,6 +59,9 @@ export class WebRuntime {
   private stopped = false;
   private tick: Promise<void> | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private closing: Promise<void> | undefined;
+  private readonly inFlightUpgradeSockets = new Set<Duplex>();
+  private activeUpgrades: WebUpgradeHandler[] = [];
   private readonly admissionEmails = (): Promise<readonly string[]> => webAdmissionEmails(this.mounts());
   /** Read when the listener opens, so every module has registered its mounts by then. */
   constructor(
@@ -211,18 +223,39 @@ export class WebRuntime {
         return;
       }
       if (!this.server) {
-        const identity = createWebIdentity(fresh.config);
         const config = fresh.config;
+        const identityDetails = this.dependencies.identityDetails
+          ? this.dependencies.identityDetails(config)
+          : createWebIdentityDetails(config);
+        const identity: WebIdentity = async (request) => (await identityDetails(request))?.email;
+        const mounts = this.mounts();
         const handler = createWebHandler(
           config.hostname,
-          this.mounts().map((mount) => ({ mount, listener: routeListener(mount, config, identity) })),
+          mounts.map((mount) => ({ mount, listener: routeListener(mount, config, identity) })),
           principalGate(identity),
         );
+        const upgradeRoutes: WebUpgradeRoute[] = [];
+        for (const mount of mounts) {
+          if (mount.audience === 'principal' && mount.upgrade) {
+            upgradeRoutes.push({ mount, upgrade: mount.upgrade(config) });
+          }
+        }
         const server = createServer((request, response) => {
           if (this.ready) handler(request, response);
           else unavailableWebHandler(request, response);
         });
+        const upgradeHandler = createWebUpgradeHandler({
+          hostname: config.hostname,
+          routes: upgradeRoutes,
+          principal: principalUpgradeGate(identityDetails),
+          isReady: () => this.ready && !this.stopped && this.server === server,
+          inFlightSockets: this.inFlightUpgradeSockets,
+        });
+        server.on('upgrade', (request, socket, head) => {
+          upgradeHandler(request, socket, head);
+        });
         this.server = server;
+        this.activeUpgrades = upgradeRoutes.map(({ upgrade }) => upgrade);
         await new Promise<void>((resolveListening, reject) => {
           server.once('error', reject);
           server.listen(fresh.config.listenPort, '127.0.0.1', () => {
@@ -232,6 +265,7 @@ export class WebRuntime {
         });
         server.on('error', () => {
           this.ready = false;
+          if (this.server === server) void this.closeListener();
         });
         this.config = fresh.config;
       }
@@ -247,12 +281,38 @@ export class WebRuntime {
     /* eslint-enable no-catch-all/no-catch-all */
   }
   private async closeListener(): Promise<void> {
+    const previous = this.closing;
     const server = this.server;
+    const upgrades = this.activeUpgrades;
     this.server = undefined;
     this.config = undefined;
-    if (!server?.listening) return;
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    this.activeUpgrades = [];
+    const inFlight = [...this.inFlightUpgradeSockets];
+    this.inFlightUpgradeSockets.clear();
+    for (const socket of inFlight) {
+      if (!socket.destroyed) socket.destroy();
+    }
+    const task = (async () => {
+      if (previous) await previous;
+      for (const upgrade of upgrades) {
+        /* eslint-disable no-catch-all/no-catch-all -- one mount's teardown failure must not hang server shutdown */
+        try {
+          await upgrade.close();
+        } catch (error) {
+          log.warn('Web upgrade handler close failed', { error: String(error) });
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
+      }
+      if (!server?.listening) return;
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    })();
+    this.closing = task;
+    try {
+      await task;
+    } finally {
+      if (this.closing === task) this.closing = undefined;
+    }
   }
   async stop(): Promise<void> {
     this.stopped = true;

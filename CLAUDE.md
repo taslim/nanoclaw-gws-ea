@@ -239,9 +239,10 @@ release, and rollback never provisions.
 The `web` connector owns one claimed `<first-name>.<zone apex>` hostname and
 loopback port per assistant, stable across renames. It serves artifacts at
 `/artifacts`, and the principal-only home at `/` with the saved-logins page at
-`/logins` and the Connections page at `/connections` (including per-app tool
-approval review and held-call details; both `/logins` and `/connections` are
-blocked in the managed assistant browser). Access lets two public
+`/logins`, the Connections page at `/connections` (including per-app tool
+approval review and held-call details), and the live security-check handoff
+view at `/browser` (all principal-only pages are blocked in the managed
+assistant browser). Access lets two public
 routes through: public artifacts and the apps' OAuth client documents at
 `/oauth-client`, which `gws-ea update` adds to existing Access apps in place.
 Web owns policy, listener,
@@ -315,7 +316,9 @@ Before updating an existing web install, follow the
 [web reinstall instructions](docs/gws-ea-cli.md#assistant-web).
 
 Profile and staging data live under `<instance root>/browser/`, outside routine
-snapshot roots. There is no takeover portal. Host Playwright attaches to the
+snapshot roots. Interactive security-check handoffs stream only the affected
+tab through the principal-only `/browser` mount (no general browser portal and
+no direct CDP exposure). Host Playwright attaches to the
 Chrome child it launched on an explicit nonzero `127.0.0.1` debugging port, after
 verifying the listener belongs to that live child. The endpoint and browser ID
 stay host-private; host health exposes only its integer port. Trusted host

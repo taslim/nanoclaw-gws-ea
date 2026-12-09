@@ -86,3 +86,22 @@ export async function reserveBrowserActionTrace(
     return undefined;
   }
 }
+
+/** Inserts an unsaveable trace barrier so no saved recipe range can cross a principal handoff. */
+export async function recordBrowserTraceBarrier(
+  db: DbDriver,
+  jobId: string,
+  requestId: string,
+  reason = 'Principal handoff steps cannot be recorded in a recipe.',
+): Promise<void> {
+  if (!(await db.hasTable('gws_ea_browser_action_trace'))) return;
+  await db.run(
+    `INSERT INTO gws_ea_browser_action_trace(job_id,action_index,request_id,step_json,created_at)
+     SELECT ?, COALESCE(MAX(action_index), -1) + 1, ?, ?, ? FROM gws_ea_browser_action_trace WHERE job_id = ?`,
+    jobId,
+    requestId,
+    JSON.stringify({ action: { kind: 'observe' }, targets: [], readOnly: false, saveError: reason }),
+    new Date().toISOString(),
+    jobId,
+  );
+}

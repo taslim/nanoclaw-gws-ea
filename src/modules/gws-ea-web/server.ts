@@ -5,18 +5,130 @@ import type {
   RequestListener,
   ServerResponse,
 } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { log } from '../../log.js';
-import { isPrincipalWebIdentity, type WebIdentity } from './access.js';
-import { mountCovers, normalizeWebPathname, type ArtifactReadersMount, type WebMount } from './mounts.js';
+import {
+  isPrincipalWebIdentity,
+  type VerifiedWebIdentity,
+  type WebIdentity,
+  type WebIdentityDetails,
+} from './access.js';
+import {
+  mountCovers,
+  normalizeWebPathname,
+  type ArtifactReadersMount,
+  type PrincipalPageMount,
+  type WebMount,
+  type WebUpgradeHandler,
+} from './mounts.js';
 
 export interface WebRoute {
   readonly mount: WebMount;
   readonly listener: RequestListener;
 }
+export interface WebUpgradeRoute {
+  readonly mount: PrincipalPageMount;
+  readonly upgrade: WebUpgradeHandler;
+}
 export type PrincipalGate = (request: IncomingMessage) => Promise<boolean>;
+export type PrincipalUpgradeGate = (request: IncomingMessage) => Promise<VerifiedWebIdentity | undefined>;
 
 export function principalGate(identity: WebIdentity): PrincipalGate {
   return async (request) => isPrincipalWebIdentity(await identity(request));
+}
+
+export function principalUpgradeGate(identity: WebIdentityDetails): PrincipalUpgradeGate {
+  return async (request) => {
+    const verified = await identity(request);
+    return verified && (await isPrincipalWebIdentity(verified.email)) ? verified : undefined;
+  };
+}
+
+const UPGRADE_NOT_FOUND =
+  'HTTP/1.1 404 Not Found\r\n' +
+  'Connection: close\r\n' +
+  'Cache-Control: no-store\r\n' +
+  'Content-Type: text/plain; charset=utf-8\r\n' +
+  'X-Content-Type-Options: nosniff\r\n' +
+  "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n" +
+  'Content-Length: 0\r\n\r\n';
+
+function ignoreSocketError(): void {}
+
+export function refuseUpgrade(socket: Duplex): void {
+  if (socket.destroyed) return;
+  socket.on('error', ignoreSocketError);
+  if (socket.writable && !socket.writableEnded) {
+    socket.end(UPGRADE_NOT_FOUND, () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+  } else {
+    socket.destroy();
+  }
+}
+
+export interface WebUpgradeHandlerOptions {
+  readonly hostname: string;
+  readonly routes: readonly WebUpgradeRoute[];
+  readonly principal: PrincipalUpgradeGate;
+  readonly isReady: () => boolean;
+  readonly inFlightSockets?: Set<Duplex>;
+}
+
+export type WebUpgradeListener = (request: IncomingMessage, socket: Duplex, head: Buffer) => void;
+
+/**
+ * Only principal mounts may accept WebSocket upgrades, and only after exact Host, Origin, Fetch Metadata,
+ * pathname, readiness, and principal JWT checks all pass. Every refusal answers with the same raw 404.
+ */
+export function createWebUpgradeHandler(options: WebUpgradeHandlerOptions): WebUpgradeListener {
+  const expectedOrigin = `https://${options.hostname}`;
+  return (request, socket, head) => {
+    if (!options.isReady()) return refuseUpgrade(socket);
+    if (request.method !== 'GET') return refuseUpgrade(socket);
+    if (request.headers.host !== options.hostname) return refuseUpgrade(socket);
+    const upgradeHeader = request.headers.upgrade;
+    if (typeof upgradeHeader !== 'string' || upgradeHeader.toLowerCase() !== 'websocket') return refuseUpgrade(socket);
+    if (request.headers.origin !== expectedOrigin) return refuseUpgrade(socket);
+    const fetchSite = request.headers['sec-fetch-site'];
+    if (fetchSite !== undefined && fetchSite !== 'same-origin') return refuseUpgrade(socket);
+    const fetchMode = request.headers['sec-fetch-mode'];
+    if (fetchMode !== undefined && fetchMode !== 'websocket') return refuseUpgrade(socket);
+    const pathname = normalizeWebPathname(request.url);
+    const route =
+      pathname === undefined ? undefined : options.routes.find(({ mount }) => mountCovers(mount.path, pathname));
+    if (!pathname || !route) return refuseUpgrade(socket);
+
+    socket.pause();
+    options.inFlightSockets?.add(socket);
+    let aborted = false;
+    const onAbort = (): void => {
+      aborted = true;
+    };
+    socket.on('error', onAbort);
+    socket.on('close', onAbort);
+
+    void options
+      .principal(request)
+      .catch((_error: unknown) => undefined)
+      .then((verified) => {
+        options.inFlightSockets?.delete(socket);
+        socket.off('error', onAbort);
+        socket.off('close', onAbort);
+        if (aborted || socket.destroyed || !socket.readable || !socket.writable || !options.isReady() || !verified) {
+          if (!socket.destroyed) refuseUpgrade(socket);
+          return;
+        }
+        /* eslint-disable no-catch-all/no-catch-all -- a failing mount upgrade handler closes the socket uniformly */
+        try {
+          route.upgrade.handle(request, socket, head, verified);
+          if (!socket.destroyed && socket.isPaused()) socket.resume();
+        } catch {
+          if (!socket.destroyed) refuseUpgrade(socket);
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
+      });
+  };
 }
 
 function finish(response: ServerResponse, status: number): void {

@@ -109,7 +109,7 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
         requests.push({ method: request.method ?? 'GET', url, cookie: request.headers.cookie ?? '' });
         if (request.url === '/redirect') {
           response.writeHead(302, { location: 'https://aya.example.com/logins/item/id/reveal' }).end();
-        } else if (request.url === '/worker.js') {
+        } else if (request.url === '/artifacts/public/worker.js') {
           response
             .writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' })
             .end(
@@ -132,9 +132,13 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
     });
     proxy.on('connect', (request, socket, head) => {
       if (
-        !['aya.example.com:443', 'juno.example.com:443', 'sage.example.com:443', 'shop.example:443'].includes(
-          request.url ?? '',
-        )
+        ![
+          'aya.example.com:443',
+          'juno.example.com:443',
+          'sage.example.com:443',
+          'team.cloudflareaccess.com:443',
+          'shop.example:443',
+        ].includes(request.url ?? '')
       ) {
         socket.destroy();
         return;
@@ -163,7 +167,7 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
     await documentGate(browser);
     context = await browser.newContext({ ignoreHTTPSErrors: true });
     await context.addCookies(
-      ['aya.example.com', 'juno.example.com', 'sage.example.com'].map((domain) => ({
+      ['aya.example.com', 'juno.example.com', 'sage.example.com', 'team.cloudflareaccess.com'].map((domain) => ({
         name: 'CF_Authorization',
         value: 'principal-native-fixture-cookie',
         domain,
@@ -188,14 +192,32 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
     if (root) await rm(root, { recursive: true, force: true });
   });
 
-  it('stops navigation, redirect, popup, frame, fetch, XHR and worker requests before cookies reach the login mount', async () => {
+  it('stops navigation, redirect, popup, frame, fetch, XHR and worker requests before cookies reach principal mounts or Access issuer', async () => {
     for (const hostname of ['aya.example.com', 'juno.example.com', 'sage.example.com']) {
-      const denied = await context.newPage();
-      await expect(denied.goto(`https://${hostname}/logins/item/id/reveal`)).rejects.toThrow('ERR_BLOCKED_BY_CLIENT');
-      await denied.close();
-      await page.goto(`https://${hostname}/artifacts/allowed`);
+      for (const blockedPath of [
+        '/',
+        '/logins/item/id/reveal',
+        '/connections/tool-label',
+        '/browser/takeover-1',
+        '/artifacts/private-id',
+        '/artifacts/share/shared-id',
+      ]) {
+        const denied = await context.newPage();
+        await expect(denied.goto(`https://${hostname}${blockedPath}`), `${hostname}${blockedPath}`).rejects.toThrow(
+          'ERR_BLOCKED_BY_CLIENT',
+        );
+        await denied.close();
+      }
+      await page.goto(`https://${hostname}/artifacts/public/allowed`);
+      await page.goto(`https://${hostname}/oauth-client/app-1`);
     }
-    await page.goto('https://aya.example.com/public');
+    const deniedIssuer = await context.newPage();
+    await expect(deniedIssuer.goto('https://team.cloudflareaccess.com/cdn-cgi/access/login')).rejects.toThrow(
+      'ERR_BLOCKED_BY_CLIENT',
+    );
+    await deniedIssuer.close();
+
+    await page.goto('https://aya.example.com/artifacts/public/allowed');
     expect(
       await page.evaluate(
         `Promise.all(['GET','HEAD','POST','PUT'].map(method => fetch('/logins/item/id/reveal', {method, credentials:'include', headers:{'X-Principal':'true'}}).then(() => 'reached', () => 'blocked')))`,
@@ -203,12 +225,17 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
     ).toEqual(['blocked', 'blocked', 'blocked', 'blocked']);
     expect(
       await page.evaluate(
+        `Promise.all(['/', '/connections/tool-label', '/browser/takeover-1'].map(path => fetch(path, {credentials:'include'}).then(() => 'reached', () => 'blocked')))`,
+      ),
+    ).toEqual(['blocked', 'blocked', 'blocked']);
+    expect(
+      await page.evaluate(
         `new Promise(resolve => { const request = new XMLHttpRequest(); request.open('POST', '/logins/item/id/reveal'); request.onload = () => resolve('reached'); request.onerror = () => resolve('blocked'); request.send(); })`,
       ),
     ).toBe('blocked');
     expect(
       await page.evaluate(
-        `new Promise(resolve => { const worker = new Worker('/worker.js'); worker.onmessage = event => { worker.terminate(); resolve(event.data); }; worker.onerror = () => { worker.terminate(); resolve('worker-error'); }; })`,
+        `new Promise(resolve => { const worker = new Worker('/artifacts/public/worker.js'); worker.onmessage = event => { worker.terminate(); resolve(event.data); }; worker.onerror = () => { worker.terminate(); resolve('worker-error'); }; })`,
       ),
     ).toBe('blocked');
     const frameFailed = context.waitForEvent('requestfailed', {
@@ -227,13 +254,27 @@ describe.skipIf(!chromePath)('native saved-login browser exclusion', { timeout: 
     await expect(redirected.goto('https://shop.example/redirect')).rejects.toThrow('ERR_BLOCKED_BY_CLIENT');
     await redirected.close();
     await page.goto('https://shop.example/logins');
-    expect(requests.filter(({ url }) => /https:\/\/(?:aya|juno|sage)\.example\.com\/logins/u.test(url))).toEqual([]);
-    for (const hostname of ['aya.example.com', 'juno.example.com', 'sage.example.com'])
+    await page.goto('https://shop.example/browser');
+    expect(
+      requests.filter(
+        ({ url }) =>
+          /https:\/\/(?:aya|juno|sage)\.example\.com\/(?:$|logins|connections|browser)/u.test(url) ||
+          url.startsWith('https://team.cloudflareaccess.com/'),
+      ),
+    ).toEqual([]);
+    for (const hostname of ['aya.example.com', 'juno.example.com', 'sage.example.com']) {
       expect(requests).toContainEqual({
         method: 'GET',
-        url: `https://${hostname}/artifacts/allowed`,
+        url: `https://${hostname}/artifacts/public/allowed`,
         cookie: 'CF_Authorization=principal-native-fixture-cookie',
       });
+      expect(requests).toContainEqual({
+        method: 'GET',
+        url: `https://${hostname}/oauth-client/app-1`,
+        cookie: 'CF_Authorization=principal-native-fixture-cookie',
+      });
+    }
     expect(requests.some(({ url }) => url === 'https://shop.example/logins')).toBe(true);
+    expect(requests.some(({ url }) => url === 'https://shop.example/browser')).toBe(true);
   });
 });

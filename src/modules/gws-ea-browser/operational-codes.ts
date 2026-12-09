@@ -38,6 +38,12 @@ export const OPERATIONAL_CODES: ReadonlySet<string> = new Set([
   'unknown_stop',
   'stop_used',
   'approved',
+  // Principal challenge handoffs.
+  'takeover_active',
+  'takeover_limit',
+  'web_unavailable',
+  'handed_back',
+  'disconnected',
   // Purchases, their cards and their outcomes.
   'outcome_unknown',
   'unconfirmed',

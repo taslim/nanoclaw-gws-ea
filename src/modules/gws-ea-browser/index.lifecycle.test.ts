@@ -593,6 +593,7 @@ describe('optional host browser lifecycle', () => {
       'save_recipe',
       'run_recipe',
       'request_consent',
+      'request_takeover',
       'purchase',
       'browser_purchase_commit',
       'watch',

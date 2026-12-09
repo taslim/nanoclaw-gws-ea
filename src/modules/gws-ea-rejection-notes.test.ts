@@ -21,6 +21,7 @@ const UPSTREAM_ACTIONS: ReadonlySet<string> = new Set([
 const TOLD_BY_THEIR_MODULE = [
   'browser_consent',
   'browser_purchase',
+  'browser_takeover',
   'browser_watch_setup',
   'artifact_share_private_values',
 ];

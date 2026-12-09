@@ -20,6 +20,17 @@ export class JobWindows {
     return [...this.pages.keys()];
   }
 
+  /** Returns the job's live page if one already exists; never creates a new background window. */
+  existingPageForJob(jobId: string): Page | undefined {
+    const existing = this.pages.get(jobId);
+    if (!existing) return undefined;
+    if (existing.isClosed()) {
+      this.pages.delete(jobId);
+      return undefined;
+    }
+    return existing;
+  }
+
   async pageForJob(jobId: string): Promise<Page> {
     const prior = this.opening;
     let release!: () => void;
@@ -28,10 +39,8 @@ export class JobWindows {
     });
     await prior;
     try {
-      const existing = this.pages.get(jobId);
-      if (existing && !existing.isClosed()) {
-        return existing;
-      }
+      const existing = this.existingPageForJob(jobId);
+      if (existing) return existing;
       const page = await createBackgroundPage(this.connection);
       this.pages.set(jobId, page);
       page.once('close', () => {

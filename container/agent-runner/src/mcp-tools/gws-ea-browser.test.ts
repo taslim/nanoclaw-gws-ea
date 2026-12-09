@@ -19,6 +19,7 @@ import {
   listWatches,
   purchase,
   requestConsent,
+  requestTakeover,
   runRecipe,
   saveRecipe,
   signInCode,
@@ -70,6 +71,7 @@ const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]
   ],
   [purchase, { target }],
   [requestConsent, { stop_id: '0b5c3a52-8f4e-4c1d-9a7b-2e6f1d3c4b5a' }],
+  [requestTakeover, { stop_id: '7d1a4c92-3b6e-4f18-8c2d-9e5a1b3c7d8e' }],
   [
     saveRecipe,
     { name: 'Find a table', first_action: 0, last_action: 4, parameters: [{ name: 'party', action_index: 2 }] },
@@ -104,6 +106,7 @@ const BROWSER_TOOLS = [
   signInCode,
   purchase,
   requestConsent,
+  requestTakeover,
   saveRecipe,
   runRecipe,
   watch,
@@ -134,7 +137,6 @@ const UNNAMED_CODES = new Set([
   'not_committed',
   'superseded',
   'authority_unavailable',
-  'purchase_blocked',
   'checking',
   'booking',
   'region_read',
@@ -253,6 +255,8 @@ describe('the browser tools', () => {
     for (const raw of ['value', 'text', 'code']) expect(fillSecret.tool.inputSchema.properties).not.toHaveProperty(raw);
     for (const value of ['password', 'value', 'text', 'item_handle', 'code'])
       expect(credentialForm.tool.inputSchema.properties).not.toHaveProperty(value);
+    expect(browser.tool.description).toContain('request_takeover');
+    expect(runRecipe.tool.description).toContain('request_takeover');
     expect(signInCode.tool.inputSchema.properties).not.toHaveProperty('code');
   });
 
@@ -348,6 +352,10 @@ describe('the browser tools', () => {
     expect(consent({ stop_id: '0b5c3a52-8f4e-4c1d-9a7b-2e6f1d3c4b5a' })).toBe(true);
     for (const fields of [{}, { stop_id: 'stop-1', approved: true }, { stop_id: 'stop-1', wording: 'I agree' }])
       expect(consent(fields)).toBe(false);
+    const takeover = new Ajv().compile(requestTakeover.tool.inputSchema);
+    expect(takeover({ stop_id: '7d1a4c92-3b6e-4f18-8c2d-9e5a1b3c7d8e' })).toBe(true);
+    for (const fields of [{}, { stop_id: 'stop-1', reason: 'please solve' }, { stop_id: 123 }])
+      expect(takeover(fields)).toBe(false);
   });
 
   it('names as outcomes only codes the host records, and every code the agent meets by name', () => {

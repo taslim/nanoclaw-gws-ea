@@ -1,0 +1,1667 @@
+/** Integration tests for host challenge recording, request_takeover, queue lock, card lifecycle, cancel, and recovery. */
+import fs from 'node:fs';
+import { EventEmitter } from 'node:events';
+import type { Page } from 'playwright-core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { root } = await vi.hoisted(async () => {
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  return { root: join(tmpdir(), 'nanoclaw-browser-takeover-approval-tests') };
+});
+
+vi.mock('../../config.js', async () => ({
+  ...(await vi.importActual<typeof import('../../config.js')>('../../config.js')),
+  DATA_DIR: root,
+  GROUPS_DIR: `${root}/groups`,
+}));
+vi.mock('../../container-runner.js', () => ({
+  getContainerStartedAtMs: vi.fn(() => Date.now()),
+  isContainerRunning: vi.fn(() => false),
+  killContainer: vi.fn(),
+  registerSessionAdmissionPolicy: vi.fn(),
+  setAutoGroupImageRefresh: vi.fn(),
+  wakeContainer: vi.fn(async () => true),
+}));
+vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
+
+import {
+  closeDb,
+  createAgentGroup,
+  createMessagingGroup,
+  createMessagingGroupAgent,
+  getDb,
+  initTestDb,
+  runMigrations,
+} from '../../db/index.js';
+import { getPendingApprovalsByAction } from '../../db/sessions.js';
+import { setDeliveryAdapter } from '../../delivery.js';
+import { resolveSession, resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
+import type { Session } from '../../types.js';
+import { sweepExpiredApprovals } from '../approvals/index.js';
+import { handleApprovalsResponse } from '../approvals/response-handler.js';
+import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
+import { upsertUser } from '../permissions/db/users.js';
+import { upsertUserDm } from '../permissions/db/user-dms.js';
+import '../gws-ea-profile/index.js';
+import './index.js';
+import * as loginStoreModule from './login-store.js';
+import { testLoginStore } from './testing/login-store.js';
+import { useAvailableBrowser } from './testing/browser-runtime.js';
+import { BrowserStore, browserRequestId, type BrowserJob } from './db.js';
+import { setBrowserAdmissionReady } from './group.js';
+import { createBrowserQueue, recoverAndStartBrowserQueue } from './index.js';
+import { BrowserQueue } from './queue.js';
+import { beginTakeoverSettlementLock, isTakeoverSettlingForJob } from './leases.js';
+import { cancelBrowserJob, configureBrowserCancellation, readBrowserJob } from './cancel.js';
+import { executeBrowserBatch } from './executor.js';
+import { isInteractiveChallenge } from './observe.js';
+import { registerPageSecret, releasePageSecret, sanitizeBrowserUrl } from './page-privacy.js';
+import { reserveBrowserActionTrace } from './recording.js';
+import { executeRecipe, saveBrowserRecipe } from './recipes.js';
+import { runBrowserWatchCheck } from './watch-runtime.js';
+import {
+  claimTakeover,
+  getChallengeStop,
+  recordChallengeStop,
+  settleTakeover,
+  TAKEOVER_APPROVAL_ACTION,
+} from './takeover-store.js';
+import {
+  configureTakeoverSessionHooks,
+  configureTakeoverWebHost,
+  isTakeoverLockRetained,
+  recoverBrowserTakeovers,
+  recoverTakeoverOutcomes,
+  settleActiveTakeover,
+  shutdownBrowserTakeovers,
+  sweepBrowserTakeovers,
+  takeoverWaiterEventId,
+} from './takeover-approval.js';
+import type { BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
+
+const PRINCIPAL = 'gchat:users/principal';
+
+let mainSession: Session;
+let browserSession: Session;
+let job: BrowserJob;
+let queue: BrowserQueue;
+let livePages: Map<string, Page>;
+let sent: Array<{ platformId: string; content: string; messageId: string }>;
+let deliverHook: ((content: string) => Promise<void>) | undefined;
+
+interface FakePageOptions {
+  readonly url?: string;
+  readonly snapshotTree?: unknown;
+  readonly frames?: Array<{ url(): string }>;
+  readonly interactiveDomWidget?: boolean;
+  readonly closed?: boolean;
+  readonly loaderId?: string;
+  readonly secretInputValues?: readonly string[];
+}
+
+function makeFakePage(options: FakePageOptions = {}): Page {
+  const emitter = new EventEmitter();
+  const currentUrl = options.url ?? 'https://tickets.example/checkout';
+  let closed = options.closed ?? false;
+  const loaderId = options.loaderId ?? 'loader-1';
+  const inputHandles = (options.secretInputValues ?? []).map((value) => ({
+    inputValue: async () => value,
+    dispose: async () => undefined,
+  }));
+  const frameLocator = () => ({
+    ariaSnapshotJSON: async () =>
+      options.snapshotTree ?? { role: 'generic', children: [{ role: 'text', text: 'Checkout' }] },
+    elementHandles: async () => inputHandles,
+  });
+  const frames = (options.frames ?? [{ url: () => currentUrl }]).map((f, index) => ({
+    url: () => f.url(),
+    locator: frameLocator,
+    evaluate: async () => [],
+    isDetached: () => false,
+    parentFrame: () => null,
+    childFrames: () => [],
+    frameElement: async () =>
+      index === 0
+        ? null
+        : {
+            isVisible: async () => true,
+            boundingBox: async () => ({ x: 0, y: 0, width: 300, height: 65 }),
+            evaluate: async () => true,
+            dispose: async () => undefined,
+          },
+  }));
+  const fakeCdp = {
+    on() {},
+    once() {},
+    off() {},
+    send: async (method: string) => {
+      if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `page-${loaderId}` } };
+      if (method === 'Page.getFrameTree')
+        return { frameTree: { frame: { id: 'main-frame', url: currentUrl, loaderId } } };
+      if (method === 'DOM.getDocument') return { root: { backendNodeId: 1, localName: 'document', children: [] } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 };
+      if (method === 'Runtime.evaluate') return { result: { value: true } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: [] } };
+      return {};
+    },
+    detach: async () => undefined,
+  };
+  const fakeBrowser = {
+    once() {},
+    newBrowserCDPSession: async () => ({
+      on() {},
+      send: async () => undefined,
+    }),
+  };
+  const page = Object.assign(emitter, {
+    url: () => currentUrl,
+    isClosed: () => closed,
+    close: async () => {
+      closed = true;
+      emitter.emit('close');
+    },
+    frames: () => frames,
+    mainFrame: () => frames[0],
+    mouse: { wheel: async () => undefined },
+    viewportSize: () => ({ width: 1280, height: 800 }),
+    evaluate: async () => options.interactiveDomWidget ?? false,
+    locator: frameLocator,
+    context: () => ({
+      newCDPSession: async () => fakeCdp,
+      browser: () => fakeBrowser,
+    }),
+  }) as unknown as Page;
+  return page;
+}
+
+function makeBatchContext(page: Page, overrides: Partial<BrowserExecutionContext> = {}): BrowserExecutionContext {
+  return {
+    kind: 'request',
+    job,
+    request: { id: 'req-1' },
+    session: browserSession,
+    signal: new AbortController().signal,
+    deadline: Date.now() + 90_000,
+    store: new BrowserStore(),
+    runtime: {
+      pageForJob: async () => page,
+      existingPageForJob: () => page,
+      connection: async (): Promise<never> => {
+        throw new Error('No Chrome connection in unit test');
+      },
+      closeJob: async () => undefined,
+      withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      onDisconnected: () => () => undefined,
+    },
+    page: async () => page,
+    assertActive: async () => undefined,
+    wakeWaiters: async () => undefined,
+    markCommitStarted: async () => undefined,
+    remaining: () => 90_000,
+    ...overrides,
+  };
+}
+
+let requestSeq = 0;
+
+async function runQueuedAction(action: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const requestId = `req-${++requestSeq}`;
+  await queue.accept(action, payload, browserSession, requestId);
+  await queue.idle();
+  const row = await queue.store.request(browserRequestId(browserSession.id, requestId));
+  if (!row?.answer_json) throw new Error(`Missing answer for ${action}`);
+  const frame = JSON.parse(row.answer_json) as { ok: boolean; data?: Record<string, unknown>; error?: unknown };
+  return frame.ok ? (frame.data ?? {}) : { __error: frame.error };
+}
+
+beforeEach(async () => {
+  vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(testLoginStore(`${root}/browser`).store);
+  useAvailableBrowser();
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(`${root}/browser`, { recursive: true });
+  process.env.GWS_EA_BROWSER_ROOT = `${root}/browser`;
+  await runMigrations(await initTestDb());
+
+  for (const id of ['main-t', 'browser-t', 'other-t']) {
+    await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });
+  }
+  await createMessagingGroup({
+    id: 'mg-principal',
+    channel_type: 'gchat',
+    platform_id: 'spaces/principal',
+    name: 'principal',
+    is_group: 0,
+    unknown_sender_policy: 'strict',
+    created_at: new Date().toISOString(),
+  });
+  await reconcileGwsEaProfile({
+    assistantName: { firstName: 'Soji', lastName: null },
+    assistantWorkspaceEmail: 'soji@example.test',
+    principalName: { firstName: 'Morgan', lastName: null },
+    principalTimezone: 'America/Los_Angeles',
+    mainAgentGroupId: 'main-t',
+    principalEmails: ['morgan@example.test'],
+  });
+  await getDb().run('UPDATE gws_ea_profile SET browser_agent_group_id = ? WHERE singleton = 1', 'browser-t');
+  await upsertUser({ id: PRINCIPAL, kind: 'gchat', display_name: 'Morgan', created_at: new Date().toISOString() });
+  await upsertUserDm({
+    user_id: PRINCIPAL,
+    channel_type: 'gchat',
+    messaging_group_id: 'mg-principal',
+    resolved_at: new Date().toISOString(),
+  });
+  await bindVerifiedPrincipalUser(PRINCIPAL, new Date().toISOString());
+  await getDb().run(
+    "INSERT INTO user_roles(user_id, role, agent_group_id, granted_at) VALUES(?, 'owner', NULL, ?)",
+    PRINCIPAL,
+    new Date().toISOString(),
+  );
+  await getDb().run(
+    'INSERT INTO agent_group_members(user_id, agent_group_id, added_at) VALUES(?, ?, ?)',
+    PRINCIPAL,
+    'main-t',
+    new Date().toISOString(),
+  );
+  await createMessagingGroupAgent({
+    id: 'mga-main-principal',
+    messaging_group_id: 'mg-principal',
+    agent_group_id: 'main-t',
+    session_mode: 'agent-shared',
+    engage_mode: 'pattern',
+    engage_pattern: '.',
+    sender_scope: 'known',
+    ignored_message_policy: 'drop',
+    priority: 0,
+    created_at: new Date().toISOString(),
+  });
+  mainSession = (await resolveSession('main-t', 'mg-principal', null, 'agent-shared')).session;
+  browserSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:tickets')).session;
+  const created = await new BrowserStore().jobForSession(browserSession);
+  if (!created) throw new Error('Browser job missing');
+  job = created;
+
+  livePages = new Map();
+  sent = [];
+  deliverHook = undefined;
+  configureTakeoverWebHost(async () => 'soji.example.test');
+  setDeliveryAdapter({
+    async deliver(_type, platformId, _thread, _kind, content) {
+      if (deliverHook) await deliverHook(content);
+      const messageId = `msg-${sent.length + 1}`;
+      sent.push({ platformId, content, messageId });
+      return messageId;
+    },
+  });
+
+  queue = createBrowserQueue(new BrowserStore(), {
+    pageForJob: async (jobId) => {
+      const existing = livePages.get(jobId);
+      if (!existing) throw new Error(`No fake page for ${jobId}`);
+      return existing;
+    },
+    existingPageForJob: (jobId) => livePages.get(jobId),
+    connection: async (): Promise<never> => {
+      throw new Error('No Chrome connection in unit test');
+    },
+    closeJob: async (jobId) => {
+      const page = livePages.get(jobId);
+      livePages.delete(jobId);
+      if (page && !page.isClosed()) await page.close();
+    },
+    withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+    onDisconnected: () => () => undefined,
+  });
+  await recoverAndStartBrowserQueue(queue);
+  configureBrowserCancellation(queue);
+  setBrowserAdmissionReady(true);
+});
+
+afterEach(async () => {
+  configureTakeoverWebHost(undefined);
+  configureTakeoverSessionHooks(undefined);
+  deliverHook = undefined;
+  setBrowserAdmissionReady(false);
+  await queue?.stop();
+  delete process.env.GWS_EA_BROWSER_ROOT;
+  await closeDb();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('interactive challenge detection and stop recording', () => {
+  it('recognizes widget-only Turnstile and hCaptcha iframes while excluding static 403 Access Denied and passive reCAPTCHA footers', async () => {
+    const turnstile = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      frames: [
+        { url: () => 'https://tickets.example/checkout' },
+        { url: () => 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2' },
+      ],
+    });
+    expect(await isInteractiveChallenge(turnstile, 'Order summary $42.00')).toBe(true);
+
+    const hcaptcha = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      frames: [
+        { url: () => 'https://tickets.example/checkout' },
+        { url: () => 'https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html' },
+      ],
+    });
+    expect(await isInteractiveChallenge(hcaptcha, 'Checkout')).toBe(true);
+
+    const static403 = makeFakePage({ url: 'https://tickets.example/denied' });
+    expect(await isInteractiveChallenge(static403, '403 Forbidden Access Denied')).toBe(false);
+
+    const passiveFooter = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      frames: [
+        { url: () => 'https://tickets.example/checkout' },
+        { url: () => 'https://www.google.com/recaptcha/api2/anchor?ar=1&size=invisible' },
+      ],
+    });
+    expect(
+      await isInteractiveChallenge(
+        passiveFooter,
+        'This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply.',
+      ),
+    ).toBe(false);
+  });
+
+  it('scrubs secret-bearing query params without destroying normal path URLs', () => {
+    const page = makeFakePage({
+      url: 'https://tickets.example/e/show?event=9&cf_chl_tk=secret&session=s1&jwt=j1&otp=123456&h-captcha-response=tok#frag',
+    });
+    expect(sanitizeBrowserUrl(page, page.url())).toBe('https://tickets.example/e/show?event=9');
+    registerPageSecret(page, 'secret-path-val');
+    expect(sanitizeBrowserUrl(page, 'https://tickets.example/secret-path-val/buy')).toBe('https://tickets.example');
+    releasePageSecret(page, 'secret-path-val');
+  });
+});
+
+describe('request_takeover card delivery, queue lock, and fallback', () => {
+  it('posts a 1-option Cancel handoff DM card without leaking takeover_id or URL in payload/title/details and handles idempotent retry', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-a' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-a',
+    });
+
+    const first = await runQueuedAction('request_takeover', { stop_id: stop.id });
+    expect(first).toMatchObject({
+      status: 'awaiting_principal',
+      stop_id: stop.id,
+      site: 'tickets.example',
+    });
+    expect(JSON.stringify(first)).not.toContain('/browser/');
+
+    const stored = await getChallengeStop(getDb(), stop.id);
+    expect(stored?.status).toBe('active');
+    expect(stored?.takeover_id).toMatch(/^[A-Za-z0-9_-]{32}$/u);
+    expect(stored?.takeover_id).not.toBe(stop.id);
+    expect(JSON.stringify(first)).not.toContain(stored!.takeover_id!);
+
+    const approvals = await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION);
+    expect(approvals).toHaveLength(1);
+    const approval = approvals[0]!;
+    expect(JSON.parse(approval.payload)).toEqual({ stopId: stop.id, jobId: job.id });
+    expect(approval.title).not.toContain(stored!.takeover_id!);
+    expect(approval.title).not.toContain('/browser/');
+    expect(approval.question).toContain(`https://soji.example.test/browser/${stored!.takeover_id}`);
+    expect(approval.question).toMatch(/Available until .+ Los Angeles time\./u);
+    expect(JSON.parse(approval.options_json)).toHaveLength(1);
+    expect(Date.parse(approval.expires_at!) - Date.parse(stored!.expires_at!)).toBe(60_000);
+
+    // Main session received non-triggering posted note with no takeover_id.
+    const mainNotes = await withExistingMailboxSession(mainSession.agent_group_id, mainSession.id, (mb) =>
+      mb.getInboundHistory(10),
+    );
+    expect(
+      (mainNotes ?? []).some(
+        (m) => m.content.includes('Security check on tickets.example') && !m.content.includes(stored!.takeover_id!),
+      ),
+    ).toBe(true);
+
+    // Idempotent retry returns awaiting_principal without a second card.
+    const retry = await runQueuedAction('request_takeover', { stop_id: stop.id });
+    expect(retry).toMatchObject({ status: 'awaiting_principal', stop_id: stop.id, site: 'tickets.example' });
+    expect(sent).toHaveLength(1);
+  });
+
+  it('blocks all page-touching actions with takeover_active while preserving the site lease and blocks watches with site_busy', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-b' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-b',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+
+    const blockedPayloads: Array<[string, Record<string, unknown>]> = [
+      ['browser', { actions: [{ kind: 'observe' }] }],
+      ['browser', { actions: [{ kind: 'screenshot' }] }],
+      [
+        'fill_secret',
+        { item_handle: 'vault_item1', password: { ref: 'e1', generation: 1 }, submit: { ref: 'e2', generation: 1 } },
+      ],
+      ['save_recipe', { name: 'x', first_action: 0, last_action: 0, parameters: [] }],
+      ['run_recipe', { recipe_id: 'recipe_1', parameters: {} }],
+      ['request_consent', { stop_id: '00000000-0000-4000-8000-000000000001' }],
+      ['list_watches', {}],
+    ];
+    for (const [action, payload] of blockedPayloads) {
+      const res = await runQueuedAction(action, payload);
+      if (action === 'list_watches') {
+        expect(res).not.toMatchObject({ reason: 'takeover_active' });
+      } else {
+        expect(res, action).toMatchObject({ status: 'stopped', reason: 'takeover_active' });
+      }
+    }
+
+    // Site lease is still intact for this job.
+    const lease = await getDb().get<{ job_id: string; site: string }>(
+      'SELECT job_id, site FROM gws_ea_browser_site_leases WHERE site = ?',
+      'tickets.example',
+    );
+    expect(lease).toEqual({ job_id: job.id, site: 'tickets.example' });
+
+    // Watch check on the same site (even for the same job) stops with site_busy.
+    const watchResult = await runBrowserWatchCheck(
+      queue,
+      {
+        id: 'check-1',
+        jobId: job.id,
+        site: 'tickets.example',
+        address: 'https://tickets.example/checkout',
+        venueId: 'v1',
+        partySize: 2,
+      },
+      new AbortController().signal,
+    );
+    expect(watchResult).toEqual({ status: 'site_busy' });
+  });
+
+  it('marks stop unavailable and returns web_unavailable with scrubbed URL when web is unready', async () => {
+    configureTakeoverWebHost(async () => undefined);
+    const page = makeFakePage({
+      url: 'https://tickets.example/checkout?item=2&cf_chl_tk=abc123&session=secret',
+      loaderId: 'loader-u',
+    });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout?item=2',
+      fallbackUrl: 'https://tickets.example/checkout?item=2',
+      documentLoader: 'loader-u',
+    });
+
+    const result = await runQueuedAction('request_takeover', { stop_id: stop.id });
+    expect(result).toMatchObject({
+      status: 'stopped',
+      reason: 'web_unavailable',
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout?item=2',
+    });
+    expect(sent).toHaveLength(0);
+    expect((await getChallengeStop(getDb(), stop.id))?.status).toBe('unavailable');
+  });
+
+  it('reconciles and edits the delivered DM card in place if Hand back or cancel_job races during adapter.deliver', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-race' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-race',
+    });
+
+    let raced = false;
+    deliverHook = async () => {
+      if (raced) return;
+      raced = true;
+      await settleActiveTakeover(stop.id, 'handed_back', { runtime: queue.runtime });
+    };
+
+    const result = await runQueuedAction('request_takeover', { stop_id: stop.id });
+    expect(result).toMatchObject({ status: 'awaiting_principal', stop_id: stop.id });
+    expect((await getChallengeStop(getDb(), stop.id))?.status).toBe('handed_back');
+    expect(await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION)).toHaveLength(0);
+    // Second delivery is the in-place terminal edit!
+    expect(sent).toHaveLength(2);
+    expect(JSON.parse(sent[1]!.content)).toMatchObject({
+      operation: 'edit',
+      messageId: 'msg-1',
+      terminalCard: { resolution: expect.stringContaining('Handed back') },
+    });
+  });
+
+  it('settles cancelled via chat Cancel handoff without cancelling the job and handles approval-expiry backstop', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-chat' });
+    livePages.set(job.id, page);
+    const stop1 = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-chat',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop1.id });
+    const [approval1] = await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION);
+
+    await handleApprovalsResponse({
+      questionId: approval1!.approval_id,
+      value: 'reject',
+      userId: PRINCIPAL,
+      channelType: 'gchat',
+      platformId: 'spaces/principal',
+      threadId: null,
+    });
+    expect((await getChallengeStop(getDb(), stop1.id))?.status).toBe('cancelled');
+    expect((await new BrowserStore().getJob(job.id))?.cancelled).toBe(0);
+
+    // Second stop tests sweepExpiredApprovals backstop.
+    const stop2 = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout?step=2',
+      fallbackUrl: 'https://tickets.example/checkout?step=2',
+      documentLoader: 'loader-chat',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop2.id });
+    const [approval2] = await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION);
+    await getDb().run(
+      'UPDATE pending_approvals SET expires_at = ? WHERE approval_id = ?',
+      new Date(Date.now() - 10_000).toISOString(),
+      approval2!.approval_id,
+    );
+    await sweepExpiredApprovals();
+    expect((await getChallengeStop(getDb(), stop2.id))?.status).toBe('expired');
+    expect(await new BrowserStore().hasTakeoverPageHold(job.id)).toBe(true);
+  });
+
+  it('exposes open_takeover in readBrowserJob and withdraws active takeover even on in_progress cancel_job', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-cancel' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-cancel',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+
+    const view = await readBrowserJob(job.thread_id);
+    expect(view?.state).toBe('awaiting_principal');
+    expect(view?.open_takeover?.site).toBe('tickets.example');
+
+    // Simulate an in-progress purchase commit so cancelBrowserJob returns in_progress.
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_authorities(id,job_id,approval_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
+       VALUES('auth-1',?, 'appr-1', 'checkout', 'committing', '{}', '{}', '[]', 'att-1', ?, ?)`,
+      job.id,
+      new Date(Date.now() + 60_000).toISOString(),
+      new Date().toISOString(),
+    );
+    const cancelled = await cancelBrowserJob(job.thread_id);
+    expect(cancelled.status).toBe('in_progress');
+    expect((await getChallengeStop(getDb(), stop.id))?.status).toBe('withdrawn');
+    expect(
+      sent.some((entry) => entry.content.includes('"operation":"edit"') && entry.content.includes('Withdrawn')),
+    ).toBe(true);
+  });
+
+  it('recovers pre-restart active takeovers as disconnected and supersedes stale open stops on startup', async () => {
+    const activeStop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/a',
+      fallbackUrl: 'https://tickets.example/a',
+      documentLoader: 'loader-1',
+    });
+    const claimed = await claimTakeover(getDb(), { stopId: activeStop.id, jobId: job.id });
+    expect(claimed.ok).toBe(true);
+    const openStop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/b',
+      fallbackUrl: 'https://tickets.example/b',
+      documentLoader: 'loader-2',
+    });
+
+    await recoverBrowserTakeovers(queue);
+    expect((await getChallengeStop(getDb(), activeStop.id))?.status).toBe('disconnected');
+    expect((await getChallengeStop(getDb(), openStop.id))?.status).toBe('superseded');
+  });
+
+  it('inserts a recipe trace barrier on takeover so save_recipe refuses ranges spanning a takeover', async () => {
+    const db = getDb();
+    const trace0 = await reserveBrowserActionTrace(db, job.id, 'req-0');
+    await trace0?.finish(
+      {
+        action: { kind: 'navigate', url: 'https://tickets.example/start' },
+        targets: [],
+        before: { url: 'https://tickets.example/start' },
+        readOnly: true,
+      },
+      {
+        generation: 1,
+        url: 'https://tickets.example/start',
+        tree: [],
+        replayUrl: 'https://tickets.example/start' as never,
+      },
+    );
+
+    const stop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/start',
+      fallbackUrl: 'https://tickets.example/start',
+      documentLoader: 'loader-r',
+    });
+    await claimTakeover(db, { stopId: stop.id, jobId: job.id });
+    await settleActiveTakeover(stop.id, 'handed_back', { runtime: queue.runtime });
+
+    const traceAfter = await reserveBrowserActionTrace(db, job.id, 'req-2');
+    await traceAfter?.finish(
+      {
+        action: { kind: 'observe' },
+        targets: [],
+        before: { url: 'https://tickets.example/after' },
+        readOnly: true,
+      },
+      {
+        generation: 2,
+        url: 'https://tickets.example/after',
+        tree: [],
+        replayUrl: 'https://tickets.example/after' as never,
+      },
+    );
+
+    expect(traceAfter?.index).toBe(2);
+    const context = makeBatchContext(makeFakePage({ url: 'https://tickets.example/after' }));
+    await expect(
+      saveBrowserRecipe(context, { name: 'across-takeover', first_action: 0, last_action: 2, parameters: [] }),
+    ).rejects.toThrow(/without safe recorded locators and checkpoints/iu);
+  });
+
+  it('expires active takeovers past TTL via sweepBrowserTakeovers while preserving the tab with 120s grace', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-exp' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-exp',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+    await getDb().run(
+      'UPDATE gws_ea_browser_challenge_stops SET expires_at = ? WHERE id = ?',
+      new Date(Date.now() - 1_000).toISOString(),
+      stop.id,
+    );
+    await sweepBrowserTakeovers(queue);
+    expect((await getChallengeStop(getDb(), stop.id))?.status).toBe('expired');
+    expect(page.isClosed()).toBe(false);
+    expect(await new BrowserStore().hasTakeoverPageHold(job.id)).toBe(true);
+  });
+
+  it('refuses request_takeover during held host-secret or open-purchase flows', async () => {
+    const secretPage = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      loaderId: 'loader-sec',
+      secretInputValues: ['host-secret-pw'],
+    });
+    registerPageSecret(secretPage, 'host-secret-pw');
+    livePages.set(job.id, secretPage);
+    const stop1 = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-sec',
+    });
+    expect(await runQueuedAction('request_takeover', { stop_id: stop1.id })).toMatchObject({
+      status: 'refused',
+      reason: 'secret_field',
+    });
+    releasePageSecret(secretPage, 'host-secret-pw');
+
+    // Open purchase card refuses takeover.
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
+       VALUES('pcard-1',?, 'preq-1', 'open', '{"site":"tickets.example"}', '{}', '[]', ?, ?)`,
+      job.id,
+      new Date(Date.now() + 60_000).toISOString(),
+      new Date().toISOString(),
+    );
+    expect(await runQueuedAction('request_takeover', { stop_id: stop1.id })).toMatchObject({
+      status: 'refused',
+      reason: 'purchase_blocked',
+    });
+  });
+
+  it('records challenge stops only on interactive challenges for interactive requests, handles post-takeover suppression, and forwards on run_recipe', async () => {
+    const db = getDb();
+    const hcaptchaPage = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      loaderId: 'loader-h',
+      frames: [
+        { url: () => 'https://tickets.example/checkout' },
+        { url: () => 'https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html' },
+      ],
+      snapshotTree: { role: 'generic', children: [{ role: 'text', text: 'Complete purchase' }] },
+    });
+
+    // 1. watch_check and readOnly/siteAccess never record challenge stops.
+    const watchContext: BrowserWatchExecutionContext = {
+      kind: 'watch_check',
+      job,
+      session: browserSession,
+      check: { id: 'chk-1' },
+      signal: new AbortController().signal,
+      deadline: Date.now() + 90_000,
+      store: new BrowserStore(),
+      runtime: queue.runtime,
+      page: async () => hcaptchaPage,
+      assertActive: async () => undefined,
+      wakeWaiters: async () => undefined,
+      remaining: () => 90_000,
+    };
+    const watchBatch = await executeBrowserBatch(
+      watchContext,
+      { actions: [{ kind: 'observe' }] },
+      { page: hcaptchaPage, record: false, readOnly: true, siteAccess: async () => 'ordinary' },
+    );
+    expect(watchBatch).toMatchObject({ status: 'stopped', reason: 'challenge' });
+    expect(watchBatch.challenge).toBeUndefined();
+    expect(await db.all('SELECT * FROM gws_ea_browser_challenge_stops')).toEqual([]);
+
+    // 2. Static 403 Access Denied stops with challenge but records zero stops.
+    const static403Page = makeFakePage({
+      url: 'https://tickets.example/denied',
+      loaderId: 'loader-403',
+      snapshotTree: { role: 'generic', children: [{ role: 'text', text: '403 Forbidden Access Denied' }] },
+    });
+    const static403Res = await executeBrowserBatch(
+      makeBatchContext(static403Page),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(static403Res).toMatchObject({ status: 'stopped', reason: 'challenge' });
+    expect(static403Res.challenge).toBeUndefined();
+    expect(await db.all('SELECT * FROM gws_ea_browser_challenge_stops')).toEqual([]);
+
+    // 3. Passive Protected by reCAPTCHA footer completes without stopping or recording a stop.
+    const passivePage = makeFakePage({
+      url: 'https://tickets.example/form',
+      loaderId: 'loader-passive',
+      snapshotTree: {
+        role: 'generic',
+        children: [
+          { role: 'text', text: 'This site is protected by reCAPTCHA and the Google Privacy Policy applies.' },
+        ],
+      },
+    });
+    const passiveRes = await executeBrowserBatch(
+      makeBatchContext(passivePage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(passiveRes).toMatchObject({ status: 'completed' });
+    expect(passiveRes.challenge).toBeUndefined();
+
+    // 4. Interactive hCaptcha overlay records an open challenge stop and returns challenge metadata.
+    const first = await executeBrowserBatch(
+      makeBatchContext(hcaptchaPage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(first).toMatchObject({
+      status: 'stopped',
+      reason: 'challenge',
+      challenge: { site: 'tickets.example', url: 'https://tickets.example/checkout' },
+    });
+    const stopId = first.challenge!.stop_id;
+
+    // 5. After handed_back on the unchanged (url, document_loader), both observe and non-submitting
+    // follow-up actions (such as scroll) complete cleanly so inline SPA CAPTCHA forms can proceed to submit.
+    const claimed = await claimTakeover(db, { stopId, jobId: job.id });
+    expect(claimed.ok).toBe(true);
+    await settleActiveTakeover(stopId, 'handed_back', { runtime: queue.runtime });
+
+    const postHandback = await executeBrowserBatch(
+      makeBatchContext(hcaptchaPage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(postHandback).toMatchObject({ status: 'completed' });
+    expect(postHandback.challenge).toBeUndefined();
+
+    const postHandbackScroll = await executeBrowserBatch(
+      makeBatchContext(hcaptchaPage),
+      { actions: [{ kind: 'scroll', direction: 'down' }] },
+      { record: false },
+    );
+    expect(postHandbackScroll).toMatchObject({ status: 'completed' });
+    expect(postHandbackScroll.challenge).toBeUndefined();
+
+    // 6. After cancelled on an unchanged document, immediate observe stops with challenge but suppresses a fresh stop_id.
+    await db.run(
+      `UPDATE gws_ea_browser_challenge_stops SET status = 'cancelled', suppression_cleared_at = NULL WHERE id = ?`,
+      stopId,
+    );
+    const postCancel = await executeBrowserBatch(
+      makeBatchContext(hcaptchaPage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(postCancel).toMatchObject({ status: 'stopped', reason: 'challenge' });
+    expect(postCancel.challenge).toBeUndefined();
+
+    // 7. After navigation to a new document loader, a new interactive challenge mints a fresh stop_id.
+    const nextLoaderPage = makeFakePage({
+      url: 'https://tickets.example/checkout',
+      loaderId: 'loader-h2',
+      frames: [
+        { url: () => 'https://tickets.example/checkout' },
+        { url: () => 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2' },
+      ],
+      snapshotTree: { role: 'generic', children: [{ role: 'text', text: 'Complete purchase' }] },
+    });
+    const freshStop = await executeBrowserBatch(
+      makeBatchContext(nextLoaderPage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(freshStop).toMatchObject({ status: 'stopped', reason: 'challenge' });
+    expect(freshStop.challenge?.stop_id).toBeDefined();
+    expect(freshStop.challenge?.stop_id).not.toBe(stopId);
+
+    // 8. run_recipe forwards challenge metadata on checkpoint_failed.
+    await db.run(
+      `INSERT INTO gws_ea_browser_recipes(id,site,name,version,source_job_id,first_action,last_action,parameters_json,steps_json,read_only,created_at)
+       VALUES('recipe_challenge', 'tickets.example', 'checkout', 1, ?, 0, 0, '[]', ?, 1, ?)`,
+      job.id,
+      JSON.stringify([
+        {
+          action: { kind: 'observe' },
+          targets: [],
+          before: { url: 'https://tickets.example/checkout' },
+          after: { url: 'https://tickets.example/done' },
+          readOnly: true,
+        },
+      ]),
+      new Date().toISOString(),
+    );
+    const recipeRes = await executeRecipe(
+      makeBatchContext(nextLoaderPage),
+      { recipe_id: 'recipe_challenge', parameters: {} },
+      { page: nextLoaderPage, record: false },
+    );
+    expect(recipeRes).toMatchObject({
+      status: 'checkpoint_failed',
+      found: { reason: 'challenge' },
+      challenge: { stop_id: freshStop.challenge!.stop_id, site: 'tickets.example' },
+    });
+  });
+
+  it('clears the 120s post-takeover grace window once a subsequent browser request completes', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-grace' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-grace',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+    await settleActiveTakeover(stop.id, 'handed_back', { runtime: queue.runtime });
+    expect(await new BrowserStore().hasTakeoverPageHold(job.id)).toBe(true);
+
+    // Running a subsequent page-touching action clears the post-takeover grace window once it finishes.
+    await runQueuedAction('request_consent', { stop_id: '00000000-0000-4000-8000-000000000009' });
+    expect(await new BrowserStore().hasTakeoverPageHold(job.id)).toBe(false);
+  });
+
+  it('withdraws an active takeover cleanly when DM card delivery returns null or onActivate throws after claim', async () => {
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-fail-deliver' });
+    livePages.set(job.id, page);
+    const stop1 = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-fail-deliver',
+    });
+
+    // Simulate adapter.deliver throwing so requestApproval returns null and cannot post a DM card.
+    setDeliveryAdapter({
+      async deliver() {
+        throw new Error('Chat delivery unavailable');
+      },
+    });
+    const res1 = await runQueuedAction('request_takeover', { stop_id: stop1.id });
+    expect(res1).toMatchObject({ status: 'withdrawn', stop_id: stop1.id, site: 'tickets.example' });
+    const stored1 = await getChallengeStop(getDb(), stop1.id);
+    expect(stored1?.status).toBe('withdrawn');
+    expect(stored1?.outcome_delivered_at).not.toBeNull();
+    expect(await queue.leases.owned(job.id, 'tickets.example')).toBe(false);
+
+    // Simulate sessionHooks.onActivate throwing after claimTakeover committed: stop rolls back to withdrawn & lease released.
+    const stop2 = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-fail-deliver',
+    });
+    const onSettleSpy = vi.fn(async () => undefined);
+    configureTakeoverSessionHooks({
+      onActivate: async () => {
+        throw new Error('CDP attach exploded');
+      },
+      onSettle: onSettleSpy,
+      closeAll: async () => undefined,
+    });
+    const res2 = await runQueuedAction('request_takeover', { stop_id: stop2.id });
+    expect(res2.__error).toMatchObject({ code: 'handler-error' });
+    const stored2 = await getChallengeStop(getDb(), stop2.id);
+    expect(stored2?.status).toBe('withdrawn');
+    expect(stored2?.outcome_delivered_at).not.toBeNull();
+    expect(await queue.leases.owned(job.id, 'tickets.example')).toBe(false);
+    expect(onSettleSpy).toHaveBeenCalledWith(expect.objectContaining({ id: stop2.id }), 'withdrawn', expect.anything());
+  });
+
+  it('covers request_takeover refusals (unknown_stop, window_closed, loader mismatch stop_used, takeover_limit, and unverified principal guard)', async () => {
+    // 1. unknown_stop
+    expect(
+      await runQueuedAction('request_takeover', { stop_id: '00000000-0000-4000-8000-000000000099' }),
+    ).toMatchObject({ status: 'refused', reason: 'unknown_stop' });
+
+    // 2. window_closed supersedes open stops
+    const stopClosed = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-closed',
+    });
+    expect(await runQueuedAction('request_takeover', { stop_id: stopClosed.id })).toMatchObject({
+      status: 'stopped',
+      reason: 'window_closed',
+    });
+    expect((await getChallengeStop(getDb(), stopClosed.id))?.status).toBe('superseded');
+
+    // 3. Navigated site / document loader mismatch returns stop_used and supersedes open stop
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-new' });
+    livePages.set(job.id, page);
+    const stopStale = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-old',
+    });
+    expect(await runQueuedAction('request_takeover', { stop_id: stopStale.id })).toMatchObject({
+      status: 'refused',
+      reason: 'stop_used',
+    });
+    expect((await getChallengeStop(getDb(), stopStale.id))?.status).toBe('superseded');
+
+    // 4. 4th request hits takeover_limit at the queued action boundary
+    for (let i = 0; i < 3; i++) {
+      const s = await recordChallengeStop(getDb(), {
+        jobId: job.id,
+        site: 'tickets.example',
+        url: 'https://tickets.example/checkout',
+        fallbackUrl: 'https://tickets.example/checkout',
+        documentLoader: `loader-cap-${i}`,
+      });
+      await claimTakeover(getDb(), { stopId: s.id, jobId: job.id });
+      await settleTakeover(getDb(), { stopId: s.id, targetStatus: 'handed_back' });
+    }
+    const fourth = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-new',
+    });
+    expect(await runQueuedAction('request_takeover', { stop_id: fourth.id })).toMatchObject({
+      status: 'refused',
+      reason: 'takeover_limit',
+    });
+
+    // 5. browserTakeoverGuard denies when no verified principal is bound
+    await getDb().run('DELETE FROM gws_ea_principal_users');
+    const resNoPrincipal = await runQueuedAction('request_takeover', { stop_id: fourth.id });
+    expect(resNoPrincipal.__error).toMatchObject({ code: 'forbidden' });
+  });
+
+  it('repairs unbound active stops and orphaned pending takeover approvals in recoverTakeoverOutcomes', async () => {
+    const db = getDb();
+    const stopWithApproval = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'bind.example',
+      url: 'https://bind.example/check',
+      fallbackUrl: 'https://bind.example/check',
+      documentLoader: 'loader-bind',
+    });
+    const claimedBind = await claimTakeover(db, { stopId: stopWithApproval.id, jobId: job.id });
+    if (!claimedBind.ok) throw new Error('expected claim');
+    await db.run(
+      `INSERT INTO pending_approvals
+       (approval_id, session_id, request_id, agent_group_id, action, payload, status, created_at, expires_at, title, question, options_json, channel_type, platform_id, platform_message_id)
+       VALUES ('appr-bind', ?, 'req-bind', 'browser-t', ?, ?, 'pending', ?, ?, 'Security check on bind.example', 'q', '[]', 'gchat', 'spaces/principal', 'msg-bind')`,
+      browserSession.id,
+      TAKEOVER_APPROVAL_ACTION,
+      JSON.stringify({ stopId: stopWithApproval.id, jobId: job.id }),
+      new Date().toISOString(),
+      new Date(Date.now() + 60_000).toISOString(),
+    );
+
+    const job2Session = (await resolveSystemSession('browser-t', 'system:a2a:main-t:unbound')).session;
+    const job2 = (await new BrowserStore().jobForSession(job2Session))!;
+    const stopUnbound = await recordChallengeStop(db, {
+      jobId: job2.id,
+      site: 'orphan.example',
+      url: 'https://orphan.example/check',
+      fallbackUrl: 'https://orphan.example/check',
+      documentLoader: 'loader-orphan',
+    });
+    const claimedOrphan = await claimTakeover(db, { stopId: stopUnbound.id, jobId: job2.id });
+    if (!claimedOrphan.ok) throw new Error('expected claim');
+
+    // Orphaned pending approval pointing to an already-terminal stop.
+    const terminalStop = await recordChallengeStop(db, {
+      jobId: job2.id,
+      site: 'done.example',
+      url: 'https://done.example/check',
+      fallbackUrl: 'https://done.example/check',
+      documentLoader: 'loader-done',
+    });
+    await claimTakeover(db, { stopId: terminalStop.id, jobId: job2.id });
+    await settleTakeover(db, { stopId: terminalStop.id, targetStatus: 'expired' });
+    await db.run(
+      `INSERT INTO pending_approvals
+       (approval_id, session_id, request_id, agent_group_id, action, payload, status, created_at, expires_at, title, question, options_json, channel_type, platform_id, platform_message_id)
+       VALUES ('appr-stale', ?, 'req-stale', 'browser-t', ?, ?, 'pending', ?, ?, 'Security check on done.example', 'q', '[]', 'gchat', 'spaces/principal', 'msg-stale')`,
+      job2Session.id,
+      TAKEOVER_APPROVAL_ACTION,
+      JSON.stringify({ stopId: terminalStop.id, jobId: job2.id }),
+      new Date().toISOString(),
+      new Date(Date.now() + 60_000).toISOString(),
+    );
+
+    await recoverTakeoverOutcomes(queue);
+
+    // 1. Bound matching approval to active stop.
+    expect((await getChallengeStop(db, stopWithApproval.id))?.approval_id).toBe('appr-bind');
+    expect((await getChallengeStop(db, stopWithApproval.id))?.status).toBe('active');
+    // 2. Withdrew unbound active stop and released its site lease.
+    expect((await getChallengeStop(db, stopUnbound.id))?.status).toBe('withdrawn');
+    expect(await queue.leases.owned(job2.id, 'orphan.example')).toBe(false);
+    // 3. Detached orphaned pending approval for already-terminal stop.
+    expect(await db.get('SELECT 1 FROM pending_approvals WHERE approval_id = ?', 'appr-stale')).toBeUndefined();
+  });
+
+  it('keeps job and leased sites locked across onSettle teardown, enrolls site_busy waiters, wakes waiters once on settle/cancel, and fails closed if onSettle throws', async () => {
+    const db = getDb();
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-race' });
+    livePages.set(job.id, page);
+    const stop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-race',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+
+    // Competing job requests takeover on the same busy site -> gets site_busy AND enrolls as a site waiter.
+    const waiterSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:waiter')).session;
+    const waiterJob = (await new BrowserStore().jobForSession(waiterSession))!;
+    const waiterPage = makeFakePage({ url: 'https://tickets.example/other', loaderId: 'loader-waiter' });
+    livePages.set(waiterJob.id, waiterPage);
+    const waiterStop = await recordChallengeStop(db, {
+      jobId: waiterJob.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/other',
+      fallbackUrl: 'https://tickets.example/other',
+      documentLoader: 'loader-waiter',
+    });
+    const waiterReqId = `req-${++requestSeq}`;
+    await queue.accept('request_takeover', { stop_id: waiterStop.id }, waiterSession, waiterReqId);
+    await queue.idle();
+    const waiterRow = await queue.store.request(browserRequestId(waiterSession.id, waiterReqId));
+    expect(JSON.parse(waiterRow!.answer_json!).data).toMatchObject({ status: 'stopped', reason: 'site_busy' });
+    expect(
+      await db.get(
+        'SELECT 1 FROM gws_ea_browser_site_waiters WHERE job_id = ? AND site = ?',
+        waiterJob.id,
+        'tickets.example',
+      ),
+    ).toBeDefined();
+
+    // Hold onSettle in flight and verify:
+    // (a) same-job queued action is blocked with takeover_active while onSettle runs,
+    // (b) a third job's SiteLeaseStore.acquire cannot grab tickets.example while onSettle runs!
+    let releaseTeardown!: () => void;
+    let teardownStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      teardownStarted = resolve;
+    });
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => {
+        teardownStarted();
+        await new Promise<void>((resolve) => {
+          releaseTeardown = resolve;
+        });
+      },
+      closeAll: async () => undefined,
+    });
+
+    const settlePromise = settleActiveTakeover(stop.id, 'handed_back', { runtime: queue.runtime });
+    await startedPromise;
+
+    const thirdJobSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:third')).session;
+    const thirdJob = (await new BrowserStore().jobForSession(thirdJobSession))!;
+    const midTeardownAcquire = await queue.leases.acquire(thirdJob.id, 'https://tickets.example/page');
+    expect(midTeardownAcquire.acquired).toBe(false);
+
+    // Release teardown -> leases drop cleanly and BOTH waiting jobs get woken with browser_site_available.
+    releaseTeardown();
+    await settlePromise;
+    expect(await queue.leases.owned(job.id, 'tickets.example')).toBe(false);
+    const waiterNotes = await withExistingMailboxSession(waiterSession.agent_group_id, waiterSession.id, (mb) =>
+      mb.getInboundHistory(10),
+    );
+    expect((waiterNotes ?? []).some((m) => m.content.includes('browser_site_available'))).toBe(true);
+
+    // Cancelling a job with an active takeover wakes waiting jobs exactly ONCE (not twice).
+    const wakeSpy = vi.spyOn(queue, 'wakeWaiters');
+    const stopForCancel = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'once.example',
+      url: 'https://once.example/check',
+      fallbackUrl: 'https://once.example/check',
+      documentLoader: 'loader-once',
+    });
+    const oncePage = makeFakePage({ url: 'https://once.example/check', loaderId: 'loader-once' });
+    livePages.set(job.id, oncePage);
+    configureTakeoverSessionHooks(undefined);
+    await runQueuedAction('request_takeover', { stop_id: stopForCancel.id });
+    expect((await queue.leases.acquire(waiterJob.id, 'https://once.example/page')).acquired).toBe(false);
+    wakeSpy.mockClear();
+    await cancelBrowserJob(job.thread_id);
+    const onceWakes = wakeSpy.mock.calls.filter(([ids]) => ids.includes(waiterJob.id));
+    expect(onceWakes).toHaveLength(1);
+    expect(onceWakes[0]?.[1]).toBe(`takeover:${stopForCancel.id}:withdrawn`);
+
+    // Failing onSettle on handed_back closes the job tab fail-closed and clears grace.
+    const failPage = makeFakePage({ url: 'https://fail.example/check', loaderId: 'loader-fail' });
+    livePages.set(waiterJob.id, failPage);
+    const failStop = await recordChallengeStop(db, {
+      jobId: waiterJob.id,
+      site: 'fail.example',
+      url: 'https://fail.example/check',
+      fallbackUrl: 'https://fail.example/check',
+      documentLoader: 'loader-fail',
+    });
+    await claimTakeover(db, { stopId: failStop.id, jobId: waiterJob.id });
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => {
+        throw new Error('Teardown crashed before secret scan');
+      },
+      closeAll: async () => undefined,
+    });
+    await settleActiveTakeover(failStop.id, 'handed_back', { runtime: queue.runtime });
+    expect(failPage.isClosed()).toBe(true);
+    expect((await getChallengeStop(db, failStop.id))?.grace_until).toBeNull();
+    await shutdownBrowserTakeovers(queue);
+  });
+
+  it('prefers sign_in_wall over challenge when both appear and blocks request_takeover while a prior takeover is settling', async () => {
+    const db = getDb();
+    const bothPage = makeFakePage({
+      url: 'https://tickets.example/login',
+      loaderId: 'loader-signin-captcha',
+      frames: [
+        { url: () => 'https://tickets.example/login' },
+        { url: () => 'https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html' },
+      ],
+      snapshotTree: {
+        role: 'generic',
+        children: [{ role: 'text', text: 'Sign in to continue and verify you are human' }],
+      },
+    });
+    const res = await executeBrowserBatch(
+      makeBatchContext(bothPage),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(res).toMatchObject({ status: 'stopped', reason: 'sign_in_wall' });
+    expect(res.challenge).toBeUndefined();
+    expect(await db.all('SELECT * FROM gws_ea_browser_challenge_stops')).toEqual([]);
+
+    // Incidental optional sign-in prompt ("Please sign in to view your past orders.") must not mask a visible hCaptcha.
+    const publicChallengeWithSidebar = makeFakePage({
+      url: 'https://tickets.example/seats',
+      loaderId: 'loader-public-sidebar',
+      frames: [
+        { url: () => 'https://tickets.example/seats' },
+        { url: () => 'https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html' },
+      ],
+      snapshotTree: {
+        role: 'generic',
+        children: [{ role: 'text', text: 'Select seats. Please sign in to view your past orders.' }],
+      },
+    });
+    const publicRes = await executeBrowserBatch(
+      makeBatchContext(publicChallengeWithSidebar),
+      { actions: [{ kind: 'observe' }] },
+      { record: false },
+    );
+    expect(publicRes).toMatchObject({
+      status: 'stopped',
+      reason: 'challenge',
+      challenge: { site: 'tickets.example', url: 'https://tickets.example/seats' },
+    });
+    await db.run('DELETE FROM gws_ea_browser_challenge_stops');
+
+    const openStop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/check',
+      fallbackUrl: 'https://tickets.example/check',
+      documentLoader: 'loader-settling',
+    });
+    const page = makeFakePage({ url: 'https://tickets.example/check', loaderId: 'loader-settling' });
+    livePages.set(job.id, page);
+    const lock = beginTakeoverSettlementLock(job.id, ['tickets.example']);
+    try {
+      expect(await runQueuedAction('request_takeover', { stop_id: openStop.id })).toMatchObject({
+        status: 'stopped',
+        reason: 'takeover_active',
+        repeat_safe: true,
+      });
+      expect((await getChallengeStop(db, openStop.id))?.status).toBe('open');
+    } finally {
+      lock.releaseAll();
+    }
+  });
+
+  it('serializes cancelBrowserJob takeover teardown before closeJob and lease release, retains locks on stuck unscanned tabs, and retries pending leases/notices safely', async () => {
+    const db = getDb();
+    const otherSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:other-cancel')).session;
+    const otherJob = (await new BrowserStore().jobForSession(otherSession))!;
+
+    // 1. cancelBrowserJob keeps site leased until onSettle finishes, then closes job, then releases lease.
+    const events: string[] = [];
+    let releaseCancelTeardown!: () => void;
+    let cancelTeardownEntered!: () => void;
+    const cancelTeardownReady = new Promise<void>((resolve) => {
+      cancelTeardownEntered = resolve;
+    });
+    const cancelPage = makeFakePage({ url: 'https://serial.example/check', loaderId: 'loader-serial' });
+    livePages.set(job.id, cancelPage);
+    const cancelStop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'serial.example',
+      url: 'https://serial.example/check',
+      fallbackUrl: 'https://serial.example/check',
+      documentLoader: 'loader-serial',
+    });
+    await runQueuedAction('request_takeover', { stop_id: cancelStop.id });
+    const origCloseJob = queue.runtime.closeJob.bind(queue.runtime);
+    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockImplementation(async (jobId) => {
+      events.push('closeJob');
+      await origCloseJob(jobId);
+    });
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => {
+        events.push('onSettle:start');
+        cancelTeardownEntered();
+        await new Promise<void>((resolve) => {
+          releaseCancelTeardown = resolve;
+        });
+        events.push('onSettle:end');
+        return { safe: true };
+      },
+      closeAll: async () => undefined,
+    });
+
+    const cancelPromise = cancelBrowserJob(job.thread_id);
+    await cancelTeardownReady;
+    expect(events).toEqual(['onSettle:start']);
+    expect((await queue.leases.acquire(otherJob.id, 'https://serial.example/page')).acquired).toBe(false);
+    releaseCancelTeardown();
+    await cancelPromise;
+    expect(events).toEqual(['onSettle:start', 'onSettle:end', 'closeJob']);
+    expect(await queue.leases.owned(job.id, 'serial.example')).toBe(false);
+    closeSpy.mockRestore();
+
+    // 2. Stuck open unscanned tab retains settlement lock and site lease until the page actually closes.
+    const stuckSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:stuck')).session;
+    const stuckJob = (await new BrowserStore().jobForSession(stuckSession))!;
+    const stuckPage = makeFakePage({ url: 'https://stuck.example/check', loaderId: 'loader-stuck' });
+    livePages.set(stuckJob.id, stuckPage);
+    const stuckStop = await recordChallengeStop(db, {
+      jobId: stuckJob.id,
+      site: 'stuck.example',
+      url: 'https://stuck.example/check',
+      fallbackUrl: 'https://stuck.example/check',
+      documentLoader: 'loader-stuck',
+    });
+    expect((await claimTakeover(db, { stopId: stuckStop.id, jobId: stuckJob.id })).ok).toBe(true);
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => ({ safe: false, openPage: stuckPage }),
+      closeAll: async () => undefined,
+    });
+
+    await settleActiveTakeover(stuckStop.id, 'handed_back', { runtime: queue.runtime });
+    expect(isTakeoverSettlingForJob(stuckJob.id)).toBe(true);
+    expect(await queue.leases.owned(stuckJob.id, 'stuck.example')).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://stuck.example/page')).acquired).toBe(false);
+    expect((await getChallengeStop(db, stuckStop.id))?.outcome_delivered_at).toBeNull();
+
+    // Once the stalled page finally closes, the lock and leases release and the notice delivers.
+    await stuckPage.close();
+    await vi.waitFor(async () => {
+      expect(isTakeoverSettlingForJob(stuckJob.id)).toBe(false);
+      expect(await queue.leases.owned(stuckJob.id, 'stuck.example')).toBe(false);
+      expect((await getChallengeStop(db, stuckStop.id))?.outcome_delivered_at).not.toBeNull();
+    });
+
+    // 3. recoverTakeoverOutcomes retries unreleased leases for pending outcomes AND isolates unwritable mailbox failures.
+    const retrySession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:retry')).session;
+    const retryJob = (await new BrowserStore().jobForSession(retrySession))!;
+    const retryStop = await recordChallengeStop(db, {
+      jobId: retryJob.id,
+      site: 'retry.example',
+      url: 'https://retry.example/check',
+      fallbackUrl: 'https://retry.example/check',
+      documentLoader: 'loader-retry',
+    });
+    expect((await claimTakeover(db, { stopId: retryStop.id, jobId: retryJob.id })).ok).toBe(true);
+    await settleTakeover(db, { stopId: retryStop.id, targetStatus: 'handed_back', releaseLeases: false });
+    expect(await queue.leases.owned(retryJob.id, 'retry.example')).toBe(true);
+
+    const brokenSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:broken')).session;
+    const brokenJob = (await new BrowserStore().jobForSession(brokenSession))!;
+    const brokenStop = await recordChallengeStop(db, {
+      jobId: brokenJob.id,
+      site: 'broken.example',
+      url: 'https://broken.example/check',
+      fallbackUrl: 'https://broken.example/check',
+      documentLoader: 'loader-broken',
+    });
+    expect((await claimTakeover(db, { stopId: brokenStop.id, jobId: brokenJob.id })).ok).toBe(true);
+    await settleTakeover(db, { stopId: brokenStop.id, targetStatus: 'disconnected', releaseLeases: false });
+    const brokenDir = `${root}/v2-sessions/${brokenSession.agent_group_id}/${brokenSession.id}`;
+    fs.rmSync(brokenDir, { recursive: true, force: true });
+    fs.mkdirSync(`${brokenDir}/inbound.db`, { recursive: true });
+
+    await expect(recoverTakeoverOutcomes(queue)).resolves.toBeUndefined();
+    expect(await queue.leases.owned(retryJob.id, 'retry.example')).toBe(false);
+    expect((await getChallengeStop(db, retryStop.id))?.outcome_delivered_at).not.toBeNull();
+    expect((await getChallengeStop(db, brokenStop.id))?.outcome_delivered_at).toBeNull();
+
+    // 4. Retrying an undelivered notice whose takeover lease was already released must NOT delete a newer lease on the same site.
+    expect((await queue.leases.acquire(brokenJob.id, 'https://broken.example/next')).acquired).toBe(true);
+    await expect(recoverTakeoverOutcomes(queue)).resolves.toBeUndefined();
+    expect(await queue.leases.owned(brokenJob.id, 'broken.example')).toBe(true);
+
+    // 5. recoverTakeoverOutcomes skips a stop whose onSettle teardown is currently in flight.
+    const inflightSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:inflight-rec')).session;
+    const inflightJob = (await new BrowserStore().jobForSession(inflightSession))!;
+    const inflightStop = await recordChallengeStop(db, {
+      jobId: inflightJob.id,
+      site: 'inflight.example',
+      url: 'https://inflight.example/check',
+      fallbackUrl: 'https://inflight.example/check',
+      documentLoader: 'loader-inflight-rec',
+    });
+    expect((await claimTakeover(db, { stopId: inflightStop.id, jobId: inflightJob.id })).ok).toBe(true);
+    let releaseInflight!: () => void;
+    let enteredInflight!: () => void;
+    const inflightEntered = new Promise<void>((resolve) => {
+      enteredInflight = resolve;
+    });
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => {
+        enteredInflight();
+        await new Promise<void>((resolve) => {
+          releaseInflight = resolve;
+        });
+        return { safe: true };
+      },
+      closeAll: async () => undefined,
+    });
+    const inflightPromise = settleActiveTakeover(inflightStop.id, 'handed_back', { runtime: queue.runtime });
+    await inflightEntered;
+    await recoverTakeoverOutcomes(queue);
+    expect((await getChallengeStop(db, inflightStop.id))?.outcome_delivered_at).toBeNull();
+    releaseInflight();
+    await inflightPromise;
+    expect((await getChallengeStop(db, inflightStop.id))?.outcome_delivered_at).not.toBeNull();
+
+    // 6. cancelBrowserJob still runs closeJob and all-job lease release even if outcome notice delivery fails.
+    const cancelFailSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:cancel-fail-mail')).session;
+    const cancelFailJob = (await new BrowserStore().jobForSession(cancelFailSession))!;
+    const cancelFailPage = makeFakePage({ url: 'https://cmail.example/check', loaderId: 'loader-cmail' });
+    livePages.set(cancelFailJob.id, cancelFailPage);
+    const cancelFailStop = await recordChallengeStop(db, {
+      jobId: cancelFailJob.id,
+      site: 'cmail.example',
+      url: 'https://cmail.example/check',
+      fallbackUrl: 'https://cmail.example/check',
+      documentLoader: 'loader-cmail',
+    });
+    expect((await claimTakeover(db, { stopId: cancelFailStop.id, jobId: cancelFailJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(cancelFailJob.id, 'https://extra-site.example/page')).acquired).toBe(true);
+    const cfDir = `${root}/v2-sessions/${cancelFailSession.agent_group_id}/${cancelFailSession.id}`;
+    fs.rmSync(cfDir, { recursive: true, force: true });
+    fs.mkdirSync(`${cfDir}/inbound.db`, { recursive: true });
+    configureTakeoverSessionHooks(undefined);
+
+    await expect(cancelBrowserJob(cancelFailJob.thread_id)).rejects.toThrow();
+    expect(cancelFailPage.isClosed()).toBe(true);
+    expect(await queue.leases.owned(cancelFailJob.id, 'cmail.example')).toBe(false);
+    expect(await queue.leases.owned(cancelFailJob.id, 'extra-site.example')).toBe(false);
+
+    // 7. Cancelled job with stuck unscanned tab still wakes site waiters and delivers outcome once page closes,
+    //    and racing loser settleActiveTakeover does not leak its settlement lock.
+    const raceSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:race-lock')).session;
+    const raceJob = (await new BrowserStore().jobForSession(raceSession))!;
+    const racePage = makeFakePage({ url: 'https://racelock.example/check', loaderId: 'loader-racelock' });
+    livePages.set(raceJob.id, racePage);
+    const raceStop = await recordChallengeStop(db, {
+      jobId: raceJob.id,
+      site: 'racelock.example',
+      url: 'https://racelock.example/check',
+      fallbackUrl: 'https://racelock.example/check',
+      documentLoader: 'loader-racelock',
+    });
+    expect((await claimTakeover(db, { stopId: raceStop.id, jobId: raceJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://racelock.example/page')).acquired).toBe(false);
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => ({ safe: false, openPage: racePage }),
+      closeAll: async () => undefined,
+    });
+    await Promise.all([
+      settleActiveTakeover(raceStop.id, 'handed_back', { runtime: queue.runtime }),
+      settleActiveTakeover(raceStop.id, 'expired', { runtime: queue.runtime }),
+    ]);
+    expect(isTakeoverSettlingForJob(raceJob.id)).toBe(true);
+    await racePage.close();
+    await vi.waitFor(async () => {
+      expect(isTakeoverSettlingForJob(raceJob.id)).toBe(false);
+      expect(await queue.leases.owned(raceJob.id, 'racelock.example')).toBe(false);
+      expect((await getChallengeStop(db, raceStop.id))?.outcome_delivered_at).not.toBeNull();
+    });
+
+    // Deferred unsafe cancellation still wakes site waiters and delivers outcome when tab eventually closes.
+    const deferredCancelSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:def-cancel')).session;
+    const deferredCancelJob = (await new BrowserStore().jobForSession(deferredCancelSession))!;
+    const deferredCancelPage = makeFakePage({ url: 'https://defcancel.example/check', loaderId: 'loader-defcancel' });
+    livePages.set(deferredCancelJob.id, deferredCancelPage);
+    const deferredCancelStop = await recordChallengeStop(db, {
+      jobId: deferredCancelJob.id,
+      site: 'defcancel.example',
+      url: 'https://defcancel.example/check',
+      fallbackUrl: 'https://defcancel.example/check',
+      documentLoader: 'loader-defcancel',
+    });
+    expect((await claimTakeover(db, { stopId: deferredCancelStop.id, jobId: deferredCancelJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://defcancel.example/page')).acquired).toBe(false);
+    const wakeSpy = vi.spyOn(queue, 'wakeWaiters');
+    const closeNoop = vi.spyOn(queue.runtime, 'closeJob').mockResolvedValue(undefined);
+    configureTakeoverSessionHooks({
+      onActivate: async () => undefined,
+      onSettle: async () => ({ safe: false, openPage: deferredCancelPage }),
+      closeAll: async () => undefined,
+    });
+    await cancelBrowserJob(deferredCancelJob.thread_id);
+    expect(isTakeoverSettlingForJob(deferredCancelJob.id)).toBe(true);
+    expect((await getChallengeStop(db, deferredCancelStop.id))?.outcome_delivered_at).toBeNull();
+    closeNoop.mockRestore();
+    wakeSpy.mockClear();
+    await deferredCancelPage.close();
+    await vi.waitFor(async () => {
+      expect(isTakeoverSettlingForJob(deferredCancelJob.id)).toBe(false);
+      expect(await queue.leases.owned(deferredCancelJob.id, 'defcancel.example')).toBe(false);
+      expect((await getChallengeStop(db, deferredCancelStop.id))?.outcome_delivered_at).not.toBeNull();
+      expect(wakeSpy.mock.calls.some(([ids]) => ids.includes(otherJob.id))).toBe(true);
+    });
+    wakeSpy.mockRestore();
+
+    // 8. Durable pendingWaiters survive after lease deletion and wake on recoverTakeoverOutcomes without deleting newer leases.
+    const wakePersistSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:wake-persist')).session;
+    const wakePersistJob = (await new BrowserStore().jobForSession(wakePersistSession))!;
+    const wakePersistStop = await recordChallengeStop(db, {
+      jobId: wakePersistJob.id,
+      site: 'wakepersist.example',
+      url: 'https://wakepersist.example/check',
+      fallbackUrl: 'https://wakepersist.example/check',
+      documentLoader: 'loader-wakepersist',
+    });
+    expect((await claimTakeover(db, { stopId: wakePersistStop.id, jobId: wakePersistJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://wakepersist.example/page')).acquired).toBe(false);
+    // Settle with releaseLeases: true (persists pendingWaiters in leased_sites_json) without calling wakeWaiters.
+    await settleTakeover(db, { stopId: wakePersistStop.id, targetStatus: 'disconnected', releaseLeases: true });
+    expect((await getChallengeStop(db, wakePersistStop.id))?.leased_sites_json).toContain(otherJob.id);
+    // Job re-acquires the site before recovery runs; recovery must wake otherJob WITHOUT deleting the newer lease.
+    expect((await queue.leases.acquire(wakePersistJob.id, 'https://wakepersist.example/next')).acquired).toBe(true);
+    const wakePersistSpy = vi.spyOn(queue, 'wakeWaiters');
+    await recoverTakeoverOutcomes(queue);
+    expect(wakePersistSpy.mock.calls.some(([ids]) => ids.includes(otherJob.id))).toBe(true);
+    expect(await queue.leases.owned(wakePersistJob.id, 'wakepersist.example')).toBe(true);
+    expect((await getChallengeStop(db, wakePersistStop.id))?.leased_sites_json).toBe('[]');
+    wakePersistSpy.mockRestore();
+
+    // 9. A failing waiter wake in recoverTakeoverOutcomes does NOT block delivering the owning job's handback notice,
+    //    and keeps pendingWaiters durable for the next sweep.
+    const wakeErrSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:wake-err')).session;
+    const wakeErrJob = (await new BrowserStore().jobForSession(wakeErrSession))!;
+    const wakeErrStop = await recordChallengeStop(db, {
+      jobId: wakeErrJob.id,
+      site: 'wakeerr.example',
+      url: 'https://wakeerr.example/check',
+      fallbackUrl: 'https://wakeerr.example/check',
+      documentLoader: 'loader-wakeerr',
+    });
+    expect((await claimTakeover(db, { stopId: wakeErrStop.id, jobId: wakeErrJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://wakeerr.example/page')).acquired).toBe(false);
+    await settleTakeover(db, { stopId: wakeErrStop.id, targetStatus: 'handed_back', releaseLeases: true });
+    const failingWake = vi.spyOn(queue, 'wakeWaiters').mockRejectedValueOnce(new Error('Waiter mailbox down'));
+    await recoverTakeoverOutcomes(queue);
+    expect((await getChallengeStop(db, wakeErrStop.id))?.outcome_delivered_at).not.toBeNull();
+    const wakeErrNotes = await withExistingMailboxSession(wakeErrSession.agent_group_id, wakeErrSession.id, (mb) =>
+      mb.getInboundHistory(10),
+    );
+    expect((wakeErrNotes ?? []).some((m) => m.content.includes('The principal handed the tab back.'))).toBe(true);
+    expect((await getChallengeStop(db, wakeErrStop.id))?.leased_sites_json).toContain(otherJob.id);
+    // Next sweep succeeds waking otherJob with the stop-scoped event ID and clears pendingWaiters.
+    await recoverTakeoverOutcomes(queue);
+    expect(failingWake).toHaveBeenLastCalledWith([otherJob.id], takeoverWaiterEventId(wakeErrStop.id, 'handed_back'));
+    expect((await getChallengeStop(db, wakeErrStop.id))?.leased_sites_json).toBe('[]');
+    failingWake.mockRestore();
+
+    // 10. Unsafe cancel keeps the release barrier closed when queue.interruptJob fails mid-loop,
+    //     and retries interruption for remaining requests before releasing leases or waking waiters.
+    const interruptErrSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:interrupt-err')).session;
+    const interruptErrJob = (await new BrowserStore().jobForSession(interruptErrSession))!;
+    const unsafePage = makeFakePage({ url: 'https://interrupterr.example/check' });
+    livePages.set(interruptErrJob.id, unsafePage);
+    const interruptErrStop = await recordChallengeStop(db, {
+      jobId: interruptErrJob.id,
+      site: 'interrupterr.example',
+      url: 'https://interrupterr.example/check',
+      fallbackUrl: 'https://interrupterr.example/check',
+      documentLoader: 'loader-interrupterr',
+    });
+    expect((await claimTakeover(db, { stopId: interruptErrStop.id, jobId: interruptErrJob.id })).ok).toBe(true);
+    expect((await queue.leases.acquire(interruptErrJob.id, 'https://interrupterr.example/check')).acquired).toBe(true);
+    expect((await queue.leases.acquire(otherJob.id, 'https://interrupterr.example/page')).acquired).toBe(false);
+    // Seed two pending requests on interruptErrJob so a failure on request #1 leaves request #2 unvisited.
+    const store = new BrowserStore(db);
+    expect(await store.accept(interruptErrJob, interruptErrSession, 'req-interrupt-1', 'observe', {}, 30_000)).toBe(
+      true,
+    );
+    expect(await store.accept(interruptErrJob, interruptErrSession, 'req-interrupt-2', 'observe', {}, 30_000)).toBe(
+      true,
+    );
+    const req1Id = browserRequestId(interruptErrSession.id, 'req-interrupt-1');
+    const req2Id = browserRequestId(interruptErrSession.id, 'req-interrupt-2');
+    configureTakeoverSessionHooks({
+      onActivate: () => undefined,
+      onSettle: async () => ({ safe: false, openPage: unsafePage }),
+      closeAll: () => undefined,
+    });
+    const origAnswer = queue.store.answer.bind(queue.store);
+    const answerSpy = vi
+      .spyOn(queue.store, 'answer')
+      .mockRejectedValueOnce(new Error('DB write failed on first interrupted request'))
+      .mockImplementation(origAnswer);
+    const interruptWakeSpy = vi.spyOn(queue, 'wakeWaiters');
+    await expect(cancelBrowserJob(interruptErrJob.thread_id, store)).rejects.toThrow(
+      'DB write failed on first interrupted request',
+    );
+    // Tab closed during request #1, but interruption did NOT finish -> barrier stayed closed, leases held, no wake!
+    expect(unsafePage.isClosed()).toBe(true);
+    expect(isTakeoverLockRetained(interruptErrStop.id)).toBe(true);
+    expect(await queue.leases.owned(interruptErrJob.id, 'interrupterr.example')).toBe(true);
+    expect(new Set((await store.pending(interruptErrJob.id)).map((r) => r.id))).toEqual(new Set([req1Id, req2Id]));
+    expect(interruptWakeSpy.mock.calls.some(([ids]) => ids.includes(otherJob.id))).toBe(false);
+
+    // Sweep retries interruption for all remaining pending requests, then releases leases and wakes otherJob.
+    await recoverTakeoverOutcomes(queue);
+    expect(await store.pending(interruptErrJob.id)).toEqual([]);
+    expect(isTakeoverLockRetained(interruptErrStop.id)).toBe(false);
+    expect(await queue.leases.owned(interruptErrJob.id, 'interrupterr.example')).toBe(false);
+    expect(interruptWakeSpy).toHaveBeenCalledWith(
+      [otherJob.id],
+      takeoverWaiterEventId(interruptErrStop.id, 'withdrawn'),
+    );
+    answerSpy.mockRestore();
+    interruptWakeSpy.mockRestore();
+  });
+});

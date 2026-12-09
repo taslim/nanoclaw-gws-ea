@@ -185,7 +185,7 @@ export class BrowserRuntime {
           this.lastFailure = { reason: 'browser_unavailable', at: new Date().toISOString() };
           log.warn('Browser process cleanup will be rechecked', { reason: 'browser_unavailable' });
         });
-        for (const listener of this.disconnectListeners) listener();
+        for (const listener of [...this.disconnectListeners]) listener();
       });
       this.scheduleIdleStop();
       return attached;
@@ -205,6 +205,12 @@ export class BrowserRuntime {
       if (this.startup === startup) this.startup = undefined;
       this.starting = false;
     }
+  }
+
+  /** Returns the job's existing live page without launching Chrome or creating a window. */
+  existingPageForJob(jobId: string): Page | undefined {
+    if (this.stopped || !this.attached?.browser.isConnected()) return undefined;
+    return this.windows?.existingPageForJob(jobId);
   }
 
   async pageForJob(jobId: string): Promise<Page> {
@@ -309,6 +315,7 @@ export class BrowserRuntime {
   }
 
   private async stopOwnedChrome(): Promise<void> {
+    const hadAttached = this.attached !== undefined;
     this.closing = true;
     ++this.generation;
     this.cancelIdleStop();
@@ -327,6 +334,9 @@ export class BrowserRuntime {
       this.attached = undefined;
       this.windows = undefined;
       this.closing = false;
+      if (hadAttached) {
+        for (const listener of [...this.disconnectListeners]) listener();
+      }
     }
   }
 
