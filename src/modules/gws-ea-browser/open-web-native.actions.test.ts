@@ -593,6 +593,20 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     // The post still fell inside the click's window.
     await expect.poll(() => page.locator('#status').textContent()).toBe('refused');
     expect(posts()).toEqual([]);
+
+    // A second operation starting while an earlier click's 700ms settle tail is open drains the older
+    // settle window cleanly: the delayed POST stays refused and never poisons the new operation's result.
+    await page.evaluate(`(() => {
+  const harmless = document.createElement('button');
+  harmless.type = 'button';
+  harmless.textContent = 'Toggle help note';
+  harmless.addEventListener('click', () => { document.getElementById('status').textContent = 'help-opened'; });
+  document.body.append(harmless);
+})()`);
+    expect(await click(page, 'Show estimate later')).toMatchObject({ status: 'completed' });
+    expect(await click(page, 'Toggle help note')).toMatchObject({ status: 'completed' });
+    expect(await page.locator('#status').textContent()).toBe('help-opened');
+    expect(posts()).toEqual([]);
   });
 
   it('refuses the payment post and the checkout submit that page script sends as a field is typed into', async () => {

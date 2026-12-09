@@ -84,6 +84,7 @@ interface BlockedTakeoverRequest {
   readonly method: string;
   readonly origin: string;
   readonly pathname: string;
+  readonly displayOrigin: string;
   readonly displayHost: string;
   readonly displayPath: string;
   readonly allowEligible: boolean;
@@ -347,6 +348,7 @@ function sendBlockedRequestEvent(ws: WebSocket, entry: BlockedTakeoverRequest): 
     kind: entry.kind,
     rule: entry.rule,
     method: entry.method,
+    origin: entry.displayOrigin,
     host: entry.displayHost,
     path: entry.displayPath,
     allowEligible: entry.allowEligible,
@@ -382,20 +384,25 @@ interface RefusedRequestTarget {
   readonly host: string;
   readonly pathname: string;
   readonly origin: string;
+  readonly displayOrigin: string;
   readonly rawPathname: string;
   readonly allowEligible: boolean;
 }
 
 function safeRefusedRequestTarget(page: Page, rawUrl: string): RefusedRequestTarget {
   if (!URL.canParse(rawUrl)) {
-    return { host: '[invalid]', pathname: '', origin: '', rawPathname: '', allowEligible: false };
+    return { host: '[invalid]', pathname: '', origin: '', displayOrigin: '', rawPathname: '', allowEligible: false };
   }
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { host: '[non-http]', pathname: '', origin: '', rawPathname: '', allowEligible: false };
+    return { host: '[non-http]', pathname: '', origin: '', displayOrigin: '', rawPathname: '', allowEligible: false };
   }
   const asciiHost = stripUnsafeChars(parsed.hostname);
-  const hostPrivate = pageHostnameIsPrivate(page, asciiHost) || redactPageText(page, asciiHost) !== asciiHost;
+  const safeOrigin = stripUnsafeChars(parsed.origin);
+  const hostPrivate =
+    pageHostnameIsPrivate(page, asciiHost) ||
+    redactPageText(page, asciiHost) !== asciiHost ||
+    redactPageText(page, safeOrigin) !== safeOrigin;
   const host = hostPrivate ? '[redacted]' : asciiHost;
   const pathInfo = safeRefusedPathname(page, parsed.pathname);
   const allowEligible = !hostPrivate && !pathInfo.redacted && !parsed.username && !parsed.password;
@@ -403,6 +410,7 @@ function safeRefusedRequestTarget(page: Page, rawUrl: string): RefusedRequestTar
     host,
     pathname: pathInfo.displayPath,
     origin: parsed.origin,
+    displayOrigin: allowEligible ? safeOrigin : '',
     rawPathname: parsed.pathname,
     allowEligible,
   };
@@ -664,7 +672,7 @@ export class TakeoverSessionManager {
       takeoverId: stop.takeover_id,
       jobId: stop.job_id,
       initialSite: stop.site,
-      challengePostOriginPath: challengeOriginPath(stop.url),
+      challengePostOriginPath: stop.stop_kind === 'challenge' ? challengeOriginPath(stop.url) : undefined,
       expiresAt: stop.expires_at,
       expiresAtMs: Date.parse(stop.expires_at),
       page,
@@ -695,21 +703,45 @@ export class TakeoverSessionManager {
   }
 
   private syncTakeoverScriptBlocking(session: LiveTakeoverSession): void {
+    const onRefused = (refusal: TakeoverScriptRefusal): void => {
+      this.handleScriptRefused(session, refusal);
+    };
     if (
       session.guardPolicy.mode === 'full_control' &&
       session.stream.phase === 'streaming' &&
       session.stream.viewerId === session.guardPolicy.viewerId &&
       !this.isExpired(session)
     ) {
-      session.guard.setTakeoverScriptBlocking(false);
+      const fullControlViewerId = session.guardPolicy.viewerId;
+      session.guard.setTakeoverScriptBlocking(true, {
+        allowAll: true,
+        isOverrideValid: () =>
+          session.stream.phase === 'streaming' &&
+          session.stream.viewerId === fullControlViewerId &&
+          !this.isExpired(session) &&
+          session.guardPolicy.mode === 'full_control' &&
+          session.guardPolicy.viewerId === fullControlViewerId,
+        onRefused,
+      });
       return;
     }
-    const allowedEndpoints = session.guardPolicy.mode === 'guarded' ? session.guardPolicy.allowedEndpoints : [];
+    const allowedEndpoints =
+      session.guardPolicy.mode === 'guarded' && session.stream.phase === 'streaming' && !this.isExpired(session)
+        ? session.guardPolicy.allowedEndpoints
+        : [];
+    const activeViewerId = session.stream.phase === 'streaming' ? session.stream.viewerId : undefined;
     session.guard.setTakeoverScriptBlocking(true, {
       allowedEndpoints,
-      onRefused: (refusal: TakeoverScriptRefusal) => {
-        this.handleScriptRefused(session, refusal);
-      },
+      ...(allowedEndpoints.length > 0 && activeViewerId !== undefined
+        ? {
+            isOverrideValid: () =>
+              session.stream.phase === 'streaming' &&
+              session.stream.viewerId === activeViewerId &&
+              !this.isExpired(session) &&
+              session.guardPolicy.mode === 'guarded',
+          }
+        : {}),
+      onRefused,
     });
   }
 
@@ -738,6 +770,7 @@ export class TakeoverSessionManager {
       method: input.method.toUpperCase(),
       origin: input.target.origin,
       pathname: input.target.rawPathname,
+      displayOrigin: input.target.displayOrigin,
       displayHost: input.target.host,
       displayPath: input.target.pathname,
       allowEligible: input.target.allowEligible,
@@ -788,7 +821,7 @@ export class TakeoverSessionManager {
     ) {
       const target = document
         ? safeRefusedRequestTarget(session.page, document.url)
-        : { host: '', pathname: '', origin: '', rawPathname: '', allowEligible: false };
+        : { host: '', pathname: '', origin: '', displayOrigin: '', rawPathname: '', allowEligible: false };
       const method = (document?.method ?? 'GET').toUpperCase();
       log.warn('Blocked navigation during takeover', {
         stopId: session.stopId,
@@ -815,6 +848,9 @@ export class TakeoverSessionManager {
     viewerId: number,
     scopeEpoch: number,
   ): { readonly pop: () => void } {
+    // Snapshot the endpoint allowlist at scope creation so requests paused before an allowance keep their prior decision.
+    const scopeAllowedEndpoints =
+      session.guardPolicy.mode === 'guarded' ? [...session.guardPolicy.allowedEndpoints] : [];
     return session.guard.pushPolicyScope({
       leasedSite: registrableSite(session.page.url()) ?? session.initialSite,
       blockUnadmittedTopLevelPost: true,
@@ -842,7 +878,7 @@ export class TakeoverSessionManager {
           return false;
         }
         const upper = method.toUpperCase();
-        return session.guardPolicy.allowedEndpoints.some(
+        return scopeAllowedEndpoints.some(
           (entry) => entry.method === upper && entry.origin === url.origin && entry.pathname === url.pathname,
         );
       },
@@ -1603,11 +1639,17 @@ export class TakeoverSessionManager {
         { origin: entry.origin, pathname: entry.pathname, method: entry.method },
       ].slice(-MAX_ALLOWED_ENDPOINTS_PER_VIEWER);
       session.guardPolicy = { mode: 'guarded', allowedEndpoints: nextAllowed };
+      // Refresh navScope with the updated allowlist snapshot without bumping navEpoch so benign in-flight GETs continue
+      // while pre-approval paused POSTs keep their pre-approval scope.
+      viewer.navScope.pop();
+      viewer.navScope = this.pushViewerNavScope(session, viewer.viewerId, session.navEpoch);
       this.syncTakeoverScriptBlocking(session);
     }
+    const clearedIds: string[] = [];
     for (const [id, queued] of viewer.blockedRequests.entries()) {
       if (queued.method === entry.method && queued.origin === entry.origin && queued.pathname === entry.pathname) {
         viewer.blockedRequests.delete(id);
+        clearedIds.push(id);
       }
     }
     log.info('Principal allowed blocked takeover endpoint', {
@@ -1618,12 +1660,15 @@ export class TakeoverSessionManager {
       host: entry.displayHost,
       pathname: entry.displayPath,
     });
-    sendJson(viewer.ws, { type: 'blocked_cleared', id: blockId });
+    for (const clearedId of clearedIds) {
+      sendJson(viewer.ws, { type: 'blocked_cleared', id: clearedId });
+    }
     this.sendState(session, viewer, viewer.lastCanGoBack);
+    const displayTarget = `${entry.displayOrigin || entry.displayHost}${entry.displayPath}`;
     sendToast(
       viewer.ws,
       'endpoint_allowed',
-      `Allowed ${entry.method} ${entry.displayHost}${entry.displayPath} for this session. Retry your action on the page.`,
+      `Allowed ${entry.method} ${displayTarget} for this session. Retry your action on the page.`,
     );
   }
 
@@ -1634,6 +1679,10 @@ export class TakeoverSessionManager {
         return;
       }
       session.guardPolicy = { mode: 'full_control', viewerId: viewer.viewerId };
+      // Requests paused before this upgrade keep their guarded decision.
+      viewer.navScope.pop();
+      session.navEpoch += 1;
+      viewer.navScope = this.pushViewerNavScope(session, viewer.viewerId, session.navEpoch);
       viewer.blockedRequests.clear();
       this.syncTakeoverScriptBlocking(session);
       log.info('Principal enabled full control during takeover', {
@@ -1912,7 +1961,7 @@ export class TakeoverSessionManager {
     session.guardPolicy = { mode: 'guarded', allowedEndpoints: [] };
     session.navEpoch += 1;
     session.stream = { phase: 'closed' };
-    if (options.disableScriptBlocking === false && wasElevated) {
+    if (wasElevated) {
       // Synchronously re-engage strict script blocking before draining input or running the fail-closed secret scan.
       session.guard.setTakeoverScriptBlocking(true);
     }

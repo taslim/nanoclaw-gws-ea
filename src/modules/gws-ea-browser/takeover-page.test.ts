@@ -759,7 +759,7 @@ describe.skipIf(!chromePath)(
           .poll(() => desktop.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
 
-        // Receiving { type: 'blocked' } renders the actionable blocked banner with safe textContent, and Allow endpoint sends allow_blocked.
+        // Receiving { type: 'blocked' } renders the actionable blocked banner with sanitized origin + port via safe textContent, and Allow endpoint sends allow_blocked.
         const guardWs = serverSockets.at(-1)!;
         receivedWsMessages.length = 0;
         guardWs.send(
@@ -769,6 +769,7 @@ describe.skipIf(!chromePath)(
             kind: 'script',
             rule: 'purchase_control',
             method: 'POST',
+            origin: 'https://api.stripe.com:8443',
             host: 'api.stripe.com',
             path: '/v1/tokens',
             allowEligible: true,
@@ -776,7 +777,9 @@ describe.skipIf(!chromePath)(
           }),
         );
         await expect.poll(() => desktop.locator('#takeover-blocked-banner').isVisible(), { timeout: 3_000 }).toBe(true);
-        expect(await desktop.locator('#takeover-blocked-target').textContent()).toBe('POST api.stripe.com/v1/tokens');
+        expect(await desktop.locator('#takeover-blocked-target').textContent()).toBe(
+          'POST https://api.stripe.com:8443/v1/tokens',
+        );
         await desktop.locator('#takeover-allow-blocked').click();
         await expect
           .poll(() => receivedWsMessages.some((m) => m.type === 'allow_blocked' && m.id === 'blk-1'), {
@@ -788,7 +791,18 @@ describe.skipIf(!chromePath)(
           .poll(() => desktop.locator('#takeover-blocked-banner').isVisible(), { timeout: 3_000 })
           .toBe(false);
 
-        // Switching to Full control requires explicit confirmation, sends set_guard_mode, shows the Full control banner, and re-enables immediately.
+        // Switching to Full control opens a native modal <dialog> that traps Tab focus and restores focus on Escape, then confirms and re-enables immediately.
+        await desktop.locator('#takeover-guard-toggle').click();
+        await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-confirm-cancel');
+        await desktop.keyboard.press('Tab');
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-confirm-accept');
+        await desktop.keyboard.press('Tab');
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-confirm-cancel');
+        await desktop.keyboard.press('Escape');
+        await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(false);
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-toggle');
+
         await desktop.locator('#takeover-guard-toggle').click();
         await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
         receivedWsMessages.length = 0;
@@ -939,6 +953,17 @@ describe.skipIf(!chromePath)(
         const hbBox = await mobile.locator('#takeover-hand-back').boundingBox();
         expect(hbBox && hbBox.width).toBeGreaterThan(150);
         expect(hbBox && hbBox.y).toBeGreaterThan(700);
+
+        // Opening the Full control confirmation from the mobile menu restores focus to Browser options on dismissal.
+        const mobileMenuBtn = mobile.locator('[data-menu-button][aria-controls="takeover-mobile-menu"]');
+        await mobileMenuBtn.click();
+        await mobile.locator('[data-mobile-guard]').click();
+        await expect.poll(() => mobile.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
+        await mobile.locator('#takeover-guard-confirm-cancel').click();
+        await expect.poll(() => mobile.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(false);
+        expect(await mobile.evaluate("document.activeElement?.getAttribute('aria-controls')")).toBe(
+          'takeover-mobile-menu',
+        );
 
         // Mobile keyboard drawer starts collapsed; opening via bottom dock button sends text and clears input.
         expect(await mobile.locator('#takeover-input-dock').isVisible()).toBe(false);

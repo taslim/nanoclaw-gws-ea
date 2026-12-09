@@ -310,6 +310,17 @@ export interface TakeoverScriptRefusal {
 
 export interface TakeoverScriptBlockingOptions {
   readonly allowedEndpoints?: readonly TakeoverAllowedEndpoint[];
+  /**
+   * When true (Principal Full Control), bypasses script commit/security/speaking blocking while
+   * `isOverrideValid` returns true and no revocation has occurred. Never disables managed-login
+   * exclusions, service-worker blocking, or credential submission holds.
+   */
+  readonly allowAll?: boolean;
+  /**
+   * Live predicate rechecked at script decision time (e.g. active viewer, matching mode, takeover not expired).
+   * Returning false enforces strict script blocking immediately even if asynchronous settlement has not run.
+   */
+  readonly isOverrideValid?: () => boolean;
   readonly onRefused?: (refusal: TakeoverScriptRefusal) => void;
 }
 
@@ -630,7 +641,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let takeoverScriptBlocking = false;
+  let takeoverAllowAll = false;
   let takeoverAllowedEndpoints: readonly TakeoverAllowedEndpoint[] = [];
+  let takeoverIsOverrideValid: (() => boolean) | undefined;
+  let takeoverScriptRevocationEpoch = 0;
   let onTakeoverScriptRefused: ((refusal: TakeoverScriptRefusal) => void) | undefined;
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
@@ -702,12 +716,21 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           }
         : undefined;
       const takeoverObserver = onTakeoverScriptRefused;
+      const capturedAllowAll = takeoverAllowAll;
       const allowedEndpoints = [...takeoverAllowedEndpoints];
+      const capturedIsOverrideValid = takeoverIsOverrideValid;
+      const capturedRevocationEpoch = takeoverScriptRevocationEpoch;
+      const overrideStillValid = (): boolean =>
+        takeoverScriptRevocationEpoch === capturedRevocationEpoch &&
+        (capturedIsOverrideValid ? capturedIsOverrideValid() : true);
       const takeoverScriptHold: CapturedHold | undefined = takeoverScriptBlocking
         ? {
-            refuses: (request) =>
-              !matchesAllowedTakeoverEndpoint(request.url, request.method, allowedEndpoints) &&
-              refusedScriptRule(request) !== undefined,
+            refuses: (request) => {
+              if (refusedScriptRule(request) === undefined) return false;
+              if (!overrideStillValid()) return true;
+              if (capturedAllowAll) return false;
+              return !matchesAllowedTakeoverEndpoint(request.url, request.method, allowedEndpoints);
+            },
             refused(request, resource) {
               const rule = refusedScriptRule(request) ?? 'purchase_control';
               recordRefusal('action', { url: request.url, method: request.method, resource }, rule);
@@ -813,8 +836,8 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   // The checkouts whose own purchase routes the open windows admit, each counted by the windows admitting it.
   const admissions = new Map<ApprovedPress, number>();
   let covering: Promise<void> | undefined;
-  // Each window that outlasts its action's return: the rest of its settle, then its cleanup.
-  const settling = new Set<Promise<void>>();
+  // Each window that outlasts its action's return mapped to the generation that opened it.
+  const settling = new Map<Promise<void>, number>();
   /** A closed page ends every wait. */
   const waitWhile = async (open: () => boolean, until: number): Promise<void> => {
     while (open() && !page.isClosed() && Date.now() < until)
@@ -827,13 +850,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const coverScripts = (): Promise<void> => {
     covering ??= coverPageTargets(page, async (session) => {
       session.on('Fetch.requestPaused', (event) => {
-        // While a principal takeover owns this page (guarded via the browser-level takeoverScriptHold or in
-        // Principal Full Control), defer script interception to the browser-level takeover gate so a leftover
-        // agent action-settle tail cannot silently swallow principal requests or bypass live allowlists.
-        if (
-          takeoverScriptBlocking ||
-          policies.some((policy) => policy.allowPrincipalNavigation?.() === true && !policy.isAborted?.())
-        ) {
+        // While a principal takeover owns this page, defer script interception to the browser-level
+        // takeoverScriptHold so a leftover agent action-settle tail cannot silently swallow principal
+        // requests or bypass live allowlists/expiry checks.
+        if (takeoverScriptBlocking) {
           void session.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => undefined);
           return;
         }
@@ -847,6 +867,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           if (
             isolatedDepth === 0 &&
             blocked?.cause !== 'frames_unready' &&
+            activeScriptGenerations.size === 1 &&
             (activeScriptGenerations.get(generation) ?? 0) > 0
           ) {
             blocked = { reason: rule, ...(cause ? { cause } : {}) };
@@ -912,8 +933,22 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       };
     },
     setTakeoverScriptBlocking(enabled, options) {
+      const nextAllowAll = enabled && options?.allowAll === true;
+      const nextAllowed = enabled ? [...(options?.allowedEndpoints ?? [])] : [];
+      const revoked =
+        !enabled ||
+        (takeoverAllowAll && !nextAllowAll) ||
+        takeoverAllowedEndpoints.some(
+          (prev) =>
+            !nextAllowed.some(
+              (next) => next.method === prev.method && next.origin === prev.origin && next.pathname === prev.pathname,
+            ),
+        );
+      if (revoked) takeoverScriptRevocationEpoch += 1;
       takeoverScriptBlocking = enabled;
-      takeoverAllowedEndpoints = enabled ? [...(options?.allowedEndpoints ?? [])] : [];
+      takeoverAllowAll = nextAllowAll;
+      takeoverAllowedEndpoints = nextAllowed;
+      takeoverIsOverrideValid = enabled ? options?.isOverrideValid : undefined;
       onTakeoverScriptRefused = enabled ? options?.onRefused : undefined;
     },
     async runWithPolicy(scope, operation) {
@@ -949,6 +984,15 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     async duringAction(budgetMs, action, options) {
       const deadline = Date.now() + budgetMs;
       await coverScripts();
+      // Drain settle windows left over from an earlier operation so a delayed script POST from
+      // an older action cannot collide with this operation's active generation or admissions.
+      const priorSettling = (): Promise<void>[] =>
+        [...settling.entries()].filter(([, gen]) => gen !== generation).map(([promise]) => promise);
+      while (priorSettling().length && !page.isClosed() && Date.now() < deadline) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await Promise.race([Promise.all(priorSettling()), sleep(remaining)]);
+      }
       const admission = options?.purchaseAdmission ?? currentFreeDialog(page)?.admission;
       if (admission) admissions.set(admission, (admissions.get(admission) ?? 0) + 1);
       const unadmit = (): void => {
@@ -1056,21 +1100,21 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         .then(close)
         .catch(() => undefined)
         .finally(() => settling.delete(rest));
-      settling.add(rest);
+      settling.set(rest, startedIn);
       return result;
     },
     async actionsSettled() {
-      while (settling.size) await Promise.all(settling);
+      while (settling.size) await Promise.all(settling.keys());
     },
     async runIsolated<T>(operation: () => Promise<T>): Promise<T> {
-      while (settling.size) await Promise.all(settling);
+      while (settling.size) await Promise.all(settling.keys());
       ++isolatedDepth;
       try {
         return await withoutBrowserDiagnosticRefusals(page, async () => {
           try {
             return await operation();
           } finally {
-            while (settling.size) await Promise.all(settling);
+            while (settling.size) await Promise.all(settling.keys());
           }
         });
       } finally {

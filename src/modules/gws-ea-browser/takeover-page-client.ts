@@ -495,13 +495,14 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   }
 
   function hideGuardConfirm() {
-    if (guardConfirm) guardConfirm.hidden = true;
+    if (guardConfirm instanceof HTMLDialogElement && guardConfirm.open) {
+      kit.closeDialog(guardConfirm);
+    }
   }
 
-  function showGuardConfirm() {
-    if (!guardConfirm || isInputLocked() || !wsConnected) return;
-    guardConfirm.hidden = false;
-    guardConfirmCancel?.focus();
+  function showGuardConfirm(opener) {
+    if (!(guardConfirm instanceof HTMLDialogElement) || isInputLocked() || !wsConnected) return;
+    kit.openDialog(guardConfirm, opener instanceof Element ? opener : undefined, guardConfirmCancel);
     kit.announce('Confirm switching to full control.');
   }
 
@@ -523,9 +524,11 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     const message = typeof msg.message === 'string' ? msg.message : 'A protected request was blocked.';
     blockedMessageEl.textContent = message;
     const method = typeof msg.method === 'string' ? msg.method : '';
+    const origin = typeof msg.origin === 'string' ? msg.origin : '';
     const host = typeof msg.host === 'string' ? msg.host : '';
     const targetPath = typeof msg.path === 'string' ? msg.path : '';
-    const targetText = host ? (method ? method + ' ' + host + targetPath : host + targetPath) : '';
+    const authority = origin || host;
+    const targetText = authority ? (method ? method + ' ' + authority + targetPath : authority + targetPath) : '';
     if (blockedTargetEl) {
       blockedTargetEl.textContent = targetText;
       blockedTargetEl.hidden = !targetText;
@@ -1104,12 +1107,12 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   function sendReload() {
     if (!isInputLocked() && wsConnected) sendWs({ type: 'reload' });
   }
-  function toggleGuardControl() {
+  function toggleGuardControl(event) {
     if (isInputLocked() || !wsConnected) return;
     if (guardMode === 'full_control') {
       sendWs({ type: 'set_guard_mode', mode: 'guarded' });
     } else {
-      showGuardConfirm();
+      showGuardConfirm(event?.currentTarget);
     }
   }
 
@@ -1126,13 +1129,14 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     if (isInputLocked() || !wsConnected || !activeBlockedId) return;
     sendWs({ type: 'allow_blocked', id: activeBlockedId });
   });
-  unlockFromBlockedBtn?.addEventListener('click', showGuardConfirm);
+  unlockFromBlockedBtn?.addEventListener('click', (event) => {
+    showGuardConfirm(event.currentTarget);
+  });
   dismissBlockedBtn?.addEventListener('click', () => {
     const id = activeBlockedId;
     hideBlockedBanner();
     if (id && wsConnected) sendWs({ type: 'dismiss_blocked', id });
   });
-  guardConfirmCancel?.addEventListener('click', hideGuardConfirm);
   guardConfirmAccept?.addEventListener('click', () => {
     hideGuardConfirm();
     if (!isInputLocked() && wsConnected) sendWs({ type: 'set_guard_mode', mode: 'full_control' });
@@ -1209,9 +1213,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   function onDocumentKeydown(event) {
     if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
-      if (guardConfirm && !guardConfirm.hidden) {
-        event.preventDefault();
-        hideGuardConfirm();
+      if (guardConfirm instanceof HTMLDialogElement && guardConfirm.open) {
         return;
       }
       if (document.activeElement !== canvas && viewportFullscreen && document.fullscreenElement !== frame) {
