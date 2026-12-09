@@ -196,11 +196,12 @@ const ACTION_PARAMETER = /^(?:action|operation|intent|command|do)$/iu;
 const PROSE_WORDS = 4;
 const purchaseContainerPrefix =
   /^purchase\s+(?:flow|funnel|wizard|widget|webapp|web\s+app|app|portal|experience)(?:\s+(?:webapp|web\s+app|app|v\d+))?$/iu;
-const transactionalContextSegment = /\b(?:orders?|checkout|payments?|carts?)\b/iu;
+const orderOrPaymentContextSegment = /\b(?:orders?|payments?)\b/iu;
+const checkoutOrCartContextSegment = /\b(?:checkout|carts?)\b/iu;
 const explicitTransactionalCommitSegment =
   /^(?:place|finalize|commit|capture|authorize)(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
-const generalTransactionalCommitSegment =
-  /^(?:confirm|complete|submit)(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
+const submitTransactionalCommitSegment = /^submit(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
+const orderCompletionCommitSegment = /^(?:confirm|complete)(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
 const transactionalCommitNoun = /\b(?:order|checkout|payment|purchase|transaction)\b/iu;
 const transactionalPrepSubresource =
   /\b(?:shipping|delivery|address(?:es)?|coupons?|promo(?:s|\s+code)?|discounts?|vouchers?|surveys?|questions?|attendees?|preferences?|e-?mail|phone|tax(?:es)?)\b/iu;
@@ -268,23 +269,36 @@ function normalizePathSegments(segments: readonly string[], purpose: NavigationU
 }
 
 function hasTransactionalContext(segments: readonly string[]): boolean {
-  return segments.some((segment) => transactionalContextSegment.test(segment));
+  return segments.some(
+    (segment) => orderOrPaymentContextSegment.test(segment) || checkoutOrCartContextSegment.test(segment),
+  );
 }
 
 function hasTransactionalCommitSegment(segments: readonly string[]): boolean {
-  let seenContext = false;
+  let seenOrderOrPayment = false;
+  let seenCheckoutOrCart = false;
   for (let index = 0; index < segments.length; index++) {
     const segment = segments[index];
-    if (seenContext) {
+    const seenAny = seenOrderOrPayment || seenCheckoutOrCart;
+    if (seenAny) {
       if (explicitTransactionalCommitSegment.test(segment)) return true;
-      if (generalTransactionalCommitSegment.test(segment)) {
-        const previous = segments[index - 1];
-        if (transactionalCommitNoun.test(segment) || !transactionalPrepSubresource.test(previous)) {
-          return true;
-        }
+      const previous = segments[index - 1];
+      if (
+        submitTransactionalCommitSegment.test(segment) &&
+        (transactionalCommitNoun.test(segment) || !transactionalPrepSubresource.test(previous))
+      ) {
+        return true;
+      }
+      if (
+        seenOrderOrPayment &&
+        orderCompletionCommitSegment.test(segment) &&
+        (transactionalCommitNoun.test(segment) || !transactionalPrepSubresource.test(previous))
+      ) {
+        return true;
       }
     }
-    if (transactionalContextSegment.test(segment)) seenContext = true;
+    if (orderOrPaymentContextSegment.test(segment)) seenOrderOrPayment = true;
+    if (checkoutOrCartContextSegment.test(segment)) seenCheckoutOrCart = true;
   }
   return false;
 }
