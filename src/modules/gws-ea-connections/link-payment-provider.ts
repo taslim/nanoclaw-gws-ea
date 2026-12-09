@@ -1,20 +1,14 @@
-/**
- * Host-only Link `BrowserPaymentProvider` backed by the operator-installed, receipt-verified `@stripe/link-cli`.
- * Every invocation runs behind a fresh public-only proxy with bounded in-memory stdout/stderr capture; card PANs,
- * CVCs, and Link Pay Tokens never leave host memory and never reach logs or containers.
- */
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import { access, chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 
-import { readRegularFileBounded } from '../../anchored-dir.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
-import { httpsOrigin } from '../gws-ea-browser/authentication-signatures.js';
 import {
   notifyPaymentProviderDisconnected,
+  validatePublicHttpsUrl,
   type BrowserPaymentProvider,
+  type IssuedCardBillingAddress,
   type IssuedCardCredential,
   type PaymentAuthorizationCreateResult,
   type PaymentAuthorizationPollResult,
@@ -28,9 +22,10 @@ import {
   type PaymentProviderAvailability,
 } from '../gws-ea-browser/payment-provider.js';
 import { startPublicBrowserProxy } from '../gws-ea-browser/proxy.js';
-import { catalogEntry, operatorEnabled, readCatalogPolicy } from './catalog.js';
+import { catalogEntry, operatorEnabled, readCatalogPolicy, readOwnerOnlyText } from './catalog.js';
 import { connectionsRoot } from './config.js';
 import {
+  fileExists,
   hostCliEnvironment,
   HostCliUnavailableError,
   isHostCliAuthRefusedMessage,
@@ -70,31 +65,18 @@ function linkCatalogEntry(): HostCliEntry {
   return entry;
 }
 
-function hasControlOrSpace(value: string): boolean {
-  return /\s/u.test(value) || [...value].some((ch) => ch.charCodeAt(0) <= 0x1f || ch.charCodeAt(0) === 0x7f);
-}
-
 /** Validates an approval URL returned by Link against Link/Stripe HTTPS hosts only. */
 export function validateLinkApprovalUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || !raw || hasControlOrSpace(raw) || !URL.canParse(raw)) return undefined;
-  const parsed = new URL(raw);
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
-  const host = parsed.hostname.toLowerCase();
+  const valid = validatePublicHttpsUrl(raw);
+  if (!valid) return undefined;
+  const { host, url } = valid;
   const allowed =
     host === 'link.com' || host.endsWith('.link.com') || host === 'stripe.com' || host.endsWith('.stripe.com');
-  return allowed ? parsed.href : undefined;
+  return allowed ? url : undefined;
 }
 
-/** Validates an external `next_action.action_url` (HTTPS public hostname; rejects IP literals & userinfo). */
 function validateNextActionUrl(raw: unknown): string | null {
-  if (typeof raw !== 'string' || !raw || hasControlOrSpace(raw)) return null;
-  if (!httpsOrigin(raw)) return null;
-  const parsed = new URL(raw);
-  if (parsed.username || parsed.password) return null;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return null;
-  if (/^\d+(?:\.\d+){3}$/u.test(host) || host.includes(':')) return null;
-  return parsed.href;
+  return validatePublicHttpsUrl(raw)?.url ?? null;
 }
 
 /** Sanitizes a free-text value before embedding into Link CLI `key:value,key:value` flags. */
@@ -189,38 +171,30 @@ function parseJsonBody(stdout: string): unknown {
   }
 }
 
-async function fileExists(file: string): Promise<boolean> {
-  try {
-    await access(file);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
-    throw error;
-  }
+function readPrivateCredentialFile(filePath: string): Record<string, unknown> {
+  const text = readOwnerOnlyText(filePath, MAX_CREDENTIAL_FILE_BYTES);
+  if (text === undefined) throw new Error('Link credential file failed safety checks');
+  const parsed: unknown = JSON.parse(text);
+  if (!isRecord(parsed)) throw new Error('Link credential file had invalid JSON');
+  return parsed;
 }
 
-/** Reads an owner-only regular credential file written by link-cli without following symlinks. */
-function readPrivateCredentialFile(filePath: string): Record<string, unknown> {
-  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  try {
-    const stat = fs.fstatSync(fd);
-    if (
-      !stat.isFile() ||
-      stat.nlink !== 1 ||
-      (stat.mode & 0o077) !== 0 ||
-      (typeof process.getuid === 'function' && stat.uid !== process.getuid())
-    ) {
-      throw new Error('Link credential file failed safety checks');
-    }
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(
-      readRegularFileBounded(fd, MAX_CREDENTIAL_FILE_BYTES),
-    );
-    const parsed: unknown = JSON.parse(text);
-    if (!isRecord(parsed)) throw new Error('Link credential file had invalid JSON');
-    return parsed;
-  } finally {
-    fs.closeSync(fd);
-  }
+function trimmedString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function parseIssuedBillingAddress(raw: unknown): IssuedCardBillingAddress | undefined {
+  if (!isRecord(raw)) return undefined;
+  const address: IssuedCardBillingAddress = {
+    ...(trimmedString(raw.name) ? { name: trimmedString(raw.name) } : {}),
+    ...(trimmedString(raw.line1) ? { line1: trimmedString(raw.line1) } : {}),
+    ...(trimmedString(raw.line2) ? { line2: trimmedString(raw.line2) } : {}),
+    ...(trimmedString(raw.city) ? { city: trimmedString(raw.city) } : {}),
+    ...(trimmedString(raw.state) ? { state: trimmedString(raw.state) } : {}),
+    ...(trimmedString(raw.postal_code) ? { postalCode: trimmedString(raw.postal_code) } : {}),
+    ...(trimmedString(raw.country) ? { country: trimmedString(raw.country) } : {}),
+  };
+  return Object.keys(address).length > 0 ? address : undefined;
 }
 
 function parseIssuedCard(raw: Record<string, unknown>): IssuedCardCredential | undefined {
@@ -244,29 +218,20 @@ function parseIssuedCard(raw: Record<string, unknown>): IssuedCardCredential | u
   if (pan.length < 12 || pan.length > 19 || cvc.length < 3 || cvc.length > 4) return undefined;
   if (!Number.isSafeInteger(expMonth) || expMonth < 1 || expMonth > 12) return undefined;
   if (!Number.isSafeInteger(expYear) || expYear < 2000 || expYear > 2200) return undefined;
-  const cardholderName =
-    typeof card.cardholder_name === 'string' && card.cardholder_name.trim()
-      ? card.cardholder_name.trim()
-      : typeof card.name === 'string' && card.name.trim()
-        ? card.name.trim()
-        : undefined;
-  const billingAddress = isRecord(card.billing_address) ? card.billing_address : undefined;
-  const billingPostalCode =
-    billingAddress && typeof billingAddress.postal_code === 'string' && billingAddress.postal_code.trim()
-      ? billingAddress.postal_code.trim()
-      : undefined;
-  return {
+  const cardholderName = trimmedString(card.cardholder_name) ?? trimmedString(card.name);
+  const billingAddress = parseIssuedBillingAddress(card.billing_address);
+  const credential: IssuedCardCredential = {
     kind: 'card',
     pan,
     expMonth,
     expYear,
     cvc,
     ...(cardholderName ? { cardholderName } : {}),
-    ...(billingPostalCode ? { billingPostalCode } : {}),
+    ...(billingAddress ? { billingAddress } : {}),
   };
+  return credential;
 }
 
-/** Removes any leftover temp directories under `<connectionsRoot>/link/tmp/`. */
 export async function sweepLinkTempFiles(): Promise<void> {
   const root = connectionsRoot();
   if (!root || !path.isAbsolute(root)) return;
@@ -274,7 +239,6 @@ export async function sweepLinkTempFiles(): Promise<void> {
   await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 }
 
-/** Runs one Link CLI command behind a fresh public-only proxy with bounded in-memory capture. */
 async function runLinkJsonCommand(launch: HostCliLaunch, args: readonly string[]): Promise<LinkCommandOutput> {
   const proxy = await startPublicBrowserProxy();
   try {
@@ -355,10 +319,12 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     }
   };
 
-  const findLinkApp = async (): Promise<
+  const findLinkApp = async (
+    preloadedStore?: ConnectionsStore,
+  ): Promise<
     { readonly id: string; readonly status: 'connected' | 'not_connected' | 'needs_reconnecting' } | undefined
   > => {
-    const store = await resolveStore();
+    const store = preloadedStore ?? (await resolveStore());
     if (!store) return undefined;
     try {
       const apps = await store.apps();
@@ -372,7 +338,7 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
 
   const handleAuthRefused = async (): Promise<void> => {
     const store = await resolveStore();
-    const app = await findLinkApp();
+    const app = store ? await findLinkApp(store) : undefined;
     if (store && app?.status === 'connected') {
       try {
         const grant = await store.currentGrant(app.id);
@@ -388,20 +354,70 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     await notifyPaymentProviderDisconnected('link');
   };
 
-  const requireEnabledLaunch = async (): Promise<HostCliLaunch | undefined> => {
+  const resolveLaunchStatus = async (): Promise<
+    | { readonly available: true; readonly launch: HostCliLaunch }
+    | Extract<PaymentProviderAvailability, { readonly available: false }>
+  > => {
     const entry = linkCatalogEntry();
     const policy = await readCatalogPolicy();
-    if (!operatorEnabled(entry, policy)) return undefined;
+    if (!operatorEnabled(entry, policy)) {
+      return { available: false, reason: 'not_installed', message: 'Link is not enabled on this host.' };
+    }
     const app = await findLinkApp();
-    if (app?.status !== 'connected') return undefined;
+    if (!app || app.status === 'not_connected') {
+      return { available: false, reason: 'not_connected', message: 'Link is not connected.' };
+    }
+    if (app.status === 'needs_reconnecting') {
+      return { available: false, reason: 'needs_reconnecting', message: 'Link needs reconnecting.' };
+    }
     try {
-      const launch = await resolveHostCliLaunch(entry);
-      if (!(await fileExists(launch.authFile))) return undefined;
-      return launch;
+      const launch = await resolveHostCliLaunch(entry, policy);
+      if (!(await fileExists(launch.authFile))) {
+        return { available: false, reason: 'needs_reconnecting', message: 'Link sign-in credentials are missing.' };
+      }
+      return { available: true, launch };
     } catch (error) {
-      if (error instanceof HostCliUnavailableError) return undefined;
+      if (error instanceof HostCliUnavailableError) {
+        const reason =
+          error.reason === 'not_enabled' || error.reason === 'invalid_install' ? 'not_installed' : 'unavailable';
+        return { available: false, reason, message: error.message };
+      }
       throw error;
     }
+  };
+
+  const requireEnabledLaunch = async (): Promise<HostCliLaunch | undefined> => {
+    const status = await resolveLaunchStatus();
+    return status.available ? status.launch : undefined;
+  };
+
+  const runLinkJsonAction = async (
+    launch: HostCliLaunch,
+    args: readonly string[],
+    options: { readonly timeoutMessage: string; readonly overflowMessage?: string; readonly requireRecord?: boolean },
+  ): Promise<
+    | { readonly ok: true; readonly parsed: Record<string, unknown> | undefined }
+    | { readonly ok: false; readonly reason: 'auth_refused' | 'error'; readonly message: string }
+  > => {
+    const out = await runLinkJsonCommand(launch, args);
+    if (out.timedOut || out.overflowed) {
+      return {
+        ok: false,
+        reason: 'error',
+        message: out.timedOut ? options.timeoutMessage : (options.overflowMessage ?? options.timeoutMessage),
+      };
+    }
+    const parsed = parseJsonBody(out.stdout);
+    const missingRecord = options.requireRecord !== false && !isRecord(parsed);
+    if (out.exitCode !== 0 || missingRecord) {
+      const message = extractErrorMessage(parsed, out.stderr);
+      if (isHostCliAuthRefusedMessage(message)) {
+        await handleAuthRefused();
+        return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
+      }
+      return { ok: false, reason: 'error', message };
+    }
+    return { ok: true, parsed: isRecord(parsed) ? parsed : undefined };
   };
 
   return {
@@ -412,32 +428,8 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     steeringProtocols: ['link_pay_token'],
 
     async isAvailable(): Promise<PaymentProviderAvailability> {
-      const entry = linkCatalogEntry();
-      const policy = await readCatalogPolicy();
-      if (!operatorEnabled(entry, policy)) {
-        return { available: false, reason: 'not_installed', message: 'Link is not enabled on this host.' };
-      }
-      const app = await findLinkApp();
-      if (!app || app.status === 'not_connected') {
-        return { available: false, reason: 'not_connected', message: 'Link is not connected.' };
-      }
-      if (app.status === 'needs_reconnecting') {
-        return { available: false, reason: 'needs_reconnecting', message: 'Link needs reconnecting.' };
-      }
-      try {
-        const launch = await resolveHostCliLaunch(entry);
-        if (!(await fileExists(launch.authFile))) {
-          return { available: false, reason: 'needs_reconnecting', message: 'Link sign-in credentials are missing.' };
-        }
-        return { available: true };
-      } catch (error) {
-        if (error instanceof HostCliUnavailableError) {
-          const reason =
-            error.reason === 'not_enabled' || error.reason === 'invalid_install' ? 'not_installed' : 'unavailable';
-          return { available: false, reason, message: error.message };
-        }
-        throw error;
-      }
+      const status = await resolveLaunchStatus();
+      return status.available ? { available: true } : status;
     },
 
     async createAuthorization(request: PaymentAuthorizationRequest): Promise<PaymentAuthorizationCreateResult> {
@@ -483,22 +475,25 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         args.push(`--recurring-interval-count=${request.recurring.intervalCount}`);
       }
 
-      const out = await runLinkJsonCommand(launch, args);
-      if (out.timedOut || out.overflowed) {
+      const action = await runLinkJsonAction(launch, args, {
+        timeoutMessage: 'Link request timed out.',
+        overflowMessage: 'Link output exceeded limit.',
+      });
+      if (!action.ok) {
         return {
           ok: false,
-          reason: 'error',
-          message: out.timedOut ? 'Link request timed out.' : 'Link output exceeded limit.',
+          reason:
+            action.reason === 'auth_refused'
+              ? 'auth_refused'
+              : action.message === 'Link request timed out.' || action.message === 'Link output exceeded limit.'
+                ? 'error'
+                : 'rejected',
+          message: action.message,
         };
       }
-      const parsed = parseJsonBody(out.stdout);
-      if (out.exitCode !== 0 || !isRecord(parsed) || typeof parsed.id !== 'string') {
-        const message = extractErrorMessage(parsed, out.stderr);
-        if (isHostCliAuthRefusedMessage(message)) {
-          await handleAuthRefused();
-          return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
-        }
-        return { ok: false, reason: 'rejected', message };
+      const parsed = action.parsed;
+      if (!parsed || typeof parsed.id !== 'string') {
+        return { ok: false, reason: 'rejected', message: 'Link returned an invalid spend request response.' };
       }
 
       const status = mapLinkStatus(parsed.status);
@@ -521,22 +516,16 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       const launch = await requireEnabledLaunch();
       if (!launch) return { ok: false, reason: 'unavailable', message: 'Link is not available.' };
 
-      const out = await runLinkJsonCommand(launch, ['spend-request', 'retrieve', externalRequestId]);
-      if (out.timedOut || out.overflowed) {
-        return { ok: false, reason: 'error', message: 'Link poll timed out.' };
-      }
-      const parsed = parseJsonBody(out.stdout);
-      if (out.exitCode !== 0 || !isRecord(parsed)) {
-        const message = extractErrorMessage(parsed, out.stderr);
-        if (isHostCliAuthRefusedMessage(message)) {
-          await handleAuthRefused();
-          return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
-        }
-        if (/not found/iu.test(message)) {
+      const action = await runLinkJsonAction(launch, ['spend-request', 'retrieve', externalRequestId], {
+        timeoutMessage: 'Link poll timed out.',
+      });
+      if (!action.ok) {
+        if (action.reason === 'error' && /not found/iu.test(action.message)) {
           return { ok: false, reason: 'not_found', message: 'Spend request not found.' };
         }
-        return { ok: false, reason: 'error', message };
+        return action;
       }
+      const parsed = action.parsed!;
 
       const status = mapLinkStatus(parsed.status);
       if (!status) {
@@ -592,24 +581,13 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       if (!launch) return { ok: false, reason: 'unavailable', message: 'Link is not available.' };
 
       if (instrumentKind === 'steering_token') {
-        const out = await runLinkJsonCommand(launch, [
-          'spend-request',
-          'retrieve',
-          externalRequestId,
-          '--include=link_pay_token',
-        ]);
-        if (out.timedOut || out.overflowed) {
-          return { ok: false, reason: 'error', message: 'Link token retrieval timed out.' };
-        }
-        const parsed = parseJsonBody(out.stdout);
-        if (out.exitCode !== 0 || !isRecord(parsed)) {
-          const message = extractErrorMessage(parsed, out.stderr);
-          if (isHostCliAuthRefusedMessage(message)) {
-            await handleAuthRefused();
-            return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
-          }
-          return { ok: false, reason: 'error', message };
-        }
+        const action = await runLinkJsonAction(
+          launch,
+          ['spend-request', 'retrieve', externalRequestId, '--include=link_pay_token'],
+          { timeoutMessage: 'Link token retrieval timed out.' },
+        );
+        if (!action.ok) return action;
+        const parsed = action.parsed!;
         const token = typeof parsed.link_pay_token === 'string' ? parsed.link_pay_token.trim() : '';
         if (!token) {
           const status = mapLinkStatus(parsed.status);
@@ -625,32 +603,18 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         };
       }
 
-      // Single-use card: write to a private 0o700 temp dir under `<connectionsRoot>/link/tmp/` and unlink in finally.
       const tmpBase = path.join(launch.workDir, 'tmp');
       await privateDirectory(tmpBase);
       const tempDir = await mkdtemp(path.join(tmpBase, 'card-'));
       await chmod(tempDir, 0o700);
       const outputFile = path.join(tempDir, 'card.json');
       try {
-        const out = await runLinkJsonCommand(launch, [
-          'spend-request',
-          'retrieve',
-          externalRequestId,
-          '--include=card',
-          `--output-file=${outputFile}`,
-        ]);
-        if (out.timedOut || out.overflowed) {
-          return { ok: false, reason: 'error', message: 'Link card retrieval timed out.' };
-        }
-        const parsed = parseJsonBody(out.stdout);
-        if (out.exitCode !== 0) {
-          const message = extractErrorMessage(parsed, out.stderr);
-          if (isHostCliAuthRefusedMessage(message)) {
-            await handleAuthRefused();
-            return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
-          }
-          return { ok: false, reason: 'error', message };
-        }
+        const action = await runLinkJsonAction(
+          launch,
+          ['spend-request', 'retrieve', externalRequestId, '--include=card', `--output-file=${outputFile}`],
+          { timeoutMessage: 'Link card retrieval timed out.', requireRecord: false },
+        );
+        if (!action.ok) return action;
         let rawCred: Record<string, unknown>;
         try {
           rawCred = readPrivateCredentialFile(outputFile);
@@ -675,8 +639,6 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       const entry = linkCatalogEntry();
       let launch: HostCliLaunch;
       try {
-        // Uses resolveInstalledHostCli so cancellation works even when Link was just disabled by the operator,
-        // while still enforcing SHA-256 install receipt verification.
         launch = await resolveInstalledHostCli(entry);
       } catch (error) {
         if (error instanceof HostCliUnavailableError) {

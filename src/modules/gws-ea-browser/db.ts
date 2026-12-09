@@ -7,6 +7,7 @@ import type { Session } from '../../types.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess } from './access.js';
 import type { PurchaseBounds } from './fingerprint.js';
+import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 export interface BrowserJob {
   id: string;
@@ -74,7 +75,7 @@ export class BrowserStore {
       return Boolean(
         await this.db.get<{ present: number }>(
           `SELECT 1 AS present FROM gws_ea_browser_payment_intents
-           WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing')
+           WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
            LIMIT 1`,
           jobId,
         ),

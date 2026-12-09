@@ -21,12 +21,16 @@ import {
   SiteLeaseStore,
   type TakeoverSettlementLock,
 } from './leases.js';
-import { detachApproval } from '../approvals/lifecycle.js';
 import { PurchaseAuthorityStore } from './authority.js';
 import { detachPurchaseCards, finishPurchaseCardWithdrawals } from './cards.js';
 import { formatMoney, hasPurchaseDueNow, hasPurchaseTotal, type PurchaseFacts } from './fingerprint.js';
-import { PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
-import { revokeIntentInProvider } from './payment-orchestrator.js';
+import {
+  ACTIVE_PAYMENT_INTENT_STATES_SQL,
+  IN_FLIGHT_PAYMENT_INTENT_STATES_SQL,
+  PaymentIntentStore,
+  type PaymentIntentRow,
+} from './payment-intent-store.js';
+import { detachIntentStatusCard, revokeIntentInProvider } from './payment-orchestrator.js';
 import { loadPrincipalClock } from './watch-policy.js';
 import {
   cancelJobTakeoversInTransaction,
@@ -262,7 +266,7 @@ async function committing(db: DbDriver, jobId: string): Promise<boolean> {
   const payment =
     (await db.hasTable('gws_ea_browser_payment_intents')) &&
     (await db.get(
-      "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('creating','issuing','committing') LIMIT 1",
+      `SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL}) LIMIT 1`,
       jobId,
     ));
   const booking =
@@ -303,17 +307,8 @@ export async function cancelBrowserJobInTransaction(
     for (const intent of cancelledIntents.intents) {
       if (intent.state === 'revoking') revokingPaymentIntents.push(intent);
       if ((intent.state === 'revoking' || intent.state === 'aborted') && intent.status_card_approval_id) {
-        const detached = await detachApproval(intent.status_card_approval_id);
-        if (detached) {
-          withdrawnCards.push(detached);
-        } else if (intent.status_card_json) {
-          try {
-            withdrawnCards.push(JSON.parse(intent.status_card_json) as PendingApproval);
-            // eslint-disable-next-line no-catch-all/no-catch-all -- malformed snapshot should not block job cancellation
-          } catch {
-            // ignore
-          }
-        }
+        const detached = await detachIntentStatusCard(intent);
+        if (detached) withdrawnCards.push(detached);
       }
     }
   }
@@ -399,7 +394,7 @@ export async function finishBrowserJobCancellation(
     (async () => {
       if (!result.revokingPaymentIntents?.length) return;
       for (const intent of result.revokingPaymentIntents) {
-        await revokeIntentInProvider(getDb(), intent, { queue });
+        await revokeIntentInProvider(getDb(), intent, { queue, skipStatusCardUpdate: true });
       }
     })(),
     (async () => {
@@ -691,7 +686,7 @@ export async function sweepBrowserJobSessions(
         ((await store.db.hasTable('gws_ea_browser_payment_intents')) &&
           (await store.db.get(
             `SELECT 1 FROM gws_ea_browser_payment_intents
-             WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing','revoking')
+             WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL},'revoking')
              LIMIT 1`,
             job.id,
           )));

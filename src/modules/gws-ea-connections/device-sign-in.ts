@@ -11,15 +11,17 @@
  */
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { access, chmod, readdir, rename, rm } from 'node:fs/promises';
+import { chmod, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
 
+import { isErrno } from '../../community-portal/errors.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { startPublicBrowserProxy } from '../gws-ea-browser/proxy.js';
 import { getGwsEaProfile } from '../gws-ea-profile/db.js';
 import {
+  fileExists,
   hostCliEnvironment,
   hostCliPaths,
   HostCliUnavailableError,
@@ -316,16 +318,6 @@ export async function adoptApprovedSignIn(pendingFile: string, authFile: string)
   await chmod(authFile, 0o600);
 }
 
-async function exists(file: string): Promise<boolean> {
-  try {
-    await access(file);
-    return true;
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false;
-    throw error;
-  }
-}
-
 /** Revokes the sign-in where the CLI still can, then deletes the credentials whatever the revocation's outcome. */
 export async function signOutHostCli(entry: HostCliEntry): Promise<void> {
   let paths: ReturnType<typeof hostCliPaths>;
@@ -335,7 +327,7 @@ export async function signOutHostCli(entry: HostCliEntry): Promise<void> {
     if (error instanceof HostCliUnavailableError) return;
     throw error;
   }
-  if (await exists(paths.authFile)) {
+  if (await fileExists(paths.authFile)) {
     try {
       const launch = await resolveInstalledHostCli(entry);
       const run = await runCli(
@@ -364,7 +356,7 @@ async function pendingFiles(workDir: string): Promise<string[]> {
   try {
     return (await readdir(workDir)).filter(isPendingFile);
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+    if (isErrno(error, 'ENOENT')) return [];
     throw error;
   }
 }
@@ -378,7 +370,7 @@ export async function hostCliCredentialsRemain(entry: HostCliEntry): Promise<boo
     if (error instanceof HostCliUnavailableError) return false;
     throw error;
   }
-  return (await exists(paths.authFile)) || (await pendingFiles(paths.workDir)).length > 0;
+  return (await fileExists(paths.authFile)) || (await pendingFiles(paths.workDir)).length > 0;
 }
 
 export async function hostCliClientName(): Promise<string> {

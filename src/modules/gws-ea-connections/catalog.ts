@@ -399,7 +399,7 @@ function parseCatalogPolicy(value: unknown): CatalogPolicy | undefined {
 }
 
 /** A regular file only this user owns and can read, opened without following a link; undefined when it is not one. */
-function readOwnerOnlyText(file: string, maxBytes: number): string | undefined {
+export function readOwnerOnlyText(file: string, maxBytes: number): string | undefined {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);

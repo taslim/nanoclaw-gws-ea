@@ -223,7 +223,6 @@ export function isStripePaymentFrameUrl(rawUrl: string): boolean {
   return STRIPE_PAYMENT_FRAME.test(`${parsed.host}${parsed.pathname}`);
 }
 
-/** Processor domain families allowed to receive tokenized PAN/CVC submissions from their own hosted card frames. */
 const PAYMENT_PROCESSOR_FAMILIES: readonly (readonly string[])[] = [
   ['stripe.com', 'stripe.network'],
   ['adyen.com', 'adyenpayments.com'],

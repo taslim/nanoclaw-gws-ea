@@ -302,10 +302,6 @@ function withLinkVersion(policy: CatalogPolicy, version: string, installationDir
   };
 }
 
-/**
- * Scans every managed assistant's release checkouts (live and kept rollback releases) to find which Link CLI
- * versions are still pinned on disk. Returns undefined if discovery is incomplete so GC skips conservatively.
- */
 async function referencedLinkVersions(
   paths: ControlPlanePaths,
   pinnedVersion: string,
@@ -864,8 +860,6 @@ async function inspectLink(
       actions.push(command('install', 'link'));
     }
   }
-  // Only assistants rolled back to a release that pins an older version spawn it, and only that release can install
-  // it again; readiness stays this release's, while the reason says what restores theirs.
   const stale = link?.enabled ? versions.filter((version) => !version.pinned && version.receipt === 'invalid') : [];
   for (const version of stale)
     reasons.push(

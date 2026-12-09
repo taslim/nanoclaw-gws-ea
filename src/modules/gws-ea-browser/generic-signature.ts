@@ -1032,27 +1032,27 @@ async function readGenericPurchase(
       if (!(error instanceof Error)) throw error;
       return { status: 'facts_incomplete', missing: ["the checkout's place-order button"] };
     }
-    const providerResolution = await resolveActivePaymentProvider();
-    const activeProvider = providerResolution.status === 'available' ? providerResolution.provider : undefined;
-    const allowSteeringToken = Boolean(
-      activeProvider &&
-      activeProvider.supportedInstruments.includes('steering_token') &&
-      activeProvider.steeringProtocols.includes('link_pay_token'),
-    );
-    const decision = decideGenericCheckout(
-      read,
-      { merchant, locator, controlBox },
-      Date.now(),
-      activeProvider
-        ? {
-            paymentProvider: {
-              id: activeProvider.id,
-              displayName: activeProvider.displayName,
-              allowSteeringToken,
-            },
-          }
-        : undefined,
-    );
+    const now = Date.now();
+    let decision = decideGenericCheckout(read, { merchant, locator, controlBox }, now);
+    let activeProviderId: string | undefined;
+    let allowSteeringToken = false;
+    if (decision.status === 'card_needed') {
+      const providerResolution = await resolveActivePaymentProvider();
+      const activeProvider = providerResolution.status === 'available' ? providerResolution.provider : undefined;
+      if (activeProvider) {
+        activeProviderId = activeProvider.id;
+        allowSteeringToken =
+          activeProvider.supportedInstruments.includes('steering_token') &&
+          activeProvider.steeringProtocols.includes('link_pay_token');
+        decision = decideGenericCheckout(read, { merchant, locator, controlBox }, now, {
+          paymentProvider: {
+            id: activeProvider.id,
+            displayName: activeProvider.displayName,
+            allowSteeringToken,
+          },
+        });
+      }
+    }
     switch (decision.status) {
       case 'free':
         kept = true;
@@ -1065,7 +1065,7 @@ async function readGenericPurchase(
           checkoutSite: merchant,
           allowSteeringToken,
         });
-        if (!surface) return { status: 'card_needed', needed: decision.needed };
+        if (!surface || !activeProviderId) return { status: 'card_needed', needed: decision.needed };
         const updatedFacts: PurchaseFacts = {
           ...decision.facts,
           generic: decision.facts.generic
@@ -1073,7 +1073,7 @@ async function readGenericPurchase(
                 ...decision.facts.generic,
                 paymentEntry: {
                   kind: surface.kind,
-                  providerId: activeProvider!.id,
+                  providerId: activeProviderId,
                   ...(surface.kind === 'steering_token' ? { merchantAccountId: surface.merchantAccountId } : {}),
                 },
               }

@@ -1,8 +1,4 @@
-/**
- * Host-only payment provider seam for browser checkouts. Payment connectors register themselves here so
- * `gws-ea-browser` never imports connector-specific code, and card numbers, CVCs, or payment tokens never
- * leave host memory.
- */
+import { httpsOrigin } from './authentication-signatures.js';
 
 export type PaymentInstrumentKind = 'card' | 'steering_token';
 export type PaymentSteeringProtocol = 'link_pay_token';
@@ -208,4 +204,21 @@ export async function notifyPaymentProviderDisconnected(providerId: string): Pro
   for (const listener of [...disconnectListeners]) {
     await listener(providerId);
   }
+}
+
+/** Validates a public HTTPS URL with no control/whitespace characters, no userinfo, and no localhost/IP hosts. */
+export function validatePublicHttpsUrl(raw: unknown): { readonly url: string; readonly host: string } | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f || /\s/u.test(trimmed[i])) return undefined;
+  }
+  const parsed = httpsOrigin(trimmed);
+  if (!parsed) return undefined;
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return undefined;
+  if (/^\d+(?:\.\d+){3}$/u.test(host) || host.includes(':')) return undefined;
+  return { url: parsed.href, host };
 }

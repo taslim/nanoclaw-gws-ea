@@ -50,10 +50,10 @@ import {
 import { readFreeCheckout } from './merchant-read.js';
 import { pageFieldHoldsHostSecret } from './page-privacy.js';
 import {
+  createPlacedHold,
   holdRefusesDocument,
   holdRefusesRequest,
   readTexts,
-  sentForms,
   type PlacedHold,
   type SubmissionSite,
 } from './submission-hold.js';
@@ -107,9 +107,7 @@ export function framesUnreadyStop(error: unknown): import('./actions.js').Browse
     : undefined;
 }
 
-export interface PurchaseAuthorityPress {
-  /** Runs immediately before the press: the last re-read and the commit marker. */
-  commitStarted(): Promise<void>;
+export type PurchaseAuthorityPress = {
   /**
    * A generic checkout's origin, for a page no reviewed flow reads: its control must sit in a document of this
    * origin, and the press loads its own routes there (plus any bound processor origins/sites during payment commit).
@@ -119,7 +117,17 @@ export interface PurchaseAuthorityPress {
     readonly allowedOrigins?: readonly string[];
     readonly allowedSites?: readonly string[];
   };
-}
+} & (
+  | {
+      /** Runs immediately before the press: the last re-read and the commit marker. */
+      commitStarted(): Promise<void>;
+      readonly commitAlreadyStarted?: never;
+    }
+  | {
+      readonly commitAlreadyStarted: true;
+      readonly commitStarted?: never;
+    }
+);
 
 export interface ActivationIntent {
   kind: ActivationKind;
@@ -175,7 +183,7 @@ export async function activateControl(
       throw new BrowserActivationError(classification === 'ordinary' ? 'purchase_control' : classification);
     const approved = await approvedPress(page, element, dispatch.flow, authority.checkout);
     if (!approved) throw new BrowserActivationError('purchase_control');
-    await authority.commitStarted();
+    if (authority.commitStarted) await authority.commitStarted();
     // A press after an approved one is ordinary: no free dialog's admission carries past it.
     closeFreeDialog(page);
     await withApprovedPress(page, approved, operation);
@@ -577,6 +585,18 @@ function heldSiteOf(url: string): string | undefined {
   return URL.canParse(url) && new URL(url).protocol === 'https:' ? registrableSite(url) : undefined;
 }
 
+function evaluateSubmissionHolds(
+  holds: readonly (PlacedHold | undefined)[],
+  request: HeldRequest,
+): { readonly refused: boolean; readonly sited: boolean } {
+  const site = heldSiteOf(request.url);
+  let read: readonly string[] | undefined;
+  const texts = (): readonly string[] =>
+    (read ??= readTexts([request.url, request.body ?? '', ...Object.values(request.headers ?? {})]));
+  const refusing = holds.filter((held) => holdRefusesRequest(held, request, site, texts));
+  return { refused: refusing.length > 0, sited: refusing.some((held) => held !== undefined) };
+}
+
 /** What page script sends, a beacon (`Ping`) included. */
 const SCRIPT_REQUEST_TYPES = ['XHR', 'Fetch', 'Ping'] as const;
 /** How long an action's window stays open after it: enough for a handler that awaits one round trip, then posts. */
@@ -722,12 +742,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const verdict = (request: HeldRequest): { readonly refused: boolean; readonly sited: boolean } => {
         let known = verdicts.get(request);
         if (!known) {
-          const site = heldSiteOf(request.url);
-          let read: readonly string[] | undefined;
-          const texts = (): readonly string[] =>
-            (read ??= readTexts([request.url, request.body ?? '', ...Object.values(request.headers ?? {})]));
-          const refusing = holds.filter((held) => holdRefusesRequest(held, request, site, texts));
-          known = { refused: refusing.length > 0, sited: refusing.some((held) => held !== undefined) };
+          known = evaluateSubmissionHolds(holds, request);
           verdicts.set(request, known);
         }
         return known;
@@ -882,8 +897,6 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         // Target-level Fetch.enable preempts the browser-level document gate for XHR/Fetch/Ping while an action
         // window is open; enforce active submission holds (credential & payment destination holds) here as well.
         if (submissionHolds.size > 0) {
-          const activeHolds = [...submissionHolds.values()];
-          const site = heldSiteOf(event.request.url);
           let body: { readonly value: string | undefined } | undefined;
           const heldRequest: HeldRequest = {
             method: event.request.method,
@@ -894,16 +907,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
               return body.value;
             },
           };
-          let read: readonly string[] | undefined;
-          const texts = (): readonly string[] =>
-            (read ??= readTexts([
-              heldRequest.url,
-              heldRequest.body ?? '',
-              ...Object.values(heldRequest.headers ?? {}),
-            ]));
-          const refusing = activeHolds.filter((held) => holdRefusesRequest(held, heldRequest, site, texts));
-          if (refusing.length > 0) {
-            if (refusing.some((held) => held !== undefined)) {
+          const result = evaluateSubmissionHolds([...submissionHolds.values()], heldRequest);
+          if (result.refused) {
+            if (result.sited) {
               captureBrowserDiagnosticRefusal(page)(
                 'action',
                 { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
@@ -973,7 +979,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       blocked = undefined;
     },
     holdSubmissions(authority, onSite) {
-      submissionHolds.set(authority, onSite && { onSite, forms: sentForms(onSite.values) });
+      submissionHolds.set(authority, onSite && createPlacedHold(onSite));
     },
     allowSubmissions(authority) {
       submissionHolds.delete(authority);

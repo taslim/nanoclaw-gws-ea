@@ -33,18 +33,23 @@ function decoded(text: string): string {
 
 /** The forms a page script commonly sends a value in: as typed, URL- or form-encoded, JSON-escaped, or base64. */
 export function sentForms(values: readonly string[]): string[] {
-  return values.flatMap((value) => {
-    const base64 = Buffer.from(value, 'utf8').toString('base64');
-    return [
+  const forms = new Set<string>();
+  for (const value of values) {
+    const buf = Buffer.from(value, 'utf8');
+    const base64 = buf.toString('base64');
+    for (const form of [
       value,
       encodeURIComponent(value),
       new URLSearchParams({ v: value }).toString().slice(2),
       JSON.stringify(value).slice(1, -1),
       base64,
       base64.replace(/=+$/u, ''),
-      Buffer.from(value, 'utf8').toString('base64url'),
-    ].map((form) => form.toLowerCase());
-  });
+      buf.toString('base64url'),
+    ]) {
+      forms.add(form.toLowerCase());
+    }
+  }
+  return [...forms];
 }
 
 /** Case-insensitive, since a host name in an address is lowercased on the way out. */
@@ -60,13 +65,18 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function carriesStructuredCvc(read: readonly string[], cvcValue: string | undefined): boolean {
-  if (!cvcValue || !/^\d{3,4}$/u.test(cvcValue)) return false;
-  const pattern = new RegExp(
+function compileStructuredCvcPattern(cvcValue: string | undefined): RegExp | undefined {
+  if (!cvcValue || !/^\d{3,4}$/u.test(cvcValue)) return undefined;
+  return new RegExp(
     `(?:^|[&?;,\\s{"'])(?:[\\w.\\[\\]-]*(?:cvc|cvv2?|cid|csc|security[_-]?code|card[_-]?code|verification[_-]?code))["']?\\s*[:=]\\s*["']?${escapeRegExp(cvcValue)}(?=$|[&;,\\s}"'])`,
     'iu',
   );
-  return read.some((text) => pattern.test(text));
+}
+
+function carriesHoldSecret(read: readonly string[], hold: PlacedHold): boolean {
+  if (carriesForms(read, hold.forms)) return true;
+  const cvcPattern = hold.cvcPattern ?? compileStructuredCvcPattern(hold.onSite.cvcValue);
+  return cvcPattern ? read.some((text) => cvcPattern.test(text)) : false;
 }
 
 function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
@@ -125,6 +135,16 @@ export function holdOnPaymentDestinations(
 export interface PlacedHold {
   readonly onSite: SubmissionSite;
   readonly forms: readonly string[];
+  readonly cvcPattern?: RegExp;
+}
+
+export function createPlacedHold(onSite: SubmissionSite): PlacedHold {
+  const cvcPattern = compileStructuredCvcPattern(onSite.cvcValue);
+  return {
+    onSite,
+    forms: sentForms(onSite.values),
+    ...(cvcPattern ? { cvcPattern } : {}),
+  };
 }
 
 /** A document leaves by carrying secrets in URL/headers, or (for credential holds) being sent off-site as non-GET. */
@@ -136,14 +156,13 @@ export function holdRefusesDocument(
 ): boolean {
   if (!hold) return true;
   if (hold.onSite.sites) {
-    const headerUrl = urlAndHeaderTexts(document);
-    if (carriesForms(headerUrl, hold.forms) || carriesStructuredCvc(headerUrl, hold.onSite.cvcValue)) return true;
+    if (carriesHoldSecret(urlAndHeaderTexts(document), hold)) return true;
     if (document.method.toUpperCase() === 'GET') return false;
     if (isAllowedSite(hold.onSite, site)) return false;
     if (!hold.onSite.allowSecretFreeDocuments) return true;
     if (document.body === undefined) return true;
     const allTexts = read ? read() : readTexts([document.url, document.body, ...Object.values(document.headers ?? {})]);
-    return carriesForms(allTexts, hold.forms) || carriesStructuredCvc(allTexts, hold.onSite.cvcValue);
+    return carriesHoldSecret(allTexts, hold);
   }
   return document.method.toUpperCase() !== 'GET' && !isAllowedSite(hold.onSite, site);
 }
@@ -157,12 +176,10 @@ export function holdRefusesRequest(
 ): boolean {
   if (!hold) return true;
   if (hold.onSite.sites) {
-    const headerUrl = urlAndHeaderTexts(request);
-    if (carriesForms(headerUrl, hold.forms) || carriesStructuredCvc(headerUrl, hold.onSite.cvcValue)) return true;
+    if (carriesHoldSecret(urlAndHeaderTexts(request), hold)) return true;
     if (isAllowedSite(hold.onSite, site)) return false;
     if (request.body === undefined) return true;
-    const allTexts = read();
-    return carriesForms(allTexts, hold.forms) || carriesStructuredCvc(allTexts, hold.onSite.cvcValue);
+    return carriesHoldSecret(read(), hold);
   }
   if (isAllowedSite(hold.onSite, site)) return false;
   return request.body === undefined || carriesForms(read(), hold.forms);

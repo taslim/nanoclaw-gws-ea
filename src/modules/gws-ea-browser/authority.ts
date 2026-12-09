@@ -30,6 +30,7 @@ import {
   type PurchaseFacts,
 } from './fingerprint.js';
 import { browserAvailability } from './availability.js';
+import { IN_FLIGHT_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 import { browserOperationId, type BrowserExecutionContext, type BrowserOperationContext } from './actions.js';
 import type { FreePressScope } from './free-press.js';
@@ -723,7 +724,7 @@ export class PurchaseAuthorityStore {
     if (
       (await this.db.hasTable('gws_ea_browser_payment_intents')) &&
       (await this.db.get(
-        "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('creating','issuing','committing') LIMIT 1",
+        `SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL}) LIMIT 1`,
         jobId,
       ))
     )

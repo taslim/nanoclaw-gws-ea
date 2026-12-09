@@ -1,9 +1,3 @@
-/**
- * Host-sealed isolated-world CDP payment surface inspection, multi-iframe card fill (including `<select>` expiry
- * controls), Stripe `.AiAgentPaymentSteering` (`link_pay_token`) injection, and fail-closed DOM clearing.
- *
- * No PAN, CVC, or Link Pay Token value ever passes through Playwright locator strings, page-world JS, or logs.
- */
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
@@ -17,7 +11,7 @@ import {
   paymentDestinationSitesForCardFrames,
   paymentProcessorHost,
 } from './control-facts.js';
-import { pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
+import { extractPanDigits, pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
 import {
   bounded,
   frameTreeFrames,
@@ -32,7 +26,7 @@ const MERCHANT_ACCOUNT_RE = /^acct_[A-Za-z0-9]+$/u;
 const DEFAULT_STEERING_TIMEOUT_MS = 8_000;
 const STEERING_POLL_MS = 150;
 
-function assertPaymentDiagnosticsSafe(): void {
+export function assertPaymentDiagnosticsSafe(): void {
   if (browserDiagnosticsUnsafe())
     throw forbidden('Browser diagnostics are enabled; disable PWDEBUG/DEBUG=pw:* before filling secrets.');
 }
@@ -132,27 +126,67 @@ async function collectFrameTargets(
 ): Promise<{ readonly sessions: Map<Frame, CDPSession>; readonly frames: FrameTargetEntry[] } | undefined> {
   const sessions = await openTargetSessions(page, () => true);
   if (!sessions) return undefined;
+  const trees = await Promise.all(
+    [...sessions.values()].map(async (session) => {
+      try {
+        const { frameTree } = await bounded(session.send('Page.getFrameTree'));
+        return { session, frames: frameTreeFrames(frameTree) };
+        // eslint-disable-next-line no-catch-all/no-catch-all -- a transient detached subframe skips itself; required frames fail closed downstream
+      } catch {
+        return { session, frames: [] as TreeFrame[] };
+      }
+    }),
+  );
   const seen = new Set<string>();
   const frames: FrameTargetEntry[] = [];
-  for (const session of sessions.values()) {
-    try {
-      const { frameTree } = await bounded(session.send('Page.getFrameTree'));
-      for (const frame of frameTreeFrames(frameTree)) {
-        if (seen.has(frame.id)) continue;
-        seen.add(frame.id);
-        frames.push({ session, frame });
-      }
-      // eslint-disable-next-line no-catch-all/no-catch-all -- a transient detached subframe skips itself; required frames fail closed downstream
-    } catch {
-      continue;
+  for (const { session, frames: list } of trees) {
+    for (const frame of list) {
+      if (seen.has(frame.id)) continue;
+      seen.add(frame.id);
+      frames.push({ session, frame });
     }
   }
   return { sessions, frames };
 }
 
-async function detachSessions(sessions: Map<Frame, CDPSession>): Promise<void> {
+async function releaseAndDetachSessions(sessions: Map<Frame, CDPSession>, objectGroup: string): Promise<void> {
+  await Promise.all(
+    [...sessions.values()].map((session) =>
+      session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
+    ),
+  );
   await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
 }
+
+const COLLECT_ROOTS_SNIPPET = `const roots = [document];
+for (let i = 0; i < roots.length; i++) {
+  for (const el of roots[i].querySelectorAll('*')) {
+    if (el.shadowRoot) roots.push(el.shadowRoot);
+  }
+}`;
+
+const IS_VISIBLE_SNIPPET = `const isVisible = (el) => {
+  if (!el.isConnected) return false;
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+};`;
+
+const EXTRACT_MERCHANT_ACCOUNT_SNIPPET = `const extractMerchantAccount = (block, input) => {
+  let account = block.getAttribute('data-stripe-merchant-account')
+    || input.getAttribute('data-stripe-merchant-account')
+    || '';
+  if (!account) {
+    const marker = block.querySelector('[data-stripe-merchant-account]');
+    if (marker) account = marker.getAttribute('data-stripe-merchant-account') || '';
+  }
+  if (!account) {
+    const ancestor = block.closest('[data-stripe-merchant-account]');
+    if (ancestor) account = ancestor.getAttribute('data-stripe-merchant-account') || '';
+  }
+  return account.trim();
+};`;
 
 function isEligibleCardFrame(frameUrl: string, checkoutSite: string): boolean {
   const parsed = httpsOrigin(frameUrl);
@@ -163,29 +197,14 @@ function isEligibleCardFrame(frameUrl: string, checkoutSite: string): boolean {
 }
 
 const INSPECT_STEERING_SCRIPT = `(() => {
-  const roots = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const el of roots[i].querySelectorAll('*')) {
-      if (el.shadowRoot) roots.push(el.shadowRoot);
-    }
-  }
+  ${COLLECT_ROOTS_SNIPPET}
+  ${EXTRACT_MERCHANT_ACCOUNT_SNIPPET}
   const matches = [];
   for (const root of roots) {
     for (const block of root.querySelectorAll('.AiAgentPaymentSteering')) {
       const input = block.querySelector('input[name="link_pay_token"]');
       if (!(input instanceof HTMLInputElement) || !input.isConnected || input.disabled) continue;
-      let account = block.getAttribute('data-stripe-merchant-account')
-        || input.getAttribute('data-stripe-merchant-account')
-        || '';
-      if (!account) {
-        const marker = block.querySelector('[data-stripe-merchant-account]');
-        if (marker) account = marker.getAttribute('data-stripe-merchant-account') || '';
-      }
-      if (!account) {
-        const ancestor = block.closest('[data-stripe-merchant-account]');
-        if (ancestor) account = ancestor.getAttribute('data-stripe-merchant-account') || '';
-      }
-      account = account.trim();
+      const account = extractMerchantAccount(block, input);
       if (!/^acct_[A-Za-z0-9]+$/.test(account)) continue;
       matches.push({ account, input });
     }
@@ -195,19 +214,8 @@ const INSPECT_STEERING_SCRIPT = `(() => {
 })()`;
 
 const INSPECT_CARD_FIELDS_SCRIPT = `(() => {
-  const roots = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const el of roots[i].querySelectorAll('*')) {
-      if (el.shadowRoot) roots.push(el.shadowRoot);
-    }
-  }
-  const isVisible = (el) => {
-    if (!el.isConnected) return false;
-    const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
+  ${COLLECT_ROOTS_SNIPPET}
+  ${IS_VISIBLE_SNIPPET}
   const labelFor = (el) => {
     const parts = [];
     const ariaLabel = el.getAttribute('aria-label');
@@ -322,7 +330,6 @@ export async function inspectPaymentSurface(
   const objectGroup = `gws-ea-pay-inspect-${randomUUID()}`;
 
   try {
-    // 1. Prefer Stripe .AiAgentPaymentSteering strictly inside verified Stripe PAYMENT_FRAME origins.
     if (options.allowSteeringToken) {
       const steeringCandidates: BoundSteeringTokenSurface[] = [];
       for (const { session, frame } of frames) {
@@ -369,7 +376,6 @@ export async function inspectPaymentSurface(
       if (steeringCandidates.length === 1) return steeringCandidates[0];
     }
 
-    // 2. Otherwise inspect eligible HTTPS frames for a bindable card form.
     const foundByRole = new Map<PaymentFieldRole, BoundPaymentField[]>();
     for (const { session, frame } of frames) {
       if (!isEligibleCardFrame(frame.url, options.checkoutSite)) continue;
@@ -476,12 +482,7 @@ export async function inspectPaymentSurface(
       fields: boundFields,
     };
   } finally {
-    await Promise.all(
-      [...sessions.values()].map((session) =>
-        session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
-      ),
-    );
-    await detachSessions(sessions);
+    await releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
@@ -491,7 +492,6 @@ function formatExpiryValue(field: BoundPaymentField, credential: IssuedCardCrede
   const yy = yyyy.slice(-2);
   if (field.role === 'exp_month') return mm;
   if (field.role === 'exp_year') return field.maxLength === 2 ? yy : yyyy;
-  // exp_combined
   if (/yyyy/iu.test(field.placeholder) || field.maxLength === 7) return `${mm}/${yyyy}`;
   return `${mm}/${yy}`;
 }
@@ -536,10 +536,8 @@ const VALIDATE_BOUND_FIELD_FN = `function(expectedTag, expectedType) {
     const type = (this.type || 'text').toLowerCase();
     if (type !== expectedType) return false;
   }
-  const style = getComputedStyle(this);
-  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-  const rect = this.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
+  ${IS_VISIBLE_SNIPPET}
+  return isVisible(this);
 }`;
 
 const SET_INPUT_VALUE_FN = `function(value, skipIfNonEmpty) {
@@ -653,10 +651,6 @@ function valueMatches(role: PaymentFieldRole, actual: string, expected: string):
   return actual.trim() === expected.trim();
 }
 
-/**
- * Revalidates every bound payment field across all involved frames before writing a single byte, then fills all
- * required (and available empty optional) card fields inside isolated CDP worlds.
- */
 export async function fillNativePaymentGroup(
   page: Page,
   surface: BoundCardFormSurface,
@@ -680,7 +674,6 @@ export async function fillNativePaymentGroup(
   }
 
   try {
-    // Phase 1: Revalidate every single bound field BEFORE writing a single character.
     const resolved: ResolvedField[] = [];
     const contextByFrame = new Map<string, number>();
 
@@ -732,7 +725,6 @@ export async function fillNativePaymentGroup(
       resolved.push({ field, session: target.session, objectId });
     }
 
-    // Phase 2: Write values field by field.
     const requiredRoles = new Set<PaymentFieldRole>(['card_number', 'cvc', 'exp_combined', 'exp_month', 'exp_year']);
     for (const { field, session, objectId } of resolved) {
       await assertActive?.();
@@ -767,7 +759,6 @@ export async function fillNativePaymentGroup(
         continue;
       }
 
-      // <INPUT>
       const setRes = await bounded(
         session.send('Runtime.callFunctionOn', {
           objectId,
@@ -782,7 +773,6 @@ export async function fillNativePaymentGroup(
         continue;
       }
 
-      // Scoped CDP Input.insertText fallback ONLY for verified cross-origin PAYMENT_FRAME processor iframes.
       if (!field.verifiedPaymentFrame) {
         if (isOptional) continue;
         return 'changed';
@@ -819,12 +809,7 @@ export async function fillNativePaymentGroup(
 
     return 'filled';
   } finally {
-    await Promise.all(
-      [...sessions.values()].map((session) =>
-        session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
-      ),
-    );
-    await detachSessions(sessions);
+    await releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
@@ -833,18 +818,8 @@ const VALIDATE_AND_INJECT_STEERING_FN = `function(expectedAccount, token) {
   if (!(this instanceof HTMLInputElement) || this.name !== 'link_pay_token') return false;
   const block = this.closest('.AiAgentPaymentSteering');
   if (!block) return false;
-  let account = block.getAttribute('data-stripe-merchant-account')
-    || this.getAttribute('data-stripe-merchant-account')
-    || '';
-  if (!account) {
-    const marker = block.querySelector('[data-stripe-merchant-account]');
-    if (marker) account = marker.getAttribute('data-stripe-merchant-account') || '';
-  }
-  if (!account) {
-    const ancestor = block.closest('[data-stripe-merchant-account]');
-    if (ancestor) account = ancestor.getAttribute('data-stripe-merchant-account') || '';
-  }
-  if (account.trim() !== expectedAccount) return false;
+  ${EXTRACT_MERCHANT_ACCOUNT_SNIPPET}
+  if (extractMerchantAccount(block, this) !== expectedAccount) return false;
   const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   if (!desc || !desc.set) return false;
   desc.set.call(this, token);
@@ -858,13 +833,13 @@ const CHECK_STEERING_EXCHANGED_SCRIPT = `(() => {
   if (block.getAttribute('data-exchanged') === 'true') return true;
   const input = block.querySelector('input[name="link_pay_token"]');
   if (!input || !input.isConnected) return true;
-  const text = (document.body?.innerText || '').toLowerCase();
-  const hasSavedCard = /(?:••••|ending\\s+in|paid\\s+with\\s+link|link\\s+•)/i.test(text);
   const hasVisibleCardNumber = Array.from(document.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   });
-  return hasSavedCard && !hasVisibleCardNumber;
+  if (hasVisibleCardNumber) return false;
+  const text = (document.body?.innerText || '').toLowerCase();
+  return /(?:••••|ending\\s+in|paid\\s+with\\s+link|link\\s+•)/i.test(text);
 })()`;
 
 const CLEAR_STEERING_INPUT_FN = `function() {
@@ -874,11 +849,6 @@ const CLEAR_STEERING_INPUT_FN = `function() {
   return desc && desc.get ? String(desc.get.call(this) || '') === '' : true;
 }`;
 
-/**
- * Injects a Link Pay Token into a verified Stripe `.AiAgentPaymentSteering` `input[name="link_pay_token"]` using
- * the native `HTMLInputElement.prototype.value` setter + `input` event, waits up to `timeoutMs` for Stripe's
- * saved-card transition, and always clears `input[name="link_pay_token"]` in `finally`.
- */
 export async function injectSteeringToken(
   page: Page,
   surface: BoundSteeringTokenSurface,
@@ -944,7 +914,7 @@ export async function injectSteeringToken(
         if (check.result.value === true) return { status: 'exchanged' };
         // eslint-disable-next-line no-catch-all/no-catch-all -- transient renderer error retries until deadline
       } catch {
-        // retry until deadline
+        // no-op
       }
       await sleep(STEERING_POLL_MS);
     }
@@ -960,24 +930,14 @@ export async function injectSteeringToken(
         PROTOCOL_READ_TIMEOUT_MS,
       ).catch(() => undefined);
     }
-    await Promise.all(
-      [...sessions.values()].map((session) =>
-        session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
-      ),
-    );
-    await detachSessions(sessions);
+    await releaseAndDetachSessions(sessions, objectGroup);
   }
 }
 
 const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
-  const roots = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const el of roots[i].querySelectorAll('*')) {
-      if (el.shadowRoot) roots.push(el.shadowRoot);
-    }
-  }
+  ${COLLECT_ROOTS_SNIPPET}
   const matchesSecret = (val) => {
     if (!val) return false;
     if (secretList.some((s) => s && val.includes(s))) return true;
@@ -1046,26 +1006,31 @@ export async function settleFilledPaymentSecrets(
 ): Promise<void> {
   let clean = true;
   if (!page.isClosed()) {
-    const panDigits = [
-      ...new Set(secretValues.map((v) => v.replace(/\D+/gu, '')).filter((digits) => digits.length >= 13)),
-    ];
+    const panDigits = extractPanDigits(secretValues);
     const collected = await collectFrameTargets(page);
     if (!collected) {
       clean = false;
     } else {
       const { sessions, frames } = collected;
       const frameMap = new Map<string, FrameTargetEntry>(frames.map((entry) => [entry.frame.id, entry]));
+      const contextByFrame = new Map<string, number>();
+      const worldFor = async (entry: FrameTargetEntry): Promise<number> => {
+        const cached = contextByFrame.get(entry.frame.id);
+        if (cached !== undefined) return cached;
+        const { executionContextId } = await bounded(
+          entry.session.send('Page.createIsolatedWorld', { frameId: entry.frame.id, worldName: WORLD_NAME }),
+        );
+        contextByFrame.set(entry.frame.id, executionContextId);
+        return executionContextId;
+      };
       const objectGroup = `gws-ea-pay-clear-${randomUUID()}`;
       try {
-        // 1. Clear bound fields whose frame+loaderId are still loaded (navigated/detached frames count as cleared).
         if (surface?.kind === 'card_form') {
           for (const field of surface.fields) {
             const target = frameMap.get(field.frameId);
             if (!target || target.frame.loaderId !== field.loaderId) continue;
             try {
-              const { executionContextId } = await bounded(
-                target.session.send('Page.createIsolatedWorld', { frameId: field.frameId, worldName: WORLD_NAME }),
-              );
+              const executionContextId = await worldFor(target);
               const resolved = await bounded(
                 target.session.send('DOM.resolveNode', {
                   backendNodeId: field.backendNodeId,
@@ -1089,15 +1054,12 @@ export async function settleFilledPaymentSecrets(
           }
         }
 
-        // 2. Sweep all live frames for any residual PAN / LPT in inputs, textareas, or contenteditable nodes.
-        for (const { session, frame } of frames) {
-          if (!httpsOrigin(frame.url)) continue;
+        for (const entry of frames) {
+          if (!httpsOrigin(entry.frame.url)) continue;
           try {
-            const { executionContextId } = await bounded(
-              session.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD_NAME }),
-            );
+            const executionContextId = await worldFor(entry);
             const swept = await bounded(
-              session.send('Runtime.evaluate', {
+              entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
                 expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)})`,
                 returnByValue: true,
@@ -1110,12 +1072,7 @@ export async function settleFilledPaymentSecrets(
           }
         }
       } finally {
-        await Promise.all(
-          [...sessions.values()].map((session) =>
-            session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined),
-          ),
-        );
-        await detachSessions(sessions);
+        await releaseAndDetachSessions(sessions, objectGroup);
       }
     }
 

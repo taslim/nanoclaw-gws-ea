@@ -61,7 +61,6 @@ export function releasePageSecret(page: Page, value: string): void {
   stateFor(page).activeSecrets.delete(value);
 }
 
-/** Expands a PAN into raw digits plus standard 4-4-4-4 and 4-6-5 space/dash groupings for redaction and leak checks. */
 export function formatPanVariants(pan: string): string[] {
   const trimmed = pan.trim();
   if (!trimmed) return [];
@@ -81,6 +80,15 @@ export function formatPanVariants(pan: string): string[] {
   return [...variants];
 }
 
+export function extractPanDigits(values: Iterable<string>): string[] {
+  const digits = new Set<string>();
+  for (const value of values) {
+    const clean = value.replace(/\D+/gu, '');
+    if (clean.length >= 13) digits.add(clean);
+  }
+  return [...digits];
+}
+
 /**
  * Registers high-entropy payment secrets (PAN + formatted variants, and/or Link Pay Token) and taints every current
  * document loader before any byte reaches Chrome. Bare 3-4 digit CVCs are deliberately excluded from global substring
@@ -95,12 +103,12 @@ export async function registerPagePaymentSecrets(
     ...(input.pan ? formatPanVariants(input.pan) : []),
     ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
   ];
+  const state = stateFor(page);
   for (const value of values) registerPageSecret(page, value);
-  if (values.length > 0) {
-    for (const value of values) await bindPageSecretDocuments(page, value);
-  } else {
-    const state = stateFor(page);
-    for (const loader of await documentLoaders(page)) state.secretDocumentLoaders.add(loader);
+  const loaders = await documentLoaders(page);
+  for (const loader of loaders) state.secretDocumentLoaders.add(loader);
+  if (loaders.size > 0) {
+    for (const value of values) state.unboundSecretDocuments.delete(value);
   }
   return values;
 }
@@ -116,9 +124,7 @@ export function releasePagePaymentSecrets(page: Page, values: readonly string[])
 export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
   const active = stateFor(page).activeSecrets;
   if (!active.size) return false;
-  const activePanDigits = new Set(
-    [...active].map((value) => value.replace(/\D+/gu, '')).filter((digits) => digits.length >= 13),
-  );
+  const activePanDigits = new Set(extractPanDigits(active));
   for (const frame of page.frames()) {
     let elements: ElementHandle[] = [];
     try {

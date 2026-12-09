@@ -7,22 +7,19 @@ import type { PaymentApprovalMode, PaymentAuthorizationStatus, PaymentInstrument
 
 const TABLE = 'gws_ea_browser_payment_intents';
 
-export const PAYMENT_INTENT_STATES = [
-  'creating',
-  'awaiting_approval',
-  'requires_action',
-  'approved_ready',
-  'issuing',
-  'committing',
-  'committed',
-  'unconfirmed',
-  'revoking',
-  'aborted',
-] as const;
+export type PaymentIntentState =
+  | 'creating'
+  | 'awaiting_approval'
+  | 'requires_action'
+  | 'approved_ready'
+  | 'issuing'
+  | 'committing'
+  | 'committed'
+  | 'unconfirmed'
+  | 'revoking'
+  | 'aborted';
 
-export type PaymentIntentState = (typeof PAYMENT_INTENT_STATES)[number];
-
-export const ACTIVE_PAYMENT_INTENT_STATES = [
+const ACTIVE_PAYMENT_INTENT_STATES = [
   'creating',
   'awaiting_approval',
   'requires_action',
@@ -31,12 +28,16 @@ export const ACTIVE_PAYMENT_INTENT_STATES = [
   'committing',
 ] as const;
 
-export type ActivePaymentIntentState = (typeof ACTIVE_PAYMENT_INTENT_STATES)[number];
+const IN_FLIGHT_PAYMENT_INTENT_STATES = ['creating', 'issuing', 'committing'] as const;
 
-export const IN_FLIGHT_PAYMENT_INTENT_STATES = ['creating', 'issuing', 'committing'] as const;
-export type InFlightPaymentIntentState = (typeof IN_FLIGHT_PAYMENT_INTENT_STATES)[number];
+export const ACTIVE_PAYMENT_INTENT_STATES_SQL = ACTIVE_PAYMENT_INTENT_STATES.map((state) => `'${state}'`).join(',');
+export const IN_FLIGHT_PAYMENT_INTENT_STATES_SQL = IN_FLIGHT_PAYMENT_INTENT_STATES.map((state) => `'${state}'`).join(
+  ',',
+);
 
-const ACTIVE_STATES_SQL = ACTIVE_PAYMENT_INTENT_STATES.map((state) => `'${state}'`).join(',');
+export function isInFlightPaymentIntentState(state: PaymentIntentState): boolean {
+  return state === 'creating' || state === 'issuing' || state === 'committing';
+}
 
 export interface PaymentIntentRow {
   readonly id: string;
@@ -99,7 +100,6 @@ export type FinishCreateInput =
       readonly approvalUrl?: string;
       readonly nextActionJson?: string;
       readonly expiresAt?: string;
-      readonly authorityId?: string;
     }
   | {
       readonly outcome: 'failed';
@@ -133,22 +133,28 @@ async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
   return job !== undefined && job.cancelled === 0 && job.cancel_requested === 0;
 }
 
-/** Atomically revokes any live SpendingAuthority linked to `intent` and clears its pending commit queue entry. */
 async function revokeLinkedAuthorityInTx(
   db: DbDriver,
   intent: Pick<PaymentIntentRow, 'id' | 'authority_id'>,
 ): Promise<void> {
-  const linked = await db.all<{ id: string }>(
-    `SELECT id FROM gws_ea_browser_authorities
+  await db.run(
+    `DELETE FROM gws_ea_browser_pending_commits
+     WHERE authority_id IN (
+       SELECT id FROM gws_ea_browser_authorities
+       WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))
+     )`,
+    intent.id,
+    intent.authority_id,
+    intent.authority_id,
+  );
+  await db.run(
+    `UPDATE gws_ea_browser_authorities
+     SET state = 'revoked'
      WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))`,
     intent.id,
     intent.authority_id,
     intent.authority_id,
   );
-  for (const row of linked) {
-    await db.run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ? AND state = 'live'", row.id);
-    await db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', row.id);
-  }
 }
 
 export class PaymentIntentStore {
@@ -160,39 +166,11 @@ export class PaymentIntentStore {
 
   activeForJob(jobId: string): Promise<PaymentIntentRow | undefined> {
     return this.db.get<PaymentIntentRow>(
-      `SELECT * FROM ${TABLE} WHERE job_id = ? AND state IN (${ACTIVE_STATES_SQL}) ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM ${TABLE} WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL}) ORDER BY created_at DESC LIMIT 1`,
       jobId,
     );
   }
 
-  byAuthority(authorityId: string): Promise<PaymentIntentRow | undefined> {
-    return this.db.get<PaymentIntentRow>(`SELECT * FROM ${TABLE} WHERE authority_id = ? LIMIT 1`, authorityId);
-  }
-
-  byStatusCardApproval(approvalId: string): Promise<PaymentIntentRow | undefined> {
-    return this.db.get<PaymentIntentRow>(
-      `SELECT * FROM ${TABLE} WHERE status_card_approval_id = ? LIMIT 1`,
-      approvalId,
-    );
-  }
-
-  async hasActiveForJob(jobId: string): Promise<boolean> {
-    return (
-      (await this.db.get(
-        `SELECT 1 FROM ${TABLE} WHERE job_id = ? AND state IN (${ACTIVE_STATES_SQL}) LIMIT 1`,
-        jobId,
-      )) !== undefined
-    );
-  }
-
-  async hasActiveForSite(site: string): Promise<boolean> {
-    return (
-      (await this.db.get(`SELECT 1 FROM ${TABLE} WHERE site = ? AND state IN (${ACTIVE_STATES_SQL}) LIMIT 1`, site)) !==
-      undefined
-    );
-  }
-
-  /** External poller strictly polls external-approval intents with a persisted remote request id. */
   listPollableExternalIntents(): Promise<PaymentIntentRow[]> {
     return this.db.all<PaymentIntentRow>(
       `SELECT * FROM ${TABLE}
@@ -211,7 +189,7 @@ export class PaymentIntentStore {
 
   listInFlightForRecovery(): Promise<PaymentIntentRow[]> {
     return this.db.all<PaymentIntentRow>(
-      `SELECT * FROM ${TABLE} WHERE state IN ('creating','issuing','committing') ORDER BY created_at ASC, id ASC`,
+      `SELECT * FROM ${TABLE} WHERE state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL}) ORDER BY created_at ASC, id ASC`,
     );
   }
 
@@ -249,22 +227,17 @@ export class PaymentIntentStore {
       const active = await this.activeForJob(input.jobId);
       if (active) return { ok: false, reason: 'active_intent_exists', activeIntentId: active.id };
 
-      const counts = await this.db.get<{ total: number }>(
-        `SELECT COUNT(*) AS total
+      const counts = await this.db.get<{ total: number; changed: number }>(
+        `SELECT COUNT(CASE WHEN request_id = ? THEN 1 END) AS total,
+                COUNT(CASE WHEN site = ? AND change_text IS NOT NULL THEN 1 END) AS changed
          FROM ${TABLE}
-         WHERE job_id = ? AND request_id = ?`,
-        input.jobId,
+         WHERE job_id = ?`,
         input.requestId,
-      );
-      const changedRow = await this.db.get<{ changed: number }>(
-        `SELECT COUNT(*) AS changed
-         FROM ${TABLE}
-         WHERE job_id = ? AND site = ? AND change_text IS NOT NULL`,
-        input.jobId,
         input.site,
+        input.jobId,
       );
       const attemptSeq = (counts?.total ?? 0) + 1;
-      const changedCount = changedRow?.changed ?? 0;
+      const changedCount = counts?.changed ?? 0;
       if (
         input.changeText !== undefined &&
         options.maxChangedReplacements !== undefined &&
@@ -369,7 +342,6 @@ export class PaymentIntentStore {
              approval_url = COALESCE(?, approval_url),
              next_action_json = COALESCE(?, next_action_json),
              expires_at = COALESCE(?, expires_at),
-             authority_id = COALESCE(?, authority_id),
              abort_reason = ?,
              updated_at = ?
          WHERE id = ? AND state = 'creating'`,
@@ -378,7 +350,6 @@ export class PaymentIntentStore {
         input.approvalUrl ?? null,
         input.nextActionJson ?? null,
         input.expiresAt ?? null,
-        nextState === 'approved_ready' ? (input.authorityId ?? null) : null,
         abortReason,
         timestamp,
         intentId,
@@ -551,7 +522,6 @@ export class PaymentIntentStore {
     return result.changes ? this.get(intentId) : undefined;
   }
 
-  /** Marks `issuing -> committing` inside an outer DB transaction; returns false if cancelled or not `issuing`. */
   async markCommittingInTx(intentId: string, now: Date = new Date()): Promise<boolean> {
     const current = await this.get(intentId);
     if (
@@ -654,11 +624,6 @@ export class PaymentIntentStore {
     });
   }
 
-  /**
-   * Cancels only the payment intent (leaving the browser job live). In-flight intents record `cancel_requested = 1`
-   * so their worker routes cleanly to `revoking`/`aborted` at the next boundary; waiting/ready intents transition
-   * immediately and atomically revoke any linked live `SpendingAuthority`.
-   */
   async requestIntentCancel(
     intentId: string,
     reason: string,
@@ -668,23 +633,21 @@ export class PaymentIntentStore {
     return this.db.transaction(async () => this.requestIntentCancelInTx(intentId, reason, timestamp));
   }
 
-  async requestIntentCancelInTx(
-    intentId: string,
+  private async cancelIntentRowInTx(
+    current: PaymentIntentRow,
     reason: string,
-    timestamp: string = new Date().toISOString(),
+    timestamp: string,
   ): Promise<PaymentIntentRow | undefined> {
-    const current = await this.get(intentId);
-    if (!current) return undefined;
-    if (current.state === 'creating' || current.state === 'issuing' || current.state === 'committing') {
+    if (isInFlightPaymentIntentState(current.state)) {
       await this.db.run(
         `UPDATE ${TABLE}
          SET cancel_requested = 1, abort_reason = COALESCE(abort_reason, ?), updated_at = ?
-         WHERE id = ? AND state IN ('creating','issuing','committing')`,
+         WHERE id = ? AND state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL})`,
         reason,
         timestamp,
-        intentId,
+        current.id,
       );
-      return this.get(intentId);
+      return this.get(current.id);
     }
     if (
       current.state === 'awaiting_approval' ||
@@ -700,11 +663,20 @@ export class PaymentIntentStore {
         nextState,
         reason,
         timestamp,
-        intentId,
+        current.id,
       );
-      return this.get(intentId);
+      return this.get(current.id);
     }
     return undefined;
+  }
+
+  async requestIntentCancelInTx(
+    intentId: string,
+    reason: string,
+    timestamp: string = new Date().toISOString(),
+  ): Promise<PaymentIntentRow | undefined> {
+    const current = await this.get(intentId);
+    return current ? this.cancelIntentRowInTx(current, reason, timestamp) : undefined;
   }
 
   async cancelActiveIntentsForProvider(
@@ -716,13 +688,13 @@ export class PaymentIntentStore {
     return this.db.transaction(async () => {
       const active = await this.db.all<PaymentIntentRow>(
         `SELECT * FROM ${TABLE}
-         WHERE provider_id = ? AND state IN (${ACTIVE_STATES_SQL})
+         WHERE provider_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
          ORDER BY created_at ASC, id ASC`,
         providerId,
       );
       const updated: PaymentIntentRow[] = [];
       for (const row of active) {
-        const next = await this.requestIntentCancelInTx(row.id, reason, timestamp);
+        const next = await this.cancelIntentRowInTx(row, reason, timestamp);
         if (next) updated.push(next);
       }
       return updated;
@@ -736,17 +708,17 @@ export class PaymentIntentStore {
   ): Promise<{ readonly hasInFlight: boolean; readonly intents: readonly PaymentIntentRow[] }> {
     const active = await this.db.all<PaymentIntentRow>(
       `SELECT * FROM ${TABLE}
-       WHERE job_id = ? AND state IN (${ACTIVE_STATES_SQL})
+       WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
        ORDER BY created_at ASC, id ASC`,
       jobId,
     );
     const updated: PaymentIntentRow[] = [];
     let hasInFlight = false;
     for (const row of active) {
-      const next = await this.requestIntentCancelInTx(row.id, reason, timestamp);
+      const next = await this.cancelIntentRowInTx(row, reason, timestamp);
       if (next) {
         updated.push(next);
-        if (next.state === 'creating' || next.state === 'issuing' || next.state === 'committing') {
+        if (isInFlightPaymentIntentState(next.state)) {
           hasInFlight = true;
         }
       }

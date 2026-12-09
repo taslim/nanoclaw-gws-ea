@@ -4,6 +4,7 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import type { PurchaseFacts } from './fingerprint.js';
 import { getLoginStore } from './login-store.js';
+import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 const CHALLENGE_STOPS_TABLE = 'gws_ea_browser_challenge_stops';
 
@@ -375,7 +376,7 @@ export class SiteLeaseStore {
       if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
         const intentSites = await this.db.all<{ site: string }>(
           `SELECT site FROM gws_ea_browser_payment_intents
-           WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing')`,
+           WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})`,
           jobId,
         );
         for (const row of intentSites) held.add(row.site);

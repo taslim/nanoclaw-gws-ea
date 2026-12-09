@@ -292,7 +292,7 @@ describe('link-payment-provider', () => {
         expYear: 2029,
         cvc: '842',
         cardholderName: 'Alex Morgan',
-        billingPostalCode: '94107',
+        billingAddress: { postalCode: '94107' },
       },
     });
     const tmpDir = path.join(workDir, 'tmp');

@@ -1,16 +1,6 @@
-/**
- * Host-sealed payment orchestrator implementing the verified `BrowserPaymentLifecycle` state machine:
- * - Single-approval DM status card (Cancel-only) for external-approval providers such as Link
- * - GWS-EA `PURCHASE_APPROVAL` card handoff for host-approved (`host_card`) providers
- * - Bounded external approval polling (`approval_mode = 'external'` & `external_request_id IS NOT NULL` only)
- * - Two-phase checkout drift re-verification around `issueCredential`
- * - Host-sealed card fill & Stripe `.AiAgentPaymentSteering` (`link_pay_token`) injection with guided single fallback
- * - Durable `revoking` outbox retried by the 30s sweeper and startup orphan lookup / crash recovery
- */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ElementHandle, Page } from 'playwright-core';
 
-import { forbidden } from '../../cli/delivery-action.js';
 import { REJECT_OPTION } from '../../channels/ask-question.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
@@ -18,13 +8,13 @@ import { isUniqueViolation } from '../../db/errors.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
+import type { PendingApproval } from '../../types.js';
 import { finishApprovalWithdrawal, detachApproval } from '../approvals/lifecycle.js';
 import { registerApprovalHandler, requestApproval } from '../approvals/index.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { BrowserActivationError } from './activation.js';
-import { browserDiagnosticsUnsafe } from './authentication-signatures.js';
 import {
   PurchaseAuthorityError,
   PurchaseAuthorityStore,
@@ -33,6 +23,7 @@ import {
 } from './authority.js';
 import { ERRAND_ORIGIN_LINE } from './cards.js';
 import { activateControl, ensureBrowserNavigationGuard } from './commit-classifier.js';
+import { BrowserStore } from './db.js';
 import {
   formatMoney,
   materialPurchaseChange,
@@ -51,11 +42,14 @@ import {
   getBrowserPaymentProvider,
   onPaymentProviderDisconnected,
   resolveActivePaymentProvider,
+  validatePublicHttpsUrl,
   type BrowserPaymentProvider,
   type PaymentAuthorizationRequest,
   type PaymentNextAction,
+  type PaymentRecurringTerms,
 } from './payment-provider.js';
 import {
+  assertPaymentDiagnosticsSafe,
   fillNativePaymentGroup,
   injectSteeringToken,
   inspectPaymentSurface,
@@ -95,17 +89,13 @@ function quotedText(value: string, max = PAYMENT_CARD_TEXT_LIMIT): string {
 export function validateActionHttpsUrl(
   raw: string | null | undefined,
 ): { readonly url: string; readonly host: string } | undefined {
-  if (!raw || /\s/u.test(raw) || [...raw].some((ch) => ch.charCodeAt(0) <= 0x1f || ch.charCodeAt(0) === 0x7f)) {
-    return undefined;
-  }
-  if (!URL.canParse(raw)) return undefined;
-  const parsed = new URL(raw);
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return undefined;
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return undefined;
-  // Reject IPv4 and IPv6 literals.
-  if (/^\d+(?:\.\d+){3}$/u.test(host) || host.includes(':')) return undefined;
-  return { url: parsed.href, host };
+  return validatePublicHttpsUrl(raw);
+}
+
+function formatRecurringCadence(recurring: PaymentRecurringTerms): string {
+  return recurring.intervalCount === 1
+    ? `every ${recurring.interval}`
+    : `every ${recurring.intervalCount} ${recurring.interval}s`;
 }
 
 /**
@@ -125,7 +115,7 @@ export function synthesizePaymentContext(facts: PurchaseFacts, terms: ResolvedPa
     .filter(Boolean)
     .join('; ');
   const recurringNote = terms.recurring
-    ? ` Recurring ${terms.recurring.intervalCount === 1 ? `every ${terms.recurring.interval}` : `every ${terms.recurring.intervalCount} ${terms.recurring.interval}s`} up to ${money} per period.`
+    ? ` Recurring ${formatRecurringCadence(terms.recurring)} up to ${money} per period.`
     : ' One-time checkout payment.';
   const base =
     `Assistant browser checkout on ${facts.site} (${facts.origin}) for ${money} (${terms.currency.toUpperCase()}). ` +
@@ -189,9 +179,7 @@ function renderExternalStatusCard(input: {
     ...items.map((item) => `Item: ${quotedText(item)}`),
     `Amount: ${money} (${input.terms.currency.toUpperCase()})`,
     ...(input.terms.recurring
-      ? [
-          `Recurring: every ${input.terms.recurring.intervalCount === 1 ? input.terms.recurring.interval : `${input.terms.recurring.intervalCount} ${input.terms.recurring.interval}s`} (cap ${money}/period)`,
-        ]
+      ? [`Recurring: ${formatRecurringCadence(input.terms.recurring)} (cap ${money}/period)`]
       : ['Payment type: one-time purchase']),
   ];
   if (input.nextAction) {
@@ -206,22 +194,22 @@ function renderExternalStatusCard(input: {
   return lines.join('\n');
 }
 
-async function editOrWithdrawStatusCard(intent: PaymentIntentRow, message: string): Promise<void> {
-  if (!intent.status_card_approval_id) return;
+export async function detachIntentStatusCard(intent: PaymentIntentRow): Promise<PendingApproval | undefined> {
+  if (!intent.status_card_approval_id) return undefined;
   const approval = await detachApproval(intent.status_card_approval_id);
-  if (approval) {
-    await finishApprovalWithdrawal(approval, message);
-    return;
+  if (approval) return approval;
+  if (!intent.status_card_json) return undefined;
+  try {
+    return (JSON.parse(intent.status_card_json) as PendingApproval | null) ?? undefined;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- card edit failure never aborts payment cleanup
+  } catch {
+    return undefined;
   }
-  if (intent.status_card_json) {
-    try {
-      const saved = JSON.parse(intent.status_card_json) as Awaited<ReturnType<typeof getPendingApproval>>;
-      if (saved) await finishApprovalWithdrawal(saved, message);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- card edit failure never aborts payment cleanup
-    } catch {
-      // ignore malformed snapshot
-    }
-  }
+}
+
+async function editOrWithdrawStatusCard(intent: PaymentIntentRow, message: string): Promise<void> {
+  const approval = await detachIntentStatusCard(intent);
+  if (approval) await finishApprovalWithdrawal(approval, message);
 }
 
 async function postExternalStatusCard(
@@ -244,7 +232,6 @@ async function postExternalStatusCard(
     nextAction: options.nextAction,
     changeText: options.changeText ?? intent.change_text ?? undefined,
   });
-  // Withdraw any earlier status card before posting an updated step-up card.
   if (intent.status_card_approval_id) {
     await editOrWithdrawStatusCard(intent, 'Updated with new payment verification step.');
   }
@@ -277,14 +264,11 @@ async function notifyBrowserPaymentResult(
   db: DbDriver,
   intent: PaymentIntentRow,
   data: Record<string, unknown>,
+  sessionId?: string,
 ): Promise<void> {
-  const job = await db.get<{ browser_session_id: string }>(
-    'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
-    intent.job_id,
-  );
-  const session = job ? await getSession(job.browser_session_id) : undefined;
+  const resolvedSessionId = sessionId ?? (await new BrowserStore(db).getJob(intent.job_id))?.browser_session_id;
+  const session = resolvedSessionId ? await getSession(resolvedSessionId) : undefined;
   if (!session) return;
-  // Never leak approval_url, action_url, or next_action_json into browser container notices.
   const sanitized = { ...data };
   delete sanitized.approval_url;
   delete sanitized.action_url;
@@ -305,7 +289,6 @@ async function notifyBrowserPaymentResult(
   void requestWake(session, 'browser-purchase-outcome').catch(() => undefined);
 }
 
-/** Creates the live SpendingAuthority + pending commit entry and promotes an external intent to `approved_ready`. */
 async function promoteExternalIntentToCommit(
   db: DbDriver,
   queue: BrowserQueue | undefined,
@@ -362,11 +345,14 @@ async function promoteExternalIntentToCommit(
   return created;
 }
 
-/** Attempts to cancel a `revoking` intent in its provider and settles `revoking -> aborted` on confirmation. */
 export async function revokeIntentInProvider(
   db: DbDriver,
   intent: PaymentIntentRow,
-  options: { readonly reason?: 'disconnect' | 'normal'; readonly queue?: BrowserQueue } = {},
+  options: {
+    readonly reason?: 'disconnect' | 'normal';
+    readonly queue?: BrowserQueue;
+    readonly skipStatusCardUpdate?: boolean;
+  } = {},
 ): Promise<boolean> {
   const intentStore = new PaymentIntentStore(db);
   if (intent.state !== 'revoking') return false;
@@ -388,7 +374,9 @@ export async function revokeIntentInProvider(
   }
   const aborted = await intentStore.completeRevocation(intent.id);
   if (aborted) {
-    await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
+    if (!options.skipStatusCardUpdate) {
+      await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
+    }
     const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id);
     if (options.queue && waiting.length) {
       await options.queue.wakeWaiters(waiting, `payment-revoked-${aborted.id}`);
@@ -445,14 +433,10 @@ export async function startPaymentIntent(
     return { status: 'card_needed', site: facts.site, repeat_safe: true };
   }
 
-  // Hold site lease in purchase state during approval.
   await new SiteLeaseStore(db).holdForPurchase(context.job.id, facts.site);
 
   const intentStore = new PaymentIntentStore(db);
-  const intentId = stablePaymentId(
-    'payintent',
-    `${context.job.id}:${context.request.id}:${Date.now()}:${Math.random()}`,
-  );
+  const intentId = `payintent-${randomUUID()}`;
   const expiresAt = new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString();
   const claimInput = {
     id: intentId,
@@ -467,29 +451,11 @@ export async function startPaymentIntent(
     changeText: options.changeText,
     expiresAt,
   };
-
-  // Host-card mode: hold in awaiting_approval (external_request_id = NULL) backed by PURCHASE_APPROVAL card.
-  if (provider.approvalMode === 'host_card') {
-    const claimed = await intentStore.claimHostCardAwaitingApproval(claimInput, {
-      maxChangedReplacements: MAX_PAYMENT_CHANGED_INTENTS,
-    });
-    if (!claimed.ok) {
-      if (claimed.reason === 'change_cap_reached') {
-        return {
-          status: 'checkout_changing',
-          message: options.changeText ?? 'The checkout kept changing before payment could complete.',
-          repeat_safe: false,
-        };
-      }
-      return { status: 'withdrawn', reason: claimed.reason, repeat_safe: false };
-    }
-    return hooks.requestHostCardApproval(context, facts, bounds, claimed.intent.id, options.changeText);
-  }
-
-  // External-approval mode (e.g., Link): single approval in provider's app + Cancel-only DM status card.
-  const claimed = await intentStore.claimCreating(claimInput, {
-    maxChangedReplacements: MAX_PAYMENT_CHANGED_INTENTS,
-  });
+  const claimOptions = { maxChangedReplacements: MAX_PAYMENT_CHANGED_INTENTS };
+  const claimed =
+    provider.approvalMode === 'host_card'
+      ? await intentStore.claimHostCardAwaitingApproval(claimInput, claimOptions)
+      : await intentStore.claimCreating(claimInput, claimOptions);
   if (!claimed.ok) {
     if (claimed.reason === 'change_cap_reached') {
       return {
@@ -499,6 +465,9 @@ export async function startPaymentIntent(
       };
     }
     return { status: 'withdrawn', reason: claimed.reason, repeat_safe: false };
+  }
+  if (provider.approvalMode === 'host_card') {
+    return hooks.requestHostCardApproval(context, facts, bounds, claimed.intent.id, options.changeText);
   }
 
   const req = buildAuthorizationRequest(claimed.intent.id, claimed.intent.idempotency_key, facts, surface, terms);
@@ -542,15 +511,17 @@ export async function startPaymentIntent(
   if (intent.state === 'approved_ready') {
     const authorityId = await promoteExternalIntentToCommit(db, undefined, intent, hooks.enqueueCommit);
     if (!authorityId) {
-      await intentStore.abortToRevokingOrAborted(intent.id, ['approved_ready'], 'authority_create_failed');
-      const revoking = await intentStore.get(intent.id);
+      const revoking = await intentStore.abortToRevokingOrAborted(
+        intent.id,
+        ['approved_ready'],
+        'authority_create_failed',
+      );
       if (revoking) await revokeIntentInProvider(db, revoking, { queue: orchestratorQueue?.() });
       return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
     }
     return hooks.executeAuthorizedPurchase(context, authorityId);
   }
 
-  // awaiting_approval or requires_action -> post Cancel-only DM status card (never exposing URLs to container).
   const cardId = await postExternalStatusCard(
     context.session.id,
     intent,
@@ -624,11 +595,6 @@ export interface ExecuteProviderCommitHelpers {
   ) => Promise<Record<string, unknown>>;
 }
 
-/**
- * Executes an approved provider-backed checkout commit with two-phase drift verification, isolated-world fill or
- * Stripe LPT exchange (with 1 fresh-token retry + guided single card fallback), explicit `pressAttempted` split,
- * and fail-closed DOM clearing + provider revocation.
- */
 export async function executeProviderPaymentCommit(
   context: BrowserExecutionContext,
   page: Page,
@@ -670,7 +636,6 @@ export async function executeProviderPaymentCommit(
     });
   }
 
-  // Phase 1 re-verify BEFORE issuing credential.
   const firstRead = await readMerchantPurchase(page, undefined, approvedFacts);
   if (firstRead.status !== 'payment_entry_ready') {
     return abortPreCommit(['approved_ready'], 'checkout_lapsed', {
@@ -698,15 +663,12 @@ export async function executeProviderPaymentCommit(
     return abortPreCommit(['approved_ready'], 'expired', { status: 'expired', repeat_safe: false });
   }
 
-  // CAS approved_ready -> issuing & verify Playwright secret diagnostics are safe.
   const issuing = await intentStore.claimIssuing(intent.id);
   if (!issuing) {
     await firstRead.element.dispose().catch(() => undefined);
     return { status: 'withdrawn', reason: 'cancelled', repeat_safe: false };
   }
-  if (browserDiagnosticsUnsafe()) {
-    throw forbidden('Browser diagnostics are enabled; disable PWDEBUG/DEBUG=pw:* before filling secrets.');
-  }
+  assertPaymentDiagnosticsSafe();
 
   let element: ElementHandle = firstRead.element;
   let signature: MerchantSignature = firstRead.signature;
@@ -717,8 +679,19 @@ export async function executeProviderPaymentCommit(
   let beginCommitted = false;
   let pressAttempted = false;
 
+  const clearActiveSecrets = async (swallowErrors = false): Promise<void> => {
+    if (registeredSecrets.length > 0) {
+      const settling = settleFilledPaymentSecrets(page, activeSurface, registeredSecrets, () =>
+        context.runtime.closeJob(context.job.id),
+      );
+      await (swallowErrors ? settling.catch(() => undefined) : settling);
+      registeredSecrets = [];
+    }
+    releaseHold?.();
+    releaseHold = undefined;
+  };
+
   try {
-    // For host_card mode, createAuthorization happens inside issuing right before issueCredential.
     if (externalRequestId === null) {
       const terms = resolvePaymentAuthorizationTerms(firstConsented.facts);
       if (!terms) {
@@ -778,19 +751,13 @@ export async function executeProviderPaymentCommit(
             break;
           }
         } finally {
-          releaseHold();
-          releaseHold = undefined;
-          await settleFilledPaymentSecrets(page, activeSurface, registeredSecrets, () =>
-            context.runtime.closeJob(context.job.id),
-          );
-          registeredSecrets = [];
+          await clearActiveSecrets();
         }
       }
 
       if (!exchanged) {
         const moved = await intentStore.abortToRevokingOrAborted(issuing.id, ['issuing'], 'lpt_exchange_failed');
         if (moved?.state === 'revoking') await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
-        // Guided single fallback to card spend request if bindable card fields exist (never looping).
         const fallbackSurface = await inspectPaymentSurface(page, element, {
           checkoutSite: approvedFacts.site,
           allowSteeringToken: false,
@@ -822,7 +789,6 @@ export async function executeProviderPaymentCommit(
       postSteeringExchange = true;
     }
 
-    // Phase 2 final re-verify immediately before PurchaseAuthorityStore.begin().
     const secondRead = await readMerchantPurchase(page, element, approvedFacts);
     if (secondRead.status !== 'ready' && secondRead.status !== 'payment_entry_ready') {
       return await abortPreCommit(['issuing'], 'checkout_lapsed', {
@@ -856,7 +822,6 @@ export async function executeProviderPaymentCommit(
 
     const beforeConfirmations = await helpers.readConfirmationBaseline(page, secondConsented.facts);
 
-    // Atomically mark both intent -> committing and authority -> committing BEFORE any PAN/CVC character touches Chrome!
     await authorityStore.begin(
       context,
       authority.id,
@@ -869,7 +834,6 @@ export async function executeProviderPaymentCommit(
     );
     beginCommitted = true;
 
-    // Card mode: register PAN/taint + payment destination hold + isolated-world multi-frame fill.
     const allowedPressSites = new Set<string>([secondConsented.facts.site]);
     if (credential.kind === 'card') {
       if (activeSurface.kind !== 'card_form') {
@@ -907,12 +871,7 @@ export async function executeProviderPaymentCommit(
         if (fillResult === 'focus_hijacked') {
           await context.runtime.closeJob(context.job.id);
         }
-        await settleFilledPaymentSecrets(page, activeSurface, registeredSecrets, () =>
-          context.runtime.closeJob(context.job.id),
-        );
-        registeredSecrets = [];
-        releaseHold();
-        releaseHold = undefined;
+        await clearActiveSecrets();
 
         const failOutcome = {
           status: 'not_placed',
@@ -932,7 +891,6 @@ export async function executeProviderPaymentCommit(
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
 
-    // Execute the single authorized commit press (`commitStarted` is a no-op because `begin()` already ran).
     await activateControl(
       page,
       element,
@@ -943,7 +901,7 @@ export async function executeProviderPaymentCommit(
         await arrived;
       },
       {
-        commitStarted: async () => undefined,
+        commitAlreadyStarted: true,
         checkout: {
           origin: secondConsented.facts.origin,
           allowedSites: [...allowedPressSites],
@@ -957,17 +915,8 @@ export async function executeProviderPaymentCommit(
       },
     );
 
-    // Clear filled secrets (preserving navigated confirmation tabs; closing fail-closed only if live field still holds PAN).
-    if (registeredSecrets.length > 0) {
-      await settleFilledPaymentSecrets(page, activeSurface, registeredSecrets, () =>
-        context.runtime.closeJob(context.job.id),
-      );
-      registeredSecrets = [];
-    }
-    releaseHold?.();
-    releaseHold = undefined;
+    await clearActiveSecrets();
 
-    // Post-press verification: placed vs explicit merchant decline vs unconfirmed.
     const placed = await helpers.verifyPlaced(
       page,
       authority,
@@ -1013,7 +962,6 @@ export async function executeProviderPaymentCommit(
       return await abortPreCommit(['committing'], 'merchant_declined', declineOutcome);
     }
 
-    // Uncertain outcome after press -> unconfirmed + site block; leave external authorization uncancelled until reconciled.
     const unconfirmed = await authorityStore.unconfirm(authority.attempt_id);
     const markedUnconfirmed = await intentStore.markUnconfirmed(intent.id);
     if (markedUnconfirmed) {
@@ -1029,14 +977,7 @@ export async function executeProviderPaymentCommit(
     );
     return unconfirmed;
   } catch (error) {
-    if (registeredSecrets.length > 0) {
-      await settleFilledPaymentSecrets(page, activeSurface, registeredSecrets, () =>
-        context.runtime.closeJob(context.job.id),
-      ).catch(() => undefined);
-      registeredSecrets = [];
-    }
-    releaseHold?.();
-    releaseHold = undefined;
+    await clearActiveSecrets(true);
 
     if (beginCommitted && pressAttempted) {
       const unconfirmed = await authorityStore.unconfirm(authority.attempt_id);
@@ -1074,7 +1015,6 @@ export async function executeProviderPaymentCommit(
   }
 }
 
-/** Reconciles an unconfirmed payment intent when `record_purchase_outcome` settles the attempt. */
 export async function reconcilePaymentIntentOutcome(
   paymentIntentId: string,
   outcome: 'placed' | 'not_placed',
@@ -1091,7 +1031,21 @@ export async function reconcilePaymentIntentOutcome(
   }
 }
 
-/** Polls every active `external` payment intent once; never touches `host_card` intents. */
+async function postNextActionStatusCard(
+  db: DbDriver,
+  intent: PaymentIntentRow,
+  provider: BrowserPaymentProvider,
+  nextAction: PaymentNextAction,
+): Promise<string | undefined> {
+  const job = await new BrowserStore(db).getJob(intent.job_id);
+  const facts = JSON.parse(intent.facts_json) as PurchaseFacts;
+  const terms = resolvePaymentAuthorizationTerms(facts);
+  if (job && terms) {
+    await postExternalStatusCard(job.browser_session_id, intent, provider, facts, terms, { nextAction }, db);
+  }
+  return job?.browser_session_id;
+}
+
 export async function pollExternalPaymentIntentsOnce(
   queue: BrowserQueue,
   enqueueCommit: (queue: BrowserQueue, authorityId: string) => Promise<void>,
@@ -1138,49 +1092,23 @@ export async function pollExternalPaymentIntentsOnce(
           `requires_action_${polled.nextAction.resolution}`,
         );
         if (moved) {
-          const facts = JSON.parse(moved.facts_json) as PurchaseFacts;
-          const terms = resolvePaymentAuthorizationTerms(facts);
-          if (terms && polled.nextAction) {
-            await postExternalStatusCard(
-              (
-                await db.get<{ browser_session_id: string }>(
-                  'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
-                  moved.job_id,
-                )
-              )?.browser_session_id ?? '',
-              moved,
-              provider,
-              facts,
-              terms,
-              { nextAction: polled.nextAction },
-              db,
-            );
-          }
+          const sessionId = polled.nextAction
+            ? await postNextActionStatusCard(db, moved, provider, polled.nextAction)
+            : undefined;
           if (moved.state === 'revoking') await revokeIntentInProvider(db, moved, { queue });
-          await notifyBrowserPaymentResult(db, moved, { status: 'requires_action_restart', repeat_safe: true });
+          await notifyBrowserPaymentResult(
+            db,
+            moved,
+            { status: 'requires_action_restart', repeat_safe: true },
+            sessionId,
+          );
         }
         continue;
       }
       if (nextJson && nextJson !== intent.next_action_json) {
         const updated = await intentStore.updateRequiresAction(intent.id, nextJson, polled.expiresAt);
         if (updated && polled.nextAction) {
-          const job = await db.get<{ browser_session_id: string }>(
-            'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
-            updated.job_id,
-          );
-          const facts = JSON.parse(updated.facts_json) as PurchaseFacts;
-          const terms = resolvePaymentAuthorizationTerms(facts);
-          if (job && terms) {
-            await postExternalStatusCard(
-              job.browser_session_id,
-              updated,
-              provider,
-              facts,
-              terms,
-              { nextAction: polled.nextAction },
-              db,
-            );
-          }
+          await postNextActionStatusCard(db, updated, provider, polled.nextAction);
         }
       }
       continue;
@@ -1204,7 +1132,6 @@ export async function pollExternalPaymentIntentsOnce(
   }
 }
 
-/** Retries durable `revoking` outbox entries and expires stale waiting/ready payment intents. */
 export async function sweepBrowserPaymentIntents(queue: BrowserQueue): Promise<void> {
   const db = queue.store.db;
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return;
@@ -1235,13 +1162,6 @@ export async function sweepBrowserPaymentIntents(queue: BrowserQueue): Promise<v
   }
 }
 
-/**
- * Startup crash recovery (must run before `queue.start()`):
- * - Crashed `creating` or pre-ext `issuing` rows run `findOrphanAuthorization` and revoke any live orphan.
- * - Crashed `issuing` rows with a known external id move to `revoking`.
- * - Crashed `committing` rows ensure `unconfirm()` + site block without cancelling external auth until reconciled.
- * - Any `revoking` rows retry immediately.
- */
 export async function recoverBrowserPaymentIntents(queue: BrowserQueue): Promise<void> {
   const db = queue.store.db;
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return;
@@ -1374,14 +1294,11 @@ async function settlePaymentStatusCardOutcome(event: ApprovalResolvedEvent): Pro
   });
 }
 
-// Cancel-only DM status card handlers (never approves — only cancels the payment intent, leaving the job live).
-registerApprovalHandler(
-  BROWSER_PAYMENT_STATUS_ACTION,
-  async () => {
-    // External-approval status cards carry only a Cancel option; approve is intentionally a no-op.
-  },
-  { restartSafe: true, rejectionNote: () => null, finalizeRejection: settlePaymentStatusCardOutcome },
-);
+registerApprovalHandler(BROWSER_PAYMENT_STATUS_ACTION, async () => undefined, {
+  restartSafe: true,
+  rejectionNote: () => null,
+  finalizeRejection: settlePaymentStatusCardOutcome,
+});
 
 registerApprovalResolvedHandler(async (event) => {
   if (event.outcome !== 'reject') await settlePaymentStatusCardOutcome(event);
