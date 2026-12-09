@@ -54,7 +54,7 @@ const unrelatedSecurity =
 const securityRoute =
   /\b(?:security|secure|auth|account)\s+(?:lock|report|reset|revoke)\b|\b(?:reset|revoke|lock)\s+(?:password|account|access|sessions?|tokens?)\b/iu;
 const purchaseRoute =
-  /\b(?:oneclick|one click|charge|checkout submit|confirmbooking|placeorder|purchase(?!\s+(?:history|details|summary|records?|protection|options?))|subscribe|starttrial)\b/iu;
+  /\b(?:oneclick|one click|charge|checkout submit|confirmbooking|placeorder|payin|purchase(?!\s+(?:history|details|summary|records?|protection|options?))|subscribe|starttrial)\b/iu;
 const preparation =
   /^(?:add\s+to\s+(?:(?:my|your)\s+)?calendar|(?:view|see|show|print|download)\s+(?:(?:my|your|the)\s+)?(?:receipt|invoice|order|booking|reservation|tickets?)(?:\s+details)?|track\s+(?:(?:my|your|the)\s+)?(?:order|package|parcel|delivery|shipment)|manage\s+(?:(?:my|your|the)\s+)?(?:booking|reservation|order|tickets?)|[+−–-]|plus|minus|(?:(?:increase|decrease|reduce|raise|lower|update|change|edit|set|select|choose)\s+(?:the\s+)?)?(?:quantity|qty)\b.*|remove\b.*|delete(?:\s+(?:item|this\s+item|from\s+.+))?|apply(?:\s+(?:code|coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher|credit))?|(?:add|enter|use|have\s+an?)\s+(?:a\s+)?(?:coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher)\b.*|(?:coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher)\b.*|edit\b.*|change(?:\s+(?:address|delivery|shipping|date|time|quantity|size|colou?r|items?))?|(?:use|add|edit|change|select|choose|save|enter)\s+(?:(?:a|this|new|another|the)\s+)?(?:(?:shipping|delivery|billing)\s+)?address(?:es)?\b.*|(?:select|choose|change)\s+(?:a\s+|the\s+)?(?:delivery|shipping)\s+(?:option|method|speed|date|time)|(?:standard|express|next.day|same.day|economy|priority|free)\s+(?:delivery|shipping)\b.*|back|go\s+back|previous|return\s+to\s+(?:cart|bag|basket|shop|store|shipping|information|details)|continue\s+(?:shopping|browsing)|keep\s+shopping|(?:show|hide|view|see|open|close)\s+(?:the\s+)?(?:order\s+)?(?:summary|details)|order\s+summary|add\s+to\s+(?:cart|bag|basket)|(?:view|go\s+to|open)\s+(?:cart|bag|basket)|(?:proceed|continue|go)\s+to\s+(?:checkout|shipping|delivery|payment|billing|information|details)|check\s*out|close|dismiss|cancel|not\s+now|no,?\s+thanks)$/iu;
 const choiceRole =
@@ -194,6 +194,33 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
 
 const ACTION_PARAMETER = /^(?:action|operation|intent|command|do)$/iu;
 const PROSE_WORDS = 4;
+const purchaseContainerPrefix =
+  /^purchase\s+(?:flow|funnel|wizard|widget|webapp|web\s+app|app|portal|experience)(?:\s+(?:webapp|web\s+app|app|v\d+))?$/iu;
+const orderOrPaymentContextSegment = /\b(?:orders?|payments?)\b/iu;
+const checkoutOrCartContextSegment = /\b(?:checkout|carts?)\b/iu;
+const commitDeterminer = '(?:(?:your|my|this|the|an?)\\s+)?';
+const commitObjectNoun = '(?:order|checkout|payment|purchase|transaction|booking|reservation|appointment|tickets?)';
+const explicitCommitLabelSegment = new RegExp(
+  `^(?:(?:place|finalize|commit|capture|authorize|submit|confirm|complete)\\s+${commitDeterminer}${commitObjectNoun}|(?:buy|pay|order|bid)\\s+now|(?:pay(?:\\s+for)?|buy)\\s+${commitDeterminer}${commitObjectNoun}|start\\s+${commitDeterminer}(?:free\\s+)?trial|place\\s+${commitDeterminer}bid|accept\\s+${commitDeterminer}(?:fee|charge))(?:\\s+now)?$`,
+  'iu',
+);
+const explicitTransactionalCommitSegment = new RegExp(
+  `^(?:place|finalize|commit|capture|authorize)(?:\\s+${commitDeterminer}${commitObjectNoun})?(?:\\s+now)?$`,
+  'iu',
+);
+const submitTransactionalCommitSegment = new RegExp(
+  `^submit(?:\\s+${commitDeterminer}${commitObjectNoun})?(?:\\s+now)?$`,
+  'iu',
+);
+const orderCompletionCommitSegment = new RegExp(
+  `^(?:confirm|complete)(?:\\s+${commitDeterminer}${commitObjectNoun})?(?:\\s+now)?$`,
+  'iu',
+);
+const transactionalCommitNoun = new RegExp(`\\b${commitObjectNoun}\\b`, 'iu');
+const transactionalPrepSubresource =
+  /\b(?:shipping|delivery|address(?:es)?|coupons?|promo(?:s|\s+code)?|discounts?|vouchers?|surveys?|questions?|attendees?|preferences?|e-?mail|phone|tax(?:es)?)\b/iu;
+const explicitActionCommitVerb = /\b(?:place|finalize|commit|capture|authorize)\b/iu;
+const generalActionCommitVerb = /\b(?:confirm|complete|submit)\b/iu;
 const submissionBooking = /\b(?:book(?:ings?)?|reserv(?:e|ations?)|appointments?)\b/iu;
 const submissionLookup =
   /\b(?:search|availability|available|lookup|slots?|times?|quote|estimate|preview|check|cart)\b/iu;
@@ -249,8 +276,98 @@ function queryDecodes(url: URL): boolean {
   return true;
 }
 
-function pathnameWords(segments: readonly string[]): string {
-  return segments.filter((piece) => piece.split(/\s+/u).length < PROSE_WORDS).join(' ');
+function normalizePathSegments(segments: readonly string[], purpose: NavigationUrlPurpose): string[] {
+  return segments.map((segment, index) => {
+    const allowPrefix = purpose === 'document' || index < segments.length - 1;
+    return allowPrefix && purchaseContainerPrefix.test(segment) ? 'checkout' : segment;
+  });
+}
+
+function isRouteSegment(segment: string): boolean {
+  return segment.split(/\s+/u).length < PROSE_WORDS;
+}
+
+interface TransactionalRouteState {
+  seenOrderOrPayment: boolean;
+  seenCheckoutOrCart: boolean;
+  inPrepSubresource: boolean;
+}
+
+function advanceTransactionalRouteState(state: TransactionalRouteState, segment: string): void {
+  if (!isRouteSegment(segment)) return;
+  const isPrep = transactionalPrepSubresource.test(segment);
+  const isOrderOrPayment = orderOrPaymentContextSegment.test(segment);
+  const isCheckoutOrCart = checkoutOrCartContextSegment.test(segment);
+  if (isOrderOrPayment) state.seenOrderOrPayment = true;
+  if (isCheckoutOrCart) state.seenCheckoutOrCart = true;
+  if (isPrep && (state.seenOrderOrPayment || state.seenCheckoutOrCart)) {
+    state.inPrepSubresource = true;
+  } else if (isOrderOrPayment || isCheckoutOrCart) {
+    state.inPrepSubresource = false;
+  }
+}
+
+function transactionalRouteState(segments: readonly string[]): TransactionalRouteState {
+  const state: TransactionalRouteState = {
+    seenOrderOrPayment: false,
+    seenCheckoutOrCart: false,
+    inPrepSubresource: false,
+  };
+  for (const segment of segments) advanceTransactionalRouteState(state, segment);
+  return state;
+}
+
+function hasTransactionalCommitSegment(segments: readonly string[]): boolean {
+  const state: TransactionalRouteState = {
+    seenOrderOrPayment: false,
+    seenCheckoutOrCart: false,
+    inPrepSubresource: false,
+  };
+  for (const segment of segments) {
+    const seenAny = state.seenOrderOrPayment || state.seenCheckoutOrCart;
+    if (seenAny) {
+      if (
+        explicitCommitLabelSegment.test(segment) ||
+        explicitTransactionalCommitSegment.test(segment) ||
+        explicitCommitPurchase.test(segment)
+      ) {
+        return true;
+      }
+      if (
+        submitTransactionalCommitSegment.test(segment) &&
+        (transactionalCommitNoun.test(segment) || !state.inPrepSubresource)
+      ) {
+        return true;
+      }
+      if (
+        orderCompletionCommitSegment.test(segment) &&
+        (transactionalCommitNoun.test(segment) || (state.seenOrderOrPayment && !state.inPrepSubresource))
+      ) {
+        return true;
+      }
+    }
+    advanceTransactionalRouteState(state, segment);
+  }
+  return false;
+}
+
+function actionParameterCommits(segments: readonly string[], actions: string): boolean {
+  if (!actions) return false;
+  const state = transactionalRouteState(segments);
+  if (!state.seenOrderOrPayment && !state.seenCheckoutOrCart) return false;
+  if (explicitActionCommitVerb.test(actions)) return true;
+  if (generalActionCommitVerb.test(actions)) {
+    return transactionalCommitNoun.test(actions) || !state.inPrepSubresource;
+  }
+  return false;
+}
+
+function routePathSegments(normalizedSegments: readonly string[]): string[] {
+  return normalizedSegments.filter((piece) => isRouteSegment(piece) || explicitCommitLabelSegment.test(piece));
+}
+
+function pathnameWords(routeSegments: readonly string[]): string {
+  return routeSegments.join(' ');
 }
 
 function queryParamKeys(url: URL): string[] {
@@ -310,7 +427,9 @@ export function isPurchaseSubmissionUrl(raw: string): boolean {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return true;
   const segments = decodedPathSegments(url);
   if (!segments) return true;
-  const pathOnly = pathnameWords(segments);
+  const normalizedSegments = normalizePathSegments(segments, 'submission');
+  const routeSegments = routePathSegments(normalizedSegments);
+  const pathOnly = pathnameWords(routeSegments);
   const paramKeys = queryParamKeys(url);
   const words = routeWords(pathOnly, paramKeys);
   const actions = actionParameterWords(url);
@@ -318,8 +437,15 @@ export function isPurchaseSubmissionUrl(raw: string): boolean {
   if (reviewed === 'ordinary' && !actions) return false;
   if (reviewed === 'purchase_control') return true;
   return (
-    submissionCommits(words, pathOnly, paramKeys, segments.at(-1)) ||
-    Boolean(actions && (purchase.test(actions) || purchaseRoute.test(actions) || submissionBooking.test(actions)))
+    submissionCommits(words, pathOnly, paramKeys, routeSegments.at(-1)) ||
+    hasTransactionalCommitSegment(normalizedSegments) ||
+    Boolean(
+      actions &&
+      (purchase.test(actions) ||
+        purchaseRoute.test(actions) ||
+        submissionBooking.test(actions) ||
+        actionParameterCommits(normalizedSegments, actions)),
+    )
   );
 }
 
@@ -340,7 +466,9 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return 'blocked_address';
   const segments = decodedPathSegments(url);
   if (!segments || !queryDecodes(url)) return 'blocked_address';
-  const pathOnly = pathnameWords(segments);
+  const normalizedSegments = normalizePathSegments(segments, purpose);
+  const routeSegments = routePathSegments(normalizedSegments);
+  const pathOnly = pathnameWords(routeSegments);
   const paramKeys = queryParamKeys(url);
   const words = routeWords(pathOnly, paramKeys);
   const actions = actionParameterWords(url);
@@ -355,7 +483,13 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
     purchaseRoute.test(words)
   )
     return 'purchase_control';
-  if (purpose === 'submission' && (matchesPathOrKey(purchase, pathOnly, paramKeys) || purchase.test(words)))
+  if (
+    purpose === 'submission' &&
+    (matchesPathOrKey(purchase, pathOnly, paramKeys) ||
+      purchase.test(words) ||
+      hasTransactionalCommitSegment(normalizedSegments) ||
+      actionParameterCommits(normalizedSegments, actions))
+  )
     return 'purchase_control';
   if (actions) {
     if (security.test(actions) || securityRoute.test(actions)) return 'account_security';

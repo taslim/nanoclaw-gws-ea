@@ -17,6 +17,8 @@ import {
   registrableSite,
   type BrowserNavigationGuard,
   type NavigationRefusal,
+  type ScriptRefusalRule,
+  type TakeoverScriptRefusal,
 } from './commit-classifier.js';
 import { closeFreeDialog } from './free-press.js';
 import { SiteLeaseStore } from './leases.js';
@@ -277,6 +279,53 @@ function sendNavigationRefusedToast(ws: WebSocket, classification: NavigationRef
   sendJson(ws, { type: 'toast', code: classification, message });
 }
 
+function sendScriptRefusedToast(ws: WebSocket, rule: ScriptRefusalRule): void {
+  let message: string;
+  switch (rule) {
+    case 'purchase_control':
+      message = 'A payment or order request was blocked during this security check.';
+      break;
+    case 'account_security':
+      message = 'An account security request was blocked during this security check.';
+      break;
+    case 'speaks_as_principal':
+      message = 'A messaging or posting request was blocked during this security check.';
+      break;
+  }
+  sendJson(ws, { type: 'toast', code: rule, message });
+}
+
+function safeRefusedPathname(page: Page, pathname: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error;
+    return '[redacted]';
+  }
+  const safeRaw = stripUnsafeChars(pathname);
+  const safeDecoded = stripUnsafeChars(decoded);
+  if (
+    redactPageText(page, pathname) !== pathname ||
+    redactPageText(page, decoded) !== decoded ||
+    redactPageText(page, safeRaw) !== safeRaw ||
+    redactPageText(page, safeDecoded) !== safeDecoded
+  ) {
+    return '[redacted]';
+  }
+  return safeRaw;
+}
+
+function safeRefusedRequestTarget(page: Page, rawUrl: string): { readonly host: string; readonly pathname: string } {
+  if (!URL.canParse(rawUrl)) return { host: '[invalid]', pathname: '' };
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { host: '[non-http]', pathname: '' };
+  const asciiHost = stripUnsafeChars(parsed.hostname);
+  const hostPrivate = pageHostnameIsPrivate(page, asciiHost) || redactPageText(page, asciiHost) !== asciiHost;
+  const host = hostPrivate ? '[redacted]' : asciiHost;
+  return { host, pathname: safeRefusedPathname(page, parsed.pathname) };
+}
+
 export function stripUnsafeChars(value: string): string {
   let out = '';
   for (const ch of value.replace(BIDI_MARKS, '')) {
@@ -499,7 +548,6 @@ export class TakeoverSessionManager {
     if (existing && existing.stream.phase !== 'closed') return;
 
     const guard = await this.ensureGuard(page);
-    guard.setTakeoverScriptBlocking(true);
 
     const onClose = (): void => {
       if (session.stream.phase === 'closed') return;
@@ -547,6 +595,24 @@ export class TakeoverSessionManager {
         page.off('framenavigated', onFrameNavigated);
       },
     };
+
+    guard.setTakeoverScriptBlocking(true, {
+      onRefused: (refusal: TakeoverScriptRefusal) => {
+        const target = safeRefusedRequestTarget(session.page, refusal.url);
+        log.warn('Blocked script request during takeover', {
+          stopId: session.stopId,
+          jobId: session.jobId,
+          rule: refusal.rule,
+          method: refusal.method,
+          resource: refusal.resource,
+          host: target.host,
+          pathname: target.pathname,
+        });
+        if (session.stream.phase === 'streaming') {
+          sendScriptRefusedToast(session.stream.ws, refusal.rule);
+        }
+      },
+    });
 
     this.sessionsByStopId.set(stop.id, session);
     this.sessionsByTakeoverId.set(stop.takeover_id, session);
