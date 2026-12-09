@@ -41,7 +41,7 @@ import {
   type GenericBookingFacts,
   type PurchaseFacts,
 } from './fingerprint.js';
-import { resolveActivePaymentProvider } from './payment-provider.js';
+import { resolveActivePaymentProvider, type BrowserPaymentProvider } from './payment-provider.js';
 import { inspectPaymentSurface } from './payment-submit.js';
 import type {
   CardNeeded,
@@ -755,6 +755,7 @@ export function decideGenericCheckout(
 
     const paymentMissing: string[] = [...missing];
     if (!items.length) paymentMissing.unshift('the items');
+    if (dueValues.length > 1) paymentMissing.push('the amount due now');
     const recurringTerm = terms.find((term) => term.kind === 'subscription' || term.kind === 'trial');
     const effectiveCurrency = validTotal?.currency ?? (currencies.length === 1 ? currencies[0] : undefined);
     if (
@@ -788,7 +789,7 @@ export function decideGenericCheckout(
       items: [],
       currency: effectiveCurrency ?? '',
       totalMinor: validTotal?.amountMinor ?? 0,
-      dueNowMinor: validTotal ? (dueNow ?? 0) : 0,
+      dueNowMinor: validTotal ? (dueNow ?? (nothingNow ? 0 : validTotal.amountMinor)) : 0,
       cardEnding: null,
       address: null,
       commitments: terms,
@@ -857,7 +858,7 @@ export function decideGenericCheckout(
       items: [],
       currency: validTotal?.currency ?? '',
       totalMinor: validTotal?.amountMinor ?? 0,
-      dueNowMinor: validTotal ? (dueNow ?? 0) : 0,
+      dueNowMinor: validTotal ? (dueNow ?? (nothingNow ? 0 : validTotal.amountMinor)) : 0,
       cardEnding: payment.cardEnding,
       address: null,
       commitments: terms,
@@ -1034,14 +1035,15 @@ async function readGenericPurchase(
     }
     const now = Date.now();
     let decision = decideGenericCheckout(read, { merchant, locator, controlBox }, now);
-    let activeProviderId: string | undefined;
+    let activeProvider: BrowserPaymentProvider | undefined;
     let allowSteeringToken = false;
+    const expectedCardOnly = expected?.generic?.paymentEntry?.kind === 'card_form';
     if (decision.status === 'card_needed') {
       const providerResolution = await resolveActivePaymentProvider();
-      const activeProvider = providerResolution.status === 'available' ? providerResolution.provider : undefined;
+      activeProvider = providerResolution.status === 'available' ? providerResolution.provider : undefined;
       if (activeProvider) {
-        activeProviderId = activeProvider.id;
         allowSteeringToken =
+          !expectedCardOnly &&
           activeProvider.supportedInstruments.includes('steering_token') &&
           activeProvider.steeringProtocols.includes('link_pay_token');
         decision = decideGenericCheckout(read, { merchant, locator, controlBox }, now, {
@@ -1065,7 +1067,11 @@ async function readGenericPurchase(
           checkoutSite: merchant,
           allowSteeringToken,
         });
-        if (!surface || !activeProviderId) return { status: 'card_needed', needed: decision.needed };
+        if (!surface || !activeProvider) return { status: 'card_needed', needed: decision.needed };
+        const requiredInstrument = surface.kind === 'steering_token' ? 'steering_token' : 'card';
+        if (!activeProvider.supportedInstruments.includes(requiredInstrument)) {
+          return { status: 'card_needed', needed: decision.needed };
+        }
         const updatedFacts: PurchaseFacts = {
           ...decision.facts,
           generic: decision.facts.generic
@@ -1073,7 +1079,7 @@ async function readGenericPurchase(
                 ...decision.facts.generic,
                 paymentEntry: {
                   kind: surface.kind,
-                  providerId: activeProviderId,
+                  providerId: activeProvider.id,
                   ...(surface.kind === 'steering_token' ? { merchantAccountId: surface.merchantAccountId } : {}),
                 },
               }

@@ -383,4 +383,40 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     expect(authRow?.state).toBe('revoked');
     expect(pendingRow).toBeUndefined();
   });
+
+  it('rechecks expires_at in expiry aborts, guards attachStatusCard on active waiting states, and lists unpromoted approved_ready rows', async () => {
+    const jobId = await seedJob('expiry-and-attach');
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 300_000).toISOString();
+    await intentStore.claimCreating(baseClaim(jobId, { id: 'pi-ext', expiresAt: past }));
+    await intentStore.finishCreate('pi-ext', {
+      outcome: 'created',
+      externalRequestId: 'sr_ext',
+      status: 'requires_action',
+      expiresAt: future,
+    });
+    // Expiry cutoff before the extended deadline must NOT abort the intent.
+    expect(
+      await intentStore.abortToRevokingOrAborted('pi-ext', ['awaiting_approval', 'requires_action'], 'expired', {
+        requireExpiredBefore: new Date().toISOString(),
+      }),
+    ).toBeUndefined();
+    expect((await intentStore.get('pi-ext'))?.state).toBe('requires_action');
+
+    // Explicit cancellation ignores deadline and transitions to revoking.
+    expect((await intentStore.requestIntentCancel('pi-ext', 'principal_cancelled'))?.state).toBe('revoking');
+    // attachStatusCard refuses once the intent is revoking/aborted.
+    expect(await intentStore.attachStatusCard('pi-ext', 'appr-late')).toBeUndefined();
+
+    // Unpromoted external approved_ready row is discoverable for crash recovery.
+    const job2 = await seedJob('approved-no-auth');
+    await intentStore.claimCreating(baseClaim(job2, { id: 'pi-ready-no-auth' }));
+    await intentStore.finishCreate('pi-ready-no-auth', {
+      outcome: 'created',
+      externalRequestId: 'sr_ready',
+      status: 'approved',
+    });
+    const unpromoted = await intentStore.listApprovedReadyWithoutAuthority();
+    expect(unpromoted.map((r) => r.id)).toEqual(['pi-ready-no-auth']);
+  });
 });

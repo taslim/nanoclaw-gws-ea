@@ -255,14 +255,7 @@ describe('payment-orchestrator', () => {
     };
   }
 
-  function makeExternalProvider(overrides: Partial<BrowserPaymentProvider> = {}): {
-    provider: BrowserPaymentProvider;
-    createAuthorization: ReturnType<typeof vi.fn>;
-    pollAuthorization: ReturnType<typeof vi.fn>;
-    issueCredential: ReturnType<typeof vi.fn>;
-    cancelAuthorization: ReturnType<typeof vi.fn>;
-    findOrphanAuthorization: ReturnType<typeof vi.fn>;
-  } {
+  function makeExternalProvider(overrides: Partial<BrowserPaymentProvider> = {}) {
     const createAuthorization = vi.fn(async (): Promise<PaymentAuthorizationCreateResult> => ({
       ok: true,
       externalRequestId: 'sr_123',
@@ -448,6 +441,7 @@ describe('payment-orchestrator', () => {
         displayMessage: 'Confirm your bank card in Link',
         actionUrl: 'https://app.link.com/stepup/1',
         resolution: 'auto_resume',
+        expiresAt: null,
       },
     });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
@@ -471,6 +465,7 @@ describe('payment-orchestrator', () => {
         displayMessage: 'Add a funding source and try again',
         actionUrl: 'https://app.link.com/add-funding',
         resolution: 'create_new_spend_request',
+        expiresAt: null,
       },
     });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
@@ -522,7 +517,22 @@ describe('payment-orchestrator', () => {
     );
     expect(approvalRow?.approval_id).toBeTruthy();
 
-    // Principal taps Cancel payment -> revokes in provider and moves to aborted.
+    // Start an approval poll BEFORE pressing Cancel so the poll holds a stale snapshot while Cancel lands.
+    let releasePoll!: (value: { readonly ok: true; readonly status: 'approved' }) => void;
+    let pollStarted!: () => void;
+    const pollStartedPromise = new Promise<void>((resolve) => {
+      pollStarted = resolve;
+    });
+    pollAuthorization.mockImplementationOnce(() => {
+      pollStarted();
+      return new Promise((resolve) => {
+        releasePoll = resolve;
+      });
+    });
+    const inFlightPoll = pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    await pollStartedPromise;
+
+    // Principal taps Cancel payment while poll is in flight -> revokes in provider and moves to aborted.
     await handleApprovalsResponse({
       questionId: approvalRow!.approval_id,
       value: 'reject',
@@ -533,9 +543,9 @@ describe('payment-orchestrator', () => {
     });
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
 
-    // Late poller approval must do nothing.
-    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved' });
-    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    // Release the late approved poll response -> promotion CAS must refuse and enqueue no commit.
+    releasePoll({ ok: true, status: 'approved' });
+    await inFlightPoll;
     expect(enqueueCommit).not.toHaveBeenCalled();
     expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
   });
@@ -586,6 +596,9 @@ describe('payment-orchestrator', () => {
     expect(claimed.ok).toBe(true);
 
     await recoverBrowserPaymentIntents(queue);
+    expect(findOrphanAuthorization).not.toHaveBeenCalled();
+    expect((await intentStore.get('intent-orphan'))?.state).toBe('revoking');
+    await sweepBrowserPaymentIntents(queue);
     expect(findOrphanAuthorization).toHaveBeenCalledWith('intent-orphan');
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_orphan_99', { reason: 'normal' });
     expect((await intentStore.get('intent-orphan'))?.state).toBe('aborted');
@@ -725,6 +738,7 @@ describe('payment-orchestrator', () => {
         displayMessage: 'Add a funding card in Link before retrying',
         actionUrl: 'https://app.link.com/add-card',
         resolution: 'create_new_spend_request_after_completion',
+        expiresAt: null,
       },
     });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
@@ -880,13 +894,14 @@ describe('payment-orchestrator', () => {
       boundsJson: '{}',
       surfaceJson: JSON.stringify(sampleSurface()),
     });
+    const hcExpiresAt = new Date(Date.now() + 60_000).toISOString();
     await getDb().run(
       `INSERT INTO pending_approvals(approval_id,session_id,agent_group_id,action,request_id,payload,question,approver_user_id,expires_at,created_at)
        VALUES('appr-hc-2', ?, 'browser', 'browser_purchase', 'req-hc-2', ?, 'Approve CorpCard purchase', ?, ?, ?)`,
       session.id,
       JSON.stringify({ cardId: 'card-hc-2', jobId: job.id, paymentIntentId: 'hc-issuing' }),
       PRINCIPAL,
-      new Date(Date.now() + 60_000).toISOString(),
+      hcExpiresAt,
       new Date().toISOString(),
     );
     await getDb().run(
@@ -894,7 +909,7 @@ describe('payment-orchestrator', () => {
        VALUES('card-hc-2', ?, 'req-hc-2', 'appr-hc-2', 'open', ?, '{}', '[]', ?, ?)`,
       job.id,
       JSON.stringify(sampleFacts()),
-      new Date(Date.now() + 60_000).toISOString(),
+      hcExpiresAt,
       new Date().toISOString(),
     );
     await intentStore.promoteApproved('hc-issuing');
@@ -908,7 +923,7 @@ describe('payment-orchestrator', () => {
       facts: sampleFacts(),
       bounds: {},
       attemptId: 'att-hc-issuing',
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      expiresAt: hcExpiresAt,
     });
     await intentStore.bindAuthority('hc-issuing', auth.id);
     await intentStore.claimIssuing('hc-issuing');
@@ -941,6 +956,8 @@ describe('payment-orchestrator', () => {
     await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.id);
 
     await sweepBrowserStartup(queue);
+    expect((await intentStore.get('intent-startup-create'))?.state).toBe('revoking');
+    await sweepBrowserPaymentIntents(queue);
     expect((await intentStore.get('intent-startup-create'))?.state).toBe('aborted');
     const leaseAfter = await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id);
     expect(leaseAfter).toBeUndefined();
@@ -1020,6 +1037,9 @@ describe('payment-orchestrator', () => {
     await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ?", authRevoked.id);
 
     await sweepBrowserStartup(queue);
+    expect(cancelAuthorization).not.toHaveBeenCalled();
+    expect((await intentStore.get('intent-startup-revoked'))?.state).toBe('revoking');
+    await sweepBrowserPaymentIntents(queue);
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_already_revoked', { reason: 'normal' });
     expect((await intentStore.get('intent-startup-revoked'))?.state).toBe('aborted');
   });

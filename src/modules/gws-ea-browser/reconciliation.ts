@@ -71,7 +71,18 @@ export async function reconcilePurchaseAttempt(
   const inconclusive = { status: 'inconclusive', attempt_id: attemptId, purchase_blocked: true, repeat_safe: true };
   const attempt = await store.attempt(attemptId);
   if (!attempt) return inconclusive;
-  if (attempt.resolution) return recorded(attempt);
+  if (attempt.resolution) {
+    const authority = await store.get(attempt.authority_id);
+    if (authority?.payment_intent_id) {
+      await reconcilePaymentIntentOutcome(
+        authority.payment_intent_id,
+        attempt.resolution === 'committed' ? 'placed' : 'not_placed',
+        store.db,
+        queue,
+      );
+    }
+    return recorded(attempt);
+  }
   const facts = JSON.parse(attempt.facts_json) as PurchaseFacts;
   const evidence = await readMerchantPurchaseEvidence(page, facts);
   if (!evidence || !evidenceMatchesAttempt(evidence, attempt)) return inconclusive;
@@ -103,8 +114,18 @@ export async function reconcilePurchaseAttempt(
         repeat_safe: true,
       };
     }
-    case 'already_resolved':
+    case 'already_resolved': {
+      const authority = await store.get(result.attempt.authority_id);
+      if (authority?.payment_intent_id) {
+        await reconcilePaymentIntentOutcome(
+          authority.payment_intent_id,
+          result.attempt.resolution === 'committed' ? 'placed' : 'not_placed',
+          store.db,
+          queue,
+        );
+      }
       return recorded(result.attempt);
+    }
     case 'record_used':
     case 'no_attempt':
       return inconclusive;

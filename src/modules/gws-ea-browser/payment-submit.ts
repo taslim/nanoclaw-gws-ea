@@ -574,16 +574,34 @@ const SET_SELECT_OPTION_FN = `function(role, monthNum, yearNum, monthNames, rawV
     const mm = String(monthNum).padStart(2, '0');
     const m = String(monthNum);
     const names = monthNames[monthNum - 1] || [];
-    matches = options.filter((opt) => {
-      const val = String(opt.value).trim();
-      return val === mm || val === m;
-    });
-    if (!matches.length) {
+    const monthFromLabel = (label) => {
+      const lower = String(label || '').trim().toLowerCase();
+      if (!lower) return null;
+      const found = [];
+      for (let i = 0; i < monthNames.length; i++) {
+        if ((monthNames[i] || []).some((n) => new RegExp('\\\\b' + n + '\\\\b').test(lower))) {
+          found.push(i + 1);
+        }
+      }
+      return found.length === 1 ? found[0] : null;
+    };
+    const labelMatches = options.filter((opt) => monthFromLabel(opt.textContent) === monthNum);
+    if (labelMatches.length) {
+      matches = labelMatches;
+    } else {
       matches = options.filter((opt) => {
-        const text = String(opt.textContent || '').trim().toLowerCase();
-        return text.startsWith(mm) || new RegExp('^' + m + '(?:\\\\b|\\\\s|-)').test(text)
-          || names.some((n) => new RegExp('\\\\b' + n + '\\\\b').test(text));
+        const val = String(opt.value).trim();
+        if (val !== mm && val !== m) return false;
+        const explicitMonth = monthFromLabel(opt.textContent);
+        return explicitMonth === null || explicitMonth === monthNum;
       });
+      if (!matches.length) {
+        matches = options.filter((opt) => {
+          const text = String(opt.textContent || '').trim().toLowerCase();
+          return text.startsWith(mm) || new RegExp('^' + m + '(?:\\\\b|\\\\s|-)').test(text)
+            || names.some((n) => new RegExp('\\\\b' + n + '\\\\b').test(text));
+        });
+      }
     }
   } else if (role === 'exp_year') {
     const yyyy = String(yearNum);
@@ -686,6 +704,7 @@ export async function fillNativePaymentGroup(
   surface: BoundCardFormSurface,
   credential: IssuedCardCredential,
   assertActive?: () => Promise<void>,
+  options?: { readonly writtenFields?: Set<number> },
 ): Promise<PaymentFillResult> {
   assertPaymentDiagnosticsSafe();
   if (!httpsOrigin(page.url())) return 'not_inserted';
@@ -781,7 +800,8 @@ export async function fillNativePaymentGroup(
             returnByValue: true,
           }),
         );
-        const outcome = res.result.value as { readonly ok: boolean } | undefined;
+        const outcome = res.result.value as { readonly ok: boolean; readonly skipped?: boolean } | undefined;
+        if (!outcome?.skipped) options?.writtenFields?.add(field.backendNodeId);
         if (!outcome?.ok) {
           if (isOptional) continue;
           return 'changed';
@@ -799,6 +819,7 @@ export async function fillNativePaymentGroup(
       );
       const outcome = setRes.result.value as
         { readonly ok: boolean; readonly skipped?: boolean; readonly current: string } | undefined;
+      if (!outcome?.skipped) options?.writtenFields?.add(field.backendNodeId);
       if (outcome?.ok && (outcome.skipped || valueMatches(field.role, outcome.current, val))) {
         continue;
       }
@@ -807,6 +828,8 @@ export async function fillNativePaymentGroup(
         if (isOptional) continue;
         return 'changed';
       }
+
+      options?.writtenFields?.add(field.backendNodeId);
 
       const armed = await bounded(
         session.send('Runtime.callFunctionOn', {
@@ -869,20 +892,24 @@ const VALIDATE_AND_INJECT_STEERING_FN = `function(expectedAccount, token) {
   return true;
 }`;
 
-const CHECK_STEERING_EXCHANGED_SCRIPT = `(() => {
-  const block = document.querySelector('.AiAgentPaymentSteering');
-  if (!block) return true;
-  if (block.getAttribute('data-exchanged') === 'true') return true;
-  const input = block.querySelector('input[name="link_pay_token"]');
-  if (!input || !input.isConnected) return true;
-  const hasVisibleCardNumber = Array.from(document.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
-  });
+const CHECK_STEERING_EXCHANGED_FN = `function() {
+  ${COLLECT_ROOTS_SNIPPET}
+  const boundRoot = typeof this.getRootNode === 'function' ? this.getRootNode() : null;
+  if (boundRoot && !roots.includes(boundRoot)) roots.push(boundRoot);
+  if (this.isConnected) {
+    const block = this.closest('.AiAgentPaymentSteering');
+    if (block && block.getAttribute('data-exchanged') === 'true') return true;
+  }
+  const hasVisibleCardNumber = roots.some((root) =>
+    Array.from(root.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    })
+  );
   if (hasVisibleCardNumber) return false;
-  const text = (document.body?.innerText || '').toLowerCase();
-  return /(?:••••|ending\\s+in|paid\\s+with\\s+link|link\\s+•)/i.test(text);
-})()`;
+  const text = roots.map((root) => (root === document ? (document.body?.innerText || '') : (root.textContent || ''))).join(' ').toLowerCase();
+  return /(?:••••|ending\\s+in|paid\\s+with\\s+link|paying\\s+with\\s+link|link\\s+•)/i.test(text);
+}`;
 
 const CLEAR_STEERING_INPUT_FN = `function() {
   if (!(this instanceof HTMLInputElement) || !this.isConnected) return true;
@@ -947,9 +974,9 @@ export async function injectSteeringToken(
         const live = frameTreeFrames(frameTree).find((f) => f.id === surface.frameId);
         if (!live || live.loaderId !== surface.loaderId) return { status: 'changed' };
         const check = await bounded(
-          target.session.send('Runtime.evaluate', {
-            contextId: executionContextId,
-            expression: CHECK_STEERING_EXCHANGED_SCRIPT,
+          target.session.send('Runtime.callFunctionOn', {
+            objectId: resolvedObjectId,
+            functionDeclaration: CHECK_STEERING_EXCHANGED_FN,
             returnByValue: true,
           }),
         );
@@ -976,7 +1003,7 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   ${COLLECT_ROOTS_SNIPPET}
@@ -987,26 +1014,35 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList) {
     if (digits.length >= 13 && panDigitsList.some((d) => digits.includes(d))) return true;
     return false;
   };
+  const matchesCvcField = (el, val) => {
+    if (!cvcValue || !val) return false;
+    if (val.trim() !== cvcValue) return false;
+    const hint = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
+    if (/\\b(?:qty|quantity|count|zip|postal|year|month)\\b/.test(hint) && !/(?:cvc|cvv|csc|cid|security|card)/.test(hint)) {
+      return false;
+    }
+    return true;
+  };
   let allClean = true;
   for (const root of roots) {
     for (const el of root.querySelectorAll('input, textarea, [contenteditable]')) {
       if (el instanceof HTMLInputElement && inputDesc && inputDesc.get && inputDesc.set) {
         const cur = String(inputDesc.get.call(el) || '');
-        if (matchesSecret(cur) || el.name === 'link_pay_token') {
+        if (matchesSecret(cur) || matchesCvcField(el, cur) || el.name === 'link_pay_token') {
           inputDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(inputDesc.get.call(el) || '') !== '') allClean = false;
         }
       } else if (el instanceof HTMLTextAreaElement && taDesc && taDesc.get && taDesc.set) {
         const cur = String(taDesc.get.call(el) || '');
-        if (matchesSecret(cur)) {
+        if (matchesSecret(cur) || matchesCvcField(el, cur)) {
           taDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(taDesc.get.call(el) || '') !== '') allClean = false;
         }
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
-        if (matchesSecret(cur)) {
+        if (matchesSecret(cur) || (cvcValue && cur.trim() === cvcValue)) {
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;
         }
@@ -1045,10 +1081,12 @@ export async function settleFilledPaymentSecrets(
   surface: BoundPaymentSurface | undefined,
   secretValues: readonly string[],
   closeJobPage: () => Promise<void>,
-): Promise<void> {
+  options: { readonly writtenFields?: ReadonlySet<number>; readonly cvcValue?: string } = {},
+): Promise<boolean> {
   let clean = true;
   if (!page.isClosed()) {
     const panDigits = extractPanDigits(secretValues);
+    const cvcValue = options.cvcValue && /^\d{3,4}$/u.test(options.cvcValue) ? options.cvcValue : '';
     const collected = await collectFrameTargets(page, { requireAllLiveFrames: true });
     if (!collected) {
       clean = false;
@@ -1069,6 +1107,7 @@ export async function settleFilledPaymentSecrets(
       try {
         if (surface?.kind === 'card_form') {
           for (const field of surface.fields) {
+            if (options.writtenFields && !options.writtenFields.has(field.backendNodeId)) continue;
             const target = frameMap.get(field.frameId);
             if (!target || target.frame.loaderId !== field.loaderId) continue;
             try {
@@ -1102,7 +1141,7 @@ export async function settleFilledPaymentSecrets(
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)})`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)})`,
                 returnByValue: true,
               }),
             );
@@ -1122,7 +1161,14 @@ export async function settleFilledPaymentSecrets(
     }
     if (!clean) {
       await closeJobPage();
+      if (!page.isClosed()) {
+        await page.close().catch(() => undefined);
+      }
     }
   }
+  if (!clean && !page.isClosed()) {
+    return false;
+  }
   releasePagePaymentSecrets(page, secretValues);
+  return true;
 }

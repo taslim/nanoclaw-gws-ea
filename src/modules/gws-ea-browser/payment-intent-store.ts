@@ -122,6 +122,8 @@ export interface PromoteApprovedInput {
 export interface AbortIntentOptions {
   readonly forceRevoking?: boolean;
   readonly externalRequestId?: string;
+  /** When set, the abort only applies if the row still has a non-null expires_at <= requireExpiredBefore. */
+  readonly requireExpiredBefore?: string;
   readonly now?: Date;
 }
 
@@ -195,6 +197,17 @@ export class PaymentIntentStore {
   listInFlightForRecovery(): Promise<PaymentIntentRow[]> {
     return this.db.all<PaymentIntentRow>(
       `SELECT * FROM ${TABLE} WHERE state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL}) ORDER BY created_at ASC, id ASC`,
+    );
+  }
+
+  listApprovedReadyWithoutAuthority(): Promise<PaymentIntentRow[]> {
+    return this.db.all<PaymentIntentRow>(
+      `SELECT * FROM ${TABLE}
+       WHERE approval_mode = 'external'
+         AND state = 'approved_ready'
+         AND authority_id IS NULL
+         AND cancel_requested = 0
+       ORDER BY created_at ASC, id ASC`,
     );
   }
 
@@ -376,7 +389,9 @@ export class PaymentIntentStore {
        SET status_card_approval_id = ?,
            status_card_json = COALESCE(?, status_card_json),
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ?
+         AND state IN ('awaiting_approval', 'requires_action')
+         AND cancel_requested = 0`,
       approvalId,
       statusCardJson ?? null,
       now.toISOString(),
@@ -592,10 +607,39 @@ export class PaymentIntentStore {
     return result.changes ? this.get(intentId) : undefined;
   }
 
-  async markUnconfirmed(intentId: string, now: Date = new Date()): Promise<PaymentIntentRow | undefined> {
+  async markUnconfirmedInTx(
+    intentId: string,
+    timestamp: string = new Date().toISOString(),
+  ): Promise<PaymentIntentRow | undefined> {
     const result = await this.db.run(
       `UPDATE ${TABLE} SET state = 'unconfirmed', updated_at = ? WHERE id = ? AND state = 'committing'`,
-      now.toISOString(),
+      timestamp,
+      intentId,
+    );
+    return result.changes ? this.get(intentId) : undefined;
+  }
+
+  async markUnconfirmed(intentId: string, now: Date = new Date()): Promise<PaymentIntentRow | undefined> {
+    return this.markUnconfirmedInTx(intentId, now.toISOString());
+  }
+
+  async reconcileUnconfirmedInTx(
+    intentId: string,
+    outcome: 'placed' | 'not_placed',
+    timestamp: string = new Date().toISOString(),
+  ): Promise<PaymentIntentRow | undefined> {
+    const current = await this.get(intentId);
+    if (!current || current.state !== 'unconfirmed') return undefined;
+    const nextState: PaymentIntentState =
+      outcome === 'placed' ? 'committed' : current.external_request_id !== null ? 'revoking' : 'aborted';
+    const abortReason = outcome === 'not_placed' ? 'reconciled_not_placed' : null;
+    const result = await this.db.run(
+      `UPDATE ${TABLE}
+       SET state = ?, abort_reason = COALESCE(?, abort_reason), updated_at = ?
+       WHERE id = ? AND state = 'unconfirmed'`,
+      nextState,
+      abortReason,
+      timestamp,
       intentId,
     );
     return result.changes ? this.get(intentId) : undefined;
@@ -607,23 +651,7 @@ export class PaymentIntentStore {
     now: Date = new Date(),
   ): Promise<PaymentIntentRow | undefined> {
     const timestamp = now.toISOString();
-    return this.db.transaction(async () => {
-      const current = await this.get(intentId);
-      if (!current || current.state !== 'unconfirmed') return undefined;
-      const nextState: PaymentIntentState =
-        outcome === 'placed' ? 'committed' : current.external_request_id !== null ? 'revoking' : 'aborted';
-      const abortReason = outcome === 'not_placed' ? 'reconciled_not_placed' : null;
-      const result = await this.db.run(
-        `UPDATE ${TABLE}
-         SET state = ?, abort_reason = COALESCE(?, abort_reason), updated_at = ?
-         WHERE id = ? AND state = 'unconfirmed'`,
-        nextState,
-        abortReason,
-        timestamp,
-        intentId,
-      );
-      return result.changes ? this.get(intentId) : undefined;
-    });
+    return this.db.transaction(async () => this.reconcileUnconfirmedInTx(intentId, outcome, timestamp));
   }
 
   async abortToRevokingOrAborted(
@@ -637,23 +665,35 @@ export class PaymentIntentStore {
     return this.db.transaction(async () => {
       const current = await this.get(intentId);
       if (!current || !expectedStates.includes(current.state)) return undefined;
+      if (
+        options.requireExpiredBefore !== undefined &&
+        (!current.expires_at || current.expires_at > options.requireExpiredBefore)
+      ) {
+        return undefined;
+      }
       const externalId = options.externalRequestId ?? current.external_request_id;
       const nextState: PaymentIntentState = options.forceRevoking || externalId !== null ? 'revoking' : 'aborted';
       await revokeLinkedAuthorityInTx(this.db, current);
       const placeholders = expectedStates.map(() => '?').join(',');
-      const result = await this.db.run(
-        `UPDATE ${TABLE}
-         SET state = ?,
-             external_request_id = COALESCE(?, external_request_id),
-             abort_reason = ?,
-             updated_at = ?
-         WHERE id = ? AND state IN (${placeholders})`,
+      const expiryClause =
+        options.requireExpiredBefore !== undefined ? ' AND expires_at IS NOT NULL AND expires_at <= ?' : '';
+      const params: unknown[] = [
         nextState,
         options.externalRequestId ?? null,
         reason,
         timestamp,
         intentId,
         ...expectedStates,
+        ...(options.requireExpiredBefore !== undefined ? [options.requireExpiredBefore] : []),
+      ];
+      const result = await this.db.run(
+        `UPDATE ${TABLE}
+         SET state = ?,
+             external_request_id = COALESCE(?, external_request_id),
+             abort_reason = ?,
+             updated_at = ?
+         WHERE id = ? AND state IN (${placeholders})${expiryClause}`,
+        ...params,
       );
       return result.changes ? this.get(intentId) : undefined;
     });

@@ -190,10 +190,17 @@ export function listBrowserPaymentProviders(): readonly BrowserPaymentProvider[]
 
 export async function resolveActivePaymentProvider(): Promise<ActivePaymentProviderResolution> {
   const available: BrowserPaymentProvider[] = [];
+  let indeterminate = false;
   for (const provider of providers.values()) {
-    const status = await provider.isAvailable();
-    if (status.available) available.push(provider);
+    try {
+      const status = await provider.isAvailable();
+      if (status.available) available.push(provider);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unexpected availability error fails closed without selecting another provider
+    } catch {
+      indeterminate = true;
+    }
   }
+  if (indeterminate) return { status: 'none' };
   if (available.length === 0) return { status: 'none' };
   if (available.length === 1) return { status: 'available', provider: available[0] };
   return { status: 'ambiguous', providerIds: available.map((provider) => provider.id).sort() };

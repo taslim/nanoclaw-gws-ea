@@ -40,7 +40,7 @@ import { runInstanceNclJson } from './ncl.js';
 import { assertOwnedDirectory, preparePrivateDirectory, type ControlPlanePaths } from './paths.js';
 import { buildToolEnvironment, runSanitizedCommand } from './process.js';
 import { registerSecret, safeErrorCode, safeErrorMessage } from './redact.js';
-import { getInstanceReservation, readRegistry } from './registry.js';
+import { getInstanceReservation, readRegistry, withMachineLock } from './registry.js';
 import { exists } from './release-layout.js';
 import type { NextAction } from './result.js';
 import { readOperatorFile, writePrivateTextFile } from './secrets.js';
@@ -363,40 +363,42 @@ async function pruneUnreferencedLinkVersions(
   dependencies: CatalogConnectorDependencies,
 ): Promise<CatalogPolicy> {
   if (policy.link?.enabled !== true) return policy;
-  const referenced = await referencedLinkVersions(paths, pinnedVersion);
-  if (!referenced) return policy;
+  return withMachineLock(paths, async () => {
+    const referenced = await referencedLinkVersions(paths, pinnedVersion);
+    if (!referenced) return policy;
 
-  const keptVersions: Record<string, { readonly installationDir: string }> = {};
-  const dirsToRemove = new Set<string>();
-  for (const [version, info] of Object.entries(policy.link.versions)) {
-    if (referenced.has(version)) {
-      keptVersions[version] = info;
-    } else {
-      dirsToRemove.add(info.installationDir);
-    }
-  }
-
-  const root = connectorRoot(paths, 'link');
-  try {
-    for (const entry of await readdir(root)) {
-      if (EXACT_LINK_VERSION.test(entry) && !referenced.has(entry)) {
-        dirsToRemove.add(path.join(root, entry));
+    const keptVersions: Record<string, { readonly installationDir: string }> = {};
+    const dirsToRemove = new Set<string>();
+    for (const [version, info] of Object.entries(policy.link?.versions ?? {})) {
+      if (referenced.has(version)) {
+        keptVersions[version] = info;
+      } else {
+        dirsToRemove.add(info.installationDir);
       }
     }
-    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable connector root skips GC conservatively
-  } catch (error) {
-    if (!isErrno(error, 'ENOENT')) return policy;
-  }
 
-  const nextPolicy: CatalogPolicy = {
-    ...policy,
-    link: { enabled: true, versions: keptVersions },
-  };
-  await writePolicyIfChanged(paths, policy, nextPolicy, dependencies);
-  for (const dir of dirsToRemove) {
-    await removeOwned(dir);
-  }
-  return nextPolicy;
+    const root = connectorRoot(paths, 'link');
+    try {
+      for (const entry of await readdir(root)) {
+        if (EXACT_LINK_VERSION.test(entry) && !referenced.has(entry)) {
+          dirsToRemove.add(path.join(root, entry));
+        }
+      }
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable connector root skips GC conservatively
+    } catch (error) {
+      if (!isErrno(error, 'ENOENT')) return policy;
+    }
+
+    const nextPolicy: CatalogPolicy = {
+      ...policy,
+      link: { enabled: true, versions: keptVersions },
+    };
+    await writePolicyIfChanged(paths, policy, nextPolicy, dependencies);
+    for (const dir of dirsToRemove) {
+      await removeOwned(dir);
+    }
+    return nextPolicy;
+  });
 }
 
 /** Every assistant reads the policy through its `.env` locator; one that is busy gets it from its next operation. */

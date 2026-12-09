@@ -688,7 +688,7 @@ async function nextCheckoutStep(
   const lines = await readPageLines(page);
   const refusal = pressRefusal(lines);
   const next = await readMerchantPurchase(page);
-  if (next.status === 'free') await next.element.dispose();
+  if (next.status === 'free' || next.status === 'payment_entry_ready') await next.element.dispose();
   const same = next.status !== 'ready' || next.facts.control.label === pressed;
   if (next.status !== 'ready' || same || refusal) {
     if (next.status === 'ready') await next.element.dispose();
@@ -805,6 +805,7 @@ export async function executeAuthorizedPurchase(
     await context.assertActive();
     const read = await readMerchantPurchase(page, undefined, approved);
     if (read.status !== 'ready') {
+      if (read.status === 'free' || read.status === 'payment_entry_ready') await read.element.dispose();
       await store.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
       return unreadyCommit(read);
     }
@@ -1110,7 +1111,16 @@ export async function executeBrowserPurchase(
         if (consented.status === 'payment_entry_ready') {
           const store = new PurchaseAuthorityStore(context.store.db);
           const live = await store.liveForJob(context.job.id);
-          if (live) return executeAuthorizedPurchase(context, live.id);
+          if (live) {
+            if (live.payment_intent_id) return executeAuthorizedPurchase(context, live.id);
+            await store.db.transaction(async () => {
+              await store.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', live.id);
+              await store.db.run(
+                "UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ? AND state = 'live'",
+                live.id,
+              );
+            });
+          }
           const bounds = purchaseBounds(payload, await loadPrincipalClock());
           return startPaymentIntent(context, consented.facts, bounds, consented.surface, paymentIntentHooks());
         }

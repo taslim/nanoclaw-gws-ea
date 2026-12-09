@@ -637,6 +637,18 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     });
     expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
 
+    // Deliver a late `approved` response for the cancelled request and verify the poller enqueues nothing.
+    writeControl({
+      spendRequest: {
+        id: 'sr_authnet_cancel',
+        status: 'approved',
+      },
+    });
+    const lateEnqueue = vi.fn(async () => undefined);
+    await pollExternalPaymentIntentsOnce(makeFakeQueue(), lateEnqueue);
+    expect(lateEnqueue).not.toHaveBeenCalled();
+    expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
+
     // Second attempt: principal approves -> fills <select> month/year + PAN/CVC and completes.
     writeControl({
       spendRequest: {

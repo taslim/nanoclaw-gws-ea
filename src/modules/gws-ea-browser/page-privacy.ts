@@ -104,11 +104,29 @@ export async function registerPagePaymentSecrets(
     ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
   ];
   const state = stateFor(page);
-  for (const value of values) registerPageSecret(page, value);
-  const loaders = await documentLoaders(page);
-  for (const loader of loaders) state.secretDocumentLoaders.add(loader);
-  if (loaders.size > 0) {
-    for (const value of values) state.unboundSecretDocuments.delete(value);
+  const newlyActive: string[] = [];
+  const newlyUnbound: string[] = [];
+  for (const value of values) {
+    registerPageRedaction(page, value);
+    if (!state.activeSecrets.has(value)) {
+      state.activeSecrets.add(value);
+      newlyActive.push(value);
+    }
+    if (!state.unboundSecretDocuments.has(value)) {
+      state.unboundSecretDocuments.add(value);
+      newlyUnbound.push(value);
+    }
+  }
+  try {
+    const loaders = await documentLoaders(page);
+    for (const loader of loaders) state.secretDocumentLoaders.add(loader);
+    if (loaders.size > 0) {
+      for (const value of values) state.unboundSecretDocuments.delete(value);
+    }
+  } catch (error) {
+    for (const value of newlyActive) state.activeSecrets.delete(value);
+    for (const value of newlyUnbound) state.unboundSecretDocuments.delete(value);
+    throw error;
   }
   return values;
 }
@@ -247,17 +265,23 @@ const SECRET_URL_PARAM_SOURCE =
 const SECRET_URL_PARAM_NAME = new RegExp(`^${SECRET_URL_PARAM_SOURCE}$`, 'iu');
 const SECRET_URL_PATTERN = new RegExp(`https?:\\/\\/[^\\s"<>]*(?:[?&#]${SECRET_URL_PARAM_SOURCE}=)[^\\s"<>]*`, 'giu');
 
-function redactText(text: string, secrets: readonly string[]): string {
+function compilePanRedactionPatterns(secrets: readonly string[]): readonly RegExp[] {
+  const digitsList = extractPanDigits(secrets);
+  return digitsList.map(
+    (digits) => new RegExp(`(?<!\\d)${digits.split('').join('[\\s.\\-_/\\u2010-\\u2015\\u00a0]*')}(?!\\d)`, 'gu'),
+  );
+}
+
+function redactText(text: string, secrets: readonly string[], panPatterns: readonly RegExp[] = []): string {
   let result = text;
   for (const value of secrets) result = result.split(value).join('[redacted]');
+  for (const pattern of panPatterns) result = result.replace(pattern, '[redacted]');
   return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
 }
 
 export function redactPageText(page: Page, text: string): string {
-  return redactText(
-    text,
-    [...stateFor(page).secrets].sort((a, b) => b.length - a.length),
-  );
+  const secrets = [...stateFor(page).secrets].sort((a, b) => b.length - a.length);
+  return redactText(text, secrets, compilePanRedactionPatterns(secrets));
 }
 
 /**
@@ -292,8 +316,9 @@ export function pageHostnameIsPrivate(page: Page, hostname: string): boolean {
 /** Redacts host-read structured values before serialization, keeping object keys and JSON syntax intact. */
 export function redactPageData(page: Page, value: unknown): unknown {
   const secrets = [...stateFor(page).secrets].sort((a, b) => b.length - a.length);
+  const panPatterns = compilePanRedactionPatterns(secrets);
   const visit = (item: unknown): unknown => {
-    if (typeof item === 'string') return redactText(item, secrets);
+    if (typeof item === 'string') return redactText(item, secrets, panPatterns);
     if (Array.isArray(item)) return item.map((child: unknown) => visit(child));
     if (typeof item === 'object' && item !== null) {
       const fields = item as Record<string, unknown>;

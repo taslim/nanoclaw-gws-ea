@@ -118,8 +118,9 @@ async function purchaseState(
         facts_json: string;
         expires_at: string | null;
       }>(
-        "SELECT site,provider_id,state,facts_json,expires_at FROM gws_ea_browser_payment_intents WHERE job_id = ? AND approval_mode = 'external' AND state IN ('awaiting_approval','requires_action') ORDER BY created_at DESC LIMIT 1",
+        "SELECT site,provider_id,state,facts_json,expires_at FROM gws_ea_browser_payment_intents WHERE job_id = ? AND approval_mode = 'external' AND state IN ('awaiting_approval','requires_action') AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
         jobId,
+        new Date().toISOString(),
       )
     : undefined;
   const attempts = hasCards ? await new PurchaseAuthorityStore(store.db).unconfirmedOf(jobId) : [];

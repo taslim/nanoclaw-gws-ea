@@ -67,8 +67,11 @@ function escapeRegExp(value: string): string {
 
 function compileStructuredCvcPattern(cvcValue: string | undefined): RegExp | undefined {
   if (!cvcValue || !/^\d{3,4}$/u.test(cvcValue)) return undefined;
+  const escaped = escapeRegExp(cvcValue);
+  const cvcKey =
+    '[\\w.\\[\\]-]*(?:cvc|cvv2?|cid|csc|security[_-]?code|card[_-]?code|verification[_-]?code)(?:\\]|\\[\\d*\\])*';
   return new RegExp(
-    `(?:^|[&?;,\\s{"'])(?:[\\w.\\[\\]-]*(?:cvc|cvv2?|cid|csc|security[_-]?code|card[_-]?code|verification[_-]?code))["']?\\s*[:=]\\s*["']?${escapeRegExp(cvcValue)}(?=$|[&;,\\s}"'])`,
+    `(?:(?:^|[&?;,\\s{"'])(?:${cvcKey})["']?\\s*[:=]\\s*["']?${escaped}(?=$|[&;,\\s}"'])|content-disposition:[^\\r\\n]*\\bname=["']?${cvcKey}["']?[^\\r\\n]*\\r?\\n(?:[^\\r\\n]+\\r?\\n)*\\r?\\n\\s*${escaped}(?=$|\\r?\\n|--))`,
     'iu',
   );
 }

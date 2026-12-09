@@ -134,6 +134,10 @@ export async function recordPurchaseOutcome(
     }
     case 'already_resolved': {
       const recorded = recordedAs(result.attempt);
+      const authority = await store.get(result.attempt.authority_id);
+      if (authority?.payment_intent_id) {
+        await reconcilePaymentIntentOutcome(authority.payment_intent_id, recorded.outcome, browser.db, queue());
+      }
       if (placed && recorded.outcome === 'not_placed') {
         const raised = await lateConfirmation(job, result.attempt, source, session, requestIdOf(content), queue());
         const { what, total } = attemptSummary(result.attempt);

@@ -54,6 +54,10 @@ JAVA_BIN="$(resolve_java)" || {
 }
 
 JAR="${TLA2TOOLS_JAR:-$HOME/.cache/tla/tla2tools-${TLA2TOOLS_VERSION}.jar}"
+case "$JAR" in
+  /*) ;;
+  *) JAR="$PWD/$JAR" ;;
+esac
 if [ ! -s "$JAR" ]; then
   mkdir -p "$(dirname "$JAR")"
   echo "Downloading pinned tla2tools.jar (${TLA2TOOLS_VERSION})..." >&2

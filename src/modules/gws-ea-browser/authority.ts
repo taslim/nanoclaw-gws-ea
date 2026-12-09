@@ -30,7 +30,7 @@ import {
   type PurchaseFacts,
 } from './fingerprint.js';
 import { browserAvailability } from './availability.js';
-import { IN_FLIGHT_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
+import { IN_FLIGHT_PAYMENT_INTENT_STATES_SQL, PaymentIntentStore } from './payment-intent-store.js';
 
 import { browserOperationId, type BrowserExecutionContext, type BrowserOperationContext } from './actions.js';
 import type { FreePressScope } from './free-press.js';
@@ -624,6 +624,13 @@ export class PurchaseAuthorityStore {
           authority.id,
         );
         await this.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
+        if (authority.payment_intent_id && (await this.db.hasTable('gws_ea_browser_payment_intents'))) {
+          await new PaymentIntentStore(this.db).reconcileUnconfirmedInTx(
+            authority.payment_intent_id,
+            resolution.placed ? 'placed' : 'not_placed',
+            at,
+          );
+        }
         await this.settleRequestedCancellation(authority.job_id, at);
       }
       // The watch whose one booking this attempt claimed, by a watch's own authority or a card or guarantee booking
@@ -700,6 +707,9 @@ export class PurchaseAuthorityStore {
           authority.id,
         );
         await this.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
+        if (authority.payment_intent_id && (await this.db.hasTable('gws_ea_browser_payment_intents'))) {
+          await new PaymentIntentStore(this.db).markUnconfirmedInTx(authority.payment_intent_id, at);
+        }
         await this.settleRequestedCancellation(authority.job_id, at);
       }
       // A watch whose booking it claimed waits on its outcome too.

@@ -976,6 +976,29 @@ describe('payment-entry checkouts with connected payment provider', () => {
       fields: [field({ name: 'cardnumber', autocomplete: 'cc-number', card: true }), email('morgan@example.test')],
     });
     expect(decideGenericCheckout(zeroHold, context, NOW, { paymentProvider: linkProvider }).status).toBe('card_needed');
+
+    // Conflicting due-now figures must be rejected rather than coerced to dueNowMinor: 0.
+    const conflictingDue = read({
+      lines: ['Your cart', 'Stoneware mug × 1', 'Total $42.00', 'Due today $10.00', 'Due now $20.00'],
+      fields: [field({ name: 'cardnumber', autocomplete: 'cc-number', card: true }), email('morgan@example.test')],
+    });
+    const conflictingRes = decideGenericCheckout(conflictingDue, context, NOW, { paymentProvider: linkProvider });
+    expect(conflictingRes.status).toBe('facts_incomplete');
+
+    // A trial and its linked conversion subscription on separate lines resolve as one billing schedule.
+    const splitTrial = read({
+      lines: ['Pro Plan × 1', '30-day free trial', 'Then $20.00 per month'],
+      fields: [field({ name: 'cardnumber', autocomplete: 'cc-number', card: true }), email('morgan@example.test')],
+    });
+    const splitTrialRes = decideGenericCheckout(splitTrial, context, NOW, { paymentProvider: linkProvider });
+    expect(splitTrialRes.status).toBe('payment_entry_ready');
+    if (splitTrialRes.status === 'payment_entry_ready') {
+      expect(resolvePaymentAuthorizationTerms(splitTrialRes.facts)).toEqual({
+        amountMinor: 2000,
+        currency: 'USD',
+        recurring: { interval: 'month', intervalCount: 1 },
+      });
+    }
   });
 
   it('permits expected Link saved-card swap under postSteeringExchange while still catching price or item drift', () => {

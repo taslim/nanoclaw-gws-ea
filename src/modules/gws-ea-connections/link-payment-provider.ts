@@ -380,7 +380,21 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     }
     try {
       const launch = await resolveHostCliLaunch(entry, policy);
-      if (!(await fileExists(launch.authFile))) {
+      let authPresent = false;
+      try {
+        authPresent = await fileExists(launch.authFile);
+      } catch (fsError) {
+        const code = (fsError as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+          return {
+            available: false,
+            reason: 'needs_reconnecting',
+            message: 'Link sign-in credentials are not accessible.',
+          };
+        }
+        throw fsError;
+      }
+      if (!authPresent) {
         return { available: false, reason: 'needs_reconnecting', message: 'Link sign-in credentials are missing.' };
       }
       return { available: true, launch };
@@ -496,19 +510,14 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       if (!action.ok) {
         return {
           ok: false,
-          reason:
-            action.reason === 'auth_refused'
-              ? 'auth_refused'
-              : action.message === 'Link request timed out.' || action.message === 'Link output exceeded limit.'
-                ? 'error'
-                : 'rejected',
+          reason: action.reason === 'auth_refused' ? 'auth_refused' : 'error',
           message: action.message,
         };
       }
       const parsed = action.parsed;
       const createdId = parsed && typeof parsed.id === 'string' ? parsed.id.trim() : '';
       if (!parsed || !createdId) {
-        return { ok: false, reason: 'rejected', message: 'Link returned an invalid spend request response.' };
+        return { ok: false, reason: 'error', message: 'Link returned an invalid spend request response.' };
       }
 
       const createStatusRaw = typeof parsed.status === 'string' ? parsed.status.toLowerCase() : '';
@@ -626,7 +635,7 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     async findOrphanAuthorization(intentId: string): Promise<PaymentOrphanLookupResult> {
       const launch = await requireEnabledLaunch();
       if (!launch) return { status: 'inconclusive', reason: 'unavailable' };
-      const out = await runLinkJsonCommand(launch, ['spend-request', 'list'], commandTimeoutMs);
+      const out = await runLinkJsonCommand(launch, ['spend-request', 'list', '--include-history'], commandTimeoutMs);
       if (out.timedOut) return { status: 'inconclusive', reason: 'timeout' };
       if (out.overflowed) return { status: 'inconclusive', reason: 'overflow' };
       const parsed = parseJsonBody(out.stdout);

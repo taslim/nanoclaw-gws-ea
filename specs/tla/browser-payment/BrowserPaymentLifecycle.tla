@@ -45,7 +45,7 @@ IntentStates == {
 
 ApprovalModes == {"none", "external", "host_card"}
 AuthStates == {"none", "live", "committing", "committed", "unknown", "revoked"}
-AttemptStates == {"none", "open", "committed", "not_committed"}
+AttemptStates == {"none", "open", "committed", "not_committed", "reconciled_not_placed"}
 CancelStates == {"live", "cancel_requested", "cancelled"}
 ExtStates == {"none", "pending", "requires_action", "approved", "declined", "expired", "cancelled"}
 WorkerPcs == {
@@ -496,7 +496,7 @@ ReconcilePlaced ==
 ReconcileNotPlaced ==
     /\ ~hostCrashed
     /\ intentState = "unconfirmed"
-    /\ attemptRes' = "not_committed"
+    /\ attemptRes' = "reconciled_not_placed"
     /\ authState' = "revoked"
     /\ siteBlocked' = FALSE
     /\ intentState' = IF FixRevokingOutbox /\ extState \notin {"none", "cancelled", "declined", "expired"}
@@ -734,5 +734,5 @@ NeverHostCardCommitted == ~(intentState = "committed" /\ approvalMode = "host_ca
 NeverAborted == intentState /= "aborted"
 NeverUnconfirmed == intentState /= "unconfirmed"
 NeverRequiresAction == intentState /= "requires_action"
-NeverReconciledNotPlacedRevoked == ~(intentState = "revoking" /\ attemptRes = "not_committed" /\ pressCount = 1)
+NeverReconciledNotPlacedRevoked == ~(intentState = "revoking" /\ attemptRes = "reconciled_not_placed" /\ pressCount = 1)
 ====

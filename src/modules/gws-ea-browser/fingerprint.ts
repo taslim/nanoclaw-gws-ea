@@ -282,8 +282,28 @@ export function resolvePaymentAuthorizationTerms(facts: PurchaseFacts): Resolved
   if (currencyExponent(facts.currency) === undefined) return undefined;
   const recurringTerms = facts.commitments.filter((term) => term.kind === 'subscription' || term.kind === 'trial');
   if (recurringTerms.length > 0) {
-    if (recurringTerms.length !== 1) return undefined;
-    const term = recurringTerms[0];
+    let term: FinancialCommitment | undefined;
+    if (recurringTerms.length === 1) {
+      term = recurringTerms[0];
+    } else if (recurringTerms.length === 2) {
+      const trial = recurringTerms.find((candidate) => candidate.kind === 'trial');
+      const subscription = recurringTerms.find((candidate) => candidate.kind === 'subscription');
+      if (trial && subscription) {
+        const trialFreq = parseRecurringFrequency(trial.frequency);
+        const subFreq = parseRecurringFrequency(subscription.frequency);
+        const sameAmount =
+          trial.amountMinor !== undefined &&
+          subscription.amountMinor !== undefined &&
+          trial.amountMinor === subscription.amountMinor;
+        const sameFreq =
+          trialFreq !== undefined &&
+          subFreq !== undefined &&
+          trialFreq.interval === subFreq.interval &&
+          trialFreq.intervalCount === subFreq.intervalCount;
+        if (sameAmount && sameFreq) term = subscription;
+      }
+    }
+    if (!term) return undefined;
     if (term.amountMinor === undefined || !Number.isSafeInteger(term.amountMinor) || term.amountMinor <= 0) {
       return undefined;
     }

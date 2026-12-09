@@ -354,6 +354,30 @@ describe('link-payment-provider', () => {
       reason: 'error',
       externalRequestId: 'sr_weird_status',
     });
+
+    // Ambiguous create CLI error preserves reason: 'error' so orphan recovery still checks Link.
+    writeControl({
+      spendRequest: {
+        createError: 'Connection reset after sending request',
+      },
+    });
+    const ambiguousCreate = await provider.createAuthorization({
+      intentId: 'intent-ambiguous',
+      idempotencyKey: 'idem-ambiguous',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(ambiguousCreate).toEqual({
+      ok: false,
+      reason: 'error',
+      message: 'Connection reset after sending request',
+    });
   });
 
   it('polls authorization, finds orphan by metadata, and issues card (cleaning tmp) and LPT credentials', async () => {
@@ -402,6 +426,7 @@ describe('link-payment-provider', () => {
       status: 'found',
       externalRequestId: 'sr_found',
     });
+    expect(readRecords().at(-1)?.args).toContain('--include-history');
     expect(await provider.findOrphanAuthorization?.('intent-absent')).toEqual({ status: 'not_found' });
 
     // Card issue reads via private output file and deletes temp dir in finally.

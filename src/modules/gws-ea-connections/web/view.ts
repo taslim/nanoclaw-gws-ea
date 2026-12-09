@@ -79,6 +79,7 @@ export interface ConnectionsPageState {
   /** When each pending request expires, in the principal's own time, by its view id. */
   readonly heldExpiries?: ReadonlyMap<string, string>;
   readonly deviceSignIn?: DeviceSignInView;
+  readonly browserPaymentActive?: boolean;
 }
 
 const ACRONYMS: Readonly<Record<string, string>> = {
@@ -729,11 +730,16 @@ function dateText(iso: string): string {
   });
 }
 
-function appSide(app: ConnectionApp, entry: CatalogEntry | undefined, assistant: string): string {
+function appSide(
+  app: ConnectionApp,
+  entry: CatalogEntry | undefined,
+  assistant: string,
+  browserPaymentActive?: boolean,
+): string {
   const facts: KeyValue[] = [
     { label: 'Status', value: app.status === 'connected' ? 'Connected' : 'Needs reconnecting' },
     { label: 'Added', value: dateText(app.createdAt) },
-    ...(entry?.id === 'link' && app.status === 'connected'
+    ...(entry?.id === 'link' && app.status === 'connected' && browserPaymentActive === true
       ? [{ label: 'Browser checkouts', value: 'Active — you approve each payment in Link' }]
       : []),
     ...(isCustom(app, entry) ? [{ label: 'Address', value: app.host, mono: true }] : []),
@@ -764,7 +770,7 @@ function connectedPage(
       ? toolGroups(app, entry, tools)
       : `<div class="tools-empty" data-tools-empty>${escapeHtml(`${app.name} lists no actions.`)}</div>`;
   const main = `<section class="app-main" aria-labelledby="tools-heading"><h2 class="section-title" id="tools-heading">${escapeHtml(`What ${assistant} can do`)}</h2><div class="tools-body" data-tools-body>${body}</div></section>`;
-  return `<div class="app-view" data-tools-app="${escapeHtml(app.id)}" data-tools-status="${app.status}" data-tools-polling="${checking ? 'true' : 'false'}" data-tools-list-hash="${escapeHtml(pin?.listHash ?? '')}">${appHeader(subject, assistant, false)}${reconnect}${reviewCard(app, pin, toolLabelsHash(tools), showReview, assistant)}<div class="app-columns">${main}${appSide(app, entry, assistant)}</div>${renameDialog(app)}</div>`;
+  return `<div class="app-view" data-tools-app="${escapeHtml(app.id)}" data-tools-status="${app.status}" data-tools-polling="${checking ? 'true' : 'false'}" data-tools-list-hash="${escapeHtml(pin?.listHash ?? '')}">${appHeader(subject, assistant, false)}${reconnect}${reviewCard(app, pin, toolLabelsHash(tools), showReview, assistant)}<div class="app-columns">${main}${appSide(app, entry, assistant, state.browserPaymentActive)}</div>${renameDialog(app)}</div>`;
 }
 
 function connectPage(subject: AppPageSubject, state: ConnectionsPageState, assistant: string): string {

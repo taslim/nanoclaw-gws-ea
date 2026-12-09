@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { openWebFixture, type OpenWebFixture } from './open-web-native-fixture.js';
-import { formatPanVariants, registerPagePaymentSecrets } from './page-privacy.js';
+import { registerPagePaymentSecrets } from './page-privacy.js';
 import type { IssuedCardCredential } from './payment-provider.js';
 import {
   fillNativePaymentGroup,
@@ -391,11 +391,22 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       ]);
       expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('not_inserted');
 
+      // Rebind the reloaded frame, register the PAN, and verify a real fill before navigating to confirmation.
+      const rebound = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(rebound?.kind).toBe('card_form');
+      if (!rebound || rebound.kind !== 'card_form') return;
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      expect(await fillNativePaymentGroup(page, rebound, TEST_CARD)).toBe('filled');
+
       // Now navigate to confirmation page -> settle must treat old frame as cleared and NOT close confirmation tab.
-      const registered = formatPanVariants(TEST_CARD.pan);
       await page.goto('https://shop.example/thanks', { waitUntil: 'networkidle' });
       const closeJob = vi.fn(async () => undefined);
-      await settleFilledPaymentSecrets(page, surface, registered, closeJob);
+      expect(await settleFilledPaymentSecrets(page, rebound, registered, closeJob, { cvcValue: TEST_CARD.cvc })).toBe(
+        true,
+      );
       expect(closeJob).not.toHaveBeenCalled();
     } finally {
       await page.close();

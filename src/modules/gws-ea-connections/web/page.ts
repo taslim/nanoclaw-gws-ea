@@ -14,6 +14,7 @@ import {
   sendJson,
   sendPage,
 } from '../../gws-ea-web/kit/index.js';
+import { getBrowserPaymentProvider } from '../../gws-ea-browser/payment-provider.js';
 import { catalogEntry, catalogEntryFor } from '../catalog.js';
 import { deviceSignInView, type DeviceSignInView } from '../device-sign-in.js';
 import { getPendingHeldCallApproval, resolveHeldCallFromWeb, resolvePrincipalZoneAt } from '../held-calls.js';
@@ -837,6 +838,7 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
       let { view } = result;
       let status = result.status;
       let deviceSignIn: DeviceSignInView | undefined;
+      let browserPaymentActive: boolean | undefined;
       if (view.kind === 'app' || view.kind === 'rename') {
         const subject = view.kind === 'app' ? appPageSubject(listing, view.id) : listedApp(listing, view.id);
         if (!listing.listed) status = route.kind === 'view' ? 503 : status;
@@ -845,6 +847,12 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
         if (subject && view.kind === 'app') {
           view = { kind: 'app', id: subject.app ? subject.app.id : subject.entry.id };
           if (subject.app?.transport === 'host_cli') deviceSignIn = deviceSignInView(subject.app.id);
+          if (subject.entry?.id === 'link' && subject.app?.status === 'connected') {
+            const availability = await getBrowserPaymentProvider('link')
+              ?.isAvailable()
+              .catch(() => ({ available: false as const }));
+            browserPaymentActive = availability?.available === true;
+          }
         }
       }
       const outcome = route.kind === 'view' && !listing.listed && !result.outcome ? STORE_UNAVAILABLE : result.outcome;
@@ -871,6 +879,7 @@ export function createConnectionsPageHandler(options: ConnectionsPageOptions): R
                   ...(result.retryServer === undefined ? {} : { retryServer: result.retryServer }),
                   ...(expiries === undefined ? {} : { heldExpiries: expiries }),
                   ...(deviceSignIn === undefined ? {} : { deviceSignIn }),
+                  ...(browserPaymentActive === undefined ? {} : { browserPaymentActive }),
                 },
                 shell,
                 nonce,

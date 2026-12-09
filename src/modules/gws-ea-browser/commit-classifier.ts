@@ -127,6 +127,8 @@ export type PurchaseAuthorityPress = {
   | {
       readonly commitAlreadyStarted: true;
       readonly commitStarted?: never;
+      /** Runs immediately before the press when the commit marker was already persisted prior to filling. */
+      verifyBeforePress?(): Promise<void>;
     }
 );
 
@@ -185,6 +187,7 @@ export async function activateControl(
     const approved = await approvedPress(page, element, dispatch.flow, authority.checkout);
     if (!approved) throw new BrowserActivationError('purchase_control');
     if (authority.commitStarted) await authority.commitStarted();
+    else if (authority.verifyBeforePress) await authority.verifyBeforePress();
     // A press after an approved one is ordinary: no free dialog's admission carries past it.
     closeFreeDialog(page);
     await withApprovedPress(page, approved, operation);
@@ -491,8 +494,9 @@ async function decideNavigation(
     classification !== 'blocked_address' &&
     classification !== 'account_security' &&
     classification !== 'speaks_as_principal' &&
-    target.origin === approved.origin &&
-    approved.matches(target)
+    (approved.matchesDocument
+      ? approved.matchesDocument(target)
+      : target.origin === approved.origin && approved.matches(target))
   ) {
     // During its approved press the flow's own purchase route is ordinary; a route it does not know is refused.
     const known = approved.classify(target);
