@@ -597,4 +597,55 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       await page.close();
     }
   }, 30_000);
+
+  it('ignores pre-existing visible Link text in light and shadow roots until post-injection status changes', async () => {
+    fixture.serve(
+      'https://checkout.stripe.com/c/pay/cs_baseline_test',
+      `<!doctype html><html><body>
+        <div id="light-banner">Paid with Link</div>
+        <div id="shadow-host"></div>
+        <div class="AiAgentPaymentSteering" data-stripe-merchant-account="acct_1Baseline99">
+          <input type="text" name="link_pay_token" />
+        </div>
+        <button id="pay" type="button">Pay $15.00</button>
+        <script>
+          const host = document.getElementById('shadow-host');
+          const sr = host.attachShadow({ mode: 'open' });
+          sr.innerHTML = '<div id="sr-status">Paid with Link</div>';
+        </script>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://checkout.stripe.com/c/pay/cs_baseline_test', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'stripe.com',
+        allowSteeringToken: true,
+      });
+      expect(surface?.kind).toBe('steering_token');
+      if (!surface || surface.kind !== 'steering_token') return;
+
+      // Without any post-injection change, pre-existing visible "Paid with Link" in light & shadow DOM must time out.
+      const timedOut = await injectSteeringToken(page, surface, 'lpt_live_baseline_1', undefined, { timeoutMs: 400 });
+      expect(timedOut).toEqual({ status: 'exchange_timeout' });
+
+      // Once an input listener updates visible confirmation text inside the shadow root post-injection, it succeeds.
+      await page.evaluate(`(() => {
+        const input = document.querySelector('input[name="link_pay_token"]');
+        const sr = document.getElementById('shadow-host').shadowRoot;
+        input.addEventListener('input', () => {
+          if (input.value) {
+            sr.getElementById('sr-status').textContent = 'Paying with Link •••• 4242';
+          }
+        });
+      })()`);
+      const exchanged = await injectSteeringToken(page, surface, 'lpt_live_baseline_2', undefined, {
+        timeoutMs: 2_000,
+      });
+      expect(exchanged).toEqual({ status: 'exchanged' });
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
 });

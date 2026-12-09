@@ -894,14 +894,7 @@ const VALIDATE_AND_INJECT_STEERING_FN = `function(expectedAccount, token) {
   return true;
 }`;
 
-const CHECK_STEERING_EXCHANGED_FN = `function() {
-  ${COLLECT_ROOTS_SNIPPET}
-  const boundRoot = typeof this.getRootNode === 'function' ? this.getRootNode() : null;
-  if (boundRoot && !roots.includes(boundRoot)) roots.push(boundRoot);
-  if (this.isConnected) {
-    const block = this.closest('.AiAgentPaymentSteering');
-    if (block && block.getAttribute('data-exchanged') === 'true') return true;
-  }
+const STEERING_VISIBLE_TEXT_SNIPPET = `
   const isElVisible = (el) => {
     if (!el || !(el instanceof Element)) return false;
     let cur = el;
@@ -920,24 +913,48 @@ const CHECK_STEERING_EXCHANGED_FN = `function() {
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  const visibleStatusMatches = (rootList) => {
+    const visibleChunks = [];
+    for (const root of rootList) {
+      const start = root === document ? document.body : root;
+      if (!start) continue;
+      const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const txt = (node.nodeValue || '').trim();
+        if (!txt) continue;
+        if (isElVisible(node.parentElement)) visibleChunks.push(txt);
+      }
+    }
+    const text = visibleChunks.join('\\n').toLowerCase();
+    const matches = text.match(/(?:••••|ending\\s+in|paid\\s+with\\s+link|paying\\s+with\\s+link|link\\s+•)[^\\n]{0,40}/gi) || [];
+    return matches.map((m) => m.replace(/\\s+/g, ' ').trim()).join('|');
+  };
+`;
+
+const READ_STEERING_BASELINE_FN = `function() {
+  ${COLLECT_ROOTS_SNIPPET}
+  const boundRoot = typeof this.getRootNode === 'function' ? this.getRootNode() : null;
+  if (boundRoot && !roots.includes(boundRoot)) roots.push(boundRoot);
+  ${STEERING_VISIBLE_TEXT_SNIPPET}
+  return visibleStatusMatches(roots);
+}`;
+
+const CHECK_STEERING_EXCHANGED_FN = `function(baselineMatches) {
+  ${COLLECT_ROOTS_SNIPPET}
+  const boundRoot = typeof this.getRootNode === 'function' ? this.getRootNode() : null;
+  if (boundRoot && !roots.includes(boundRoot)) roots.push(boundRoot);
+  if (this.isConnected) {
+    const block = this.closest('.AiAgentPaymentSteering');
+    if (block && block.getAttribute('data-exchanged') === 'true') return true;
+  }
+  ${STEERING_VISIBLE_TEXT_SNIPPET}
   const hasVisibleCardNumber = roots.some((root) =>
     Array.from(root.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => isElVisible(el))
   );
   if (hasVisibleCardNumber) return false;
-  const visibleChunks = [];
-  for (const root of roots) {
-    const start = root === document ? document.body : root;
-    if (!start) continue;
-    const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      const txt = (node.nodeValue || '').trim();
-      if (!txt) continue;
-      if (isElVisible(node.parentElement)) visibleChunks.push(txt);
-    }
-  }
-  const text = visibleChunks.join(' ').toLowerCase();
-  return /(?:••••|ending\\s+in|paid\\s+with\\s+link|paying\\s+with\\s+link|link\\s+•)/i.test(text);
+  const currentMatches = visibleStatusMatches(roots);
+  return currentMatches.length > 0 && currentMatches !== String(baselineMatches || '');
 }`;
 
 const CLEAR_STEERING_INPUT_FN = `function() {
@@ -985,6 +1002,15 @@ export async function injectSteeringToken(
     resolvedObjectId = resolved.object.objectId;
     if (!resolvedObjectId) return { status: 'not_inserted' };
 
+    const baselineRes = await bounded(
+      target.session.send('Runtime.callFunctionOn', {
+        objectId: resolvedObjectId,
+        functionDeclaration: READ_STEERING_BASELINE_FN,
+        returnByValue: true,
+      }),
+    );
+    const baselineMatches = typeof baselineRes.result.value === 'string' ? baselineRes.result.value : '';
+
     const injected = await bounded(
       target.session.send('Runtime.callFunctionOn', {
         objectId: resolvedObjectId,
@@ -1006,6 +1032,7 @@ export async function injectSteeringToken(
           target.session.send('Runtime.callFunctionOn', {
             objectId: resolvedObjectId,
             functionDeclaration: CHECK_STEERING_EXCHANGED_FN,
+            arguments: [{ value: baselineMatches }],
             returnByValue: true,
           }),
         );

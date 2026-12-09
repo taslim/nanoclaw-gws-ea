@@ -1073,15 +1073,16 @@ export async function executeProviderPaymentCommit(
           const injectRes = await injectSteeringToken(page, activeSurface, credential.token, context.assertActive);
           if (injectRes.status === 'exchanged') {
             exchanged = true;
-            break;
           }
         } finally {
           settled = await clearActiveSecrets();
         }
         if (!settled) {
           cleanupFailed = true;
+          exchanged = false;
           break;
         }
+        if (exchanged) break;
       }
 
       if (!exchanged) {
