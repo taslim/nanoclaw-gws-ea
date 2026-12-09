@@ -280,7 +280,20 @@ export async function detachPurchaseCards(jobId: string, reason: PurchaseCard['s
     if (!found && card.approval_json) detached.push(JSON.parse(card.approval_json) as PendingApproval);
     await db.run('UPDATE gws_ea_browser_purchase_cards SET status = ? WHERE id = ?', reason, card.id);
   }
-  await db.run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE job_id = ? AND state = 'live'", jobId);
+  if (await db.hasTable('gws_ea_browser_payment_intents')) {
+    await db.run(
+      `UPDATE gws_ea_browser_authorities
+       SET state = 'revoked'
+       WHERE job_id = ? AND state = 'live'
+         AND NOT EXISTS (
+           SELECT 1 FROM gws_ea_browser_payment_intents
+           WHERE authority_id = gws_ea_browser_authorities.id AND state = 'issuing'
+         )`,
+      jobId,
+    );
+  } else {
+    await db.run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE job_id = ? AND state = 'live'", jobId);
+  }
   await db.run(
     "DELETE FROM gws_ea_browser_pending_commits WHERE authority_id IN (SELECT id FROM gws_ea_browser_authorities WHERE job_id = ? AND state = 'revoked')",
     jobId,

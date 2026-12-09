@@ -21,9 +21,12 @@ import {
   SiteLeaseStore,
   type TakeoverSettlementLock,
 } from './leases.js';
+import { detachApproval } from '../approvals/lifecycle.js';
 import { PurchaseAuthorityStore } from './authority.js';
 import { detachPurchaseCards, finishPurchaseCardWithdrawals } from './cards.js';
 import { formatMoney, hasPurchaseDueNow, hasPurchaseTotal, type PurchaseFacts } from './fingerprint.js';
+import { PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
+import { revokeIntentInProvider } from './payment-orchestrator.js';
 import { loadPrincipalClock } from './watch-policy.js';
 import {
   cancelJobTakeoversInTransaction,
@@ -185,6 +188,19 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
       )
     : undefined;
   const activeTakeover = await getActiveTakeoverForJob(store.db, job.id);
+  const hasPaymentIntents = await store.db.hasTable('gws_ea_browser_payment_intents');
+  const paymentWaiting = hasPaymentIntents
+    ? await store.db.get(
+        "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('awaiting_approval','requires_action') LIMIT 1",
+        job.id,
+      )
+    : undefined;
+  const paymentActive = hasPaymentIntents
+    ? await store.db.get(
+        "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('creating','approved_ready','issuing','committing') LIMIT 1",
+        job.id,
+      )
+    : undefined;
   let openTakeover: BrowserJobTakeover | undefined;
   if (activeTakeover?.expires_at) {
     const clock = await loadPrincipalClock();
@@ -210,9 +226,9 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
     job,
     state: job.cancelled
       ? 'cancelled'
-      : card || watchCard || activeTakeover
+      : card || watchCard || activeTakeover || paymentWaiting
         ? 'awaiting_principal'
-        : running || leases.length > 0
+        : running || leases.length > 0 || paymentActive
           ? 'working'
           : watch
             ? 'watching'
@@ -232,20 +248,27 @@ export interface BrowserJobCancellation {
   readonly job: BrowserJob;
   readonly waitingJobs: readonly string[];
   readonly withdrawnCards?: readonly PendingApproval[];
+  readonly revokingPaymentIntents?: readonly PaymentIntentRow[];
   readonly settledTakeover?: Extract<SettleTakeoverResult, { readonly transitioned: true }>;
   readonly settlementLock?: TakeoverSettlementLock;
   readonly deferredLeaseRelease?: 'all' | 'takeover';
 }
 
-/** A purchase commit or watch booking in progress, which finishes and reports before cancellation completes. */
+/** A purchase commit, payment flight, or watch booking in progress, which finishes and reports before cancellation completes. */
 async function committing(db: DbDriver, jobId: string): Promise<boolean> {
   const purchase =
     (await db.hasTable('gws_ea_browser_authorities')) &&
     (await db.get("SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state = 'committing' LIMIT 1", jobId));
+  const payment =
+    (await db.hasTable('gws_ea_browser_payment_intents')) &&
+    (await db.get(
+      "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('creating','issuing','committing') LIMIT 1",
+      jobId,
+    ));
   const booking =
     (await db.hasTable('gws_ea_browser_watches')) &&
     (await db.get("SELECT 1 FROM gws_ea_browser_watches WHERE job_id = ? AND status = 'booking' LIMIT 1", jobId));
-  return Boolean(purchase) || Boolean(booking);
+  return Boolean(purchase) || Boolean(payment) || Boolean(booking);
 }
 
 /**
@@ -270,8 +293,31 @@ export async function cancelBrowserJobInTransaction(
   if (!job) throw invalidArgs('No delegated browser job exists for that thread.');
   if (job.cancelled) return { status: 'already_cancelled', thread, job, waitingJobs: [] };
   const purchases = await store.db.hasTable('gws_ea_browser_authorities');
-  const inProgress = await committing(store.db, job.id);
+  const revokingPaymentIntents: PaymentIntentRow[] = [];
   const withdrawnCards = purchases ? await detachPurchaseCards(job.id, 'withdrawn') : [];
+  if (await store.db.hasTable('gws_ea_browser_payment_intents')) {
+    const cancelledIntents = await new PaymentIntentStore(store.db).cancelActiveIntentsForJobInTx(
+      job.id,
+      'job_cancelled',
+    );
+    for (const intent of cancelledIntents.intents) {
+      if (intent.state === 'revoking') revokingPaymentIntents.push(intent);
+      if ((intent.state === 'revoking' || intent.state === 'aborted') && intent.status_card_approval_id) {
+        const detached = await detachApproval(intent.status_card_approval_id);
+        if (detached) {
+          withdrawnCards.push(detached);
+        } else if (intent.status_card_json) {
+          try {
+            withdrawnCards.push(JSON.parse(intent.status_card_json) as PendingApproval);
+            // eslint-disable-next-line no-catch-all/no-catch-all -- malformed snapshot should not block job cancellation
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+  const inProgress = await committing(store.db, job.id);
   if (await store.db.hasTable('gws_ea_browser_watches'))
     withdrawnCards.push(...(await detachBrowserWatchCards(job.id, 'cancelled')));
   const takeovers = await cancelJobTakeoversInTransaction(store.db, job.id, {
@@ -297,6 +343,7 @@ export async function cancelBrowserJobInTransaction(
       job,
       waitingJobs: [],
       withdrawnCards,
+      ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
       ...(settledTakeover ? { settledTakeover, settlementLock, deferredLeaseRelease: 'takeover' as const } : {}),
     };
   }
@@ -316,6 +363,7 @@ export async function cancelBrowserJobInTransaction(
       job,
       waitingJobs: [],
       withdrawnCards,
+      ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
       settledTakeover,
       settlementLock,
       deferredLeaseRelease: 'all',
@@ -328,6 +376,7 @@ export async function cancelBrowserJobInTransaction(
     job,
     waitingJobs: leaseWaitingJobs,
     withdrawnCards,
+    ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
   };
 }
 
@@ -347,6 +396,12 @@ export async function finishBrowserJobCancellation(
   running?: string,
 ): Promise<void> {
   const cleanup = await Promise.allSettled([
+    (async () => {
+      if (!result.revokingPaymentIntents?.length) return;
+      for (const intent of result.revokingPaymentIntents) {
+        await revokeIntentInProvider(getDb(), intent, { queue });
+      }
+    })(),
     (async () => {
       if (!result.withdrawnCards) return;
       await finishPurchaseCardWithdrawals(result.withdrawnCards, 'Withdrawn: this browser errand was cancelled.');
@@ -624,13 +679,20 @@ export async function sweepBrowserJobSessions(
       const pending = await store.pending(job.id);
       const lease = await store.db.get('SELECT 1 FROM gws_ea_browser_site_leases WHERE job_id = ? LIMIT 1', job.id);
       const purchase =
-        (await store.db.hasTable('gws_ea_browser_authorities')) &&
-        ((await store.db.get(
-          "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
-          job.id,
-        )) ||
+        ((await store.db.hasTable('gws_ea_browser_authorities')) &&
+          ((await store.db.get(
+            "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
+            job.id,
+          )) ||
+            (await store.db.get(
+              "SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1",
+              job.id,
+            )))) ||
+        ((await store.db.hasTable('gws_ea_browser_payment_intents')) &&
           (await store.db.get(
-            "SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1",
+            `SELECT 1 FROM gws_ea_browser_payment_intents
+             WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing','revoking')
+             LIMIT 1`,
             job.id,
           )));
       const watch =

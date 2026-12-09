@@ -90,6 +90,14 @@ import { BrowserRefError, disposeBrowserRefs, observePage, pinBrowserRefs, readB
 import { browserAvailability } from './availability.js';
 
 import { writeBrowserNotice } from './notices.js';
+import { PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
+import {
+  executeProviderPaymentCommit,
+  revokeIntentInProvider,
+  startPaymentIntent,
+  type StartPaymentIntentHooks,
+} from './payment-orchestrator.js';
+import type { BoundPaymentSurface } from './payment-submit.js';
 import { notifyPendingUnconfirmed } from './purchase-outcome.js';
 import { type BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
@@ -180,14 +188,20 @@ async function readWithConsent(
   page: Page,
   element: ElementHandle,
   initial: PurchaseFacts,
-): Promise<{ status: 'ready'; facts: PurchaseFacts } | Exclude<MerchantCheckoutRead, { status: 'ready' }>> {
+): Promise<
+  | { status: 'ready'; facts: PurchaseFacts }
+  | { status: 'payment_entry_ready'; facts: PurchaseFacts; surface: BoundPaymentSurface }
+  | Exclude<MerchantCheckoutRead, { status: 'ready' | 'payment_entry_ready' }>
+> {
   const consent = await checkoutConsent(context, page, element);
   if (consent.status !== 'ready') return { status: 'checkout_lapsed' };
   if (!initial.generic && !consent.changed) return { status: 'ready', facts: withConsent(initial, consent) };
   const after = await readMerchantPurchase(page, element);
   if ('element' in after && after.element !== element) await after.element.dispose();
-  if (after.status !== 'ready') return after;
-  return { status: 'ready', facts: withConsent(after.facts, consent) };
+  if (after.status === 'ready') return { status: 'ready', facts: withConsent(after.facts, consent) };
+  if (after.status === 'payment_entry_ready')
+    return { status: 'payment_entry_ready', facts: withConsent(after.facts, consent), surface: after.surface };
+  return after;
 }
 
 /** A real calendar date, or a date and time with an explicit UTC offset normalized to UTC. */
@@ -322,8 +336,13 @@ async function requestPurchaseCard(
   bounds: PurchaseBounds,
   change?: string,
   material = change !== undefined,
+  paymentIntentId?: string,
 ): Promise<Record<string, unknown>> {
   const db = context.store.db;
+  const abortLinkedIntent = async (reason: string): Promise<void> => {
+    if (!paymentIntentId) return;
+    await new PaymentIntentStore(db).abortToRevokingOrAborted(paymentIntentId, ['awaiting_approval'], reason);
+  };
   const authorities = new PurchaseAuthorityStore(db);
   const exceptions = await authorities.unresolved(facts.site);
   const id = stableId('card', context.request.id);
@@ -342,20 +361,29 @@ async function requestPurchaseCard(
       card_id: prior.id,
       repeat_safe: false,
     };
-  if (change && material && (await changedCards(db, context.job.id, facts.site)) >= MAX_CHANGED_CARDS)
+  if (change && material && (await changedCards(db, context.job.id, facts.site)) >= MAX_CHANGED_CARDS) {
+    await abortLinkedIntent('change_cap_reached');
     return checkoutChanging(change);
-  const payload = { cardId: id, jobId: context.job.id };
+  }
+  const payload = { cardId: id, jobId: context.job.id, ...(paymentIntentId ? { paymentIntentId } : {}) };
   const decision = await guard(browserPurchaseGuard, {
     actor: { kind: 'agent', agentGroupId: context.session.agent_group_id, sessionId: context.session.id },
     payload,
   });
-  if (decision.effect === 'deny') throw forbidden(decision.reason);
-  if (decision.effect !== 'hold') throw forbidden(purchaseMessage('notHeld'));
+  if (decision.effect === 'deny') {
+    await abortLinkedIntent('denied');
+    throw forbidden(decision.reason);
+  }
+  if (decision.effect !== 'hold') {
+    await abortLinkedIntent('not_held');
+    throw forbidden(purchaseMessage('notHeld'));
+  }
   // The card's picture, taken before anything durable changes; complete cards can still post without one,
   // while screenshot-reviewed generic cards require a safe capture and fail closed to facts_incomplete without it.
   // When a replacement card fails capture, retire the stale prior authority/pending commit and release its lease.
   const picture = await checkoutPicture(context, facts);
   if (facts.generic?.review && !picture) {
+    await abortLinkedIntent('review_capture_failed');
     if (change !== undefined) {
       const retired = await db.transaction(async () => ({
         cards: await detachPurchaseCards(context.job.id, 'superseded'),
@@ -442,6 +470,7 @@ async function requestPurchaseCard(
       id,
     );
   } else {
+    await abortLinkedIntent('card_delivery_failed');
     await db.run("UPDATE gws_ea_browser_purchase_cards SET status = 'withdrawn' WHERE id = ? AND status = 'open'", id);
     await context.wakeWaiters(
       await new SiteLeaseStore(db).release(context.job.id, facts.site),
@@ -465,9 +494,10 @@ registerApprovalHandler(
       (card.approval_id !== null && card.approval_id !== approval.approval_id)
     )
       return;
+    const paymentIntentId = typeof payload.paymentIntentId === 'string' ? payload.paymentIntentId : undefined;
     const decision = await guard(browserPurchaseGuard, {
       actor: { kind: 'agent', agentGroupId: session.agent_group_id, sessionId: session.id },
-      payload: cardPayload(card),
+      payload: { ...cardPayload(card), ...(paymentIntentId ? { paymentIntentId } : {}) },
       grant: approval,
     });
     if (decision.effect !== 'allow') return;
@@ -493,12 +523,17 @@ registerApprovalHandler(
       const authority = new PurchaseAuthorityStore();
       const id = stableId('authority', card.id);
       if (current.status !== 'open' && !(current.status === 'approved' && (await authority.get(id)))) return;
+      if (paymentIntentId) {
+        const promoted = await new PaymentIntentStore().promoteApproved(paymentIntentId, { authorityId: id });
+        if (!promoted) return;
+      }
       const facts = JSON.parse(card.facts_json) as PurchaseFacts;
       const durableAuthority = await authority.create({
         id,
         jobId: card.job_id,
         approvalId: approval.approval_id,
         cardId: card.id,
+        ...(paymentIntentId ? { paymentIntentId } : {}),
         kind: 'checkout',
         facts,
         bounds: JSON.parse(card.bounds_json) as PurchaseBounds,
@@ -537,9 +572,12 @@ registerApprovalHandler(
 
 async function settlePurchaseCardOutcome({ approval, outcome, reason }: ApprovalResolvedEvent): Promise<void> {
   if (approval.action !== PURCHASE_APPROVAL || outcome === 'approve') return;
-  const payload = JSON.parse(approval.payload) as { cardId?: string };
+  const payload = JSON.parse(approval.payload) as { cardId?: string; paymentIntentId?: string };
   if (!payload.cardId) return;
   const status = outcome === 'reject' ? 'rejected' : outcome;
+  if (payload.paymentIntentId && (await getDb().hasTable('gws_ea_browser_payment_intents'))) {
+    await new PaymentIntentStore().abortToRevokingOrAborted(payload.paymentIntentId, ['awaiting_approval'], status);
+  }
   await getDb().run(
     "UPDATE gws_ea_browser_purchase_cards SET status = ? WHERE id = ? AND status = 'open'",
     status,
@@ -661,10 +699,13 @@ function pressRefusalWording(lines: readonly string[]): string | undefined {
 }
 
 /** What a commit's non-ready read answers: the checkout to rebuild, or what keeps it from a card. */
-function unreadyCommit(read: Exclude<MerchantCheckoutRead, { status: 'ready' }>): Record<string, unknown> {
+function unreadyCommit(
+  read: Exclude<MerchantCheckoutRead, { status: 'ready' | 'payment_entry_ready' }> | { status: 'payment_entry_ready' },
+): Record<string, unknown> {
   switch (read.status) {
     case 'free':
     case 'checkout_lapsed':
+    case 'payment_entry_ready':
       return { status: 'checkout_lapsed', repeat_safe: true };
     case 'facts_incomplete':
       return { status: read.status, missing: [...read.missing], repeat_safe: false };
@@ -698,6 +739,15 @@ function pressListening(
   };
 }
 
+function paymentIntentHooks(): StartPaymentIntentHooks {
+  return {
+    requestHostCardApproval: (ctx, facts, bounds, paymentIntentId, changeText) =>
+      requestPurchaseCard(ctx, facts, bounds, changeText, changeText !== undefined, paymentIntentId),
+    executeAuthorizedPurchase: (ctx, authorityId) => executeAuthorizedPurchase(ctx, authorityId),
+    enqueueCommit: enqueuePurchaseCommit,
+  };
+}
+
 /** The optional claim joins the same DB-only commit transaction. */
 export async function executeAuthorizedPurchase(
   context: BrowserExecutionContext,
@@ -709,6 +759,29 @@ export async function executeAuthorizedPurchase(
   if (!authority || authority.job_id !== context.job.id || authority.state !== 'live')
     return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
   const page = await context.page();
+  if (authority.payment_intent_id) {
+    const intent = await new PaymentIntentStore(context.store.db).get(authority.payment_intent_id);
+    if (!intent) return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
+    const providerAnswer = await withBrowserJobNavigation(context, page, () =>
+      executeProviderPaymentCommit(context, page, authority, intent, {
+        readWithConsent,
+        verifyPlaced,
+        readConfirmationBaseline: (p, f) =>
+          f.generic
+            ? readConfirmationBaseline(p, (url) => isGenericConfirmationOrigin(url, f.site, f.generic?.platform))
+            : Promise.resolve(undefined),
+        checkDeclined: async (p) => {
+          const lines = await readPageLines(p);
+          const refusal = pressRefusal(lines);
+          return refusal === 'declined' ? { declined: true, wording: pressRefusalWording(lines) } : { declined: false };
+        },
+        startReplacement: (ctx, nextFacts, nextBounds, nextSurface, changeText) =>
+          startPaymentIntent(ctx, nextFacts, nextBounds, nextSurface, paymentIntentHooks(), { changeText }),
+      }),
+    );
+    if (providerAnswer.status === 'checkout_changing') await stopChangingCheckout(context);
+    return providerAnswer;
+  }
   const approved = JSON.parse(authority.facts_json) as PurchaseFacts;
   const bounds = JSON.parse(authority.bounds_json) as PurchaseBounds;
   const answer = await withBrowserJobNavigation(context, page, async () => {
@@ -984,6 +1057,7 @@ export async function executeBrowserPurchase(
         const read = await readMerchantPurchase(page, ref?.element);
         switch (read.status) {
           case 'ready':
+          case 'payment_entry_ready':
             break;
           case 'free': {
             const checkout = await freeCheckoutOf(page, read, read.element);
@@ -1015,6 +1089,13 @@ export async function executeBrowserPurchase(
           if (!lease.acquired) return { status: 'site_purchase_blocked', reason: 'site_busy', repeat_safe: true };
         }
         const consented = await readWithConsent(context, page, read.element, read.facts);
+        if (consented.status === 'payment_entry_ready') {
+          const store = new PurchaseAuthorityStore(context.store.db);
+          const live = await store.liveForJob(context.job.id);
+          if (live) return executeAuthorizedPurchase(context, live.id);
+          const bounds = purchaseBounds(payload, await loadPrincipalClock());
+          return startPaymentIntent(context, consented.facts, bounds, consented.surface, paymentIntentHooks());
+        }
         if (consented.status !== 'ready') {
           switch (consented.status) {
             case 'card_needed':
@@ -1031,6 +1112,9 @@ export async function executeBrowserPurchase(
               throw new Error(purchaseInvariantMessage(unknown));
             }
           }
+        }
+        if (read.status === 'payment_entry_ready') {
+          return { status: 'checkout_lapsed', repeat_safe: true };
         }
         const facts = consented.facts;
         const store = new PurchaseAuthorityStore(context.store.db);
@@ -1163,7 +1247,7 @@ export function registerBrowserPurchaseDelivery(queue: () => BrowserQueue): void
   getPurchaseQueue = queue;
   registerBrowserActionDelivery('purchase', queue);
 }
-async function enqueuePurchaseCommit(queue: BrowserQueue, id: string): Promise<void> {
+export async function enqueuePurchaseCommit(queue: BrowserQueue, id: string): Promise<void> {
   const pending = await queue.store.db.get<{ generation: number; queued_request_id: string | null }>(
     'SELECT generation,queued_request_id FROM gws_ea_browser_pending_commits WHERE authority_id = ?',
     id,
@@ -1236,6 +1320,7 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
     "SELECT * FROM gws_ea_browser_authorities WHERE state = 'live' AND expires_at <= ?",
     at,
   )) {
+    let movedIntent: PaymentIntentRow | undefined;
     const changed = await store.db.transaction(async () => {
       const revoked = await store.db.run(
         "UPDATE gws_ea_browser_authorities SET state = 'revoked',outcome_json = ?,notified_at = NULL WHERE id = ? AND state = 'live' AND expires_at <= ?",
@@ -1250,9 +1335,19 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
           "UPDATE gws_ea_browser_purchase_cards SET status = 'expired' WHERE id = ? AND status = 'approved'",
           authority.card_id,
         );
+      if (authority.payment_intent_id && (await store.db.hasTable('gws_ea_browser_payment_intents'))) {
+        movedIntent = await new PaymentIntentStore(store.db).abortToRevokingOrAborted(
+          authority.payment_intent_id,
+          ['approved_ready'],
+          'expired',
+        );
+      }
       return true;
     });
     if (changed) {
+      if (movedIntent?.state === 'revoking') {
+        await revokeIntentInProvider(store.db, movedIntent, { queue });
+      }
       await notifyPurchaseOutcome(authority.id, store);
       const facts = JSON.parse(authority.facts_json) as PurchaseFacts;
       await queue.wakeWaiters(await queue.leases.release(authority.job_id, facts.site), `expiry-${authority.id}`);
@@ -1274,6 +1369,9 @@ export async function recordUnknownBrowserPurchaseRequest(requestId: string): Pr
     requestId,
   )) {
     await store.unconfirm(authority.attempt_id);
+    if (authority.payment_intent_id && (await store.db.hasTable('gws_ea_browser_payment_intents'))) {
+      await new PaymentIntentStore(store.db).markUnconfirmed(authority.payment_intent_id);
+    }
     await notifyPurchaseOutcome(authority.id, store);
   }
 }

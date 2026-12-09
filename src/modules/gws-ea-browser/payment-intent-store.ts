@@ -249,16 +249,22 @@ export class PaymentIntentStore {
       const active = await this.activeForJob(input.jobId);
       if (active) return { ok: false, reason: 'active_intent_exists', activeIntentId: active.id };
 
-      const counts = await this.db.get<{ total: number; changed: number }>(
-        `SELECT COUNT(*) AS total,
-                SUM(CASE WHEN change_text IS NOT NULL THEN 1 ELSE 0 END) AS changed
+      const counts = await this.db.get<{ total: number }>(
+        `SELECT COUNT(*) AS total
          FROM ${TABLE}
          WHERE job_id = ? AND request_id = ?`,
         input.jobId,
         input.requestId,
       );
+      const changedRow = await this.db.get<{ changed: number }>(
+        `SELECT COUNT(*) AS changed
+         FROM ${TABLE}
+         WHERE job_id = ? AND site = ? AND change_text IS NOT NULL`,
+        input.jobId,
+        input.site,
+      );
       const attemptSeq = (counts?.total ?? 0) + 1;
-      const changedCount = counts?.changed ?? 0;
+      const changedCount = changedRow?.changed ?? 0;
       if (
         input.changeText !== undefined &&
         options.maxChangedReplacements !== undefined &&
@@ -338,12 +344,22 @@ export class PaymentIntentStore {
       } else if (cancelActive) {
         nextState = 'revoking';
         abortReason = abortReason ?? 'cancelled_during_create';
-      } else if (input.status === 'pending') {
-        nextState = 'awaiting_approval';
-      } else if (input.status === 'requires_action') {
-        nextState = 'requires_action';
       } else {
-        nextState = 'approved_ready';
+        switch (input.status) {
+          case 'pending':
+            nextState = 'awaiting_approval';
+            break;
+          case 'requires_action':
+            nextState = 'requires_action';
+            break;
+          case 'approved':
+            nextState = 'approved_ready';
+            break;
+          default: {
+            const unknown: never = input.status;
+            throw new Error(`Unexpected authorization status ${String(unknown)}`);
+          }
+        }
       }
 
       await this.db.run(

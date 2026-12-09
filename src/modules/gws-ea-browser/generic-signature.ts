@@ -35,11 +35,14 @@ import {
   formatMoney,
   genericAccountKey,
   hasPurchaseTotal,
+  resolvePaymentAuthorizationTerms,
   type FinancialCommitment,
   type FreeCommitFacts,
   type GenericBookingFacts,
   type PurchaseFacts,
 } from './fingerprint.js';
+import { resolveActivePaymentProvider } from './payment-provider.js';
+import { inspectPaymentSurface } from './payment-submit.js';
 import type {
   CardNeeded,
   CheckoutRegions,
@@ -168,11 +171,22 @@ interface Line {
   readonly money: readonly ConfirmationCharge[];
 }
 
+export interface GenericPaymentProviderOption {
+  readonly id: string;
+  readonly displayName: string;
+  readonly allowSteeringToken: boolean;
+}
+
+export interface GenericDecisionOptions {
+  readonly paymentProvider?: GenericPaymentProviderOption;
+}
+
 export type GenericDecision =
   | { status: 'free'; facts: FreeCommitFacts }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: string[] }
-  | { status: 'ready'; facts: PurchaseFacts; regions: CheckoutRegions };
+  | { status: 'ready'; facts: PurchaseFacts; regions: CheckoutRegions }
+  | { status: 'payment_entry_ready'; facts: PurchaseFacts; regions: CheckoutRegions; needed: CardNeeded };
 
 export interface GenericReadContext {
   /** The merchant: the registrable domain of the top-level page the job entered checkout from. */
@@ -613,6 +627,7 @@ export function decideGenericCheckout(
   read: CheckoutRead,
   context: GenericReadContext,
   now = Date.now(),
+  options?: GenericDecisionOptions,
 ): GenericDecision {
   const lines: Line[] = read.region.lines
     .filter((line) => !volatileText(line.text))
@@ -727,16 +742,87 @@ export function decideGenericCheckout(
       : undefined;
   const resolvedPayment = payment.payment ?? (noCardArrangement ? bounded(noCardArrangement) : undefined);
 
-  if (!resolvedPayment && !payment.ambiguous && cardDemanded)
-    return {
-      status: 'card_needed',
-      needed: {
-        site: context.merchant,
-        ...(account ? { account } : {}),
-        ...(items.length ? { items } : {}),
-        ...(totalText ? { total: totalText } : {}),
+  const neededPayload: CardNeeded = {
+    site: context.merchant,
+    ...(account ? { account } : {}),
+    ...(items.length ? { items } : {}),
+    ...(totalText ? { total: totalText } : {}),
+  };
+
+  if (!resolvedPayment && !payment.ambiguous && cardDemanded) {
+    const provider = options?.paymentProvider;
+    if (!provider) return { status: 'card_needed', needed: neededPayload };
+
+    const paymentMissing: string[] = [...missing];
+    if (!items.length) paymentMissing.unshift('the items');
+    const recurringTerm = terms.find((term) => term.kind === 'subscription' || term.kind === 'trial');
+    const effectiveCurrency = validTotal?.currency ?? (currencies.length === 1 ? currencies[0] : undefined);
+    if (
+      !validTotal &&
+      !(recurringTerm && recurringTerm.amountMinor && recurringTerm.amountMinor > 0 && effectiveCurrency)
+    ) {
+      paymentMissing.push('the total');
+    }
+    const cleanMissing = distinct(paymentMissing);
+    // $0 unpriced card-on-file holds ("Nothing due today") are a hard technical limit on spend-request amount > 0.
+    if (nothingNow && !validTotal && !recurringTerm) {
+      return { status: 'card_needed', needed: neededPayload };
+    }
+    if (cleanMissing.length > 0 && !validTotal && !recurringTerm) {
+      return { status: 'facts_incomplete', missing: cleanMissing };
+    }
+    const offset = {
+      x: context.controlBox.x - read.region.controlBox.x,
+      y: context.controlBox.y - read.region.controlBox.y,
+    };
+    const totalBoxes = validTotal
+      ? (totals.find((candidate) => candidate.money === validTotal)?.boxes ?? termBoxes.slice(0, 1))
+      : termBoxes.slice(0, 1);
+    const totalRegion = totalBoxes.length ? union(totalBoxes) : undefined;
+    const candidateFacts: PurchaseFacts = {
+      flowId: GENERIC_FLOW_ID,
+      site: context.merchant,
+      origin,
+      control: { label, locator: context.locator },
+      account: account ?? (guest ? 'guest checkout' : 'the signed-in account'),
+      items: [],
+      currency: effectiveCurrency ?? '',
+      totalMinor: validTotal?.amountMinor ?? 0,
+      dueNowMinor: validTotal ? (dueNow ?? 0) : 0,
+      cardEnding: null,
+      address: null,
+      commitments: terms,
+      generic: {
+        ...(platform ? { platform } : {}),
+        guest,
+        ...(contactEmail ? { contactEmail } : {}),
+        items,
+        payment: `Payment via ${provider.displayName}`,
+        paymentEntry: { kind: 'card_form', providerId: provider.id },
+        ...(note ? { note } : {}),
+        ...(booking ? { booking } : {}),
       },
     };
+    const authTerms = resolvePaymentAuthorizationTerms(candidateFacts);
+    if (!authTerms) {
+      if (!items.length || (!validTotal && !nothingNow && !recurringTerm)) {
+        return { status: 'facts_incomplete', missing: cleanMissing.length ? cleanMissing : ['the total'] };
+      }
+      return { status: 'card_needed', needed: neededPayload };
+    }
+    if (cleanMissing.length > 0) {
+      return { status: 'facts_incomplete', missing: cleanMissing };
+    }
+    return {
+      status: 'payment_entry_ready',
+      facts: candidateFacts,
+      needed: neededPayload,
+      regions: {
+        control: context.controlBox,
+        ...(totalRegion ? { total: { ...totalRegion, x: totalRegion.x + offset.x, y: totalRegion.y + offset.y } } : {}),
+      },
+    };
+  }
 
   if (!items.length) missing.unshift('the items');
   if (!validTotal) missing.push('the total');
@@ -946,7 +1032,27 @@ async function readGenericPurchase(
       if (!(error instanceof Error)) throw error;
       return { status: 'facts_incomplete', missing: ["the checkout's place-order button"] };
     }
-    const decision = decideGenericCheckout(read, { merchant, locator, controlBox });
+    const providerResolution = await resolveActivePaymentProvider();
+    const activeProvider = providerResolution.status === 'available' ? providerResolution.provider : undefined;
+    const allowSteeringToken = Boolean(
+      activeProvider &&
+      activeProvider.supportedInstruments.includes('steering_token') &&
+      activeProvider.steeringProtocols.includes('link_pay_token'),
+    );
+    const decision = decideGenericCheckout(
+      read,
+      { merchant, locator, controlBox },
+      Date.now(),
+      activeProvider
+        ? {
+            paymentProvider: {
+              id: activeProvider.id,
+              displayName: activeProvider.displayName,
+              allowSteeringToken,
+            },
+          }
+        : undefined,
+    );
     switch (decision.status) {
       case 'free':
         kept = true;
@@ -954,6 +1060,34 @@ async function readGenericPurchase(
       case 'ready':
         kept = true;
         return { status: 'ready', facts: decision.facts, element, regions: decision.regions };
+      case 'payment_entry_ready': {
+        const surface = await inspectPaymentSurface(page, element, {
+          checkoutSite: merchant,
+          allowSteeringToken,
+        });
+        if (!surface) return { status: 'card_needed', needed: decision.needed };
+        const updatedFacts: PurchaseFacts = {
+          ...decision.facts,
+          generic: decision.facts.generic
+            ? {
+                ...decision.facts.generic,
+                paymentEntry: {
+                  kind: surface.kind,
+                  providerId: activeProvider!.id,
+                  ...(surface.kind === 'steering_token' ? { merchantAccountId: surface.merchantAccountId } : {}),
+                },
+              }
+            : undefined,
+        };
+        kept = true;
+        return {
+          status: 'payment_entry_ready',
+          facts: updatedFacts,
+          element,
+          regions: decision.regions,
+          surface,
+        };
+      }
       case 'card_needed':
         return { status: 'card_needed', needed: decision.needed };
       case 'facts_incomplete':

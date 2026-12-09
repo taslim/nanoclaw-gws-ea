@@ -60,15 +60,27 @@ export class BrowserStore {
   }
 
   async hasCheckoutPageHold(jobId: string): Promise<boolean> {
-    return Boolean(
+    if (
       await this.db.get<{ present: number }>(
         `SELECT 1 AS present FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open'
        UNION ALL SELECT 1 AS present FROM gws_ea_browser_authorities
        WHERE job_id = ? AND kind = 'checkout' AND state IN ('live','committing') LIMIT 1`,
         jobId,
         jobId,
-      ),
-    );
+      )
+    )
+      return true;
+    if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
+      return Boolean(
+        await this.db.get<{ present: number }>(
+          `SELECT 1 AS present FROM gws_ea_browser_payment_intents
+           WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing')
+           LIMIT 1`,
+          jobId,
+        ),
+      );
+    }
+    return false;
   }
 
   /** Keeps a job's page alive during an active takeover and its post-handback or post-expiry wake grace. */

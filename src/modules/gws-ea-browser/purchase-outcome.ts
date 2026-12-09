@@ -24,6 +24,7 @@ import { finishBrowserJobCancellation } from './cancel.js';
 import { BrowserStore, type BrowserJob } from './db.js';
 import { recordIncidentWithStop } from './incidents.js';
 import { attemptSummary, notifyUnconfirmedPurchase, tellDelegator } from './notices.js';
+import { reconcilePaymentIntentOutcome } from './payment-orchestrator.js';
 import type { BrowserQueue } from './queue.js';
 
 /** Every delegator reads the attempt id in the host's unconfirmed notice. */
@@ -124,8 +125,13 @@ export async function recordPurchaseOutcome(
     },
   });
   switch (result.status) {
-    case 'resolved':
+    case 'resolved': {
+      const authority = await store.get(result.attempt.authority_id);
+      if (authority?.payment_intent_id) {
+        await reconcilePaymentIntentOutcome(authority.payment_intent_id, outcome, browser.db, queue());
+      }
       return { status: 'recorded', thread: job.thread_id, outcome, source };
+    }
     case 'already_resolved': {
       const recorded = recordedAs(result.attempt);
       if (placed && recorded.outcome === 'not_placed') {

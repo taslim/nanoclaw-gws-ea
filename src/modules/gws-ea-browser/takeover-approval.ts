@@ -402,6 +402,16 @@ async function hasOpenPurchaseHold(jobId: string): Promise<boolean> {
     ))
   )
     return true;
+  if (
+    (await db.hasTable('gws_ea_browser_payment_intents')) &&
+    (await db.get(
+      `SELECT 1 FROM gws_ea_browser_payment_intents
+       WHERE job_id = ? AND state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing')
+       LIMIT 1`,
+      jobId,
+    ))
+  )
+    return true;
   return false;
 }
 

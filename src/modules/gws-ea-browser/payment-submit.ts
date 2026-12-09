@@ -9,14 +9,14 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 
-import { httpsOrigin } from './authentication-signatures.js';
+import { forbidden } from '../../cli/delivery-action.js';
+import { browserDiagnosticsUnsafe, httpsOrigin } from './authentication-signatures.js';
 import {
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
   paymentDestinationSitesForCardFrames,
   paymentProcessorHost,
 } from './control-facts.js';
-import { assertBrowserSecretDiagnosticsSafe } from './fill.js';
 import { pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
 import {
   bounded,
@@ -31,6 +31,11 @@ const WORLD_NAME = 'gws-ea-native-payment';
 const MERCHANT_ACCOUNT_RE = /^acct_[A-Za-z0-9]+$/u;
 const DEFAULT_STEERING_TIMEOUT_MS = 8_000;
 const STEERING_POLL_MS = 150;
+
+function assertPaymentDiagnosticsSafe(): void {
+  if (browserDiagnosticsUnsafe())
+    throw forbidden('Browser diagnostics are enabled; disable PWDEBUG/DEBUG=pw:* before filling secrets.');
+}
 
 export type PaymentFieldRole =
   | 'card_number'
@@ -658,7 +663,7 @@ export async function fillNativePaymentGroup(
   credential: IssuedCardCredential,
   assertActive?: () => Promise<void>,
 ): Promise<PaymentFillResult> {
-  assertBrowserSecretDiagnosticsSafe();
+  assertPaymentDiagnosticsSafe();
   if (!httpsOrigin(page.url())) return 'not_inserted';
   await assertActive?.();
 
@@ -881,7 +886,7 @@ export async function injectSteeringToken(
   assertActive?: () => Promise<void>,
   options: { readonly timeoutMs?: number } = {},
 ): Promise<SteeringInjectResult> {
-  assertBrowserSecretDiagnosticsSafe();
+  assertPaymentDiagnosticsSafe();
   if (!httpsOrigin(page.url()) || !isStripePaymentFrameUrl(surface.frameUrl)) return { status: 'not_inserted' };
   await assertActive?.();
 
