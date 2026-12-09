@@ -14,8 +14,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPEC_DIR="$ROOT/specs/tla/browser-payment"
 SPEC="BrowserPaymentLifecycle.tla"
 
-TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-TLA2TOOLS_SHA256="df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469"
+TLA2TOOLS_VERSION="v1.8.0"
+TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
+TLA2TOOLS_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
 
 resolve_java() {
   if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
@@ -52,18 +53,28 @@ JAVA_BIN="$(resolve_java)" || {
   exit 3
 }
 
-JAR="${TLA2TOOLS_JAR:-$HOME/.cache/tla/tla2tools.jar}"
+JAR="${TLA2TOOLS_JAR:-$HOME/.cache/tla/tla2tools-${TLA2TOOLS_VERSION}.jar}"
 if [ ! -s "$JAR" ]; then
   mkdir -p "$(dirname "$JAR")"
-  echo "Downloading pinned tla2tools.jar..." >&2
-  curl -fsSL -m 120 -o "$JAR.tmp" "$TLA2TOOLS_URL"
-  mv "$JAR.tmp" "$JAR"
-fi
-
-ACTUAL_SHA="$(sha256_of "$JAR")"
-if [ "$ACTUAL_SHA" != "$TLA2TOOLS_SHA256" ]; then
-  echo "tla2tools.jar SHA-256 mismatch: expected $TLA2TOOLS_SHA256, got $ACTUAL_SHA" >&2
-  exit 4
+  echo "Downloading pinned tla2tools.jar (${TLA2TOOLS_VERSION})..." >&2
+  tmp_jar="$(mktemp "$(dirname "$JAR")/.tla2tools.XXXXXX")"
+  if ! curl -fsSL -m 120 -o "$tmp_jar" "$TLA2TOOLS_URL"; then
+    rm -f "$tmp_jar"
+    exit 4
+  fi
+  ACTUAL_SHA="$(sha256_of "$tmp_jar")"
+  if [ "$ACTUAL_SHA" != "$TLA2TOOLS_SHA256" ]; then
+    rm -f "$tmp_jar"
+    echo "tla2tools.jar SHA-256 mismatch: expected $TLA2TOOLS_SHA256, got $ACTUAL_SHA" >&2
+    exit 4
+  fi
+  mv "$tmp_jar" "$JAR"
+else
+  ACTUAL_SHA="$(sha256_of "$JAR")"
+  if [ "$ACTUAL_SHA" != "$TLA2TOOLS_SHA256" ]; then
+    echo "tla2tools.jar SHA-256 mismatch: expected $TLA2TOOLS_SHA256, got $ACTUAL_SHA" >&2
+    exit 4
+  fi
 fi
 
 run_tlc() {
