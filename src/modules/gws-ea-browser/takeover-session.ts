@@ -706,39 +706,31 @@ export class TakeoverSessionManager {
     const onRefused = (refusal: TakeoverScriptRefusal): void => {
       this.handleScriptRefused(session, refusal);
     };
-    if (
-      session.guardPolicy.mode === 'full_control' &&
-      session.stream.phase === 'streaming' &&
-      session.stream.viewerId === session.guardPolicy.viewerId &&
-      !this.isExpired(session)
-    ) {
+    if (session.guardPolicy.mode === 'full_control' && this.isViewerAuthActive(session, session.guardPolicy.viewerId)) {
       const fullControlViewerId = session.guardPolicy.viewerId;
       session.guard.setTakeoverScriptBlocking(true, {
         allowAll: true,
         isOverrideValid: () =>
-          session.stream.phase === 'streaming' &&
-          session.stream.viewerId === fullControlViewerId &&
-          !this.isExpired(session) &&
+          this.isViewerAuthActive(session, fullControlViewerId) &&
           session.guardPolicy.mode === 'full_control' &&
           session.guardPolicy.viewerId === fullControlViewerId,
         onRefused,
       });
       return;
     }
+    const activeViewerId = session.stream.phase === 'streaming' ? session.stream.viewerId : undefined;
     const allowedEndpoints =
-      session.guardPolicy.mode === 'guarded' && session.stream.phase === 'streaming' && !this.isExpired(session)
+      session.guardPolicy.mode === 'guarded' &&
+      activeViewerId !== undefined &&
+      this.isViewerAuthActive(session, activeViewerId)
         ? session.guardPolicy.allowedEndpoints
         : [];
-    const activeViewerId = session.stream.phase === 'streaming' ? session.stream.viewerId : undefined;
     session.guard.setTakeoverScriptBlocking(true, {
       allowedEndpoints,
       ...(allowedEndpoints.length > 0 && activeViewerId !== undefined
         ? {
             isOverrideValid: () =>
-              session.stream.phase === 'streaming' &&
-              session.stream.viewerId === activeViewerId &&
-              !this.isExpired(session) &&
-              session.guardPolicy.mode === 'guarded',
+              this.isViewerAuthActive(session, activeViewerId) && session.guardPolicy.mode === 'guarded',
           }
         : {}),
       onRefused,
@@ -862,31 +854,24 @@ export class TakeoverSessionManager {
       },
       allowPrincipalNavigation: () =>
         session.navEpoch === scopeEpoch &&
-        session.stream.phase === 'streaming' &&
-        session.stream.viewerId === viewerId &&
-        !this.isExpired(session) &&
+        this.isViewerAuthActive(session, viewerId) &&
         session.guardPolicy.mode === 'full_control' &&
         session.guardPolicy.viewerId === viewerId,
       isAllowedEndpoint: (url, method) => {
         if (
           session.navEpoch !== scopeEpoch ||
-          session.stream.phase !== 'streaming' ||
-          session.stream.viewerId !== viewerId ||
-          this.isExpired(session) ||
+          !this.isViewerAuthActive(session, viewerId) ||
           session.guardPolicy.mode !== 'guarded'
         ) {
           return false;
         }
         const upper = method.toUpperCase();
-        return scopeAllowedEndpoints.some(
-          (entry) => entry.method === upper && entry.origin === url.origin && entry.pathname === url.pathname,
-        );
+        const matches = (entry: TakeoverAllowedEndpoint): boolean =>
+          entry.method === upper && entry.origin === url.origin && entry.pathname === url.pathname;
+        // Require both pause-time snapshot membership (no retroactive admission) and live membership (revokes evicted/cleared endpoints).
+        return scopeAllowedEndpoints.some(matches) && session.guardPolicy.allowedEndpoints.some(matches);
       },
-      isAborted: () =>
-        session.navEpoch !== scopeEpoch ||
-        session.stream.phase !== 'streaming' ||
-        session.stream.viewerId !== viewerId ||
-        this.isExpired(session),
+      isAborted: () => session.navEpoch !== scopeEpoch || !this.isViewerAuthActive(session, viewerId),
       beforeNavigate: async (url, document) => {
         if (
           session.navEpoch !== scopeEpoch ||
@@ -1296,6 +1281,15 @@ export class TakeoverSessionManager {
     return now >= session.expiresAtMs;
   }
 
+  private isViewerAuthActive(session: LiveTakeoverSession, viewerId: number, now = Date.now()): boolean {
+    return (
+      !this.isExpired(session, now) &&
+      session.stream.phase === 'streaming' &&
+      session.stream.viewerId === viewerId &&
+      now < session.stream.identity.expiresAtMs
+    );
+  }
+
   private expireViewer(session: LiveTakeoverSession, viewerId: number): void {
     void this.onExpired(session.stopId);
     void this.pauseViewer(session, viewerId, { kind: 'close', code: 4410, reason: 'Takeover expired' });
@@ -1621,6 +1615,14 @@ export class TakeoverSessionManager {
   }
 
   private handleAllowBlocked(session: LiveTakeoverSession, viewer: StreamingViewer, blockId: string): void {
+    if (this.isExpired(session)) {
+      this.expireViewer(session, viewer.viewerId);
+      return;
+    }
+    if (!this.isViewerAuthActive(session, viewer.viewerId)) {
+      void this.pauseViewer(session, viewer.viewerId, { kind: 'close', code: 4401, reason: 'Session expired' });
+      return;
+    }
     if (session.guardPolicy.mode !== 'guarded') {
       sendJson(viewer.ws, { type: 'blocked_cleared', id: blockId });
       return;
@@ -1674,6 +1676,14 @@ export class TakeoverSessionManager {
 
   private handleSetGuardMode(session: LiveTakeoverSession, viewer: StreamingViewer, mode: TakeoverGuardMode): void {
     if (mode === 'full_control') {
+      if (this.isExpired(session)) {
+        this.expireViewer(session, viewer.viewerId);
+        return;
+      }
+      if (!this.isViewerAuthActive(session, viewer.viewerId)) {
+        void this.pauseViewer(session, viewer.viewerId, { kind: 'close', code: 4401, reason: 'Session expired' });
+        return;
+      }
       if (session.guardPolicy.mode === 'full_control' && session.guardPolicy.viewerId === viewer.viewerId) {
         this.sendState(session, viewer, viewer.lastCanGoBack);
         return;

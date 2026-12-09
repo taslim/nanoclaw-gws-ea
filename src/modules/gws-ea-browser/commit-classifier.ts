@@ -506,15 +506,20 @@ async function decideNavigation(
       classification = 'ordinary';
     }
   }
+  let principalOverrideSource:
+    | { readonly kind: 'full_control'; readonly original: ActionClass }
+    | { readonly kind: 'endpoint'; readonly original: ActionClass; readonly url: URL; readonly method: string }
+    | undefined;
   if (
     classification === 'purchase_control' ||
     classification === 'account_security' ||
     classification === 'speaks_as_principal'
   ) {
-    const principalOverride =
-      scopes.some((policy) => policy.allowPrincipalNavigation?.() === true) ||
-      (target !== undefined && scopes.some((policy) => policy.isAllowedEndpoint?.(target, method) === true));
-    if (principalOverride) {
+    if (scopes.some((policy) => policy.allowPrincipalNavigation?.() === true)) {
+      principalOverrideSource = { kind: 'full_control', original: classification };
+      classification = 'ordinary';
+    } else if (target !== undefined && scopes.some((policy) => policy.isAllowedEndpoint?.(target, method) === true)) {
+      principalOverrideSource = { kind: 'endpoint', original: classification, url: target, method };
       classification = 'ordinary';
     }
   }
@@ -544,6 +549,16 @@ async function decideNavigation(
   for (const policy of scopes)
     if (admitted === 'ordinary' && policy.beforeNavigate)
       admitted = await policy.beforeNavigate(new URL(url), document);
+  if (admitted === 'ordinary' && principalOverrideSource) {
+    const stillAllowed =
+      principalOverrideSource.kind === 'full_control'
+        ? scopes.some((policy) => policy.allowPrincipalNavigation?.() === true)
+        : scopes.some(
+            (policy) =>
+              policy.isAllowedEndpoint?.(principalOverrideSource.url, principalOverrideSource.method) === true,
+          );
+    if (!stillAllowed) return { classification: principalOverrideSource.original };
+  }
   return admitted === 'ordinary' ? { classification: admitted, challengePostClaim } : { classification: admitted };
 }
 
@@ -830,8 +845,8 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const scriptSessions = new Set<CDPSession>();
   let actions = 0;
   let blockedNonGetScriptActions = 0;
-  // Generations with an active `duringAction` window; a late script refusal after the operation's generation
-  // ends is still failed closed at CDP, but never poisons a subsequent operation's stop state.
+  // Generations with an active `duringAction` window. Earlier generations' settle windows are drained before a
+  // new generation opens, and refusals only set `blocked` when the current generation is the sole active window.
   const activeScriptGenerations = new Map<number, number>();
   // The checkouts whose own purchase routes the open windows admit, each counted by the windows admitting it.
   const admissions = new Map<ApprovedPress, number>();

@@ -595,8 +595,10 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(posts()).toEqual([]);
 
     // A second operation starting while an earlier click's 700ms settle tail is open drains the older
-    // settle window cleanly: the delayed POST stays refused and never poisons the new operation's result.
+    // settle window cleanly: the delayed POST actually fires, stays refused, and never poisons the new operation.
     await page.evaluate(`(() => {
+  window.posted = false;
+  document.getElementById('status').textContent = 'waiting';
   const harmless = document.createElement('button');
   harmless.type = 'button';
   harmless.textContent = 'Toggle help note';
@@ -605,6 +607,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
 })()`);
     expect(await click(page, 'Show estimate later')).toMatchObject({ status: 'completed' });
     expect(await click(page, 'Toggle help note')).toMatchObject({ status: 'completed' });
+    expect(await page.evaluate('window.posted')).toBe(true);
     expect(await page.locator('#status').textContent()).toBe('help-opened');
     expect(posts()).toEqual([]);
   });

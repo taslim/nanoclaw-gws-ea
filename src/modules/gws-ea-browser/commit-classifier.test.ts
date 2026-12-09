@@ -1541,17 +1541,36 @@ it('supports pushPolicyScope with same-URL challenge POST admission, straddling 
   expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
   guard.setTakeoverScriptBlocking(true);
 
-  // Principal navigation overrides lift commit/security/speaking guards but never lift blocked_address.
+  // Principal navigation overrides lift commit/security/speaking guards, recheck after beforeNavigate, and never lift blocked_address.
   let fullControl = false;
+  let endpointStillAllowed = true;
+  let releaseOverrideBeforeNav: (() => void) | undefined;
   const overrideScope = guard.pushPolicyScope({
     leasedSite: 'shop.example',
     blockUnadmittedTopLevelPost: true,
     allowPrincipalNavigation: () => fullControl,
     isAllowedEndpoint: (url, method) =>
-      method === 'POST' && url.origin === 'https://shop.example' && url.pathname === '/api/reservations',
+      endpointStillAllowed &&
+      method === 'POST' &&
+      url.origin === 'https://shop.example' &&
+      url.pathname === '/api/reservations',
+    beforeNavigate: async (url) => {
+      if (url.searchParams.has('hold-nav')) {
+        await new Promise<void>((resolve) => {
+          releaseOverrideBeforeNav = resolve;
+        });
+      }
+      return 'ordinary';
+    },
   });
   expect(await pause('https://shop.example/api/reservations', 'POST')).toBe('continued');
   expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
+  // Evicting an endpoint while its navigation awaits beforeNavigate revokes admission before Fetch.continueRequest.
+  const evictedNav = pause('https://shop.example/api/reservations?hold-nav=1', 'POST');
+  await expect.poll(() => releaseOverrideBeforeNav).toBeDefined();
+  endpointStillAllowed = false;
+  releaseOverrideBeforeNav!();
+  expect(await evictedNav).toBe('refused');
   fullControl = true;
   expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('continued');
   expect(await pause('https://user:pass@shop.example/buy/confirm', 'POST')).toBe('refused');

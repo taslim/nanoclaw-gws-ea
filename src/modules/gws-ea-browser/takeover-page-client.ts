@@ -96,6 +96,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let canGoBack = false;
   let guardMode = 'guarded';
   let activeBlockedId = '';
+  let pressedAllowBlockedId = '';
+  const blockedQueue = [];
+  let guardConfirmOpenedFromBanner = false;
+  let pendingFullControlFocus = false;
   let lastSiteChanged = false;
   let decodeGeneration = 0;
   let decoding = false;
@@ -502,12 +506,14 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   function showGuardConfirm(opener) {
     if (!(guardConfirm instanceof HTMLDialogElement) || isInputLocked() || !wsConnected) return;
+    guardConfirmOpenedFromBanner = Boolean(opener instanceof Element && blockedBanner?.contains(opener));
     kit.openDialog(guardConfirm, opener instanceof Element ? opener : undefined, guardConfirmCancel);
     kit.announce('Confirm switching to full control.');
   }
 
   function hideBlockedBanner() {
     activeBlockedId = '';
+    pressedAllowBlockedId = '';
     if (blockedBanner) blockedBanner.hidden = true;
     if (blockedMessageEl) blockedMessageEl.textContent = '';
     if (blockedTargetEl) {
@@ -521,6 +527,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   function showBlockedBanner(msg) {
     if (!blockedBanner || !blockedMessageEl) return;
     activeBlockedId = typeof msg.id === 'string' ? msg.id : '';
+    pressedAllowBlockedId = '';
     const message = typeof msg.message === 'string' ? msg.message : 'A protected request was blocked.';
     blockedMessageEl.textContent = message;
     const method = typeof msg.method === 'string' ? msg.method : '';
@@ -539,6 +546,33 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     blockedBanner.hidden = false;
     kit.announce(targetText ? message + ' ' + targetText : message);
     scheduleRenderFrame();
+  }
+
+  // Keep the displayed blocked notice fixed until the principal acts or the server clears it,
+  // so a late blocked event cannot swap the endpoint beneath an in-progress Allow click.
+  function enqueueBlockedNotice(msg) {
+    if (blockedBanner && !blockedBanner.hidden && activeBlockedId) {
+      blockedQueue.push(msg);
+      if (blockedQueue.length > 20) blockedQueue.shift();
+      return;
+    }
+    showBlockedBanner(msg);
+  }
+
+  function clearBlockedNotices(id) {
+    if (!id) {
+      blockedQueue.length = 0;
+      hideBlockedBanner();
+      return;
+    }
+    for (let i = blockedQueue.length - 1; i >= 0; i -= 1) {
+      if (blockedQueue[i]?.id === id) blockedQueue.splice(i, 1);
+    }
+    if (id === activeBlockedId) {
+      const next = blockedQueue.shift();
+      if (next) showBlockedBanner(next);
+      else hideBlockedBanner();
+    }
   }
 
   function applyGuardMode(nextMode, allowedCount) {
@@ -561,8 +595,19 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     }
     if (guardBanner) guardBanner.hidden = !isFull;
     if (isFull) {
+      const focusInBanner = Boolean(blockedBanner && document.activeElement && blockedBanner.contains(document.activeElement));
       hideGuardConfirm();
-      hideBlockedBanner();
+      clearBlockedNotices('');
+      if (focusInBanner || pendingFullControlFocus) {
+        pendingFullControlFocus = false;
+        if (lockGuardBtn && !lockGuardBtn.hidden && !lockGuardBtn.disabled) {
+          lockGuardBtn.focus();
+        } else if (guardToggleBtn && !guardToggleBtn.disabled) {
+          guardToggleBtn.focus();
+        }
+      }
+    } else {
+      pendingFullControlFocus = false;
     }
     scheduleRenderFrame();
   }
@@ -848,19 +893,19 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       if (msg.type === 'state') {
         applyStateMessage(msg);
       } else if (msg.type === 'blocked') {
-        showBlockedBanner(msg);
+        enqueueBlockedNotice(msg);
       } else if (msg.type === 'blocked_cleared') {
-        if (!msg.id || msg.id === activeBlockedId) hideBlockedBanner();
+        clearBlockedNotices(typeof msg.id === 'string' ? msg.id : '');
       } else if (msg.type === 'toast' && typeof msg.message === 'string') {
         showToast(msg.message, typeof msg.code === 'string' ? msg.code : '');
       } else if (msg.type === 'replaced') {
         hideGuardConfirm();
-        hideBlockedBanner();
+        clearBlockedNotices('');
         applyGuardMode('guarded', 0);
         showReplacedOverlay();
       } else if (msg.type === 'ended') {
         hideGuardConfirm();
-        hideBlockedBanner();
+        clearBlockedNotices('');
         applyGuardMode('guarded', 0);
         showEndedOverlay('This security check has finished.');
       }
@@ -885,7 +930,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       twoFingerActive = false;
       pinchDidZoom = false;
       hideGuardConfirm();
-      hideBlockedBanner();
+      clearBlockedNotices('');
       applyGuardMode('guarded', 0);
 
       if (terminalReason === 'replaced' || event.code === 4009) {
@@ -1125,21 +1170,36 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   lockGuardBtn?.addEventListener('click', () => {
     if (!isInputLocked() && wsConnected) sendWs({ type: 'set_guard_mode', mode: 'guarded' });
   });
+  allowBlockedBtn?.addEventListener('pointerdown', () => {
+    pressedAllowBlockedId = activeBlockedId;
+  });
+  allowBlockedBtn?.addEventListener('pointercancel', () => {
+    pressedAllowBlockedId = '';
+  });
   allowBlockedBtn?.addEventListener('click', () => {
-    if (isInputLocked() || !wsConnected || !activeBlockedId) return;
-    sendWs({ type: 'allow_blocked', id: activeBlockedId });
+    const targetId = activeBlockedId;
+    const pressedId = pressedAllowBlockedId;
+    pressedAllowBlockedId = '';
+    if (isInputLocked() || !wsConnected || !targetId) return;
+    if (pressedId && pressedId !== targetId) return;
+    sendWs({ type: 'allow_blocked', id: targetId });
   });
   unlockFromBlockedBtn?.addEventListener('click', (event) => {
     showGuardConfirm(event.currentTarget);
   });
   dismissBlockedBtn?.addEventListener('click', () => {
     const id = activeBlockedId;
-    hideBlockedBanner();
+    clearBlockedNotices(id);
     if (id && wsConnected) sendWs({ type: 'dismiss_blocked', id });
   });
   guardConfirmAccept?.addEventListener('click', () => {
+    const fromBanner = guardConfirmOpenedFromBanner;
+    guardConfirmOpenedFromBanner = false;
     hideGuardConfirm();
-    if (!isInputLocked() && wsConnected) sendWs({ type: 'set_guard_mode', mode: 'full_control' });
+    if (!isInputLocked() && wsConnected) {
+      pendingFullControlFocus = fromBanner;
+      sendWs({ type: 'set_guard_mode', mode: 'full_control' });
+    }
   });
   mobileFullscreenBtn?.addEventListener('click', toggleFullscreen);
 

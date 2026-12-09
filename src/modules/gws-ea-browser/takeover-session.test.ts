@@ -1080,6 +1080,58 @@ describe('TakeoverSessionManager (unit)', () => {
     await client.closed;
   });
 
+  it('revokes evicted endpoint approvals on older navScopes and rejects privilege upgrades after JWT expiry', async () => {
+    // Use a JWT lifetime shorter than the 15-minute takeover TTL so JWT expiry fires strictly before takeover expiry.
+    identityExpiresAtMs = Date.now() + 60_000;
+    const client = await connectClient(server!.port, activeStop.takeover_id!);
+    await client.waitForJson((msg) => msg.type === 'state');
+    const onRefused = guardMock.getScriptRefusedCallback()!;
+
+    // Allow 20 distinct endpoints, capture the scope after the 1st, then allow a 21st to evict the 1st.
+    let scopeAfterFirst:
+      { isAllowedEndpoint: (url: URL, method: string) => boolean; isAborted: () => boolean } | undefined;
+    for (let i = 1; i <= 21; i += 1) {
+      onRefused({
+        rule: 'purchase_control',
+        method: 'POST',
+        url: `https://bistro.example/api/step-${i}`,
+        resource: 'fetch',
+      });
+      const blocked = await client.waitForJson((msg) => msg.type === 'blocked' && msg.path === `/api/step-${i}`);
+      client.ws.send(JSON.stringify({ type: 'allow_blocked', id: blocked.id }));
+      await client.waitForJson((msg) => msg.type === 'blocked_cleared' && msg.id === blocked.id);
+      if (i === 1) {
+        scopeAfterFirst = guardMock.pushedScopes.at(-1)!.policy as {
+          isAllowedEndpoint: (url: URL, method: string) => boolean;
+          isAborted: () => boolean;
+        };
+        expect(scopeAfterFirst.isAllowedEndpoint(new URL('https://bistro.example/api/step-1'), 'POST')).toBe(true);
+      }
+    }
+    // After the 21st approval evicts /api/step-1, even the old captured scope refuses /api/step-1 and does not admit /api/step-21!
+    expect(scopeAfterFirst!.isAllowedEndpoint(new URL('https://bistro.example/api/step-1'), 'POST')).toBe(false);
+    expect(scopeAfterFirst!.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(false);
+
+    // Before JWT expiry, the latest scope allows /api/step-21 and script override is valid.
+    const latestScope = guardMock.pushedScopes.at(-1)!.policy as {
+      isAllowedEndpoint: (url: URL, method: string) => boolean;
+    };
+    expect(latestScope.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(true);
+    expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(true);
+
+    // Expiring the viewer's JWT strictly before takeover expiry immediately revokes script + nav overrides and closes with 4401 on escalation.
+    const jwtExpiredSpy = vi.spyOn(Date, 'now').mockReturnValue(identityExpiresAtMs + 1);
+    try {
+      expect(Date.now()).toBeLessThan(Date.parse(activeStop.expires_at!));
+      expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(false);
+      expect(latestScope.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(false);
+      client.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
+      expect((await client.closed).code).toBe(4401);
+    } finally {
+      jwtExpiredSpy.mockRestore();
+    }
+  });
+
   it('fails closed on double ControlFactsUnavailableError at teardown by closing the job tab and clearing 120s grace while keeping committed terminal status', async () => {
     const readSecretsSpy = vi
       .spyOn(controlFacts, 'readPageSecretValues')

@@ -759,7 +759,8 @@ describe.skipIf(!chromePath)(
           .poll(() => desktop.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
 
-        // Receiving { type: 'blocked' } renders the actionable blocked banner with sanitized origin + port via safe textContent, and Allow endpoint sends allow_blocked.
+        // Receiving { type: 'blocked' } renders the actionable blocked banner with sanitized origin + port via safe textContent,
+        // keeps the displayed endpoint fixed when a second blocked notice arrives, and advances cleanly after Allow endpoint.
         const guardWs = serverSockets.at(-1)!;
         receivedWsMessages.length = 0;
         guardWs.send(
@@ -780,19 +781,40 @@ describe.skipIf(!chromePath)(
         expect(await desktop.locator('#takeover-blocked-target').textContent()).toBe(
           'POST https://api.stripe.com:8443/v1/tokens',
         );
+        // A second blocked event arriving while blk-1 is shown queues behind blk-1 instead of swapping the Allow target.
+        guardWs.send(
+          JSON.stringify({
+            type: 'blocked',
+            id: 'blk-2',
+            kind: 'script',
+            rule: 'purchase_control',
+            method: 'POST',
+            origin: 'https://evil.example',
+            host: 'evil.example',
+            path: '/charge',
+            allowEligible: true,
+            message: 'A payment or order request was blocked during this security check.',
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(await desktop.locator('#takeover-blocked-target').textContent()).toBe(
+          'POST https://api.stripe.com:8443/v1/tokens',
+        );
         await desktop.locator('#takeover-allow-blocked').click();
         await expect
           .poll(() => receivedWsMessages.some((m) => m.type === 'allow_blocked' && m.id === 'blk-1'), {
             timeout: 3_000,
           })
           .toBe(true);
+        expect(receivedWsMessages.some((m) => m.type === 'allow_blocked' && m.id === 'blk-2')).toBe(false);
         guardWs.send(JSON.stringify({ type: 'blocked_cleared', id: 'blk-1' }));
         await expect
-          .poll(() => desktop.locator('#takeover-blocked-banner').isVisible(), { timeout: 3_000 })
-          .toBe(false);
+          .poll(() => desktop.locator('#takeover-blocked-target').textContent(), { timeout: 3_000 })
+          .toBe('POST https://evil.example/charge');
 
-        // Switching to Full control opens a native modal <dialog> that traps Tab focus and restores focus on Escape, then confirms and re-enables immediately.
-        await desktop.locator('#takeover-guard-toggle').click();
+        // Opening Full control from the blocked banner restores focus to the banner opener on Escape,
+        // and moves focus to Re-enable protection once Full control hides the banner.
+        await desktop.locator('#takeover-unlock-from-blocked').click();
         await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
         expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-confirm-cancel');
         await desktop.keyboard.press('Tab');
@@ -801,9 +823,9 @@ describe.skipIf(!chromePath)(
         expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-confirm-cancel');
         await desktop.keyboard.press('Escape');
         await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(false);
-        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-guard-toggle');
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-unlock-from-blocked');
 
-        await desktop.locator('#takeover-guard-toggle').click();
+        await desktop.locator('#takeover-unlock-from-blocked').click();
         await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
         receivedWsMessages.length = 0;
         await desktop.locator('#takeover-guard-confirm-accept').click();
@@ -812,6 +834,7 @@ describe.skipIf(!chromePath)(
             timeout: 3_000,
           })
           .toBe(true);
+        guardWs.send(JSON.stringify({ type: 'blocked_cleared' }));
         guardWs.send(
           JSON.stringify({
             type: 'state',
@@ -830,6 +853,8 @@ describe.skipIf(!chromePath)(
           }),
         );
         await expect.poll(() => desktop.locator('#takeover-guard-banner').isVisible(), { timeout: 3_000 }).toBe(true);
+        expect(await desktop.locator('#takeover-blocked-banner').isVisible()).toBe(false);
+        expect(await desktop.evaluate('document.activeElement?.id')).toBe('takeover-lock-guard');
         expect(await desktop.locator('#takeover-guard-label').textContent()).toBe('Full control');
         receivedWsMessages.length = 0;
         await desktop.locator('#takeover-lock-guard').click();
