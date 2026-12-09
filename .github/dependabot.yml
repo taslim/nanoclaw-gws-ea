@@ -65,6 +65,8 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+    allow:
+      - dependency-name: "@stripe/link-cli"
     versioning-strategy: increase
     labels: [dependencies, javascript]
     commit-message:

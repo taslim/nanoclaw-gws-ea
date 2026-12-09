@@ -158,6 +158,11 @@ const POLICY: Policy = {
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',
     },
+    'gws-ea-browser/payment-submit.ts': {
+      link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
+      exp_month: 'an expiry select role checked inside the host-only page script',
+      exp_year: 'an expiry select role checked inside the host-only page script',
+    },
     'gws-ea-browser/takeover-page-client.ts': {
       allow_blocked: 'a takeover viewer WebSocket command sent by the principal page script',
       blocked_cleared: 'a takeover viewer WebSocket event read only by the principal page script',
