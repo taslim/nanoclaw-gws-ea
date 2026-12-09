@@ -649,6 +649,84 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(await page.locator('#order-note').textContent()).toBe('742');
       expect(await page.locator('#verification-code').textContent()).toBe('742');
 
+      // Iframe-only navigation to confirmation while shell survives: shell mirror is swept, navigated iframe confirmation is preserved.
+      const iframeNavPage = await fixture.newPage();
+      try {
+        fixture.serve(
+          'https://shop.example/pay/iframe-form',
+          `<!doctype html><html><body>
+            <form>
+              <input autocomplete="cc-number" name="cardNumber" />
+              <input autocomplete="cc-exp" name="cardExp" />
+              <input autocomplete="cc-csc" name="cardCvc" />
+              <button id="pay" type="button">Pay $24.99</button>
+            </form>
+            <script>
+              const cvc = document.querySelector('input[name="cardCvc"]');
+              cvc.addEventListener('input', () => {
+                if (cvc.value) window.parent.postMessage({ shellCvc: cvc.value }, '*');
+              });
+            </script>
+          </body></html>`,
+        );
+        fixture.serve(
+          'https://shop.example/pay/shell-with-iframe',
+          `<!doctype html><html><body>
+            <h1>Shell</h1>
+            <div id="shell-mirror" contenteditable="true"></div>
+            <iframe id="checkout-frame" src="https://shop.example/pay/iframe-form"></iframe>
+            <script>
+              window.addEventListener('message', (e) => {
+                if (e.data && typeof e.data.shellCvc === 'string') {
+                  document.getElementById('shell-mirror').textContent = e.data.shellCvc;
+                }
+              });
+            </script>
+          </body></html>`,
+        );
+        await iframeNavPage.goto('https://shop.example/pay/shell-with-iframe', { waitUntil: 'networkidle' });
+        const innerFrame = iframeNavPage.frames().find((f) => f.url().includes('/pay/iframe-form'))!;
+        const innerSurface = await inspectPaymentSurface(iframeNavPage, (await innerFrame.$('#pay'))!, {
+          checkoutSite: 'shop.example',
+          allowSteeringToken: false,
+        });
+        expect(innerSurface?.kind).toBe('card_form');
+        if (!innerSurface || innerSurface.kind !== 'card_form') return;
+        const innerSecrets = await registerPagePaymentSecrets(iframeNavPage, { pan: TEST_CARD.pan });
+        const innerWritten = new Set<number>();
+        const innerPreNodes: PreExistingCvcNode[] = [];
+        const innerLoaders = new Map<string, string>();
+        expect(
+          await fillNativePaymentGroup(iframeNavPage, innerSurface, TEST_CARD, undefined, {
+            writtenFields: innerWritten,
+            preExistingCvcNodes: innerPreNodes,
+            checkoutFrameLoaders: innerLoaders,
+          }),
+        ).toBe('filled');
+        await expect.poll(() => iframeNavPage.locator('#shell-mirror').textContent()).toBe(TEST_CARD.cvc);
+        await iframeNavPage.evaluate(`(() => {
+          document.getElementById('checkout-frame').src = 'https://shop.example/pay/first-party-confirmed';
+        })()`);
+        await iframeNavPage.waitForLoadState('networkidle');
+        const closeIframeNav = vi.fn(async () => undefined);
+        expect(
+          await settleFilledPaymentSecrets(iframeNavPage, innerSurface, innerSecrets, closeIframeNav, {
+            writtenFields: innerWritten,
+            cvcValue: TEST_CARD.cvc,
+            preExistingCvcNodes: innerPreNodes,
+            checkoutFrameLoaders: innerLoaders,
+          }),
+        ).toBe(true);
+        expect(closeIframeNav).not.toHaveBeenCalled();
+        expect(await iframeNavPage.locator('#shell-mirror').textContent()).toBe('');
+        const confirmedFrame = iframeNavPage.frames().find((f) => f.url().includes('/pay/first-party-confirmed'))!;
+        expect(await confirmedFrame.locator('#order-ref').inputValue()).toBe('742');
+        expect(await confirmedFrame.locator('#order-note').textContent()).toBe('742');
+        expect(await confirmedFrame.locator('#verification-code').textContent()).toBe('742');
+      } finally {
+        await iframeNavPage.close();
+      }
+
       // Ambiguous order_reference populated post-fill: does not overwrite the field, fails closed by closing page.
       await page.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
       await page.evaluate(`(() => { document.getElementById('order-reference-copy').dataset.copyOnFill = 'true'; })()`);

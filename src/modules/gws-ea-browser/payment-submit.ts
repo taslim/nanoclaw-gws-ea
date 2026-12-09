@@ -1289,6 +1289,16 @@ export async function settleFilledPaymentSecrets(
       return Boolean(target && target.frame.loaderId === cvcField.loaderId);
     };
 
+    const isCvcReachableFrame = (entry: FrameTargetEntry, survivingCheckout: boolean): boolean => {
+      if (isPaymentFrameUrl(entry.frame.url)) return true;
+      if (!survivingCheckout) return false;
+      const recordedLoader = options.checkoutFrameLoaders?.get(entry.frame.id);
+      if (recordedLoader !== undefined) {
+        return entry.frame.loaderId === recordedLoader;
+      }
+      return true;
+    };
+
     const hydratePreExisting = async (
       entry: FrameTargetEntry,
       executionContextId: number,
@@ -1382,7 +1392,7 @@ export async function settleFilledPaymentSecrets(
           try {
             const executionContextId = await worldFor(entry);
             await hydratePreExisting(entry, executionContextId, objectGroup);
-            const inCvcReachableDoc = survivingCheckout || isPaymentFrameUrl(entry.frame.url);
+            const inCvcReachableDoc = isCvcReachableFrame(entry, survivingCheckout);
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
@@ -1418,7 +1428,7 @@ export async function settleFilledPaymentSecrets(
                 entry.session.send('Page.createIsolatedWorld', { frameId: entry.frame.id, worldName: WORLD_NAME }),
               );
               await hydratePreExisting(entry, executionContextId, postObjectGroup);
-              const inCvcReachableDoc = postSurvivingCheckout || isPaymentFrameUrl(entry.frame.url);
+              const inCvcReachableDoc = isCvcReachableFrame(entry, postSurvivingCheckout);
               const verified = await bounded(
                 entry.session.send('Runtime.evaluate', {
                   contextId: executionContextId,
