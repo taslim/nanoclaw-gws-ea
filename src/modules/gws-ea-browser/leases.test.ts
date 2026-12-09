@@ -13,7 +13,7 @@ import {
   SiteLeaseStore,
   takeoverSiteHeldByOther,
 } from './leases.js';
-import { browserSiteLeasesMigration, browserTakeoverMigration } from './migration.js';
+import { browserSiteLeasesMigration, browserTakeoverMigration, browserTakeoverStopKindMigration } from './migration.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -254,6 +254,7 @@ describe('persistent browser site leases', () => {
         INSERT INTO gws_ea_browser_jobs (id) VALUES ('first'), ('second'), ('third');
       `);
       await browserTakeoverMigration.up(db);
+      await browserTakeoverStopKindMigration.up(db);
     });
 
     async function seedActiveTakeover(

@@ -14,6 +14,7 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { amazonRetailSignature, AMAZON_RETAIL } from './merchant-signatures.js';
 import * as isolatedFacts from './control-facts.js';
 import * as consentEngine from './consent.js';
+import * as managementUrlPolicy from './management-url-policy.js';
 import {
   carriesSecret,
   holdRefusesDocument,
@@ -1482,6 +1483,98 @@ it('supports pushPolicyScope with same-URL challenge POST admission, straddling 
       resource: 'fetch',
     },
   ]);
+
+  // Allowed takeover script endpoints admit only exact (origin, pathname, method) matches.
+  guard.setTakeoverScriptBlocking(true, {
+    allowedEndpoints: [{ origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' }],
+    onRefused: (refusal) => {
+      scriptRefusals.push(refusal);
+    },
+  });
+  expect(await pause('https://api.stripe.com/v1/tokens?expand=1', 'POST', 'Fetch')).toBe('continued');
+  expect(await pause('https://api.stripe.com/v1/tokens', 'DELETE', 'Fetch')).toBe('refused');
+  expect(await pause('https://api.stripe.com/v1/charges', 'POST', 'Fetch')).toBe('refused');
+
+  // Revocation while a script request is paused inside blocksManagedLogins invalidates the captured allowance,
+  // whereas monotonically adding another allowed endpoint preserves valid in-flight allowances.
+  let releaseManagedCheck: (() => void) | undefined;
+  const managedSpy = vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockImplementation(
+    () =>
+      new Promise<boolean>((resolve) => {
+        releaseManagedCheck = () => resolve(false);
+      }),
+  );
+  try {
+    // Adding a second endpoint while /v1/tokens is in flight preserves /v1/tokens' captured allowance.
+    const preservedPromise = pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch');
+    guard.setTakeoverScriptBlocking(true, {
+      allowedEndpoints: [
+        { origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' },
+        { origin: 'https://api.stripe.com', pathname: '/v1/charges', method: 'POST' },
+      ],
+    });
+    releaseManagedCheck?.();
+    expect(await preservedPromise).toBe('continued');
+
+    // Revoking protection while /v1/tokens is in flight invalidates its captured allowance before Fetch.continueRequest.
+    const revokedPromise = pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch');
+    guard.setTakeoverScriptBlocking(true, { allowedEndpoints: [] });
+    releaseManagedCheck?.();
+    expect(await revokedPromise).toBe('refused');
+  } finally {
+    managedSpy.mockRestore();
+  }
+
+  // Full Control script bypass (`allowAll: true`) immediately reverts to strict blocking when `isOverrideValid` turns false (e.g. takeover expiry).
+  let overrideValid = true;
+  guard.setTakeoverScriptBlocking(true, {
+    allowAll: true,
+    isOverrideValid: () => overrideValid,
+  });
+  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('continued');
+  overrideValid = false;
+  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
+  guard.setTakeoverScriptBlocking(true, {
+    allowedEndpoints: [{ origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' }],
+    isOverrideValid: () => overrideValid,
+  });
+  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
+  guard.setTakeoverScriptBlocking(true);
+
+  // Principal navigation overrides lift commit/security/speaking guards, recheck after beforeNavigate, and never lift blocked_address.
+  let fullControl = false;
+  let endpointStillAllowed = true;
+  let releaseOverrideBeforeNav: (() => void) | undefined;
+  const overrideScope = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    blockUnadmittedTopLevelPost: true,
+    allowPrincipalNavigation: () => fullControl,
+    isAllowedEndpoint: (url, method) =>
+      endpointStillAllowed &&
+      method === 'POST' &&
+      url.origin === 'https://shop.example' &&
+      url.pathname === '/api/reservations',
+    beforeNavigate: async (url) => {
+      if (url.searchParams.has('hold-nav')) {
+        await new Promise<void>((resolve) => {
+          releaseOverrideBeforeNav = resolve;
+        });
+      }
+      return 'ordinary';
+    },
+  });
+  expect(await pause('https://shop.example/api/reservations', 'POST')).toBe('continued');
+  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
+  // Evicting an endpoint while its navigation awaits beforeNavigate revokes admission before Fetch.continueRequest.
+  const evictedNav = pause('https://shop.example/api/reservations?hold-nav=1', 'POST');
+  await expect.poll(() => releaseOverrideBeforeNav).toBeDefined();
+  endpointStillAllowed = false;
+  releaseOverrideBeforeNav!();
+  expect(await evictedNav).toBe('refused');
+  fullControl = true;
+  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('continued');
+  expect(await pause('https://user:pass@shop.example/buy/confirm', 'POST')).toBe('refused');
+  overrideScope.pop();
 
   let aborted = false;
   let releaseBeforeNav: (() => void) | undefined;

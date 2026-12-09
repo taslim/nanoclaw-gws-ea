@@ -149,9 +149,10 @@ export const OPERATIONAL_CODES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Coarse structural sub-causes emitted on the four subtyped stop families (`not_actionable`, `stale_ref`,
- * `blocked_address`, `speaks_as_principal`). Single-cause stops omit `cause`. Disjoint from `OPERATIONAL_CODES`
- * and free of imports so container tool tests, host diagnostics, evidence, and audit tools share one allowlist.
+ * Coarse structural sub-causes emitted on subtyped stop families (`not_actionable`, `stale_ref`, `blocked_address`,
+ * `speaks_as_principal`, and script-request refusals on `purchase_control`/`account_security`/`speaks_as_principal`).
+ * Single-cause stops omit `cause`. Disjoint from `OPERATIONAL_CODES` and free of imports so container tool tests,
+ * host diagnostics, evidence, and audit tools share one allowlist.
  */
 export const BROWSER_STOP_CAUSES = [
   // not_actionable
@@ -175,6 +176,8 @@ export const BROWSER_STOP_CAUSES = [
   'chat_frame',
   'free_text_region',
   'speaking_control',
+  // script-request guard refusals during an ordinary action
+  'script_request_blocked',
 ] as const;
 
 export type BrowserStopCause = (typeof BROWSER_STOP_CAUSES)[number];

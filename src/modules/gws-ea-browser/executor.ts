@@ -485,6 +485,7 @@ async function executeBatch(
   /** The wordings a consent stop names, with the stop ids the job asks the principal with. */
   let consent: readonly ConsentStopView[] | undefined;
   let challenge: BrowserChallengeStopView | undefined;
+  let takeover: BrowserChallengeStopView | undefined;
   let unapproved: UnapprovedCommit | undefined;
   let completedMutationOrNav = false;
   let completedNavOrSubmit = false;
@@ -1026,6 +1027,43 @@ async function executeBatch(
     if (observation && (!stop || stop.reason === 'navigated') && hasPleaseSignIn) {
       stop = { reason: 'sign_in_wall' };
     }
+    if (
+      canTrackChallengeStops &&
+      !page.isClosed() &&
+      stop?.cause === 'script_request_blocked' &&
+      (stop.reason === 'purchase_control' ||
+        stop.reason === 'account_security' ||
+        stop.reason === 'speaks_as_principal')
+    ) {
+      const stopSite = registrableSite(page.url());
+      const stopUrl = stopSite ? (sanitizeBrowserUrl(page, page.url()) ?? redactPageText(page, page.url())) : undefined;
+      if (stopSite && stopUrl) {
+        const documentLoader = (await mainDocumentLoader(page).catch(() => undefined)) ?? null;
+        const suppressed = await getSuppressedChallengeOutcome(
+          context.store.db,
+          context.job.id,
+          stopUrl,
+          documentLoader,
+        );
+        const suppressBlockedAction =
+          suppressed !== undefined &&
+          (suppressed.status === 'cancelled' ||
+            suppressed.status === 'expired' ||
+            suppressed.stopKind === 'blocked_action');
+        if (!suppressBlockedAction && !page.isClosed()) {
+          const fallbackUrl = sanitizeBrowserUrl(page, page.url()) ?? '';
+          const recorded = await recordChallengeStop(context.store.db, {
+            jobId: context.job.id,
+            site: stopSite,
+            url: stopUrl,
+            fallbackUrl,
+            documentLoader,
+            stopKind: 'blocked_action',
+          });
+          takeover = { stop_id: recorded.id, site: recorded.site, url: recorded.url };
+        }
+      }
+    }
     continuation =
       stop?.reason === 'purchase_control'
         ? commitAttempted
@@ -1067,6 +1105,7 @@ async function executeBatch(
         : { status: 'completed' as const }),
       ...(consent ? { consent } : {}),
       ...(challenge ? { challenge } : {}),
+      ...(takeover ? { takeover } : {}),
       ...(press ? { press: pressFacts(press) } : {}),
       actions: results,
       ...(recording ? { recording } : {}),

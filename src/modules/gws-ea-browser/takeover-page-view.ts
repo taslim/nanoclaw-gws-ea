@@ -263,6 +263,17 @@ main[data-view="takeover"] {
   font-size: 12.5px;
   font-weight: 500;
 }
+.takeover-guard-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.takeover-guard-chip .icon { width: 15px; height: 15px; flex-shrink: 0; }
+#takeover-guard-toggle[aria-pressed="true"] {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 28%, transparent);
+}
 #takeover-pan-toggle[aria-pressed="true"],
 [data-keys-toggle][aria-expanded="true"] {
   background: var(--accent-soft);
@@ -288,6 +299,91 @@ main[data-view="takeover"] {
   overflow-wrap: anywhere;
 }
 .takeover-site-banner .icon { width: 16px; height: 16px; flex-shrink: 0; }
+
+.takeover-guard-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 14px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-bottom: 1px solid color-mix(in srgb, var(--warning) 24%, transparent);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.takeover-guard-banner-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.takeover-guard-banner .icon { width: 16px; height: 16px; flex-shrink: 0; }
+
+.takeover-blocked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--surface) 88%, var(--danger-soft));
+  color: var(--text);
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  font-size: 13px;
+  line-height: 1.35;
+}
+.takeover-blocked-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.takeover-blocked-lead .icon {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--danger);
+  flex-shrink: 0;
+}
+.takeover-blocked-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.takeover-blocked-message {
+  font-weight: 500;
+  color: var(--danger);
+}
+.takeover-blocked-target {
+  font: 500 12px/1.3 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.takeover-blocked-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.takeover-banner-btn {
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.takeover-blocked-dismiss {
+  width: 32px;
+  min-height: 32px;
+  border-radius: 9px;
+}
 
 /* Stage & canvas */
 .takeover-stage {
@@ -374,6 +470,11 @@ main[data-view="takeover"] {
   background: color-mix(in srgb, var(--surface) 86%, var(--danger-soft));
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 24%, transparent);
+}
+.takeover-toast[data-tone="info"] {
+  background: var(--glass);
+  color: var(--text);
+  border-color: var(--glass-edge);
 }
 @keyframes takeover-pill-in {
   from { opacity: 0; transform: translateY(6px) scale(.97); }
@@ -829,6 +930,7 @@ function renderLiveTakeover(item: LiveTakeoverViewData, assistant: AssistantCopy
   const mobileMenuItems = [
     `<button type="button" role="menuitem" tabindex="-1" data-mobile-back disabled>Page back</button>`,
     `<button type="button" role="menuitem" tabindex="-1" data-mobile-reload>Reload page</button>`,
+    `<button type="button" role="menuitem" tabindex="-1" data-mobile-guard disabled>Full control…</button>`,
     `<button type="button" role="menuitem" tabindex="-1" data-mobile-fullscreen>Full screen</button>`,
     `<form method="post" action="${escapeHtml(cancelAction)}" data-send ${confirmAttrs}><input type="hidden" name="from" value="detail"><button type="submit" role="menuitem" tabindex="-1" data-danger data-takeover-cancel>Cancel check</button></form>`,
   ];
@@ -852,7 +954,7 @@ function renderLiveTakeover(item: LiveTakeoverViewData, assistant: AssistantCopy
 
   const fullscreenIcons = `${icon('expand', 'takeover-fs-enter')}${icon('compress', 'takeover-fs-exit')}`;
 
-  return `<section id="takeover-root" data-takeover-id="${escapeHtml(item.takeoverId)}" data-initial-site="${escapeHtml(item.site)}" data-initial-display-site="${escapeHtml(prettySite)}" data-initial-host="${escapeHtml(item.host)}" data-initial-path="${escapeHtml(item.path)}" data-expires-at="${escapeHtml(item.expiresAt)}" data-expires-label="${escapeHtml(item.expiresLabel)}" data-ws-path="${escapeHtml(wsPath)}" data-status-path="${escapeHtml(statusPath)}"><div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false"><div class="takeover-head"><div class="takeover-head-lead">${renderBackLink('/browser', 'Browser')}<div class="takeover-title-row">${renderAppIcon({ name: prettySite, size: 32 })}<h1 class="takeover-title">${escapeHtml(prettySite)}</h1><span id="takeover-countdown" class="badge badge-accent badge-plain takeover-timer" data-countdown>${escapeHtml(initialCountdown)}</span></div></div><div class="takeover-mobile-dock-tools"><button class="button icon-button" type="button" data-keys-toggle aria-label="Keyboard" aria-expanded="false" aria-controls="takeover-input-dock">${icon('keyboard')}</button><button class="button icon-button" type="button" data-fullscreen-toggle aria-label="Full screen" aria-pressed="false">${fullscreenIcons}</button></div><div class="takeover-head-actions">${desktopCancelForm}${handBackForm}</div></div><div class="takeover-window"><div class="takeover-bar"><a class="button icon-button takeover-mobile-back" href="/browser" data-navigation aria-label="Back to Browser">${icon('chevron-back')}</a><div class="takeover-nav"><button id="takeover-back" class="button icon-button" type="button" disabled aria-label="Page back" title="Back">${icon('back')}</button><button id="takeover-reload" class="button icon-button" type="button" aria-label="Reload page" title="Reload">${icon('reload')}</button></div><div id="takeover-omnibox" class="takeover-omnibox" aria-label="Current page address" data-site-changed="${item.siteChanged ? 'true' : 'false'}"><span class="takeover-live-dot" aria-hidden="true"></span><span id="takeover-host" class="takeover-host">${escapeHtml(item.host)}</span><span id="takeover-path" class="takeover-path">${escapeHtml(item.path)}</span></div><div class="takeover-bar-tools"><div class="takeover-zoom" role="group" aria-label="Zoom"><button class="takeover-zoom-opt" type="button" data-zoom="fit" aria-pressed="true">Fit</button><button class="takeover-zoom-opt" type="button" data-zoom="1" aria-pressed="false">100%</button><button class="takeover-zoom-opt" type="button" data-zoom="2" aria-pressed="false">200%</button></div><button id="takeover-pan-toggle" class="button button-secondary takeover-chip" type="button" aria-pressed="false" hidden>Pan</button><button id="takeover-keys-toggle" class="button icon-button" type="button" data-keys-toggle aria-label="Text and keys" aria-expanded="false" aria-controls="takeover-input-dock" title="Text and keys">${icon('keyboard')}</button><button id="takeover-fullscreen" class="button icon-button" type="button" data-fullscreen-toggle aria-label="Full screen" aria-pressed="false" title="Full screen">${fullscreenIcons}</button></div><div class="takeover-mobile-meta"><span id="takeover-countdown-mobile" class="badge badge-accent badge-plain takeover-timer" data-countdown>${escapeHtml(initialCountdown)}</span>${mobileMenu}</div></div><div id="takeover-site-banner" class="takeover-site-banner" role="status"${item.siteChanged ? '' : ' hidden'}>${icon('warning')}<span>Now on <strong id="takeover-site-banner-host">${escapeHtml(item.host)}</strong> · started on ${escapeHtml(prettySite)}</span></div><div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false"><canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="application" aria-label="${escapeHtml(`Live browser tab on ${prettySite}. Press Shift+Escape to jump to Hand back.`)}"></canvas><button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button><div class="takeover-stage-pills"><div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div><div id="takeover-toast" class="takeover-toast" role="status" hidden></div></div><div id="takeover-connecting-label" class="takeover-connecting-label"><span class="takeover-pulse" aria-hidden="true"></span><span>Opening ${escapeHtml(prettySite)}…</span></div><div id="takeover-overlay" class="takeover-overlay" role="alert" hidden><div class="takeover-overlay-card"><h2 id="takeover-overlay-title"></h2><p id="takeover-overlay-message"></p><button id="takeover-overlay-action" class="button button-primary" type="button"></button></div></div></div><div id="takeover-input-dock" class="takeover-input-dock" hidden><form id="takeover-text-form" class="takeover-text-bar"><label class="sr-only" for="takeover-text-input">Type text into the browser page</label><input id="takeover-text-input" type="text" maxlength="512" placeholder="Type text to send…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="send"><button id="takeover-text-send" class="button button-primary" type="submit">Send</button><button id="takeover-keys-close" class="button icon-button" type="button" aria-label="Close keyboard">${icon('close')}</button></form><div class="takeover-keys" role="group" aria-label="Special keys"><button class="button button-secondary" type="button" data-special-key="Enter">Enter</button><button class="button button-secondary" type="button" data-special-key="Backspace">Backspace</button><button class="button button-secondary" type="button" data-special-key="Tab">Tab</button><button class="button button-secondary" type="button" data-special-key="Escape">Esc</button><button class="button button-secondary" type="button" data-special-key="ArrowUp">Up</button><button class="button button-secondary" type="button" data-special-key="ArrowDown">Down</button></div></div></div></div></section>`;
+  return `<section id="takeover-root" data-takeover-id="${escapeHtml(item.takeoverId)}" data-initial-site="${escapeHtml(item.site)}" data-initial-display-site="${escapeHtml(prettySite)}" data-initial-host="${escapeHtml(item.host)}" data-initial-path="${escapeHtml(item.path)}" data-expires-at="${escapeHtml(item.expiresAt)}" data-expires-label="${escapeHtml(item.expiresLabel)}" data-ws-path="${escapeHtml(wsPath)}" data-status-path="${escapeHtml(statusPath)}"><div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-guard-mode="guarded"><div class="takeover-head"><div class="takeover-head-lead">${renderBackLink('/browser', 'Browser')}<div class="takeover-title-row">${renderAppIcon({ name: prettySite, size: 32 })}<h1 class="takeover-title">${escapeHtml(prettySite)}</h1><span id="takeover-countdown" class="badge badge-accent badge-plain takeover-timer" data-countdown>${escapeHtml(initialCountdown)}</span></div></div><div class="takeover-mobile-dock-tools"><button class="button icon-button" type="button" data-keys-toggle aria-label="Keyboard" aria-expanded="false" aria-controls="takeover-input-dock">${icon('keyboard')}</button><button class="button icon-button" type="button" data-fullscreen-toggle aria-label="Full screen" aria-pressed="false">${fullscreenIcons}</button></div><div class="takeover-head-actions">${desktopCancelForm}${handBackForm}</div></div><div class="takeover-window"><div class="takeover-bar"><a class="button icon-button takeover-mobile-back" href="/browser" data-navigation aria-label="Back to Browser">${icon('chevron-back')}</a><div class="takeover-nav"><button id="takeover-back" class="button icon-button" type="button" disabled aria-label="Page back" title="Back">${icon('back')}</button><button id="takeover-reload" class="button icon-button" type="button" aria-label="Reload page" title="Reload">${icon('reload')}</button></div><div id="takeover-omnibox" class="takeover-omnibox" aria-label="Current page address" data-site-changed="${item.siteChanged ? 'true' : 'false'}"><span class="takeover-live-dot" aria-hidden="true"></span><span id="takeover-host" class="takeover-host">${escapeHtml(item.host)}</span><span id="takeover-path" class="takeover-path">${escapeHtml(item.path)}</span></div><div class="takeover-bar-tools"><button id="takeover-guard-toggle" class="button button-secondary takeover-chip takeover-guard-chip" type="button" disabled aria-pressed="false" title="Toggle site protection">${icon('shield')}<span id="takeover-guard-label">Guarded</span></button><div class="takeover-zoom" role="group" aria-label="Zoom"><button class="takeover-zoom-opt" type="button" data-zoom="fit" aria-pressed="true">Fit</button><button class="takeover-zoom-opt" type="button" data-zoom="1" aria-pressed="false">100%</button><button class="takeover-zoom-opt" type="button" data-zoom="2" aria-pressed="false">200%</button></div><button id="takeover-pan-toggle" class="button button-secondary takeover-chip" type="button" aria-pressed="false" hidden>Pan</button><button id="takeover-keys-toggle" class="button icon-button" type="button" data-keys-toggle aria-label="Text and keys" aria-expanded="false" aria-controls="takeover-input-dock" title="Text and keys">${icon('keyboard')}</button><button id="takeover-fullscreen" class="button icon-button" type="button" data-fullscreen-toggle aria-label="Full screen" aria-pressed="false" title="Full screen">${fullscreenIcons}</button></div><div class="takeover-mobile-meta"><span id="takeover-countdown-mobile" class="badge badge-accent badge-plain takeover-timer" data-countdown>${escapeHtml(initialCountdown)}</span>${mobileMenu}</div></div><div id="takeover-site-banner" class="takeover-site-banner" role="status"${item.siteChanged ? '' : ' hidden'}>${icon('warning')}<span>Now on <strong id="takeover-site-banner-host">${escapeHtml(item.host)}</strong> · started on ${escapeHtml(prettySite)}</span></div><div id="takeover-guard-banner" class="takeover-guard-banner" role="status" hidden><div class="takeover-guard-banner-lead">${icon('warning')}<span><strong>Full control active</strong> · protections return automatically on disconnect or Hand back.</span></div><button id="takeover-lock-guard" class="button button-secondary takeover-banner-btn" type="button">Re-enable protection</button></div><div id="takeover-blocked-banner" class="takeover-blocked-banner" role="alert" hidden><div class="takeover-blocked-lead">${icon('shield')}<div class="takeover-blocked-text"><span id="takeover-blocked-message" class="takeover-blocked-message"></span><code id="takeover-blocked-target" class="takeover-blocked-target" hidden></code></div></div><div class="takeover-blocked-actions"><button id="takeover-allow-blocked" class="button button-primary takeover-banner-btn" type="button" hidden>Allow endpoint</button><button id="takeover-unlock-from-blocked" class="button button-secondary takeover-banner-btn" type="button">Full control…</button><button id="takeover-dismiss-blocked" class="button icon-button takeover-blocked-dismiss" type="button" aria-label="Dismiss blocked notice">${icon('close')}</button></div></div><div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false"><canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="application" aria-label="${escapeHtml(`Live browser tab on ${prettySite}. Press Shift+Escape to jump to Hand back.`)}"></canvas><button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button><div class="takeover-stage-pills"><div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div><div id="takeover-toast" class="takeover-toast" role="status" hidden></div></div><div id="takeover-connecting-label" class="takeover-connecting-label"><span class="takeover-pulse" aria-hidden="true"></span><span>Opening ${escapeHtml(prettySite)}…</span></div><dialog id="takeover-guard-confirm" aria-labelledby="takeover-guard-confirm-title" aria-describedby="takeover-guard-confirm-description"><div class="sheet-grab" data-sheet-grab aria-hidden="true"></div><h2 id="takeover-guard-confirm-title">Switch to full control?</h2><p id="takeover-guard-confirm-description">Allows payment, account, and posting requests on this tab while you’re actively connected. Protections turn back on automatically if you disconnect or hand back.</p><div class="dialog-actions"><button id="takeover-guard-confirm-cancel" class="button button-secondary" type="button" data-dialog-close>Stay guarded</button><button id="takeover-guard-confirm-accept" class="button button-primary" type="button">Enable full control</button></div></dialog><div id="takeover-overlay" class="takeover-overlay" role="alert" hidden><div class="takeover-overlay-card"><h2 id="takeover-overlay-title"></h2><p id="takeover-overlay-message"></p><button id="takeover-overlay-action" class="button button-primary" type="button"></button></div></div></div><div id="takeover-input-dock" class="takeover-input-dock" hidden><form id="takeover-text-form" class="takeover-text-bar"><label class="sr-only" for="takeover-text-input">Type text into the browser page</label><input id="takeover-text-input" type="text" maxlength="512" placeholder="Type text to send…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="send"><button id="takeover-text-send" class="button button-primary" type="submit">Send</button><button id="takeover-keys-close" class="button icon-button" type="button" aria-label="Close keyboard">${icon('close')}</button></form><div class="takeover-keys" role="group" aria-label="Special keys"><button class="button button-secondary" type="button" data-special-key="Enter">Enter</button><button class="button button-secondary" type="button" data-special-key="Backspace">Backspace</button><button class="button button-secondary" type="button" data-special-key="Tab">Tab</button><button class="button button-secondary" type="button" data-special-key="Escape">Esc</button><button class="button button-secondary" type="button" data-special-key="ArrowUp">Up</button><button class="button button-secondary" type="button" data-special-key="ArrowDown">Down</button></div></div></div></div></section>`;
 }
 
 function renderEnded(item: EndedTakeoverViewData, assistant: AssistantCopy, outcome: string): string {

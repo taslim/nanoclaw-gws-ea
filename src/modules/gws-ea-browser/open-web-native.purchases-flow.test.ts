@@ -158,7 +158,12 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(page.url()).toBe(provider);
       expect(
         await run('sneaky-fetch', [{ kind: 'click', ...refIn(await observePage(page), 'Check availability') }]),
-      ).toMatchObject({ status: 'completed' });
+      ).toMatchObject({
+        status: 'stopped',
+        reason: 'purchase_control',
+        cause: 'script_request_blocked',
+        continuation: { status: 'refused' },
+      });
       expect(posts()).toEqual([]);
       const sneaky = await run('sneaky-redirect', [
         { kind: 'click', ...refIn(await observePage(page), 'Instant book') },
@@ -870,7 +875,11 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         await pressComplete();
         await open(hold);
         await expect.poll(inProgress).toBe(false);
-        expect(await click('Hold my table')).toMatchObject({ status: 'completed' });
+        expect(await click('Hold my table')).toMatchObject({
+          status: 'stopped',
+          reason: 'purchase_control',
+          cause: 'script_request_blocked',
+        });
         expect(posts()).toEqual([]);
 
         const secondDetails = 'https://tablehop.example/booking/details-late';
@@ -882,7 +891,11 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         try {
           vi.setSystemTime(Date.now() + 16 * 60_000);
           expect(inProgress()).toBe(false);
-          expect(await verify()).toMatchObject({ status: 'completed' });
+          expect(await verify()).toMatchObject({
+            status: 'stopped',
+            reason: 'purchase_control',
+            cause: 'script_request_blocked',
+          });
         } finally {
           vi.useRealTimers();
         }
@@ -893,7 +906,11 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         fixture.serve(GUEST_BOOKING.details, guestBookingPage({ sendAlsoPosts: PROCESSOR.confirm }));
         await open(GUEST_BOOKING.details);
         expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
-        expect(await click('Send code')).toMatchObject({ status: 'completed' });
+        expect(await click('Send code')).toMatchObject({
+          status: 'stopped',
+          reason: 'purchase_control',
+          cause: 'script_request_blocked',
+        });
         expect(posts()).toEqual([GUEST_BOOKING.sendCode]);
         expect(processorRequests()).toEqual([]);
       });
@@ -938,7 +955,11 @@ document.getElementById('hold-table').addEventListener('click', () => fetch('/ap
         expect(await purchase('Pay deposit')).toMatchObject({ status: 'awaiting_principal' });
         await approve((await approvals())[0]);
         expect(page.url()).toBe(deposit);
-        expect(await click('Hold my table')).toMatchObject({ status: 'completed' });
+        expect(await click('Hold my table')).toMatchObject({
+          status: 'stopped',
+          reason: 'purchase_control',
+          cause: 'script_request_blocked',
+        });
         expect(posts()).toEqual([]);
       });
     });

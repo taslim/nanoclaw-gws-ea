@@ -158,6 +158,16 @@ const POLICY: Policy = {
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',
     },
+    'gws-ea-browser/takeover-page-client.ts': {
+      allow_blocked: 'a takeover viewer WebSocket command sent by the principal page script',
+      blocked_cleared: 'a takeover viewer WebSocket event read only by the principal page script',
+      dismiss_blocked: 'a takeover viewer WebSocket command sent by the principal page script',
+      endpoint_allowed: 'a takeover viewer toast code read only by the principal page script',
+      full_control: 'a takeover guard mode sent and received only by the principal page script',
+      full_control_enabled: 'a takeover viewer toast code read only by the principal page script',
+      guard_reenabled: 'a takeover viewer toast code read only by the principal page script',
+      set_guard_mode: 'a takeover viewer WebSocket command sent by the principal page script',
+    },
     'gws-ea-browser/purchase-wording.ts': {
       authority_id: "a field of the commit the host queues itself; its refusal reaches the host's queue",
     },
