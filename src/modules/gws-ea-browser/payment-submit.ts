@@ -1032,7 +1032,7 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inPaymentFrame) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   ${COLLECT_ROOTS_SNIPPET}
@@ -1055,7 +1055,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
     if (/(?:cvc|cvv2?|csc|cid|security[_ -]?code|card[_ -]?code|verification[_ -]?code)/i.test(hint)) {
       return true;
     }
-    if (!inPaymentFrame) return false;
+    if (!inCvcReachableDoc) return false;
     if (/\\b(?:order|ref|reference|qty|quantity|count|zip|postal|year|month)\\b/.test(hint)) {
       return false;
     }
@@ -1080,7 +1080,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
         }
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
-        if (matchesSecret(cur) || (inPaymentFrame && cvcValue && cur.trim() === cvcValue)) {
+        if (matchesSecret(cur) || (inCvcReachableDoc && cvcValue && cur.trim() === cvcValue)) {
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;
         }
@@ -1173,14 +1173,31 @@ export async function settleFilledPaymentSecrets(
           }
         }
 
+        const cvcField = surface?.kind === 'card_form' ? surface.fields.find((f) => f.role === 'cvc') : undefined;
+        const cvcDocStillLive = cvcField
+          ? (() => {
+              const target = frameMap.get(cvcField.frameId);
+              return Boolean(target && target.frame.loaderId === cvcField.loaderId);
+            })()
+          : false;
+
         for (const entry of frames) {
           try {
             const executionContextId = await worldFor(entry);
-            const inPaymentFrame = isPaymentFrameUrl(entry.frame.url);
+            const entryOrigin = httpsOrigin(entry.frame.url)?.origin;
+            const inCvcReachableDoc =
+              surface === undefined ||
+              isPaymentFrameUrl(entry.frame.url) ||
+              (cvcField !== undefined &&
+                ((entry.frame.id === cvcField.frameId && entry.frame.loaderId === cvcField.loaderId) ||
+                  (cvcDocStillLive &&
+                    (entryOrigin === cvcField.origin ||
+                      entry.frame.url === 'about:blank' ||
+                      entry.frame.url === 'about:srcdoc'))));
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inPaymentFrame)})`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)})`,
                 returnByValue: true,
               }),
             );

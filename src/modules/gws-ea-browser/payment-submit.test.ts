@@ -525,4 +525,76 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       await page.close();
     }
   }, 30_000);
+
+  it('sweeps CVC copies in first-party merchant contenteditable elements while preserving unrelated confirmation inputs after navigation', async () => {
+    fixture.serve(
+      'https://shop.example/pay/first-party-cvc-copy',
+      `<!doctype html><html><body>
+        <h1>Checkout</h1>
+        <form>
+          <input autocomplete="cc-number" name="cardNumber" />
+          <input autocomplete="cc-exp" name="cardExp" />
+          <input autocomplete="cc-csc" name="cardCvc" />
+          <div id="merchant-mirror" contenteditable="true"></div>
+          <button id="pay" type="button">Pay $24.99</button>
+        </form>
+        <script>
+          const cvc = document.querySelector('input[name="cardCvc"]');
+          const mirror = document.getElementById('merchant-mirror');
+          cvc.addEventListener('input', () => { mirror.textContent = cvc.value; });
+        </script>
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/first-party-confirmed',
+      `<!doctype html><html><body>
+        <h1>Order Confirmed</h1>
+        <input id="order-ref" name="order_reference" value="742" />
+        <div id="order-note" contenteditable="true">742</div>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const writtenFields = new Set<number>();
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields })).toBe('filled');
+      expect(await page.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
+
+      // Unnavigated first-party checkout: settle clears both the bound CVC input AND the merchant contenteditable copy.
+      const closeUnnavigated = vi.fn(async () => undefined);
+      expect(
+        await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
+          writtenFields,
+          cvcValue: TEST_CARD.cvc,
+        }),
+      ).toBe(true);
+      expect(closeUnnavigated).not.toHaveBeenCalled();
+      expect(await page.locator('#merchant-mirror').textContent()).toBe('');
+
+      // Post-commit navigation to confirmation page: unrelated order_reference input and contenteditable are preserved.
+      const reRegistered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      await page.goto('https://shop.example/pay/first-party-confirmed', { waitUntil: 'networkidle' });
+      const closeNavigated = vi.fn(async () => undefined);
+      expect(
+        await settleFilledPaymentSecrets(page, surface, reRegistered, closeNavigated, {
+          writtenFields,
+          cvcValue: TEST_CARD.cvc,
+        }),
+      ).toBe(true);
+      expect(closeNavigated).not.toHaveBeenCalled();
+      expect(await page.locator('#order-ref').inputValue()).toBe('742');
+      expect(await page.locator('#order-note').textContent()).toBe('742');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
 });
