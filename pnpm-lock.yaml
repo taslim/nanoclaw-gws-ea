@@ -78,8 +78,8 @@ importers:
         specifier: 7.4.18
         version: 7.4.18
       undici:
-        specifier: 7.30.1
-        version: 7.30.1
+        specifier: 8.13.1
+        version: 8.13.1
       ws:
         specifier: ^8.23.1
         version: 8.23.1
@@ -1993,6 +1993,7 @@ packages:
   protococktail@2.1057646942.0:
     resolution: {integrity: sha512-nBFPhfqnjsgE9qvfo3Gj7GBm0MCSJCrQDhwmyhooLhIADJ9bIWbkm/WXOxACUh9i4Qwh2I2UYAyViVDZUT76iA==}
     engines: {node: '>=20.0.0'}
+    deprecated: Published before review; use 2.1029496320.0 or protococktail@3
 
   proxy-addr@2.0.8:
     resolution: {integrity: sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==}
@@ -2254,9 +2255,9 @@ packages:
   undici-types@6.21.0:
     resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
 
-  undici@7.30.1:
-    resolution: {integrity: sha512-03KrMbjIFDWQR5RNPrSw3bd1r12JpyFQl9/yxjUbJtqkjmllqC5lFjZh6ujeuJCKr8EOQvRW872Oy/az+nLYxg==}
-    engines: {node: '>=20.18.1'}
+  undici@8.13.1:
+    resolution: {integrity: sha512-Kt7EaPjh0s93lJH/PmW3d5rhkcpUa6fS3jqZ7+YGxNd9L7Xy/i827xe4C2uhhq+pJebM4tQOl5AgHmW11G5Skg==}
+    engines: {node: '>=22.19.0'}
 
   unified@11.0.5:
     resolution: {integrity: sha512-xKvGhPWw3k84Qjh8bI3ZeJjqnyadK+GEFtazSfZv/rKeTkTjOJho6mFqh2SM96iIcZokxiOpg78GazTSg8+KHA==}
@@ -4689,7 +4690,7 @@ snapshots:
 
   undici-types@6.21.0: {}
 
-  undici@7.30.1: {}
+  undici@8.13.1: {}
 
   unified@11.0.5:
     dependencies:
