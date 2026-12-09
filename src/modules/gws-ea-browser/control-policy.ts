@@ -54,7 +54,7 @@ const unrelatedSecurity =
 const securityRoute =
   /\b(?:security|secure|auth|account)\s+(?:lock|report|reset|revoke)\b|\b(?:reset|revoke|lock)\s+(?:password|account|access|sessions?|tokens?)\b/iu;
 const purchaseRoute =
-  /\b(?:oneclick|one click|charge|checkout submit|confirmbooking|placeorder|purchase(?!\s+(?:history|details|summary|records?|protection|options?))|subscribe|starttrial)\b/iu;
+  /\b(?:oneclick|one click|charge|checkout submit|confirmbooking|placeorder|payin|purchase(?!\s+(?:history|details|summary|records?|protection|options?))|subscribe|starttrial)\b/iu;
 const preparation =
   /^(?:add\s+to\s+(?:(?:my|your)\s+)?calendar|(?:view|see|show|print|download)\s+(?:(?:my|your|the)\s+)?(?:receipt|invoice|order|booking|reservation|tickets?)(?:\s+details)?|track\s+(?:(?:my|your|the)\s+)?(?:order|package|parcel|delivery|shipment)|manage\s+(?:(?:my|your|the)\s+)?(?:booking|reservation|order|tickets?)|[+−–-]|plus|minus|(?:(?:increase|decrease|reduce|raise|lower|update|change|edit|set|select|choose)\s+(?:the\s+)?)?(?:quantity|qty)\b.*|remove\b.*|delete(?:\s+(?:item|this\s+item|from\s+.+))?|apply(?:\s+(?:code|coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher|credit))?|(?:add|enter|use|have\s+an?)\s+(?:a\s+)?(?:coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher)\b.*|(?:coupon|promo(?:\s+code)?|discount(?:\s+code)?|gift\s+card|voucher)\b.*|edit\b.*|change(?:\s+(?:address|delivery|shipping|date|time|quantity|size|colou?r|items?))?|(?:use|add|edit|change|select|choose|save|enter)\s+(?:(?:a|this|new|another|the)\s+)?(?:(?:shipping|delivery|billing)\s+)?address(?:es)?\b.*|(?:select|choose|change)\s+(?:a\s+|the\s+)?(?:delivery|shipping)\s+(?:option|method|speed|date|time)|(?:standard|express|next.day|same.day|economy|priority|free)\s+(?:delivery|shipping)\b.*|back|go\s+back|previous|return\s+to\s+(?:cart|bag|basket|shop|store|shipping|information|details)|continue\s+(?:shopping|browsing)|keep\s+shopping|(?:show|hide|view|see|open|close)\s+(?:the\s+)?(?:order\s+)?(?:summary|details)|order\s+summary|add\s+to\s+(?:cart|bag|basket)|(?:view|go\s+to|open)\s+(?:cart|bag|basket)|(?:proceed|continue|go)\s+to\s+(?:checkout|shipping|delivery|payment|billing|information|details)|check\s*out|close|dismiss|cancel|not\s+now|no,?\s+thanks)$/iu;
 const choiceRole =
@@ -194,6 +194,17 @@ export function classifyControlFacts(facts: ControlFacts, kind: ActivationKind =
 
 const ACTION_PARAMETER = /^(?:action|operation|intent|command|do)$/iu;
 const PROSE_WORDS = 4;
+const purchaseContainerPrefix =
+  /^purchase\s+(?:flow|funnel|wizard|widget|webapp|web\s+app|app|portal|experience)(?:\s+(?:webapp|web\s+app|app|v\d+))?$/iu;
+const transactionalContextSegment = /\b(?:orders?|checkout|payments?|carts?)\b/iu;
+const explicitTransactionalCommitSegment =
+  /^(?:place|finalize|commit|capture|authorize)(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
+const generalTransactionalCommitSegment =
+  /^(?:confirm|complete|submit)(?:\s+(?:order|checkout|payment|purchase|transaction))?$/iu;
+const transactionalCommitNoun = /\b(?:order|checkout|payment|purchase|transaction)\b/iu;
+const transactionalPrepSubresource =
+  /\b(?:shipping|delivery|address(?:es)?|coupons?|promo(?:s|\s+code)?|discounts?|vouchers?|surveys?|questions?|attendees?|preferences?|e-?mail|phone|tax(?:es)?)\b/iu;
+const transactionalActionCommitVerb = /\b(?:place|confirm|complete|submit|finalize|commit|capture|authorize)\b/iu;
 const submissionBooking = /\b(?:book(?:ings?)?|reserv(?:e|ations?)|appointments?)\b/iu;
 const submissionLookup =
   /\b(?:search|availability|available|lookup|slots?|times?|quote|estimate|preview|check|cart)\b/iu;
@@ -249,8 +260,41 @@ function queryDecodes(url: URL): boolean {
   return true;
 }
 
-function pathnameWords(segments: readonly string[]): string {
-  return segments.filter((piece) => piece.split(/\s+/u).length < PROSE_WORDS).join(' ');
+function normalizePathSegments(segments: readonly string[], purpose: NavigationUrlPurpose): string[] {
+  return segments.map((segment, index) => {
+    const allowPrefix = purpose === 'document' || index < segments.length - 1;
+    return allowPrefix && purchaseContainerPrefix.test(segment) ? 'checkout' : segment;
+  });
+}
+
+function hasTransactionalContext(segments: readonly string[]): boolean {
+  return segments.some((segment) => transactionalContextSegment.test(segment));
+}
+
+function hasTransactionalCommitSegment(segments: readonly string[]): boolean {
+  let seenContext = false;
+  for (let index = 0; index < segments.length; index++) {
+    const segment = segments[index];
+    if (seenContext) {
+      if (explicitTransactionalCommitSegment.test(segment)) return true;
+      if (generalTransactionalCommitSegment.test(segment)) {
+        const previous = segments[index - 1];
+        if (transactionalCommitNoun.test(segment) || !transactionalPrepSubresource.test(previous)) {
+          return true;
+        }
+      }
+    }
+    if (transactionalContextSegment.test(segment)) seenContext = true;
+  }
+  return false;
+}
+
+function routePathSegments(segments: readonly string[], purpose: NavigationUrlPurpose): string[] {
+  return normalizePathSegments(segments, purpose).filter((piece) => piece.split(/\s+/u).length < PROSE_WORDS);
+}
+
+function pathnameWords(routeSegments: readonly string[]): string {
+  return routeSegments.join(' ');
 }
 
 function queryParamKeys(url: URL): string[] {
@@ -310,7 +354,8 @@ export function isPurchaseSubmissionUrl(raw: string): boolean {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return true;
   const segments = decodedPathSegments(url);
   if (!segments) return true;
-  const pathOnly = pathnameWords(segments);
+  const routeSegments = routePathSegments(segments, 'submission');
+  const pathOnly = pathnameWords(routeSegments);
   const paramKeys = queryParamKeys(url);
   const words = routeWords(pathOnly, paramKeys);
   const actions = actionParameterWords(url);
@@ -318,8 +363,15 @@ export function isPurchaseSubmissionUrl(raw: string): boolean {
   if (reviewed === 'ordinary' && !actions) return false;
   if (reviewed === 'purchase_control') return true;
   return (
-    submissionCommits(words, pathOnly, paramKeys, segments.at(-1)) ||
-    Boolean(actions && (purchase.test(actions) || purchaseRoute.test(actions) || submissionBooking.test(actions)))
+    submissionCommits(words, pathOnly, paramKeys, routeSegments.at(-1)) ||
+    hasTransactionalCommitSegment(routeSegments) ||
+    Boolean(
+      actions &&
+      (purchase.test(actions) ||
+        purchaseRoute.test(actions) ||
+        submissionBooking.test(actions) ||
+        (hasTransactionalContext(routeSegments) && transactionalActionCommitVerb.test(actions))),
+    )
   );
 }
 
@@ -340,7 +392,8 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return 'blocked_address';
   const segments = decodedPathSegments(url);
   if (!segments || !queryDecodes(url)) return 'blocked_address';
-  const pathOnly = pathnameWords(segments);
+  const routeSegments = routePathSegments(segments, purpose);
+  const pathOnly = pathnameWords(routeSegments);
   const paramKeys = queryParamKeys(url);
   const words = routeWords(pathOnly, paramKeys);
   const actions = actionParameterWords(url);
@@ -355,7 +408,13 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
     purchaseRoute.test(words)
   )
     return 'purchase_control';
-  if (purpose === 'submission' && (matchesPathOrKey(purchase, pathOnly, paramKeys) || purchase.test(words)))
+  if (
+    purpose === 'submission' &&
+    (matchesPathOrKey(purchase, pathOnly, paramKeys) ||
+      purchase.test(words) ||
+      hasTransactionalCommitSegment(routeSegments) ||
+      (hasTransactionalContext(routeSegments) && Boolean(actions && transactionalActionCommitVerb.test(actions))))
+  )
     return 'purchase_control';
   if (actions) {
     if (security.test(actions) || securityRoute.test(actions)) return 'account_security';

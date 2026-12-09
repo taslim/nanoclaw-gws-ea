@@ -280,6 +280,19 @@ export interface BrowserNavigationPolicy {
   /** Runs for each document the rules call ordinary, the page's own top-level one or a frame's. */
   beforeNavigate?(url: URL, document: NavigationDocument): Promise<'ordinary' | 'site_busy' | 'blocked_address'>;
 }
+export type ScriptRefusalRule = 'purchase_control' | 'account_security' | 'speaks_as_principal';
+
+export interface TakeoverScriptRefusal {
+  readonly rule: ScriptRefusalRule;
+  readonly method: string;
+  readonly url: string;
+  readonly resource: string;
+}
+
+export interface TakeoverScriptBlockingOptions {
+  readonly onRefused?: (refusal: TakeoverScriptRefusal) => void;
+}
+
 export interface BrowserNavigationGuard {
   reason(): NavigationRefusal | undefined;
   cause(): BrowserStopCause | undefined;
@@ -298,7 +311,7 @@ export interface BrowserNavigationGuard {
   /** Pushes a long-lived policy scope until `pop()` is invoked (idempotent). */
   pushPolicyScope(policy: BrowserNavigationPolicy): { readonly pop: () => void };
   /** Enables or disables browser-level payment and purchase script blocking for an active takeover. */
-  setTakeoverScriptBlocking(enabled: boolean): void;
+  setTakeoverScriptBlocking(enabled: boolean, options?: TakeoverScriptBlockingOptions): void;
   runWithPolicy<T>(policy: BrowserNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   /**
    * Runs one ordinary action inside its script-request window: from the action's start, through a short settle,
@@ -512,7 +525,7 @@ const NAVIGATION_POLL_MS = 50;
 function refusedScriptRule(
   request: { method: string; url: string },
   admissions: Iterable<ApprovedPress> = [],
-): 'purchase_control' | 'account_security' | 'speaks_as_principal' | undefined {
+): ScriptRefusalRule | undefined {
   if (request.method.toUpperCase() === 'GET') return undefined;
   if (!URL.canParse(request.url)) return 'purchase_control';
   const url = new URL(request.url);
@@ -569,6 +582,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let takeoverScriptBlocking = false;
+  let onTakeoverScriptRefused: ((refusal: TakeoverScriptRefusal) => void) | undefined;
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
   let generation = 0;
@@ -638,11 +652,20 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             },
           }
         : undefined;
+      const takeoverObserver = onTakeoverScriptRefused;
       const takeoverScriptHold: CapturedHold | undefined = takeoverScriptBlocking
         ? {
-            refuses: (request) => refusedScriptRequest(request),
+            refuses: (request) => refusedScriptRule(request) !== undefined,
             refused(request, resource) {
-              recordRefusal('action', { url: request.url, method: request.method, resource }, 'purchase_control');
+              const rule = refusedScriptRule(request) ?? 'purchase_control';
+              recordRefusal('action', { url: request.url, method: request.method, resource }, rule);
+              /* eslint-disable no-catch-all/no-catch-all -- observer callbacks must not disrupt refusal enforcement */
+              try {
+                takeoverObserver?.({ rule, method: request.method, url: request.url, resource });
+              } catch {
+                // no-op
+              }
+              /* eslint-enable no-catch-all/no-catch-all */
             },
           }
         : undefined;
@@ -818,8 +841,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         },
       };
     },
-    setTakeoverScriptBlocking(enabled) {
+    setTakeoverScriptBlocking(enabled, options) {
       takeoverScriptBlocking = enabled;
+      onTakeoverScriptRefused = enabled ? options?.onRefused : undefined;
     },
     async runWithPolicy(scope, operation) {
       const outermost = !policies.length;

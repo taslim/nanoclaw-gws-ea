@@ -293,6 +293,9 @@ it('opens any public page, including booking-entry URLs, and refuses only blocke
     'https://payments.booking.com/pay/methods?token=abc',
     'https://checkout.stripe.com/c/pay/cs_live_123',
     'https://shop.example/orders/purchase-history',
+    'https://www.eventbrite.com/purchase-flow-webapp/',
+    'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create',
+    'https://shop.example/checkout/confirm',
     'https://shop.example/search?q=restaurant',
     'https://www.delta.com/flight-search/search?promo=20%',
     'https://shop.example/search?discount=50%&q=100%',
@@ -317,6 +320,8 @@ it('opens any public page, including booking-entry URLs, and refuses only blocke
     'https://shop.example/api/charge',
     'https://shop.example/orders/confirm-booking',
     'https://shop.example/purchase?options=gift',
+    'https://shop.example/purchase-flow-webapp/submit',
+    'https://www.eventbrite.com/api/v3/events/2005104025115/payin/',
     'https://shop.example/items?purchase=1&options=gift',
     'https://shop.example/checkout?submit=1',
   ]) {
@@ -986,6 +991,20 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
     ['POST', 'https://pay.shopify.com/session'],
     ['POST', 'https://shop.example/api/checkout/submit'],
     ['POST', 'https://shop.example/checkout?submit=1'],
+    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place?expand=ticket_buyer_settings'],
+    ['POST', 'https://www.eventbrite.com/api/v3/events/2005104025115/payin/'],
+    ['POST', 'https://shop.example/purchase-flow-webapp'],
+    ['POST', 'https://shop.example/purchase-flow-webapp/submit'],
+    ['POST', 'https://shop.example/purchase-flow-webapp/confirm'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/confirm'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/complete'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/submit'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/finalize'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/capture'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/authorize'],
+    ['POST', 'https://shop.example/api/v1/checkout/sess_1/submit'],
+    ['POST', 'https://shop.example/purchase-flow-webapp/api/v1/orders/12345?action=place'],
+    ['POST', 'https://shop.example/purchase-flow-webapp%2Fapi%2Fv1%2Forders%2F12345%2Fplace'],
     ['POST', 'https://bistro.example/api/reservations'],
     ['POST', 'https://salon.example/api/bookings?time=19%3A00'],
     ['POST', 'https://salon.example/api/appointments'],
@@ -1005,6 +1024,16 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
     ['GET', 'https://api.stripe.com/v1/elements/sessions'],
     ['GET', 'https://shop.example/account/change-password'],
     ['POST', 'https://shop.example/api/cart/add'],
+    [
+      'POST',
+      'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create?expand=questions,survey,registration_form',
+    ],
+    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345'],
+    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/abandon'],
+    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/email_preferences'],
+    ['POST', 'https://shop.example/api/checkout/shipping/confirm'],
+    ['POST', 'https://shop.example/api/orders/12345/survey/submit'],
+    ['POST', 'https://blog.example/guides/how-to-manage-your-orders/submit'],
     ['POST', 'https://bistro.example/api/reservations/availability'],
     ['POST', 'https://salon.example/api/bookings/search'],
     ['POST', 'https://shop.example/api/search?q=50%'],
@@ -1015,6 +1044,8 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
   expect(classifyNavigationUrl('https://shop.example/api/charge?action=please-change-password-now', 'submission')).toBe(
     'purchase_control',
   );
+  // Button labels keep purchase vocabulary strict even when URL path container prefixes are normalized.
+  expect(classifyControlFacts(button('Purchase flow'))).toBe('purchase_control');
 });
 
 it('isolates auxiliary guard refusals and diagnostic refusals without masking prior refusals or uncovered targets', async () => {
@@ -1388,10 +1419,44 @@ it('supports pushPolicyScope with same-URL challenge POST admission, straddling 
 
   await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => undefined);
 
-  // Active takeover script blocking blocks payment Fetch POST even outside duringAction.
-  guard.setTakeoverScriptBlocking(true);
+  // Active takeover script blocking blocks payment/commit/security/speaking Fetch POSTs even outside duringAction,
+  // allows draft checkout-container endpoints, and notifies the refusal observer with the exact rule.
+  const scriptRefusals: Array<{ rule: string; method: string; url: string; resource: string }> = [];
+  guard.setTakeoverScriptBlocking(true, {
+    onRefused: (refusal) => {
+      scriptRefusals.push(refusal);
+    },
+  });
   expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
+  expect(
+    await pause(
+      'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create?expand=questions',
+      'POST',
+      'Fetch',
+    ),
+  ).toBe('continued');
+  expect(
+    await pause('https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place', 'POST', 'Fetch'),
+  ).toBe('refused');
+  expect(await pause('https://shop.example/account/change-password', 'POST', 'XHR')).toBe('refused');
+  expect(await pause('https://shop.example/reviews/new?action=post-review', 'POST', 'Fetch')).toBe('refused');
   expect(await pause('https://hcaptcha.com/checkcaptcha', 'POST', 'Fetch')).toBe('continued');
+  expect(scriptRefusals).toEqual([
+    { rule: 'purchase_control', method: 'POST', url: 'https://api.stripe.com/v1/tokens', resource: 'fetch' },
+    {
+      rule: 'purchase_control',
+      method: 'POST',
+      url: 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place',
+      resource: 'fetch',
+    },
+    { rule: 'account_security', method: 'POST', url: 'https://shop.example/account/change-password', resource: 'xhr' },
+    {
+      rule: 'speaks_as_principal',
+      method: 'POST',
+      url: 'https://shop.example/reviews/new?action=post-review',
+      resource: 'fetch',
+    },
+  ]);
 
   let aborted = false;
   let releaseBeforeNav: (() => void) | undefined;

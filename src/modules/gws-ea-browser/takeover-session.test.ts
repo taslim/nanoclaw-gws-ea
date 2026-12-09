@@ -14,10 +14,15 @@ import { WebSocket } from 'ws';
 
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
+import { log } from '../../log.js';
 import type { WebPolicy, WebPolicyFile } from '../gws-ea-web/policy.js';
 import { webPolicyDigest } from '../gws-ea-web/policy.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
-import { ensureBrowserNavigationGuard } from './commit-classifier.js';
+import {
+  ensureBrowserNavigationGuard,
+  type TakeoverScriptBlockingOptions,
+  type TakeoverScriptRefusal,
+} from './commit-classifier.js';
 import { connectChrome, createBackgroundPage, type ChromeConnection } from './connection.js';
 import * as controlFacts from './control-facts.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
@@ -365,6 +370,7 @@ describe('TakeoverSessionManager (unit)', () => {
     setTakeoverScriptBlocking: ReturnType<typeof vi.fn>;
     pushedScopes: Array<{ readonly policy: Record<string, unknown>; popped: boolean }>;
     scriptBlockingCalls: boolean[];
+    getScriptRefusedCallback: () => ((refusal: TakeoverScriptRefusal) => void) | undefined;
   };
   let onPageClosedSpy: ReturnType<typeof vi.fn<(stopId: string) => Promise<void>>>;
   let onExpiredSpy: ReturnType<typeof vi.fn<(stopId: string) => Promise<void>>>;
@@ -400,9 +406,11 @@ describe('TakeoverSessionManager (unit)', () => {
     harness = createFakePageHarness('https://shop.example/buy/tickets?item=1');
     const pushedScopes: Array<{ readonly policy: Record<string, unknown>; popped: boolean }> = [];
     const scriptBlockingCalls: boolean[] = [];
+    let scriptRefusedCallback: ((refusal: TakeoverScriptRefusal) => void) | undefined;
     guardMock = {
       pushedScopes,
       scriptBlockingCalls,
+      getScriptRefusedCallback: () => scriptRefusedCallback,
       pushPolicyScope: vi.fn((policy: Record<string, unknown>) => {
         const entry = { policy, popped: false };
         pushedScopes.push(entry);
@@ -412,8 +420,9 @@ describe('TakeoverSessionManager (unit)', () => {
           },
         };
       }),
-      setTakeoverScriptBlocking: vi.fn((enabled: boolean) => {
+      setTakeoverScriptBlocking: vi.fn((enabled: boolean, options?: TakeoverScriptBlockingOptions) => {
         scriptBlockingCalls.push(enabled);
+        scriptRefusedCallback = enabled ? options?.onRefused : undefined;
       }),
     };
 
@@ -730,6 +739,61 @@ describe('TakeoverSessionManager (unit)', () => {
       'other-site.example',
     );
     expect(waiter).toBeUndefined();
+
+    client.ws.close();
+    await client.closed;
+  });
+
+  it('surfaces takeover script refusals as viewer toasts and sanitized host warnings', async () => {
+    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
+    registerPageRedaction(harness.page, 'secret-tenant');
+    registerPageRedaction(harness.page, 'secret-token');
+
+    const client = await connectClient(server!.port, activeStop.takeover_id!);
+    await client.waitForBinaryCount(1);
+
+    const onRefused = guardMock.getScriptRefusedCallback();
+    expect(onRefused).toBeDefined();
+
+    onRefused!({
+      rule: 'purchase_control',
+      method: 'POST',
+      url: 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place?token=sensitive-query',
+      resource: 'fetch',
+    });
+    const purchaseToast = await client.waitForJson((msg) => msg.type === 'toast' && msg.code === 'purchase_control');
+    expect(purchaseToast.message).toBe('A payment or order request was blocked during this security check.');
+    expect(warnSpy).toHaveBeenCalledWith(
+      'Blocked script request during takeover',
+      expect.objectContaining({
+        stopId: activeStop.id,
+        jobId: activeStop.job_id,
+        rule: 'purchase_control',
+        method: 'POST',
+        resource: 'fetch',
+        host: 'www.eventbrite.com',
+        pathname: '/purchase-flow-webapp/api/v1/orders/12345/place',
+      }),
+    );
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('sensitive-query');
+
+    // Private hostnames and secrets embedded in paths are redacted in host warnings.
+    onRefused!({
+      rule: 'account_security',
+      method: 'POST',
+      url: 'https://secret-tenant.example/account/secret-token/change-password',
+      resource: 'xhr',
+    });
+    const securityToast = await client.waitForJson((msg) => msg.type === 'toast' && msg.code === 'account_security');
+    expect(securityToast.message).toBe('An account security request was blocked during this security check.');
+    expect(warnSpy).toHaveBeenLastCalledWith(
+      'Blocked script request during takeover',
+      expect.objectContaining({
+        rule: 'account_security',
+        host: '[redacted]',
+        pathname: '[redacted]',
+      }),
+    );
 
     client.ws.close();
     await client.closed;
