@@ -777,7 +777,7 @@ describe('TakeoverSessionManager (unit)', () => {
     );
     expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('sensitive-query');
 
-    // Private hostnames and secrets embedded in paths are redacted in host warnings.
+    // Private hostnames and secrets embedded in raw, percent-encoded, or malformed paths are redacted.
     onRefused!({
       rule: 'account_security',
       method: 'POST',
@@ -794,6 +794,38 @@ describe('TakeoverSessionManager (unit)', () => {
         pathname: '[redacted]',
       }),
     );
+
+    onRefused!({
+      rule: 'account_security',
+      method: 'POST',
+      url: 'https://www.example.com/account/%73ecret-token/change-password',
+      resource: 'fetch',
+    });
+    expect(warnSpy).toHaveBeenLastCalledWith(
+      'Blocked script request during takeover',
+      expect.objectContaining({
+        rule: 'account_security',
+        host: 'www.example.com',
+        pathname: '[redacted]',
+      }),
+    );
+
+    onRefused!({
+      rule: 'account_security',
+      method: 'POST',
+      url: 'https://www.example.com/account/%ZZ/change-password',
+      resource: 'fetch',
+    });
+    expect(warnSpy).toHaveBeenLastCalledWith(
+      'Blocked script request during takeover',
+      expect.objectContaining({
+        rule: 'account_security',
+        host: 'www.example.com',
+        pathname: '[redacted]',
+      }),
+    );
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('%73ecret-token');
+    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('secret-token');
 
     client.ws.close();
     await client.closed;

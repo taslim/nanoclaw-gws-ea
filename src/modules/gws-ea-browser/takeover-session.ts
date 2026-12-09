@@ -295,6 +295,27 @@ function sendScriptRefusedToast(ws: WebSocket, rule: ScriptRefusalRule): void {
   sendJson(ws, { type: 'toast', code: rule, message });
 }
 
+function safeRefusedPathname(page: Page, pathname: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error;
+    return '[redacted]';
+  }
+  const safeRaw = stripUnsafeChars(pathname);
+  const safeDecoded = stripUnsafeChars(decoded);
+  if (
+    redactPageText(page, pathname) !== pathname ||
+    redactPageText(page, decoded) !== decoded ||
+    redactPageText(page, safeRaw) !== safeRaw ||
+    redactPageText(page, safeDecoded) !== safeDecoded
+  ) {
+    return '[redacted]';
+  }
+  return safeRaw;
+}
+
 function safeRefusedRequestTarget(page: Page, rawUrl: string): { readonly host: string; readonly pathname: string } {
   if (!URL.canParse(rawUrl)) return { host: '[invalid]', pathname: '' };
   const parsed = new URL(rawUrl);
@@ -302,9 +323,7 @@ function safeRefusedRequestTarget(page: Page, rawUrl: string): { readonly host: 
   const asciiHost = stripUnsafeChars(parsed.hostname);
   const hostPrivate = pageHostnameIsPrivate(page, asciiHost) || redactPageText(page, asciiHost) !== asciiHost;
   const host = hostPrivate ? '[redacted]' : asciiHost;
-  const safePath =
-    redactPageText(page, parsed.pathname) === parsed.pathname ? stripUnsafeChars(parsed.pathname) : '[redacted]';
-  return { host, pathname: safePath };
+  return { host, pathname: safeRefusedPathname(page, parsed.pathname) };
 }
 
 export function stripUnsafeChars(value: string): string {

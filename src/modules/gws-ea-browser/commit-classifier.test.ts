@@ -996,12 +996,20 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
     ['POST', 'https://shop.example/purchase-flow-webapp'],
     ['POST', 'https://shop.example/purchase-flow-webapp/submit'],
     ['POST', 'https://shop.example/purchase-flow-webapp/place'],
+    ['POST', 'https://shop.example/purchase-flow-webapp/orders/123/place-your-order-now'],
+    ['POST', 'https://shop.example/purchase-flow-webapp/complete-your-order-now'],
     ['POST', 'https://shop.example/api/v1/orders/12345/confirm'],
     ['POST', 'https://shop.example/api/v1/orders/12345/complete'],
     ['POST', 'https://shop.example/api/v1/orders/12345/submit'],
     ['POST', 'https://shop.example/api/v1/orders/12345/finalize'],
     ['POST', 'https://shop.example/api/v1/orders/12345/capture'],
     ['POST', 'https://shop.example/api/v1/orders/12345/authorize'],
+    ['POST', 'https://shop.example/api/v1/orders/12345?action=submit'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/submit-order'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/place'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/orders/789/submit'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=submit_order'],
+    ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=place'],
     ['POST', 'https://shop.example/api/v1/checkout/sess_1/submit'],
     ['POST', 'https://shop.example/purchase-flow-webapp/api/v1/orders/12345?action=place'],
     ['POST', 'https://shop.example/purchase-flow-webapp%2Fapi%2Fv1%2Forders%2F12345%2Fplace'],
@@ -1034,6 +1042,10 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
     ['POST', 'https://shop.example/api/checkout/shipping/confirm'],
     ['POST', 'https://shop.example/checkout/complete'],
     ['POST', 'https://shop.example/api/orders/12345/survey/submit'],
+    ['POST', 'https://shop.example/api/orders/12345/surveys/456/submit'],
+    ['POST', 'https://shop.example/api/orders/12345/survey?action=submit'],
+    ['POST', 'https://shop.example/api/orders/12345/surveys/456?action=submit'],
+    ['POST', 'https://shop.example/api/checkout/shipping/addresses/addr_1?action=confirm'],
     ['POST', 'https://blog.example/guides/how-to-manage-your-orders/submit'],
     ['POST', 'https://bistro.example/api/reservations/availability'],
     ['POST', 'https://salon.example/api/bookings/search'],
@@ -1043,6 +1055,18 @@ it('refuses only non-GET script requests to payment processors or purchase, secu
   ])
     expect(refusedScriptRequest({ method, url }), `${method} ${url}`).toBe(false);
   expect(classifyNavigationUrl('https://shop.example/api/charge?action=please-change-password-now', 'submission')).toBe(
+    'purchase_control',
+  );
+  expect(
+    classifyNavigationUrl('https://shop.example/purchase-flow-webapp/orders/123/place-your-order-now', 'submission'),
+  ).toBe('purchase_control');
+  expect(classifyNavigationUrl('https://shop.example/api/orders/12345/surveys/456/submit', 'submission')).toBe(
+    'ordinary',
+  );
+  expect(classifyNavigationUrl('https://shop.example/api/orders/12345/survey?action=submit', 'submission')).toBe(
+    'ordinary',
+  );
+  expect(classifyNavigationUrl('https://shop.example/api/orders/12345?action=submit', 'submission')).toBe(
     'purchase_control',
   );
   // Button labels keep purchase vocabulary strict even when URL path container prefixes are normalized.
