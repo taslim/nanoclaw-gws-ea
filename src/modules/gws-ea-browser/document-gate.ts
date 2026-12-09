@@ -14,6 +14,8 @@ export interface PausedDocument {
   url: string;
   method: string;
   headers: Record<string, string>;
+  /** What a POST document sends: empty for none, undefined when Chrome did not hand the body over whole. */
+  readonly body?: string;
   /**
    * The document is the guarded page's own top-level document. A frame's document, or a window's the page
    * opened, is not: its page decides it, by that page's site.
@@ -28,6 +30,8 @@ export interface HeldRequest {
   readonly url: string;
   /** What the request sends: empty for none, undefined when Chrome did not hand the body over whole. */
   readonly body?: string;
+  /** Request headers as Chrome paused the request. */
+  readonly headers?: Readonly<Record<string, string>>;
 }
 /** A page's credential holds as they stood when one request paused. */
 export interface CapturedHold {
@@ -259,6 +263,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         const request: HeldRequest = {
           method: event.request.method,
           url: event.request.url,
+          headers: event.request.headers,
           get body() {
             body ??= { value: requestBody(event.request) };
             return body.value;
@@ -281,10 +286,15 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         for (const page of owner.refuse) captured.get(page)?.refuse();
         return { allow: false };
       }
+      let docBody: { readonly value: string | undefined } | undefined;
       const document: PausedDocument = {
         url: event.request.url,
         method: event.request.method,
         headers: event.request.headers,
+        get body() {
+          docBody ??= { value: requestBody(event.request) };
+          return docBody.value;
+        },
         topLevel: topOf === owner.page,
       };
       // A page whose guard registered after this request paused had none when it paused.

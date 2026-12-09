@@ -61,6 +61,54 @@ export function releasePageSecret(page: Page, value: string): void {
   stateFor(page).activeSecrets.delete(value);
 }
 
+/** Expands a PAN into raw digits plus standard 4-4-4-4 and 4-6-5 space/dash groupings for redaction and leak checks. */
+export function formatPanVariants(pan: string): string[] {
+  const trimmed = pan.trim();
+  if (!trimmed) return [];
+  const digits = trimmed.replace(/\D+/gu, '');
+  if (digits.length < 13) return [trimmed];
+  const variants = new Set<string>([trimmed, digits]);
+  const fourGroups = digits.match(/.{1,4}/gu);
+  if (fourGroups && fourGroups.length > 1) {
+    variants.add(fourGroups.join(' '));
+    variants.add(fourGroups.join('-'));
+  }
+  if (digits.length === 15) {
+    const amex = [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 15)];
+    variants.add(amex.join(' '));
+    variants.add(amex.join('-'));
+  }
+  return [...variants];
+}
+
+/**
+ * Registers high-entropy payment secrets (PAN + formatted variants, and/or Link Pay Token) and taints every current
+ * document loader before any byte reaches Chrome. Bare 3-4 digit CVCs are deliberately excluded from global substring
+ * redaction to avoid corrupting unrelated numbers; CVC exposure is prevented via document tainting, structured key-pair
+ * leak checks, and isolated-world DOM clearing.
+ */
+export async function registerPagePaymentSecrets(
+  page: Page,
+  input: { readonly pan?: string; readonly lpt?: string },
+): Promise<readonly string[]> {
+  const values = [
+    ...(input.pan ? formatPanVariants(input.pan) : []),
+    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
+  ];
+  for (const value of values) registerPageSecret(page, value);
+  if (values.length > 0) {
+    for (const value of values) await bindPageSecretDocuments(page, value);
+  } else {
+    const state = stateFor(page);
+    for (const loader of await documentLoaders(page)) state.secretDocumentLoaders.add(loader);
+  }
+  return values;
+}
+
+export function releasePagePaymentSecrets(page: Page, values: readonly string[]): void {
+  for (const value of values) releasePageSecret(page, value);
+}
+
 /**
  * Whether a field in any frame still holds a value the host filled and has not released: a fill whose clearing
  * failed, until its job closes. A read that cannot complete counts as finding one.
@@ -68,11 +116,21 @@ export function releasePageSecret(page: Page, value: string): void {
 export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
   const active = stateFor(page).activeSecrets;
   if (!active.size) return false;
+  const activePanDigits = new Set(
+    [...active].map((value) => value.replace(/\D+/gu, '')).filter((digits) => digits.length >= 13),
+  );
   for (const frame of page.frames()) {
     let elements: ElementHandle[] = [];
     try {
       elements = await frame.locator('input,textarea').elementHandles();
-      for (const element of elements) if (active.has(await element.inputValue())) return true;
+      for (const element of elements) {
+        const value = await element.inputValue();
+        if (active.has(value)) return true;
+        if (activePanDigits.size) {
+          const digits = value.replace(/\D+/gu, '');
+          if (digits.length >= 13 && activePanDigits.has(digits)) return true;
+        }
+      }
       // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable field may hold the value; fail closed
     } catch {
       return true;

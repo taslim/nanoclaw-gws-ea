@@ -1,4 +1,5 @@
 import type { ElementHandle, Page } from 'playwright-core';
+import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
 import {
@@ -77,7 +78,13 @@ export async function approvedPress(
   page: Page,
   element: ElementHandle,
   flow: ReviewedMerchantFlow | undefined,
-  checkout: { readonly origin: string } | undefined,
+  checkout:
+    | {
+        readonly origin: string;
+        readonly allowedOrigins?: readonly string[];
+        readonly allowedSites?: readonly string[];
+      }
+    | undefined,
 ): Promise<ApprovedPress | undefined> {
   if (flow) {
     if (!flow.verifyPurchaseControl || !(await flow.verifyPurchaseControl(page, element))) return undefined;
@@ -96,9 +103,16 @@ export async function approvedPress(
     !(await genericCheckoutSignature.verifyPurchaseControl?.(page, element))
   )
     return undefined;
+  const extraOrigins = new Set(checkout.allowedOrigins ?? []);
+  const extraSites = new Set((checkout.allowedSites ?? []).map((site) => site.toLowerCase()));
   return {
     origin: checkout.origin,
-    matches: (url) => url.origin === checkout.origin,
+    matches: (url) => {
+      if (url.origin === checkout.origin || extraOrigins.has(url.origin)) return true;
+      if (!extraSites.size) return false;
+      const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
+      return site !== undefined && extraSites.has(site);
+    },
     classify: (url) => {
       const nav = classifyNavigationUrl(url.href, 'submission');
       return nav === 'ordinary' && isPurchaseSubmissionUrl(url.href) ? 'purchase_control' : nav;

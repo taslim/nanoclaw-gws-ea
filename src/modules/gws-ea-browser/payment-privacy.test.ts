@@ -1,0 +1,245 @@
+import type { Page } from 'playwright-core';
+import { describe, expect, it } from 'vitest';
+
+import { isPaymentFrameUrl, isStripePaymentFrameUrl, paymentDestinationSitesForCardFrames } from './control-facts.js';
+import type { HeldRequest } from './document-gate.js';
+import {
+  formatPanVariants,
+  redactPageData,
+  redactPageText,
+  registerPagePaymentSecrets,
+  releasePagePaymentSecrets,
+  sanitizeBrowserUrl,
+} from './page-privacy.js';
+import { holdRefusesDocument, holdRefusesRequest, readTexts, sentForms, type PlacedHold } from './submission-hold.js';
+
+function fakePage(loaderId = 'loader-1'): Page {
+  const session = {
+    send: async (method: string) => {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { loaderId } } };
+      return {};
+    },
+    once: () => undefined,
+    detach: async () => undefined,
+  };
+  return {
+    context: () => ({ newCDPSession: async () => session }),
+    once: () => undefined,
+    frames: () => [],
+    url: () => 'https://merchant.example/checkout',
+  } as unknown as Page;
+}
+
+function makePaymentHold(allowedSites: ReadonlySet<string>, values: readonly string[], cvcValue?: string): PlacedHold {
+  return {
+    onSite: {
+      sites: allowedSites,
+      values,
+      cvcValue,
+      allowSecretFreeDocuments: true,
+    },
+    forms: sentForms(values),
+  };
+}
+
+describe('payment frame & destination site classification', () => {
+  it('recognizes verified Stripe payment frames and rejects merchant or non-payment frames', () => {
+    expect(isStripePaymentFrameUrl('https://checkout.stripe.com/c/pay/cs_live_123')).toBe(true);
+    expect(isStripePaymentFrameUrl('https://js.stripe.com/v3/elements-inner-payment-abc.html')).toBe(true);
+    expect(isStripePaymentFrameUrl('https://js.stripe.com/v3/elements-inner-address-abc.html')).toBe(false);
+    expect(isStripePaymentFrameUrl('https://merchant.example/checkout')).toBe(false);
+    expect(isStripePaymentFrameUrl('http://checkout.stripe.com/c/pay/cs_123')).toBe(false);
+    expect(isPaymentFrameUrl('https://assets.braintreegateway.com/web/3.100.0/html/hosted-fields-frame.min.html')).toBe(
+      true,
+    );
+  });
+
+  it('derives PAN/CVC allowedSites strictly from card_number and cvc frames only', () => {
+    const stripe = paymentDestinationSitesForCardFrames(
+      'https://js.stripe.com',
+      'https://js.stripe.com',
+      'merchant.example',
+    );
+    expect(stripe).toEqual(new Set(['stripe.com', 'stripe.network']));
+    expect(stripe?.has('merchant.example')).toBe(false);
+
+    const adyen = paymentDestinationSitesForCardFrames(
+      'https://checkoutshopper-live.adyen.com',
+      'https://checkoutshopper-live.adyen.com',
+      'merchant.example',
+    );
+    expect(adyen).toEqual(new Set(['adyen.com', 'adyenpayments.com']));
+
+    const firstParty = paymentDestinationSitesForCardFrames(
+      'https://shop.merchant.example',
+      'https://shop.merchant.example',
+      'merchant.example',
+    );
+    expect(firstParty).toEqual(new Set(['merchant.example']));
+
+    // Mismatched or untrusted origins fail closed.
+    expect(
+      paymentDestinationSitesForCardFrames('https://js.stripe.com', 'https://evil.example', 'merchant.example'),
+    ).toBeUndefined();
+    expect(
+      paymentDestinationSitesForCardFrames('http://js.stripe.com', 'https://js.stripe.com', 'merchant.example'),
+    ).toBeUndefined();
+  });
+});
+
+describe('registerPagePaymentSecrets redaction without 3-digit CVC oracle', () => {
+  it('redacts raw, space-grouped, and dash-grouped Visa/Amex PANs and LPT without redacting ordinary 3-digit numbers', async () => {
+    const page = fakePage();
+    const pan16 = '4242424242424242';
+    const pan15 = '378282246310005';
+    const lpt = 'lpt_live_superSecretTokenValue987654321';
+
+    expect(formatPanVariants(pan16)).toEqual(
+      expect.arrayContaining(['4242424242424242', '4242 4242 4242 4242', '4242-4242-4242-4242']),
+    );
+    expect(formatPanVariants(pan15)).toEqual(
+      expect.arrayContaining(['378282246310005', '3782 822463 10005', '3782-822463-10005']),
+    );
+
+    const registered = await registerPagePaymentSecrets(page, { pan: pan16, lpt });
+    await registerPagePaymentSecrets(page, { pan: pan15 });
+
+    expect(redactPageText(page, `Card ${pan16} / 4242 4242 4242 4242 / 4242-4242-4242-4242`)).toBe(
+      'Card [redacted] / [redacted] / [redacted]',
+    );
+    expect(redactPageText(page, 'Amex 3782 822463 10005 token lpt_live_superSecretTokenValue987654321')).toBe(
+      'Amex [redacted] token [redacted]',
+    );
+    // Unrelated 3-digit numbers (order IDs, prices, ports) must NOT be redacted.
+    expect(redactPageText(page, 'Order #742 total $123.00 port 8443')).toBe('Order #742 total $123.00 port 8443');
+
+    expect(redactPageData(page, { nested: { card: '4242 4242 4242 4242', order: '742' } })).toEqual({
+      nested: { card: '[redacted]', order: '742' },
+    });
+    expect(sanitizeBrowserUrl(page, `https://merchant.example/done?x=${lpt}&ok=1`)).toBe(
+      'https://merchant.example/done?ok=1',
+    );
+
+    // Releasing active secrets preserves redaction for the page lifetime.
+    releasePagePaymentSecrets(page, registered);
+    expect(redactPageText(page, pan16)).toBe('[redacted]');
+  });
+});
+
+describe('holdOnPaymentDestinations request & document enforcement', () => {
+  const pan = '4242424242424242';
+  const cvc = '742';
+  const stripeSites = new Set(['stripe.com', 'stripe.network']);
+  const hold = makePaymentHold(stripeSites, formatPanVariants(pan), cvc);
+
+  const checkRequest = (req: HeldRequest, site: string | undefined): boolean =>
+    holdRefusesRequest(hold, req, site, () =>
+      readTexts([req.url, req.body ?? '', ...Object.values(req.headers ?? {})]),
+    );
+  const checkDocument = (doc: HeldRequest, site: string | undefined): boolean =>
+    holdRefusesDocument(hold, doc, site, () =>
+      readTexts([doc.url, doc.body ?? '', ...Object.values(doc.headers ?? {})]),
+    );
+
+  it('allows PAN POST to allowed processor site and allows secret-free merchant form POST', () => {
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://api.stripe.com/v1/payment_methods',
+          body: `card[number]=${pan}&card[cvc]=${cvc}`,
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        },
+        'stripe.com',
+      ),
+    ).toBe(false);
+
+    // Secret-free merchant form POST carrying only a tokenized pm_ ID and unrelated 3-digit order number succeeds.
+    expect(
+      checkDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345&item_count=742',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        },
+        'merchant.example',
+      ),
+    ).toBe(false);
+  });
+
+  it('blocks PAN and structured CVC exfiltration to merchant or third-party sites in body, headers, or URL', () => {
+    // Merchant site is NOT in stripeSites -> raw or space-formatted PAN POST must be refused.
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/collect',
+          body: JSON.stringify({ card: '4242 4242 4242 4242' }),
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+
+    // Base64 PAN to evil.example refused.
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: Buffer.from(pan, 'utf8').toString('base64'),
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+
+    // Structured CVC key-value exfiltration to evil.example refused.
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: '{"security_code":"742"}',
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+
+    // PAN in custom header or Referer refused unconditionally, even to allowed processor site!
+    expect(
+      checkRequest(
+        {
+          method: 'GET',
+          url: 'https://api.stripe.com/v1/pixel',
+          body: '',
+          headers: { referer: `https://merchant.example/?c=${pan}` },
+        },
+        'stripe.com',
+      ),
+    ).toBe(true);
+
+    // PAN in GET URL refused unconditionally, even to allowed processor site!
+    expect(
+      checkDocument(
+        {
+          method: 'GET',
+          url: `https://checkout.stripe.com/done?card=${pan}`,
+          body: '',
+        },
+        'stripe.com',
+      ),
+    ).toBe(true);
+
+    // Unreadable POST body to outside site fails closed.
+    expect(
+      checkDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: undefined,
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+  });
+});

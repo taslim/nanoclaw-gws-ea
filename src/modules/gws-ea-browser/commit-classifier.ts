@@ -106,9 +106,13 @@ export interface PurchaseAuthorityPress {
   commitStarted(): Promise<void>;
   /**
    * A generic checkout's origin, for a page no reviewed flow reads: its control must sit in a document of this
-   * origin, and the press loads its own routes there.
+   * origin, and the press loads its own routes there (plus any bound processor origins/sites during payment commit).
    */
-  readonly checkout?: { readonly origin: string };
+  readonly checkout?: {
+    readonly origin: string;
+    readonly allowedOrigins?: readonly string[];
+    readonly allowedSites?: readonly string[];
+  };
 }
 
 export interface ActivationIntent {
@@ -714,7 +718,8 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         if (!known) {
           const site = heldSiteOf(request.url);
           let read: readonly string[] | undefined;
-          const texts = (): readonly string[] => (read ??= readTexts([request.url, request.body ?? '']));
+          const texts = (): readonly string[] =>
+            (read ??= readTexts([request.url, request.body ?? '', ...Object.values(request.headers ?? {})]));
           const refusing = holds.filter((held) => holdRefusesRequest(held, request, site, texts));
           known = { refused: refusing.length > 0, sited: refusing.some((held) => held !== undefined) };
           verdicts.set(request, known);
@@ -764,7 +769,10 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         ...(takeoverScriptHold ? { takeoverScriptHold } : {}),
         async decide(document) {
           const site = heldSiteOf(document.url);
-          const refusing = holds.filter((held) => holdRefusesDocument(held, document, site));
+          let docRead: readonly string[] | undefined;
+          const docTexts = (): readonly string[] =>
+            (docRead ??= readTexts([document.url, document.body ?? '', ...Object.values(document.headers ?? {})]));
+          const refusing = holds.filter((held) => holdRefusesDocument(held, document, site, docTexts));
           if (refusing.length) {
             const sited = refusing.filter((held): held is PlacedHold => held !== undefined);
             if (sited.length) {

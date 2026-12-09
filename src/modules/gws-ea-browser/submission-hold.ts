@@ -2,12 +2,21 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserNavigationGuard } from './commit-classifier.js';
 import type { HeldRequest } from './document-gate.js';
 
-/** Where a credential hold lets host-filled values go. */
+/** Where a credential or payment hold lets host-filled values go. */
 export interface SubmissionSite {
-  /** The registrable domain the filled values stay on. */
-  readonly site: string;
-  /** The values the host filled: a request to another site that carries one is refused. */
+  /** Single registrable domain the filled values stay on (credential holds). */
+  readonly site?: string;
+  /** Set of allowed registrable domains for payment processor tokenization / LPT exchange. */
+  readonly sites?: ReadonlySet<string>;
+  /** The values the host filled: a request carrying one outside allowed sites (or in URL/headers) is refused. */
   readonly values: readonly string[];
+  /** Optional 3-4 digit CVC guarded via structured key-value context rather than bare substring matching. */
+  readonly cvcValue?: string;
+  /**
+   * When true, non-GET document submissions to sites outside `sites` (e.g. a merchant checkout form carrying only
+   * a tokenized payment method id) are permitted once URL, headers, and readable body are verified secret-free.
+   */
+  readonly allowSecretFreeDocuments?: boolean;
   /**
    * Hears each document the hold refused for leaving the site. A refused script request only records a diagnostic:
    * a sign-in page's own telemetry beacons do not make its sign-in fail.
@@ -47,6 +56,29 @@ function carriesForms(read: readonly string[], forms: readonly string[]): boolea
   return forms.some((form) => read.some((text) => text.includes(form)));
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function carriesStructuredCvc(read: readonly string[], cvcValue: string | undefined): boolean {
+  if (!cvcValue || !/^\d{3,4}$/u.test(cvcValue)) return false;
+  const pattern = new RegExp(
+    `(?:^|[&?;,\\s{"'])(?:[\\w.\\[\\]-]*(?:cvc|cvv2?|cid|csc|security[_-]?code|card[_-]?code|verification[_-]?code))["']?\\s*[:=]\\s*["']?${escapeRegExp(cvcValue)}(?=$|[&;,\\s}"'])`,
+    'iu',
+  );
+  return read.some((text) => pattern.test(text));
+}
+
+function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolean {
+  if (!site) return false;
+  if (onSite.sites) return onSite.sites.has(site);
+  return site === onSite.site;
+}
+
+function urlAndHeaderTexts(request: HeldRequest): readonly string[] {
+  return readTexts([request.url, ...Object.values(request.headers ?? {})]);
+}
+
 /** Whether an address carries any of `values`, in any form a page script commonly sends one. */
 export function carriesSecret(url: URL, values: readonly string[]): boolean {
   return carriesForms(readTexts([url.href, ...url.searchParams.values(), url.hash]), sentForms(values));
@@ -67,22 +99,56 @@ export function holdOnSite(
   return () => guard.allowSubmissions(authority);
 }
 
+/**
+ * Holds `guard`'s page during host-sealed payment entry: PAN/LPT and structured CVC values may only be sent in
+ * non-GET bodies to `allowedSites`, are refused unconditionally in any URL or header (even to allowed sites), and
+ * secret-free merchant form submissions outside `allowedSites` remain allowed when their full body is verified clean.
+ */
+export function holdOnPaymentDestinations(
+  guard: BrowserNavigationGuard,
+  allowedSites: ReadonlySet<string>,
+  values: readonly string[],
+  options: { readonly cvcValue?: string; readonly departed?: () => void } = {},
+): () => void {
+  const authority = `payment-dest:${randomUUID()}`;
+  guard.holdSubmissions(authority, {
+    sites: allowedSites,
+    values,
+    allowSecretFreeDocuments: true,
+    ...(options.cvcValue ? { cvcValue: options.cvcValue } : {}),
+    ...(options.departed ? { departed: options.departed } : {}),
+  });
+  return () => guard.allowSubmissions(authority);
+}
+
 /** A sited hold with its values' sent forms read once, as it was placed. */
 export interface PlacedHold {
   readonly onSite: SubmissionSite;
   readonly forms: readonly string[];
 }
 
-/** A document leaves by being sent anywhere but the site as anything but a GET. */
+/** A document leaves by carrying secrets in URL/headers, or (for credential holds) being sent off-site as non-GET. */
 export function holdRefusesDocument(
   hold: PlacedHold | undefined,
   document: HeldRequest,
   site: string | undefined,
+  read?: () => readonly string[],
 ): boolean {
-  return !hold || (document.method.toUpperCase() !== 'GET' && site !== hold.onSite.site);
+  if (!hold) return true;
+  if (hold.onSite.sites) {
+    const headerUrl = urlAndHeaderTexts(document);
+    if (carriesForms(headerUrl, hold.forms) || carriesStructuredCvc(headerUrl, hold.onSite.cvcValue)) return true;
+    if (document.method.toUpperCase() === 'GET') return false;
+    if (isAllowedSite(hold.onSite, site)) return false;
+    if (!hold.onSite.allowSecretFreeDocuments) return true;
+    if (document.body === undefined) return true;
+    const allTexts = read ? read() : readTexts([document.url, document.body, ...Object.values(document.headers ?? {})]);
+    return carriesForms(allTexts, hold.forms) || carriesStructuredCvc(allTexts, hold.onSite.cvcValue);
+  }
+  return document.method.toUpperCase() !== 'GET' && !isAllowedSite(hold.onSite, site);
 }
 
-/** Any other request leaves only by carrying a filled value to another site, or a body the gate could not read. */
+/** Any other request leaves only by carrying a filled value outside allowed sites, in URL/headers, or unreadable body. */
 export function holdRefusesRequest(
   hold: PlacedHold | undefined,
   request: HeldRequest,
@@ -90,6 +156,14 @@ export function holdRefusesRequest(
   read: () => readonly string[],
 ): boolean {
   if (!hold) return true;
-  if (site === hold.onSite.site) return false;
+  if (hold.onSite.sites) {
+    const headerUrl = urlAndHeaderTexts(request);
+    if (carriesForms(headerUrl, hold.forms) || carriesStructuredCvc(headerUrl, hold.onSite.cvcValue)) return true;
+    if (isAllowedSite(hold.onSite, site)) return false;
+    if (request.body === undefined) return true;
+    const allTexts = read();
+    return carriesForms(allTexts, hold.forms) || carriesStructuredCvc(allTexts, hold.onSite.cvcValue);
+  }
+  if (isAllowedSite(hold.onSite, site)) return false;
   return request.body === undefined || carriesForms(read(), hold.forms);
 }
