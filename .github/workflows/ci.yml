@@ -201,10 +201,27 @@ jobs:
             exit 1
           fi
 
+  tla:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Ensure Java runtime for TLC
+        run: |
+          if ! command -v java >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends default-jre-headless
+          fi
+      - name: Verify TLA+ payment lifecycle specs
+        run: bash scripts/verify-tla.sh
+
   # Repository rules require exact `ci`; always run it so matrix failures remain blocking.
   ci:
     if: always()
-    needs: [checks, test, container-test, iron-front, skill-pins]
+    needs: [checks, test, container-test, iron-front, skill-pins, tla]
     permissions: {}
     runs-on: ubuntu-26.04
     steps:
@@ -214,6 +231,7 @@ jobs:
           test "${{ needs.container-test.result }}" = success
           test "${{ needs.iron-front.result }}" = success
           test "${{ needs.skill-pins.result }}" = success
+          test "${{ needs.tla.result }}" = success
 
   # The single check the main ruleset will require, in every repo under the same
   # name. Evaluates the exact same upstream jobs as `ci` in parallel so neither
@@ -222,7 +240,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [checks, test, container-test, iron-front, skill-pins]
+    needs: [checks, test, container-test, iron-front, skill-pins, tla]
     permissions: {}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -234,3 +252,4 @@ jobs:
           test "${{ needs.container-test.result }}" = success
           test "${{ needs.iron-front.result }}" = success
           test "${{ needs.skill-pins.result }}" = success
+          test "${{ needs.tla.result }}" = success
