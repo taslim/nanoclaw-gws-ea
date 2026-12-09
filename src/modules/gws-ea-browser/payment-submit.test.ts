@@ -707,7 +707,16 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         await iframeNavPage.evaluate(`(() => {
           document.getElementById('checkout-frame').src = 'https://shop.example/pay/first-party-confirmed';
         })()`);
-        await iframeNavPage.waitForLoadState('networkidle');
+        await expect
+          .poll(async () => {
+            const f = iframeNavPage.frames().find((frame) => frame.url().includes('/pay/first-party-confirmed'));
+            if (!f) return '';
+            return f
+              .locator('#order-ref')
+              .inputValue()
+              .catch(() => '');
+          })
+          .toBe('742');
         const closeIframeNav = vi.fn(async () => undefined);
         expect(
           await settleFilledPaymentSecrets(iframeNavPage, innerSurface, innerSecrets, closeIframeNav, {
@@ -831,7 +840,16 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           const f = document.getElementById('cvc-frame');
           f.src = 'https://js.stripe.com/v3/remount-cvc-frame-2';
         })()`);
-        await remountPage.waitForLoadState('networkidle');
+        await expect
+          .poll(async () => {
+            const f = remountPage.frames().find((frame) => frame.url().includes('/v3/remount-cvc-frame-2'));
+            if (!f) return 0;
+            return f
+              .locator('input[name="cvc"]')
+              .count()
+              .catch(() => 0);
+          })
+          .toBe(1);
         const closeRemount = vi.fn(async () => undefined);
         expect(
           await settleFilledPaymentSecrets(remountPage, remountSurface, remountSecrets, closeRemount, {
@@ -898,9 +916,13 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         if (!restoredSurface || restoredSurface.kind !== 'card_form') return;
         const restoredSecrets = await registerPagePaymentSecrets(restorePage, { pan: TEST_CARD.pan });
         const restoredWritten = new Set<number>();
+        const restoredPreNodes: PreExistingCvcNode[] = [];
+        const restoredLoaders = new Map<string, string>();
         expect(
           await fillNativePaymentGroup(restorePage, restoredSurface, TEST_CARD, undefined, {
             writtenFields: restoredWritten,
+            preExistingCvcNodes: restoredPreNodes,
+            checkoutFrameLoaders: restoredLoaders,
           }),
         ).toBe('filled');
         await restorePage.evaluate(`(() => {
@@ -909,12 +931,18 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
           aux.value = ${JSON.stringify(TEST_CARD.cvc)};
         })()`);
-        const closeRestored = vi.fn(async () => undefined);
+        let restoredMirrorBeforeClose = '';
+        const closeRestored = vi.fn(async () => {
+          restoredMirrorBeforeClose = (await restorePage.locator('#merchant-mirror').textContent()) ?? '';
+        });
         await settleFilledPaymentSecrets(restorePage, restoredSurface, restoredSecrets, closeRestored, {
           writtenFields: restoredWritten,
           cvcValue: TEST_CARD.cvc,
+          preExistingCvcNodes: restoredPreNodes,
+          checkoutFrameLoaders: restoredLoaders,
         });
         expect(closeRestored).toHaveBeenCalledTimes(1);
+        expect(restoredMirrorBeforeClose).toBe(TEST_CARD.cvc);
       } finally {
         await restorePage.close();
       }
