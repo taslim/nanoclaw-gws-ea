@@ -5,6 +5,7 @@ import path from 'node:path';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import {
+  normalizePaymentIsoTimestamp,
   notifyPaymentProviderDisconnected,
   validatePublicHttpsUrl,
   type BrowserPaymentProvider,
@@ -19,6 +20,7 @@ import {
   type PaymentInstrumentKind,
   type PaymentNextAction,
   type PaymentNextActionResolution,
+  type PaymentOrphanLookupResult,
   type PaymentProviderAvailability,
 } from '../gws-ea-browser/payment-provider.js';
 import { startPublicBrowserProxy } from '../gws-ea-browser/proxy.js';
@@ -55,6 +57,7 @@ interface LinkCommandOutput {
 
 export interface LinkPaymentProviderOptions {
   readonly store?: () => Promise<ConnectionsStore | undefined>;
+  readonly commandTimeoutMs?: number;
 }
 
 function linkCatalogEntry(): HostCliEntry {
@@ -147,7 +150,7 @@ function extractNextAction(payload: Record<string, unknown>): PaymentNextAction 
     displayMessage,
     actionUrl: validateNextActionUrl(raw.action_url),
     resolution: mapNextActionResolution(raw.resolution),
-    expiresAt: typeof raw.expires_at === 'string' ? raw.expires_at : null,
+    expiresAt: normalizePaymentIsoTimestamp(raw.expires_at) ?? null,
   };
 }
 
@@ -239,7 +242,11 @@ export async function sweepLinkTempFiles(): Promise<void> {
   await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
 }
 
-async function runLinkJsonCommand(launch: HostCliLaunch, args: readonly string[]): Promise<LinkCommandOutput> {
+async function runLinkJsonCommand(
+  launch: HostCliLaunch,
+  args: readonly string[],
+  timeoutMs = COMMAND_TIMEOUT_MS,
+): Promise<LinkCommandOutput> {
   const proxy = await startPublicBrowserProxy();
   try {
     return await new Promise<LinkCommandOutput>((resolve) => {
@@ -267,7 +274,7 @@ async function runLinkJsonCommand(launch: HostCliLaunch, args: readonly string[]
       const deadline = setTimeout(() => {
         timedOut = true;
         killChild();
-      }, COMMAND_TIMEOUT_MS);
+      }, timeoutMs);
       deadline.unref();
 
       child.stdout.on('data', (chunk: Buffer) => {
@@ -309,6 +316,7 @@ async function runLinkJsonCommand(launch: HostCliLaunch, args: readonly string[]
 }
 
 export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = {}): BrowserPaymentProvider {
+  const commandTimeoutMs = options.commandTimeoutMs ?? COMMAND_TIMEOUT_MS;
   const resolveStore = async (): Promise<ConnectionsStore | undefined> => {
     if (options.store) return options.store();
     try {
@@ -394,21 +402,27 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
   const runLinkJsonAction = async (
     launch: HostCliLaunch,
     args: readonly string[],
-    options: { readonly timeoutMessage: string; readonly overflowMessage?: string; readonly requireRecord?: boolean },
+    actionOptions: {
+      readonly timeoutMessage: string;
+      readonly overflowMessage?: string;
+      readonly requireRecord?: boolean;
+    },
   ): Promise<
     | { readonly ok: true; readonly parsed: Record<string, unknown> | undefined }
     | { readonly ok: false; readonly reason: 'auth_refused' | 'error'; readonly message: string }
   > => {
-    const out = await runLinkJsonCommand(launch, args);
+    const out = await runLinkJsonCommand(launch, args, commandTimeoutMs);
     if (out.timedOut || out.overflowed) {
       return {
         ok: false,
         reason: 'error',
-        message: out.timedOut ? options.timeoutMessage : (options.overflowMessage ?? options.timeoutMessage),
+        message: out.timedOut
+          ? actionOptions.timeoutMessage
+          : (actionOptions.overflowMessage ?? actionOptions.timeoutMessage),
       };
     }
     const parsed = parseJsonBody(out.stdout);
-    const missingRecord = options.requireRecord !== false && !isRecord(parsed);
+    const missingRecord = actionOptions.requireRecord !== false && !isRecord(parsed);
     if (out.exitCode !== 0 || missingRecord) {
       const message = extractErrorMessage(parsed, out.stderr);
       if (isHostCliAuthRefusedMessage(message)) {
@@ -444,7 +458,7 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         `--amount=${request.amountMinor}`,
         `--currency=${request.currency.toLowerCase()}`,
         `--context=${request.context}`,
-        '--request-approval',
+        '--no-request-approval',
         `--metadata=gws_ea_intent_id:${request.intentId}`,
       ];
       if (request.instrumentKind === 'steering_token') {
@@ -492,23 +506,78 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         };
       }
       const parsed = action.parsed;
-      if (!parsed || typeof parsed.id !== 'string') {
+      const createdId = parsed && typeof parsed.id === 'string' ? parsed.id.trim() : '';
+      if (!parsed || !createdId) {
         return { ok: false, reason: 'rejected', message: 'Link returned an invalid spend request response.' };
+      }
+
+      const createStatusRaw = typeof parsed.status === 'string' ? parsed.status.toLowerCase() : '';
+      if (createStatusRaw === 'created') {
+        const approvalAction = await runLinkJsonAction(launch, ['spend-request', 'request-approval', createdId], {
+          timeoutMessage: 'Link approval request timed out.',
+          overflowMessage: 'Link output exceeded limit.',
+        });
+        if (!approvalAction.ok) {
+          return {
+            ok: false,
+            reason: approvalAction.reason,
+            externalRequestId: createdId,
+            message: approvalAction.message,
+          };
+        }
+        const approvalParsed = approvalAction.parsed;
+        if (!approvalParsed) {
+          return {
+            ok: false,
+            reason: 'error',
+            externalRequestId: createdId,
+            message: 'Link returned an invalid approval response.',
+          };
+        }
+        const approvalStatus = mapLinkStatus(approvalParsed.status);
+        if (!approvalStatus) {
+          return {
+            ok: false,
+            reason: 'error',
+            externalRequestId: createdId,
+            message: 'Link returned an unrecognized spend-request status.',
+          };
+        }
+        const approvalUrl = validateLinkApprovalUrl(approvalParsed.approval_url ?? approvalParsed.approval_link);
+        const nextAction = extractNextAction(approvalParsed);
+        const rawExpiresAt = 'expires_at' in approvalParsed ? approvalParsed.expires_at : parsed.expires_at;
+        const expiresAt = normalizePaymentIsoTimestamp(rawExpiresAt);
+        const resolvedId =
+          typeof approvalParsed.id === 'string' && approvalParsed.id.trim() ? approvalParsed.id.trim() : createdId;
+        return {
+          ok: true,
+          externalRequestId: resolvedId,
+          status: approvalStatus,
+          ...(approvalUrl ? { approvalUrl } : {}),
+          ...(nextAction ? { nextAction } : {}),
+          ...(expiresAt ? { expiresAt } : {}),
+        };
       }
 
       const status = mapLinkStatus(parsed.status);
       if (!status) {
-        return { ok: false, reason: 'error', message: 'Link returned an unrecognized spend-request status.' };
+        return {
+          ok: false,
+          reason: 'error',
+          externalRequestId: createdId,
+          message: 'Link returned an unrecognized spend-request status.',
+        };
       }
       const approvalUrl = validateLinkApprovalUrl(parsed.approval_url ?? parsed.approval_link);
       const nextAction = extractNextAction(parsed);
+      const expiresAt = normalizePaymentIsoTimestamp(parsed.expires_at);
       return {
         ok: true,
-        externalRequestId: parsed.id,
+        externalRequestId: createdId,
         status,
         ...(approvalUrl ? { approvalUrl } : {}),
         ...(nextAction ? { nextAction } : {}),
-        ...(typeof parsed.expires_at === 'string' ? { expiresAt: parsed.expires_at } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       };
     },
 
@@ -534,43 +603,54 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       const approvalUrl = validateLinkApprovalUrl(parsed.approval_url ?? parsed.approval_link);
       let nextAction = extractNextAction(parsed);
       if (status === 'requires_action' && !nextAction) {
-        const naOut = await runLinkJsonCommand(launch, [
-          'spend-request',
-          'retrieve',
-          externalRequestId,
-          '--next-action',
-        ]);
+        const naOut = await runLinkJsonCommand(
+          launch,
+          ['spend-request', 'retrieve', externalRequestId, '--next-action'],
+          commandTimeoutMs,
+        );
         const naParsed = parseJsonBody(naOut.stdout);
         if (naOut.exitCode === 0 && isRecord(naParsed)) {
           nextAction = extractNextAction(naParsed);
         }
       }
+      const expiresAt = normalizePaymentIsoTimestamp(parsed.expires_at);
       return {
         ok: true,
         status,
         ...(approvalUrl ? { approvalUrl } : {}),
         ...(nextAction ? { nextAction } : {}),
-        ...(typeof parsed.expires_at === 'string' ? { expiresAt: parsed.expires_at } : {}),
+        ...(expiresAt ? { expiresAt } : {}),
       };
     },
 
-    async findOrphanAuthorization(intentId: string): Promise<string | undefined> {
+    async findOrphanAuthorization(intentId: string): Promise<PaymentOrphanLookupResult> {
       const launch = await requireEnabledLaunch();
-      if (!launch) return undefined;
-      const out = await runLinkJsonCommand(launch, ['spend-request', 'list']);
-      if (out.exitCode !== 0 || out.timedOut || out.overflowed) return undefined;
+      if (!launch) return { status: 'inconclusive', reason: 'unavailable' };
+      const out = await runLinkJsonCommand(launch, ['spend-request', 'list'], commandTimeoutMs);
+      if (out.timedOut) return { status: 'inconclusive', reason: 'timeout' };
+      if (out.overflowed) return { status: 'inconclusive', reason: 'overflow' };
       const parsed = parseJsonBody(out.stdout);
-      const list: unknown[] = Array.isArray(parsed)
+      if (out.exitCode !== 0) {
+        const message = extractErrorMessage(parsed, out.stderr);
+        if (isHostCliAuthRefusedMessage(message)) {
+          await handleAuthRefused();
+        }
+        return { status: 'inconclusive', reason: 'cli_error' };
+      }
+      const list: unknown[] | undefined = Array.isArray(parsed)
         ? parsed
         : isRecord(parsed) && Array.isArray(parsed.data)
           ? parsed.data
-          : [];
+          : undefined;
+      if (!list) return { status: 'inconclusive', reason: 'invalid_response' };
       for (const item of list) {
-        if (!isRecord(item) || typeof item.id !== 'string') continue;
+        if (!isRecord(item) || typeof item.id !== 'string' || !item.id) continue;
         const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-        if (metadata?.gws_ea_intent_id === intentId) return item.id;
+        if (metadata?.gws_ea_intent_id === intentId) {
+          return { status: 'found', externalRequestId: item.id };
+        }
       }
-      return undefined;
+      return { status: 'not_found' };
     },
 
     async issueCredential(
@@ -649,7 +729,7 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       if (!(await fileExists(launch.authFile))) {
         return { ok: false, reason: 'auth_refused', message: 'Link credentials are absent.' };
       }
-      const out = await runLinkJsonCommand(launch, ['spend-request', 'cancel', externalRequestId]);
+      const out = await runLinkJsonCommand(launch, ['spend-request', 'cancel', externalRequestId], commandTimeoutMs);
       if (out.timedOut || out.overflowed) {
         return { ok: false, reason: 'error', message: 'Link cancel timed out.' };
       }

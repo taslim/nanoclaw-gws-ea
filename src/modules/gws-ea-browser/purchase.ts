@@ -34,7 +34,9 @@ import {
   detachPurchaseCards,
   ERRAND_ORIGIN_LINE,
   finishPurchaseCardWithdrawals,
+  MAX_CHANGED_CARDS,
   notifyPurchaseCard,
+  PURCHASE_CARD_LIFE_MS,
   renderPurchaseCard,
   type PurchaseCard,
 } from './cards.js';
@@ -107,11 +109,9 @@ import { principalClock, loadPrincipalClock, type PrincipalClock } from './watch
 import { assistantWebAddress } from './web-address.js';
 
 export const PURCHASE_APPROVAL = 'browser_purchase';
-export const PURCHASE_CARD_LIFE_MS = 24 * 60 * 60 * 1000;
+export { MAX_CHANGED_CARDS, PURCHASE_CARD_LIFE_MS };
 /** How many presses one approval covers on a checkout whose steps each ask to commit. */
 const MAX_APPROVED_PRESSES = 3;
-/** How many changed cards one checkout gets before its job stops. */
-const MAX_CHANGED_CARDS = 3;
 let getPurchaseQueue: (() => BrowserQueue) | undefined;
 let commitsReady = false;
 
@@ -395,64 +395,81 @@ async function requestPurchaseCard(
     return { status: 'facts_incomplete', missing: [...facts.generic.review.missing], repeat_safe: true };
   }
   const expires = new Date(Date.now() + PURCHASE_CARD_LIFE_MS).toISOString();
-  const detached = await db.transaction(async () => {
-    const job = await db.get<{ cancelled: number; cancel_requested: number }>(
-      'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-      context.job.id,
-    );
-    if (!job || job.cancelled || job.cancel_requested) throw forbidden(purchaseMessage('cancelled'));
-    const old = await detachPurchaseCards(context.job.id, 'superseded');
-    const recorded = await authorities.recordedNotPlaced(facts.site);
-    await db.run(
-      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at,change_text)
-      VALUES(?,?,?,'open',?,?,?,?,?,?)`,
-      id,
-      context.job.id,
-      context.request.id,
-      JSON.stringify(facts),
-      JSON.stringify(bounds),
-      JSON.stringify(exceptions),
-      expires,
-      new Date().toISOString(),
-      material ? (change ?? null) : null,
-    );
-    await db.run(
-      "UPDATE gws_ea_browser_site_leases SET state = 'purchase',updated_at = ? WHERE site = ? AND job_id = ?",
-      new Date().toISOString(),
-      facts.site,
-      context.job.id,
-    );
-    return {
-      cards: old,
-      recorded,
-      waitingJobs: await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
-    };
-  });
-  await context.wakeWaiters(detached.waitingJobs, `superseded-${id}`);
-  await finishPurchaseCardWithdrawals(detached.cards, purchaseCardWithdrawal());
-  const earlier = { unresolved: exceptions.length, recordedNotPlaced: detached.recorded };
-  const question = renderPurchaseCard(facts, bounds, earlier, await loadPrincipalClock(), change, {
-    alias: await assistantWebAddress(),
-  });
-  const approvalId = await requestApproval({
-    session: context.session,
-    agentName: 'browser',
-    action: PURCHASE_APPROVAL,
-    payload,
-    title: purchaseCardTitle(),
-    question,
-    approverUserId: decision.approverUserId,
-    expiresAt: expires,
-    originLine: ERRAND_ORIGIN_LINE,
-    details: {
-      facts: {
-        site: facts.site,
-        ...(hasPurchaseTotal(facts) ? { total_minor: String(facts.totalMinor), currency: facts.currency } : {}),
+  let detached: {
+    cards: Awaited<ReturnType<typeof detachPurchaseCards>>;
+    recorded: Awaited<ReturnType<PurchaseAuthorityStore['recordedNotPlaced']>>;
+    waitingJobs: string[];
+  };
+  let approvalId: string | null;
+  try {
+    detached = await db.transaction(async () => {
+      const job = await db.get<{ cancelled: number; cancel_requested: number }>(
+        'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
+        context.job.id,
+      );
+      if (!job || job.cancelled || job.cancel_requested) throw forbidden(purchaseMessage('cancelled'));
+      const old = await detachPurchaseCards(context.job.id, 'superseded');
+      const recorded = await authorities.recordedNotPlaced(facts.site);
+      await db.run(
+        `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at,change_text)
+        VALUES(?,?,?,'open',?,?,?,?,?,?)`,
+        id,
+        context.job.id,
+        context.request.id,
+        JSON.stringify(facts),
+        JSON.stringify(bounds),
+        JSON.stringify(exceptions),
+        expires,
+        new Date().toISOString(),
+        material ? (change ?? null) : null,
+      );
+      await db.run(
+        "UPDATE gws_ea_browser_site_leases SET state = 'purchase',updated_at = ? WHERE site = ? AND job_id = ?",
+        new Date().toISOString(),
+        facts.site,
+        context.job.id,
+      );
+      return {
+        cards: old,
+        recorded,
+        waitingJobs: await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
+      };
+    });
+    await context.wakeWaiters(detached.waitingJobs, `superseded-${id}`);
+    await finishPurchaseCardWithdrawals(detached.cards, purchaseCardWithdrawal());
+    const earlier = { unresolved: exceptions.length, recordedNotPlaced: detached.recorded };
+    const question = renderPurchaseCard(facts, bounds, earlier, await loadPrincipalClock(), change, {
+      alias: await assistantWebAddress(),
+    });
+    approvalId = await requestApproval({
+      session: context.session,
+      agentName: 'browser',
+      action: PURCHASE_APPROVAL,
+      payload,
+      title: purchaseCardTitle(),
+      question,
+      approverUserId: decision.approverUserId,
+      expiresAt: expires,
+      originLine: ERRAND_ORIGIN_LINE,
+      details: {
+        facts: {
+          site: facts.site,
+          ...(hasPurchaseTotal(facts) ? { total_minor: String(facts.totalMinor), currency: facts.currency } : {}),
+        },
       },
-    },
-    pictures: [picture],
-    requirePictures: Boolean(facts.generic?.review),
-  });
+      pictures: [picture],
+      requirePictures: Boolean(facts.generic?.review),
+    });
+  } catch (error) {
+    await abortLinkedIntent('card_request_failed');
+    await db
+      .run("UPDATE gws_ea_browser_purchase_cards SET status = 'withdrawn' WHERE id = ? AND status = 'open'", id)
+      .catch(() => undefined);
+    await context
+      .wakeWaiters(await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id), `card-request-failed-${id}`)
+      .catch(() => undefined);
+    throw error;
+  }
   // A synchronous card click may already have created the authority; never reopen its logical card.
   if (approvalId) {
     // The principal has now seen this site's recorded not-placed answers: no later card repeats them.
@@ -1041,6 +1058,7 @@ export async function executeBrowserPurchase(
             String(payload.attempt_id),
             page,
             new PurchaseAuthorityStore(context.store.db),
+            getPurchaseQueue?.(),
           );
         const ref = refs.values().next().value as { element: ElementHandle } | undefined;
         // On an unreviewed site only a commit-class control is a purchase: the agent presses anything else itself.

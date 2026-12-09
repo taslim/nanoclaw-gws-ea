@@ -125,23 +125,39 @@ export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
   const active = stateFor(page).activeSecrets;
   if (!active.size) return false;
   const activePanDigits = new Set(extractPanDigits(active));
+  const matchesPanDigits = (text: string): boolean => {
+    if (!activePanDigits.size) return false;
+    const digits = text.replace(/\D+/gu, '');
+    if (digits.length < 13) return false;
+    for (const pan of activePanDigits) {
+      if (digits.includes(pan)) return true;
+    }
+    return false;
+  };
   for (const frame of page.frames()) {
     let elements: ElementHandle[] = [];
+    let editableElements: ElementHandle[] = [];
     try {
       elements = await frame.locator('input,textarea').elementHandles();
       for (const element of elements) {
         const value = await element.inputValue();
-        if (active.has(value)) return true;
-        if (activePanDigits.size) {
-          const digits = value.replace(/\D+/gu, '');
-          if (digits.length >= 13 && activePanDigits.has(digits)) return true;
+        if (active.has(value) || matchesPanDigits(value)) return true;
+      }
+      editableElements = await frame.locator('[contenteditable]:not([contenteditable="false"])').elementHandles();
+      for (const element of editableElements) {
+        if (typeof element.textContent !== 'function') continue;
+        const text = (await element.textContent()) ?? '';
+        if (!text) continue;
+        if (active.has(text) || matchesPanDigits(text)) return true;
+        for (const secret of active) {
+          if (secret && text.includes(secret)) return true;
         }
       }
       // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable field may hold the value; fail closed
     } catch {
       return true;
     } finally {
-      await Promise.all(elements.map((element) => element.dispose().catch(() => undefined)));
+      await Promise.all([...elements, ...editableElements].map((element) => element.dispose().catch(() => undefined)));
     }
   }
   return false;

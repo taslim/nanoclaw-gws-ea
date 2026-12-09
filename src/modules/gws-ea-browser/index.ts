@@ -330,7 +330,7 @@ onHostShutdown(async () => {
   detachTakeoverDisconnect?.();
   detachTakeoverDisconnect = undefined;
   setBrowserAdmissionReady(false);
-  stopPaymentPoller();
+  const paymentPollerStopped = stopPaymentPoller();
   if (reconcileTimer) clearInterval(reconcileTimer);
   reconcileTimer = undefined;
   const scheduler = watchScheduler;
@@ -343,7 +343,12 @@ onHostShutdown(async () => {
     } catch (error) {
       takeoverShutdownError = error;
     }
-    const stopped = await Promise.allSettled([scheduler?.stop(), queue?.stop(), runtime.shutdown()]);
+    const stopped = await Promise.allSettled([
+      paymentPollerStopped,
+      scheduler?.stop(),
+      queue?.stop(),
+      runtime.shutdown(),
+    ]);
     const failure = stopped.find((result) => result.status === 'rejected');
     if (takeoverShutdownError !== undefined) throw takeoverShutdownError;
     if (failure?.status === 'rejected') throw failure.reason;

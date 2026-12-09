@@ -65,6 +65,7 @@ export type PaymentAuthorizationCreateResult =
       readonly ok: false;
       readonly reason: 'unavailable' | 'auth_refused' | 'rejected' | 'error';
       readonly message: string;
+      readonly externalRequestId?: string;
     };
 
 export type PaymentAuthorizationPollResult =
@@ -135,6 +136,11 @@ export type PaymentProviderAvailability =
       readonly message: string;
     };
 
+export type PaymentOrphanLookupResult =
+  | { readonly status: 'found'; readonly externalRequestId: string }
+  | { readonly status: 'not_found' }
+  | { readonly status: 'inconclusive'; readonly reason: string };
+
 export interface BrowserPaymentProvider {
   readonly id: string;
   readonly displayName: string;
@@ -145,7 +151,7 @@ export interface BrowserPaymentProvider {
   createAuthorization(request: PaymentAuthorizationRequest): Promise<PaymentAuthorizationCreateResult>;
   pollAuthorization(externalRequestId: string): Promise<PaymentAuthorizationPollResult>;
   /** Looks up an active authorization created by `intentId` after a crash before persisting `external_request_id`. */
-  findOrphanAuthorization?(intentId: string): Promise<string | undefined>;
+  findOrphanAuthorization?(intentId: string): Promise<PaymentOrphanLookupResult>;
   issueCredential(externalRequestId: string, kind: PaymentInstrumentKind): Promise<PaymentCredentialIssueResult>;
   cancelAuthorization(
     externalRequestId: string,
@@ -221,4 +227,16 @@ export function validatePublicHttpsUrl(raw: unknown): { readonly url: string; re
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return undefined;
   if (/^\d+(?:\.\d+){3}$/u.test(host) || host.includes(':')) return undefined;
   return { url: parsed.href, host };
+}
+
+const STRICT_ISO_DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u;
+
+/** Normalizes a strict timezone-qualified ISO-8601 date-time string to canonical UTC ISO-8601. */
+export function normalizePaymentIsoTimestamp(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!STRICT_ISO_DATETIME_RE.test(trimmed)) return undefined;
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return undefined;
+  return new Date(ms).toISOString();
 }

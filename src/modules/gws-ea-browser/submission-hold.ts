@@ -85,8 +85,13 @@ function isAllowedSite(onSite: SubmissionSite, site: string | undefined): boolea
   return site === onSite.site;
 }
 
+/** Extracts header names, values, and `name: value` pairs so header-name leaks and structured CVC headers are inspected. */
+export function headerTexts(headers?: Readonly<Record<string, string>>): readonly string[] {
+  return Object.entries(headers ?? {}).flatMap(([name, value]) => [name, value, `${name}: ${value}`]);
+}
+
 function urlAndHeaderTexts(request: HeldRequest): readonly string[] {
-  return readTexts([request.url, ...Object.values(request.headers ?? {})]);
+  return readTexts([request.url, ...headerTexts(request.headers)]);
 }
 
 /** Whether an address carries any of `values`, in any form a page script commonly sends one. */
@@ -161,7 +166,7 @@ export function holdRefusesDocument(
     if (isAllowedSite(hold.onSite, site)) return false;
     if (!hold.onSite.allowSecretFreeDocuments) return true;
     if (document.body === undefined) return true;
-    const allTexts = read ? read() : readTexts([document.url, document.body, ...Object.values(document.headers ?? {})]);
+    const allTexts = read ? read() : readTexts([document.url, document.body, ...headerTexts(document.headers)]);
     return carriesHoldSecret(allTexts, hold);
   }
   return document.method.toUpperCase() !== 'GET' && !isAllowedSite(hold.onSite, site);

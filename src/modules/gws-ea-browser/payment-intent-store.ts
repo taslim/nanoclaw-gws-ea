@@ -3,7 +3,12 @@ import { createHash } from 'node:crypto';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
-import type { PaymentApprovalMode, PaymentAuthorizationStatus, PaymentInstrumentKind } from './payment-provider.js';
+import {
+  normalizePaymentIsoTimestamp,
+  type PaymentApprovalMode,
+  type PaymentAuthorizationStatus,
+  type PaymentInstrumentKind,
+} from './payment-provider.js';
 
 const TABLE = 'gws_ea_browser_payment_intents';
 
@@ -268,7 +273,7 @@ export class PaymentIntentStore {
           input.boundsJson,
           input.surfaceJson,
           input.changeText ?? null,
-          input.expiresAt ?? null,
+          normalizePaymentIsoTimestamp(input.expiresAt) ?? null,
           now,
           now,
         );
@@ -349,7 +354,7 @@ export class PaymentIntentStore {
         input.externalRequestId,
         input.approvalUrl ?? null,
         input.nextActionJson ?? null,
-        input.expiresAt ?? null,
+        normalizePaymentIsoTimestamp(input.expiresAt) ?? null,
         abortReason,
         timestamp,
         intentId,
@@ -374,6 +379,19 @@ export class PaymentIntentStore {
        WHERE id = ?`,
       approvalId,
       statusCardJson ?? null,
+      now.toISOString(),
+      intentId,
+    );
+    return result.changes ? this.get(intentId) : undefined;
+  }
+
+  async clearStatusCard(intentId: string, now: Date = new Date()): Promise<PaymentIntentRow | undefined> {
+    const result = await this.db.run(
+      `UPDATE ${TABLE}
+       SET status_card_approval_id = NULL,
+           status_card_json = NULL,
+           updated_at = ?
+       WHERE id = ?`,
       now.toISOString(),
       intentId,
     );
@@ -405,7 +423,7 @@ export class PaymentIntentStore {
              updated_at = ?
          WHERE id = ? AND state IN ('awaiting_approval','requires_action') AND cancel_requested = 0`,
         nextActionJson,
-        expiresAt ?? null,
+        normalizePaymentIsoTimestamp(expiresAt) ?? null,
         timestamp,
         intentId,
       );
@@ -515,7 +533,24 @@ export class PaymentIntentStore {
            updated_at = ?
        WHERE id = ? AND state = 'issuing'`,
       externalRequestId,
-      expiresAt ?? null,
+      normalizePaymentIsoTimestamp(expiresAt) ?? null,
+      now.toISOString(),
+      intentId,
+    );
+    return result.changes ? this.get(intentId) : undefined;
+  }
+
+  async recordExternalRequestIdInRevoking(
+    intentId: string,
+    externalRequestId: string,
+    now: Date = new Date(),
+  ): Promise<PaymentIntentRow | undefined> {
+    const result = await this.db.run(
+      `UPDATE ${TABLE}
+       SET external_request_id = COALESCE(external_request_id, ?),
+           updated_at = ?
+       WHERE id = ? AND state = 'revoking'`,
+      externalRequestId,
       now.toISOString(),
       intentId,
     );

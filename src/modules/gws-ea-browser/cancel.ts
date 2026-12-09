@@ -65,6 +65,15 @@ export interface BrowserJobTakeover {
   readonly site: string;
   readonly expires: string;
 }
+/** An active external payment approval or step-up wait; `expires` is on the principal's clock. */
+export interface BrowserJobPayment {
+  readonly site: string;
+  readonly provider: string;
+  readonly state: 'awaiting_approval' | 'requires_action';
+  readonly total?: string;
+  readonly due_now?: string;
+  readonly expires?: string;
+}
 /**
  * A purchase of the job's with no page proof. `attempt_id` is the one `record_purchase_outcome` takes, never one a
  * browser report gives; `pressed` is on the principal's clock.
@@ -80,26 +89,51 @@ export interface BrowserJobView {
   readonly state: BrowserJobState;
   readonly held_sites: readonly string[];
   readonly open_card?: BrowserJobCard;
+  readonly open_payment?: BrowserJobPayment;
   readonly open_takeover?: BrowserJobTakeover;
   readonly unconfirmed?: readonly BrowserJobUnconfirmed[];
   /** The delivered report's raw text; the rendering boundary frames it as untrusted. */
   readonly last_report?: { readonly at: string; readonly text: string };
 }
 
-/** The job's open card and unconfirmed purchases, with times on the principal's clock. */
+/** The job's open card, waiting external payment, and unconfirmed purchases, with times on the principal's clock. */
 async function purchaseState(
   store: BrowserStore,
   jobId: string,
-): Promise<{ open_card?: BrowserJobCard; unconfirmed?: BrowserJobUnconfirmed[] }> {
-  if (!(await store.db.hasTable('gws_ea_browser_purchase_cards'))) return {};
-  const card = await store.db.get<{ facts_json: string; expires_at: string }>(
-    "SELECT facts_json,expires_at FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1",
-    jobId,
-  );
-  const attempts = await new PurchaseAuthorityStore(store.db).unconfirmedOf(jobId);
-  if (!card && !attempts.length) return {};
+): Promise<{ open_card?: BrowserJobCard; open_payment?: BrowserJobPayment; unconfirmed?: BrowserJobUnconfirmed[] }> {
+  const hasCards = await store.db.hasTable('gws_ea_browser_purchase_cards');
+  const hasPayments = await store.db.hasTable('gws_ea_browser_payment_intents');
+  if (!hasCards && !hasPayments) return {};
+  const card = hasCards
+    ? await store.db.get<{ facts_json: string; expires_at: string }>(
+        "SELECT facts_json,expires_at FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1",
+        jobId,
+      )
+    : undefined;
+  const payment = hasPayments
+    ? await store.db.get<{
+        site: string;
+        provider_id: string;
+        state: 'awaiting_approval' | 'requires_action';
+        facts_json: string;
+        expires_at: string | null;
+      }>(
+        "SELECT site,provider_id,state,facts_json,expires_at FROM gws_ea_browser_payment_intents WHERE job_id = ? AND approval_mode = 'external' AND state IN ('awaiting_approval','requires_action') ORDER BY created_at DESC LIMIT 1",
+        jobId,
+      )
+    : undefined;
+  const attempts = hasCards ? await new PurchaseAuthorityStore(store.db).unconfirmedOf(jobId) : [];
+  if (!card && !payment && !attempts.length) return {};
   const clock = await loadPrincipalClock();
   const facts = card ? (JSON.parse(card.facts_json) as PurchaseFacts) : undefined;
+  let paymentFacts: PurchaseFacts | undefined;
+  if (payment) {
+    try {
+      paymentFacts = JSON.parse(payment.facts_json) as PurchaseFacts;
+    } catch {
+      paymentFacts = undefined;
+    }
+  }
   return {
     ...(card && facts
       ? {
@@ -108,6 +142,24 @@ async function purchaseState(
             ...(hasPurchaseTotal(facts) ? { total: formatMoney(facts.totalMinor, facts.currency) } : {}),
             ...(hasPurchaseDueNow(facts) ? { due_now: formatMoney(facts.dueNowMinor, facts.currency) } : {}),
             expires: formatLocalTimeWithZone(card.expires_at, clock(card.expires_at)),
+          },
+        }
+      : {}),
+    ...(payment
+      ? {
+          open_payment: {
+            site: payment.site,
+            provider: payment.provider_id,
+            state: payment.state,
+            ...(paymentFacts && hasPurchaseTotal(paymentFacts)
+              ? { total: formatMoney(paymentFacts.totalMinor, paymentFacts.currency) }
+              : {}),
+            ...(paymentFacts && hasPurchaseDueNow(paymentFacts)
+              ? { due_now: formatMoney(paymentFacts.dueNowMinor, paymentFacts.currency) }
+              : {}),
+            ...(payment.expires_at
+              ? { expires: formatLocalTimeWithZone(payment.expires_at, clock(payment.expires_at)) }
+              : {}),
           },
         }
       : {}),

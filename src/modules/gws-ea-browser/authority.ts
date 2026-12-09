@@ -742,6 +742,10 @@ export class PurchaseAuthorityStore {
       jobId,
     );
   }
+  /** Settles a deferred job cancellation once no authority or payment intent remains in flight. */
+  async settleRequestedCancellationForJob(jobId: string, now: Date = new Date()): Promise<void> {
+    await this.db.transaction(() => this.settleRequestedCancellation(jobId, now.toISOString()));
+  }
 }
 
 /**

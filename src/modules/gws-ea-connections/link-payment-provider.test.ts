@@ -4,7 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { onPaymentProviderDisconnected } from '../gws-ea-browser/payment-provider.js';
+import { normalizePaymentIsoTimestamp, onPaymentProviderDisconnected } from '../gws-ea-browser/payment-provider.js';
 import { catalogEntry } from './catalog.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from './config.js';
 import { recordHostCliReceipt } from './host-cli-receipt.js';
@@ -208,7 +208,9 @@ describe('link-payment-provider', () => {
     if (lptRes.ok) expect(lptRes.approvalUrl).toBeUndefined();
 
     const records = readRecords();
-    expect(records).toHaveLength(2);
+    expect(records).toHaveLength(4);
+    expect(records[0].args).toContain('--no-request-approval');
+    expect(records[0].args).not.toContain('--request-approval');
     expect(records[0].args).toContain('--credential-type=card');
     expect(records[0].args).toContain('--currency=usd');
     expect(records[0].args).toContain('--recurring-interval=month');
@@ -216,11 +218,142 @@ describe('link-payment-provider', () => {
     expect(records[0].args).toContain('--metadata=gws_ea_intent_id:intent-card-1');
     expect(records[0].args).toContain('--line-item=name:Mug Blue Large,quantity:1');
     expect(records[0].proxy).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u);
+    expect(records[1].args).toEqual(['spend-request', 'request-approval', 'sr_card_1', '--format=json']);
 
-    expect(records[1].args).toContain('--credential-type=link_pay_token');
-    expect(records[1].args).toContain('--merchant-account-id=acct_123456');
-    expect(records[1].args.some((a) => a.startsWith('--merchant-name'))).toBe(false);
-    expect(records[1].args.some((a) => a.startsWith('--merchant-url'))).toBe(false);
+    expect(records[2].args).toContain('--no-request-approval');
+    expect(records[2].args).toContain('--credential-type=link_pay_token');
+    expect(records[2].args).toContain('--merchant-account-id=acct_123456');
+    expect(records[2].args.some((a) => a.startsWith('--merchant-name'))).toBe(false);
+    expect(records[2].args.some((a) => a.startsWith('--merchant-url'))).toBe(false);
+    expect(records[3].args).toEqual(['spend-request', 'request-approval', 'sr_lpt_1', '--format=json']);
+  });
+
+  it('handles request-approval failure with externalRequestId, immediate create statuses, and missing merchantAccountId', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    // Steering token without merchantAccountId is rejected before spawning CLI.
+    const missingAccount = await provider.createAuthorization({
+      intentId: 'intent-missing-acct',
+      idempotencyKey: 'idem-missing-acct',
+      instrumentKind: 'steering_token',
+      steeringProtocol: 'link_pay_token',
+      merchantName: 'Stripe Shop',
+      merchantUrl: 'https://checkout.stripe.com',
+      amountMinor: 1500,
+      currency: 'USD',
+      context: 'Checkout for $15.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1500 }],
+    });
+    expect(missingAccount).toMatchObject({ ok: false, reason: 'rejected' });
+    expect(readRecords()).toHaveLength(0);
+
+    // request-approval failure preserves createdId in externalRequestId for durable revocation.
+    writeControl({
+      spendRequest: {
+        id: 'sr_revoke_me',
+        requestApprovalError: 'Upstream approval service unavailable',
+      },
+    });
+    const approvalFailed = await provider.createAuthorization({
+      intentId: 'intent-approval-fail',
+      idempotencyKey: 'idem-approval-fail',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(approvalFailed).toEqual({
+      ok: false,
+      reason: 'error',
+      externalRequestId: 'sr_revoke_me',
+      message: 'Upstream approval service unavailable',
+    });
+
+    // request-approval omitting id falls back to createdId.
+    writeControl({
+      spendRequest: {
+        id: 'sr_id_fallback',
+        requestApprovalStatus: 'pending_approval',
+        requestApprovalId: null,
+      },
+    });
+    const fallbackRes = await provider.createAuthorization({
+      intentId: 'intent-fallback',
+      idempotencyKey: 'idem-fallback',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(fallbackRes).toMatchObject({
+      ok: true,
+      externalRequestId: 'sr_id_fallback',
+      status: 'pending',
+    });
+
+    // Immediate non-created status skips request-approval completely.
+    const countBeforeImmediate = readRecords().length;
+    writeControl({
+      spendRequest: {
+        id: 'sr_auto_approved',
+        status: 'approved',
+      },
+    });
+    const immediateRes = await provider.createAuthorization({
+      intentId: 'intent-immediate',
+      idempotencyKey: 'idem-immediate',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(immediateRes).toMatchObject({
+      ok: true,
+      externalRequestId: 'sr_auto_approved',
+      status: 'approved',
+    });
+    expect(readRecords().slice(countBeforeImmediate)).toHaveLength(1);
+
+    // Unrecognized create status still returns externalRequestId for revocation.
+    writeControl({
+      spendRequest: {
+        id: 'sr_weird_status',
+        createStatus: 'mystery_state',
+      },
+    });
+    const unknownCreate = await provider.createAuthorization({
+      intentId: 'intent-weird',
+      idempotencyKey: 'idem-weird',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(unknownCreate).toMatchObject({
+      ok: false,
+      reason: 'error',
+      externalRequestId: 'sr_weird_status',
+    });
   });
 
   it('polls authorization, finds orphan by metadata, and issues card (cleaning tmp) and LPT credentials', async () => {
@@ -265,7 +398,11 @@ describe('link-payment-provider', () => {
         ],
       },
     });
-    expect(await provider.findOrphanAuthorization?.('intent-lost')).toBe('sr_found');
+    expect(await provider.findOrphanAuthorization?.('intent-lost')).toEqual({
+      status: 'found',
+      externalRequestId: 'sr_found',
+    });
+    expect(await provider.findOrphanAuthorization?.('intent-absent')).toEqual({ status: 'not_found' });
 
     // Card issue reads via private output file and deletes temp dir in finally.
     writeControl({
@@ -350,5 +487,213 @@ describe('link-payment-provider', () => {
     fs.writeFileSync(path.join(staleDir, 'card.json'), '{}', { mode: 0o600 });
     await sweepLinkTempFiles();
     expect(fs.existsSync(path.join(workDir, 'tmp'))).toBe(false);
+  });
+
+  it('returns structured inconclusive results for findOrphanAuthorization on unavailable, error, invalid response, and timeout', async () => {
+    const provider = createLinkPaymentProvider({ store: async () => store, commandTimeoutMs: 150 });
+    expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+      status: 'inconclusive',
+      reason: 'unavailable',
+    });
+
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+
+    writeControl({ spendRequest: { listError: 'Internal server error details' } });
+    expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+      status: 'inconclusive',
+      reason: 'cli_error',
+    });
+
+    const disconnectedSpy = vi.fn();
+    const unsub = onPaymentProviderDisconnected(disconnectedSpy);
+    try {
+      writeControl({ spendRequest: { authRefused: true } });
+      expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+        status: 'inconclusive',
+        reason: 'cli_error',
+      });
+      expect(disconnectedSpy).toHaveBeenCalledWith('link');
+    } finally {
+      unsub();
+    }
+
+    writeControl({ spendRequest: { listRawResponse: { unexpected: true } } });
+    expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+      status: 'inconclusive',
+      reason: 'invalid_response',
+    });
+
+    writeControl({ spendRequest: { listDelayMs: 600 } });
+    expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+      status: 'inconclusive',
+      reason: 'timeout',
+    });
+  });
+
+  it('normalizes expires_at timestamps to canonical UTC ISO-8601 and omits malformed values', async () => {
+    expect(normalizePaymentIsoTimestamp('2026-12-09T20:00:00Z')).toBe('2026-12-09T20:00:00.000Z');
+    expect(normalizePaymentIsoTimestamp('2026-12-09T22:00:00+02:00')).toBe('2026-12-09T20:00:00.000Z');
+    expect(normalizePaymentIsoTimestamp('2026-12-09T20:00:00')).toBeUndefined();
+    expect(normalizePaymentIsoTimestamp('not-a-timestamp')).toBeUndefined();
+    expect(normalizePaymentIsoTimestamp(1733774400000)).toBeUndefined();
+
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    // Non-millisecond UTC on createAuthorization -> canonical .000Z.
+    writeControl({
+      spendRequest: {
+        id: 'sr_ts_utc',
+        status: 'pending_approval',
+        expiresAt: '2026-12-09T20:00:00Z',
+      },
+    });
+    const createdUtc = await provider.createAuthorization({
+      intentId: 'intent-ts-utc',
+      idempotencyKey: 'idem-ts-utc',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 500,
+      currency: 'USD',
+      context: 'Checkout for $5.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 500 }],
+    });
+    expect(createdUtc).toMatchObject({ ok: true, expiresAt: '2026-12-09T20:00:00.000Z' });
+
+    // Offset timestamp on pollAuthorization & nextAction -> canonical UTC.
+    writeControl({
+      spendRequest: {
+        id: 'sr_ts_offset',
+        status: 'requires_action',
+        expiresAt: '2026-12-09T22:00:00+02:00',
+        nextAction: {
+          type: 'verify',
+          display_message: 'Verify',
+          action_url: 'https://app.link.com/verify/ts',
+          resolution: 'auto_resume',
+          expires_at: '2026-12-09T22:00:00+02:00',
+        },
+      },
+    });
+    const polledOffset = await provider.pollAuthorization('sr_ts_offset');
+    expect(polledOffset).toMatchObject({
+      ok: true,
+      expiresAt: '2026-12-09T20:00:00.000Z',
+      nextAction: { expiresAt: '2026-12-09T20:00:00.000Z' },
+    });
+
+    // Malformed timestamps are omitted (and null on nextAction.expiresAt).
+    writeControl({
+      spendRequest: {
+        id: 'sr_ts_bad',
+        status: 'requires_action',
+        expiresAt: 'tomorrow at noon',
+        nextAction: {
+          type: 'verify',
+          display_message: 'Verify',
+          action_url: 'https://app.link.com/verify/bad',
+          resolution: 'auto_resume',
+          expires_at: '2026-12-09T20:00:00',
+        },
+      },
+    });
+    const polledBad = await provider.pollAuthorization('sr_ts_bad');
+    expect(polledBad.ok).toBe(true);
+    if (polledBad.ok) {
+      expect(polledBad.expiresAt).toBeUndefined();
+      expect(polledBad.nextAction?.expiresAt).toBeNull();
+    }
+  });
+
+  it('handles poll --next-action fallback, poll not_found, bad credential outputs, and cancel already_terminal', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    // pollAuthorization falls back to --next-action when requires_action response omits next_action.
+    writeControl({
+      spendRequest: {
+        id: 'sr_na_fallback',
+        status: 'requires_action',
+        omitNextActionOnRetrieve: true,
+        nextAction: {
+          type: 'step_up',
+          display_message: 'Complete check in Link',
+          action_url: 'https://app.link.com/step-up/1',
+          resolution: 'auto_resume',
+          expires_at: '2026-12-09T20:00:00Z',
+        },
+      },
+    });
+    const polledFallback = await provider.pollAuthorization('sr_na_fallback');
+    expect(polledFallback).toEqual({
+      ok: true,
+      status: 'requires_action',
+      nextAction: {
+        type: 'step_up',
+        displayMessage: 'Complete check in Link',
+        actionUrl: 'https://app.link.com/step-up/1',
+        resolution: 'auto_resume',
+        expiresAt: '2026-12-09T20:00:00.000Z',
+      },
+    });
+    expect(readRecords().some((r) => r.args.includes('--next-action'))).toBe(true);
+
+    // pollAuthorization maps not found errors to reason: 'not_found'.
+    writeControl({ spendRequest: { retrieveError: 'Spend request sr_missing not found' } });
+    expect(await provider.pollAuthorization('sr_missing')).toEqual({
+      ok: false,
+      reason: 'not_found',
+      message: 'Spend request not found.',
+    });
+
+    // issueCredential rejects corrupt card file and cleans temp directory.
+    writeControl({ spendRequest: { id: 'sr_bad_json', status: 'approved', rawCardFileContent: '{not valid json' } });
+    expect(await provider.issueCredential('sr_bad_json', 'card')).toMatchObject({
+      ok: false,
+      reason: 'error',
+    });
+    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
+
+    // issueCredential rejects incomplete card payload and cleans temp directory.
+    writeControl({
+      spendRequest: {
+        id: 'sr_incomplete_card',
+        status: 'approved',
+        rawCardFileContent: JSON.stringify({ card: { number: '4242', exp_month: 12, exp_year: 2029, cvc: '12' } }),
+      },
+    });
+    expect(await provider.issueCredential('sr_incomplete_card', 'card')).toMatchObject({
+      ok: false,
+      reason: 'error',
+    });
+    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
+
+    // issueCredential returns not_approved or expired when link_pay_token is absent.
+    writeControl({ spendRequest: { id: 'sr_no_lpt', status: 'pending_approval' } });
+    expect(await provider.issueCredential('sr_no_lpt', 'steering_token')).toMatchObject({
+      ok: false,
+      reason: 'not_approved',
+    });
+
+    writeControl({ spendRequest: { id: 'sr_expired_lpt', status: 'expired' } });
+    expect(await provider.issueCredential('sr_expired_lpt', 'steering_token')).toMatchObject({
+      ok: false,
+      reason: 'expired',
+    });
+
+    // cancelAuthorization maps terminal spend-request errors to ok: true, status: 'already_terminal'.
+    writeControl({ spendRequest: { cancelError: 'Spend request is already cancelled' } });
+    expect(await provider.cancelAuthorization('sr_already_done')).toEqual({
+      ok: true,
+      status: 'already_terminal',
+    });
   });
 });

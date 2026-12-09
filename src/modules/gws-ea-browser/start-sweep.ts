@@ -10,8 +10,8 @@ import { recoverCredentialAttempts } from './credential-operations.js';
 /** Runs before workers: a marker is never interpreted as permission to repeat a press. */
 export async function sweepBrowserStartup(queue: BrowserQueue): Promise<void> {
   await recoverBrowserTakeovers(queue);
-  await recoverBrowserPurchases(queue);
   await recoverBrowserPaymentIntents(queue);
+  await recoverBrowserPurchases(queue);
   await recoverBrowserWatchState(queue);
   await recoverConsentOutcomes();
   await recoverCredentialAttempts();

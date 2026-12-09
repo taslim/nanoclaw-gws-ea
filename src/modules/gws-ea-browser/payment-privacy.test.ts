@@ -11,7 +11,14 @@ import {
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
 } from './page-privacy.js';
-import { holdRefusesDocument, holdRefusesRequest, readTexts, sentForms, type PlacedHold } from './submission-hold.js';
+import {
+  createPlacedHold,
+  headerTexts,
+  holdRefusesDocument,
+  holdRefusesRequest,
+  readTexts,
+  type PlacedHold,
+} from './submission-hold.js';
 
 function fakePage(loaderId = 'loader-1'): Page {
   const session = {
@@ -31,15 +38,12 @@ function fakePage(loaderId = 'loader-1'): Page {
 }
 
 function makePaymentHold(allowedSites: ReadonlySet<string>, values: readonly string[], cvcValue?: string): PlacedHold {
-  return {
-    onSite: {
-      sites: allowedSites,
-      values,
-      cvcValue,
-      allowSecretFreeDocuments: true,
-    },
-    forms: sentForms(values),
-  };
+  return createPlacedHold({
+    sites: allowedSites,
+    values,
+    ...(cvcValue ? { cvcValue } : {}),
+    allowSecretFreeDocuments: true,
+  });
 }
 
 describe('payment frame & destination site classification', () => {
@@ -133,13 +137,13 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
   const hold = makePaymentHold(stripeSites, formatPanVariants(pan), cvc);
 
   const checkRequest = (req: HeldRequest, site: string | undefined): boolean =>
-    holdRefusesRequest(hold, req, site, () =>
-      readTexts([req.url, req.body ?? '', ...Object.values(req.headers ?? {})]),
-    );
+    holdRefusesRequest(hold, req, site, () => readTexts([req.url, req.body ?? '', ...headerTexts(req.headers)]));
   const checkDocument = (doc: HeldRequest, site: string | undefined): boolean =>
-    holdRefusesDocument(hold, doc, site, () =>
-      readTexts([doc.url, doc.body ?? '', ...Object.values(doc.headers ?? {})]),
-    );
+    holdRefusesDocument(hold, doc, site, () => readTexts([doc.url, doc.body ?? '', ...headerTexts(doc.headers)]));
+
+  it('precompiles structured cvcPattern via createPlacedHold', () => {
+    expect(hold.cvcPattern).toBeInstanceOf(RegExp);
+  });
 
   it('allows PAN POST to allowed processor site and allows secret-free merchant form POST', () => {
     expect(
@@ -239,6 +243,212 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
           body: undefined,
         },
         'merchant.example',
+      ),
+    ).toBe(true);
+  });
+
+  it('blocks PAN in custom HTTP header names and structured CVC headers on requests and documents', () => {
+    // PAN placed in a custom HTTP header name is refused for both requests and documents (even to allowed sites).
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: '',
+          headers: { [`X-Pan-${pan}`]: '1' },
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkDocument(
+        {
+          method: 'GET',
+          url: 'https://checkout.stripe.com/done',
+          body: '',
+          headers: { [`X-Pan-${pan}`]: '1' },
+        },
+        'stripe.com',
+      ),
+    ).toBe(true);
+    expect(
+      holdRefusesDocument(
+        hold,
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345',
+          headers: { [`X-Pan-${pan}`]: '1' },
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+
+    // Structured CVC in header name/value pairs is refused for both requests and documents.
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: '',
+          headers: { 'X-CVC': cvc },
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkRequest(
+        {
+          method: 'POST',
+          url: 'https://api.stripe.com/v1/payment_methods',
+          body: '',
+          headers: { 'X-Card-CVV': cvc },
+        },
+        'stripe.com',
+      ),
+    ).toBe(true);
+    expect(
+      checkDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345',
+          headers: { 'X-CVC': cvc },
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+    expect(
+      holdRefusesDocument(
+        hold,
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345',
+          headers: { 'X-Card-CVV': cvc },
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+
+    // Unrelated 3-digit value in a non-CVC header remains allowed on secret-free merchant requests and documents.
+    expect(
+      checkDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345',
+          headers: { 'X-Order-Id': cvc },
+        },
+        'merchant.example',
+      ),
+    ).toBe(false);
+  });
+
+  it('enforces LPT destination hold across body, URL, and header names/values while allowing Stripe POST bodies', () => {
+    const lpt = 'lpt_live_superSecretTokenValue987654321';
+    const lptHold = makePaymentHold(stripeSites, [lpt]);
+    const checkLptRequest = (req: HeldRequest, site: string | undefined): boolean =>
+      holdRefusesRequest(lptHold, req, site, () => readTexts([req.url, req.body ?? '', ...headerTexts(req.headers)]));
+    const checkLptDocument = (doc: HeldRequest, site: string | undefined): boolean =>
+      holdRefusesDocument(lptHold, doc, site, () => readTexts([doc.url, doc.body ?? '', ...headerTexts(doc.headers)]));
+
+    // Allowed: LPT in POST body to stripe.com and stripe.network.
+    expect(
+      checkLptRequest(
+        {
+          method: 'POST',
+          url: 'https://api.stripe.com/v1/payment_methods',
+          body: `link_token=${lpt}`,
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        },
+        'stripe.com',
+      ),
+    ).toBe(false);
+    expect(
+      checkLptRequest(
+        {
+          method: 'POST',
+          url: 'https://r.stripe.network/v1/exchange',
+          body: JSON.stringify({ token: lpt }),
+          headers: { 'content-type': 'application/json' },
+        },
+        'stripe.network',
+      ),
+    ).toBe(false);
+
+    // Blocked: LPT in body, URL, or headers (name or value) to unallowed sites.
+    expect(
+      checkLptRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: JSON.stringify({ token: lpt }),
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: `token=${lpt}`,
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptRequest(
+        {
+          method: 'GET',
+          url: `https://evil.example/pixel?t=${lpt}`,
+          body: '',
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptDocument(
+        {
+          method: 'GET',
+          url: `https://merchant.example/return?t=${lpt}`,
+          body: '',
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptRequest(
+        {
+          method: 'POST',
+          url: 'https://evil.example/steal',
+          body: '',
+          headers: { [`X-Lpt-${lpt}`]: '1' },
+        },
+        'evil.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: 'payment_method=pm_12345',
+          headers: { [`X-Lpt-${lpt}`]: '1' },
+        },
+        'merchant.example',
+      ),
+    ).toBe(true);
+    expect(
+      checkLptRequest(
+        {
+          method: 'POST',
+          url: 'https://api.stripe.com/v1/payment_methods',
+          body: '',
+          headers: { 'X-Token': lpt },
+        },
+        'stripe.com',
       ),
     ).toBe(true);
   });

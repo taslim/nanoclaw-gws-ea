@@ -381,10 +381,14 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       if (!surface || surface.kind !== 'card_form') return;
 
       // Navigate the iframe -> loaderId changes -> fill must refuse with zero bytes written.
-      await page.evaluate(
-        "document.getElementById('f').setAttribute('src', 'https://js.stripe.com/v3/elements-inner-toctou.html?reloaded=1')",
-      );
-      await page.waitForTimeout(200);
+      const childFrame = page.frames().find((f) => f.url().includes('elements-inner-toctou.html'));
+      expect(childFrame).toBeDefined();
+      await Promise.all([
+        childFrame!.waitForURL(/reloaded=1/u),
+        page.evaluate(
+          "document.getElementById('f').setAttribute('src', 'https://js.stripe.com/v3/elements-inner-toctou.html?reloaded=1')",
+        ),
+      ]);
       expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('not_inserted');
 
       // Now navigate to confirmation page -> settle must treat old frame as cleared and NOT close confirmation tab.
@@ -393,6 +397,119 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       const closeJob = vi.fn(async () => undefined);
       await settleFilledPaymentSecrets(page, surface, registered, closeJob);
       expect(closeJob).not.toHaveBeenCalled();
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('aborts fail-closed with focus_hijacked when a hostile parent steals focus during cross-origin Input.insertText', async () => {
+    fixture.serve(
+      'https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/cross-frame.html',
+      `<!doctype html><html><body>
+        <input id="cn" autocomplete="cc-number" />
+        <input id="exp" autocomplete="cc-exp" />
+        <input id="cvc" autocomplete="cc-csc" />
+        <script>
+          const cn = document.getElementById('cn');
+          cn.addEventListener('input', (e) => {
+            if (e.inputType === 'insertReplacementText') {
+              cn.value = '';
+              return;
+            }
+            const end = performance.now() + 25;
+            while (performance.now() < end) {}
+          });
+        </script>
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/parent-hijack',
+      `<!doctype html><html><body>
+        <input id="parent-trap" type="text" />
+        <iframe src="https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/cross-frame.html"></iframe>
+        <button id="pay" type="button">Pay</button>
+        <script>
+          const parentTrap = document.getElementById('parent-trap');
+          parentTrap.focus();
+          parentTrap.addEventListener('blur', () => {
+            setTimeout(() => parentTrap.focus(), 0);
+          });
+          setInterval(() => parentTrap.focus(), 2);
+        </script>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/parent-hijack', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('focus_hijacked');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('sweeps contenteditable elements inside about:srcdoc and about:blank iframes and fails closed if one resists clearing', async () => {
+    fixture.serve(
+      'https://shop.example/pay/non-https-children',
+      `<!doctype html><html><body>
+        <iframe id="srcdoc-frame" srcdoc="<!doctype html><html><body><div id='ce' contenteditable='true'></div></body></html>"></iframe>
+        <iframe id="blank-frame" src="about:blank"></iframe>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/non-https-children', { waitUntil: 'networkidle' });
+      await page.evaluate(`(() => {
+        const pan = ${JSON.stringify(TEST_CARD.pan)};
+        const srcdoc = document.getElementById('srcdoc-frame');
+        srcdoc.contentDocument.getElementById('ce').textContent = pan;
+        const blank = document.getElementById('blank-frame');
+        const div = blank.contentDocument.createElement('div');
+        div.id = 'blank-ce';
+        div.setAttribute('contenteditable', 'true');
+        div.textContent = pan;
+        blank.contentDocument.body.appendChild(div);
+      })()`);
+
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const closeCleared = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, undefined, registered, closeCleared);
+      expect(closeCleared).not.toHaveBeenCalled();
+
+      const afterClear = await page.evaluate(`(() => {
+        const srcdoc = document.getElementById('srcdoc-frame');
+        const blank = document.getElementById('blank-frame');
+        return {
+          srcdoc: srcdoc.contentDocument.getElementById('ce').textContent,
+          blank: blank.contentDocument.getElementById('blank-ce').textContent,
+        };
+      })()`);
+      expect(afterClear).toEqual({ srcdoc: '', blank: '' });
+
+      // Now install a MutationObserver in the about:srcdoc iframe that immediately restores the PAN on clear.
+      await page.evaluate(`(() => {
+        const pan = ${JSON.stringify(TEST_CARD.pan)};
+        const srcdoc = document.getElementById('srcdoc-frame');
+        const ce = srcdoc.contentDocument.getElementById('ce');
+        ce.textContent = pan;
+        const observer = new srcdoc.contentWindow.MutationObserver(() => {
+          if (ce.textContent !== pan) ce.textContent = pan;
+        });
+        observer.observe(ce, { childList: true, characterData: true, subtree: true });
+      })()`);
+
+      const registeredSticky = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const closeSticky = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, undefined, registeredSticky, closeSticky);
+      expect(closeSticky).toHaveBeenCalledTimes(1);
     } finally {
       await page.close();
     }

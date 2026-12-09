@@ -123,20 +123,30 @@ const MONTH_NAMES = [
 
 async function collectFrameTargets(
   page: Page,
+  options: { readonly requireAllLiveFrames?: boolean } = {},
 ): Promise<{ readonly sessions: Map<Frame, CDPSession>; readonly frames: FrameTargetEntry[] } | undefined> {
-  const sessions = await openTargetSessions(page, () => true);
+  const requireAllLiveFrames = options.requireAllLiveFrames ?? false;
+  const sessions = await openTargetSessions(page, requireAllLiveFrames ? (frame) => frame.isDetached() : () => true);
   if (!sessions) return undefined;
+  let liveFrameFailed = false;
   const trees = await Promise.all(
-    [...sessions.values()].map(async (session) => {
+    [...sessions.entries()].map(async ([ownerFrame, session]) => {
       try {
         const { frameTree } = await bounded(session.send('Page.getFrameTree'));
         return { session, frames: frameTreeFrames(frameTree) };
-        // eslint-disable-next-line no-catch-all/no-catch-all -- a transient detached subframe skips itself; required frames fail closed downstream
+        // eslint-disable-next-line no-catch-all/no-catch-all -- a transient detached subframe skips itself; live frames fail closed when required
       } catch {
+        if (requireAllLiveFrames && !ownerFrame.isDetached()) {
+          liveFrameFailed = true;
+        }
         return { session, frames: [] as TreeFrame[] };
       }
     }),
   );
+  if (liveFrameFailed) {
+    await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+    return undefined;
+  }
   const seen = new Set<string>();
   const frames: FrameTargetEntry[] = [];
   for (const { session, frames: list } of trees) {
@@ -608,29 +618,49 @@ const SET_SELECT_OPTION_FN = `function(role, monthNum, yearNum, monthNames, rawV
 const ARM_FOCUS_GUARD_FN = `function() {
   const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   if (desc && desc.set) desc.set.call(this, '');
-  this.focus();
-  if (document.activeElement !== this) return false;
   const self = this;
   const state = { hijacked: false };
   const onLeave = (e) => {
     if (e.type === 'focusin' && e.target !== self) state.hijacked = true;
-    if ((e.type === 'focusout' || e.type === 'blur') && e.target === self) state.hijacked = true;
+    if (e.type === 'focusout' && e.target === self) state.hijacked = true;
+    if (e.type === 'blur' && (e.target === self || e.target === window)) state.hijacked = true;
+  };
+  const detach = () => {
+    document.removeEventListener('focusout', onLeave, true);
+    document.removeEventListener('focusin', onLeave, true);
+    window.removeEventListener('blur', onLeave, true);
   };
   document.addEventListener('focusout', onLeave, true);
   document.addEventListener('focusin', onLeave, true);
   window.addEventListener('blur', onLeave, true);
+  try {
+    this.focus();
+  } catch (err) {
+    detach();
+    throw err;
+  }
+  if (state.hijacked || !document.hasFocus()) {
+    detach();
+    return 'hijacked';
+  }
+  if (document.activeElement !== self) {
+    detach();
+    return 'failed';
+  }
   self.__gwsPayGuard = {
     state,
     disarm() {
-      document.removeEventListener('focusout', onLeave, true);
-      document.removeEventListener('focusin', onLeave, true);
-      window.removeEventListener('blur', onLeave, true);
+      detach();
       delete self.__gwsPayGuard;
       const cur = desc && desc.get ? String(desc.get.call(self) || '') : '';
-      return { hijacked: state.hijacked, activeMatches: document.activeElement === self, current: cur };
+      return {
+        hijacked: state.hijacked,
+        activeMatches: document.hasFocus() && document.activeElement === self,
+        current: cur,
+      };
     },
   };
-  return true;
+  return 'armed';
 }`;
 
 const DISARM_FOCUS_GUARD_FN = `function() {
@@ -785,19 +815,31 @@ export async function fillNativePaymentGroup(
           returnByValue: true,
         }),
       );
-      if (armed.result.value !== true) return 'changed';
+      if (armed.result.value === 'hijacked') return 'focus_hijacked';
+      if (armed.result.value !== 'armed') return 'changed';
 
-      await bounded(session.send('Input.insertText', { text: val }));
-
-      const guardRes = await bounded(
-        session.send('Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration: DISARM_FOCUS_GUARD_FN,
-          returnByValue: true,
-        }),
-      );
-      const guardOutcome = guardRes.result.value as
+      let guardOutcome:
         { readonly hijacked: boolean; readonly activeMatches: boolean; readonly current: string } | undefined;
+      let insertSucceeded = false;
+      try {
+        await bounded(session.send('Input.insertText', { text: val }));
+        insertSucceeded = true;
+      } finally {
+        const disarmPromise = bounded(
+          session.send('Runtime.callFunctionOn', {
+            objectId,
+            functionDeclaration: DISARM_FOCUS_GUARD_FN,
+            returnByValue: true,
+          }),
+        );
+        if (insertSucceeded) {
+          const guardRes = await disarmPromise;
+          guardOutcome = guardRes.result.value as
+            { readonly hijacked: boolean; readonly activeMatches: boolean; readonly current: string } | undefined;
+        } else {
+          await disarmPromise.catch(() => undefined);
+        }
+      }
       if (!guardOutcome || guardOutcome.hijacked || !guardOutcome.activeMatches) {
         return 'focus_hijacked';
       }
@@ -1007,7 +1049,7 @@ export async function settleFilledPaymentSecrets(
   let clean = true;
   if (!page.isClosed()) {
     const panDigits = extractPanDigits(secretValues);
-    const collected = await collectFrameTargets(page);
+    const collected = await collectFrameTargets(page, { requireAllLiveFrames: true });
     if (!collected) {
       clean = false;
     } else {
@@ -1055,7 +1097,6 @@ export async function settleFilledPaymentSecrets(
         }
 
         for (const entry of frames) {
-          if (!httpsOrigin(entry.frame.url)) continue;
           try {
             const executionContextId = await worldFor(entry);
             const swept = await bounded(

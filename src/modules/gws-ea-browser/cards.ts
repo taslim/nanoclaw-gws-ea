@@ -19,6 +19,10 @@ import {
 import { quoted } from '../approvals/request-text.js';
 import type { PrincipalClock } from './watch-policy.js';
 
+export const PURCHASE_CARD_LIFE_MS = 24 * 60 * 60 * 1000;
+/** How many changed cards one checkout gets before its job stops. */
+export const MAX_CHANGED_CARDS = 3;
+
 export interface PurchaseCard {
   id: string;
   job_id: string;
@@ -107,7 +111,7 @@ function isAssistantAddress(address: string, identity: CardIdentity): boolean {
     Boolean(identity.alias) && identityMatchKey(`email:${address}`) === identityMatchKey(`email:${identity.alias}`)
   );
 }
-function termLines(
+export function termLines(
   facts: PurchaseFacts,
   partySize: number | undefined,
   money: ((amount: number) => string) | undefined,
@@ -132,7 +136,7 @@ function termLines(
   }
   return lines;
 }
-function choiceLines(facts: PurchaseFacts): string[] {
+export function choiceLines(facts: PurchaseFacts): string[] {
   return [
     ...(facts.addOns ?? []).map((addOn) => `Extra charge the site keeps selected: ${quoted(addOn, SELLER_TEXT_LIMIT)}`),
     ...(facts.agreements ?? []).map(

@@ -27,6 +27,7 @@ import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
+import * as approvalLifecycle from '../approvals/lifecycle.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
@@ -42,17 +43,24 @@ import * as loginStoreModule from './login-store.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import {
   BROWSER_PAYMENT_STATUS_ACTION,
+  MAX_PAYMENT_CHANGED_INTENTS,
   buildAuthorizationRequest,
   pollExternalPaymentIntentsOnce,
   reconcilePaymentIntentOutcome,
   recoverBrowserPaymentIntents,
   registerPaymentOrchestratorHandlers,
+  renderExternalStatusCard,
   startPaymentIntent,
+  startPaymentPoller,
+  stopPaymentPoller,
   sweepBrowserPaymentIntents,
   synthesizePaymentContext,
   validateActionHttpsUrl,
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
+import { PURCHASE_CARD_LIFE_MS, detachPurchaseCards } from './cards.js';
+import * as noticesModule from './notices.js';
+import { sweepBrowserStartup } from './start-sweep.js';
 import {
   listBrowserPaymentProviders,
   notifyPaymentProviderDisconnected,
@@ -63,6 +71,7 @@ import {
   type PaymentAuthorizationPollResult,
   type PaymentCancelResult,
   type PaymentCredentialIssueResult,
+  type PaymentOrphanLookupResult,
 } from './payment-provider.js';
 import type { BoundPaymentSurface } from './payment-submit.js';
 import type { BrowserQueue } from './queue.js';
@@ -271,7 +280,7 @@ describe('payment-orchestrator', () => {
       message: 'unused in unit test',
     }));
     const cancelAuthorization = vi.fn(async (): Promise<PaymentCancelResult> => ({ ok: true, status: 'cancelled' }));
-    const findOrphanAuthorization = vi.fn(async () => undefined);
+    const findOrphanAuthorization = vi.fn(async (): Promise<PaymentOrphanLookupResult> => ({ status: 'not_found' }));
     const provider: BrowserPaymentProvider = {
       id: 'link',
       displayName: 'Link',
@@ -369,10 +378,16 @@ describe('payment-orchestrator', () => {
     expect(cardPayload.options).toHaveLength(1);
     expect(cardPayload.options[0].value).toBe('reject');
 
-    // Checkout hold and job view reflect awaiting_principal while waiting.
+    // Checkout hold and job view reflect awaiting_principal with non-secret open_payment details.
     expect(await new BrowserStore(getDb()).hasCheckoutPageHold(job.id)).toBe(true);
     const view = await readBrowserJob(job.thread_id);
     expect(view?.state).toBe('awaiting_principal');
+    expect(view?.open_payment).toMatchObject({
+      site: 'shop.example',
+      provider: 'link',
+      state: 'awaiting_approval',
+      total: '$24.99',
+    });
 
     // External approval arrives via poll -> promotes to approved_ready, creates SpendingAuthority, enqueues commit.
     pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved' });
@@ -553,7 +568,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization, findOrphanAuthorization } = makeExternalProvider();
-    findOrphanAuthorization.mockResolvedValueOnce('sr_orphan_99');
+    findOrphanAuthorization.mockResolvedValueOnce({ status: 'found', externalRequestId: 'sr_orphan_99' });
     registerBrowserPaymentProvider(provider);
 
     const intentStore = new PaymentIntentStore(getDb());
@@ -646,5 +661,400 @@ describe('payment-orchestrator', () => {
     const after = await intentStore.get('intent-issuing');
     expect(after?.state).toBe('issuing');
     expect(after?.cancel_requested).toBe(1);
+  });
+
+  it('discloses add-ons, commitments, trial conversion, and agreements on external status card and context', () => {
+    const facts: PurchaseFacts = {
+      ...sampleFacts(),
+      addOns: ['Priority shipping insurance ($4.99)'],
+      agreements: [{ origin: 'https://shop.example', wording: 'I accept the non-refundable booking policy.' }],
+      commitments: [
+        {
+          kind: 'conditional_fee',
+          terms: 'Cancel within 24h incurs a $25 fee',
+          amountMinor: 2500,
+          cancellationDeadline: '2026-12-20T18:00:00.000Z',
+          cancellationTerms: 'Free cancellation until 24h before arrival',
+          conversionAt: '2026-12-27T18:00:00.000Z',
+        },
+      ],
+    };
+    const terms = { amountMinor: 2499, currency: 'USD' };
+    const card = renderExternalStatusCard({
+      providerName: 'Link',
+      facts,
+      terms,
+      approvalUrl: 'https://app.link.com/approve/sr_terms',
+    });
+    expect(card).toContain('Financial commitment: conditional_fee');
+    expect(card).toContain('Amount due later/exposure: $25.00');
+    expect(card).toContain('Cancellation deadline:');
+    expect(card).toContain('Trial conversion:');
+    expect(card).toContain('Extra charge the site keeps selected:');
+    expect(card).toContain('Agreement:');
+
+    const ctx = synthesizePaymentContext(facts, terms);
+    expect(ctx).toContain('conditional_fee');
+    expect(ctx).toContain('Priority shipping insurance');
+    expect(ctx).toContain('non-refundable booking policy');
+    expect(MAX_PAYMENT_CHANGED_INTENTS).toBe(3);
+  });
+
+  it('non-resumable requires_action preserves verification instructions on withdrawn card and includes actionable browser notice context', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    registerBrowserPaymentProvider(provider);
+    const { hooks } = makeHooks();
+
+    const withdrawnMessages: string[] = [];
+    vi.spyOn(approvalLifecycle, 'finishApprovalWithdrawal').mockImplementation(async (_approval, message) => {
+      withdrawnMessages.push(message);
+    });
+    const writtenNotices: string[] = [];
+    vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
+      writtenNotices.push(eventJson);
+    });
+
+    await startPaymentIntent(makeContext('req-nr'), sampleFacts(), {}, sampleSurface(), hooks);
+    pollAuthorization.mockResolvedValueOnce({
+      ok: true,
+      status: 'requires_action',
+      nextAction: {
+        type: 'funding_missing',
+        displayMessage: 'Add a funding card in Link before retrying',
+        actionUrl: 'https://app.link.com/add-card',
+        resolution: 'create_new_spend_request_after_completion',
+      },
+    });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
+    expect(withdrawnMessages).toHaveLength(1);
+    expect(withdrawnMessages[0]).toContain('Add a funding card in Link before retrying');
+    expect(withdrawnMessages[0]).toContain('https://app.link.com/add-card');
+    expect(withdrawnMessages[0]).not.toBe('Payment cancelled.');
+
+    const restartNotice = writtenNotices.find((c) => c.includes('requires_action_restart'));
+    expect(restartNotice).toBeTruthy();
+    expect(restartNotice).toContain('"provider":"Link"');
+    expect(restartNotice).toContain('"resolution":"create_new_spend_request_after_completion"');
+    expect(restartNotice).not.toContain('https://app.link.com/add-card');
+  });
+
+  it('createAuthorization error runs orphan lookup, retains revoking on inconclusive lookup, and retries on sweep', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, createAuthorization, findOrphanAuthorization, cancelAuthorization } = makeExternalProvider();
+    createAuthorization.mockResolvedValueOnce({ ok: false, reason: 'error', message: 'Link request timed out.' });
+    findOrphanAuthorization
+      .mockResolvedValueOnce({ status: 'inconclusive', reason: 'timeout' })
+      .mockResolvedValueOnce({ status: 'found', externalRequestId: 'sr_delayed_orphan' });
+    registerBrowserPaymentProvider(provider);
+    const { hooks } = makeHooks();
+
+    const answer = await startPaymentIntent(makeContext('req-err-orphan'), sampleFacts(), {}, sampleSurface(), hooks);
+    expect(answer).toEqual({ status: 'payment_declined', reason: 'error', repeat_safe: false });
+
+    const rows = await getDb().all<{ id: string; state: string; external_request_id: string | null }>(
+      'SELECT id,state,external_request_id FROM gws_ea_browser_payment_intents WHERE job_id = ?',
+      job.id,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0].state).toBe('revoking');
+    expect(rows[0].external_request_id).toBeNull();
+
+    // Sweeper retries orphan lookup, discovers sr_delayed_orphan, cancels it, and settles to aborted.
+    await sweepBrowserPaymentIntents(queue);
+    expect(cancelAuthorization).toHaveBeenCalledWith('sr_delayed_orphan', { reason: 'normal' });
+    expect((await new PaymentIntentStore(getDb()).get(rows[0].id))?.state).toBe('aborted');
+  });
+
+  it('unhandled throw after claimCreating aborts intent and releases site lease instead of wedging job', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, createAuthorization } = makeExternalProvider();
+    createAuthorization.mockRejectedValueOnce(new Error('boom'));
+    registerBrowserPaymentProvider(provider);
+    const { hooks } = makeHooks();
+
+    await expect(
+      startPaymentIntent(makeContext('req-throw'), sampleFacts(), {}, sampleSurface(), hooks),
+    ).rejects.toThrow('boom');
+    expect(await new PaymentIntentStore(getDb()).activeForJob(job.id)).toBeUndefined();
+    const lease = await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id);
+    expect(lease).toBeUndefined();
+  });
+
+  it('status card cancel during in-flight issuing sets cancel_requested without sending premature withdrawn notice', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider } = makeExternalProvider();
+    registerBrowserPaymentProvider(provider);
+    const { hooks } = makeHooks();
+
+    await startPaymentIntent(makeContext('req-mid-commit'), sampleFacts(), {}, sampleSurface(), hooks);
+    const approvalRow = await getDb().get<{ approval_id: string }>(
+      'SELECT approval_id FROM pending_approvals WHERE action = ?',
+      BROWSER_PAYMENT_STATUS_ACTION,
+    );
+    // Simulate concurrent approval + claimIssuing racing ahead of status-card detachment.
+    const active = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    await new PaymentIntentStore(getDb()).promoteApproved(active!.id);
+    await new PaymentIntentStore(getDb()).claimIssuing(active!.id);
+
+    const writtenNotices: string[] = [];
+    vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
+      writtenNotices.push(eventJson);
+    });
+
+    await handleApprovalsResponse({
+      questionId: approvalRow!.approval_id,
+      value: 'reject',
+      userId: 'users/principal',
+      channelType: 'gchat',
+      platformId: 'spaces/dm-principal',
+      threadId: null,
+    });
+    const after = await new PaymentIntentStore(getDb()).get(active!.id);
+    expect(after?.state).toBe('issuing');
+    expect(after?.cancel_requested).toBe(1);
+
+    expect(writtenNotices.some((c) => c.includes('"status":"withdrawn"'))).toBe(false);
+  });
+
+  it('host_card intents use PURCHASE_CARD_LIFE_MS, detachPurchaseCards preserves issuing, and sweeper withdraws expired cards', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    registerBrowserPaymentProvider({
+      id: 'corp-card',
+      displayName: 'CorpCard',
+      approvalMode: 'host_card',
+      supportedInstruments: ['card'],
+      steeringProtocols: [],
+      isAvailable: async () => ({ available: true }),
+      createAuthorization: vi.fn(),
+      pollAuthorization: vi.fn(),
+      issueCredential: vi.fn(),
+      cancelAuthorization: vi.fn(async (): Promise<PaymentCancelResult> => ({ ok: true, status: 'cancelled' })),
+    });
+    const { hooks } = makeHooks();
+    const beforeMs = Date.now();
+    await startPaymentIntent(makeContext('req-hc'), sampleFacts(), {}, sampleSurface(), hooks);
+    const active = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(active).toBeDefined();
+    const deltaMs = Date.parse(active!.expires_at!) - beforeMs;
+    expect(deltaMs).toBeGreaterThanOrEqual(PURCHASE_CARD_LIFE_MS - 5_000);
+
+    // Seed an open purchase card and expire the host_card intent -> sweeper must withdraw the card & release lease.
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
+       VALUES('card-hc', ?, 'req-hc', 'open', ?, '{}', '[]', ?, ?)`,
+      job.id,
+      JSON.stringify(sampleFacts()),
+      new Date(Date.now() + 60_000).toISOString(),
+      new Date().toISOString(),
+    );
+    await getDb().run(
+      'UPDATE gws_ea_browser_payment_intents SET expires_at = ? WHERE id = ?',
+      new Date(Date.now() - 60_000).toISOString(),
+      active!.id,
+    );
+    await sweepBrowserPaymentIntents(queue);
+    const cardRow = await getDb().get<{ status: string }>(
+      "SELECT status FROM gws_ea_browser_purchase_cards WHERE id = 'card-hc'",
+    );
+    expect(cardRow?.status).toBe('expired');
+    expect((await new PaymentIntentStore(getDb()).get(active!.id))?.state).toBe('aborted');
+
+    // Verify host_card authority validation (cardId + approvalId + paymentIntentId) and that detachPurchaseCards preserves issuing.
+    const intentStore = new PaymentIntentStore(getDb());
+    const authorityStore = new PurchaseAuthorityStore(getDb());
+    await intentStore.claimHostCardAwaitingApproval({
+      id: 'hc-issuing',
+      jobId: job.id,
+      requestId: 'req-hc-2',
+      site: 'shop.example',
+      providerId: 'corp-card',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts()),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await getDb().run(
+      `INSERT INTO pending_approvals(approval_id,session_id,agent_group_id,action,request_id,payload,question,approver_user_id,expires_at,created_at)
+       VALUES('appr-hc-2', ?, 'browser', 'browser_purchase', 'req-hc-2', ?, 'Approve CorpCard purchase', ?, ?, ?)`,
+      session.id,
+      JSON.stringify({ cardId: 'card-hc-2', jobId: job.id, paymentIntentId: 'hc-issuing' }),
+      PRINCIPAL,
+      new Date(Date.now() + 60_000).toISOString(),
+      new Date().toISOString(),
+    );
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,approval_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
+       VALUES('card-hc-2', ?, 'req-hc-2', 'appr-hc-2', 'open', ?, '{}', '[]', ?, ?)`,
+      job.id,
+      JSON.stringify(sampleFacts()),
+      new Date(Date.now() + 60_000).toISOString(),
+      new Date().toISOString(),
+    );
+    await intentStore.promoteApproved('hc-issuing');
+    const auth = await authorityStore.create({
+      id: 'auth-hc-issuing',
+      jobId: job.id,
+      cardId: 'card-hc-2',
+      approvalId: 'appr-hc-2',
+      paymentIntentId: 'hc-issuing',
+      kind: 'checkout',
+      facts: sampleFacts(),
+      bounds: {},
+      attemptId: 'att-hc-issuing',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await intentStore.bindAuthority('hc-issuing', auth.id);
+    await intentStore.claimIssuing('hc-issuing');
+    await detachPurchaseCards(job.id, 'superseded');
+    expect((await authorityStore.get(auth.id))?.state).toBe('live');
+  });
+
+  it('sweepBrowserStartup orders payment recovery before purchase recovery, reconciles resolved authorities, and settles cancellations', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, cancelAuthorization } = makeExternalProvider();
+    registerBrowserPaymentProvider(provider);
+
+    const intentStore = new PaymentIntentStore(getDb());
+    const authorityStore = new PurchaseAuthorityStore(getDb());
+
+    // 1. Crashed creating intent with active purchase lease & cancel_requested = 1 on job.
+    await new SiteLeaseStore(getDb()).holdForPurchase(job.id, 'shop.example');
+    await intentStore.claimCreating({
+      id: 'intent-startup-create',
+      jobId: job.id,
+      requestId: 'req-startup-1',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts()),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.id);
+
+    await sweepBrowserStartup(queue);
+    expect((await intentStore.get('intent-startup-create'))?.state).toBe('aborted');
+    const leaseAfter = await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id);
+    expect(leaseAfter).toBeUndefined();
+    const jobAfter = await getDb().get<{ cancelled: number }>(
+      'SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?',
+      job.id,
+    );
+    expect(jobAfter?.cancelled).toBe(1);
+
+    // 2. Crashed committing intent whose authority already resolved as committed -> marks committed (not unconfirmed).
+    await getDb().run('UPDATE gws_ea_browser_jobs SET cancelled = 0, cancel_requested = 0 WHERE id = ?', job.id);
+    await intentStore.claimCreating({
+      id: 'intent-startup-committed',
+      jobId: job.id,
+      requestId: 'req-startup-2',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts()),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await intentStore.finishCreate('intent-startup-committed', {
+      outcome: 'created',
+      externalRequestId: 'sr_already_committed',
+      status: 'approved',
+    });
+    const authCommitted = await authorityStore.create({
+      id: 'auth-startup-committed',
+      jobId: job.id,
+      paymentIntentId: 'intent-startup-committed',
+      kind: 'checkout',
+      facts: sampleFacts(),
+      bounds: {},
+      attemptId: 'att-startup-committed',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await intentStore.bindAuthority('intent-startup-committed', authCommitted.id);
+    await intentStore.claimIssuing('intent-startup-committed');
+    await intentStore.markCommitting('intent-startup-committed');
+    await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'committed' WHERE id = ?", authCommitted.id);
+
+    await sweepBrowserStartup(queue);
+    expect((await intentStore.get('intent-startup-committed'))?.state).toBe('committed');
+    expect(cancelAuthorization).not.toHaveBeenCalled();
+
+    // 3. Crashed committing intent whose authority already resolved as revoked -> enters revoking and cancels in provider.
+    await intentStore.claimCreating({
+      id: 'intent-startup-revoked',
+      jobId: job.id,
+      requestId: 'req-startup-3',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts()),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await intentStore.finishCreate('intent-startup-revoked', {
+      outcome: 'created',
+      externalRequestId: 'sr_already_revoked',
+      status: 'approved',
+    });
+    const authRevoked = await authorityStore.create({
+      id: 'auth-startup-revoked',
+      jobId: job.id,
+      paymentIntentId: 'intent-startup-revoked',
+      kind: 'checkout',
+      facts: sampleFacts(),
+      bounds: {},
+      attemptId: 'att-startup-revoked',
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await intentStore.bindAuthority('intent-startup-revoked', authRevoked.id);
+    await intentStore.claimIssuing('intent-startup-revoked');
+    await intentStore.markCommitting('intent-startup-revoked');
+    await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ?", authRevoked.id);
+
+    await sweepBrowserStartup(queue);
+    expect(cancelAuthorization).toHaveBeenCalledWith('sr_already_revoked', { reason: 'normal' });
+    expect((await intentStore.get('intent-startup-revoked'))?.state).toBe('aborted');
+  });
+
+  it('poller isolates per-intent throws, releases lease on not_found, notifies browser on disconnect, and stopPaymentPoller drains', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    registerBrowserPaymentProvider(provider);
+    const { hooks } = makeHooks();
+
+    // Poller not_found releases site lease.
+    await startPaymentIntent(makeContext('req-nf'), sampleFacts(), {}, sampleSurface(), hooks);
+    pollAuthorization.mockResolvedValueOnce({ ok: false, reason: 'not_found', message: 'gone' });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
+
+    // Per-intent throw does not prevent poller from finishing cleanly.
+    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://shop.example/');
+    await startPaymentIntent(makeContext('req-iso'), sampleFacts(), {}, sampleSurface(), hooks);
+    pollAuthorization.mockRejectedValueOnce(new Error('transient provider crash'));
+    await expect(pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit)).resolves.toBeUndefined();
+
+    // Provider disconnect notifies browser container and releases lease even if cancel returns auth_refused.
+    const writtenNotices: string[] = [];
+    vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
+      writtenNotices.push(eventJson);
+    });
+    cancelAuthorization.mockResolvedValueOnce({ ok: false, reason: 'auth_refused', message: 'signed out' });
+    await notifyPaymentProviderDisconnected('link');
+    expect(writtenNotices.some((c) => c.includes('"reason":"provider_disconnected"'))).toBe(true);
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
+
+    // stopPaymentPoller awaits cleanly and marks poller stopped until restarted.
+    startPaymentPoller(queue, hooks.enqueueCommit);
+    await stopPaymentPoller();
   });
 });

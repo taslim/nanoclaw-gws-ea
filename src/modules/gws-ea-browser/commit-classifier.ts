@@ -51,6 +51,7 @@ import { readFreeCheckout } from './merchant-read.js';
 import { pageFieldHoldsHostSecret } from './page-privacy.js';
 import {
   createPlacedHold,
+  headerTexts,
   holdRefusesDocument,
   holdRefusesRequest,
   readTexts,
@@ -592,7 +593,7 @@ function evaluateSubmissionHolds(
   const site = heldSiteOf(request.url);
   let read: readonly string[] | undefined;
   const texts = (): readonly string[] =>
-    (read ??= readTexts([request.url, request.body ?? '', ...Object.values(request.headers ?? {})]));
+    (read ??= readTexts([request.url, request.body ?? '', ...headerTexts(request.headers)]));
   const refusing = holds.filter((held) => holdRefusesRequest(held, request, site, texts));
   return { refused: refusing.length > 0, sited: refusing.some((held) => held !== undefined) };
 }
@@ -792,7 +793,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           const site = heldSiteOf(document.url);
           let docRead: readonly string[] | undefined;
           const docTexts = (): readonly string[] =>
-            (docRead ??= readTexts([document.url, document.body ?? '', ...Object.values(document.headers ?? {})]));
+            (docRead ??= readTexts([document.url, document.body ?? '', ...headerTexts(document.headers)]));
           const refusing = holds.filter((held) => holdRefusesDocument(held, document, site, docTexts));
           if (refusing.length) {
             const sited = refusing.filter((held): held is PlacedHold => held !== undefined);
