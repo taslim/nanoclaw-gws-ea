@@ -536,12 +536,21 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           <input autocomplete="cc-exp" name="cardExp" />
           <input autocomplete="cc-csc" name="cardCvc" />
           <div id="merchant-mirror" contenteditable="true"></div>
+          <input id="aux-cvc" type="hidden" name="aux_cvc" />
           <button id="pay" type="button">Pay $24.99</button>
         </form>
         <script>
           const cvc = document.querySelector('input[name="cardCvc"]');
           const mirror = document.getElementById('merchant-mirror');
-          cvc.addEventListener('input', () => { mirror.textContent = cvc.value; });
+          const aux = document.getElementById('aux-cvc');
+          cvc.addEventListener('input', () => {
+            if (cvc.value) mirror.textContent = cvc.value;
+          });
+          aux.addEventListener('input', () => {
+            if (aux.dataset.restoreOnClear === 'true' && !aux.value) {
+              mirror.textContent = aux.dataset.savedCvc || '';
+            }
+          });
         </script>
       </body></html>`,
     );
@@ -569,7 +578,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields })).toBe('filled');
       expect(await page.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
 
-      // Unnavigated first-party checkout: settle clears both the bound CVC input AND the merchant contenteditable copy.
+      // Unnavigated first-party checkout: mirror stays populated past bound-field clear, then sweep clears it.
       const closeUnnavigated = vi.fn(async () => undefined);
       expect(
         await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
@@ -593,6 +602,32 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(closeNavigated).not.toHaveBeenCalled();
       expect(await page.locator('#order-ref').inputValue()).toBe('742');
       expect(await page.locator('#order-note').textContent()).toBe('742');
+
+      // If a later aux-cvc input clear handler restores the earlier contenteditable CVC mirror, post-clear check closes fail-closed.
+      await page.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
+      const restoredSurface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(restoredSurface?.kind).toBe('card_form');
+      if (!restoredSurface || restoredSurface.kind !== 'card_form') return;
+      const restoredSecrets = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const restoredWritten = new Set<number>();
+      expect(
+        await fillNativePaymentGroup(page, restoredSurface, TEST_CARD, undefined, { writtenFields: restoredWritten }),
+      ).toBe('filled');
+      await page.evaluate(`(() => {
+        const aux = document.getElementById('aux-cvc');
+        aux.dataset.restoreOnClear = 'true';
+        aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
+        aux.value = ${JSON.stringify(TEST_CARD.cvc)};
+      })()`);
+      const closeRestored = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, restoredSurface, restoredSecrets, closeRestored, {
+        writtenFields: restoredWritten,
+        cvcValue: TEST_CARD.cvc,
+      });
+      expect(closeRestored).toHaveBeenCalledTimes(1);
     } finally {
       await page.close();
     }

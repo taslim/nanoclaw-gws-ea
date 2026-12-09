@@ -1059,7 +1059,7 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc, verifyOnly) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   ${COLLECT_ROOTS_SNIPPET}
@@ -1093,7 +1093,9 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
     for (const el of root.querySelectorAll('input, textarea, [contenteditable]')) {
       if (el instanceof HTMLInputElement && inputDesc && inputDesc.get && inputDesc.set) {
         const cur = String(inputDesc.get.call(el) || '');
-        if (matchesSecret(cur) || matchesCvcField(el, cur) || el.name === 'link_pay_token') {
+        const hasSecret = matchesSecret(cur) || matchesCvcField(el, cur) || (el.name === 'link_pay_token' && cur !== '');
+        if (hasSecret) {
+          if (verifyOnly) return false;
           inputDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(inputDesc.get.call(el) || '') !== '') allClean = false;
@@ -1101,6 +1103,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
       } else if (el instanceof HTMLTextAreaElement && taDesc && taDesc.get && taDesc.set) {
         const cur = String(taDesc.get.call(el) || '');
         if (matchesSecret(cur) || matchesCvcField(el, cur)) {
+          if (verifyOnly) return false;
           taDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(taDesc.get.call(el) || '') !== '') allClean = false;
@@ -1108,6 +1111,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
         if (matchesSecret(cur) || (inCvcReachableDoc && cvcValue && cur.trim() === cvcValue)) {
+          if (verifyOnly) return false;
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;
         }
@@ -1208,23 +1212,28 @@ export async function settleFilledPaymentSecrets(
             })()
           : false;
 
+        const isCvcReachableEntry = (entry: FrameTargetEntry): boolean => {
+          const entryOrigin = httpsOrigin(entry.frame.url)?.origin;
+          return (
+            surface === undefined ||
+            isPaymentFrameUrl(entry.frame.url) ||
+            (cvcField !== undefined &&
+              ((entry.frame.id === cvcField.frameId && entry.frame.loaderId === cvcField.loaderId) ||
+                (cvcDocStillLive &&
+                  (entryOrigin === cvcField.origin ||
+                    entry.frame.url === 'about:blank' ||
+                    entry.frame.url === 'about:srcdoc'))))
+          );
+        };
+
         for (const entry of frames) {
           try {
             const executionContextId = await worldFor(entry);
-            const entryOrigin = httpsOrigin(entry.frame.url)?.origin;
-            const inCvcReachableDoc =
-              surface === undefined ||
-              isPaymentFrameUrl(entry.frame.url) ||
-              (cvcField !== undefined &&
-                ((entry.frame.id === cvcField.frameId && entry.frame.loaderId === cvcField.loaderId) ||
-                  (cvcDocStillLive &&
-                    (entryOrigin === cvcField.origin ||
-                      entry.frame.url === 'about:blank' ||
-                      entry.frame.url === 'about:srcdoc'))));
+            const inCvcReachableDoc = isCvcReachableEntry(entry);
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)})`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, false)`,
                 returnByValue: true,
               }),
             );
@@ -1232,6 +1241,31 @@ export async function settleFilledPaymentSecrets(
             // eslint-disable-next-line no-catch-all/no-catch-all -- failed sweep on live frame fails closed
           } catch {
             clean = false;
+          }
+        }
+
+        // Post-clear verification pass: catch CVC or secret copies restored by later clear-event handlers.
+        if (clean) {
+          for (const entry of frames) {
+            try {
+              const executionContextId = await worldFor(entry);
+              const inCvcReachableDoc = isCvcReachableEntry(entry);
+              const verified = await bounded(
+                entry.session.send('Runtime.evaluate', {
+                  contextId: executionContextId,
+                  expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, true)`,
+                  returnByValue: true,
+                }),
+              );
+              if (verified.result.value !== true) {
+                clean = false;
+                break;
+              }
+              // eslint-disable-next-line no-catch-all/no-catch-all -- failed residual check on live frame fails closed
+            } catch {
+              clean = false;
+              break;
+            }
           }
         }
       } finally {
