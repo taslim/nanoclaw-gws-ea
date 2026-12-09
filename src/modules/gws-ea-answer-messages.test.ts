@@ -209,6 +209,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
   },
+  'gws-ea-browser/takeover-session.ts sendScriptRefusedToast: code, type': {
+    kind: 'host-only',
+    reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
+  },
   'gws-ea-browser/incidents.ts notifyIncident: kind': {
     kind: 'host-only',
     reason: 'the log line written while nobody can be told yet',
