@@ -2,7 +2,13 @@ import { captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } fro
 import type { CDPSession, ElementHandle, Frame, Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { SiteLeaseStore } from './leases.js';
-import { documentGate, type CapturedHold, type HeldRequest, type PausedDocument } from './document-gate.js';
+import {
+  documentGate,
+  extractHeldRequestBody,
+  type CapturedHold,
+  type HeldRequest,
+  type PausedDocument,
+} from './document-gate.js';
 import { coverPageTargets, ensurePageTargets, onUncoveredPageTarget, pageTargetsReady } from './page-targets.js';
 import { browserOperationId, type BrowserOperationContext } from './actions.js';
 import {
@@ -873,6 +879,43 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const coverScripts = (): Promise<void> => {
     covering ??= coverPageTargets(page, async (session) => {
       session.on('Fetch.requestPaused', (event) => {
+        // Target-level Fetch.enable preempts the browser-level document gate for XHR/Fetch/Ping while an action
+        // window is open; enforce active submission holds (credential & payment destination holds) here as well.
+        if (submissionHolds.size > 0) {
+          const activeHolds = [...submissionHolds.values()];
+          const site = heldSiteOf(event.request.url);
+          let body: { readonly value: string | undefined } | undefined;
+          const heldRequest: HeldRequest = {
+            method: event.request.method,
+            url: event.request.url,
+            headers: event.request.headers,
+            get body() {
+              body ??= { value: extractHeldRequestBody(event.request) };
+              return body.value;
+            },
+          };
+          let read: readonly string[] | undefined;
+          const texts = (): readonly string[] =>
+            (read ??= readTexts([
+              heldRequest.url,
+              heldRequest.body ?? '',
+              ...Object.values(heldRequest.headers ?? {}),
+            ]));
+          const refusing = activeHolds.filter((held) => holdRefusesRequest(held, heldRequest, site, texts));
+          if (refusing.length > 0) {
+            if (refusing.some((held) => held !== undefined)) {
+              captureBrowserDiagnosticRefusal(page)(
+                'action',
+                { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
+                'origin_mismatch',
+              );
+            }
+            void session
+              .send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
+              .catch(() => undefined);
+            return;
+          }
+        }
         // While a principal takeover owns this page, defer script interception to the browser-level
         // takeoverScriptHold so a leftover agent action-settle tail cannot silently swallow principal
         // requests or bypass live allowlists/expiry checks.

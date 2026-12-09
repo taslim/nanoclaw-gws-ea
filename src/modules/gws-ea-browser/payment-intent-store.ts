@@ -551,26 +551,30 @@ export class PaymentIntentStore {
     return result.changes ? this.get(intentId) : undefined;
   }
 
+  /** Marks `issuing -> committing` inside an outer DB transaction; returns false if cancelled or not `issuing`. */
+  async markCommittingInTx(intentId: string, now: Date = new Date()): Promise<boolean> {
+    const current = await this.get(intentId);
+    if (
+      !current ||
+      current.state !== 'issuing' ||
+      current.cancel_requested === 1 ||
+      !(await isJobLive(this.db, current.job_id))
+    ) {
+      return false;
+    }
+    const result = await this.db.run(
+      `UPDATE ${TABLE}
+       SET state = 'committing', updated_at = ?
+       WHERE id = ? AND state = 'issuing' AND cancel_requested = 0`,
+      now.toISOString(),
+      intentId,
+    );
+    return result.changes > 0;
+  }
+
   async markCommitting(intentId: string, now: Date = new Date()): Promise<PaymentIntentRow | undefined> {
-    const timestamp = now.toISOString();
     return this.db.transaction(async () => {
-      const current = await this.get(intentId);
-      if (
-        !current ||
-        current.state !== 'issuing' ||
-        current.cancel_requested === 1 ||
-        !(await isJobLive(this.db, current.job_id))
-      ) {
-        return undefined;
-      }
-      const result = await this.db.run(
-        `UPDATE ${TABLE}
-         SET state = 'committing', updated_at = ?
-         WHERE id = ? AND state = 'issuing' AND cancel_requested = 0`,
-        timestamp,
-        intentId,
-      );
-      return result.changes ? this.get(intentId) : undefined;
+      return (await this.markCommittingInTx(intentId, now)) ? this.get(intentId) : undefined;
     });
   }
 

@@ -103,7 +103,7 @@ export function documentGate(browser: Browser): Promise<DocumentGate> {
 }
 
 /** A paused request's body as Chrome handed it over, or undefined when part of it was left out. */
-function requestBody(request: {
+export function extractHeldRequestBody(request: {
   postData?: string;
   hasPostData?: boolean;
   postDataEntries?: Array<{ bytes?: string }>;
@@ -265,7 +265,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           url: event.request.url,
           headers: event.request.headers,
           get body() {
-            body ??= { value: requestBody(event.request) };
+            body ??= { value: extractHeldRequestBody(event.request) };
             return body.value;
           },
         };
@@ -292,7 +292,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         method: event.request.method,
         headers: event.request.headers,
         get body() {
-          docBody ??= { value: requestBody(event.request) };
+          docBody ??= { value: extractHeldRequestBody(event.request) };
           return docBody.value;
         },
         topLevel: topOf === owner.page,

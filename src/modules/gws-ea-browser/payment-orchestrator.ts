@@ -856,16 +856,17 @@ export async function executeProviderPaymentCommit(
 
     const beforeConfirmations = await helpers.readConfirmationBaseline(page, secondConsented.facts);
 
-    // Atomically begin commit BEFORE any PAN/CVC character touches Chrome!
-    const committingIntent = await intentStore.markCommitting(issuing.id);
-    if (!committingIntent) {
-      return await abortPreCommit(['issuing'], 'cancelled', {
-        status: 'withdrawn',
-        reason: 'cancelled',
-        repeat_safe: false,
-      });
-    }
-    await authorityStore.begin(context, authority.id, secondConsented.facts, undefined, { postSteeringExchange });
+    // Atomically mark both intent -> committing and authority -> committing BEFORE any PAN/CVC character touches Chrome!
+    await authorityStore.begin(
+      context,
+      authority.id,
+      secondConsented.facts,
+      async (txDb) => {
+        const marked = await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id);
+        if (!marked) throw new PurchaseAuthorityError('cancelled');
+      },
+      { postSteeringExchange },
+    );
     beginCommitted = true;
 
     // Card mode: register PAN/taint + payment destination hold + isolated-world multi-frame fill.
