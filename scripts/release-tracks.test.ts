@@ -37,6 +37,11 @@ updates:
     # release-tracks:start
     target-branch: stale
     # release-tracks:end
+  - package-ecosystem: npm
+    directory: /src/gws-ea/connector-packages/link
+    # release-tracks:start
+    target-branch: stale
+    # release-tracks:end
 `;
 
 afterEach(async () => {
@@ -102,7 +107,14 @@ describe('release track tooling', () => {
     });
     expect(parse(dep)).toEqual({
       version: 2,
-      updates: [{ 'package-ecosystem': 'npm', directory: '/', 'target-branch': 'integration.v3+trial' }],
+      updates: [
+        { 'package-ecosystem': 'npm', directory: '/', 'target-branch': 'integration.v3+trial' },
+        {
+          'package-ecosystem': 'npm',
+          directory: '/src/gws-ea/connector-packages/link',
+          'target-branch': 'integration.v3+trial',
+        },
+      ],
     });
     expect(run(root, '--check')).toMatchObject({ status: 0, stderr: '' });
     expect(run(root, '--generate')).toMatchObject({ status: 0, stderr: '' });
@@ -142,7 +154,7 @@ describe('release track tooling', () => {
       reviews: { auto_review: { base_branches: ['^main$', '^next/integration$'] } },
     });
     expect(parse(dep)).toMatchObject({
-      updates: [{ 'target-branch': 'next/integration' }],
+      updates: [{ 'target-branch': 'next/integration' }, { 'target-branch': 'next/integration' }],
     });
     expect(ci).not.toContain('integration.v3');
     expect(run(root, '--check').status).toBe(0);
