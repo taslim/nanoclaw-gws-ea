@@ -732,7 +732,11 @@ export async function fillNativePaymentGroup(
   surface: BoundCardFormSurface,
   credential: IssuedCardCredential,
   assertActive?: () => Promise<void>,
-  options?: { readonly writtenFields?: Set<number>; readonly preExistingCvcNodes?: PreExistingCvcNode[] },
+  options?: {
+    readonly writtenFields?: Set<number>;
+    readonly preExistingCvcNodes?: PreExistingCvcNode[];
+    readonly checkoutFrameLoaders?: Map<string, string>;
+  },
 ): Promise<PaymentFillResult> {
   assertPaymentDiagnosticsSafe();
   if (!httpsOrigin(page.url())) return 'not_inserted';
@@ -800,6 +804,13 @@ export async function fillNativePaymentGroup(
       );
       if (valid.result.value !== true) return 'not_inserted';
       resolved.push({ field, session: target.session, objectId });
+    }
+
+    // Record all checkout frame loaders at fill time so an iframe remount cannot drop surviving checkout documents from cleanup.
+    if (options?.checkoutFrameLoaders) {
+      for (const entry of frames) {
+        options.checkoutFrameLoaders.set(entry.frame.id, entry.frame.loaderId);
+      }
     }
 
     // Snapshot any unrelated elements that already hold the CVC digits BEFORE any secret is written to Chrome,
@@ -1134,7 +1145,7 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc, verifyOnly, hasAttribution) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc, verifyOnly) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   const preExisting = globalThis.__gwsEaPreCvc;
@@ -1146,52 +1157,67 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
     if (digits.length >= 13 && panDigitsList.some((d) => digits.includes(d))) return true;
     return false;
   };
-  const matchesCvcField = (el, val) => {
-    if (!cvcValue || !val) return false;
-    if (val.trim() !== cvcValue) return false;
-    if (preExisting && preExisting.has(el)) return false;
+  const classifyCvcMatch = (el, val) => {
+    if (!cvcValue || !val) return 'none';
+    if (val.trim() !== cvcValue) return 'none';
+    if (preExisting && preExisting.has(el)) return 'none';
+    if (!inCvcReachableDoc) return 'none';
     const hint = (
       (el.name || '') + ' ' + (el.id || '') + ' ' +
       (el.autocomplete || '') + ' ' +
       (el.getAttribute && (el.getAttribute('aria-label') || '') || '') + ' ' +
       (el.placeholder || '')
-    ).toLowerCase();
+    )
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .toLowerCase();
     if (/(?:cvc|cvv2?|csc|cid|security[_ -]?code|card[_ -]?code|verification[_ -]?code)/i.test(hint)) {
-      return true;
+      return 'clear';
     }
-    if (!inCvcReachableDoc) return false;
-    if (hasAttribution) return true;
-    if (/\\b(?:order|ref|reference|qty|quantity|count|zip|postal|year|month)\\b/.test(hint)) {
-      return false;
+    if (/(?:^|[^a-z0-9])(?:order|ref|reference|qty|quantity|count|zip|postal|year|month)(?=$|[^a-z0-9])/.test(hint)) {
+      return 'ambiguous';
     }
-    return true;
+    return 'clear';
   };
   let allClean = true;
   for (const root of roots) {
     for (const el of root.querySelectorAll('input, textarea, [contenteditable]')) {
       if (el instanceof HTMLInputElement && inputDesc && inputDesc.get && inputDesc.set) {
         const cur = String(inputDesc.get.call(el) || '');
-        const hasSecret = matchesSecret(cur) || matchesCvcField(el, cur) || (el.name === 'link_pay_token' && cur !== '');
-        if (hasSecret) {
+        const directSecret = matchesSecret(cur) || (el.name === 'link_pay_token' && cur !== '');
+        const cvcMatch = directSecret ? 'none' : classifyCvcMatch(el, cur);
+        if (directSecret || cvcMatch === 'clear') {
           if (verifyOnly) return false;
           inputDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(inputDesc.get.call(el) || '') !== '') allClean = false;
+        } else if (cvcMatch === 'ambiguous') {
+          if (verifyOnly) return false;
+          allClean = false;
         }
       } else if (el instanceof HTMLTextAreaElement && taDesc && taDesc.get && taDesc.set) {
         const cur = String(taDesc.get.call(el) || '');
-        if (matchesSecret(cur) || matchesCvcField(el, cur)) {
+        const directSecret = matchesSecret(cur);
+        const cvcMatch = directSecret ? 'none' : classifyCvcMatch(el, cur);
+        if (directSecret || cvcMatch === 'clear') {
           if (verifyOnly) return false;
           taDesc.set.call(el, '');
           el.dispatchEvent(new Event('input', { bubbles: true }));
           if (String(taDesc.get.call(el) || '') !== '') allClean = false;
+        } else if (cvcMatch === 'ambiguous') {
+          if (verifyOnly) return false;
+          allClean = false;
         }
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
-        if (matchesSecret(cur) || matchesCvcField(el, cur)) {
+        const directSecret = matchesSecret(cur);
+        const cvcMatch = directSecret ? 'none' : classifyCvcMatch(el, cur);
+        if (directSecret || cvcMatch === 'clear') {
           if (verifyOnly) return false;
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;
+        } else if (cvcMatch === 'ambiguous') {
+          if (verifyOnly) return false;
+          allClean = false;
         }
       }
     }
@@ -1232,12 +1258,77 @@ export async function settleFilledPaymentSecrets(
     readonly writtenFields?: ReadonlySet<number>;
     readonly cvcValue?: string;
     readonly preExistingCvcNodes?: readonly PreExistingCvcNode[];
+    readonly checkoutFrameLoaders?: ReadonlyMap<string, string>;
   } = {},
 ): Promise<boolean> {
   let clean = true;
   if (!page.isClosed()) {
     const panDigits = extractPanDigits(secretValues);
     const cvcValue = options.cvcValue && /^\d{3,4}$/u.test(options.cvcValue) ? options.cvcValue : '';
+    const boundSurfaceNodeIds = new Set<number>(
+      surface?.kind === 'card_form' ? surface.fields.map((f) => f.backendNodeId) : [],
+    );
+    const preExistingByFrame = new Map<string, PreExistingCvcNode[]>();
+    for (const node of options.preExistingCvcNodes ?? []) {
+      if (options.writtenFields?.has(node.backendNodeId) || boundSurfaceNodeIds.has(node.backendNodeId)) {
+        continue;
+      }
+      const list = preExistingByFrame.get(node.frameId) ?? [];
+      list.push(node);
+      preExistingByFrame.set(node.frameId, list);
+    }
+    const cvcField = surface?.kind === 'card_form' ? surface.fields.find((f) => f.role === 'cvc') : undefined;
+
+    const computeSurvivingCheckout = (liveFrames: readonly FrameTargetEntry[]): boolean => {
+      if (surface === undefined) return true;
+      if (options.checkoutFrameLoaders && options.checkoutFrameLoaders.size > 0) {
+        return liveFrames.some((entry) => options.checkoutFrameLoaders?.get(entry.frame.id) === entry.frame.loaderId);
+      }
+      if (!cvcField) return false;
+      const target = liveFrames.find((entry) => entry.frame.id === cvcField.frameId);
+      return Boolean(target && target.frame.loaderId === cvcField.loaderId);
+    };
+
+    const hydratePreExisting = async (
+      entry: FrameTargetEntry,
+      executionContextId: number,
+      objectGroup: string,
+    ): Promise<void> => {
+      await bounded(
+        entry.session.send('Runtime.evaluate', {
+          contextId: executionContextId,
+          expression: 'globalThis.__gwsEaPreCvc = new WeakSet();',
+          returnByValue: true,
+        }),
+      );
+      const preNodes = preExistingByFrame.get(entry.frame.id);
+      if (!preNodes) return;
+      for (const node of preNodes) {
+        if (node.loaderId !== entry.frame.loaderId) continue;
+        try {
+          const res = await bounded(
+            entry.session.send('DOM.resolveNode', {
+              backendNodeId: node.backendNodeId,
+              executionContextId,
+              objectGroup,
+            }),
+          );
+          if (res.object.objectId) {
+            await bounded(
+              entry.session.send('Runtime.callFunctionOn', {
+                objectId: res.object.objectId,
+                functionDeclaration: 'function() { globalThis.__gwsEaPreCvc.add(this); }',
+                returnByValue: true,
+              }),
+            );
+          }
+          // eslint-disable-next-line no-catch-all/no-catch-all -- detached pre-existing node needs no exemption
+        } catch {
+          // no-op
+        }
+      }
+    };
+
     const collected = await collectFrameTargets(page, { requireAllLiveFrames: true });
     if (!collected) {
       clean = false;
@@ -1286,73 +1377,16 @@ export async function settleFilledPaymentSecrets(
           }
         }
 
-        const cvcField = surface?.kind === 'card_form' ? surface.fields.find((f) => f.role === 'cvc') : undefined;
-        const cvcDocStillLive = cvcField
-          ? (() => {
-              const target = frameMap.get(cvcField.frameId);
-              return Boolean(target && target.frame.loaderId === cvcField.loaderId);
-            })()
-          : false;
-
-        const hasAttribution = options.preExistingCvcNodes !== undefined;
-        const boundSurfaceNodeIds = new Set<number>(
-          surface?.kind === 'card_form' ? surface.fields.map((f) => f.backendNodeId) : [],
-        );
-        const preExistingByFrame = new Map<string, PreExistingCvcNode[]>();
-        for (const node of options.preExistingCvcNodes ?? []) {
-          if (options.writtenFields?.has(node.backendNodeId) || boundSurfaceNodeIds.has(node.backendNodeId)) {
-            continue;
-          }
-          const list = preExistingByFrame.get(node.frameId) ?? [];
-          list.push(node);
-          preExistingByFrame.set(node.frameId, list);
-        }
-
-        const isCvcReachableEntry = (entry: FrameTargetEntry): boolean =>
-          surface === undefined || cvcDocStillLive || isPaymentFrameUrl(entry.frame.url);
-
+        const survivingCheckout = computeSurvivingCheckout(frames);
         for (const entry of frames) {
           try {
             const executionContextId = await worldFor(entry);
-            await bounded(
-              entry.session.send('Runtime.evaluate', {
-                contextId: executionContextId,
-                expression: 'globalThis.__gwsEaPreCvc = new WeakSet();',
-                returnByValue: true,
-              }),
-            );
-            const preNodes = preExistingByFrame.get(entry.frame.id);
-            if (preNodes) {
-              for (const node of preNodes) {
-                if (node.loaderId !== entry.frame.loaderId) continue;
-                try {
-                  const res = await bounded(
-                    entry.session.send('DOM.resolveNode', {
-                      backendNodeId: node.backendNodeId,
-                      executionContextId,
-                      objectGroup,
-                    }),
-                  );
-                  if (res.object.objectId) {
-                    await bounded(
-                      entry.session.send('Runtime.callFunctionOn', {
-                        objectId: res.object.objectId,
-                        functionDeclaration: 'function() { globalThis.__gwsEaPreCvc.add(this); }',
-                        returnByValue: true,
-                      }),
-                    );
-                  }
-                  // eslint-disable-next-line no-catch-all/no-catch-all -- detached pre-existing node needs no exemption
-                } catch {
-                  // no-op
-                }
-              }
-            }
-            const inCvcReachableDoc = isCvcReachableEntry(entry);
+            await hydratePreExisting(entry, executionContextId, objectGroup);
+            const inCvcReachableDoc = survivingCheckout || isPaymentFrameUrl(entry.frame.url);
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, false, ${JSON.stringify(hasAttribution)})`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, false)`,
                 returnByValue: true,
               }),
             );
@@ -1362,17 +1396,33 @@ export async function settleFilledPaymentSecrets(
             clean = false;
           }
         }
+      } finally {
+        await releaseAndDetachSessions(sessions, objectGroup);
+      }
+    }
 
-        // Post-clear verification pass: catch CVC or secret copies restored by later clear-event handlers.
-        if (clean) {
-          for (const entry of frames) {
+    // Post-clear verification pass: re-collect live frames so frames attached during clearing (and any CVC/secret
+    // copies restored by later clear handlers) are verified before releasing the hold.
+    if (clean && !page.isClosed()) {
+      const postCollected = await collectFrameTargets(page, { requireAllLiveFrames: true });
+      if (!postCollected) {
+        clean = false;
+      } else {
+        const { sessions: postSessions, frames: postFrames } = postCollected;
+        const postObjectGroup = `gws-ea-pay-verify-${randomUUID()}`;
+        const postSurvivingCheckout = computeSurvivingCheckout(postFrames);
+        try {
+          for (const entry of postFrames) {
             try {
-              const executionContextId = await worldFor(entry);
-              const inCvcReachableDoc = isCvcReachableEntry(entry);
+              const { executionContextId } = await bounded(
+                entry.session.send('Page.createIsolatedWorld', { frameId: entry.frame.id, worldName: WORLD_NAME }),
+              );
+              await hydratePreExisting(entry, executionContextId, postObjectGroup);
+              const inCvcReachableDoc = postSurvivingCheckout || isPaymentFrameUrl(entry.frame.url);
               const verified = await bounded(
                 entry.session.send('Runtime.evaluate', {
                   contextId: executionContextId,
-                  expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, true, ${JSON.stringify(hasAttribution)})`,
+                  expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, true)`,
                   returnByValue: true,
                 }),
               );
@@ -1386,9 +1436,9 @@ export async function settleFilledPaymentSecrets(
               break;
             }
           }
+        } finally {
+          await releaseAndDetachSessions(postSessions, postObjectGroup);
         }
-      } finally {
-        await releaseAndDetachSessions(sessions, objectGroup);
       }
     }
 

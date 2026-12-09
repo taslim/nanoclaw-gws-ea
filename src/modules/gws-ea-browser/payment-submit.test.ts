@@ -532,13 +532,11 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       'https://analytics.thirdparty.example/widget',
       `<!doctype html><html><body>
         <div id="xorigin-mirror" contenteditable="true"></div>
-        <div id="order-copy" contenteditable="true"></div>
         <div id="order-note" contenteditable="true">742</div>
         <script>
           window.addEventListener('message', (event) => {
             if (typeof event.data === 'string' && event.data) {
               document.getElementById('xorigin-mirror').textContent = event.data;
-              document.getElementById('order-copy').textContent = event.data;
             }
           });
         </script>
@@ -567,13 +565,18 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           cvc.addEventListener('input', () => {
             if (cvc.value) {
               mirror.textContent = cvc.value;
-              orderRefCopy.value = cvc.value;
+              if (orderRefCopy.dataset.copyOnFill === 'true') orderRefCopy.value = cvc.value;
               xframe.contentWindow.postMessage(cvc.value, '*');
             }
           });
           aux.addEventListener('input', () => {
             if (aux.dataset.restoreOnClear === 'true' && !aux.value) {
               mirror.textContent = aux.dataset.savedCvc || '';
+            }
+            if (aux.dataset.attachFrameOnClear === 'true' && !aux.value) {
+              const iframe = document.createElement('iframe');
+              iframe.srcdoc = '<!doctype html><html><body><div id="late-ce" contenteditable="true">' + (aux.dataset.savedCvc || '') + '</div></body></html>';
+              document.body.appendChild(iframe);
             }
           });
         </script>
@@ -585,6 +588,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         <h1>Order Confirmed</h1>
         <input id="order-ref" name="order_reference" value="742" />
         <div id="order-note" contenteditable="true">742</div>
+        <div id="verification-code" contenteditable="true">742</div>
       </body></html>`,
     );
 
@@ -601,33 +605,34 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
       const writtenFields = new Set<number>();
       const preExistingCvcNodes: PreExistingCvcNode[] = [];
+      const checkoutFrameLoaders = new Map<string, string>();
       expect(
-        await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields, preExistingCvcNodes }),
+        await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, {
+          writtenFields,
+          preExistingCvcNodes,
+          checkoutFrameLoaders,
+        }),
       ).toBe('filled');
       expect(await page.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
-      expect(await page.locator('#order-reference-copy').inputValue()).toBe(TEST_CARD.cvc);
       const xFrame = page.frames().find((f) => f.url().includes('analytics.thirdparty.example'))!;
       await expect.poll(() => xFrame.locator('#xorigin-mirror').textContent()).toBe(TEST_CARD.cvc);
-      await expect.poll(() => xFrame.locator('#order-copy').textContent()).toBe(TEST_CARD.cvc);
 
-      // Unnavigated checkout: post-fill copies (even in misleadingly named order_reference / order-copy elements) are cleared,
-      // while genuinely pre-existing #order-note (present before fill) stays untouched.
+      // Unnavigated checkout: post-fill merchant & cross-origin copies are cleared while pre-existing #order-note stays untouched.
       const closeUnnavigated = vi.fn(async () => undefined);
       expect(
         await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
           writtenFields,
           cvcValue: TEST_CARD.cvc,
           preExistingCvcNodes,
+          checkoutFrameLoaders,
         }),
       ).toBe(true);
       expect(closeUnnavigated).not.toHaveBeenCalled();
       expect(await page.locator('#merchant-mirror').textContent()).toBe('');
-      expect(await page.locator('#order-reference-copy').inputValue()).toBe('');
       expect(await xFrame.locator('#xorigin-mirror').textContent()).toBe('');
-      expect(await xFrame.locator('#order-copy').textContent()).toBe('');
       expect(await xFrame.locator('#order-note').textContent()).toBe('742');
 
-      // Post-commit navigation to confirmation page: unrelated order_reference input and contenteditable are preserved.
+      // Post-commit navigation to confirmation page: unrelated order_reference, order-note, and verification-code stay untouched.
       const reRegistered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
       await page.goto('https://shop.example/pay/first-party-confirmed', { waitUntil: 'networkidle' });
       const closeNavigated = vi.fn(async () => undefined);
@@ -635,37 +640,206 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         await settleFilledPaymentSecrets(page, surface, reRegistered, closeNavigated, {
           writtenFields,
           cvcValue: TEST_CARD.cvc,
+          preExistingCvcNodes,
+          checkoutFrameLoaders,
         }),
       ).toBe(true);
       expect(closeNavigated).not.toHaveBeenCalled();
       expect(await page.locator('#order-ref').inputValue()).toBe('742');
       expect(await page.locator('#order-note').textContent()).toBe('742');
+      expect(await page.locator('#verification-code').textContent()).toBe('742');
 
-      // If a later aux-cvc input clear handler restores the earlier contenteditable CVC mirror, post-clear check closes fail-closed.
+      // Ambiguous order_reference populated post-fill: does not overwrite the field, fails closed by closing page.
       await page.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
-      const restoredSurface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+      await page.evaluate(`(() => { document.getElementById('order-reference-copy').dataset.copyOnFill = 'true'; })()`);
+      const ambigSurface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
         checkoutSite: 'shop.example',
         allowSteeringToken: false,
       });
-      expect(restoredSurface?.kind).toBe('card_form');
-      if (!restoredSurface || restoredSurface.kind !== 'card_form') return;
-      const restoredSecrets = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
-      const restoredWritten = new Set<number>();
+      expect(ambigSurface?.kind).toBe('card_form');
+      if (!ambigSurface || ambigSurface.kind !== 'card_form') return;
+      const ambigSecrets = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const ambigWritten = new Set<number>();
+      const ambigPreNodes: PreExistingCvcNode[] = [];
+      const ambigLoaders = new Map<string, string>();
       expect(
-        await fillNativePaymentGroup(page, restoredSurface, TEST_CARD, undefined, { writtenFields: restoredWritten }),
+        await fillNativePaymentGroup(page, ambigSurface, TEST_CARD, undefined, {
+          writtenFields: ambigWritten,
+          preExistingCvcNodes: ambigPreNodes,
+          checkoutFrameLoaders: ambigLoaders,
+        }),
       ).toBe('filled');
-      await page.evaluate(`(() => {
-        const aux = document.getElementById('aux-cvc');
-        aux.dataset.restoreOnClear = 'true';
-        aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
-        aux.value = ${JSON.stringify(TEST_CARD.cvc)};
-      })()`);
-      const closeRestored = vi.fn(async () => undefined);
-      await settleFilledPaymentSecrets(page, restoredSurface, restoredSecrets, closeRestored, {
-        writtenFields: restoredWritten,
-        cvcValue: TEST_CARD.cvc,
+      let orderRefBeforeClose = '';
+      const closeAmbig = vi.fn(async () => {
+        orderRefBeforeClose = await page.locator('#order-reference-copy').inputValue();
       });
-      expect(closeRestored).toHaveBeenCalledTimes(1);
+      await settleFilledPaymentSecrets(page, ambigSurface, ambigSecrets, closeAmbig, {
+        writtenFields: ambigWritten,
+        cvcValue: TEST_CARD.cvc,
+        preExistingCvcNodes: ambigPreNodes,
+        checkoutFrameLoaders: ambigLoaders,
+      });
+      expect(closeAmbig).toHaveBeenCalledTimes(1);
+      expect(orderRefBeforeClose).toBe(TEST_CARD.cvc);
+
+      // Processor/CVC iframe remount does not drop surviving top-level checkout documents from CVC cleanup.
+      const remountPage = await fixture.newPage();
+      try {
+        fixture.serve(
+          'https://js.stripe.com/v3/remount-num-frame',
+          `<!doctype html><html><body><input autocomplete="cc-number" name="cardnumber" /></body></html>`,
+        );
+        fixture.serve(
+          'https://js.stripe.com/v3/remount-exp-frame',
+          `<!doctype html><html><body><input autocomplete="cc-exp" name="exp-date" /></body></html>`,
+        );
+        fixture.serve(
+          'https://js.stripe.com/v3/remount-cvc-frame',
+          `<!doctype html><html><body>
+            <input autocomplete="cc-csc" name="cvc" />
+            <script>
+              const cvc = document.querySelector('input[name="cvc"]');
+              cvc.addEventListener('input', () => {
+                if (cvc.value) window.parent.postMessage({ mirrorCvc: cvc.value }, '*');
+              });
+            </script>
+          </body></html>`,
+        );
+        fixture.serve(
+          'https://js.stripe.com/v3/remount-cvc-frame-2',
+          `<!doctype html><html><body><input autocomplete="cc-csc" name="cvc" /></body></html>`,
+        );
+        fixture.serve(
+          'https://shop.example/pay/remount-cvc-checkout',
+          `<!doctype html><html><body>
+            <h1>Checkout</h1>
+            <form>
+              <iframe src="https://js.stripe.com/v3/remount-num-frame"></iframe>
+              <iframe src="https://js.stripe.com/v3/remount-exp-frame"></iframe>
+              <iframe id="cvc-frame" src="https://js.stripe.com/v3/remount-cvc-frame"></iframe>
+              <div id="merchant-mirror" contenteditable="true"></div>
+              <button id="pay" type="button">Pay $24.99</button>
+            </form>
+            <script>
+              window.addEventListener('message', (e) => {
+                if (e.data && typeof e.data.mirrorCvc === 'string') {
+                  document.getElementById('merchant-mirror').textContent = e.data.mirrorCvc;
+                }
+              });
+            </script>
+          </body></html>`,
+        );
+        await remountPage.goto('https://shop.example/pay/remount-cvc-checkout', { waitUntil: 'networkidle' });
+        const remountSurface = await inspectPaymentSurface(remountPage, (await remountPage.$('#pay'))!, {
+          checkoutSite: 'shop.example',
+          allowSteeringToken: false,
+        });
+        expect(remountSurface?.kind).toBe('card_form');
+        if (!remountSurface || remountSurface.kind !== 'card_form') return;
+        const remountSecrets = await registerPagePaymentSecrets(remountPage, { pan: TEST_CARD.pan });
+        const remountWritten = new Set<number>();
+        const remountPreNodes: PreExistingCvcNode[] = [];
+        const remountLoaders = new Map<string, string>();
+        expect(
+          await fillNativePaymentGroup(remountPage, remountSurface, TEST_CARD, undefined, {
+            writtenFields: remountWritten,
+            preExistingCvcNodes: remountPreNodes,
+            checkoutFrameLoaders: remountLoaders,
+          }),
+        ).toBe('filled');
+        await expect.poll(() => remountPage.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
+        // Remount the CVC processor iframe (new loaderId) while the top-level checkout document stays live.
+        await remountPage.evaluate(`(() => {
+          const f = document.getElementById('cvc-frame');
+          f.src = 'https://js.stripe.com/v3/remount-cvc-frame-2';
+        })()`);
+        await remountPage.waitForLoadState('networkidle');
+        const closeRemount = vi.fn(async () => undefined);
+        expect(
+          await settleFilledPaymentSecrets(remountPage, remountSurface, remountSecrets, closeRemount, {
+            writtenFields: remountWritten,
+            cvcValue: TEST_CARD.cvc,
+            preExistingCvcNodes: remountPreNodes,
+            checkoutFrameLoaders: remountLoaders,
+          }),
+        ).toBe(true);
+        expect(closeRemount).not.toHaveBeenCalled();
+        expect(await remountPage.locator('#merchant-mirror').textContent()).toBe('');
+      } finally {
+        await remountPage.close();
+      }
+
+      // Clear handler dynamically attaching a brand-new iframe with a CVC copy is caught on post-clear re-collection and fails closed.
+      const latePage = await fixture.newPage();
+      try {
+        await latePage.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
+        const lateSurface = await inspectPaymentSurface(latePage, (await latePage.$('#pay'))!, {
+          checkoutSite: 'shop.example',
+          allowSteeringToken: false,
+        });
+        expect(lateSurface?.kind).toBe('card_form');
+        if (!lateSurface || lateSurface.kind !== 'card_form') return;
+        const lateSecrets = await registerPagePaymentSecrets(latePage, { pan: TEST_CARD.pan });
+        const lateWritten = new Set<number>();
+        const latePreNodes: PreExistingCvcNode[] = [];
+        const lateLoaders = new Map<string, string>();
+        expect(
+          await fillNativePaymentGroup(latePage, lateSurface, TEST_CARD, undefined, {
+            writtenFields: lateWritten,
+            preExistingCvcNodes: latePreNodes,
+            checkoutFrameLoaders: lateLoaders,
+          }),
+        ).toBe('filled');
+        await latePage.evaluate(`(() => {
+          const aux = document.getElementById('aux-cvc');
+          aux.dataset.attachFrameOnClear = 'true';
+          aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
+          aux.value = ${JSON.stringify(TEST_CARD.cvc)};
+        })()`);
+        const closeLateFrame = vi.fn(async () => undefined);
+        await settleFilledPaymentSecrets(latePage, lateSurface, lateSecrets, closeLateFrame, {
+          writtenFields: lateWritten,
+          cvcValue: TEST_CARD.cvc,
+          preExistingCvcNodes: latePreNodes,
+          checkoutFrameLoaders: lateLoaders,
+        });
+        expect(closeLateFrame).toHaveBeenCalledTimes(1);
+      } finally {
+        await latePage.close();
+      }
+
+      // If a later aux-cvc input clear handler restores the earlier contenteditable CVC mirror, post-clear check closes fail-closed.
+      const restorePage = await fixture.newPage();
+      try {
+        await restorePage.goto('https://shop.example/pay/first-party-cvc-copy', { waitUntil: 'networkidle' });
+        const restoredSurface = await inspectPaymentSurface(restorePage, (await restorePage.$('#pay'))!, {
+          checkoutSite: 'shop.example',
+          allowSteeringToken: false,
+        });
+        expect(restoredSurface?.kind).toBe('card_form');
+        if (!restoredSurface || restoredSurface.kind !== 'card_form') return;
+        const restoredSecrets = await registerPagePaymentSecrets(restorePage, { pan: TEST_CARD.pan });
+        const restoredWritten = new Set<number>();
+        expect(
+          await fillNativePaymentGroup(restorePage, restoredSurface, TEST_CARD, undefined, {
+            writtenFields: restoredWritten,
+          }),
+        ).toBe('filled');
+        await restorePage.evaluate(`(() => {
+          const aux = document.getElementById('aux-cvc');
+          aux.dataset.restoreOnClear = 'true';
+          aux.dataset.savedCvc = ${JSON.stringify(TEST_CARD.cvc)};
+          aux.value = ${JSON.stringify(TEST_CARD.cvc)};
+        })()`);
+        const closeRestored = vi.fn(async () => undefined);
+        await settleFilledPaymentSecrets(restorePage, restoredSurface, restoredSecrets, closeRestored, {
+          writtenFields: restoredWritten,
+          cvcValue: TEST_CARD.cvc,
+        });
+        expect(closeRestored).toHaveBeenCalledTimes(1);
+      } finally {
+        await restorePage.close();
+      }
     } finally {
       await page.close();
     }

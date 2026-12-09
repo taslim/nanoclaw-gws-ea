@@ -969,6 +969,7 @@ export async function executeProviderPaymentCommit(
   let activeCvc: string | undefined;
   const writtenFields = new Set<number>();
   let preExistingCvcNodes: PreExistingCvcNode[] = [];
+  let checkoutFrameLoaders = new Map<string, string>();
   let releaseHold: (() => void) | undefined;
   let beginCommitted = false;
   let pressAttempted = false;
@@ -977,14 +978,19 @@ export async function executeProviderPaymentCommit(
   const clearActiveSecrets = async (swallowErrors = false): Promise<boolean> => {
     let secretsSettled = true;
     if (registeredSecrets.length > 0) {
+      const cvcFieldNodeId =
+        activeSurface.kind === 'card_form'
+          ? activeSurface.fields.find((f) => f.role === 'cvc')?.backendNodeId
+          : undefined;
+      const cvcWritten = cvcFieldNodeId !== undefined && writtenFields.has(cvcFieldNodeId);
       const settling = settleFilledPaymentSecrets(
         page,
         activeSurface,
         registeredSecrets,
         () => context.runtime.closeJob(context.job.id),
         {
-          ...(activeSurface.kind === 'card_form' ? { writtenFields, preExistingCvcNodes } : {}),
-          ...(activeCvc ? { cvcValue: activeCvc } : {}),
+          ...(activeSurface.kind === 'card_form' ? { writtenFields, preExistingCvcNodes, checkoutFrameLoaders } : {}),
+          ...(activeCvc && cvcWritten ? { cvcValue: activeCvc } : {}),
         },
       );
       secretsSettled = await (swallowErrors ? settling.catch(() => false) : settling);
@@ -992,6 +998,7 @@ export async function executeProviderPaymentCommit(
         registeredSecrets = [];
         activeCvc = undefined;
         preExistingCvcNodes = [];
+        checkoutFrameLoaders = new Map();
       }
     }
     if (secretsSettled) {
@@ -1225,9 +1232,11 @@ export async function executeProviderPaymentCommit(
       );
 
       preExistingCvcNodes = [];
+      checkoutFrameLoaders = new Map();
       const fillResult = await fillNativePaymentGroup(page, activeSurface, credential, context.assertActive, {
         writtenFields,
         preExistingCvcNodes,
+        checkoutFrameLoaders,
       });
       if (fillResult !== 'filled') {
         if (fillResult === 'focus_hijacked') {
