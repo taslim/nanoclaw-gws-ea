@@ -192,12 +192,12 @@ describe('Link connector', () => {
 
     const installed = await installLink(paths, { upsertEnvVars, environment: { PATH: '/usr/bin', HOME: '/operator' } });
 
-    const directory = path.join(paths.configRoot, 'connectors', 'link', '1.6.0');
+    const directory = path.join(paths.configRoot, 'connectors', 'link', PINNED.version);
     expect(installed).toEqual({
       name: 'link',
       scope: 'host',
       enabled: true,
-      version: '1.6.0',
+      version: PINNED.version,
       installation_dir: directory,
     });
     expect(pnpm.calls).toHaveLength(1);
@@ -212,7 +212,7 @@ describe('Link connector', () => {
     expect(pnpm.calls[0].files).toEqual(['package.json', 'pnpm-lock.yaml']);
     expect(pnpm.calls[0].manifest).toBe(committed);
     expect(pnpm.calls[0].home).not.toBe('/operator');
-    expect(await readdir(path.join(paths.configRoot, 'connectors', 'link'))).toEqual(['1.6.0']);
+    expect(await readdir(path.join(paths.configRoot, 'connectors', 'link'))).toEqual([PINNED.version]);
     await expect(verifyHostCliReceipt(directory, PINNED)).resolves.toEqual({
       entryFile: path.join(directory, 'node_modules/@stripe/link-cli/dist/cli.js'),
     });
@@ -221,7 +221,7 @@ describe('Link connector', () => {
       status: 'read',
       policy: {
         schemaVersion: 1,
-        link: { enabled: true, versions: { '1.6.0': { installationDir: directory } } },
+        link: { enabled: true, versions: { [PINNED.version]: { installationDir: directory } } },
         shop: null,
       },
     });
@@ -236,13 +236,34 @@ describe('Link connector', () => {
     expect(pnpm.calls).toHaveLength(1);
   });
 
-  it('installs a newly pinned version beside the one a rolled-back assistant still runs', async () => {
-    await installLink(paths);
-    const next = { ...PINNED, version: '1.7.0' };
+  it('installs a newly pinned version beside one a rolled-back assistant still runs and prunes it once unreferenced', async () => {
+    const rolledBack = await assistant();
+    const upgraded = await assistant();
+    const olderCheckout = path.join(
+      paths.instanceRoot(rolledBack.instance_id),
+      'deadbeef',
+      'src/gws-ea/connector-packages/link',
+    );
+    await mkdir(olderCheckout, { recursive: true });
+    await writeFile(
+      path.join(olderCheckout, 'package.json'),
+      JSON.stringify({ dependencies: { '@stripe/link-cli': PINNED.version } }),
+    );
+    await installLink(paths, { upsertEnvVars });
+    const next = { ...PINNED, version: '1.8.0' };
+    const newerCheckout = path.join(
+      paths.instanceRoot(upgraded.instance_id),
+      'cafe0001',
+      'src/gws-ea/connector-packages/link',
+    );
+    await mkdir(newerCheckout, { recursive: true });
+    await writeFile(
+      path.join(newerCheckout, 'package.json'),
+      JSON.stringify({ dependencies: { '@stripe/link-cli': next.version } }),
+    );
     const committed = path.join(CONTROL_PLANE_ROOT, 'src/gws-ea/connector-packages/link');
     const nextRelease = path.join(root, 'next-release-link-package');
     await mkdir(nextRelease);
-    // The next release's committed files pin Link 1.7.0 and leave every other package as it was.
     const pin = (text: string, pattern: RegExp) =>
       text.replace(pattern, (match) => match.replaceAll(PINNED.version, next.version));
     await writeFile(
@@ -258,7 +279,7 @@ describe('Link connector', () => {
     );
 
     await expect(provisionLink(paths, next)).rejects.toMatchObject({ code: 'link_install_unverified' });
-    expect(await exists(path.join(paths.configRoot, 'connectors', 'link', '1.7.0'))).toBe(false);
+    expect(await exists(path.join(paths.configRoot, 'connectors', 'link', next.version))).toBe(false);
     releasePackage.directory = nextRelease;
     await provisionLink(paths, next);
     releasePackage.directory = undefined;
@@ -268,20 +289,43 @@ describe('Link connector', () => {
       (call) =>
         (JSON.parse(call.manifest) as { dependencies: Record<string, string> }).dependencies['@stripe/link-cli'],
     );
-    expect(staged).toEqual(['1.6.0', '1.6.0', '1.7.0']);
-    const older = path.join(paths.configRoot, 'connectors', 'link', '1.6.0');
-    const newer = path.join(paths.configRoot, 'connectors', 'link', '1.7.0');
+    expect(staged).toEqual([PINNED.version, PINNED.version, next.version]);
+    const older = path.join(paths.configRoot, 'connectors', 'link', PINNED.version);
+    const newer = path.join(paths.configRoot, 'connectors', 'link', next.version);
     await expect(verifyHostCliReceipt(older, PINNED)).resolves.toBeDefined();
     await expect(verifyHostCliReceipt(newer, next)).resolves.toBeDefined();
     const state = await readCatalogPolicy(policyFile);
     expect(state).toMatchObject({
       status: 'read',
       policy: {
-        link: { enabled: true, versions: { '1.6.0': { installationDir: older }, '1.7.0': { installationDir: newer } } },
+        link: {
+          enabled: true,
+          versions: { [PINNED.version]: { installationDir: older }, [next.version]: { installationDir: newer } },
+        },
       },
     });
     expect(operatorEnabled(LINK, state)).toBe(true);
     expect(operatorEnabled({ ...LINK, transport: next }, state)).toBe(true);
+
+    // Once the assistant upgrades its checkout to the newer version, GC removes the unreferenced older install.
+    await writeFile(
+      path.join(olderCheckout, 'package.json'),
+      JSON.stringify({ dependencies: { '@stripe/link-cli': next.version } }),
+    );
+    releasePackage.directory = nextRelease;
+    await provisionLink(paths, next);
+    releasePackage.directory = undefined;
+    expect(await exists(older)).toBe(false);
+    expect(await exists(newer)).toBe(true);
+    const pruned = await readCatalogPolicy(policyFile);
+    expect(pruned).toEqual({
+      status: 'read',
+      policy: {
+        schemaVersion: 1,
+        link: { enabled: true, versions: { [next.version]: { installationDir: newer } } },
+        shop: null,
+      },
+    });
   });
 
   it('shows installed versions from local records and verifies their receipts only on check', async () => {
@@ -294,9 +338,9 @@ describe('Link connector', () => {
       setup: 'installed',
       readiness: { status: 'not_checked', checked: false },
       details: {
-        pinned_version: '1.6.0',
+        pinned_version: PINNED.version,
         enabled: true,
-        versions: [{ version: '1.6.0', pinned: true, receipt: 'not_checked' }],
+        versions: [{ version: PINNED.version, pinned: true, receipt: 'not_checked' }],
       },
     });
     const checked = await cli(['connectors', 'check', 'link', '--json']);
@@ -304,11 +348,11 @@ describe('Link connector', () => {
     expectResultContract('connectors check link', checked.result);
     expect(checked.result?.data).toMatchObject({
       readiness: { status: 'ready', checked: true },
-      details: { versions: [{ version: '1.6.0', receipt: 'verified' }] },
+      details: { versions: [{ version: PINNED.version, receipt: 'verified' }] },
     });
 
     await appendFile(
-      path.join(paths.configRoot, 'connectors/link/1.6.0/node_modules/@stripe/link-cli/dist/cli.js'),
+      path.join(paths.configRoot, `connectors/link/${PINNED.version}/node_modules/@stripe/link-cli/dist/cli.js`),
       'x',
     );
 
@@ -343,7 +387,7 @@ describe('Link connector', () => {
       details: {
         versions: [
           { version: '1.5.0', pinned: false, receipt: 'invalid' },
-          { version: '1.6.0', pinned: true, receipt: 'verified' },
+          { version: PINNED.version, pinned: true, receipt: 'verified' },
         ],
       },
       reasons: [expect.stringContaining('Link 1.5.0, kept for assistants on a release that pins it, does not verify')],
@@ -417,7 +461,7 @@ describe('Link connector', () => {
       'gws-ea connectors uninstall link',
     );
     await expect(
-      verifyHostCliReceipt(path.join(paths.configRoot, 'connectors/link/1.6.0'), PINNED),
+      verifyHostCliReceipt(path.join(paths.configRoot, `connectors/link/${PINNED.version}`), PINNED),
     ).resolves.toBeDefined();
     const disabled = await readCatalogPolicy(policyFile);
     expect(disabled).toMatchObject({ status: 'read', policy: { link: { enabled: false } } });

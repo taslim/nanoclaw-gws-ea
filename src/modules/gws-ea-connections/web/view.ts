@@ -733,6 +733,9 @@ function appSide(app: ConnectionApp, entry: CatalogEntry | undefined, assistant:
   const facts: KeyValue[] = [
     { label: 'Status', value: app.status === 'connected' ? 'Connected' : 'Needs reconnecting' },
     { label: 'Added', value: dateText(app.createdAt) },
+    ...(entry?.id === 'link' && app.status === 'connected'
+      ? [{ label: 'Browser checkouts', value: 'Active — you approve each payment in Link' }]
+      : []),
     ...(isCustom(app, entry) ? [{ label: 'Address', value: app.host, mono: true }] : []),
   ];
   const disconnect = `<form method="post" action="/connections/disconnect" data-send>${hiddenApp(app)}${renderButton({ label: 'Disconnect', variant: 'secondary', pendingLabel: 'Disconnecting…' })}</form>`;

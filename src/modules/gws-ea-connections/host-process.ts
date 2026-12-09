@@ -74,7 +74,7 @@ function installationFor(entry: HostCliEntry, policy: CatalogPolicy): string | u
   }
 }
 
-async function privateDirectory(dir: string): Promise<void> {
+export async function privateDirectory(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const info = await lstat(dir);
   if (
@@ -136,10 +136,14 @@ export function firstText(result: { readonly content?: unknown }): string | unde
  */
 const HOST_CLI_AUTH_REFUSED = /^(?:Not authenticated\.|Token refresh failed \(40[01]\):)/u;
 
+export function isHostCliAuthRefusedMessage(message: string): boolean {
+  return HOST_CLI_AUTH_REFUSED.test(message.trim());
+}
+
 export function hostCliAuthRefused(result: Record<string, unknown>): boolean {
   if (result.isError !== true) return false;
   const text = firstText(result);
-  return text !== undefined && HOST_CLI_AUTH_REFUSED.test(text);
+  return text !== undefined && isHostCliAuthRefusedMessage(text);
 }
 
 export class HostProcessTransport implements Transport {

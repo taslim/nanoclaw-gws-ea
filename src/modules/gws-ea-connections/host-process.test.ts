@@ -56,9 +56,9 @@ import type { FakeAppControl, FakeAppRecord } from './testing/fake-stdio-app.js'
 import { testConnectionsStore } from './testing/store.js';
 
 const FAKE_APP = path.join(import.meta.dirname, 'testing', 'fake-stdio-app.ts');
-const RECORDED = JSON.parse(
-  fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-1.6.0-tools.json'), 'utf8'),
-) as { readonly tools: readonly { readonly name: string; readonly inputSchema: Record<string, unknown> }[] };
+const RECORDED = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-tools.json'), 'utf8')) as {
+  readonly tools: readonly { readonly name: string; readonly inputSchema: Record<string, unknown> }[];
+};
 const WITHHELD = [
   'auth_login',
   'auth_logout',
@@ -127,7 +127,12 @@ async function fakeInstall(): Promise<{ readonly dir: string; readonly entryFile
   fs.mkdirSync(path.join(packageDir, 'dist'), { recursive: true });
   fs.writeFileSync(
     path.join(packageDir, 'package.json'),
-    JSON.stringify({ name: '@stripe/link-cli', version: '1.6.0', type: 'module', bin: { 'link-cli': 'dist/cli.js' } }),
+    JSON.stringify({
+      name: '@stripe/link-cli',
+      version: linkEntry().transport.version,
+      type: 'module',
+      bin: { 'link-cli': 'dist/cli.js' },
+    }),
   );
   const entryFile = path.join(packageDir, 'dist', 'cli.js');
   fs.writeFileSync(entryFile, `import ${JSON.stringify(pathToFileURL(FAKE_APP).href)};\n`);
@@ -288,7 +293,7 @@ describe('host-run app receipts', () => {
     expect(receipt).toEqual({
       schemaVersion: 2,
       package: '@stripe/link-cli',
-      version: '1.6.0',
+      version: linkEntry().transport.version,
       entryFile,
       tree: expect.stringMatching(/^[a-f0-9]{64}$/u),
       undici: path.join(dir, 'node_modules', 'undici', 'index.js'),

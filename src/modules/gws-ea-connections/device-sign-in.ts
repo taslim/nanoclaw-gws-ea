@@ -356,6 +356,7 @@ export async function signOutHostCli(entry: HostCliEntry): Promise<void> {
     }
   }
   await rm(paths.authFile, { force: true });
+  await rm(path.join(paths.workDir, 'tmp'), { recursive: true, force: true });
   for (const name of await pendingFiles(paths.workDir)) await rm(path.join(paths.workDir, name), { force: true });
 }
 

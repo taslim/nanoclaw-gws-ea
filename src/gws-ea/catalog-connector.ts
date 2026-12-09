@@ -4,7 +4,7 @@
  * assistant reads it on use, so the operator never touches an assistant to enable or retire an entry.
  */
 import { randomBytes } from 'node:crypto';
-import { copyFile, mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,6 +53,8 @@ export type CatalogConnectorName = RetirableCatalogEntry;
 const LINK_PACKAGE_FILES = ['package.json', 'pnpm-lock.yaml'] as const;
 const LINK_PACKAGE_DIRECTORY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'connector-packages', 'link');
 const LINK_INSTALL_TIMEOUT_MS = 10 * 60_000;
+const RELEASE_DIR_NAME = /^[0-9a-f]{8}$/u;
+const EXACT_LINK_VERSION = /^\d+\.\d+\.\d+$/u;
 
 export interface CatalogConnectorDependencies {
   readonly environment?: NodeJS.ProcessEnv;
@@ -300,6 +302,107 @@ function withLinkVersion(policy: CatalogPolicy, version: string, installationDir
   };
 }
 
+/**
+ * Scans every managed assistant's release checkouts (live and kept rollback releases) to find which Link CLI
+ * versions are still pinned on disk. Returns undefined if discovery is incomplete so GC skips conservatively.
+ */
+async function referencedLinkVersions(
+  paths: ControlPlanePaths,
+  pinnedVersion: string,
+): Promise<ReadonlySet<string> | undefined> {
+  const referenced = new Set<string>([pinnedVersion]);
+  let instanceIds: string[];
+  try {
+    instanceIds = Object.keys((await readRegistry(paths)).instances);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable registry must skip GC conservatively
+  } catch {
+    return undefined;
+  }
+  for (const id of instanceIds) {
+    const instanceRoot = paths.instanceRoot(id);
+    let entries: string[];
+    try {
+      entries = await readdir(instanceRoot);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable instance directory skips GC conservatively
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) continue;
+      return undefined;
+    }
+    for (const entry of entries) {
+      if (!RELEASE_DIR_NAME.test(entry)) continue;
+      const manifestPath = path.join(
+        instanceRoot,
+        entry,
+        'src',
+        'gws-ea',
+        'connector-packages',
+        'link',
+        'package.json',
+      );
+      try {
+        const raw = await readFile(manifestPath, 'utf8');
+        const parsed = JSON.parse(raw) as { dependencies?: Record<string, unknown> };
+        const dep = parsed.dependencies?.['@stripe/link-cli'];
+        if (typeof dep === 'string' && EXACT_LINK_VERSION.test(dep)) {
+          referenced.add(dep);
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable or invalid release manifest skips GC conservatively
+      } catch (error) {
+        if (isErrno(error, 'ENOENT')) continue;
+        return undefined;
+      }
+    }
+  }
+  return referenced;
+}
+
+/**
+ * Removes old Link CLI installations and policy entries that no managed assistant's live or kept release checkouts
+ * reference any longer. Writes the updated policy before removing directories so no live reader sees a dangling path.
+ */
+async function pruneUnreferencedLinkVersions(
+  paths: ControlPlanePaths,
+  policy: CatalogPolicy,
+  pinnedVersion: string,
+  dependencies: CatalogConnectorDependencies,
+): Promise<CatalogPolicy> {
+  if (policy.link?.enabled !== true) return policy;
+  const referenced = await referencedLinkVersions(paths, pinnedVersion);
+  if (!referenced) return policy;
+
+  const keptVersions: Record<string, { readonly installationDir: string }> = {};
+  const dirsToRemove = new Set<string>();
+  for (const [version, info] of Object.entries(policy.link.versions)) {
+    if (referenced.has(version)) {
+      keptVersions[version] = info;
+    } else {
+      dirsToRemove.add(info.installationDir);
+    }
+  }
+
+  const root = connectorRoot(paths, 'link');
+  try {
+    for (const entry of await readdir(root)) {
+      if (EXACT_LINK_VERSION.test(entry) && !referenced.has(entry)) {
+        dirsToRemove.add(path.join(root, entry));
+      }
+    }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable connector root skips GC conservatively
+  } catch (error) {
+    if (!isErrno(error, 'ENOENT')) return policy;
+  }
+
+  const nextPolicy: CatalogPolicy = {
+    ...policy,
+    link: { enabled: true, versions: keptVersions },
+  };
+  await writePolicyIfChanged(paths, policy, nextPolicy, dependencies);
+  for (const dir of dirsToRemove) {
+    await removeOwned(dir);
+  }
+  return nextPolicy;
+}
+
 /** Every assistant reads the policy through its `.env` locator; one that is busy gets it from its next operation. */
 async function bindAssistants(paths: ControlPlanePaths, dependencies: CatalogConnectorDependencies): Promise<void> {
   await withManagedInstances(
@@ -332,12 +435,9 @@ export async function installLink(
   return underCatalogLock(paths, async () => {
     const policy = await readPolicy(paths);
     const installationDir = await ensureLinkVersion(paths, transport, dependencies);
-    await writePolicyIfChanged(
-      paths,
-      policy,
-      withLinkVersion(policy, transport.version, installationDir),
-      dependencies,
-    );
+    const updated = withLinkVersion(policy, transport.version, installationDir);
+    await writePolicyIfChanged(paths, policy, updated, dependencies);
+    await pruneUnreferencedLinkVersions(paths, updated, transport.version, dependencies);
     await bindAssistants(paths, dependencies);
     return {
       name: 'link',
@@ -351,7 +451,8 @@ export async function installLink(
 
 /**
  * Called after a committed lifecycle operation: while Link is enabled, the version this release pins is installed
- * beside the others, so a rolled-back assistant keeps its own.
+ * beside any older versions still referenced by another assistant's live or kept rollback releases, and unreferenced
+ * older versions are pruned automatically.
  */
 export async function provisionLink(
   paths: ControlPlanePaths,
@@ -361,25 +462,24 @@ export async function provisionLink(
   const recorded = (await readPolicy(paths)).link;
   if (recorded?.enabled !== true) return;
   const installed = recorded.versions[transport.version];
+  let verified = false;
   if (installed) {
     try {
       await verifyHostCliReceipt(installed.installationDir, transport);
-      return;
+      verified = true;
       // eslint-disable-next-line no-catch-all/no-catch-all -- An unverifiable installation is reinstalled under the lock below.
     } catch (_error) {
       /* empty */
     }
   }
+  if (verified && Object.keys(recorded.versions).length <= 1) return;
   await underCatalogLock(paths, async () => {
     const policy = await readPolicy(paths);
     if (policy.link?.enabled !== true) return;
     const installationDir = await ensureLinkVersion(paths, transport, dependencies);
-    await writePolicyIfChanged(
-      paths,
-      policy,
-      withLinkVersion(policy, transport.version, installationDir),
-      dependencies,
-    );
+    const updated = withLinkVersion(policy, transport.version, installationDir);
+    await writePolicyIfChanged(paths, policy, updated, dependencies);
+    await pruneUnreferencedLinkVersions(paths, updated, transport.version, dependencies);
   });
 }
 

@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readRegularFileBounded } from '../../anchored-dir.js';
+import linkConnectorPackage from '../../gws-ea/connector-packages/link/package.json' with { type: 'json' };
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { hostOf } from './admit.js';
@@ -66,6 +67,15 @@ export interface CatalogEntry {
 
 const ANY = { kind: 'any' } as const;
 const NO_RULES = { confirmedByApp: [], withheld: [], refusedArguments: [] } as const;
+const EXACT_VERSION = /^\d+\.\d+\.\d+$/u;
+
+const LINK_CLI_VERSION = (() => {
+  const version = linkConnectorPackage.dependencies['@stripe/link-cli'];
+  if (!EXACT_VERSION.test(version)) {
+    throw new Error(`Invalid pinned @stripe/link-cli version in connector-packages/link/package.json: ${version}`);
+  }
+  return version;
+})();
 
 export const CATALOG: readonly CatalogEntry[] = [
   {
@@ -127,7 +137,7 @@ export const CATALOG: readonly CatalogEntry[] = [
     transport: {
       kind: 'host_cli',
       package: '@stripe/link-cli',
-      version: '1.6.0',
+      version: LINK_CLI_VERSION,
       bin: 'link-cli',
       mcpArgs: ['--mcp'],
       metaTools: true,
@@ -335,7 +345,6 @@ export function catalogEntryFor(
 export const CATALOG_POLICY_SCHEMA_VERSION = 1;
 const POLICY_MAX_BYTES = 16 * 1024;
 const CLIENT_SECRET_MAX_BYTES = 4 * 1024;
-const EXACT_VERSION = /^\d+\.\d+\.\d+$/u;
 /** RFC 6749 client identifiers and secrets are visible ASCII. */
 const CLIENT_CREDENTIAL = /^[\x21-\x7e]{1,2048}$/u;
 

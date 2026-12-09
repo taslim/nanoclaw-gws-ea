@@ -4,6 +4,10 @@
 import { register } from '../../cli/registry.js';
 import { onHostShutdown, onHostStart, runHostCleanup } from '../../host-lifecycle.js';
 import { log } from '../../log.js';
+import {
+  notifyPaymentProviderDisconnected,
+  registerBrowserPaymentProvider,
+} from '../gws-ea-browser/payment-provider.js';
 import { clientDocumentsServed } from '../gws-ea-web/index.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
 import { registerAppActions } from './actions.js';
@@ -26,6 +30,7 @@ import {
 } from './held-calls.js';
 import { cancelAllDeviceSignIns } from './device-sign-in.js';
 import { startRestartChecks, stopRestartChecks } from './idle-restart.js';
+import { createLinkPaymentProvider, sweepLinkTempFiles } from './link-payment-provider.js';
 import { oweReconnectNote, startReconnectNotes, stopReconnectNotes } from './note.js';
 import { ConnectionOperations } from './operations.js';
 import { startConnectionsRefresher, stopConnectionsRefresher } from './refresher.js';
@@ -234,10 +239,17 @@ function ensureConnectionsRuntime(
       startConnectionsRefresher(store, signal, {
         onRefused: oweReconnectNote,
         onDisconnected: async (appId) => {
+          let disconnectedCatalogId: string | null = null;
+          try {
+            disconnectedCatalogId = (await store.get(appId)).catalogId;
+          } catch (error) {
+            if (!(error instanceof ConnectionsStoreError)) throw error;
+          }
           const settled = await Promise.allSettled([
             getAppRelay()?.closeApp(appId),
             withdrawHeldAppCalls(appId),
             withdrawToolAskApprovals(appId),
+            disconnectedCatalogId === 'link' ? notifyPaymentProviderDisconnected('link') : Promise.resolve(),
           ]);
           const rejected = settled.filter((entry): entry is PromiseRejectedResult => entry.status === 'rejected');
           if (rejected.length > 0) {
@@ -304,11 +316,25 @@ registerAppActions();
 registerRelayAction({ relay: ensureAppRelayStarted });
 registerSortToolsAction();
 registerHeldAppCallHandlers({ relay: ensureAppRelayStarted, store: () => activeStore });
+registerBrowserPaymentProvider(
+  createLinkPaymentProvider({
+    store: async () => {
+      if (activeStore) return activeStore;
+      try {
+        return await getConnectionsStore();
+      } catch (error) {
+        if (error instanceof ConnectionsStoreError) return undefined;
+        throw error;
+      }
+    },
+  }),
+);
 
 onHostStart(async ({ signal }) => {
   shuttingDown = false;
   // Only a gws-ea assistant has a store; a plain NanoClaw host has nothing to sweep.
   if (!connectionsRoot()) return;
+  await sweepLinkTempFiles();
   try {
     const runtime = await ensureConnectionsRuntime(signal, hostHookConsumed);
     hostHookConsumed = true;
@@ -343,6 +369,7 @@ onHostShutdown(async () => {
   hostHookConsumed = false;
   if (pending) await pending.catch(() => undefined);
   cancelAllDeviceSignIns();
+  await sweepLinkTempFiles();
   await drainRelayActions();
   await runHostCleanup([
     stopAppToolSorter,

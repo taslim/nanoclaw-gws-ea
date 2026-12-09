@@ -76,7 +76,8 @@ function stderrIsNull(): boolean {
 }
 
 const control = readControl();
-const listing = JSON.parse(fs.readFileSync(new URL('./link-1.6.0-tools.json', import.meta.url), 'utf8')) as {
+const listing = JSON.parse(fs.readFileSync(new URL('./link-tools.json', import.meta.url), 'utf8')) as {
+  readonly version: string;
   readonly tools: readonly RecordedTool[];
 };
 const tools = listing.tools.map((tool) =>
@@ -94,7 +95,7 @@ record({
 });
 if (control.stderrText) process.stderr.write(control.stderrText);
 
-const server = new Server({ name: 'fake-link-cli', version: '1.6.0' }, { capabilities: { tools: {} } });
+const server = new Server({ name: 'fake-link-cli', version: listing.version }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: META_TOOLS }));
 server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToolResult> => {
   const args = request.params.arguments ?? {};

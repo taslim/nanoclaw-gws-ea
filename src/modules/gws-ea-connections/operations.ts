@@ -1,4 +1,5 @@
 import { log } from '../../log.js';
+import { notifyPaymentProviderDisconnected } from '../gws-ea-browser/payment-provider.js';
 import {
   APP_CREDENTIAL_PREFIX,
   admissionDependencies,
@@ -727,7 +728,10 @@ export class ConnectionOperations {
     await this.notifyDisconnected(app.id);
     const entry = before.transport === 'host_cli' ? catalogEntryFor(before) : undefined;
     if (entry && isHostCliEntry(entry)) {
-      if (hostSignOut === 'now') await signOutHostCli(entry);
+      if (hostSignOut === 'now') {
+        if (entry.id === 'link') await notifyPaymentProviderDisconnected('link');
+        await signOutHostCli(entry);
+      }
     } else await revokeGrant(before.issuer, released, this.oauth);
     return app;
   }
@@ -831,6 +835,7 @@ export class ConnectionOperations {
    */
   private async retireHostCliSignIn(entry: HostCliEntry): Promise<boolean> {
     try {
+      if (entry.id === 'link') await notifyPaymentProviderDisconnected('link');
       await signOutHostCli(entry);
       return await hostCliCredentialsRemain(entry);
       /* eslint-disable-next-line no-catch-all/no-catch-all -- credentials that cannot be deleted or checked are reported as remaining, never as retired */

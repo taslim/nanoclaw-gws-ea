@@ -1,12 +1,7 @@
 {
   "package": "@stripe/link-cli",
-  "version": "1.6.0",
-  "metaTools": [
-    "search_tools",
-    "get_tool_details",
-    "call_read_tool",
-    "call_write_tool"
-  ],
+  "version": "1.7.0",
+  "metaTools": ["search_tools", "get_tool_details", "call_read_tool", "call_write_tool"],
   "tools": [
     {
       "name": "approval-policy_retrieve",
@@ -37,12 +32,7 @@
             "type": "array",
             "items": {
               "type": "string",
-              "enum": [
-                "read_balances",
-                "read_external_transactions",
-                "read_link_transactions",
-                "read_source_details"
-              ]
+              "enum": ["read_balances", "read_external_transactions", "read_link_transactions", "read_source_details"]
             }
           },
           "authorizationDetail": {
@@ -77,14 +67,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "clientName",
-          "sourceActions",
-          "authorizationDetail",
-          "interval",
-          "maxAttempts",
-          "timeout"
-        ]
+        "required": ["clientName", "sourceActions", "authorizationDetail", "interval", "maxAttempts", "timeout"]
       }
     },
     {
@@ -117,11 +100,7 @@
             "type": "number"
           }
         },
-        "required": [
-          "interval",
-          "maxAttempts",
-          "timeout"
-        ]
+        "required": ["interval", "maxAttempts", "timeout"]
       }
     },
     {
@@ -145,12 +124,7 @@
             "type": "array",
             "items": {
               "type": "string",
-              "enum": [
-                "read_balances",
-                "read_external_transactions",
-                "read_link_transactions",
-                "read_source_details"
-              ]
+              "enum": ["read_balances", "read_external_transactions", "read_link_transactions", "read_source_details"]
             }
           },
           "authorizationDetail": {
@@ -177,14 +151,7 @@
             "type": "number"
           }
         },
-        "required": [
-          "clientName",
-          "sourceActions",
-          "authorizationDetail",
-          "interval",
-          "maxAttempts",
-          "timeout"
-        ]
+        "required": ["clientName", "sourceActions", "authorizationDetail", "interval", "maxAttempts", "timeout"]
       }
     },
     {
@@ -216,9 +183,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "source"
-        ]
+        "required": ["source"]
       }
     },
     {
@@ -238,10 +203,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "onlyCard",
-          "onlySpt"
-        ]
+        "required": ["onlyCard", "onlySpt"]
       }
     },
     {
@@ -269,9 +231,7 @@
             }
           }
         },
-        "required": [
-          "insight"
-        ]
+        "required": ["insight"]
       }
     },
     {
@@ -304,9 +264,7 @@
             "description": "Raw WWW-Authenticate header value; may include multiple payment challenges"
           }
         },
-        "required": [
-          "challenge"
-        ]
+        "required": ["challenge"]
       }
     },
     {
@@ -370,17 +328,11 @@
           },
           "useApprovalPolicy": {
             "default": false,
-            "description": "Use approval policy through the delegated approval flow (beta, available only to select OAuth clients)",
+            "description": "Use approval policy through the delegated approval flow (requires your own Link OAuth client ID)",
             "type": "boolean"
           }
         },
-        "required": [
-          "url",
-          "header",
-          "test",
-          "approve",
-          "useApprovalPolicy"
-        ]
+        "required": ["url", "header", "test", "approve", "useApprovalPolicy"]
       }
     },
     {
@@ -418,9 +370,7 @@
             "description": "Payment method ID"
           }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
@@ -440,15 +390,10 @@
           "isDefault": {
             "description": "Set this payment method as the wallet default (true) or clear its default status (false)",
             "type": "string",
-            "enum": [
-              "true",
-              "false"
-            ]
+            "enum": ["true", "false"]
           }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
@@ -463,11 +408,7 @@
           },
           "outcome": {
             "type": "string",
-            "enum": [
-              "success",
-              "blocked",
-              "abandoned"
-            ],
+            "enum": ["success", "blocked", "abandoned"],
             "description": "What happened: success, blocked, or abandoned"
           },
           "spendRequestId": {
@@ -512,11 +453,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "domain",
-          "outcome",
-          "spendRequestId"
-        ]
+        "required": ["domain", "outcome", "spendRequestId"]
       }
     },
     {
@@ -544,11 +481,7 @@
             }
           }
         },
-        "required": [
-          "port",
-          "host",
-          "allowOrigin"
-        ]
+        "required": ["port", "host", "allowOrigin"]
       }
     },
     {
@@ -593,9 +526,7 @@
             "description": "Spend request ID"
           }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
@@ -628,11 +559,7 @@
             "default": "card",
             "description": "\"card\" for checkout forms, \"link_pay_token\" for supported Stripe payment surfaces, or \"shared_payment_token\" for HTTP 402/machine payment flows",
             "type": "string",
-            "enum": [
-              "shared_payment_token",
-              "card",
-              "link_pay_token"
-            ]
+            "enum": ["shared_payment_token", "card", "link_pay_token"]
           },
           "networkId": {
             "description": "Merchant network ID (optional for card, required for shared_payment_token) — use `link-cli mpp decode` to extract for machine payments",
@@ -722,7 +649,7 @@
           },
           "useApprovalPolicy": {
             "default": false,
-            "description": "Use approval policy through the delegated approval flow (beta, available only to select OAuth clients)",
+            "description": "Use approval policy through the delegated approval flow (requires your own Link OAuth client ID)",
             "type": "boolean"
           },
           "outputFile": {
@@ -790,12 +717,7 @@
           "recurringInterval": {
             "description": "Reset the spending limit every day, week, month, or year. Omit for a one-time purchase",
             "type": "string",
-            "enum": [
-              "day",
-              "week",
-              "month",
-              "year"
-            ]
+            "enum": ["day", "week", "month", "year"]
           },
           "recurringIntervalCount": {
             "description": "Number of intervals per recurring period (positive integer; defaults to 1). Requires --recurring-interval",
@@ -831,9 +753,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "includeHistory"
-        ]
+        "required": ["includeHistory"]
       }
     },
     {
@@ -847,9 +767,7 @@
             "description": "Spend request ID"
           }
         },
-        "required": [
-          "id"
-        ]
+        "required": ["id"]
       }
     },
     {
@@ -900,15 +818,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "id",
-          "nextAction",
-          "timeout",
-          "interval",
-          "maxAttempts",
-          "include",
-          "force"
-        ]
+        "required": ["id", "nextAction", "timeout", "interval", "maxAttempts", "include", "force"]
       }
     },
     {
@@ -990,17 +900,11 @@
           },
           "useApprovalPolicy": {
             "default": false,
-            "description": "Use approval policy through the delegated approval flow (beta, available only to select OAuth clients)",
+            "description": "Use approval policy through the delegated approval flow (requires your own Link OAuth client ID)",
             "type": "boolean"
           }
         },
-        "required": [
-          "id",
-          "lineItem",
-          "total",
-          "approve",
-          "useApprovalPolicy"
-        ]
+        "required": ["id", "lineItem", "total", "approve", "useApprovalPolicy"]
       }
     },
     {
@@ -1040,10 +944,7 @@
           "origin": {
             "description": "Filter by transaction origin: link or external_connection.",
             "type": "string",
-            "enum": [
-              "link",
-              "external_connection"
-            ]
+            "enum": ["link", "external_connection"]
           },
           "source": {
             "default": [],
@@ -1054,9 +955,7 @@
             }
           }
         },
-        "required": [
-          "source"
-        ]
+        "required": ["source"]
       }
     },
     {
@@ -1111,59 +1010,36 @@
               "type": "string"
             }
           },
-          "material": {
-            "default": [],
-            "description": "Filter by material (repeatable)",
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "gender": {
-            "default": [],
-            "description": "Filter by gender (repeatable)",
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "condition": {
             "default": [],
-            "description": "Filter by condition (repeatable)",
+            "description": "Filter by condition: new, used, or refurbished (repeatable)",
             "type": "array",
             "items": {
-              "type": "string"
+              "type": "string",
+              "enum": ["new", "used", "refurbished"]
             }
           },
           "priceMin": {
-            "description": "Minimum price in cents",
+            "description": "Minimum price in currency-specific minor units (requires currency)",
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
           },
           "priceMax": {
-            "description": "Maximum price in cents",
+            "description": "Maximum price in currency-specific minor units (requires currency)",
             "type": "integer",
             "minimum": -9007199254740991,
             "maximum": 9007199254740991
           },
           "currency": {
-            "description": "Three-letter ISO currency code",
+            "description": "Supported lowercase three-letter currency code (e.g. usd)",
             "type": "string",
-            "minLength": 3,
-            "maxLength": 3
-          },
-          "availability": {
-            "description": "Filter by availability (e.g. in_stock)",
-            "type": "string"
+            "pattern": "^[a-z]{3}$"
           },
           "sort": {
             "description": "Sort order",
-            "type": "string"
-          },
-          "groupBy": {
-            "description": "Group results by a field",
-            "type": "string"
+            "type": "string",
+            "enum": ["relevance", "price_asc", "price_desc"]
           },
           "limit": {
             "default": 20,
@@ -1196,8 +1072,6 @@
           "category",
           "color",
           "size",
-          "material",
-          "gender",
           "condition",
           "limit",
           "offset",
@@ -1223,9 +1097,7 @@
             "description": "Business target (required)"
           }
         },
-        "required": [
-          "business"
-        ]
+        "required": ["business"]
       }
     },
     {
@@ -1250,11 +1122,7 @@
             "description": "Business target used to verify the spend request belongs to the same seller profile (required)"
           }
         },
-        "required": [
-          "id",
-          "spendRequestId",
-          "business"
-        ]
+        "required": ["id", "spendRequestId", "business"]
       }
     },
     {
@@ -1333,10 +1201,7 @@
             ]
           }
         },
-        "required": [
-          "business",
-          "lineItem"
-        ]
+        "required": ["business", "lineItem"]
       }
     },
     {
@@ -1356,9 +1221,7 @@
             "description": "Business target (required)"
           }
         },
-        "required": [
-          "business"
-        ]
+        "required": ["business"]
       }
     },
     {
@@ -1441,9 +1304,7 @@
             ]
           }
         },
-        "required": [
-          "business"
-        ]
+        "required": ["business"]
       }
     },
     {

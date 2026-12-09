@@ -12,7 +12,7 @@ const listTargets = [
   { file: '.coderabbit.yaml', property: 'base_branches', blocks: 1, escape: exactPattern },
 ] as const;
 const scalarTargets = [
-  { file: '.github/dependabot.yml', property: 'target-branch', track: 'dogfood', blocks: 1 },
+  { file: '.github/dependabot.yml', property: 'target-branch', track: 'dogfood', blocks: 2 },
 ] as const;
 
 function escapeGlob(branch: string): string {
