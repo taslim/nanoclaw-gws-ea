@@ -30,6 +30,7 @@ import {
   browserWatchReleaseMigration,
   browserSiteLeasesMigration,
   browserTakeoverMigration,
+  browserTakeoverStopKindMigration,
 } from './migration.js';
 import { BrowserStore } from './db.js';
 import { freePressInProgress } from './free-press.js';
@@ -114,6 +115,7 @@ registerMigration(browserSignInAssistantOnlyMigration);
 registerMigration(browserFreeAttemptsRetiredMigration);
 registerMigration(browserWatchAddressMigration);
 registerMigration(browserTakeoverMigration);
+registerMigration(browserTakeoverStopKindMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();

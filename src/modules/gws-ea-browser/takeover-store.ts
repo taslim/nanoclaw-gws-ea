@@ -57,6 +57,8 @@ export function isTerminalTakeoverStatus(status: ChallengeStopStatus): status is
 
 export type SuppressedTakeoverStatus = 'handed_back' | 'expired' | 'cancelled';
 
+export type TakeoverStopKind = 'challenge' | 'blocked_action';
+
 export interface ChallengeStop {
   readonly id: string;
   readonly job_id: string;
@@ -64,6 +66,7 @@ export interface ChallengeStop {
   readonly url: string;
   readonly fallback_url: string;
   readonly document_loader: string | null;
+  readonly stop_kind: TakeoverStopKind;
   readonly status: ChallengeStopStatus;
   readonly takeover_id: string | null;
   readonly approval_id: string | null;
@@ -83,6 +86,7 @@ export interface RecordChallengeStopInput {
   readonly url: string;
   readonly fallbackUrl: string;
   readonly documentLoader: string | null;
+  readonly stopKind?: TakeoverStopKind;
 }
 
 export interface ClaimTakeoverInput {
@@ -325,39 +329,43 @@ export async function recordChallengeStop(
   input: RecordChallengeStopInput,
   now = new Date(),
 ): Promise<ChallengeStop> {
+  const stopKind: TakeoverStopKind = input.stopKind ?? 'challenge';
   return db.transaction(async () => {
     const existing =
       input.documentLoader === null
         ? await db.get<ChallengeStop>(
             `SELECT * FROM ${TABLE}
-             WHERE job_id = ? AND site = ? AND url = ? AND document_loader IS NULL AND status = 'open'
+             WHERE job_id = ? AND site = ? AND url = ? AND document_loader IS NULL AND stop_kind = ? AND status = 'open'
              ORDER BY created_at DESC, id DESC LIMIT 1`,
             input.jobId,
             input.site,
             input.url,
+            stopKind,
           )
         : await db.get<ChallengeStop>(
             `SELECT * FROM ${TABLE}
-             WHERE job_id = ? AND site = ? AND url = ? AND document_loader = ? AND status = 'open'
+             WHERE job_id = ? AND site = ? AND url = ? AND document_loader = ? AND stop_kind = ? AND status = 'open'
              ORDER BY created_at DESC, id DESC LIMIT 1`,
             input.jobId,
             input.site,
             input.url,
             input.documentLoader,
+            stopKind,
           );
     if (existing) return existing;
     const id = randomUUID();
     const createdAt = now.toISOString();
     await db.run(
       `INSERT INTO ${TABLE}
-       (id, job_id, site, url, fallback_url, document_loader, status, leased_sites_json, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'open', '[]', ?)`,
+       (id, job_id, site, url, fallback_url, document_loader, stop_kind, status, leased_sites_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '[]', ?)`,
       id,
       input.jobId,
       input.site,
       input.url,
       input.fallbackUrl,
       input.documentLoader,
+      stopKind,
       createdAt,
     );
     const created = await getChallengeStop(db, id);
@@ -770,12 +778,15 @@ export async function getSuppressedChallengeOutcome(
   jobId: string,
   url: string,
   documentLoader: string | null,
-): Promise<{ readonly stopId: string; readonly status: SuppressedTakeoverStatus } | undefined> {
+): Promise<
+  | { readonly stopId: string; readonly status: SuppressedTakeoverStatus; readonly stopKind: TakeoverStopKind }
+  | undefined
+> {
   if (!(await db.hasTable(TABLE))) return undefined;
   const latest = await db.get<
-    Pick<ChallengeStop, 'id' | 'status' | 'url' | 'document_loader' | 'suppression_cleared_at'>
+    Pick<ChallengeStop, 'id' | 'status' | 'url' | 'document_loader' | 'stop_kind' | 'suppression_cleared_at'>
   >(
-    `SELECT id, status, url, document_loader, suppression_cleared_at FROM ${TABLE}
+    `SELECT id, status, url, document_loader, stop_kind, suppression_cleared_at FROM ${TABLE}
      WHERE job_id = ?
        AND status IN ('handed_back','expired','cancelled','withdrawn','disconnected')
      ORDER BY ended_at DESC, created_at DESC, id DESC
@@ -787,7 +798,7 @@ export async function getSuppressedChallengeOutcome(
   if (latest.status !== 'handed_back' && latest.status !== 'expired' && latest.status !== 'cancelled') {
     return undefined;
   }
-  return { stopId: latest.id, status: latest.status };
+  return { stopId: latest.id, status: latest.status, stopKind: latest.stop_kind };
 }
 
 /** Marks a terminal takeover's outcome notice as durably delivered to the browser job. */

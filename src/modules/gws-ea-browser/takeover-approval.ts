@@ -370,9 +370,11 @@ export const browserTakeoverGuard = defineGuardedAction({
     if (!(await browserAvailability()).available)
       return DENY('Browser is unavailable; ask your operator to check Chrome.');
     const principal = await principalApproverUserId();
-    return principal
-      ? HOLD('Clearing a website security check requires the principal.', principal)
-      : DENY(noVerifiedPrincipalMessage());
+    const holdReason =
+      stop.stop_kind === 'blocked_action'
+        ? 'Reviewing a blocked browser action requires the principal.'
+        : 'Clearing a website security check requires the principal.';
+    return principal ? HOLD(holdReason, principal) : DENY(noVerifiedPrincipalMessage());
   },
 });
 
@@ -846,12 +848,22 @@ export async function executeTakeoverRequest(
       const linkUrl = `https://${webHostname}/browser/${activeStop.takeover_id}`;
       const approvalExpiresAt = new Date(Date.parse(activeStop.expires_at) + APPROVAL_EXPIRY_OFFSET_MS).toISOString();
       const expiresLabel = await formatPrincipalExpiryWithZone(activeStop.expires_at);
-      const cardTitle = `${activeStop.site} needs a quick check`;
-      const cardQuestion = [
-        `${activeStop.site} is asking for a quick security check before I can continue.`,
-        `Open it here: ${linkUrl}`,
-        `Available until ${expiresLabel}. Complete the check, then tap Hand back.`,
-      ].join('\n');
+      const cardTitle =
+        activeStop.stop_kind === 'blocked_action'
+          ? `${activeStop.site} needs you to step in`
+          : `${activeStop.site} needs a quick check`;
+      const cardQuestion =
+        activeStop.stop_kind === 'blocked_action'
+          ? [
+              `I paused on ${activeStop.site} because an action triggered a protected request.`,
+              `Open it here: ${linkUrl}`,
+              `Available until ${expiresLabel}. Review or complete the step, then tap Hand back.`,
+            ].join('\n')
+          : [
+              `${activeStop.site} is asking for a quick security check before I can continue.`,
+              `Open it here: ${linkUrl}`,
+              `Available until ${expiresLabel}. Complete the check, then tap Hand back.`,
+            ].join('\n');
 
       const approvalId = await requestApproval({
         session: context.session,

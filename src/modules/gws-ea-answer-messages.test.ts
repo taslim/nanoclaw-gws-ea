@@ -205,14 +205,21 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'read-whole',
     reason: 'a browser notice: its JSON is the chat text the browser reads',
   },
-  'gws-ea-browser/takeover-session.ts sendNavigationRefusedToast: code, type': {
+  'gws-ea-browser/takeover-session.ts sendToast: code, type': {
     kind: 'host-only',
     reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
   },
-  'gws-ea-browser/takeover-session.ts sendScriptRefusedToast: code, type': {
-    kind: 'host-only',
-    reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
-  },
+  'gws-ea-browser/takeover-session.ts sendBlockedRequestEvent: allowEligible, host, id, kind, method, path, rule, type':
+    {
+      kind: 'host-only',
+      reason:
+        'a WebSocket UI blocked-request event for the principal page; never a tool answer, and the viewer renders message and target',
+    },
+  'gws-ea-browser/takeover-session.ts entry: allowEligible, displayHost, displayPath, id, kind, method, origin, pathname, rule':
+    {
+      kind: 'host-only',
+      reason: 'in-memory host record of a blocked takeover request; never returned as a tool answer',
+    },
   'gws-ea-browser/incidents.ts notifyIncident: kind': {
     kind: 'host-only',
     reason: 'the log line written while nobody can be told yet',

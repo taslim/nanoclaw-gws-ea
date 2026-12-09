@@ -1483,6 +1483,33 @@ it('supports pushPolicyScope with same-URL challenge POST admission, straddling 
     },
   ]);
 
+  // Allowed takeover script endpoints admit only exact (origin, pathname, method) matches.
+  guard.setTakeoverScriptBlocking(true, {
+    allowedEndpoints: [{ origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' }],
+    onRefused: (refusal) => {
+      scriptRefusals.push(refusal);
+    },
+  });
+  expect(await pause('https://api.stripe.com/v1/tokens?expand=1', 'POST', 'Fetch')).toBe('continued');
+  expect(await pause('https://api.stripe.com/v1/tokens', 'DELETE', 'Fetch')).toBe('refused');
+  expect(await pause('https://api.stripe.com/v1/charges', 'POST', 'Fetch')).toBe('refused');
+
+  // Principal navigation overrides lift commit/security/speaking guards but never lift blocked_address.
+  let fullControl = false;
+  const overrideScope = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    blockUnadmittedTopLevelPost: true,
+    allowPrincipalNavigation: () => fullControl,
+    isAllowedEndpoint: (url, method) =>
+      method === 'POST' && url.origin === 'https://shop.example' && url.pathname === '/api/reservations',
+  });
+  expect(await pause('https://shop.example/api/reservations', 'POST')).toBe('continued');
+  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
+  fullControl = true;
+  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('continued');
+  expect(await pause('https://user:pass@shop.example/buy/confirm', 'POST')).toBe('refused');
+  overrideScope.pop();
+
   let aborted = false;
   let releaseBeforeNav: (() => void) | undefined;
   const refusedReasons: string[] = [];

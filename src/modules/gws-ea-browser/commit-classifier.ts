@@ -275,12 +275,31 @@ export interface BrowserNavigationPolicy {
    * abort atomically on teardown without updating `leasedSite`.
    */
   isAborted?: () => boolean;
+  /**
+   * Optional predicate returning true only while an authenticated principal has explicitly enabled
+   * full control on an active streaming takeover. Lifts purchase, account-security, speaking, and
+   * top-level POST guards while still enforcing blocked addresses, managed-login exclusions,
+   * submission holds, site leases, and `isAborted`.
+   */
+  allowPrincipalNavigation?: () => boolean;
+  /**
+   * Optional predicate matching an endpoint `(origin, pathname, method)` explicitly allowed by the
+   * authenticated principal during an active guarded takeover. Never lifts blocked addresses,
+   * managed-login exclusions, submission holds, site leases, or `isAborted`.
+   */
+  isAllowedEndpoint?: (url: URL, method: string) => boolean;
   /** Optional observer invoked when a paused document is refused under this scope. */
   onRefused?: (classification: NavigationRefusal, document: PausedDocument) => void;
   /** Runs for each document the rules call ordinary, the page's own top-level one or a frame's. */
   beforeNavigate?(url: URL, document: NavigationDocument): Promise<'ordinary' | 'site_busy' | 'blocked_address'>;
 }
 export type ScriptRefusalRule = 'purchase_control' | 'account_security' | 'speaks_as_principal';
+
+export interface TakeoverAllowedEndpoint {
+  readonly origin: string;
+  readonly pathname: string;
+  readonly method: string;
+}
 
 export interface TakeoverScriptRefusal {
   readonly rule: ScriptRefusalRule;
@@ -290,6 +309,7 @@ export interface TakeoverScriptRefusal {
 }
 
 export interface TakeoverScriptBlockingOptions {
+  readonly allowedEndpoints?: readonly TakeoverAllowedEndpoint[];
   readonly onRefused?: (refusal: TakeoverScriptRefusal) => void;
 }
 
@@ -475,6 +495,18 @@ async function decideNavigation(
       classification = 'ordinary';
     }
   }
+  if (
+    classification === 'purchase_control' ||
+    classification === 'account_security' ||
+    classification === 'speaks_as_principal'
+  ) {
+    const principalOverride =
+      scopes.some((policy) => policy.allowPrincipalNavigation?.() === true) ||
+      (target !== undefined && scopes.some((policy) => policy.isAllowedEndpoint?.(target, method) === true));
+    if (principalOverride) {
+      classification = 'ordinary';
+    }
+  }
   for (const policy of scopes) {
     let decided: ActionClass | undefined;
     try {
@@ -539,6 +571,22 @@ function refusedScriptRule(
   return 'purchase_control';
 }
 
+function matchesAllowedTakeoverEndpoint(
+  rawUrl: string,
+  method: string,
+  allowed: readonly TakeoverAllowedEndpoint[],
+): boolean {
+  if (!allowed.length || !URL.canParse(rawUrl)) return false;
+  const parsed = new URL(rawUrl);
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    return false;
+  }
+  const upper = method.toUpperCase();
+  return allowed.some(
+    (entry) => entry.method === upper && entry.origin === parsed.origin && entry.pathname === parsed.pathname,
+  );
+}
+
 /** A payment processor or security/speaking route is always refused; a purchase route only without an admission. */
 export function refusedScriptRequest(
   request: { method: string; url: string },
@@ -582,6 +630,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let takeoverScriptBlocking = false;
+  let takeoverAllowedEndpoints: readonly TakeoverAllowedEndpoint[] = [];
   let onTakeoverScriptRefused: ((refusal: TakeoverScriptRefusal) => void) | undefined;
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
@@ -653,9 +702,12 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           }
         : undefined;
       const takeoverObserver = onTakeoverScriptRefused;
+      const allowedEndpoints = [...takeoverAllowedEndpoints];
       const takeoverScriptHold: CapturedHold | undefined = takeoverScriptBlocking
         ? {
-            refuses: (request) => refusedScriptRule(request) !== undefined,
+            refuses: (request) =>
+              !matchesAllowedTakeoverEndpoint(request.url, request.method, allowedEndpoints) &&
+              refusedScriptRule(request) !== undefined,
             refused(request, resource) {
               const rule = refusedScriptRule(request) ?? 'purchase_control';
               recordRefusal('action', { url: request.url, method: request.method, resource }, rule);
@@ -755,6 +807,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const scriptSessions = new Set<CDPSession>();
   let actions = 0;
   let blockedNonGetScriptActions = 0;
+  // Generations with an active `duringAction` window; a late script refusal after the operation's generation
+  // ends is still failed closed at CDP, but never poisons a subsequent operation's stop state.
+  const activeScriptGenerations = new Map<number, number>();
   // The checkouts whose own purchase routes the open windows admit, each counted by the windows admitting it.
   const admissions = new Map<ApprovedPress, number>();
   let covering: Promise<void> | undefined;
@@ -772,20 +827,35 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const coverScripts = (): Promise<void> => {
     covering ??= coverPageTargets(page, async (session) => {
       session.on('Fetch.requestPaused', (event) => {
+        // While a principal takeover owns this page (guarded via the browser-level takeoverScriptHold or in
+        // Principal Full Control), defer script interception to the browser-level takeover gate so a leftover
+        // agent action-settle tail cannot silently swallow principal requests or bypass live allowlists.
+        if (
+          takeoverScriptBlocking ||
+          policies.some((policy) => policy.allowPrincipalNavigation?.() === true && !policy.isAborted?.())
+        ) {
+          void session.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => undefined);
+          return;
+        }
         const rule =
           refusedScriptRule(event.request, admissions.keys()) ??
           (blockedNonGetScriptActions > 0 && event.request.method.toUpperCase() !== 'GET'
             ? 'consent_control'
             : undefined);
         if (rule) {
-          if (rule === 'consent_control' && isolatedDepth === 0 && blocked?.cause !== 'frames_unready') {
-            blocked = { reason: 'consent_control' };
+          const cause: BrowserStopCause | undefined = rule === 'consent_control' ? undefined : 'script_request_blocked';
+          if (
+            isolatedDepth === 0 &&
+            blocked?.cause !== 'frames_unready' &&
+            (activeScriptGenerations.get(generation) ?? 0) > 0
+          ) {
+            blocked = { reason: rule, ...(cause ? { cause } : {}) };
           }
           captureBrowserDiagnosticRefusal(page)(
             'action',
             { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
             rule,
-            rule === 'speaks_as_principal' ? 'speaking_control' : undefined,
+            cause,
           );
         }
         const answered = rule
@@ -843,6 +913,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     setTakeoverScriptBlocking(enabled, options) {
       takeoverScriptBlocking = enabled;
+      takeoverAllowedEndpoints = enabled ? [...(options?.allowedEndpoints ?? [])] : [];
       onTakeoverScriptRefused = enabled ? options?.onRefused : undefined;
     },
     async runWithPolicy(scope, operation) {
@@ -940,11 +1011,16 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       page.on('requestfinished', ended);
       page.on('framenavigated', committed);
       // A session that cannot take the setting is closing with its target.
+      const startedIn = generation;
+      activeScriptGenerations.set(startedIn, (activeScriptGenerations.get(startedIn) ?? 0) + 1);
       if (options?.blockNonGetScripts) blockedNonGetScriptActions++;
       if (actions++ === 0)
         await Promise.all([...scriptSessions].map((session) => pauseScripts(session).catch(() => undefined)));
       const close = async (): Promise<void> => {
         unadmit();
+        const remainingInGen = (activeScriptGenerations.get(startedIn) ?? 1) - 1;
+        if (remainingInGen > 0) activeScriptGenerations.set(startedIn, remainingInGen);
+        else activeScriptGenerations.delete(startedIn);
         if (options?.blockNonGetScripts) blockedNonGetScriptActions--;
         page.off('request', started);
         page.off('requestfailed', ended);

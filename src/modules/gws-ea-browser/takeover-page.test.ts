@@ -16,7 +16,12 @@ import '../gws-ea-profile/index.js';
 import { readShell } from '../gws-ea-web/kit/index.js';
 import { PAGE_LOCATION_HEADER, PAGE_SAVED_HEADER } from '../gws-ea-web/kit/headers.js';
 import * as loginStores from './login-store.js';
-import { browserQueueMigration, browserSiteLeasesMigration, browserTakeoverMigration } from './migration.js';
+import {
+  browserQueueMigration,
+  browserSiteLeasesMigration,
+  browserTakeoverMigration,
+  browserTakeoverStopKindMigration,
+} from './migration.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { createTakeoverPageHandler } from './takeover-page.js';
 import {
@@ -141,7 +146,10 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     await runMigrations(db);
     if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
     if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
-    if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) await browserTakeoverMigration.up(db);
+    if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
+      await browserTakeoverMigration.up(db);
+      await browserTakeoverStopKindMigration.up(db);
+    }
 
     await db.run(
       'INSERT INTO gws_ea_principal_addresses (email, added_at) VALUES (?, ?)',
@@ -485,7 +493,10 @@ describe.skipIf(!chromePath)(
       await runMigrations(db);
       if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
       if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
-      if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) await browserTakeoverMigration.up(db);
+      if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
+        await browserTakeoverMigration.up(db);
+        await browserTakeoverStopKindMigration.up(db);
+      }
 
       await db.run(
         'INSERT INTO gws_ea_principal_addresses (email, added_at) VALUES (?, ?)',
@@ -747,6 +758,90 @@ describe.skipIf(!chromePath)(
         await expect
           .poll(() => desktop.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
+
+        // Receiving { type: 'blocked' } renders the actionable blocked banner with safe textContent, and Allow endpoint sends allow_blocked.
+        const guardWs = serverSockets.at(-1)!;
+        receivedWsMessages.length = 0;
+        guardWs.send(
+          JSON.stringify({
+            type: 'blocked',
+            id: 'blk-1',
+            kind: 'script',
+            rule: 'purchase_control',
+            method: 'POST',
+            host: 'api.stripe.com',
+            path: '/v1/tokens',
+            allowEligible: true,
+            message: 'A payment or order request was blocked during this security check.',
+          }),
+        );
+        await expect.poll(() => desktop.locator('#takeover-blocked-banner').isVisible(), { timeout: 3_000 }).toBe(true);
+        expect(await desktop.locator('#takeover-blocked-target').textContent()).toBe('POST api.stripe.com/v1/tokens');
+        await desktop.locator('#takeover-allow-blocked').click();
+        await expect
+          .poll(() => receivedWsMessages.some((m) => m.type === 'allow_blocked' && m.id === 'blk-1'), {
+            timeout: 3_000,
+          })
+          .toBe(true);
+        guardWs.send(JSON.stringify({ type: 'blocked_cleared', id: 'blk-1' }));
+        await expect
+          .poll(() => desktop.locator('#takeover-blocked-banner').isVisible(), { timeout: 3_000 })
+          .toBe(false);
+
+        // Switching to Full control requires explicit confirmation, sends set_guard_mode, shows the Full control banner, and re-enables immediately.
+        await desktop.locator('#takeover-guard-toggle').click();
+        await expect.poll(() => desktop.locator('#takeover-guard-confirm').isVisible(), { timeout: 3_000 }).toBe(true);
+        receivedWsMessages.length = 0;
+        await desktop.locator('#takeover-guard-confirm-accept').click();
+        await expect
+          .poll(() => receivedWsMessages.some((m) => m.type === 'set_guard_mode' && m.mode === 'full_control'), {
+            timeout: 3_000,
+          })
+          .toBe(true);
+        guardWs.send(
+          JSON.stringify({
+            type: 'state',
+            url: 'https://shop.example/verify',
+            host: 'shop.example',
+            path: '/verify',
+            siteChanged: false,
+            initialSite: 'shop.example',
+            isErrorPage: false,
+            canGoBack: false,
+            viewportWidth: 1280,
+            viewportHeight: 800,
+            expiresAt: active.expires_at,
+            guardMode: 'full_control',
+            allowedEndpointCount: 0,
+          }),
+        );
+        await expect.poll(() => desktop.locator('#takeover-guard-banner').isVisible(), { timeout: 3_000 }).toBe(true);
+        expect(await desktop.locator('#takeover-guard-label').textContent()).toBe('Full control');
+        receivedWsMessages.length = 0;
+        await desktop.locator('#takeover-lock-guard').click();
+        await expect
+          .poll(() => receivedWsMessages.some((m) => m.type === 'set_guard_mode' && m.mode === 'guarded'), {
+            timeout: 3_000,
+          })
+          .toBe(true);
+        guardWs.send(
+          JSON.stringify({
+            type: 'state',
+            url: 'https://shop.example/verify',
+            host: 'shop.example',
+            path: '/verify',
+            siteChanged: false,
+            initialSite: 'shop.example',
+            isErrorPage: false,
+            canGoBack: false,
+            viewportWidth: 1280,
+            viewportHeight: 800,
+            expiresAt: active.expires_at,
+            guardMode: 'guarded',
+            allowedEndpointCount: 0,
+          }),
+        );
+        await expect.poll(() => desktop.locator('#takeover-guard-banner').isVisible(), { timeout: 3_000 }).toBe(false);
 
         // Receiving { type: 'replaced' } followed by close code 1006 locks replaced overlay and never auto-reconnects.
         const socketsBeforeReplaced = serverSockets.length;

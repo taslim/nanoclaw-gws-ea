@@ -536,8 +536,14 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     if (!frame) throw new Error('The payment frame did not load');
     // The payment frame runs out of process: its requests leave from its own target.
     await (await page.context().newCDPSession(frame)).detach();
-    for (const name of ['Show delivery estimate', 'Check stock', 'Update cart', 'Show wallet options'])
-      expect(await click(page, name)).toMatchObject({ status: 'completed' });
+    for (const name of ['Show delivery estimate', 'Check stock', 'Update cart', 'Show wallet options']) {
+      const clicked = await click(page, name);
+      expect(clicked).toMatchObject({
+        status: 'stopped',
+        reason: 'purchase_control',
+        cause: 'script_request_blocked',
+      });
+    }
     expect(posts()).toEqual([]);
     // The awaited GET went out; only the post after it was refused.
     expect(fixture.requests.map((request) => request.url)).toContain('https://shop.example/api/stock');
@@ -603,7 +609,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     let seen = await observePage(page);
     const beforeType = await countRefusals();
     expect(await batch(page, [{ kind: 'type', ...refIn(seen, 'Gift message'), text: 'Happy birthday' }])).toMatchObject(
-      { status: 'completed' },
+      { status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' },
     );
     await expect.poll(countRefusals).toBeGreaterThan(beforeType);
 
@@ -613,7 +619,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       await batch(page, [
         { kind: 'form_input', fields: [{ ...refIn(seen, 'Delivery notes'), value: 'Leave it with the porter' }] },
       ]),
-    ).toMatchObject({ status: 'completed' });
+    ).toMatchObject({ status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' });
     await expect.poll(countRefusals).toBeGreaterThan(beforeForm);
 
     // A key that edits the field is typing too.
@@ -624,7 +630,15 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
         { kind: 'key', ...refIn(seen, 'Gift message'), key: 'End' },
         { kind: 'key', ...refIn(seen, 'Gift message'), key: 'Backspace' },
       ]),
-    ).toMatchObject({ status: 'completed' });
+    ).toMatchObject({
+      status: 'stopped',
+      reason: 'purchase_control',
+      cause: 'script_request_blocked',
+      actions: [
+        { status: 'completed' },
+        { status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' },
+      ],
+    });
     await expect.poll(countRefusals).toBeGreaterThan(beforeKey);
 
     // The typing itself went through.

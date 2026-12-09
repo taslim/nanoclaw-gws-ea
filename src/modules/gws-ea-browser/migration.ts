@@ -583,3 +583,14 @@ export const browserTakeoverMigration: PortableMigration & { name: ModuleMigrati
     `);
   },
 };
+
+/** Distinguishes interactive challenge stops from script-blocked action stops that escalate to principal takeover. */
+export const browserTakeoverStopKindMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:takeover-stop-kind',
+  async up(db) {
+    await db.exec(
+      "ALTER TABLE gws_ea_browser_challenge_stops ADD COLUMN stop_kind TEXT NOT NULL DEFAULT 'challenge' CHECK(stop_kind IN ('challenge','blocked_action'));",
+    );
+  },
+};

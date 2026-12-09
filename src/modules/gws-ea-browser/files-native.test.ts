@@ -258,7 +258,12 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       },
       { record: false },
     );
-    expect(result).toMatchObject({ status: 'completed', actions: [{ status: 'completed' }] });
+    expect(result).toMatchObject({
+      status: 'stopped',
+      reason: 'purchase_control',
+      cause: 'script_request_blocked',
+      actions: [{ status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' }],
+    });
     await expect.poll(() => page.locator('body').getAttribute('data-posted')).toBe('refused');
     fs.writeFileSync(source, 'A subsequent container edit must not change the selected document.');
     const uploadRoot = path.join(paths.stagingDir, 'uploads');

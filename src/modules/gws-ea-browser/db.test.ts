@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import { BrowserStore } from './db.js';
-import { browserTakeoverMigration } from './migration.js';
+import { browserTakeoverMigration, browserTakeoverStopKindMigration } from './migration.js';
 
 let root: string;
 let db: SqliteDriver;
@@ -44,6 +44,7 @@ describe('BrowserStore.hasTakeoverPageHold', () => {
 
   it('holds the page during active takeover and post-handback/expiry grace, and releases on cancel or expiry', async () => {
     await browserTakeoverMigration.up(db);
+    await browserTakeoverStopKindMigration.up(db);
     const t0 = new Date('2026-12-08T10:00:00.000Z');
     const graceEnd = new Date(t0.getTime() + 120_000).toISOString();
 

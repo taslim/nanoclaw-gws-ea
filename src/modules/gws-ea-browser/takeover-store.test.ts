@@ -24,6 +24,7 @@ import {
   browserRecipesMigration,
   browserSiteLeasesMigration,
   browserTakeoverMigration,
+  browserTakeoverStopKindMigration,
 } from './migration.js';
 import {
   MAX_TAKEOVERS_PER_JOB,
@@ -129,7 +130,10 @@ beforeEach(async () => {
   if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
   if (!(await db.hasTable('gws_ea_browser_action_trace'))) await browserRecipesMigration.up(db);
   if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
-  if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) await browserTakeoverMigration.up(db);
+  if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
+    await browserTakeoverMigration.up(db);
+    await browserTakeoverStopKindMigration.up(db);
+  }
   const now = '2026-12-08T10:00:00.000Z';
   for (const id of ['main-group', 'browser-group']) {
     await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now });
@@ -726,6 +730,7 @@ describe('challenge takeover store and state machine', () => {
     expect(await getSuppressedChallengeOutcome(db, jobId, 'https://purchase.example/pay', 'loader-p')).toEqual({
       stopId: stop.id,
       status: 'expired',
+      stopKind: 'challenge',
     });
     expect(
       await getSuppressedChallengeOutcome(db, jobId, 'https://purchase.example/other', 'loader-p'),
@@ -811,5 +816,49 @@ describe('challenge takeover store and state machine', () => {
     expect(JSON.parse(traceRows[0]!.step_json)).toMatchObject({
       saveError: 'Principal handoff steps cannot be recorded in a recipe.',
     });
+  });
+
+  it('records blocked_action stops independently from challenge stops and reuses matching open rows', async () => {
+    const { jobId } = await createJob('job-blocked-kind');
+    const t0 = new Date('2026-12-08T12:00:00.000Z');
+    const challengeStop = await recordChallengeStop(
+      db,
+      {
+        jobId,
+        site: 'shop.example',
+        url: 'https://shop.example/checkout',
+        fallbackUrl: 'https://shop.example/checkout',
+        documentLoader: 'loader-spa',
+      },
+      t0,
+    );
+    expect(challengeStop.stop_kind).toBe('challenge');
+    const blockedStop = await recordChallengeStop(
+      db,
+      {
+        jobId,
+        site: 'shop.example',
+        url: 'https://shop.example/checkout',
+        fallbackUrl: 'https://shop.example/checkout',
+        documentLoader: 'loader-spa',
+        stopKind: 'blocked_action',
+      },
+      t0,
+    );
+    expect(blockedStop.stop_kind).toBe('blocked_action');
+    expect(blockedStop.id).not.toBe(challengeStop.id);
+    const reusedBlockedStop = await recordChallengeStop(
+      db,
+      {
+        jobId,
+        site: 'shop.example',
+        url: 'https://shop.example/checkout',
+        fallbackUrl: 'https://shop.example/checkout',
+        documentLoader: 'loader-spa',
+        stopKind: 'blocked_action',
+      },
+      t0,
+    );
+    expect(reusedBlockedStop.id).toBe(blockedStop.id);
   });
 });

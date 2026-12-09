@@ -1304,6 +1304,49 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
     }
   });
 
+  it('delivers blocked_action takeover card wording and does not suppress a blocked_action stop after a handed_back challenge on the same SPA document', async () => {
+    const db = getDb();
+    const challengeStop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-spa',
+      stopKind: 'challenge',
+    });
+    const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-spa' });
+    livePages.set(job.id, page);
+
+    // Complete a challenge takeover on the SPA page (handed_back without changing document_loader).
+    expect(await runQueuedAction('request_takeover', { stop_id: challengeStop.id })).toMatchObject({
+      status: 'awaiting_principal',
+      stop_id: challengeStop.id,
+    });
+    await settleActiveTakeover(challengeStop.id, 'handed_back', { runtime: queue.runtime });
+
+    // A blocked_action stop on the same SPA document is distinct from the handed_back challenge and gets tailored card copy.
+    const blockedStop = await recordChallengeStop(db, {
+      jobId: job.id,
+      site: 'tickets.example',
+      url: 'https://tickets.example/checkout',
+      fallbackUrl: 'https://tickets.example/checkout',
+      documentLoader: 'loader-spa',
+      stopKind: 'blocked_action',
+    });
+    expect(blockedStop.stop_kind).toBe('blocked_action');
+
+    expect(await runQueuedAction('request_takeover', { stop_id: blockedStop.id })).toMatchObject({
+      status: 'awaiting_principal',
+      stop_id: blockedStop.id,
+    });
+    const approvals = await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION);
+    const card = approvals.find((row) => JSON.parse(row.payload).stopId === blockedStop.id);
+    expect(card).toBeDefined();
+    expect(card!.title).toBe('tickets.example needs you to step in');
+    expect(card!.question).toContain('I paused on tickets.example because an action triggered a protected request.');
+    await settleActiveTakeover(blockedStop.id, 'cancelled', { runtime: queue.runtime });
+  });
+
   it('serializes cancelBrowserJob takeover teardown before closeJob and lease release, retains locks on stuck unscanned tabs, and retries pending leases/notices safely', async () => {
     const db = getDb();
     const otherSession = (await resolveSystemSession('browser-t', 'system:a2a:main-t:other-cancel')).session;

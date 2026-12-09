@@ -25,8 +25,22 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   const overlayAction = document.getElementById('takeover-overlay-action');
   const backBtn = document.getElementById('takeover-back');
   const reloadBtn = document.getElementById('takeover-reload');
+  const guardToggleBtn = document.getElementById('takeover-guard-toggle');
+  const guardLabelEl = document.getElementById('takeover-guard-label');
+  const guardBanner = document.getElementById('takeover-guard-banner');
+  const lockGuardBtn = document.getElementById('takeover-lock-guard');
+  const blockedBanner = document.getElementById('takeover-blocked-banner');
+  const blockedMessageEl = document.getElementById('takeover-blocked-message');
+  const blockedTargetEl = document.getElementById('takeover-blocked-target');
+  const allowBlockedBtn = document.getElementById('takeover-allow-blocked');
+  const unlockFromBlockedBtn = document.getElementById('takeover-unlock-from-blocked');
+  const dismissBlockedBtn = document.getElementById('takeover-dismiss-blocked');
+  const guardConfirm = document.getElementById('takeover-guard-confirm');
+  const guardConfirmCancel = document.getElementById('takeover-guard-confirm-cancel');
+  const guardConfirmAccept = document.getElementById('takeover-guard-confirm-accept');
   const mobileBackBtn = document.querySelector('[data-mobile-back]');
   const mobileReloadBtn = document.querySelector('[data-mobile-reload]');
+  const mobileGuardBtn = document.querySelector('[data-mobile-guard]');
   const mobileFullscreenBtn = document.querySelector('[data-mobile-fullscreen]');
   const panToggle = document.getElementById('takeover-pan-toggle');
   const zoomPill = document.getElementById('takeover-zoom-pill');
@@ -80,6 +94,8 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let panX = 0;
   let panY = 0;
   let canGoBack = false;
+  let guardMode = 'guarded';
+  let activeBlockedId = '';
   let lastSiteChanged = false;
   let decodeGeneration = 0;
   let decoding = false;
@@ -421,6 +437,11 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     if (mobileBackBtn) mobileBackBtn.disabled = uiDisabled || !canGoBack;
     if (reloadBtn) reloadBtn.disabled = uiDisabled;
     if (mobileReloadBtn) mobileReloadBtn.disabled = uiDisabled;
+    if (guardToggleBtn) guardToggleBtn.disabled = uiDisabled;
+    if (mobileGuardBtn) mobileGuardBtn.disabled = uiDisabled;
+    if (lockGuardBtn) lockGuardBtn.disabled = uiDisabled;
+    if (allowBlockedBtn) allowBlockedBtn.disabled = uiDisabled;
+    if (unlockFromBlockedBtn) unlockFromBlockedBtn.disabled = uiDisabled;
     if (textInput) textInput.disabled = uiDisabled;
     if (textSend) textSend.disabled = uiDisabled;
     for (const btn of specialButtons) btn.disabled = uiDisabled;
@@ -459,9 +480,11 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     kit.announce(title + ' ' + body);
   }
 
-  function showToast(text) {
+  function showToast(text, code) {
     if (!toastEl) return;
     clearTimeout(toastTimer);
+    const infoCodes = new Set(['endpoint_allowed', 'full_control_enabled', 'guard_reenabled']);
+    toastEl.dataset.tone = code && infoCodes.has(code) ? 'info' : 'danger';
     toastEl.textContent = text;
     toastEl.hidden = false;
     kit.announce(text);
@@ -469,6 +492,76 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       toastEl.hidden = true;
       toastEl.textContent = '';
     }, 5000);
+  }
+
+  function hideGuardConfirm() {
+    if (guardConfirm) guardConfirm.hidden = true;
+  }
+
+  function showGuardConfirm() {
+    if (!guardConfirm || isInputLocked() || !wsConnected) return;
+    guardConfirm.hidden = false;
+    guardConfirmCancel?.focus();
+    kit.announce('Confirm switching to full control.');
+  }
+
+  function hideBlockedBanner() {
+    activeBlockedId = '';
+    if (blockedBanner) blockedBanner.hidden = true;
+    if (blockedMessageEl) blockedMessageEl.textContent = '';
+    if (blockedTargetEl) {
+      blockedTargetEl.textContent = '';
+      blockedTargetEl.hidden = true;
+    }
+    if (allowBlockedBtn) allowBlockedBtn.hidden = true;
+    scheduleRenderFrame();
+  }
+
+  function showBlockedBanner(msg) {
+    if (!blockedBanner || !blockedMessageEl) return;
+    activeBlockedId = typeof msg.id === 'string' ? msg.id : '';
+    const message = typeof msg.message === 'string' ? msg.message : 'A protected request was blocked.';
+    blockedMessageEl.textContent = message;
+    const method = typeof msg.method === 'string' ? msg.method : '';
+    const host = typeof msg.host === 'string' ? msg.host : '';
+    const targetPath = typeof msg.path === 'string' ? msg.path : '';
+    const targetText = host ? (method ? method + ' ' + host + targetPath : host + targetPath) : '';
+    if (blockedTargetEl) {
+      blockedTargetEl.textContent = targetText;
+      blockedTargetEl.hidden = !targetText;
+    }
+    if (allowBlockedBtn) {
+      allowBlockedBtn.hidden = !(msg.allowEligible === true && activeBlockedId);
+    }
+    blockedBanner.hidden = false;
+    kit.announce(targetText ? message + ' ' + targetText : message);
+    scheduleRenderFrame();
+  }
+
+  function applyGuardMode(nextMode, allowedCount) {
+    const normalized = nextMode === 'full_control' ? 'full_control' : 'guarded';
+    guardMode = normalized;
+    if (frame) frame.dataset.guardMode = normalized;
+    const isFull = normalized === 'full_control';
+    if (guardToggleBtn) {
+      guardToggleBtn.setAttribute('aria-pressed', isFull ? 'true' : 'false');
+    }
+    if (guardLabelEl) {
+      guardLabelEl.textContent = isFull
+        ? 'Full control'
+        : allowedCount > 0
+          ? 'Guarded (' + allowedCount + ')'
+          : 'Guarded';
+    }
+    if (mobileGuardBtn) {
+      mobileGuardBtn.textContent = isFull ? 'Re-enable protection' : 'Full control…';
+    }
+    if (guardBanner) guardBanner.hidden = !isFull;
+    if (isFull) {
+      hideGuardConfirm();
+      hideBlockedBanner();
+    }
+    scheduleRenderFrame();
   }
 
   function setZoom(nextMode, nextCustomScale) {
@@ -625,6 +718,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     }
     lastSiteChanged = siteChanged;
     canGoBack = msg.canGoBack === true;
+    applyGuardMode(
+      msg.guardMode,
+      typeof msg.allowedEndpointCount === 'number' && msg.allowedEndpointCount > 0 ? Math.round(msg.allowedEndpointCount) : 0,
+    );
     setConnectionState('live', '');
     hideOverlay();
     setInteractiveDisabled(false, false);
@@ -747,11 +844,21 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       if (!msg || typeof msg.type !== 'string') return;
       if (msg.type === 'state') {
         applyStateMessage(msg);
+      } else if (msg.type === 'blocked') {
+        showBlockedBanner(msg);
+      } else if (msg.type === 'blocked_cleared') {
+        if (!msg.id || msg.id === activeBlockedId) hideBlockedBanner();
       } else if (msg.type === 'toast' && typeof msg.message === 'string') {
-        showToast(msg.message);
+        showToast(msg.message, typeof msg.code === 'string' ? msg.code : '');
       } else if (msg.type === 'replaced') {
+        hideGuardConfirm();
+        hideBlockedBanner();
+        applyGuardMode('guarded', 0);
         showReplacedOverlay();
       } else if (msg.type === 'ended') {
+        hideGuardConfirm();
+        hideBlockedBanner();
+        applyGuardMode('guarded', 0);
         showEndedOverlay('This security check has finished.');
       }
     });
@@ -774,6 +881,9 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       panningPointerId = undefined;
       twoFingerActive = false;
       pinchDidZoom = false;
+      hideGuardConfirm();
+      hideBlockedBanner();
+      applyGuardMode('guarded', 0);
 
       if (terminalReason === 'replaced' || event.code === 4009) {
         showReplacedOverlay();
@@ -994,11 +1104,39 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   function sendReload() {
     if (!isInputLocked() && wsConnected) sendWs({ type: 'reload' });
   }
+  function toggleGuardControl() {
+    if (isInputLocked() || !wsConnected) return;
+    if (guardMode === 'full_control') {
+      sendWs({ type: 'set_guard_mode', mode: 'guarded' });
+    } else {
+      showGuardConfirm();
+    }
+  }
 
   backBtn?.addEventListener('click', sendBack);
   mobileBackBtn?.addEventListener('click', sendBack);
   reloadBtn?.addEventListener('click', sendReload);
   mobileReloadBtn?.addEventListener('click', sendReload);
+  guardToggleBtn?.addEventListener('click', toggleGuardControl);
+  mobileGuardBtn?.addEventListener('click', toggleGuardControl);
+  lockGuardBtn?.addEventListener('click', () => {
+    if (!isInputLocked() && wsConnected) sendWs({ type: 'set_guard_mode', mode: 'guarded' });
+  });
+  allowBlockedBtn?.addEventListener('click', () => {
+    if (isInputLocked() || !wsConnected || !activeBlockedId) return;
+    sendWs({ type: 'allow_blocked', id: activeBlockedId });
+  });
+  unlockFromBlockedBtn?.addEventListener('click', showGuardConfirm);
+  dismissBlockedBtn?.addEventListener('click', () => {
+    const id = activeBlockedId;
+    hideBlockedBanner();
+    if (id && wsConnected) sendWs({ type: 'dismiss_blocked', id });
+  });
+  guardConfirmCancel?.addEventListener('click', hideGuardConfirm);
+  guardConfirmAccept?.addEventListener('click', () => {
+    hideGuardConfirm();
+    if (!isInputLocked() && wsConnected) sendWs({ type: 'set_guard_mode', mode: 'full_control' });
+  });
   mobileFullscreenBtn?.addEventListener('click', toggleFullscreen);
 
   for (const btn of fullscreenToggles) {
@@ -1070,16 +1208,16 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   }
 
   function onDocumentKeydown(event) {
-    if (
-      event.key === 'Escape' &&
-      !event.isComposing &&
-      event.keyCode !== 229 &&
-      document.activeElement !== canvas &&
-      viewportFullscreen &&
-      document.fullscreenElement !== frame
-    ) {
-      event.preventDefault();
-      exitFullscreenIfActive();
+    if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+      if (guardConfirm && !guardConfirm.hidden) {
+        event.preventDefault();
+        hideGuardConfirm();
+        return;
+      }
+      if (document.activeElement !== canvas && viewportFullscreen && document.fullscreenElement !== frame) {
+        event.preventDefault();
+        exitFullscreenIfActive();
+      }
     }
   }
 
