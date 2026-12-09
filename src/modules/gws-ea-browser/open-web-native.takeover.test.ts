@@ -760,7 +760,7 @@ describe.skipIf(!chromePath)(
       expect((await getChallengeStop(getDb(), stop2))?.status).toBe('withdrawn');
       expect(windows.existingPageForJob(job.id)).toBeUndefined();
       expect(
-        sentMessages.some((m) => m.content.includes('"operation":"edit"') && m.content.includes('Withdrawn')),
+        sentMessages.some((m) => m.content.includes('"operation":"edit"') && m.content.includes('Task cancelled')),
       ).toBe(true);
     });
   },

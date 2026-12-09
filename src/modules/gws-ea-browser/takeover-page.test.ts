@@ -200,29 +200,39 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it('lists all active concurrent handoffs on /browser, renders empty state when none active, and supports mount summary()', async () => {
-    expect(await browserTakeoverWebMount.summary!()).toEqual({ line: 'No checks waiting' });
+  it('lists all active concurrent handoffs on /browser, renders empty state when none active, and exposes summary() and Home attention()', async () => {
+    expect(await browserTakeoverWebMount.summary!()).toEqual({ line: 'Nothing waiting' });
+    expect(await browserTakeoverWebMount.attention!()).toEqual([]);
 
     const empty = await httpCall(port, { path: '/browser', headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
     expect(empty.status).toBe(200);
     expect(empty.headers['content-security-policy']).not.toContain('wss://');
-    expect(empty.body).toContain('No security checks waiting');
+    expect(empty.body).toContain('No checks right now');
 
     const first = await createActiveTakeover(getDb(), 'job-a', 'tickets.example', 'https://tickets.example/check');
     const second = await createActiveTakeover(getDb(), 'job-b', 'airline.example', 'https://airline.example/verify');
     liveIds.add(first.takeover_id!);
     liveIds.add(second.takeover_id!);
 
-    expect(await browserTakeoverWebMount.summary!()).toEqual({ line: '2 security checks waiting' });
+    expect(await browserTakeoverWebMount.summary!()).toEqual({ line: '2 checks waiting' });
+    const attention = await browserTakeoverWebMount.attention!();
+    expect(attention).toHaveLength(2);
+    expect(attention[0]).toMatchObject({
+      title: 'tickets.example',
+      href: `/browser/${first.takeover_id}`,
+      action: 'Open',
+      urgent: true,
+    });
 
     const listed = await httpCall(port, { path: '/browser', headers: { 'cf-access-jwt-assertion': PRINCIPAL } });
     expect(listed.status).toBe(200);
     expect(listed.body).toContain('tickets.example');
     expect(listed.body).toContain('airline.example');
-    expect(listed.body).toContain('min left');
+    expect(listed.body).toContain('m left');
     expect(listed.body).toContain(`/browser/${first.takeover_id}`);
     expect(listed.body).toContain(`/browser/${second.takeover_id}`);
     expect(listed.body).toContain(`/browser/${first.takeover_id}/cancel`);
+    expect(listed.body).toContain('data-confirm-action="Cancel check"');
 
     const head = await httpCall(port, {
       method: 'HEAD',
@@ -258,7 +268,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     expect(live.body).toContain('data-connection="connecting"');
     expect(live.body).toContain('data-view="takeover"');
     expect(live.body).toContain('id="takeover-countdown"');
-    expect(live.body).toContain('min left');
+    expect(live.body).toContain('m left');
     expect(live.body).toContain('xn--80ak6aa92e.example');
 
     // Nonexistent valid-format ID -> principal 404 shell without WS script.
@@ -372,7 +382,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     expect(handed.status).toBe(200);
     expect(handed.headers[PAGE_LOCATION_HEADER]).toBe(`/browser/${first.takeover_id}`);
     expect(handed.headers[PAGE_SAVED_HEADER]).toBe('true');
-    expect(handed.body).toContain('Tab handed back');
+    expect(handed.body).toContain('Back with Juno');
     expect(handed.body).not.toContain('<canvas');
     expect(handed.body).not.toContain('new WebSocket');
     expect((await getChallengeStop(getDb(), first.id))?.status).toBe('handed_back');
@@ -391,7 +401,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     expect(cancelledFromList.status).toBe(200);
     expect(cancelledFromList.headers[PAGE_LOCATION_HEADER]).toBe('/browser');
     expect(cancelledFromList.headers[PAGE_SAVED_HEADER]).toBe('true');
-    expect(cancelledFromList.body).toContain('No security checks waiting');
+    expect(cancelledFromList.body).toContain('No checks right now');
     expect((await getChallengeStop(getDb(), second.id))?.status).toBe('cancelled');
 
     // Invalid POST body -> uniform empty 404 (kit InvalidSubmission); unknown ID -> 404; detail-view cancel -> terminal page;
@@ -422,7 +432,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     });
     expect(unknownPost.status).toBe(404);
 
-    // third is NOT in liveIds -> /status returns ended/disconnected, /browser shows View status, GET detail renders Browser session closed.
+    // third is NOT in liveIds -> /status returns ended/disconnected, /browser shows Status link, GET detail renders Tab closed.
     const staleStatus = await httpCall(port, {
       path: `/browser/${third.takeover_id}/status`,
       headers: { 'cf-access-jwt-assertion': PRINCIPAL, 'sec-fetch-site': 'same-origin' },
@@ -434,14 +444,14 @@ describe('takeover /browser HTTP pages and mount contract', () => {
       path: '/browser',
       headers: { 'cf-access-jwt-assertion': PRINCIPAL },
     });
-    expect(staleList.body).toContain('View status');
+    expect(staleList.body).toContain('Status');
 
     const staleDetail = await httpCall(port, {
       path: `/browser/${third.takeover_id}`,
       headers: { 'cf-access-jwt-assertion': PRINCIPAL },
     });
     expect(staleDetail.status).toBe(200);
-    expect(staleDetail.body).toContain('Browser session closed');
+    expect(staleDetail.body).toContain('Tab closed');
 
     // Detail-view POST /cancel returns ended detail HTML with location /browser/<id>.
     const detailCancel = await httpCall(port, {
@@ -456,7 +466,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     });
     expect(detailCancel.status).toBe(200);
     expect(detailCancel.headers[PAGE_LOCATION_HEADER]).toBe(`/browser/${third.takeover_id}`);
-    expect(detailCancel.body).toContain('Handoff cancelled');
+    expect(detailCancel.body).toContain('Check cancelled');
   });
 });
 
@@ -587,10 +597,35 @@ describe.skipIf(!chromePath)(
         await expect
           .poll(() => desktop.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
-        // Live countdown badge updates with minutes and seconds left.
+        // Live countdown badge updates with compact tabular minutes:seconds left.
         await expect
           .poll(() => desktop.locator('#takeover-countdown').textContent(), { timeout: 3_000 })
-          .toMatch(/\d+m \d{2}s left|\d+s left/u);
+          .toMatch(/\d+:\d{2} left|\d+s left/u);
+
+        // On-demand keyboard drawer starts hidden on desktop, opens via Keys button, and closes on Escape.
+        expect(await desktop.locator('#takeover-input-dock').isVisible()).toBe(false);
+        await desktop.locator('#takeover-keys-toggle').click();
+        expect(await desktop.locator('#takeover-input-dock').isVisible()).toBe(true);
+        await desktop.keyboard.press('Escape');
+        expect(await desktop.locator('#takeover-input-dock').isVisible()).toBe(false);
+
+        // Fullscreen toggle activates and exits cleanly without losing Hand back.
+        await desktop.locator('#takeover-fullscreen').click();
+        await expect
+          .poll(() => desktop.locator('#takeover-frame').getAttribute('data-fullscreen'), { timeout: 3_000 })
+          .toBe('true');
+        expect(await desktop.locator('#takeover-hand-back').isVisible()).toBe(true);
+        await desktop.locator('#takeover-fullscreen').click();
+        await expect
+          .poll(() => desktop.locator('#takeover-frame').getAttribute('data-fullscreen'), { timeout: 3_000 })
+          .toBe('false');
+
+        // Cancel button opens kit confirmation dialog; dismissing keeps the live session active!
+        await desktop.locator('#takeover-cancel').click();
+        await expect.poll(() => desktop.locator('#confirm-dialog').isVisible(), { timeout: 3_000 }).toBe(true);
+        await desktop.locator('#confirm-cancel').click();
+        await expect.poll(() => desktop.locator('#confirm-dialog').isVisible(), { timeout: 3_000 }).toBe(false);
+        expect(await desktop.locator('#takeover-hand-back').isDisabled()).toBe(false);
 
         // Canvas aspect ratio matches Chrome frame (1280 / 800 = 1.6).
         const desktopBox = await desktop.locator('#takeover-canvas').boundingBox();
@@ -635,6 +670,12 @@ describe.skipIf(!chromePath)(
         expect(Math.abs(Number(zoomedDown.x) - (panX + viewW / 2))).toBeLessThanOrEqual(4);
         expect(Math.abs(Number(zoomedDown.y) - (panY + viewH / 2))).toBeLessThanOrEqual(4);
 
+        // Zoom reset pill appears while zoomed and resets back to Fit.
+        expect(await desktop.locator('#takeover-zoom-pill').isVisible()).toBe(true);
+        await desktop.locator('#takeover-zoom-pill').click();
+        expect(await desktop.locator('#takeover-zoom-pill').isVisible()).toBe(false);
+        expect(await desktop.locator('#takeover-stage').getAttribute('data-zoom')).toBe('fit');
+
         // Shift+Escape moves focus from canvas to Hand back.
         await desktop.locator('#takeover-canvas').focus();
         await desktop.keyboard.press('Shift+Escape');
@@ -662,20 +703,20 @@ describe.skipIf(!chromePath)(
         expect(await desktop.locator('#takeover-path').textContent()).toContain('<img src=x onerror=alert(1)>');
         expect(await desktop.locator('#takeover-path img').count()).toBe(0);
 
-        // 4009 overlay disables Hand back and shows Take over here; clicking Take over here reconnects!
+        // 4009 overlay disables Hand back and shows Use this window; clicking it reconnects!
         latestWs.close(4009, 'Replaced');
         await expect.poll(() => desktop.locator('#takeover-overlay').isVisible(), { timeout: 3_000 }).toBe(true);
-        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Take over here');
+        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Use this window');
         expect(await desktop.locator('#takeover-hand-back').isDisabled()).toBe(true);
         await desktop.locator('#takeover-overlay-action').click();
         await expect
           .poll(() => desktop.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
 
-        // 4401 shows Reload to sign in while noting handoff is still waiting.
+        // 4401 shows Sign in while noting site is still waiting.
         serverSockets.at(-1)!.close(4401, 'Session expired');
         await expect.poll(() => desktop.locator('#takeover-overlay').isVisible(), { timeout: 3_000 }).toBe(true);
-        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Reload to sign in');
+        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Sign in');
         expect(await desktop.locator('#takeover-overlay-message').textContent()).toContain('still waiting');
 
         // Reload page to test 1006 -> reconnecting (keeping Hand back & Cancel enabled) + opaqueredirect probe.
@@ -686,7 +727,7 @@ describe.skipIf(!chromePath)(
         statusOverride = 'redirect';
         serverSockets.at(-1)!.terminate();
         await expect.poll(() => desktop.locator('#takeover-overlay').isVisible(), { timeout: 3_000 }).toBe(true);
-        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Reload to sign in');
+        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Sign in');
 
         // Test 1006 with active status stays in reconnecting (Back/Reload disabled, Hand back/Cancel enabled), then reconnects!
         statusOverride = 'default';
@@ -713,7 +754,7 @@ describe.skipIf(!chromePath)(
         replacedWs.send(JSON.stringify({ type: 'replaced' }));
         replacedWs.terminate();
         await expect.poll(() => desktop.locator('#takeover-overlay').isVisible(), { timeout: 3_000 }).toBe(true);
-        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Take over here');
+        expect(await desktop.locator('#takeover-overlay-action').textContent()).toBe('Use this window');
         await new Promise((resolve) => setTimeout(resolve, 650));
         expect(serverSockets.length).toBe(socketsBeforeReplaced);
 
@@ -753,13 +794,17 @@ describe.skipIf(!chromePath)(
           .poll(() => mobile.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
           .toBe('live');
 
-        // .shell-nav is hidden on mobile takeover view, and Hand back stays a visible labeled button (not FAB).
+        // .shell-nav is hidden on mobile takeover view, and Hand back sits pinned in the bottom thumb dock.
         expect(await mobile.locator('.shell-nav').isVisible()).toBe(false);
         expect(await mobile.locator('#takeover-hand-back').isVisible()).toBe(true);
         const hbBox = await mobile.locator('#takeover-hand-back').boundingBox();
-        expect(hbBox && hbBox.width).toBeGreaterThan(70);
+        expect(hbBox && hbBox.width).toBeGreaterThan(150);
+        expect(hbBox && hbBox.y).toBeGreaterThan(700);
 
-        // Mobile text bar submits via Send button and clears the input.
+        // Mobile keyboard drawer starts collapsed; opening via bottom dock button sends text and clears input.
+        expect(await mobile.locator('#takeover-input-dock').isVisible()).toBe(false);
+        await mobile.locator('.takeover-mobile-dock-tools [data-keys-toggle]').click();
+        expect(await mobile.locator('#takeover-input-dock').isVisible()).toBe(true);
         receivedWsMessages.length = 0;
         await mobile.locator('#takeover-text-input').fill('verify code');
         await mobile.locator('#takeover-text-send').click();
@@ -767,11 +812,42 @@ describe.skipIf(!chromePath)(
           .poll(() => receivedWsMessages.some((m) => m.type === 'text' && m.text === 'verify code'), { timeout: 3_000 })
           .toBe(true);
         expect(await mobile.locator('#takeover-text-input').inputValue()).toBe('');
+        await mobile.locator('#takeover-keys-close').click();
+        expect(await mobile.locator('#takeover-input-dock').isVisible()).toBe(false);
 
-        // 100% zoom mode on 390px phone magnifies the 1280px desktop frame so viewW < 400.
-        await mobile.locator('[data-zoom="1"]').click();
+        // Mobile viewport-fullscreen expands cleanly and restores cleanly.
+        await mobile.locator('.takeover-mobile-dock-tools [data-fullscreen-toggle]').click();
+        expect(await mobile.locator('#takeover-frame').getAttribute('data-fullscreen')).toBe('true');
+        await mobile.locator('.takeover-mobile-dock-tools [data-fullscreen-toggle]').click();
+        expect(await mobile.locator('#takeover-frame').getAttribute('data-fullscreen')).toBe('false');
+
+        // Two-finger pinch-to-zoom on mobile magnifies the 1280px desktop frame, expands portrait canvas, and shows Reset pill.
+        const canvasBox = await mobile.locator('#takeover-canvas').boundingBox();
+        if (!canvasBox) throw new Error('Missing mobile canvas box');
+        const cx = canvasBox.x + canvasBox.width / 2;
+        const cy = canvasBox.y + canvasBox.height / 2;
+        await mobile.evaluate(
+          `(() => {
+            const el = document.getElementById('takeover-canvas');
+            if (!el) return;
+            const fire = (type, id, x, y) =>
+              el.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true }));
+            fire('pointerdown', 10, ${cx - 30}, ${cy});
+            fire('pointerdown', 11, ${cx + 30}, ${cy});
+            fire('pointermove', 10, ${cx - 90}, ${cy});
+            fire('pointermove', 11, ${cx + 90}, ${cy});
+            fire('pointerup', 10, ${cx - 90}, ${cy});
+            fire('pointerup', 11, ${cx + 90}, ${cy});
+          })()`,
+        );
+        await expect
+          .poll(() => mobile.locator('#takeover-stage').getAttribute('data-zoomed'), { timeout: 3_000 })
+          .toBe('true');
         const mobileViewW = Number(await mobile.locator('#takeover-canvas').getAttribute('data-view-w'));
-        expect(mobileViewW).toBeLessThan(400);
+        expect(mobileViewW).toBeLessThan(700);
+        expect(await mobile.locator('#takeover-zoom-pill').isVisible()).toBe(true);
+        await mobile.locator('#takeover-zoom-pill').click();
+        expect(await mobile.locator('#takeover-stage').getAttribute('data-zoomed')).toBe('false');
 
         // Clicking Hand back posts via kit data-send, swaps main to terminal state, and closes WS cleanly.
         const mobileWs = serverSockets.at(-1)!;
@@ -779,7 +855,7 @@ describe.skipIf(!chromePath)(
         await mobile.locator('#takeover-hand-back').click();
         await expect
           .poll(() => mobile.locator('#outcome').textContent(), { timeout: 5_000 })
-          .toContain('Tab handed back');
+          .toContain('Juno picked up where you left off on shop.example.');
         await expect.poll(() => mobile.locator('#takeover-canvas').count(), { timeout: 3_000 }).toBe(0);
         await wsClosed;
 

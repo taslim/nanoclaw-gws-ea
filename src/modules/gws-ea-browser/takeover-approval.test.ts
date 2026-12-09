@@ -420,7 +420,7 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
     );
     expect(
       (mainNotes ?? []).some(
-        (m) => m.content.includes('Security check on tickets.example') && !m.content.includes(stored!.takeover_id!),
+        (m) => m.content.includes('tickets.example needs a quick check') && !m.content.includes(stored!.takeover_id!),
       ),
     ).toBe(true);
 
@@ -615,7 +615,7 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
     expect(cancelled.status).toBe('in_progress');
     expect((await getChallengeStop(getDb(), stop.id))?.status).toBe('withdrawn');
     expect(
-      sent.some((entry) => entry.content.includes('"operation":"edit"') && entry.content.includes('Withdrawn')),
+      sent.some((entry) => entry.content.includes('"operation":"edit"') && entry.content.includes('Task cancelled')),
     ).toBe(true);
   });
 

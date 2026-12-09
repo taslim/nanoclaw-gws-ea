@@ -57,14 +57,14 @@ function formatPrincipalInstantWith(clock: PrincipalClock, isoInstant: string | 
   return formatLocalTime(isoInstant, clock(isoInstant));
 }
 
-function formatRemainingTime(isoInstant: string | null, nowMs: number): string {
+export function formatRemainingTime(isoInstant: string | null, nowMs: number): string {
   if (!isoInstant) return '';
   const targetMs = Date.parse(isoInstant);
   if (!Number.isFinite(targetMs)) return '';
   const remainingMs = targetMs - nowMs;
   if (remainingMs <= 0) return 'Expiring now';
-  if (remainingMs < 60_000) return '< 1 min left';
-  return `${Math.ceil(remainingMs / 60_000)} min left`;
+  if (remainingMs < 60_000) return '< 1m left';
+  return `${Math.ceil(remainingMs / 60_000)}m left`;
 }
 
 async function formatPrincipalInstant(isoInstant: string | null): Promise<string> {
@@ -110,13 +110,19 @@ async function loadActiveRows(hasLiveSession: (id: string) => boolean): Promise<
   }));
 }
 
-function outcomeMessageForSettlement(settled: SettleTakeoverResult, current: ChallengeStop): string {
+function outcomeMessageForSettlement(
+  settled: SettleTakeoverResult,
+  current: ChallengeStop,
+  assistantFirstName: string,
+): string {
   const status = settled.transitioned ? settled.outcome : current.status;
+  const site = stripUnsafeChars(current.site).replace(/^www\./u, '');
+  const subject = assistantFirstName === 'Your assistant' ? 'Your assistant' : assistantFirstName;
   switch (status) {
     case 'handed_back':
-      return 'Tab handed back. Your assistant is continuing the errand.';
+      return `${subject} picked up where you left off on ${site}.`;
     case 'cancelled':
-      return 'Handoff cancelled. Your assistant has been notified.';
+      return `${subject} stopped waiting on ${site}.`;
     default:
       return takeoverCardResolution(status);
   }
@@ -175,7 +181,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         const targetStatus: ActiveTakeoverTerminalStatus = action === 'hand-back' ? 'handed_back' : 'cancelled';
         const settled = await settle(stop.id, targetStatus);
         const fresh = (await getChallengeStopByTakeoverId(getDb(), takeoverId)) ?? stop;
-        const outcome = outcomeMessageForSettlement(settled, fresh);
+        const outcome = outcomeMessageForSettlement(settled, fresh, shell.assistantFirstName);
         const nonce = pageNonce();
 
         if (action === 'cancel' && data.from === 'list') {

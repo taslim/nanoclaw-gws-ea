@@ -7,8 +7,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   const root = document.getElementById('takeover-root');
   if (!root) return;
 
+  const frame = document.getElementById('takeover-frame');
   const stage = document.getElementById('takeover-stage');
   const canvas = document.getElementById('takeover-canvas');
+  const omnibox = document.getElementById('takeover-omnibox');
   const hostEl = document.getElementById('takeover-host');
   const pathEl = document.getElementById('takeover-path');
   const siteBanner = document.getElementById('takeover-site-banner');
@@ -23,13 +25,21 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   const overlayAction = document.getElementById('takeover-overlay-action');
   const backBtn = document.getElementById('takeover-back');
   const reloadBtn = document.getElementById('takeover-reload');
+  const mobileBackBtn = document.querySelector('[data-mobile-back]');
+  const mobileReloadBtn = document.querySelector('[data-mobile-reload]');
+  const mobileFullscreenBtn = document.querySelector('[data-mobile-fullscreen]');
   const panToggle = document.getElementById('takeover-pan-toggle');
+  const zoomPill = document.getElementById('takeover-zoom-pill');
   const handBackBtn = document.getElementById('takeover-hand-back');
-  const cancelBtn = document.getElementById('takeover-cancel');
+  const cancelButtons = [...document.querySelectorAll('[data-takeover-cancel]')];
+  const keysToggles = [...document.querySelectorAll('[data-keys-toggle]')];
+  const fullscreenToggles = [...document.querySelectorAll('[data-fullscreen-toggle]')];
+  const inputDock = document.getElementById('takeover-input-dock');
+  const keysCloseBtn = document.getElementById('takeover-keys-close');
   const textForm = document.getElementById('takeover-text-form');
   const textInput = document.getElementById('takeover-text-input');
   const textSend = document.getElementById('takeover-text-send');
-  const countdownEl = document.getElementById('takeover-countdown');
+  const countdownEls = [...document.querySelectorAll('[data-countdown]')];
   const specialButtons = [...document.querySelectorAll('[data-special-key]')];
   const zoomButtons = [...document.querySelectorAll('[data-zoom]')];
 
@@ -41,14 +51,18 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   const statusPath = root.dataset.statusPath || '';
   if (!wsPath || !statusPath) return;
 
-  const MIN_CONTINUOUS_INTERVAL_MS = 16;
+  const displaySiteName = root.dataset.initialDisplaySite || root.dataset.initialSite || 'this site';
   const expiresLabel = root.dataset.expiresLabel || '';
+  const MIN_CONTINUOUS_INTERVAL_MS = 16;
+  const TAP_RING_MS = 220;
+  const phoneMedia = matchMedia('(max-width: 719px)');
+  const calmMedia = matchMedia('(prefers-reduced-motion: reduce)');
   let expiresAtMs = Date.parse(root.dataset.expiresAt || '');
   let countdownTimer;
 
   const frameBuffer = document.createElement('canvas');
   frameBuffer.width = 1280;
-  frameBuffer.height = 720;
+  frameBuffer.height = 800;
   const frameBufferCtx = frameBuffer.getContext('2d', { alpha: false });
 
   let disposed = false;
@@ -59,8 +73,9 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let terminalReason = 'none';
   let hasFrame = false;
   let frameW = 1280;
-  let frameH = 720;
+  let frameH = 800;
   let zoomMode = 'fit';
+  let customScale = 1;
   let panMode = false;
   let panX = 0;
   let panY = 0;
@@ -74,6 +89,8 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let toastTimer;
   let connectionState = 'connecting';
   let overlayActionKind = 'none';
+  let viewportFullscreen = false;
+  let tapEffect;
 
   const activePointers = new Map();
   let primaryPointerId;
@@ -83,7 +100,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let lastPanClientY = 0;
   let pinchMidX = 0;
   let pinchMidY = 0;
+  let pinchStartDist = 0;
+  let lastPinchDist = 0;
   let twoFingerActive = false;
+  let pinchDidZoom = false;
   let pendingMove;
   let moveRafId;
   let moveTimer;
@@ -94,11 +114,18 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   let lastWheelSentAt = 0;
   let renderRafId;
 
+  function isZoomed() {
+    return zoomMode === '1' || zoomMode === '2' || (zoomMode === 'custom' && customScale > 1.02);
+  }
+
   function updateCountdown() {
-    if (!countdownEl || !Number.isFinite(expiresAtMs)) return;
+    if (!countdownEls.length || !Number.isFinite(expiresAtMs)) return;
     const remainingSec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
     if (remainingSec <= 0) {
-      countdownEl.textContent = 'Expired';
+      for (const el of countdownEls) {
+        el.textContent = 'Time’s up';
+        el.setAttribute('aria-label', 'Time is up');
+      }
       if (countdownTimer !== undefined) {
         clearInterval(countdownTimer);
         countdownTimer = undefined;
@@ -107,12 +134,19 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     }
     const mins = Math.floor(remainingSec / 60);
     const secs = remainingSec % 60;
-    const left = mins > 0 ? mins + 'm ' + String(secs).padStart(2, '0') + 's left' : secs + 's left';
-    countdownEl.textContent = expiresLabel ? left + ' · until ' + expiresLabel : left;
+    const shortText = mins > 0 ? mins + ':' + String(secs).padStart(2, '0') + ' left' : secs + 's left';
+    const mobileText = mins > 0 ? mins + ':' + String(secs).padStart(2, '0') : secs + 's';
+    const spoken =
+      (mins > 0 ? mins + 'm ' + secs + 's remaining' : secs + ' seconds remaining') +
+      (expiresLabel ? ', until ' + expiresLabel : '');
+    for (const el of countdownEls) {
+      el.textContent = el.id === 'takeover-countdown-mobile' ? mobileText : shortText;
+      el.setAttribute('aria-label', spoken);
+    }
   }
 
   function startCountdown() {
-    if (!countdownEl || !Number.isFinite(expiresAtMs)) return;
+    if (!countdownEls.length || !Number.isFinite(expiresAtMs)) return;
     updateCountdown();
     if (countdownTimer === undefined && Date.now() < expiresAtMs) {
       countdownTimer = setInterval(updateCountdown, 1000);
@@ -123,16 +157,69 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     return Math.max(min, Math.min(max, value));
   }
 
+  function updateZoomPill(viewW) {
+    if (!zoomPill) return;
+    if (!isZoomed()) {
+      zoomPill.hidden = true;
+      return;
+    }
+    const ratio = frameW / Math.max(1, viewW);
+    const label =
+      zoomMode === '1'
+        ? '100% · Reset'
+        : zoomMode === '2'
+          ? '200% · Reset'
+          : (Math.round(ratio * 10) / 10).toFixed(1) + '× · Reset';
+    zoomPill.textContent = label;
+    zoomPill.hidden = false;
+  }
+
   function viewMetrics() {
+    const portraitExpanded = phoneMedia.matches && isZoomed();
+    if (stage) stage.dataset.zoomed = portraitExpanded ? 'true' : 'false';
     const rect = canvas.getBoundingClientRect();
     const cssW = rect.width > 0 ? rect.width : frameW;
+    const cssH = rect.height > 0 ? rect.height : frameH;
+
     let viewW = frameW;
     if (zoomMode === '1') {
       viewW = Math.min(frameW, Math.max(120, cssW));
     } else if (zoomMode === '2') {
       viewW = Math.min(frameW, Math.max(120, cssW / 2));
+    } else if (zoomMode === 'custom') {
+      viewW = Math.min(frameW, Math.max(120, frameW / clamp(customScale, 1, 3.5)));
     }
-    const viewH = Math.min(frameH, viewW * (frameH / frameW));
+
+    let viewH;
+    let drawX = 0;
+    let drawY = 0;
+    let drawW = cssW;
+    let drawH = cssH;
+
+    if (portraitExpanded && cssW > 0 && cssH > 0) {
+      const idealViewH = viewW * (cssH / cssW);
+      if (idealViewH <= frameH) {
+        viewH = idealViewH;
+      } else {
+        viewH = frameH;
+        drawH = cssW * (frameH / viewW);
+        drawY = (cssH - drawH) / 2;
+      }
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetCanvasW = Math.max(1, Math.round(cssW * dpr));
+      const targetCanvasH = Math.max(1, Math.round(cssH * dpr));
+      if (canvas.width !== targetCanvasW || canvas.height !== targetCanvasH) {
+        canvas.width = targetCanvasW;
+        canvas.height = targetCanvasH;
+      }
+    } else {
+      viewH = Math.min(frameH, viewW * (frameH / frameW));
+      if (canvas.width !== frameW || canvas.height !== frameH) {
+        canvas.width = frameW;
+        canvas.height = frameH;
+      }
+    }
+
     const maxPanX = Math.max(0, frameW - viewW);
     const maxPanY = Math.max(0, frameH - viewH);
     panX = clamp(panX, 0, maxPanX);
@@ -141,17 +228,51 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     canvas.dataset.panY = String(Math.round(panY));
     canvas.dataset.viewW = String(Math.round(viewW));
     canvas.dataset.viewH = String(Math.round(viewH));
-    return { rect, viewW, viewH, maxPanX, maxPanY };
+    updateZoomPill(viewW);
+    return { rect, cssW, cssH, viewW, viewH, maxPanX, maxPanY, drawX, drawY, drawW, drawH };
   }
 
   function renderFrame() {
     if (!hasFrame || !frameBufferCtx) return;
-    const { viewW, viewH } = viewMetrics();
+    const { cssW, cssH, viewW, viewH, drawX, drawY, drawW, drawH } = viewMetrics();
+    const scaleX = cssW > 0 ? canvas.width / cssW : 1;
+    const scaleY = cssH > 0 ? canvas.height / cssH : 1;
+    const dx = Math.round(drawX * scaleX);
+    const dy = Math.round(drawY * scaleY);
+    const dw = Math.round(drawW * scaleX);
+    const dh = Math.round(drawH * scaleY);
+
+    if (dx > 0 || dy > 0 || dw < canvas.width || dh < canvas.height) {
+      ctx.fillStyle = '#0e0e10';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
     const sx = (panX / frameW) * frameBuffer.width;
     const sy = (panY / frameH) * frameBuffer.height;
     const sw = (viewW / frameW) * frameBuffer.width;
     const sh = (viewH / frameH) * frameBuffer.height;
-    ctx.drawImage(frameBuffer, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(frameBuffer, sx, sy, sw, sh, dx, dy, dw, dh);
+
+    if (tapEffect && !calmMedia.matches) {
+      const elapsed = performance.now() - tapEffect.startedAt;
+      if (elapsed >= TAP_RING_MS) {
+        tapEffect = undefined;
+      } else {
+        const progress = elapsed / TAP_RING_MS;
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const rx = dx + ((tapEffect.x - panX) / viewW) * dw;
+        const ry = dy + ((tapEffect.y - panY) / viewH) * dh;
+        const radius = (8 + 18 * eased) * scaleX;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(rx, ry, radius, 0, Math.PI * 2);
+        ctx.strokeStyle = 'rgba(96, 165, 250, ' + (0.85 * (1 - progress)).toFixed(3) + ')';
+        ctx.lineWidth = Math.max(2, 2.5 * scaleX);
+        ctx.stroke();
+        ctx.restore();
+        scheduleRenderFrame();
+      }
+    }
   }
 
   function scheduleRenderFrame() {
@@ -163,20 +284,20 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   }
 
   function panByCssDelta(dxCss, dyCss) {
-    const { rect, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    panX = clamp(panX - (dxCss / rect.width) * viewW, 0, maxPanX);
-    panY = clamp(panY - (dyCss / rect.height) * viewH, 0, maxPanY);
+    const { drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
+    if (drawW <= 0 || drawH <= 0) return;
+    panX = clamp(panX - (dxCss / drawW) * viewW, 0, maxPanX);
+    panY = clamp(panY - (dyCss / drawH) * viewH, 0, maxPanY);
     canvas.dataset.panX = String(Math.round(panX));
     canvas.dataset.panY = String(Math.round(panY));
     scheduleRenderFrame();
   }
 
   function mapClientToChrome(clientX, clientY) {
-    const { rect, viewW, viewH } = viewMetrics();
-    if (rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
-    const normX = clamp((clientX - rect.left) / rect.width, 0, 1);
-    const normY = clamp((clientY - rect.top) / rect.height, 0, 1);
+    const { rect, drawX, drawY, drawW, drawH, viewW, viewH } = viewMetrics();
+    if (drawW <= 0 || drawH <= 0) return { x: 0, y: 0 };
+    const normX = clamp((clientX - rect.left - drawX) / drawW, 0, 1);
+    const normY = clamp((clientY - rect.top - drawY) / drawH, 0, 1);
     return {
       x: clamp(Math.round(panX + normX * viewW), 0, frameW),
       y: clamp(Math.round(panY + normY * viewH), 0, frameH),
@@ -293,16 +414,21 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     const uiDisabled = disabled || httpLocked;
     controlsLocked = uiDisabled;
     if (backBtn) backBtn.disabled = uiDisabled || !canGoBack;
+    if (mobileBackBtn) mobileBackBtn.disabled = uiDisabled || !canGoBack;
     if (reloadBtn) reloadBtn.disabled = uiDisabled;
+    if (mobileReloadBtn) mobileReloadBtn.disabled = uiDisabled;
     if (textInput) textInput.disabled = uiDisabled;
     if (textSend) textSend.disabled = uiDisabled;
     for (const btn of specialButtons) btn.disabled = uiDisabled;
     if (handBackBtn) handBackBtn.disabled = lockHttpActions || httpLocked;
-    if (cancelBtn) cancelBtn.disabled = httpLocked || (lockHttpActions && connectionState === 'ended');
+    for (const btn of cancelButtons) {
+      btn.disabled = httpLocked || (lockHttpActions && connectionState === 'ended');
+    }
   }
 
   function setConnectionState(mode, bannerText = '') {
     connectionState = mode;
+    if (frame) frame.dataset.connection = mode;
     if (stage) stage.dataset.connection = mode;
     if (connectingLabel) connectingLabel.hidden = mode !== 'connecting';
     if (statusBanner && statusBannerText) {
@@ -341,13 +467,18 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     }, 5000);
   }
 
-  function setZoom(nextMode) {
+  function setZoom(nextMode, nextCustomScale) {
     zoomMode = nextMode;
+    if (nextMode === 'fit') {
+      customScale = 1;
+    } else if (nextMode === 'custom' && typeof nextCustomScale === 'number') {
+      customScale = clamp(nextCustomScale, 1, 3.5);
+    }
     if (stage) stage.dataset.zoom = nextMode;
     for (const btn of zoomButtons) {
       btn.setAttribute('aria-pressed', btn.dataset.zoom === nextMode ? 'true' : 'false');
     }
-    if (nextMode === 'fit') {
+    if (!isZoomed()) {
       panMode = false;
       panX = 0;
       panY = 0;
@@ -359,6 +490,77 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     } else if (panToggle) {
       panToggle.hidden = false;
       panToggle.setAttribute('aria-pressed', panMode ? 'true' : 'false');
+    }
+    viewMetrics();
+    renderFrame();
+  }
+
+  function setKeysDrawerOpen(open) {
+    if (!inputDock) return;
+    inputDock.hidden = !open;
+    for (const btn of keysToggles) {
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    if (open && textInput instanceof HTMLInputElement && !textInput.disabled) {
+      textInput.focus({ preventScroll: true });
+    }
+    scheduleRenderFrame();
+  }
+
+  function isFullscreenActive() {
+    if (!frame) return false;
+    return document.fullscreenElement === frame || viewportFullscreen;
+  }
+
+  function syncFullscreenUi() {
+    const active = isFullscreenActive();
+    if (frame) frame.dataset.fullscreen = active ? 'true' : 'false';
+    const label = active ? 'Exit full screen' : 'Full screen';
+    for (const btn of fullscreenToggles) {
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.setAttribute('aria-label', label);
+      btn.setAttribute('title', label);
+    }
+    if (mobileFullscreenBtn) mobileFullscreenBtn.textContent = label;
+    scheduleRenderFrame();
+  }
+
+  function exitFullscreenIfActive() {
+    if (!frame) return;
+    viewportFullscreen = false;
+    if (document.fullscreenElement === frame && typeof document.exitFullscreen === 'function') {
+      document.exitFullscreen().then(syncFullscreenUi, syncFullscreenUi);
+      return;
+    }
+    syncFullscreenUi();
+  }
+
+  function toggleFullscreen() {
+    if (!frame) return;
+    if (isFullscreenActive()) {
+      exitFullscreenIfActive();
+      return;
+    }
+    if (!phoneMedia.matches && document.fullscreenEnabled && typeof frame.requestFullscreen === 'function') {
+      frame
+        .requestFullscreen()
+        .then(syncFullscreenUi)
+        .catch(() => {
+          viewportFullscreen = true;
+          syncFullscreenUi();
+        });
+      return;
+    }
+    viewportFullscreen = true;
+    syncFullscreenUi();
+  }
+
+  function syncVisualViewport() {
+    if (disposed) return;
+    if (phoneMedia.matches && window.visualViewport) {
+      document.documentElement.style.setProperty('--vv-height', Math.round(window.visualViewport.height) + 'px');
+    } else {
+      document.documentElement.style.removeProperty('--vv-height');
     }
     viewMetrics();
     renderFrame();
@@ -397,19 +599,18 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   function applyStateMessage(msg) {
     const nextW = typeof msg.viewportWidth === 'number' && msg.viewportWidth > 0 ? Math.round(msg.viewportWidth) : frameW;
     const nextH = typeof msg.viewportHeight === 'number' && msg.viewportHeight > 0 ? Math.round(msg.viewportHeight) : frameH;
-    if (nextW !== frameW || nextH !== frameH || canvas.width !== nextW || canvas.height !== nextH) {
+    if (nextW !== frameW || nextH !== frameH) {
       frameW = nextW;
       frameH = nextH;
-      canvas.width = nextW;
-      canvas.height = nextH;
     }
     if (hostEl) hostEl.textContent = msg.isErrorPage ? 'Page failed to load' : (msg.host || root.dataset.initialHost || '');
     if (pathEl) pathEl.textContent = msg.isErrorPage ? '' : (msg.path || '');
     const siteChanged = msg.siteChanged === true;
+    if (omnibox) omnibox.dataset.siteChanged = siteChanged ? 'true' : 'false';
     if (siteBanner) siteBanner.hidden = !siteChanged;
     if (siteBannerHost) siteBannerHost.textContent = msg.host || '';
     if (siteChanged && !lastSiteChanged) {
-      kit.announce('This tab moved to ' + (msg.host || 'another site') + '.');
+      kit.announce('Now on ' + (msg.host || 'another site') + '.');
     }
     if (typeof msg.expiresAt === 'string') {
       const parsedExpiry = Date.parse(msg.expiresAt);
@@ -443,9 +644,9 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     clearTimeout(reconnectTimer);
     setConnectionState('replaced', '');
     showOverlay(
-      'Opened in another window',
-      'Another window or device took over this browser view.',
-      'Take over here',
+      'Open somewhere else',
+      'You opened this check in another window or device.',
+      'Use this window',
       'takeover',
       true,
     );
@@ -455,15 +656,15 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     terminalReason = 'ended';
     clearTimeout(reconnectTimer);
     setConnectionState('ended', '');
-    showOverlay('Handoff ended', body, 'Refresh view', 'reload', true);
+    showOverlay('Check ended', body, 'Refresh', 'reload', true);
   }
 
   function showSessionExpiredOverlay() {
     setConnectionState('paused', '');
     showOverlay(
-      'Sign in again to continue',
-      'Your web session expired. The handoff is still waiting — reload to sign back in.',
-      'Reload to sign in',
+      'Sign in again',
+      'Your session timed out, but ' + displaySiteName + ' is still waiting.',
+      'Sign in',
       'reload',
       false,
     );
@@ -486,7 +687,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
         const data = await response.json();
         if (disposed || gen !== connectionGeneration || wsConnected || overlayActionKind !== 'none' || terminalReason !== 'none') return;
         if (data && data.state === 'ended') {
-          showEndedOverlay('This security check handoff is no longer active.');
+          showEndedOverlay('This security check is no longer active.');
           return;
         }
         if (data && data.state === 'active') {
@@ -517,7 +718,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     wsConnected = false;
 
     if (!hasFrame) setConnectionState('connecting', '');
-    else setConnectionState('reconnecting', 'Reconnecting to browser tab…');
+    else setConnectionState('reconnecting', 'Reconnecting…');
 
     ws.addEventListener('open', () => {
       if (disposed || currentWs !== ws) return;
@@ -547,7 +748,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       } else if (msg.type === 'replaced') {
         showReplacedOverlay();
       } else if (msg.type === 'ended') {
-        showEndedOverlay('This security check handoff has finished.');
+        showEndedOverlay('This security check has finished.');
       }
     });
 
@@ -568,6 +769,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       primaryPointerId = undefined;
       panningPointerId = undefined;
       twoFingerActive = false;
+      pinchDidZoom = false;
 
       if (terminalReason === 'replaced' || event.code === 4009) {
         showReplacedOverlay();
@@ -578,10 +780,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
         return;
       }
       if (terminalReason === 'ended' || event.code === 4410) {
-        showEndedOverlay('This security check handoff has finished.');
+        showEndedOverlay('This security check has finished.');
         return;
       }
-      setConnectionState('reconnecting', 'Connection lost. Reconnecting…');
+      setConnectionState('reconnecting', 'Reconnecting…');
       setInteractiveDisabled(true, false);
       kit.announce('Connection lost. Reconnecting.');
       void probeStatusAfterDrop(gen);
@@ -609,6 +811,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
     if (activePointers.size === 2) {
+      tapEffect = undefined;
       if (primaryPointerId !== undefined) {
         flushPendingMove();
         const primary = activePointers.get(primaryPointerId);
@@ -619,12 +822,16 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       const pts = [...activePointers.values()];
       pinchMidX = (pts[0].x + pts[1].x) / 2;
       pinchMidY = (pts[0].y + pts[1].y) / 2;
+      pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      lastPinchDist = pinchStartDist;
+      pinchDidZoom = false;
       twoFingerActive = true;
+      scheduleRenderFrame();
       return;
     }
     if (activePointers.size > 2) return;
 
-    if (panMode && zoomMode !== 'fit') {
+    if (panMode && isZoomed()) {
       panningPointerId = event.pointerId;
       lastPanClientX = event.clientX;
       lastPanClientY = event.clientY;
@@ -635,8 +842,12 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     primaryPointerId = event.pointerId;
     primaryButton = pointerButtonName(event.button);
     try { canvas.setPointerCapture(event.pointerId); } catch { /* ignore */ }
-    canvas.focus({ preventScroll: true });
+    if (event.pointerType !== 'touch') canvas.focus({ preventScroll: true });
     const pt = mapClientToChrome(event.clientX, event.clientY);
+    if (event.pointerType === 'touch' || event.pointerType === 'pen') {
+      tapEffect = { x: pt.x, y: pt.y, startedAt: performance.now() };
+      scheduleRenderFrame();
+    }
     const clickCount = event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1;
     sendWs({ type: 'pointerdown', x: pt.x, y: pt.y, button: primaryButton, clickCount });
   });
@@ -650,15 +861,40 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       const pts = [...activePointers.values()];
       const nextMidX = (pts[0].x + pts[1].x) / 2;
       const nextMidY = (pts[0].y + pts[1].y) / 2;
+      const nextDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const dx = nextMidX - pinchMidX;
       const dy = nextMidY - pinchMidY;
-      pinchMidX = nextMidX;
-      pinchMidY = nextMidY;
-      if (zoomMode !== 'fit') {
+
+      if (pinchStartDist > 12 && (pinchDidZoom || Math.abs(nextDist - pinchStartDist) > 12)) {
+        pinchDidZoom = true;
+        const beforeMetrics = viewMetrics();
+        const anchor = mapClientToChrome(pinchMidX, pinchMidY);
+        const currentScale = frameW / Math.max(1, beforeMetrics.viewW);
+        const scaleRatio = nextDist / Math.max(1, lastPinchDist);
+        const nextScale = clamp(currentScale * scaleRatio, 1, 3.5);
+        if (nextScale <= 1.03) {
+          setZoom('fit');
+        } else {
+          zoomMode = 'custom';
+          customScale = nextScale;
+          if (stage) stage.dataset.zoom = 'custom';
+          for (const btn of zoomButtons) btn.setAttribute('aria-pressed', 'false');
+          const afterMetrics = viewMetrics();
+          const normX = afterMetrics.drawW > 0 ? clamp((nextMidX - afterMetrics.rect.left - afterMetrics.drawX) / afterMetrics.drawW, 0, 1) : 0.5;
+          const normY = afterMetrics.drawH > 0 ? clamp((nextMidY - afterMetrics.rect.top - afterMetrics.drawY) / afterMetrics.drawH, 0, 1) : 0.5;
+          panX = clamp(anchor.x - normX * afterMetrics.viewW, 0, afterMetrics.maxPanX);
+          panY = clamp(anchor.y - normY * afterMetrics.viewH, 0, afterMetrics.maxPanY);
+          scheduleRenderFrame();
+        }
+      } else if (isZoomed()) {
         panByCssDelta(dx, dy);
       } else {
         queueWheel(nextMidX, nextMidY, -dx * 2, -dy * 2);
       }
+
+      pinchMidX = nextMidX;
+      pinchMidY = nextMidY;
+      lastPinchDist = nextDist;
       return;
     }
     if (panningPointerId === event.pointerId) {
@@ -679,6 +915,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     activePointers.delete(event.pointerId);
     if (twoFingerActive && activePointers.size < 2) {
       twoFingerActive = false;
+      pinchDidZoom = false;
       if (panningPointerId !== undefined) {
         const remaining = activePointers.get(panningPointerId);
         if (remaining) {
@@ -714,6 +951,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   ]);
 
   canvas.addEventListener('keydown', (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape' && event.shiftKey) {
       event.preventDefault();
       handBackBtn?.focus();
@@ -740,11 +978,35 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     }
   });
 
-  backBtn?.addEventListener('click', () => {
+  function sendBack() {
     if (!controlsLocked && wsConnected) sendWs({ type: 'back' });
-  });
-  reloadBtn?.addEventListener('click', () => {
+  }
+  function sendReload() {
     if (!controlsLocked && wsConnected) sendWs({ type: 'reload' });
+  }
+
+  backBtn?.addEventListener('click', sendBack);
+  mobileBackBtn?.addEventListener('click', sendBack);
+  reloadBtn?.addEventListener('click', sendReload);
+  mobileReloadBtn?.addEventListener('click', sendReload);
+  mobileFullscreenBtn?.addEventListener('click', toggleFullscreen);
+
+  for (const btn of fullscreenToggles) {
+    btn.addEventListener('click', toggleFullscreen);
+  }
+
+  for (const btn of keysToggles) {
+    btn.addEventListener('click', () => {
+      if (!inputDock) return;
+      setKeysDrawerOpen(inputDock.hidden);
+    });
+  }
+  keysCloseBtn?.addEventListener('click', () => setKeysDrawerOpen(false));
+  inputDock?.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) {
+      event.preventDefault();
+      setKeysDrawerOpen(false);
+    }
   });
 
   for (const btn of zoomButtons) {
@@ -752,6 +1014,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       if (btn.dataset.zoom) setZoom(btn.dataset.zoom);
     });
   }
+  zoomPill?.addEventListener('click', () => setZoom('fit'));
 
   panToggle?.addEventListener('click', () => {
     panMode = !panMode;
@@ -791,8 +1054,22 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   function onActionSubmit(event) {
     const form = event.target;
-    if (form instanceof HTMLFormElement && form.hasAttribute('data-send')) {
+    if (form instanceof HTMLFormElement && form.hasAttribute('data-send') && !form.hasAttribute('data-confirm-message')) {
       setInteractiveDisabled(true, true);
+    }
+  }
+
+  function onDocumentKeydown(event) {
+    if (
+      event.key === 'Escape' &&
+      !event.isComposing &&
+      event.keyCode !== 229 &&
+      document.activeElement !== canvas &&
+      viewportFullscreen &&
+      document.fullscreenElement !== frame
+    ) {
+      event.preventDefault();
+      exitFullscreenIfActive();
     }
   }
 
@@ -820,8 +1097,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   function onResize() {
     if (disposed) return;
-    viewMetrics();
-    renderFrame();
+    syncVisualViewport();
   }
 
   function teardown() {
@@ -832,6 +1108,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     pendingBlob = undefined;
     pendingMove = undefined;
     pendingWheel = undefined;
+    tapEffect = undefined;
     clearTimeout(reconnectTimer);
     clearTimeout(toastTimer);
     clearTimeout(moveTimer);
@@ -843,10 +1120,15 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     if (moveRafId !== undefined) cancelAnimationFrame(moveRafId);
     if (wheelRafId !== undefined) cancelAnimationFrame(wheelRafId);
     if (renderRafId !== undefined) cancelAnimationFrame(renderRafId);
+    document.documentElement.style.removeProperty('--vv-height');
+    exitFullscreenIfActive();
     root.removeEventListener('submit', onActionSubmit);
+    document.removeEventListener('keydown', onDocumentKeydown);
+    document.removeEventListener('fullscreenchange', syncFullscreenUi);
     document.removeEventListener('visibilitychange', onVisibilityChange);
     window.removeEventListener('online', onOnline);
     window.removeEventListener('resize', onResize);
+    window.visualViewport?.removeEventListener('resize', syncVisualViewport);
     window.removeEventListener('pagehide', teardown);
     document.removeEventListener('kit:swap', teardown);
     if (currentWs) {
@@ -856,13 +1138,17 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   }
 
   root.addEventListener('submit', onActionSubmit);
+  document.addEventListener('keydown', onDocumentKeydown);
+  document.addEventListener('fullscreenchange', syncFullscreenUi);
   document.addEventListener('visibilitychange', onVisibilityChange);
   window.addEventListener('online', onOnline);
   window.addEventListener('resize', onResize);
+  window.visualViewport?.addEventListener('resize', syncVisualViewport);
   window.addEventListener('pagehide', teardown);
   document.addEventListener('kit:swap', teardown);
 
   startCountdown();
+  syncVisualViewport();
   setZoom('fit');
   setInteractiveDisabled(true, false);
   connectWs();
