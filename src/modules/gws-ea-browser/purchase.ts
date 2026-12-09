@@ -299,9 +299,16 @@ async function waitOnEarlierPurchase(
 
 /** Stops a job whose checkout kept changing: its cards are withdrawn and its page closed. The agent reports. */
 async function stopChangingCheckout(context: BrowserExecutionContext): Promise<void> {
-  const stop = await context.store.db.transaction(() =>
-    cancelBrowserJobInTransaction(context.job.thread_id, context.store),
-  );
+  let stop: Awaited<ReturnType<typeof cancelBrowserJobInTransaction>> | undefined;
+  try {
+    stop = await context.store.db.transaction(async () => {
+      stop = await cancelBrowserJobInTransaction(context.job.thread_id, context.store);
+      return stop;
+    });
+  } catch (error) {
+    stop?.settlementLock?.releaseAll();
+    throw error;
+  }
   await finishBrowserJobCancellation(stop, undefined, context.request.id);
 }
 

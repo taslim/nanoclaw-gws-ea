@@ -5,7 +5,12 @@ import { IncomingMessage } from 'node:http';
 import { Socket } from 'node:net';
 import { expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
-import { createWebIdentity, createWebIdentityVerifier } from './access.js';
+import {
+  createWebIdentity,
+  createWebIdentityDetails,
+  createWebIdentityDetailsVerifier,
+  createWebIdentityVerifier,
+} from './access.js';
 
 it('verifies only configured RS256 issuer, audience, lifetime and email using cached configured JWKS', async () => {
   const { privateKey, publicKey } = await generateKeyPair('RS256');
@@ -137,3 +142,46 @@ it.each(['disable', 'audience'] as const)(
     }
   },
 );
+
+it('exposes verified email and JWT expiration timestamp in milliseconds without relaxing policy checks', async () => {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'web-identity-details-'));
+  const file = path.join(root, 'policy.json');
+  const config = {
+    schemaVersion: 1 as const,
+    enabled: true,
+    hostname: 'aya.example.com',
+    listenPort: 9123,
+    accessIssuer: 'https://team.cloudflareaccess.com',
+    accessAud: 'aya-aud',
+    cloudflare: { accountId: 'account', applicationId: 'aya', operatorConfigFile: path.join(root, 'operator.json') },
+  };
+  fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  vi.stubEnv('GWS_EA_WEB_POLICY_FILE', file);
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'first', alg: 'RS256', use: 'sig' };
+  const expSeconds = Math.floor(Date.now() / 1000) + 1800;
+  const jwt = await new SignJWT({ email: 'Principal@Example.com' })
+    .setProtectedHeader({ alg: 'RS256', kid: 'first' })
+    .setIssuer(config.accessIssuer)
+    .setAudience(config.accessAud)
+    .setExpirationTime(expSeconds)
+    .sign(privateKey);
+  const verify = createWebIdentityDetailsVerifier(config.accessIssuer, config.accessAud, async () =>
+    Response.json({ keys: [jwk] }),
+  );
+  const identityDetails = createWebIdentityDetails(config, verify);
+  const request = new IncomingMessage(new Socket());
+  request.headers['cf-access-jwt-assertion'] = jwt;
+  try {
+    expect(await verify(jwt)).toEqual({ email: 'principal@example.com', expiresAtMs: expSeconds * 1000 });
+    expect(await identityDetails(request)).toEqual({
+      email: 'principal@example.com',
+      expiresAtMs: expSeconds * 1000,
+    });
+    fs.writeFileSync(file, JSON.stringify({ ...config, enabled: false }));
+    expect(await identityDetails(request)).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

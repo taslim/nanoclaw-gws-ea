@@ -56,31 +56,37 @@ export async function recordIncidentWithStop(
   thread: string,
   incident: NewIncident,
 ): Promise<{ readonly incident: BrowserIncident; readonly stop: BrowserJobCancellation; readonly created: boolean }> {
-  return store.db.transaction(async () => {
-    const stop = await cancelBrowserJobInTransaction(thread, store);
-    const at = new Date().toISOString();
-    const inserted = await store.db.run(
-      `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,attempt_id,evidence_key,evidence_json,created_at,notified_at)
-       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,kind,evidence_key) DO NOTHING`,
-      `incident-${randomUUID()}`,
-      incident.kind,
-      incident.site,
-      stop.job.id,
-      incident.attemptId ?? null,
-      incident.evidenceKey,
-      JSON.stringify(incident.evidence),
-      at,
-      incident.told ? at : null,
-    );
-    const recorded = await store.db.get<BrowserIncident>(
-      'SELECT * FROM gws_ea_browser_incidents WHERE job_id = ? AND kind = ? AND evidence_key = ?',
-      stop.job.id,
-      incident.kind,
-      incident.evidenceKey,
-    );
-    if (!recorded) throw new Error('Incident was not recorded');
-    return { incident: recorded, stop, created: inserted.changes > 0 };
-  });
+  let stop: BrowserJobCancellation | undefined;
+  try {
+    return await store.db.transaction(async () => {
+      stop = await cancelBrowserJobInTransaction(thread, store);
+      const at = new Date().toISOString();
+      const inserted = await store.db.run(
+        `INSERT INTO gws_ea_browser_incidents(id,kind,site,job_id,attempt_id,evidence_key,evidence_json,created_at,notified_at)
+         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id,kind,evidence_key) DO NOTHING`,
+        `incident-${randomUUID()}`,
+        incident.kind,
+        incident.site,
+        stop.job.id,
+        incident.attemptId ?? null,
+        incident.evidenceKey,
+        JSON.stringify(incident.evidence),
+        at,
+        incident.told ? at : null,
+      );
+      const recorded = await store.db.get<BrowserIncident>(
+        'SELECT * FROM gws_ea_browser_incidents WHERE job_id = ? AND kind = ? AND evidence_key = ?',
+        stop.job.id,
+        incident.kind,
+        incident.evidenceKey,
+      );
+      if (!recorded) throw new Error('Incident was not recorded');
+      return { incident: recorded, stop, created: inserted.changes > 0 };
+    });
+  } catch (error) {
+    stop?.settlementLock?.releaseAll();
+    throw error;
+  }
 }
 
 /** What the notice and the stopped action say of the incident, all host-read and host-formatted. */

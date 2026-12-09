@@ -201,6 +201,14 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'read-whole',
     reason: 'a browser notice: its JSON is the chat text the browser reads',
   },
+  'gws-ea-browser/takeover-approval.ts notifyTakeoverOutcome: job, site, status, stop_id, type': {
+    kind: 'read-whole',
+    reason: 'a browser notice: its JSON is the chat text the browser reads',
+  },
+  'gws-ea-browser/takeover-session.ts sendNavigationRefusedToast: code, type': {
+    kind: 'host-only',
+    reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
+  },
   'gws-ea-browser/incidents.ts notifyIncident: kind': {
     kind: 'host-only',
     reason: 'the log line written while nobody can be told yet',

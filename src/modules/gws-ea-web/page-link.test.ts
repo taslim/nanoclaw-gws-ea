@@ -191,6 +191,12 @@ it("applies each page's own link guard: a delegator gets only the logins link, a
     external: { home: false, logins: false, connections: false },
     other: { home: false, logins: false, connections: false },
   });
+  for (const id of ['main', 'research', 'browser', 'external', 'other']) {
+    expect(await deliverAction(await session(id), PRINCIPAL_PAGE_ACTION, { page: 'browser' })).toMatchObject({
+      ok: false,
+      error: { code: 'forbidden' },
+    });
+  }
   expect(await deliverAction(await session('research'), PRINCIPAL_PAGE_ACTION, { page: 'home' })).toMatchObject({
     ok: false,
     error: { code: 'forbidden' },

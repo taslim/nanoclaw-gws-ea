@@ -12,7 +12,12 @@ import { hasBrowserAccess, isMainAgentGroup } from './access.js';
 import { BrowserStore, type BrowserJob } from './db.js';
 
 /** Browser continuations are host chat turns; system rows are reserved for tool answers. */
-export function writeBrowserNotice(session: Session, id: string, eventJson: string): Promise<void> {
+export function writeBrowserNotice(
+  session: Session,
+  id: string,
+  eventJson: string,
+  options: { readonly trigger?: boolean } = {},
+): Promise<void> {
   return writeSessionMessage(session.agent_group_id, session.id, {
     id,
     kind: 'chat',
@@ -20,7 +25,7 @@ export function writeBrowserNotice(session: Session, id: string, eventJson: stri
     platformId: session.agent_group_id,
     channelType: 'agent',
     threadId: null,
-    trigger: true,
+    trigger: options.trigger ?? true,
     content: JSON.stringify({ text: eventJson, sender: 'system', senderId: 'system' }),
   });
 }

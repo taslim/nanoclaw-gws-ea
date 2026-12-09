@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
+import { isValidWebHostname } from '../policy.js';
 
 /** Marks a POST whose change was saved, so the client trusts it even when redisplaying the page then failed. */
 export const PAGE_SAVED_HEADER = 'x-page-saved';
@@ -10,13 +11,24 @@ export function pageNonce(): string {
   return randomBytes(24).toString('base64url');
 }
 
+export interface PageHeaderOptions {
+  readonly connectWebsocketHost?: string;
+}
+
 /** Without a nonce the response may run no script or style at all. */
-export function pageHeaders(nonce?: string): Readonly<Record<string, string>> {
+export function pageHeaders(nonce?: string, options: PageHeaderOptions = {}): Readonly<Record<string, string>> {
+  let connectSrc = "'self'";
+  if (options.connectWebsocketHost !== undefined) {
+    if (!isValidWebHostname(options.connectWebsocketHost)) {
+      throw new Error(`Invalid WebSocket connect host "${options.connectWebsocketHost}".`);
+    }
+    connectSrc = `'self' wss://${options.connectWebsocketHost}`;
+  }
   return {
     // no-transform keeps Cloudflare's Email Address Obfuscation out: it swaps addresses for a decoder script this CSP blocks.
     'cache-control': 'no-store, no-transform',
     'content-type': nonce ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8',
-    'content-security-policy': `default-src 'none'; script-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; style-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; font-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    'content-security-policy': `default-src 'none'; script-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; style-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; font-src data:; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
     'x-dns-prefetch-control': 'off',
@@ -64,11 +76,15 @@ export interface PageResponse {
   readonly body: string | undefined;
   readonly location?: string;
   readonly saved?: boolean;
+  readonly connectWebsocketHost?: string;
 }
 
 export function sendPage(response: ServerResponse, page: PageResponse): void {
   response.writeHead(page.status, {
-    ...pageHeaders(page.nonce),
+    ...pageHeaders(
+      page.nonce,
+      page.connectWebsocketHost !== undefined ? { connectWebsocketHost: page.connectWebsocketHost } : {},
+    ),
     ...(page.location ? { [PAGE_LOCATION_HEADER]: page.location } : {}),
     ...(page.saved ? { [PAGE_SAVED_HEADER]: 'true' } : {}),
   });

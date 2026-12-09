@@ -586,9 +586,14 @@ from its site-bound mailbox wait and submits it, or opens the link; browser neve
 sees the code. A code the site sends the principal, by text, email or an
 authenticator app, reaches browser in main's message, and browser types it as
 ordinary text, into a masked field too; only a password-like value is refused
-there. Push approvals and security keys need the principal. CAPTCHA and access-denied pages are reported
-as `challenge`; there is no remote browser takeover page or automatic CAPTCHA
-solver. Completing a challenge in another browser does not sign this browser in.
+there. Push approvals and security keys need the principal. There is no automatic CAPTCHA solver,
+and sign-in walls or payment card fields never open remote takeover. When the host detects an
+interactive CAPTCHA or human security check widget, `browser` can call `request_takeover` with the
+host-recorded `stop_id` to send the principal a direct, authenticated `/browser/<id>` live view
+card (with a 10-minute pause-on-disconnect hold and single-tab scope) so they can clear the check
+and tap Hand back without leaving the errand's tab. Static access-denied pages and installs where
+the web surface is unavailable fall back to reporting the safe redacted URL to main. Completing a
+challenge in another browser does not sign this browser in.
 
 ### Browser diagnosis and release acceptance
 

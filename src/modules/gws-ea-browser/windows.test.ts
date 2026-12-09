@@ -147,6 +147,26 @@ describe('quiet job windows', () => {
     expect(pages[0].isClosed()).toBe(true);
     expect(windows.size).toBe(0);
   });
+  it('returns an existing live page without creating a replacement after close or before launch', async () => {
+    const { windows, sends } = fixture();
+    expect(windows.existingPageForJob('missing')).toBeUndefined();
+    expect(sends).toEqual([]);
+
+    const page = await windows.pageForJob('job');
+    expect(windows.existingPageForJob('job')).toBe(page);
+    expect(sends).toHaveLength(1);
+
+    await page.close();
+    expect(windows.existingPageForJob('job')).toBeUndefined();
+    expect(sends).toHaveLength(1);
+
+    const second = await windows.pageForJob('job-two');
+    expect(windows.existingPageForJob('job-two')).toBe(second);
+    await windows.closeJob('job-two');
+    expect(windows.existingPageForJob('job-two')).toBeUndefined();
+    expect(sends).toHaveLength(2);
+  });
+
   it('has no OS focus, foreground-target or trace path in runtime source', async () => {
     const names = await readdir(new URL('.', import.meta.url));
     for (const name of names.filter((name) => name.endsWith('.ts') && !name.endsWith('.test.ts'))) {

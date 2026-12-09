@@ -39,7 +39,7 @@ function assertOwnerOnlyStat(
 export async function readOwnerOnlyFile(file: string): Promise<string> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (isErrno(error, 'ELOOP')) {
       throw new GwsEaError('unsafe_secret', `Owner-only state must be a regular non-symlink file: ${file}`);
@@ -79,7 +79,7 @@ export async function readOperatorFile(file: string, root: string, label: string
   if (!isWithinDirectory(path.join(directory, path.basename(absolute)), canonicalRoot)) throw outside();
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(absolute, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    handle = await open(absolute, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (isErrno(error, 'ELOOP')) throw new GwsEaError(code, `${label} must not be a symlink: ${absolute}`);
     throw error;

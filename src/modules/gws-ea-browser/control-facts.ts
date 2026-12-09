@@ -726,9 +726,14 @@ const librarySource = String.raw`(sources) => {
     (oneTimeCodeField(element) || re.numericMode.test(element.inputMode) ||
       (element.maxLength > 0 && element.maxLength <= ${CODE_MAX_LENGTH})));
   // A value the agent could not have typed: payment details, a credential, or a masked value that is no code. A
-  // code the agent typed is ordinary text.
-  const secretValue = (element) => typeof element.value === 'string' && element.value !== '' &&
-    (cardEntryField(element) || credentialField(element) || (maskedField(element) && !maskedCode(element)));
+  // code the agent typed is ordinary text. During takeover teardown, masked numeric codes and any text/select
+  // field inside a payment processor frame are also treated as secrets.
+  const secretValue = (element, takeover = false, inPaymentFrame = false) =>
+    typeof element.value === 'string' && element.value !== '' &&
+    (cardEntryField(element) ||
+      credentialField(element) ||
+      (maskedField(element) && (takeover || !maskedCode(element))) ||
+      (takeover && inPaymentFrame && textEntry(element)));
   const isDialog = (element) => element instanceof HTMLDialogElement || /^(?:alert)?dialog$/iu.test(element.getAttribute('role') || '');
   const openDialog = (element) => isDialog(element) && (!(element instanceof HTMLDialogElement) || element.open) && visible(element);
   const modal = (dialog) => (dialog instanceof HTMLDialogElement && dialog.matches(':modal')) || dialog.getAttribute('aria-modal') === 'true';
@@ -1908,13 +1913,29 @@ export async function readCheckoutRegion(page: Page, element: ElementHandle): Pr
   return { facts: read.facts, ...read.checkout };
 }
 
+function isPaymentFrameChain(hosted: ScannedFrame, frames: ReadonlyMap<string, ScannedFrame>): boolean {
+  const seen = new Set<string>();
+  let current: ScannedFrame | undefined = hosted;
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    const address = hostAndPath(current.url);
+    if (address !== undefined && PAYMENT_FRAME.test(address)) return true;
+    current = current.parentId ? frames.get(current.parentId) : undefined;
+  }
+  return false;
+}
+
 /**
  * Host-only values of fields holding a secret: passwords, codes or payment details, in every frame and every
  * shadow root, closed ones included. Each target's pierced DOM tree finds the fields, and each field's value is
  * read in its frame's isolated world, so page script cannot answer for it. Throws ControlFactsUnavailableError
  * when any part cannot be read; nothing is ever guessed.
  */
-export async function readPageSecretValues(page: Page): Promise<readonly string[]> {
+export async function readPageSecretValues(
+  page: Page,
+  options?: { readonly takeover?: boolean },
+): Promise<readonly string[]> {
+  const takeover = options?.takeover === true;
   const values = new Set<string>();
   const objectGroup = `gws-ea-secret-scan-${randomUUID()}`;
   const sessions = await openSessions(page);
@@ -1928,7 +1949,7 @@ export async function readPageSecretValues(page: Page): Promise<readonly string[
       // Each text field by the frame whose document holds it; another target's frame is that target's to read.
       const fields = new Map<string, number[]>();
       const visit = (node: PiercedNode, frameId: string): void => {
-        if (node.localName === 'input' || node.localName === 'textarea')
+        if (node.localName === 'input' || node.localName === 'textarea' || (takeover && node.localName === 'select'))
           fields.set(frameId, [...(fields.get(frameId) ?? []), node.backendNodeId]);
         for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) visit(child, frameId);
         if (node.contentDocument && node.frameId) visit(node.contentDocument, node.frameId);
@@ -1945,11 +1966,12 @@ export async function readPageSecretValues(page: Page): Promise<readonly string[
           if (!object.objectId) throw new ControlFactsUnavailableError();
           handed.push({ objectId: object.objectId });
         }
+        const inPaymentFrame = takeover && isPaymentFrameChain(hosted, frames);
         const result = await bounded(
           session.send('Runtime.callFunctionOn', {
             executionContextId: hosted.context,
-            functionDeclaration: `function (...fields) { return fields.filter((field) => globalThis.${LIBRARY}.secretValue(field)).map((field) => field.value); }`,
-            arguments: handed,
+            functionDeclaration: `function (isTakeover, paymentFrame, ...fields) { return fields.filter((field) => globalThis.${LIBRARY}.secretValue(field, isTakeover, paymentFrame)).map((field) => field.value); }`,
+            arguments: [{ value: takeover }, { value: inPaymentFrame }, ...handed],
             returnByValue: true,
           }),
           READ_TIMEOUT_MS,

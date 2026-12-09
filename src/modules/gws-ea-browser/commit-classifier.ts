@@ -257,6 +257,26 @@ export interface BrowserNavigationPolicy {
   readOnly?: boolean;
   /** The site the scope's job leased for the page's current document as the scope began. */
   leasedSite?: string;
+  /**
+   * Refuses any top-level non-GET document navigation as `purchase_control` unless it matches
+   * the single-use `admitChallengePostOriginPath` challenge-interstitial allowance.
+   */
+  blockUnadmittedTopLevelPost?: boolean;
+  /**
+   * Optional exact `origin + pathname` whose single top-level POST challenge-interstitial verification
+   * submission is admitted as ordinary during an active principal takeover while preserving blocked addresses,
+   * account security, principal speech, checkout/commit routes, and purchase query actions.
+   */
+  admitChallengePostOriginPath?: string;
+  /** Optional callback invoked once a single-use challenge POST has been admitted so the caller can disarm. */
+  onChallengePostAdmitted?: () => void;
+  /**
+   * Optional abort predicate checked right before allowing a navigation so straddling pauses
+   * abort atomically on teardown without updating `leasedSite`.
+   */
+  isAborted?: () => boolean;
+  /** Optional observer invoked when a paused document is refused under this scope. */
+  onRefused?: (classification: NavigationRefusal, document: PausedDocument) => void;
   /** Runs for each document the rules call ordinary, the page's own top-level one or a frame's. */
   beforeNavigate?(url: URL, document: NavigationDocument): Promise<'ordinary' | 'site_busy' | 'blocked_address'>;
 }
@@ -273,6 +293,12 @@ export interface BrowserNavigationGuard {
   holdSubmissions(authority: string, onSite?: SubmissionSite): void;
   /** Lifts only this authority's hold; another authority's keeps refusing. */
   allowSubmissions(authority: string): void;
+  /** True while any submission hold is active on this page. */
+  hasSubmissionHold(): boolean;
+  /** Pushes a long-lived policy scope until `pop()` is invoked (idempotent). */
+  pushPolicyScope(policy: BrowserNavigationPolicy): { readonly pop: () => void };
+  /** Enables or disables browser-level payment and purchase script blocking for an active takeover. */
+  setTakeoverScriptBlocking(enabled: boolean): void;
   runWithPolicy<T>(policy: BrowserNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   /**
    * Runs one ordinary action inside its script-request window: from the action's start, through a short settle,
@@ -315,6 +341,13 @@ export function ensureBrowserNavigationGuard(page: Page): Promise<BrowserNavigat
   return guard;
 }
 
+/** True when a navigation guard is installed on `page` and currently holds submissions. */
+export async function hasPageSubmissionHold(page: Page): Promise<boolean> {
+  const existing = navigationGuards.get(page);
+  if (!existing) return false;
+  return (await existing).hasSubmissionHold();
+}
+
 /** The registrable domain an address belongs to, or undefined for anything but a public HTTP(S) address. */
 export function registrableSite(raw: string): string | undefined {
   if (!URL.canParse(raw)) return undefined;
@@ -344,6 +377,36 @@ function decideIdleDocument(
   return document.method === 'GET' && site !== undefined && site === leasedSite ? 'ordinary' : 'blocked_address';
 }
 
+const CHALLENGE_POST_QUERY_KEY = /^(?:__)?cf_chl_[a-z0-9_]+$|^(?:awswaf|dd_chl|px_chl)_[a-z0-9_]+$/iu;
+const consumedChallengePostPolicies = new WeakSet<BrowserNavigationPolicy>();
+
+/**
+ * True only for top-level challenge-interstitial POSTs carrying a recognized WAF/challenge token parameter
+ * whose GET document route and query parameters carry no purchase/commit route or action vocabulary.
+ */
+function isChallengeInterstitialPost(url: string, target: URL): boolean {
+  let hasMarker = false;
+  for (const key of target.searchParams.keys()) {
+    if (CHALLENGE_POST_QUERY_KEY.test(key)) {
+      hasMarker = true;
+      break;
+    }
+  }
+  if (!hasMarker) return false;
+  if (classifyNavigationUrl(url, 'document') !== 'ordinary') return false;
+  return classifyNavigationUrl(`${target.origin}/${target.search}`, 'submission') === 'ordinary';
+}
+
+interface ChallengePostClaim {
+  readonly policy: BrowserNavigationPolicy;
+  readonly originPath: string;
+}
+
+interface NavigationDecision {
+  readonly classification: ActionClass | 'site_busy' | 'read_only';
+  readonly challengePostClaim?: ChallengePostClaim;
+}
+
 /**
  * One paused document's class under the scopes and approved press that were current when it paused. A
  * document no operation and no approved press asked for takes the `idle` rule.
@@ -354,7 +417,7 @@ async function decideNavigation(
   scopes: readonly BrowserNavigationPolicy[],
   approved: ApprovedPress | undefined,
   idle: () => ActionClass,
-): Promise<ActionClass | 'site_busy' | 'read_only'> {
+): Promise<NavigationDecision> {
   let classification: ActionClass = classifyNavigationUrl(url, documentPurpose(document.method));
   const target = URL.canParse(url) ? new URL(url) : undefined;
   // Whether the approved press refused a route its flow does not know: a sign-in scope's own reading replaces it.
@@ -373,6 +436,32 @@ async function decideNavigation(
     classification = known === 'purchase_control' ? 'ordinary' : (known ?? 'purchase_control');
     pressRefused = known === undefined;
   } else if (!scopes.length) classification = idle();
+  const method = (document.method ?? 'GET').toUpperCase();
+  if (
+    classification === 'ordinary' &&
+    document.topLevel &&
+    method !== 'GET' &&
+    scopes.some((policy) => policy.blockUnadmittedTopLevelPost)
+  ) {
+    classification = 'purchase_control';
+  }
+  let challengePostClaim: ChallengePostClaim | undefined;
+  if (
+    classification === 'purchase_control' &&
+    document.topLevel &&
+    method === 'POST' &&
+    target &&
+    isChallengeInterstitialPost(url, target)
+  ) {
+    const originPath = `${target.origin}${target.pathname}`;
+    const matchedPolicy = scopes.find(
+      (policy) => !consumedChallengePostPolicies.has(policy) && policy.admitChallengePostOriginPath === originPath,
+    );
+    if (matchedPolicy) {
+      challengePostClaim = { policy: matchedPolicy, originPath };
+      classification = 'ordinary';
+    }
+  }
   for (const policy of scopes) {
     let decided: ActionClass | undefined;
     try {
@@ -393,13 +482,13 @@ async function decideNavigation(
     }
     if (scoped !== 'ordinary' || pressRefused) classification = scoped;
   }
-  if (classification !== 'ordinary') return classification;
-  if (document.method !== 'GET' && scopes.some((policy) => policy.readOnly)) return 'read_only';
+  if (classification !== 'ordinary') return { classification };
+  if (document.method !== 'GET' && scopes.some((policy) => policy.readOnly)) return { classification: 'read_only' };
   let admitted: 'ordinary' | 'site_busy' | 'blocked_address' = 'ordinary';
   for (const policy of scopes)
     if (admitted === 'ordinary' && policy.beforeNavigate)
       admitted = await policy.beforeNavigate(new URL(url), document);
-  return admitted;
+  return admitted === 'ordinary' ? { classification: admitted, challengePostClaim } : { classification: admitted };
 }
 
 /** The site a held value may go to by this address: its registrable domain over HTTPS, else none. */
@@ -479,6 +568,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   let blocked: { readonly reason: NavigationRefusal; readonly cause?: BrowserStopCause } | undefined;
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
+  let takeoverScriptBlocking = false;
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
   let generation = 0;
@@ -548,8 +638,17 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             },
           }
         : undefined;
+      const takeoverScriptHold: CapturedHold | undefined = takeoverScriptBlocking
+        ? {
+            refuses: (request) => refusedScriptRequest(request),
+            refused(request, resource) {
+              recordRefusal('action', { url: request.url, method: request.method, resource }, 'purchase_control');
+            },
+          }
+        : undefined;
       return {
         ...(hold ? { hold } : {}),
+        ...(takeoverScriptHold ? { takeoverScriptHold } : {}),
         async decide(document) {
           const site = heldSiteOf(document.url);
           const refusing = holds.filter((held) => holdRefusesDocument(held, document, site));
@@ -567,14 +666,28 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             }
             return { allow: false };
           }
-          let classification: ActionClass | 'site_busy' | 'read_only';
+          let decision: NavigationDecision;
           try {
-            classification = await decideNavigation(document.url, document, scopes, approved, () =>
+            decision = await decideNavigation(document.url, document, scopes, approved, () =>
               decideIdleDocument(document.url, document, pageUrl, leased),
             );
             // eslint-disable-next-line no-catch-all/no-catch-all -- A decision that cannot complete refuses its request.
           } catch (_error) {
-            classification = 'blocked_address';
+            decision = { classification: 'blocked_address' };
+          }
+          if (scopes.some((policy) => policy.isAborted?.())) {
+            record('blocked_address');
+            return { allow: false };
+          }
+          let classification = decision.classification;
+          if (classification === 'ordinary' && decision.challengePostClaim) {
+            const { policy, originPath } = decision.challengePostClaim;
+            if (consumedChallengePostPolicies.has(policy) || policy.admitChallengePostOriginPath !== originPath) {
+              classification = 'purchase_control';
+            } else {
+              consumedChallengePostPolicies.add(policy);
+              policy.onChallengePostAdmitted?.();
+            }
           }
           if (classification === 'ordinary' || document.url === 'about:blank') {
             // An operation's top-level document was admitted by its job's lease.
@@ -595,6 +708,15 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             classification,
             docCause,
           );
+          for (const policy of scopes) {
+            /* eslint-disable no-catch-all/no-catch-all -- observer callbacks must not disrupt refusal enforcement */
+            try {
+              policy.onRefused?.(classification, document);
+            } catch {
+              // no-op
+            }
+            /* eslint-enable no-catch-all/no-catch-all */
+          }
           return { allow: false };
         },
         refuse: () => {
@@ -675,6 +797,29 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     allowSubmissions(authority) {
       submissionHolds.delete(authority);
+    },
+    hasSubmissionHold: () => submissionHolds.size > 0,
+    pushPolicyScope(scope) {
+      const outermost = !policies.length;
+      if (outermost) {
+        blocked = undefined;
+        ++generation;
+      }
+      if (scope.leasedSite !== undefined) leasedSite = scope.leasedSite;
+      policies.push(scope);
+      let popped = false;
+      return {
+        pop() {
+          if (popped) return;
+          popped = true;
+          const index = policies.lastIndexOf(scope);
+          if (index !== -1) policies.splice(index, 1);
+          if (!policies.length) ++generation;
+        },
+      };
+    },
+    setTakeoverScriptBlocking(enabled) {
+      takeoverScriptBlocking = enabled;
     },
     async runWithPolicy(scope, operation) {
       const outermost = !policies.length;

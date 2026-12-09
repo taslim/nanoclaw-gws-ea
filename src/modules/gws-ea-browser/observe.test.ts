@@ -8,9 +8,11 @@ import {
   configureBrowserSiteInfo,
   disposeBrowserRefs,
   invalidateBrowserRefs,
+  isInteractiveChallenge,
   observePage,
   observePageChanges,
   pinBrowserRefs,
+  resetPageObservation,
   snapshotBrowserStructure,
 } from './observe.js';
 import {
@@ -707,6 +709,99 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
       configureBrowserSiteInfo({});
     }
   }
+});
+
+it('resets refs, delta baseline, and cached site metadata so post-takeover reads return a full snapshot', async () => {
+  let filled = '';
+  const page = fakePage(() => {
+    const tree = largeRestaurantTree(true, 'Menu section') as Array<{ children: unknown[] }>;
+    tree[0].children.unshift({ role: 'textbox', name: 'Party size', ref: 'e60', text: filled });
+    return tree;
+  });
+  const vault = vi.fn(async () => ({ vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] }));
+  configureBrowserSiteInfo({ vault });
+  try {
+    const first = await observePageChanges(page);
+    expect(first.snapshot).toBeDefined();
+    expect(first.site?.origin).toBe('https://tables.example');
+    expect(vault).toHaveBeenCalledTimes(1);
+
+    filled = '2';
+    const deltaBeforeReset = await observePageChanges(page);
+    expect(deltaBeforeReset.delta).toBeDefined();
+    expect(deltaBeforeReset.site).toBeUndefined();
+
+    resetPageObservation(page);
+
+    // Pre-reset refs must fail with stale_ref.
+    await expect(pinBrowserRefs(page, [{ ref: 'e60', generation: deltaBeforeReset.generation }])).rejects.toMatchObject(
+      {
+        reason: 'stale_ref',
+      },
+    );
+
+    // Next observePageChanges on the exact same URL with a small change emits a full snapshot and fresh site metadata.
+    filled = '4';
+    const afterReset = await observePageChanges(page);
+    expect(afterReset.generation).toBeGreaterThan(deltaBeforeReset.generation);
+    expect(afterReset).not.toHaveProperty('delta');
+    expect(afterReset.snapshot).toContain('textbox "Party size" [ref=e60]: "4"');
+    expect(afterReset.site?.origin).toBe('https://tables.example');
+    expect(vault).toHaveBeenCalledTimes(2);
+  } finally {
+    configureBrowserSiteInfo({});
+  }
+});
+
+it('ignores hidden or zero-sized challenge iframes while recognizing visible challenge frames', async () => {
+  const disposeHidden = vi.fn(async () => undefined);
+  const disposeZero = vi.fn(async () => undefined);
+  const disposeVisible = vi.fn(async () => undefined);
+  const mainFrame = { url: () => 'https://shop.example/items', parentFrame: () => null };
+  const hiddenFrame = {
+    url: () => 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile',
+    parentFrame: () => mainFrame,
+    frameElement: async () => ({
+      isVisible: async () => false,
+      boundingBox: async () => null,
+      evaluate: async () => false,
+      dispose: disposeHidden,
+    }),
+  };
+  const zeroBoxFrame = {
+    url: () => 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile',
+    parentFrame: () => mainFrame,
+    frameElement: async () => ({
+      isVisible: async () => true,
+      boundingBox: async () => ({ x: 0, y: 0, width: 0, height: 0 }),
+      evaluate: async () => true,
+      dispose: disposeZero,
+    }),
+  };
+  const visibleFrame = {
+    url: () => 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile',
+    parentFrame: () => mainFrame,
+    frameElement: async () => ({
+      isVisible: async () => true,
+      boundingBox: async () => ({ x: 10, y: 10, width: 300, height: 65 }),
+      evaluate: async () => true,
+      dispose: disposeVisible,
+    }),
+  };
+  const makePage = (frames: unknown[]): Page =>
+    ({
+      isClosed: () => false,
+      mainFrame: () => mainFrame,
+      frames: () => frames,
+      evaluate: async () => false,
+    }) as unknown as Page;
+
+  expect(await isInteractiveChallenge(makePage([mainFrame, hiddenFrame, zeroBoxFrame]), 'Browse items')).toBe(false);
+  expect(disposeHidden).toHaveBeenCalledOnce();
+  expect(disposeZero).toHaveBeenCalledOnce();
+
+  expect(await isInteractiveChallenge(makePage([mainFrame, visibleFrame]), 'Browse items')).toBe(true);
+  expect(disposeVisible).toHaveBeenCalledOnce();
 });
 
 // These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.

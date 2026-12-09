@@ -5,8 +5,10 @@
  * a question or approval request is answered, in the conversation it was
  * posted in, by:
  * - a reply quoting it whose text begins with an answer: a yes or no, or one
- *   of its options by number or name. For a request whose rejection takes a
- *   reason, the text after the no is the reason;
+ *   of its options by number or name (single-option requests require an exact
+ *   whole-message option number or name, with no prefix or trailing prose, so
+ *   extra words route to the conversation). For a request whose rejection takes
+ *   a reason, the text after the no is the reason;
  * - 👍 or 👎 on it, when its options are approve and reject;
  * - in a DM, for an agent's own question only: a reply that is nothing but an
  *   answer, when that question is the newest open one there, posted after the
@@ -111,11 +113,11 @@ function namedOptions(options: readonly NormalizedOption[]): NamedOption[] {
   });
 }
 
-function wholeAnswer(text: string, named: readonly NamedOption[]): NamedOption | undefined {
+function wholeAnswer(text: string, named: readonly NamedOption[], exactOnly = false): NamedOption | undefined {
   const reply = bare(text);
   if (reply === '') return undefined;
   const number = /^\d+$/u.test(reply) ? Number(reply) : undefined;
-  const polarity = polarityOf(reply);
+  const polarity = exactOnly ? undefined : polarityOf(reply);
   const exact = named.filter(
     (candidate) =>
       (number !== undefined && candidate.number === number) ||
@@ -123,6 +125,7 @@ function wholeAnswer(text: string, named: readonly NamedOption[]): NamedOption |
       (candidate.name !== '' && candidate.name === reply),
   );
   if (exact.length > 0) return exact.length === 1 ? exact[0] : undefined;
+  if (exactOnly) return undefined;
   const prefixed = named.filter((candidate) => candidate.name.startsWith(reply));
   return prefixed.length === 1 ? prefixed[0] : undefined;
 }
@@ -177,16 +180,19 @@ export interface Choice {
  * `whole`: the words are nothing but an answer, as a plain answer must be.
  * `leading`: they begin with one, as a quoted reply may, and for a request
  * whose rejection takes a reason, the text after a no is the reason.
+ * Single-option requests always require an exact whole-message option number
+ * or label match (no prefix fallback or trailing prose).
  */
 export function readAnswer(
   text: string,
   options: readonly NormalizedOption[],
   form: 'whole' | 'leading',
 ): Choice | undefined {
+  const singleOption = options.length === 1;
   const named = namedOptions(options);
-  const whole = wholeAnswer(text, named);
+  const whole = wholeAnswer(text, named, singleOption);
   if (whole !== undefined) return { value: whole.option.value };
-  if (form === 'whole') return undefined;
+  if (form === 'whole' || singleOption) return undefined;
   const leading = leadingAnswer(text, named);
   if (leading === undefined) return undefined;
   const takesReason = approveRejectRequest(options)?.takesReason === true;

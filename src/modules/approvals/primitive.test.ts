@@ -2,7 +2,14 @@
 import * as fs from 'fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CardTooLongError, MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
+import {
+  APPROVE_OPTION,
+  CardTooLongError,
+  MAX_CARD_QUESTION_LENGTH,
+  REJECT_OPTION,
+  REJECT_WITH_REASON_OPTION,
+  type RawOption,
+} from '../../channels/ask-question.js';
 import { initTestDb, closeDb, runMigrations } from '../../db/index.js';
 import { createAgentGroup } from '../../db/agent-groups.js';
 import { createMessagingGroup } from '../../db/messaging-groups.js';
@@ -358,5 +365,62 @@ describe('requestApproval card thread', () => {
 
   it('posts at the top level when the session has no thread', async () => {
     expect(await cardThreadFor('mg-dm-1', null)).toBeNull();
+  });
+});
+
+describe('requestApproval options', () => {
+  it('persists normalized options and delivers a single-option ask_question payload when custom options are provided', async () => {
+    const deliver = vi.fn<ChannelDeliveryAdapter['deliver']>().mockResolvedValue('pm-single');
+    setDeliveryAdapter({ deliver });
+    const cancelOption: RawOption[] = [
+      { label: 'Cancel handoff', selectedLabel: '❌ Handoff canceled', value: REJECT_OPTION, style: 'danger' },
+    ];
+
+    const id = await requestApproval({
+      session,
+      agentName: 'browser',
+      action: 'single_option_card',
+      payload: { stopId: 'stop-1' },
+      title: 'Finish security check',
+      question: 'Open the browser handoff link to continue.',
+      options: cancelOption,
+    });
+
+    expect(id).not.toBeNull();
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const card = JSON.parse(deliver.mock.calls[0]![4]) as { options: RawOption[] };
+    expect(card.options).toEqual(cancelOption);
+    const [row] = await getPendingApprovalsByAction('single_option_card');
+    expect(JSON.parse(row.options_json)).toEqual([
+      { label: 'Cancel handoff', selectedLabel: '❌ Handoff canceled', value: REJECT_OPTION, style: 'danger' },
+    ]);
+  });
+
+  it('preserves the default three-button approval options when options are omitted', async () => {
+    const deliver = vi.fn<ChannelDeliveryAdapter['deliver']>().mockResolvedValue('pm-default');
+    setDeliveryAdapter({ deliver });
+
+    const id = await requestApproval({
+      session,
+      agentName: 'Agent',
+      action: 'default_options_card',
+      payload: {},
+      title: 'Test Approval',
+      question: 'Approve the thing?',
+    });
+
+    expect(id).not.toBeNull();
+    const card = JSON.parse(deliver.mock.calls[0]![4]) as { options: Array<{ value?: string }> };
+    expect(card.options.map((option) => option.value)).toEqual([
+      APPROVE_OPTION,
+      REJECT_OPTION,
+      REJECT_WITH_REASON_OPTION,
+    ]);
+    const [row] = await getPendingApprovalsByAction('default_options_card');
+    expect((JSON.parse(row.options_json) as Array<{ value: string }>).map((option) => option.value)).toEqual([
+      APPROVE_OPTION,
+      REJECT_OPTION,
+      REJECT_WITH_REASON_OPTION,
+    ]);
   });
 });

@@ -51,6 +51,9 @@ const ONE_AGENT_CHANNEL = normalizeOptions([
   { label: 'Connect new agent', value: 'new_agent' },
   { label: 'Reject', value: 'reject' },
 ]);
+const SINGLE_CANCEL = normalizeOptions([
+  { label: 'Cancel handoff', selectedLabel: '❌ Handoff canceled', value: 'reject', style: 'danger' },
+]);
 
 function question(options = YES_NO, extra: Partial<QuestionRender> = {}): QuestionRender {
   return { title: 'Book the room', kind: 'question', options, ...extra };
@@ -203,6 +206,23 @@ describe('readAnswer — the words an answer may be', () => {
     expect(readAnswer('Connect new agent please', options, 'leading')).toEqual({ value: 'new_agent' });
     expect(readAnswer('connect', options, 'whole')).toEqual({ value: 'connect' });
   });
+
+  it('requires an exact whole-message option number or label for single-option cards, with no prefix or trailing prose', () => {
+    expect(readAnswer('1', SINGLE_CANCEL, 'leading')).toEqual({ value: 'reject' });
+    expect(readAnswer('(1)', SINGLE_CANCEL, 'leading')).toEqual({ value: 'reject' });
+    expect(readAnswer('Cancel handoff', SINGLE_CANCEL, 'leading')).toEqual({ value: 'reject' });
+    expect(readAnswer('cancel handoff!', SINGLE_CANCEL, 'leading')).toEqual({ value: 'reject' });
+    expect(readAnswer('Cancel handoff, drop the whole thing', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('1, drop the whole thing', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('Cancel, drop the whole thing', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('Cancel, try buying on StubHub instead', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('c', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('can', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('Cancel', SINGLE_CANCEL, 'leading')).toBeUndefined();
+    expect(readAnswer('c', SINGLE_CANCEL, 'whole')).toBeUndefined();
+    expect(readAnswer('can', SINGLE_CANCEL, 'whole')).toBeUndefined();
+    expect(readAnswer('no', SINGLE_CANCEL, 'leading')).toBeUndefined();
+  });
 });
 
 describe('reactionAnswer — 👍 and 👎', () => {
@@ -215,6 +235,8 @@ describe('reactionAnswer — 👍 and 👎', () => {
   it('answers nothing but an approve/reject request, and no other emoji', () => {
     expect(reactionAnswer('thumbs_up', CHANNEL)).toBeUndefined();
     expect(reactionAnswer('thumbs_up', YES_NO)).toBeUndefined();
+    expect(reactionAnswer('thumbs_up', SINGLE_CANCEL)).toBeUndefined();
+    expect(reactionAnswer('thumbs_down', SINGLE_CANCEL)).toBeUndefined();
     expect(reactionAnswer('heart', APPROVAL)).toBeUndefined();
   });
 });
@@ -388,6 +410,44 @@ describe('createAnswers — the rule', () => {
 
     expect(await desk.write('@Noel 3', 30, { platformId: ROOM, quote: { messageId: request } })).toBe(true);
     expect(desk.answered.map((answer) => answer.value)).toEqual(['thu']);
+  });
+
+  it('matches a single-option card only on exact quoted number or label, leaving trailing prose and reactions for the conversation', async () => {
+    const desk = await startDesk();
+    const request = await desk.post(DM, 'takeover-1', approval(SINGLE_CANCEL), 0);
+
+    expect(await desk.write('1', 10)).toBe(false);
+    expect(await desk.write('Cancel handoff', 15)).toBe(false);
+    expect(await desk.react(request, 'thumbs_up')).toBe(false);
+    expect(await desk.react(request, 'thumbs_down')).toBe(false);
+    for (const [index, reply] of [
+      'Cancel, try buying on StubHub instead',
+      'Cancel handoff, drop the whole thing',
+      '1, drop the whole thing',
+      'Cancel, drop the whole thing',
+      'c',
+      'can',
+      'Cancel',
+      '@Noel Cancel handoff, try StubHub instead',
+    ].entries()) {
+      expect(await desk.write(reply, 20 + index, { quote: { messageId: request } }), reply).toBe(false);
+    }
+    expect(desk.answered).toEqual([]);
+
+    expect(await desk.write('Cancel handoff', 40, { quote: { messageId: request } })).toBe(true);
+    expect(desk.answered).toEqual([
+      { questionId: 'takeover-1', value: 'reject', userId: JUNO, messageId: request, platformId: DM },
+    ]);
+
+    const second = await desk.post(DM, 'takeover-2', approval(SINGLE_CANCEL), 50);
+    expect(await desk.write('1', 60, { quote: { messageId: second } })).toBe(true);
+    expect(desk.answered[1]).toEqual({
+      questionId: 'takeover-2',
+      value: 'reject',
+      userId: JUNO,
+      messageId: second,
+      platformId: DM,
+    });
   });
 });
 

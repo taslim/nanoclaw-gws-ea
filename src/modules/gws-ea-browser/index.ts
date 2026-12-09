@@ -29,6 +29,7 @@ import {
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserSiteLeasesMigration,
+  browserTakeoverMigration,
 } from './migration.js';
 import { BrowserStore } from './db.js';
 import { freePressInProgress } from './free-press.js';
@@ -69,8 +70,19 @@ import {
 import { registerPurchaseOutcomeDelivery } from './purchase-outcome.js';
 import { registerReservationGuaranteeDelivery } from './reservation-guarantee.js';
 import { recoverConsentOutcomes, registerConsentGrantsDelivery, requestConsentAction } from './consent-approval.js';
+import {
+  configureTakeoverQueue,
+  configureTakeoverSessionHooks,
+  disconnectLiveBrowserTakeovers,
+  recoverTakeoverOutcomes,
+  requestTakeoverAction,
+  shutdownBrowserTakeovers,
+  sweepBrowserTakeovers,
+} from './takeover-approval.js';
+import { takeoverSessions } from './takeover-session.js';
 import { registerDisclosureDelivery } from './disclosures.js';
 import { loginsWebMount } from './web/mount.js';
+import { browserTakeoverWebMount } from './takeover-mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
 import { watchAction, listWatchesAction, cancelWatchAction, watchBookAction } from './watches.js';
 
@@ -80,6 +92,7 @@ import { notifyOrphanCredentialAttempts } from './credential-operations.js';
 import { createBrowserWatchScheduler, repairBrowserWatchChecks, type BrowserWatchScheduler } from './scheduler.js';
 
 configureBrowserSiteInfo({ recipes: readRecipeSiteInfo, vault: readVaultSiteInfo });
+configureTakeoverSessionHooks(takeoverSessions.hooks);
 
 registerMigration(browserSiteLeasesMigration);
 registerMigration(browserQueueMigration);
@@ -100,6 +113,7 @@ registerMigration(browserConsentOutcomesMigration);
 registerMigration(browserSignInAssistantOnlyMigration);
 registerMigration(browserFreeAttemptsRetiredMigration);
 registerMigration(browserWatchAddressMigration);
+registerMigration(browserTakeoverMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -109,6 +123,7 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
     isContainerRunning(job.browser_session_id) ||
     (await store.hasPending(jobId)) ||
     (await store.hasCheckoutPageHold(jobId)) ||
+    (await store.hasTakeoverPageHold(jobId)) ||
     // A free booking's verification dialog waits on a code the site texted, within the site's hold on the table.
     freePressInProgress(jobId)
   );
@@ -121,6 +136,7 @@ let watchScheduler: BrowserWatchScheduler | undefined;
 let reconcileTimer: NodeJS.Timeout | undefined;
 let reconciling = false;
 let detachHostAbort: (() => void) | undefined;
+let detachTakeoverDisconnect: (() => void) | undefined;
 onContainerStopped(() => runtime.releaseUnusedPages());
 onHostStart(async ({ signal }) => {
   const closeAdmission = (): void => runtime.closeAdmission();
@@ -130,6 +146,13 @@ onHostStart(async ({ signal }) => {
   setBrowserAdmissionReady(false);
   const activeQueue = getBrowserQueue();
   configureBrowserCancellation(activeQueue);
+  configureTakeoverQueue(activeQueue);
+  detachTakeoverDisconnect?.();
+  detachTakeoverDisconnect = runtime.onDisconnected(() => {
+    void disconnectLiveBrowserTakeovers(activeQueue).catch(() =>
+      log.warn('Browser takeovers could not be disconnected', { reason: 'disconnected' }),
+    );
+  });
   let recovered = false;
   const optional = async (operation: () => Promise<void>): Promise<boolean> => {
     // Optional capability failures must not stop messaging or later cleanup.
@@ -180,6 +203,8 @@ onHostStart(async ({ signal }) => {
       () => sweepBrowserJobSessions(),
       () => cleanupBrowserSignInMail(),
       () => recoverConsentOutcomes(),
+      () => sweepBrowserTakeovers(activeQueue),
+      () => recoverTakeoverOutcomes(activeQueue),
       () => notifyOrphanCredentialAttempts(),
       () => sweepBrowserPurchaseState(activeQueue),
       () => notifyPendingIncidents(),
@@ -216,6 +241,7 @@ export const browserActions: BrowserActions = {
   save_recipe: saveRecipeAction,
   run_recipe: runRecipeAction,
   request_consent: requestConsentAction,
+  request_takeover: requestTakeoverAction,
   purchase: purchaseAction,
   browser_purchase_commit: purchaseCommitAction,
   watch: watchAction,
@@ -252,6 +278,7 @@ registerBrowserActionDelivery('sign_in_code', getBrowserQueue);
 registerBrowserActionDelivery('save_recipe', getBrowserQueue);
 registerBrowserActionDelivery('run_recipe', getBrowserQueue);
 registerBrowserActionDelivery('request_consent', getBrowserQueue);
+registerBrowserActionDelivery('request_takeover', getBrowserQueue);
 for (const name of ['watch', 'list_watches', 'cancel_watch'] as const)
   registerBrowserActionDelivery(name, getBrowserQueue);
 registerBrowserCancellationDelivery(getBrowserQueue);
@@ -262,6 +289,7 @@ registerReservationGuaranteeDelivery();
 registerConsentGrantsDelivery();
 registerDisclosureDelivery();
 registerWebMount(loginsWebMount);
+registerWebMount(browserTakeoverWebMount);
 registerCredentialAuthorityDelivery(getBrowserQueue);
 
 export {
@@ -285,14 +313,24 @@ onHostShutdown(async () => {
   runtime.closeAdmission();
   detachHostAbort?.();
   detachHostAbort = undefined;
+  detachTakeoverDisconnect?.();
+  detachTakeoverDisconnect = undefined;
   setBrowserAdmissionReady(false);
   if (reconcileTimer) clearInterval(reconcileTimer);
   reconcileTimer = undefined;
   const scheduler = watchScheduler;
   watchScheduler = undefined;
+  let takeoverShutdownError: unknown;
   try {
+    try {
+      await shutdownBrowserTakeovers(queue);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- shutdown must still stop scheduler, queue, and Chrome runtime before rethrowing
+    } catch (error) {
+      takeoverShutdownError = error;
+    }
     const stopped = await Promise.allSettled([scheduler?.stop(), queue?.stop(), runtime.shutdown()]);
     const failure = stopped.find((result) => result.status === 'rejected');
+    if (takeoverShutdownError !== undefined) throw takeoverShutdownError;
     if (failure?.status === 'rejected') throw failure.reason;
   } finally {
     try {

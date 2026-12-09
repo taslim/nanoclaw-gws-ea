@@ -13,7 +13,13 @@ import {
   type PinnedBrowserRef,
 } from './observe.js';
 import { browserPageReplayUrl, collectSecretFields, redactPageText } from './page-privacy.js';
-import { credentialSiteHeldByOther, browserSite, SiteLeaseStore, type SiteLease } from './leases.js';
+import {
+  credentialSiteHeldByOther,
+  hasActiveTakeoverOnSite,
+  browserSite,
+  SiteLeaseStore,
+  type SiteLease,
+} from './leases.js';
 import { merchantSignatureFor } from './merchant-read.js';
 import type { ReservationAvailability, ReservationPolicy } from './merchant-contract.js';
 import { browserAvailability } from './availability.js';
@@ -177,6 +183,7 @@ async function readAtAddress<T>(
   const siteAccess: BrowserSiteAccess = async (url) => {
     await context.assertActive();
     if (registrableDomain(url.href) !== site) return 'blocked_address';
+    if (await hasActiveTakeoverOnSite(site, context.store.db)) return 'site_busy';
     if (await credentialSiteHeldByOther(context.job.id, site)) return 'site_busy';
     // The job takes the site as its own navigation would, and gives it up with its other sites.
     const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, url.href);
@@ -367,6 +374,7 @@ export async function runBrowserWatchCheck(
   signal: AbortSignal,
 ): Promise<BrowserWatchCheckResult> {
   const db = queue.store.db;
+  if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'site_busy' };
   if (await credentialSiteHeldByOther(input.jobId, input.site)) return { status: 'site_busy' };
   const initial = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
   if (initial && initial.job_id !== input.jobId && !(await pendingCheckout(queue, initial)))
@@ -402,6 +410,7 @@ export async function runBrowserWatchCheck(
       const siteAccess = async (url: URL): Promise<'ordinary' | 'site_busy' | 'blocked_address'> => {
         await assertActive();
         if (registrableDomain(url.href) !== input.site) return 'blocked_address';
+        if (await hasActiveTakeoverOnSite(input.site, db)) return 'site_busy';
         if (await credentialSiteHeldByOther(input.jobId, input.site)) return 'site_busy';
         const lease = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
         if (lease) {

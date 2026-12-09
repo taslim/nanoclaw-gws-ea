@@ -45,10 +45,17 @@ import {
   pinBrowserRefs,
   readBrowserRef,
   hasBrowserChallenge,
+  isInteractiveChallenge,
   type BrowserRef,
   type PinnedBrowserRef,
 } from './observe.js';
-import { pageMayShowSecret } from './page-privacy.js';
+import { mainDocumentLoader, pageMayShowSecret, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
+import {
+  clearChallengeSuppression,
+  getSuppressedChallengeOutcome,
+  recordChallengeStop,
+  supersedeOpenChallengeStops,
+} from './takeover-store.js';
 import { browserAvailability } from './availability.js';
 
 import { browserOperationId, type BrowserOperationContext, type BrowserQueuedAction } from './actions.js';
@@ -78,6 +85,7 @@ import {
   type BrowserBatchResult,
   type BrowserBatchOptions,
   type BrowserBatch,
+  type BrowserChallengeStopView,
   type BrowserCommitmentContinuation,
 } from './actions.js';
 import {
@@ -476,7 +484,10 @@ async function executeBatch(
   let stop: BatchStopState | undefined;
   /** The wordings a consent stop names, with the stop ids the job asks the principal with. */
   let consent: readonly ConsentStopView[] | undefined;
+  let challenge: BrowserChallengeStopView | undefined;
   let unapproved: UnapprovedCommit | undefined;
+  let completedMutationOrNav = false;
+  let completedNavOrSubmit = false;
   /** A free checkout's press, or the earlier one a repeat would have repeated: either ends the batch. */
   let press: FreePressAnswer | undefined;
   let repeatSafe = true;
@@ -834,6 +845,15 @@ async function executeBatch(
           if (commit) throw new UnapprovedCommitStop(commit);
         }
         results[index] = { index, status: 'completed', ...data, ...(trace ? { trace_index: trace.index } : {}) };
+        if (
+          navigation !== before ||
+          ['navigate', 'click', 'type', 'select', 'key', 'form_input', 'upload', 'download'].includes(action.kind)
+        ) {
+          completedMutationOrNav = true;
+        }
+        if (navigation !== before || action.kind === 'navigate' || pressed) {
+          completedNavOrSubmit = true;
+        }
         // Later actions were aimed at the checkout as it stood before the press; the agent reads what it opened.
         if (press) {
           stop = { reason: press.status };
@@ -940,14 +960,70 @@ async function executeBatch(
     }
     // The whole page, not the agent's cut of it, decides what the page shows.
     const pageText = observation ? observedPageText(page) : '';
-    if (observation && (!stop || stop.reason === 'navigated') && hasBrowserChallenge(pageText)) {
-      stop = { reason: 'challenge' };
+    const canTrackChallengeStops =
+      context.kind === 'request' &&
+      !options.readOnly &&
+      !options.siteAccess &&
+      typeof context.store.db.hasTable === 'function' &&
+      (await context.store.db.hasTable('gws_ea_browser_challenge_stops'));
+    if (canTrackChallengeStops && (completedMutationOrNav || completedNavOrSubmit)) {
+      await Promise.all([
+        completedMutationOrNav ? supersedeOpenChallengeStops(context.store.db, context.job.id) : undefined,
+        completedNavOrSubmit ? clearChallengeSuppression(context.store.db, context.job.id) : undefined,
+      ]);
     }
+    const hasHardSignInWall = /(?:sign in to continue|log in to continue)/iu.test(pageText);
+    const hasPleaseSignIn = /\bplease sign in\b/iu.test(pageText);
+    const hasOptionalSignInPrompt =
+      /\bplease sign in\s+(?:to\s+(?:view|see|check|track|manage|save|access|leave|post|write|rate|review|favorite|bookmark)|for\s+)/iu.test(
+        pageText,
+      );
     if (
       observation &&
       (!stop || stop.reason === 'navigated') &&
-      /(?:sign in to continue|log in to continue|please sign in)/iu.test(pageText)
+      (hasHardSignInWall || (hasPleaseSignIn && !hasOptionalSignInPrompt))
     ) {
+      stop = { reason: 'sign_in_wall' };
+    }
+    const interactiveChallenge =
+      observation && !page.isClosed() && (!stop || stop.reason === 'navigated')
+        ? await isInteractiveChallenge(page, pageText)
+        : false;
+    if (
+      observation &&
+      (!stop || stop.reason === 'navigated') &&
+      (hasBrowserChallenge(pageText) || interactiveChallenge)
+    ) {
+      const stopSite = !page.isClosed() ? registrableSite(page.url()) : undefined;
+      const stopUrl =
+        stopSite && !page.isClosed()
+          ? (sanitizeBrowserUrl(page, page.url()) ?? redactPageText(page, page.url()))
+          : undefined;
+      const documentLoader =
+        canTrackChallengeStops && stopSite && !page.isClosed()
+          ? ((await mainDocumentLoader(page).catch(() => undefined)) ?? null)
+          : null;
+      const suppressed =
+        canTrackChallengeStops && stopUrl
+          ? await getSuppressedChallengeOutcome(context.store.db, context.job.id, stopUrl, documentLoader)
+          : undefined;
+      const allowHandedBackContinue = suppressed?.status === 'handed_back' && !completedNavOrSubmit;
+      if (!allowHandedBackContinue) {
+        stop = { reason: 'challenge' };
+        if (canTrackChallengeStops && interactiveChallenge && stopSite && stopUrl && !suppressed && !page.isClosed()) {
+          const fallbackUrl = sanitizeBrowserUrl(page, page.url()) ?? '';
+          const recorded = await recordChallengeStop(context.store.db, {
+            jobId: context.job.id,
+            site: stopSite,
+            url: stopUrl,
+            fallbackUrl,
+            documentLoader,
+          });
+          challenge = { stop_id: recorded.id, site: recorded.site, url: recorded.url };
+        }
+      }
+    }
+    if (observation && (!stop || stop.reason === 'navigated') && hasPleaseSignIn) {
       stop = { reason: 'sign_in_wall' };
     }
     continuation =
@@ -990,6 +1066,7 @@ async function executeBatch(
           }
         : { status: 'completed' as const }),
       ...(consent ? { consent } : {}),
+      ...(challenge ? { challenge } : {}),
       ...(press ? { press: pressFacts(press) } : {}),
       actions: results,
       ...(recording ? { recording } : {}),

@@ -1364,3 +1364,203 @@ describe('submission hold (site confinement and secret-value exfiltration)', () 
     expect(holdRefusesDocument(hold, { url: 'https://collector.example/login', method: 'POST' }, undefined)).toBe(true);
   });
 });
+
+it('supports pushPolicyScope with same-URL challenge POST admission, straddling isAborted teardown, and browser-level takeover script blocking', async () => {
+  const fixture = guardedPageFixture('https://shop.example/buy/tickets', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  let next = 0;
+  const pause = async (
+    url: string,
+    method = 'GET',
+    resourceType = 'Document',
+    frameId = 'fixture-page',
+  ): Promise<string | undefined> => {
+    const requestId = `takeover-${next++}`;
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      frameId,
+      resourceType,
+      request: { url, method, headers: {} },
+    });
+    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
+    return fixture.answers.get(requestId);
+  };
+
+  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => undefined);
+
+  // Active takeover script blocking blocks payment Fetch POST even outside duringAction.
+  guard.setTakeoverScriptBlocking(true);
+  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
+  expect(await pause('https://hcaptcha.com/checkcaptcha', 'POST', 'Fetch')).toBe('continued');
+
+  let aborted = false;
+  let releaseBeforeNav: (() => void) | undefined;
+  const refusedReasons: string[] = [];
+  const scope = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    admitChallengePostOriginPath: 'https://shop.example/buy/tickets',
+    isAborted: () => aborted,
+    beforeNavigate: async (url) => {
+      if (url.hostname === 'straddle.example') {
+        await new Promise<void>((resolve) => {
+          releaseBeforeNav = resolve;
+        });
+      }
+      return 'ordinary';
+    },
+    onRefused: (reason) => {
+      refusedReasons.push(reason);
+    },
+  });
+
+  // Same-URL challenge verification POST on /buy/tickets succeeds once (and disarms), while
+  // unmarked checkout POSTs, child-frame POSTs, purchase-action queries, and cross-route POSTs stay refused.
+  expect(await pause('https://shop.example/buy/tickets', 'POST')).toBe('refused');
+  expect(await pause('https://shop.example/buy/tickets?action=place_order&__cf_chl_tk=abc', 'POST')).toBe('refused');
+  const subframeId = `takeover-${next++}`;
+  fixture.gateEvents.get('Fetch.requestPaused')?.({
+    requestId: subframeId,
+    frameId: 'child-iframe',
+    resourceType: 'Document',
+    request: { url: 'https://shop.example/buy/tickets?__cf_chl_tk=abc', method: 'POST', headers: {} },
+  });
+  await vi.waitFor(() => expect(fixture.answers.has(subframeId)).toBe(true));
+  expect(fixture.answers.get(subframeId)).toBe('refused');
+
+  expect(await pause('https://shop.example/buy/tickets?__cf_chl_tk=abc', 'POST')).toBe('continued');
+  // Single-use: a second POST even with a challenge query token is refused once disarmed.
+  expect(await pause('https://shop.example/buy/tickets?__cf_chl_tk=second', 'POST')).toBe('refused');
+  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
+  expect(refusedReasons).toEqual(['purchase_control', 'purchase_control', 'purchase_control', 'purchase_control']);
+
+  // Explicit checkout/commit routes never downgrade even with a challenge query token.
+  const checkoutScope = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    admitChallengePostOriginPath: 'https://shop.example/checkout',
+  });
+  expect(await pause('https://shop.example/checkout?action=place_order&__cf_chl_tk=abc', 'POST')).toBe('refused');
+  checkoutScope.pop();
+
+  const payScope = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    admitChallengePostOriginPath: 'https://shop.example/pay',
+  });
+  expect(await pause('https://shop.example/pay', 'POST')).toBe('refused');
+  payScope.pop();
+
+  // Straddling Fetch.requestPaused navigation aborted atomically right before allow without mutating leasedSite.
+  const straddleId = `takeover-${next++}`;
+  fixture.gateEvents.get('Fetch.requestPaused')?.({
+    requestId: straddleId,
+    frameId: 'fixture-page',
+    resourceType: 'Document',
+    request: { url: 'https://straddle.example/next', method: 'GET', headers: {} },
+  });
+  await vi.waitFor(() => expect(releaseBeforeNav).toBeDefined());
+  aborted = true;
+  scope.pop();
+  releaseBeforeNav!();
+  await vi.waitFor(() => expect(fixture.answers.has(straddleId)).toBe(true));
+  expect(fixture.answers.get(straddleId)).toBe('refused');
+
+  // leasedSite remained shop.example, NOT straddle.example.
+  expect(await pause('https://straddle.example/after', 'GET')).toBe('refused');
+  expect(await pause('https://shop.example/after', 'GET')).toBe('continued');
+
+  guard.setTakeoverScriptBlocking(false);
+  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('continued');
+});
+
+it('blocks plain top-level POSTs under blockUnadmittedTopLevelPost and consumes single-use challenge POST only after abort checks', async () => {
+  const fixture = guardedPageFixture('https://shop.example/challenge', {
+    frame: { id: 'fixture-page' },
+    childFrames: [{ frame: { id: 'child-iframe' } }],
+  });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  let next = 0;
+  const dispatchPause = (url: string, method = 'GET', frameId = 'fixture-page'): string => {
+    const requestId = `takeover-post-${next++}`;
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      frameId,
+      resourceType: 'Document',
+      request: { url, method, headers: {} },
+    });
+    return requestId;
+  };
+  const pause = async (url: string, method = 'GET', frameId = 'fixture-page'): Promise<string | undefined> => {
+    const requestId = dispatchPause(url, method, frameId);
+    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
+    return fixture.answers.get(requestId);
+  };
+
+  let challengeOriginPath: string | undefined = 'https://shop.example/challenge';
+  let aborted = false;
+  let releasePending: (() => void) | undefined;
+  const scope1 = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    blockUnadmittedTopLevelPost: true,
+    get admitChallengePostOriginPath() {
+      return challengeOriginPath;
+    },
+    onChallengePostAdmitted: () => {
+      challengeOriginPath = undefined;
+    },
+    isAborted: () => aborted,
+    beforeNavigate: async () => {
+      await new Promise<void>((resolve) => {
+        releasePending = resolve;
+      });
+      return 'ordinary';
+    },
+  });
+
+  // Plain top-level POST without commit vocabulary (e.g. POST /checkout) is refused before beforeNavigate.
+  expect(await pause('https://shop.example/checkout', 'POST')).toBe('refused');
+  // Subframe POST (e.g. OOPIF hCaptcha widget verification) is not blocked by top-level POST policy.
+  const iframePost = dispatchPause('https://hcaptcha.com/verify', 'POST', 'child-iframe');
+  await vi.waitFor(() => expect(releasePending).toBeDefined());
+  releasePending!();
+  releasePending = undefined;
+  await vi.waitFor(() => expect(fixture.answers.has(iframePost)).toBe(true));
+  expect(fixture.answers.get(iframePost)).toBe('continued');
+
+  // If a viewer is aborted during beforeNavigate for a challenge POST, the single-use allowance is preserved.
+  const abortedPost = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=first', 'POST');
+  await vi.waitFor(() => expect(releasePending).toBeDefined());
+  aborted = true;
+  scope1.pop();
+  releasePending!();
+  releasePending = undefined;
+  await vi.waitFor(() => expect(fixture.answers.has(abortedPost)).toBe(true));
+  expect(fixture.answers.get(abortedPost)).toBe('refused');
+  expect(challengeOriginPath).toBe('https://shop.example/challenge');
+
+  // Under a replacement viewer, two concurrent challenge POSTs admit at most one and disarm atomically.
+  const resolvers: Array<() => void> = [];
+  const scope2 = guard.pushPolicyScope({
+    leasedSite: 'shop.example',
+    blockUnadmittedTopLevelPost: true,
+    get admitChallengePostOriginPath() {
+      return challengeOriginPath;
+    },
+    onChallengePostAdmitted: () => {
+      challengeOriginPath = undefined;
+    },
+    beforeNavigate: async () => {
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      return 'ordinary';
+    },
+  });
+  const firstRace = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=race1', 'POST');
+  const secondRace = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=race2', 'POST');
+  await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+  resolvers[0]();
+  resolvers[1]();
+  await vi.waitFor(() => expect(fixture.answers.has(firstRace) && fixture.answers.has(secondRace)).toBe(true));
+  expect([fixture.answers.get(firstRace), fixture.answers.get(secondRace)].sort()).toEqual(['continued', 'refused']);
+  expect(challengeOriginPath).toBeUndefined();
+  scope2.pop();
+});

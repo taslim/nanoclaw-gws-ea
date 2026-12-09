@@ -15,11 +15,33 @@ import { browserAvailability } from './availability.js';
 import { errandSource, hasBrowserAccess } from './access.js';
 import { BrowserStore, type BrowserJob } from './db.js';
 import { credentialAttempts } from './credential-attempts.js';
-import { heldCredentialSites, SiteLeaseStore } from './leases.js';
+import {
+  beginTakeoverSettlementLock,
+  heldCredentialSites,
+  SiteLeaseStore,
+  type TakeoverSettlementLock,
+} from './leases.js';
 import { PurchaseAuthorityStore } from './authority.js';
 import { detachPurchaseCards, finishPurchaseCardWithdrawals } from './cards.js';
 import { formatMoney, hasPurchaseDueNow, hasPurchaseTotal, type PurchaseFacts } from './fingerprint.js';
 import { loadPrincipalClock } from './watch-policy.js';
+import {
+  cancelJobTakeoversInTransaction,
+  clearPendingTakeoverWaiters,
+  getActiveTakeoverForJob,
+  hasActiveTakeover,
+  parseLeasedSites,
+  releaseAllJobLeasesForStop,
+  type SettleTakeoverResult,
+} from './takeover-store.js';
+import {
+  creatingTakeoverCards,
+  deferFailedTakeoverLeaseRelease,
+  deliverTakeoverOutcome,
+  finalizeTakeoverSideEffects,
+  isTakeoverLockRetained,
+  takeoverWaiterEventId,
+} from './takeover-approval.js';
 
 import type { BrowserQueue } from './queue.js';
 
@@ -29,6 +51,11 @@ export interface BrowserJobCard {
   readonly site: string;
   readonly total?: string;
   readonly due_now?: string;
+  readonly expires: string;
+}
+/** An active principal security-check handoff; `expires` is on the principal's clock. */
+export interface BrowserJobTakeover {
+  readonly site: string;
   readonly expires: string;
 }
 /**
@@ -46,6 +73,7 @@ export interface BrowserJobView {
   readonly state: BrowserJobState;
   readonly held_sites: readonly string[];
   readonly open_card?: BrowserJobCard;
+  readonly open_takeover?: BrowserJobTakeover;
   readonly unconfirmed?: readonly BrowserJobUnconfirmed[];
   /** The delivered report's raw text; the rendering boundary frames it as untrusted. */
   readonly last_report?: { readonly at: string; readonly text: string };
@@ -156,6 +184,15 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
         job.id,
       )
     : undefined;
+  const activeTakeover = await getActiveTakeoverForJob(store.db, job.id);
+  let openTakeover: BrowserJobTakeover | undefined;
+  if (activeTakeover?.expires_at) {
+    const clock = await loadPrincipalClock();
+    openTakeover = {
+      site: activeTakeover.site,
+      expires: formatLocalTimeWithZone(activeTakeover.expires_at, clock(activeTakeover.expires_at)),
+    };
+  }
   const report = await withExistingMailboxSession(browser, job.browser_session_id, (mailbox) =>
     mailbox.getLatestDeliveredAgentReport(job.source_agent_group_id),
   );
@@ -173,7 +210,7 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
     job,
     state: job.cancelled
       ? 'cancelled'
-      : card || watchCard
+      : card || watchCard || activeTakeover
         ? 'awaiting_principal'
         : running || leases.length > 0
           ? 'working'
@@ -184,6 +221,7 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
               : 'idle',
     held_sites: leases.map((lease) => lease.site),
     ...(await purchaseState(store, job.id)),
+    ...(openTakeover ? { open_takeover: openTakeover } : {}),
     ...(text === undefined || !report ? {} : { last_report: { at: report.timestamp, text } }),
   };
 }
@@ -194,6 +232,9 @@ export interface BrowserJobCancellation {
   readonly job: BrowserJob;
   readonly waitingJobs: readonly string[];
   readonly withdrawnCards?: readonly PendingApproval[];
+  readonly settledTakeover?: Extract<SettleTakeoverResult, { readonly transitioned: true }>;
+  readonly settlementLock?: TakeoverSettlementLock;
+  readonly deferredLeaseRelease?: 'all' | 'takeover';
 }
 
 /** A purchase commit or watch booking in progress, which finishes and reports before cancellation completes. */
@@ -233,6 +274,11 @@ export async function cancelBrowserJobInTransaction(
   const withdrawnCards = purchases ? await detachPurchaseCards(job.id, 'withdrawn') : [];
   if (await store.db.hasTable('gws_ea_browser_watches'))
     withdrawnCards.push(...(await detachBrowserWatchCards(job.id, 'cancelled')));
+  const takeovers = await cancelJobTakeoversInTransaction(store.db, job.id, {
+    deferApprovalDetachFor: creatingTakeoverCards,
+    releaseLeases: false,
+  });
+  const settledTakeover = takeovers.settled?.transitioned ? takeovers.settled : undefined;
   // No authority the job has not used survives it: nothing was disclosed for these.
   await credentialAttempts.abandonForJob(job.id);
   // Read after abandoning, so an attempt whose disclosure won the race keeps the job live.
@@ -242,15 +288,47 @@ export async function cancelBrowserJobInTransaction(
       new Date().toISOString(),
       job.id,
     );
-    return { status: 'in_progress', thread, job, waitingJobs: [], withdrawnCards };
+    const settlementLock = settledTakeover
+      ? beginTakeoverSettlementLock(job.id, parseLeasedSites(settledTakeover.stop.leased_sites_json))
+      : undefined;
+    return {
+      status: 'in_progress',
+      thread,
+      job,
+      waitingJobs: [],
+      withdrawnCards,
+      ...(settledTakeover ? { settledTakeover, settlementLock, deferredLeaseRelease: 'takeover' as const } : {}),
+    };
   }
   await store.db.run(
     'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
     new Date().toISOString(),
     job.id,
   );
-  const waitingJobs = await new SiteLeaseStore(store.db).release(job.id);
-  return { status: 'cancelled', thread, job, waitingJobs, withdrawnCards };
+  if (settledTakeover) {
+    const settlementLock = beginTakeoverSettlementLock(
+      job.id,
+      parseLeasedSites(settledTakeover.stop.leased_sites_json),
+    );
+    return {
+      status: 'cancelled',
+      thread,
+      job,
+      waitingJobs: [],
+      withdrawnCards,
+      settledTakeover,
+      settlementLock,
+      deferredLeaseRelease: 'all',
+    };
+  }
+  const leaseWaitingJobs = await new SiteLeaseStore(store.db).release(job.id);
+  return {
+    status: 'cancelled',
+    thread,
+    job,
+    waitingJobs: leaseWaitingJobs,
+    withdrawnCards,
+  };
 }
 
 let cancellationQueue: BrowserQueue | undefined;
@@ -281,12 +359,158 @@ export async function finishBrowserJobCancellation(
           );
     })(),
     (async () => {
-      if (!queue || result.status === 'already_cancelled' || result.status === 'in_progress') return;
+      const stopId = result.settledTakeover?.stop.id;
+      let takeoverError: unknown;
+      type InterruptBarrier =
+        | { readonly state: 'running'; readonly done: Promise<void> }
+        | { readonly state: 'succeeded' }
+        | { readonly state: 'failed' };
+      let resolveInterruptAttempt!: () => void;
+      const initialInterruptDone = new Promise<void>((resolve) => {
+        resolveInterruptAttempt = resolve;
+      });
+      let interruptBarrier: InterruptBarrier = { state: 'running', done: initialInterruptDone };
+      const currentBarrier = (): InterruptBarrier => interruptBarrier;
+      const settleInterruptAttempt = (next: 'succeeded' | 'failed'): void => {
+        if (interruptBarrier.state === 'running') {
+          interruptBarrier = { state: next };
+          resolveInterruptAttempt();
+        }
+      };
+      const prepareBeforeRelease = async (): Promise<boolean> => {
+        const barrier = currentBarrier();
+        if (barrier.state === 'succeeded') return true;
+        if (barrier.state === 'running') {
+          await barrier.done;
+          return currentBarrier().state === 'succeeded';
+        }
+        if (!queue) {
+          interruptBarrier = { state: 'succeeded' };
+          return true;
+        }
+        try {
+          await queue.interruptJob(result.job.id, running);
+          await queue.runtime.closeJob(result.job.id).catch(() => undefined);
+          interruptBarrier = { state: 'succeeded' };
+          return true;
+        } catch (error) {
+          await queue.runtime.closeJob(result.job.id).catch(() => undefined);
+          throw error;
+        }
+      };
       try {
-        await queue.interruptJob(result.job.id, running);
+        if (result.settledTakeover) {
+          /* eslint-disable no-catch-all/no-catch-all -- card/notification failures after safe teardown must not skip job cancellation cleanup */
+          try {
+            await finalizeTakeoverSideEffects(result.settledTakeover, {
+              runtime: queue?.runtime,
+              wakeWaiters:
+                result.status === 'in_progress'
+                  ? queue
+                    ? (ids, eventId) => queue.wakeWaiters(ids, eventId)
+                    : undefined
+                  : false,
+              unsafeRetryWakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
+              notifyBrowser: result.status === 'in_progress',
+              unsafeRetryNotifyBrowser: true,
+              releaseLeasesAfterTeardown: result.status === 'in_progress',
+              releaseAllJobLeasesOnUnsafeRetry: result.status === 'cancelled',
+              deferLockRelease: result.status === 'cancelled',
+              settlementLock: result.settlementLock,
+              prepareBeforeRelease: result.status === 'cancelled' ? prepareBeforeRelease : undefined,
+            });
+          } catch (error) {
+            takeoverError = error;
+          }
+          /* eslint-enable no-catch-all/no-catch-all */
+        }
+        let lockRetained = stopId !== undefined && isTakeoverLockRetained(stopId, result.settlementLock);
+        if (result.status !== 'cancelled') {
+          settleInterruptAttempt('succeeded');
+          if (takeoverError !== undefined) throw takeoverError;
+          return;
+        }
+        let waitingJobs: readonly string[] = result.waitingJobs;
+        /* eslint-disable no-catch-all/no-catch-all -- keep the release barrier closed on interruption failure and defer lease release for sweep retry */
+        try {
+          if (queue) await queue.interruptJob(result.job.id, running);
+          settleInterruptAttempt('succeeded');
+        } catch (interruptError) {
+          settleInterruptAttempt('failed');
+          takeoverError ??= interruptError;
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
+        if (queue) await queue.runtime.closeJob(result.job.id).catch(() => undefined);
+        if (!lockRetained) {
+          if (currentBarrier().state !== 'succeeded' && result.settledTakeover && result.settlementLock) {
+            deferFailedTakeoverLeaseRelease({
+              stop: result.settledTakeover.stop,
+              outcome: result.settledTakeover.outcome,
+              lock: result.settlementLock,
+              releaseAllJobLeases: true,
+              runtime: queue?.runtime,
+              wakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
+              waitingJobs,
+              notifyBrowser: true,
+              prepareBeforeRelease,
+            });
+            lockRetained = true;
+          } else {
+            let leaseFailed = false;
+            if (result.deferredLeaseRelease === 'all') {
+              result.settlementLock?.releaseSites();
+              /* eslint-disable no-catch-all/no-catch-all -- failed lease release retains the settlement lock for sweep retry */
+              try {
+                const released = await releaseAllJobLeasesForStop(getDb(), result.job.id, stopId);
+                waitingJobs = [...new Set([...waitingJobs, ...released])];
+              } catch (leaseError) {
+                leaseFailed = true;
+                takeoverError ??= leaseError;
+                if (result.settledTakeover && result.settlementLock) {
+                  deferFailedTakeoverLeaseRelease({
+                    stop: result.settledTakeover.stop,
+                    outcome: result.settledTakeover.outcome,
+                    lock: result.settlementLock,
+                    releaseAllJobLeases: true,
+                    runtime: queue?.runtime,
+                    wakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
+                    waitingJobs,
+                    notifyBrowser: true,
+                  });
+                  lockRetained = true;
+                }
+              }
+              /* eslint-enable no-catch-all/no-catch-all */
+            }
+            if (!leaseFailed) {
+              result.settlementLock?.releaseAll();
+              if (queue) {
+                const wakeEventId = result.settledTakeover
+                  ? takeoverWaiterEventId(result.settledTakeover.stop.id, result.settledTakeover.outcome)
+                  : `cancel:${result.job.id}`;
+                await queue.wakeWaiters(waitingJobs, wakeEventId);
+                if (stopId) await clearPendingTakeoverWaiters(getDb(), stopId).catch(() => undefined);
+              } else if (waitingJobs.length === 0 && stopId) {
+                await clearPendingTakeoverWaiters(getDb(), stopId).catch(() => undefined);
+              }
+            }
+          }
+        }
+        if (result.settledTakeover && !lockRetained) {
+          /* eslint-disable no-catch-all/no-catch-all -- preserve first error while still delivering terminal takeover notice after cleanup */
+          try {
+            await deliverTakeoverOutcome(result.settledTakeover.stop, result.settledTakeover.outcome);
+          } catch (error) {
+            takeoverError ??= error;
+          }
+          /* eslint-enable no-catch-all/no-catch-all */
+        }
+        if (takeoverError !== undefined) throw takeoverError;
       } finally {
-        await queue.runtime.closeJob(result.job.id).catch(() => undefined);
-        await queue.wakeWaiters(result.waitingJobs, `cancel:${result.job.id}`);
+        settleInterruptAttempt('failed');
+        if (stopId === undefined || !isTakeoverLockRetained(stopId, result.settlementLock)) {
+          result.settlementLock?.releaseAll();
+        }
       }
     })(),
   ]);
@@ -299,7 +523,16 @@ export async function cancelBrowserJob(
   store = new BrowserStore(),
   owner?: string,
 ): Promise<BrowserJobCancellation> {
-  const result = await store.db.transaction(() => cancelBrowserJobInTransaction(thread, store, owner));
+  let result: BrowserJobCancellation | undefined;
+  try {
+    result = await store.db.transaction(async () => {
+      result = await cancelBrowserJobInTransaction(thread, store, owner);
+      return result;
+    });
+  } catch (error) {
+    result?.settlementLock?.releaseAll();
+    throw error;
+  }
   await finishBrowserJobCancellation(result);
   return result;
 }
@@ -408,7 +641,8 @@ export async function sweepBrowserJobSessions(
         ));
       // An unresolved credential attempt can be settled only through this job.
       const credential = (await heldCredentialSites(job.id)).size > 0;
-      if (pending.length > 0 || lease || purchase || watch || credential) return;
+      const takeover = (await hasActiveTakeover(store.db, job.id)) || (await store.hasTakeoverPageHold(job.id));
+      if (pending.length > 0 || lease || purchase || watch || credential || takeover) return;
       await updateSession(session.id, { status: 'closed' });
     });
   }

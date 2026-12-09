@@ -538,3 +538,48 @@ export const browserWatchAddressMigration: PortableMigration & { name: ModuleMig
     `);
   },
 };
+
+/**
+ * Host-detected challenge stops and principal browser takeovers. At most one takeover is active per job,
+ * enforced by a partial unique index; leased sites track every domain touched during an active takeover
+ * orthogonally to site-lease states, and post-handback or expiry grace preserves the solved tab while the
+ * browser container wakes.
+ */
+export const browserTakeoverMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:challenge-takeover',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_challenge_stops (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_jobs(id),
+        site TEXT NOT NULL,
+        url TEXT NOT NULL,
+        fallback_url TEXT NOT NULL,
+        document_loader TEXT,
+        status TEXT NOT NULL CHECK(status IN ('open','unavailable','superseded','active','handed_back','expired','cancelled','withdrawn','disconnected')),
+        takeover_id TEXT UNIQUE,
+        approval_id TEXT UNIQUE,
+        leased_sites_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        activated_at TEXT,
+        expires_at TEXT,
+        ended_at TEXT,
+        grace_until TEXT,
+        outcome_delivered_at TEXT,
+        suppression_cleared_at TEXT
+      );
+      CREATE UNIQUE INDEX gws_ea_browser_challenge_active_job
+        ON gws_ea_browser_challenge_stops(job_id) WHERE status = 'active';
+      CREATE INDEX gws_ea_browser_challenge_stops_job
+        ON gws_ea_browser_challenge_stops(job_id, status);
+      CREATE INDEX gws_ea_browser_challenge_stops_active_expiry
+        ON gws_ea_browser_challenge_stops(expires_at) WHERE status = 'active';
+      CREATE INDEX gws_ea_browser_challenge_pending_outcomes
+        ON gws_ea_browser_challenge_stops(ended_at, id)
+        WHERE outcome_delivered_at IS NULL AND status IN ('handed_back','expired','cancelled','withdrawn','disconnected');
+      CREATE INDEX gws_ea_browser_challenge_grace
+        ON gws_ea_browser_challenge_stops(job_id, grace_until) WHERE grace_until IS NOT NULL;
+    `);
+  },
+};

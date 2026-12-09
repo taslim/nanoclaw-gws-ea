@@ -4,13 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import type { Browser, Page } from 'playwright-core';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { writeWebOperatorConfig } from '../../gws-ea/web-cloudflare.js';
 import { documentGate, type GuardedPage, type PausedDocument } from './document-gate.js';
 
+beforeEach(() => {
+  vi.stubEnv('GWS_EA_CONFIG_ROOT', join(tmpdir(), 'nanoclaw-document-gate-test-empty'));
+  vi.stubEnv('GWS_EA_WEB_POLICY_FILE', '');
+});
+
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 interface Tree {
@@ -217,7 +223,9 @@ it('refuses saved-login requests before page, worker, subresource or approved jo
       ).toBe('refused');
     expect(lookups).toEqual([]);
     expect(approved.decide).not.toHaveBeenCalled();
-    for (const url of ['https://aya.example.com/artifacts/id', 'https://other.example/logins'])
+    for (const url of ['https://aya.example.com/artifacts/id', 'https://aya.example.com/artifacts/share/id'])
+      expect(await pause('other', 'Document', {}, 'GET', url)).toBe('refused');
+    for (const url of ['https://aya.example.com/artifacts/public/id', 'https://other.example/logins'])
       expect(await pause('other', 'Document', {}, 'GET', url)).toBe('continued');
   } finally {
     vi.unstubAllEnvs();
@@ -514,4 +522,48 @@ it("asks only the placed page's hold about each script request, with its body, a
     'continued',
   );
   expect(refused).toHaveBeenCalledTimes(3);
+});
+
+it('enforces takeoverScriptHold on XHR/Fetch/Ping across main, child frames, and workers without touching sibling pages or non-script resources', async () => {
+  const { browser, pause } = fixture(
+    {
+      main: { type: 'page' },
+      child: { type: 'iframe', parentFrameId: 'main' },
+      other: { type: 'page' },
+      worker: { type: 'worker' },
+    },
+    [{ tree: tree('main') }, { tree: tree('other') }],
+  );
+  const refused = vi.fn();
+  const guarded = guardedPage();
+  let blocking = true;
+  (await documentGate(browser)).register('main', {
+    capture: () => ({
+      ...guarded.page.capture(),
+      ...(blocking
+        ? {
+            takeoverScriptHold: {
+              refuses: (req) => req.method !== 'GET' && req.url.includes('api.stripe.com'),
+              refused,
+            },
+          }
+        : {}),
+    }),
+  });
+
+  // Main frame, OOPIF child, and worker POST Fetch/XHR/Ping to Stripe are refused.
+  expect(await pause('main', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('refused');
+  expect(await pause('child', 'XHR', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('refused');
+  expect(await pause('child', 'Ping', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('refused');
+  expect(await pause('worker', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('refused');
+  expect(refused).toHaveBeenCalledTimes(3);
+
+  // Non-script resources (Image), GET requests, unrelated URLs, and sibling pages continue normally.
+  expect(await pause('main', 'Image', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('continued');
+  expect(await pause('main', 'Fetch', {}, 'GET', 'https://api.stripe.com/v1/tokens')).toBe('continued');
+  expect(await pause('main', 'Fetch', {}, 'POST', 'https://hcaptcha.com/checkcaptcha')).toBe('continued');
+  expect(await pause('other', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('continued');
+
+  blocking = false;
+  expect(await pause('main', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('continued');
 });

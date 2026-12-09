@@ -3,6 +3,7 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WebSocket, WebSocketServer } from 'ws';
 import { WEB_PUBLIC_PATHS, writeWebOperatorConfig } from '../../gws-ea/web-cloudflare.js';
 import { defineGuardedAction, DENY } from '../../guard/index.js';
 import type { WebMount } from './mounts.js';
@@ -224,4 +225,128 @@ it('reports client documents served only while a ready origin verified them unde
   expect(runtime.clientDocumentsServed()).toBe(true);
   await runtime.stop();
   expect(runtime.clientDocumentsServed()).toBe(false);
+});
+
+it('closes active WebSockets and aborts in-flight async upgrades promptly on stop and policy change', async () => {
+  let pendingEnteredResolve: (() => void) | undefined;
+  let pendingRelease: (() => void) | undefined;
+  const pendingEntered = new Promise<void>((resolve) => {
+    pendingEnteredResolve = resolve;
+  });
+  const pendingGate = new Promise<void>((resolve) => {
+    pendingRelease = resolve;
+  });
+  let upgradeHandles = 0;
+  let closeCalls = 0;
+  const openServers = new Set<WebSocketServer>();
+  const browserMount: WebMount = {
+    name: 'browser',
+    audience: 'principal',
+    path: '/browser',
+    methods: ['GET', 'HEAD', 'POST'],
+    title: 'Browser',
+    summary: async () => ({ line: 'ready' }),
+    linkGuard: defineGuardedAction({ action: 'test.web-runtime-browser-link', decide: () => DENY('test') }),
+    handler: () => (_request, response) => response.end('browser'),
+    upgrade: () => {
+      const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 8192 });
+      openServers.add(wss);
+      return {
+        handle: (request, socket, head) => {
+          upgradeHandles++;
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            ws.send('connected');
+          });
+        },
+        close: async () => {
+          closeCalls++;
+          for (const client of wss.clients) {
+            client.close(1001, 'shutdown');
+            client.terminate();
+          }
+          await new Promise<void>((resolve) => wss.close(() => resolve()));
+          openServers.delete(wss);
+        },
+      };
+    },
+  };
+  const wsRuntime = new WebRuntime(() => [...mounts, browserMount], {
+    reconcileAccess: async (options) => {
+      const emailsList = typeof options.emails === 'function' ? await options.emails() : options.emails;
+      return { verified: true, emails: emailsList, changed: false, clientDocumentPath: false };
+    },
+    identityDetails: () => async (request) => {
+      const token = request.headers['cf-access-jwt-assertion'];
+      if (token === 'hold') {
+        pendingEnteredResolve?.();
+        await pendingGate;
+        return { email: 'principal@example.com', expiresAtMs: Date.now() + 60_000 };
+      }
+      return token === 'principal' ? { email: 'principal@example.com', expiresAtMs: Date.now() + 60_000 } : undefined;
+    },
+  });
+  try {
+    await wsRuntime.reconcile();
+    const connectWs = (token: string): WebSocket =>
+      new WebSocket(`ws://127.0.0.1:${config.listenPort}/browser/test/ws`, {
+        headers: {
+          host: config.hostname,
+          origin: `https://${config.hostname}`,
+          'sec-fetch-site': 'same-origin',
+          'sec-fetch-mode': 'websocket',
+          'cf-access-jwt-assertion': token,
+        },
+      });
+    const active = connectWs('principal');
+    await new Promise<void>((resolve, reject) => {
+      active.once('message', (data) => {
+        if (String(data) === 'connected') resolve();
+      });
+      active.once('error', reject);
+    });
+    expect(upgradeHandles).toBe(1);
+
+    // Start a second upgrade that stalls inside async identity verification.
+    const inFlight = connectWs('hold');
+    const inFlightClosed = new Promise<void>((resolve) => {
+      inFlight.once('error', () => resolve());
+      inFlight.once('close', () => resolve());
+    });
+    await pendingEntered;
+
+    // Policy disable triggers closeListener(): must not hang on active WS or in-flight upgrade.
+    fs.writeFileSync(path.join(root, 'policy.json'), JSON.stringify({ ...config, enabled: false }));
+    await Promise.race([
+      wsRuntime.reconcile(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('closeListener hung on policy disable')), 2000),
+      ),
+    ]);
+    await inFlightClosed;
+    pendingRelease?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(closeCalls).toBe(1);
+    expect(upgradeHandles).toBe(1);
+
+    // Re-enable and verify stop() also tears down active WS cleanly without hanging.
+    fs.writeFileSync(path.join(root, 'policy.json'), JSON.stringify(config));
+    await wsRuntime.reconcile();
+    const active2 = connectWs('principal');
+    await new Promise<void>((resolve, reject) => {
+      active2.once('message', (data) => {
+        if (String(data) === 'connected') resolve();
+      });
+      active2.once('error', reject);
+    });
+    expect(upgradeHandles).toBe(2);
+    await Promise.race([
+      wsRuntime.stop(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('stop hung on active WS')), 2000)),
+    ]);
+    expect(closeCalls).toBe(2);
+    expect(openServers.size).toBe(0);
+  } finally {
+    pendingRelease?.();
+    await wsRuntime.stop();
+  }
 });

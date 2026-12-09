@@ -12,7 +12,8 @@ interface BrowserContext {
   readonly signal: AbortSignal;
   readonly deadline: number;
   readonly store: BrowserStore;
-  readonly runtime: Pick<BrowserRuntime, 'pageForJob' | 'connection' | 'closeJob' | 'onDisconnected' | 'withActivity'>;
+  readonly runtime: Pick<BrowserRuntime, 'pageForJob' | 'connection' | 'closeJob' | 'onDisconnected' | 'withActivity'> &
+    Partial<Pick<BrowserRuntime, 'existingPageForJob'>>;
   page(): Promise<Page>;
   /** Queued executors already own the exclusive job lock. Check again after any external wait. */
   assertActive(): Promise<void>;
@@ -59,6 +60,7 @@ export const BROWSER_ACTION_NAMES = [
   'save_recipe',
   'run_recipe',
   'request_consent',
+  'request_takeover',
   'purchase',
   'browser_purchase_commit',
   'watch',
@@ -148,6 +150,12 @@ export type BrowserActionResult = { index: number } & (
     }
 );
 
+export interface BrowserChallengeStopView {
+  readonly stop_id: string;
+  readonly site: string;
+  readonly url: string;
+}
+
 export type BrowserCommitmentContinuation =
   | { readonly status: 'ready'; readonly target: BrowserRef }
   | { readonly status: 'changed' }
@@ -167,6 +175,7 @@ export type BrowserBatchResult = (
 ) & {
   repeat_safe: boolean;
   consent?: readonly import('./consent.js').ConsentStopView[];
+  challenge?: BrowserChallengeStopView;
   recording?: { status: 'complete' | 'unavailable'; trace_indices: number[] };
   images?: ReadonlyArray<{ mime_type: 'image/png'; data: string }>;
   observation?: import('./observe.js').BrowserObservation;

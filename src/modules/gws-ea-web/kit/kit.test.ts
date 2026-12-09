@@ -17,6 +17,7 @@ import '../../gws-ea-profile/index.js';
 import type { PrincipalPageMount, WebMountPath } from '../mounts.js';
 import {
   escapeHtml,
+  icon,
   InvalidSubmission,
   pageHeaders,
   pageNonce,
@@ -167,6 +168,35 @@ it('sends no-store and no-transform, nosniff, a nonce CSP and no framing on ever
   expect(responses[3].headers['x-page-location']).toBe('/logins');
   expect(responses[3].headers['x-page-saved']).toBe('true');
   expect(pageHeaders()['content-security-policy']).toContain("script-src 'none'; style-src 'none'");
+});
+
+it('emits wss connect-src for valid connectWebsocketHost, rejects invalid hosts, and renders globe and reload icons', async () => {
+  const nonce = pageNonce();
+  const headers = pageHeaders(nonce, { connectWebsocketHost: HOST });
+  expect(headers['content-security-policy']).toContain(`connect-src 'self' wss://${HOST};`);
+  expect(headers['content-security-policy']).toContain("default-src 'none';");
+  expect(headers['content-security-policy']).not.toContain('img-src');
+
+  const reply = await serve((_request, response) =>
+    sendPage(response, { status: 200, nonce, body: sample(nonce), connectWebsocketHost: HOST }),
+  );
+  expect(reply.headers['content-security-policy']).toContain(`connect-src 'self' wss://${HOST};`);
+
+  for (const badHost of [
+    '',
+    ' ',
+    `${HOST} https://evil.example`,
+    `${HOST}; img-src *`,
+    `${HOST}:443`,
+    `https://${HOST}`,
+    'AYA.example.test',
+    'localhost',
+  ]) {
+    expect(() => pageHeaders(nonce, { connectWebsocketHost: badHost }), badHost).toThrow(/host/iu);
+  }
+
+  expect(icon('globe')).toContain('<svg');
+  expect(icon('reload')).toContain('<svg');
 });
 
 it('accepts a change only as bounded same-origin JSON', () => {

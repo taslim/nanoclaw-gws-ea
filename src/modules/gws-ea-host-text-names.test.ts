@@ -468,6 +468,7 @@ describe('the names in GWS-EA host text', () => {
       'gws-ea-profile/index.ts',
       'gws-ea-browser/watches.ts',
       'gws-ea-browser/consent-approval.ts',
+      'gws-ea-browser/takeover-approval.ts',
       'gws-ea-browser/purchase.ts',
       'gws-ea-browser/credential-operations.ts',
       'gws-ea-browser/reservation-guarantee.ts',

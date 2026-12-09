@@ -40,6 +40,8 @@ export interface CapturedHold {
 export interface CapturedPolicy {
   /** A credential fill holds submissions across every target from before its input callbacks run. */
   readonly hold?: CapturedHold;
+  /** An active principal takeover refuses non-GET payment and purchase script requests across all frames and workers. */
+  readonly takeoverScriptHold?: CapturedHold;
   decide(document: PausedDocument): Promise<DocumentDecision>;
   /** The gate refused this request because it could not tell whether the document was the page's. */
   refuse(): void;
@@ -241,8 +243,16 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
       if (event.resourceType !== 'Document') {
         if (serviceWorkerScript(event.request.headers)) return { allow: false };
         // Workers cannot own secret-bearing traffic, and a new frame or popup must not outrun a page-target
-        // session. Decide HTTP requests here, on the browser session, using the hold captured at request time.
-        const holds = [...captured.values()].flatMap((policy) => (policy.hold ? [policy.hold] : []));
+        // session. Decide HTTP requests here, on the browser session, using the holds captured at request time.
+        const isScriptResource =
+          event.resourceType === 'XHR' || event.resourceType === 'Fetch' || event.resourceType === 'Ping';
+        const holdsFor = (policy: CapturedPolicy | undefined): CapturedHold[] => {
+          const list: CapturedHold[] = [];
+          if (policy?.hold) list.push(policy.hold);
+          if (isScriptResource && policy?.takeoverScriptHold) list.push(policy.takeoverScriptHold);
+          return list;
+        };
+        const holds = [...captured.values()].flatMap(holdsFor);
         if (!holds.length) return { allow: true };
         // Only a hold that reads a request to another site needs its body, so it is decoded once, on first read.
         let body: { readonly value: string | undefined } | undefined;
@@ -255,12 +265,14 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           },
         };
         if (!holds.some((hold) => hold.refuses(request))) return { allow: true };
+        if (!event.frameId) return { allow: false };
         const owner = await ownerOf(event.frameId);
         if (owner === 'unguarded') return { allow: true };
         if ('refuse' in owner) return { allow: false };
-        const hold = captured.get(owner.page)?.hold;
-        if (!hold?.refuses(request)) return { allow: true };
-        hold.refused(request, event.resourceType.toLowerCase());
+        const ownerHolds = holdsFor(captured.get(owner.page));
+        const refusing = ownerHolds.filter((hold) => hold.refuses(request));
+        if (!refusing.length) return { allow: true };
+        for (const hold of refusing) hold.refused(request, event.resourceType.toLowerCase());
         return { allow: false };
       }
       const owner = await ownerOf(event.frameId);
