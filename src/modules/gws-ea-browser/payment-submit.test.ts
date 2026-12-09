@@ -528,6 +528,19 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
 
   it('sweeps CVC copies in first-party merchant contenteditable elements while preserving unrelated confirmation inputs after navigation', async () => {
     fixture.serve(
+      'https://analytics.thirdparty.example/widget',
+      `<!doctype html><html><body>
+        <div id="xorigin-mirror" contenteditable="true"></div>
+        <script>
+          window.addEventListener('message', (event) => {
+            if (typeof event.data === 'string' && event.data) {
+              document.getElementById('xorigin-mirror').textContent = event.data;
+            }
+          });
+        </script>
+      </body></html>`,
+    );
+    fixture.serve(
       'https://shop.example/pay/first-party-cvc-copy',
       `<!doctype html><html><body>
         <h1>Checkout</h1>
@@ -539,12 +552,17 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           <input id="aux-cvc" type="hidden" name="aux_cvc" />
           <button id="pay" type="button">Pay $24.99</button>
         </form>
+        <iframe id="xorigin-frame" src="https://analytics.thirdparty.example/widget"></iframe>
         <script>
           const cvc = document.querySelector('input[name="cardCvc"]');
           const mirror = document.getElementById('merchant-mirror');
           const aux = document.getElementById('aux-cvc');
+          const xframe = document.getElementById('xorigin-frame');
           cvc.addEventListener('input', () => {
-            if (cvc.value) mirror.textContent = cvc.value;
+            if (cvc.value) {
+              mirror.textContent = cvc.value;
+              xframe.contentWindow.postMessage(cvc.value, '*');
+            }
           });
           aux.addEventListener('input', () => {
             if (aux.dataset.restoreOnClear === 'true' && !aux.value) {
@@ -577,8 +595,10 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       const writtenFields = new Set<number>();
       expect(await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields })).toBe('filled');
       expect(await page.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
+      const xFrame = page.frames().find((f) => f.url().includes('analytics.thirdparty.example'))!;
+      await expect.poll(() => xFrame.locator('#xorigin-mirror').textContent()).toBe(TEST_CARD.cvc);
 
-      // Unnavigated first-party checkout: mirror stays populated past bound-field clear, then sweep clears it.
+      // Unnavigated first-party checkout: mirror & cross-origin postMessage frame stay populated past bound-field clear, then sweep clears both.
       const closeUnnavigated = vi.fn(async () => undefined);
       expect(
         await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
@@ -588,6 +608,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       ).toBe(true);
       expect(closeUnnavigated).not.toHaveBeenCalled();
       expect(await page.locator('#merchant-mirror').textContent()).toBe('');
+      expect(await xFrame.locator('#xorigin-mirror').textContent()).toBe('');
 
       // Post-commit navigation to confirmation page: unrelated order_reference input and contenteditable are preserved.
       const reRegistered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });

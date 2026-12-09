@@ -1212,19 +1212,8 @@ export async function settleFilledPaymentSecrets(
             })()
           : false;
 
-        const isCvcReachableEntry = (entry: FrameTargetEntry): boolean => {
-          const entryOrigin = httpsOrigin(entry.frame.url)?.origin;
-          return (
-            surface === undefined ||
-            isPaymentFrameUrl(entry.frame.url) ||
-            (cvcField !== undefined &&
-              ((entry.frame.id === cvcField.frameId && entry.frame.loaderId === cvcField.loaderId) ||
-                (cvcDocStillLive &&
-                  (entryOrigin === cvcField.origin ||
-                    entry.frame.url === 'about:blank' ||
-                    entry.frame.url === 'about:srcdoc'))))
-          );
-        };
+        const isCvcReachableEntry = (entry: FrameTargetEntry): boolean =>
+          surface === undefined || cvcDocStillLive || isPaymentFrameUrl(entry.frame.url);
 
         for (const entry of frames) {
           try {
