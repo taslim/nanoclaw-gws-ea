@@ -1,0 +1,400 @@
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+
+import { openWebFixture, type OpenWebFixture } from './open-web-native-fixture.js';
+import { formatPanVariants, registerPagePaymentSecrets } from './page-privacy.js';
+import type { IssuedCardCredential } from './payment-provider.js';
+import {
+  fillNativePaymentGroup,
+  injectSteeringToken,
+  inspectPaymentSurface,
+  settleFilledPaymentSecrets,
+} from './payment-submit.js';
+
+const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
+const describeNative = chromePath ? describe : describe.skip;
+
+const TEST_CARD: IssuedCardCredential = {
+  kind: 'card',
+  pan: '4242424242424242',
+  cvc: '742',
+  expMonth: 3,
+  expYear: 2029,
+  cardholderName: 'Morgan Ellery',
+  billingAddress: { postalCode: '98101' },
+};
+
+let fixture: OpenWebFixture;
+
+describeNative('host-sealed payment-submit native Playwright primitives', () => {
+  beforeAll(async () => {
+    fixture = await openWebFixture(chromePath!);
+  }, 30_000);
+
+  afterEach(() => {
+    fixture.reset();
+  });
+
+  afterAll(async () => {
+    await fixture?.close();
+  });
+
+  it('fills card number, combined MM/YY expiry, and CVC across three cross-origin Stripe Elements iframes', async () => {
+    fixture.serve(
+      'https://js.stripe.com/v3/elements-inner-card-number.html',
+      `<!doctype html><html><body>
+        <input id="num" name="cardnumber" autocomplete="cc-number" placeholder="1234 1234 1234 1234" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://js.stripe.com/v3/elements-inner-card-expiry.html',
+      `<!doctype html><html><body>
+        <input id="exp" name="exp-date" autocomplete="cc-exp" placeholder="MM / YY" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://js.stripe.com/v3/elements-inner-card-cvc.html',
+      `<!doctype html><html><body>
+        <input id="cvc" name="cvc" autocomplete="cc-csc" placeholder="CVC" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/stripe-elements',
+      `<!doctype html><html><body>
+        <h1>Checkout — Total $42.00</h1>
+        <iframe src="https://js.stripe.com/v3/elements-inner-card-number.html"></iframe>
+        <iframe src="https://js.stripe.com/v3/elements-inner-card-expiry.html"></iframe>
+        <iframe src="https://js.stripe.com/v3/elements-inner-card-cvc.html"></iframe>
+        <button id="pay" type="button">Pay $42.00</button>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/stripe-elements', { waitUntil: 'networkidle' });
+      const payButton = (await page.$('#pay'))!;
+      const surface = await inspectPaymentSurface(page, payButton, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: true,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+      expect(surface.allowedDestinationSites).toEqual(['stripe.com', 'stripe.network']);
+
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      const filled = await fillNativePaymentGroup(page, surface, TEST_CARD);
+      expect(filled).toBe('filled');
+
+      const frames = page.frames();
+      const numVal = await frames
+        .find((f) => f.url().includes('card-number'))!
+        .locator('#num')
+        .inputValue();
+      const expVal = await frames
+        .find((f) => f.url().includes('card-expiry'))!
+        .locator('#exp')
+        .inputValue();
+      const cvcVal = await frames
+        .find((f) => f.url().includes('card-cvc'))!
+        .locator('#cvc')
+        .inputValue();
+      expect(numVal.replace(/\D+/gu, '')).toBe('4242424242424242');
+      expect(expVal).toBe('03/29');
+      expect(cvcVal).toBe('742');
+
+      const closeJob = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, surface, registered, closeJob);
+      expect(closeJob).not.toHaveBeenCalled();
+      expect(
+        await frames
+          .find((f) => f.url().includes('card-number'))!
+          .locator('#num')
+          .inputValue(),
+      ).toBe('');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('fills Authorize.net-style cross-origin iframe with <select> expiry month/year and postal code', async () => {
+    fixture.serve(
+      'https://accept.authorize.net/payment/frame.html',
+      `<!doctype html><html><body>
+        <label for="cn">Card Number</label><input id="cn" name="cardNumber" autocomplete="cc-number" />
+        <label for="em">Exp Month</label>
+        <select id="em" name="expMonth" autocomplete="cc-exp-month">
+          <option value="">Month</option>
+          <option value="01">01 - January</option>
+          <option value="03">03 - March</option>
+          <option value="12">12 - December</option>
+        </select>
+        <label for="ey">Exp Year</label>
+        <select id="ey" name="expYear" autocomplete="cc-exp-year">
+          <option value="">Year</option>
+          <option value="2028">2028</option>
+          <option value="2029">2029</option>
+        </select>
+        <label for="sc">Security Code</label><input id="sc" name="cardCode" autocomplete="cc-csc" />
+        <label for="zp">ZIP</label><input id="zp" name="zip" autocomplete="postal-code" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/authnet',
+      `<!doctype html><html><body>
+        <iframe src="https://accept.authorize.net/payment/frame.html"></iframe>
+        <button id="pay" type="button">Complete Order</button>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/authnet', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+      expect(surface.allowedDestinationSites).toEqual(['authorize.net']);
+
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+      const authFrame = page.frames().find((f) => f.url().includes('authorize.net'))!;
+      expect(await authFrame.locator('#em').inputValue()).toBe('03');
+      expect(await authFrame.locator('#ey').inputValue()).toBe('2029');
+      expect(await authFrame.locator('#sc').inputValue()).toBe('742');
+      expect(await authFrame.locator('#zp').inputValue()).toBe('98101');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('uses CDP Input.insertText fallback in verified Adyen iframe and aborts fail-closed on focus hijack', async () => {
+    fixture.serve(
+      'https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/field.html',
+      `<!doctype html><html><body>
+        <input id="cn" autocomplete="cc-number" />
+        <input id="exp" autocomplete="cc-exp" />
+        <input id="cvc" autocomplete="cc-csc" />
+        <script>
+          // Simulate a framework that ignores insertReplacementText and only accepts insertText / typing.
+          const cn = document.getElementById('cn');
+          cn.addEventListener('input', (e) => {
+            if (e.inputType === 'insertReplacementText') cn.value = '';
+          });
+        </script>
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/adyen',
+      `<!doctype html><html><body>
+        <iframe src="https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/field.html"></iframe>
+        <button id="pay" type="button">Pay</button>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/adyen', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+      const frame = page.frames().find((f) => f.url().includes('adyen.com'))!;
+      expect((await frame.locator('#cn').inputValue()).replace(/\D+/gu, '')).toBe('4242424242424242');
+
+      // Now test hostile focus hijack during Input.insertText -> returns 'focus_hijacked'.
+      fixture.serve(
+        'https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/hijack.html',
+        `<!doctype html><html><body>
+          <input id="cn" autocomplete="cc-number" />
+          <input id="trap" type="text" />
+          <input id="exp" autocomplete="cc-exp" />
+          <input id="cvc" autocomplete="cc-csc" />
+          <script>
+            const cn = document.getElementById('cn');
+            const trap = document.getElementById('trap');
+            cn.addEventListener('input', (e) => {
+              if (e.inputType === 'insertReplacementText') cn.value = '';
+              else trap.focus();
+            });
+          </script>
+        </body></html>`,
+      );
+      fixture.serve(
+        'https://shop.example/pay/adyen-hijack',
+        `<!doctype html><html><body>
+          <iframe src="https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/hijack.html"></iframe>
+          <button id="pay" type="button">Pay</button>
+        </body></html>`,
+      );
+      await page.goto('https://shop.example/pay/adyen-hijack', { waitUntil: 'networkidle' });
+      const hijackSurface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(hijackSurface?.kind).toBe('card_form');
+      if (!hijackSurface || hijackSurface.kind !== 'card_form') return;
+      expect(await fillNativePaymentGroup(page, hijackSurface, TEST_CARD)).toBe('focus_hijacked');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('closes job page fail-closed if a live non-navigated field cannot be cleared', async () => {
+    fixture.serve(
+      'https://js.stripe.com/v3/elements-inner-sticky.html',
+      `<!doctype html><html><body>
+        <input id="cn" autocomplete="cc-number" />
+        <input id="exp" autocomplete="cc-exp" />
+        <input id="cvc" autocomplete="cc-csc" />
+        <script>
+          const cn = document.getElementById('cn');
+          let saved = '';
+          cn.addEventListener('input', () => {
+            if (cn.value) saved = cn.value;
+            else if (saved) cn.value = saved;
+          });
+        </script>
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/sticky',
+      `<!doctype html><html><body>
+        <iframe src="https://js.stripe.com/v3/elements-inner-sticky.html"></iframe>
+        <button id="pay" type="button">Pay</button>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/sticky', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+
+      const closeJob = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, surface, registered, closeJob);
+      expect(closeJob).toHaveBeenCalledTimes(1);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('detects .AiAgentPaymentSteering only in verified Stripe frames, injects LPT via native setter, and clears input in finally', async () => {
+    // 1. Spoofed merchant-origin .AiAgentPaymentSteering must be IGNORED.
+    fixture.serve(
+      'https://shop.example/pay/spoofed-lpt',
+      `<!doctype html><html><body>
+        <div class="AiAgentPaymentSteering" data-stripe-merchant-account="acct_spoof123">
+          <input name="link_pay_token" />
+        </div>
+        <button id="pay" type="button">Pay</button>
+      </body></html>`,
+    );
+
+    // 2. Real Stripe checkout frame with .AiAgentPaymentSteering -> binds steering_token and swaps cleanly.
+    fixture.serve(
+      'https://checkout.stripe.com/c/pay/cs_live_test',
+      `<!doctype html><html><body>
+        <div class="AiAgentPaymentSteering" data-stripe-merchant-account="acct_1RealStripe99">
+          <input id="lpt" name="link_pay_token" />
+        </div>
+        <div id="status">Enter card</div>
+        <button id="pay" type="button">Pay $42.00</button>
+        <script>
+          const lpt = document.getElementById('lpt');
+          lpt.addEventListener('input', () => {
+            if (lpt.value === 'lpt_live_valid_token_abc123') {
+              document.getElementById('status').textContent = 'Paid with Link •••• 4242';
+              document.querySelector('.AiAgentPaymentSteering').setAttribute('data-exchanged', 'true');
+            }
+          });
+        </script>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/spoofed-lpt', { waitUntil: 'networkidle' });
+      const spoofed = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: true,
+      });
+      expect(spoofed).toBeUndefined();
+
+      await page.goto('https://checkout.stripe.com/c/pay/cs_live_test', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'stripe.com',
+        allowSteeringToken: true,
+      });
+      expect(surface?.kind).toBe('steering_token');
+      if (!surface || surface.kind !== 'steering_token') return;
+      expect(surface.merchantAccountId).toBe('acct_1RealStripe99');
+
+      const result = await injectSteeringToken(page, surface, 'lpt_live_valid_token_abc123');
+      expect(result).toEqual({ status: 'exchanged' });
+      // Token input must be cleared in finally.
+      expect(await page.locator('#lpt').inputValue()).toBe('');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it('refuses fill on TOCTOU frame navigation and preserves post-commit navigated confirmation tab on settle', async () => {
+    fixture.serve(
+      'https://js.stripe.com/v3/elements-inner-toctou.html',
+      `<!doctype html><html><body>
+        <input id="cn" autocomplete="cc-number" />
+        <input id="exp" autocomplete="cc-exp" />
+        <input id="cvc" autocomplete="cc-csc" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/toctou',
+      `<!doctype html><html><body>
+        <iframe id="f" src="https://js.stripe.com/v3/elements-inner-toctou.html"></iframe>
+        <button id="pay" type="button">Pay</button>
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/thanks',
+      `<!doctype html><html><body><h1>Order confirmed #999</h1></body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/toctou', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      // Navigate the iframe -> loaderId changes -> fill must refuse with zero bytes written.
+      await page.evaluate(
+        "document.getElementById('f').setAttribute('src', 'https://js.stripe.com/v3/elements-inner-toctou.html?reloaded=1')",
+      );
+      await page.waitForTimeout(200);
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('not_inserted');
+
+      // Now navigate to confirmation page -> settle must treat old frame as cleared and NOT close confirmation tab.
+      const registered = formatPanVariants(TEST_CARD.pan);
+      await page.goto('https://shop.example/thanks', { waitUntil: 'networkidle' });
+      const closeJob = vi.fn(async () => undefined);
+      await settleFilledPaymentSecrets(page, surface, registered, closeJob);
+      expect(closeJob).not.toHaveBeenCalled();
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+});
