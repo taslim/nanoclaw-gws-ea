@@ -499,7 +499,7 @@ main[data-view="takeover"] {
   inset: 0;
   z-index: 40;
   width: 100%;
-  height: 100dvh;
+  height: var(--vv-height, 100dvh);
   gap: 0;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   background: var(--page);

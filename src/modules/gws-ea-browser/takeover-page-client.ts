@@ -409,6 +409,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     return Boolean(outcome && outcome.dataset.error === 'true' && outcome.querySelector('a'));
   }
 
+  function isInputLocked() {
+    return controlsLocked || isHttpSubmissionLocked();
+  }
+
   function setInteractiveDisabled(disabled, lockHttpActions = false) {
     const httpLocked = isHttpSubmissionLocked();
     const uiDisabled = disabled || httpLocked;
@@ -806,7 +810,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   }
 
   canvas.addEventListener('pointerdown', (event) => {
-    if (controlsLocked || !wsConnected) return;
+    if (isInputLocked() || !wsConnected) return;
     event.preventDefault();
     activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
@@ -853,7 +857,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   });
 
   canvas.addEventListener('pointermove', (event) => {
-    if (controlsLocked || !wsConnected) return;
+    if (isInputLocked() || !wsConnected) return;
     if (activePointers.has(event.pointerId)) {
       activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     }
@@ -931,6 +935,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
     if (primaryPointerId !== event.pointerId) return;
     primaryPointerId = undefined;
     flushPendingMove();
+    if (isInputLocked() || !wsConnected) return;
     const pt = mapClientToChrome(event.clientX, event.clientY);
     sendWs({ type: 'pointerup', x: pt.x, y: pt.y, button: primaryButton, clickCount: 1 });
   }
@@ -939,7 +944,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   canvas.addEventListener('pointercancel', finishPointer);
 
   canvas.addEventListener('wheel', (event) => {
-    if (controlsLocked || !wsConnected) return;
+    if (isInputLocked() || !wsConnected) return;
     event.preventDefault();
     queueWheel(event.clientX, event.clientY, event.deltaX, event.deltaY);
   }, { passive: false });
@@ -958,7 +963,12 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
       kit.announce('Moved focus to Hand back.');
       return;
     }
-    if (controlsLocked || !wsConnected) return;
+    if (event.key === 'Escape' && !event.shiftKey && viewportFullscreen && document.fullscreenElement !== frame) {
+      event.preventDefault();
+      exitFullscreenIfActive();
+      return;
+    }
+    if (isInputLocked() || !wsConnected) return;
     const mod = (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
     if ((event.metaKey || event.ctrlKey) && !event.altKey) {
       const lower = event.key.toLowerCase();
@@ -979,10 +989,10 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
   });
 
   function sendBack() {
-    if (!controlsLocked && wsConnected) sendWs({ type: 'back' });
+    if (!isInputLocked() && wsConnected) sendWs({ type: 'back' });
   }
   function sendReload() {
-    if (!controlsLocked && wsConnected) sendWs({ type: 'reload' });
+    if (!isInputLocked() && wsConnected) sendWs({ type: 'reload' });
   }
 
   backBtn?.addEventListener('click', sendBack);
@@ -1025,7 +1035,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   textForm?.addEventListener('submit', (event) => {
     event.preventDefault();
-    if (controlsLocked || !wsConnected || !(textInput instanceof HTMLInputElement)) return;
+    if (isInputLocked() || !wsConnected || !(textInput instanceof HTMLInputElement)) return;
     const value = textInput.value;
     if (!value) return;
     if (sendWs({ type: 'text', text: value })) {
@@ -1035,7 +1045,7 @@ export const TAKEOVER_PAGE_SCRIPT = String.raw`
 
   for (const btn of specialButtons) {
     btn.addEventListener('click', () => {
-      if (controlsLocked || !wsConnected) return;
+      if (isInputLocked() || !wsConnected) return;
       const key = btn.dataset.specialKey;
       if (key) sendWs({ type: 'key', key });
     });

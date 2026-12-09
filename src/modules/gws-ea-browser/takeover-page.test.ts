@@ -773,6 +773,50 @@ describe.skipIf(!chromePath)(
         statusOverride = 'default';
 
         expect(consoleErrors).toEqual([]);
+
+        // Confirmed Cancel locks canvas clicks and keys immediately while the POST is in flight.
+        const cancelPage = await desktopContext.newPage();
+        cancelPage.on('console', (msg) => {
+          if (msg.type() === 'error') consoleErrors.push(msg.text());
+        });
+        cancelPage.on('pageerror', (err) => consoleErrors.push(err.message));
+        await cancelPage.goto(`${baseUrl}/browser/${takeoverId}`, { waitUntil: 'networkidle' });
+        await expect
+          .poll(() => cancelPage.locator('#takeover-stage').getAttribute('data-connection'), { timeout: 5_000 })
+          .toBe('live');
+        let releaseCancelPost: (() => void) | undefined;
+        const cancelRouteHit = new Promise<void>((resolve) => {
+          void cancelPage.route(`**/browser/${takeoverId}/cancel`, async (route) => {
+            resolve();
+            await new Promise<void>((done) => {
+              releaseCancelPost = done;
+            });
+            await route.fulfill({
+              status: 200,
+              contentType: 'text/html; charset=utf-8',
+              body: '<!doctype html><main id="main"><div id="outcome">Cancelled</div></main>',
+            });
+          });
+        });
+        await cancelPage.locator('#takeover-cancel').click();
+        await expect.poll(() => cancelPage.locator('#confirm-dialog').isVisible(), { timeout: 3_000 }).toBe(true);
+        receivedWsMessages.length = 0;
+        await cancelPage.locator('#confirm-action').click();
+        await cancelRouteHit;
+        const lockedCanvasBox = await cancelPage.locator('#takeover-canvas').boundingBox();
+        if (!lockedCanvasBox) throw new Error('Missing locked canvas box');
+        await cancelPage.mouse.click(
+          lockedCanvasBox.x + lockedCanvasBox.width / 2,
+          lockedCanvasBox.y + lockedCanvasBox.height / 2,
+        );
+        await cancelPage.evaluate("document.getElementById('takeover-canvas')?.focus()");
+        await cancelPage.keyboard.press('Enter');
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(receivedWsMessages).toEqual([]);
+        releaseCancelPost?.();
+        await expect.poll(() => cancelPage.locator('#outcome').textContent(), { timeout: 3_000 }).toBe('Cancelled');
+        expect(consoleErrors).toEqual([]);
+
         await desktopContext.close();
 
         // 2. Mobile 390x844 check: hidden .shell-nav, visible Hand back label (no FAB collapse), 100% zoom drag,
@@ -815,11 +859,25 @@ describe.skipIf(!chromePath)(
         await mobile.locator('#takeover-keys-close').click();
         expect(await mobile.locator('#takeover-input-dock').isVisible()).toBe(false);
 
-        // Mobile viewport-fullscreen expands cleanly and restores cleanly.
+        // Mobile viewport-fullscreen tracks --vv-height, exits on canvas Escape without forwarding Escape, and forwards Escape when inactive.
         await mobile.locator('.takeover-mobile-dock-tools [data-fullscreen-toggle]').click();
         expect(await mobile.locator('#takeover-frame').getAttribute('data-fullscreen')).toBe('true');
-        await mobile.locator('.takeover-mobile-dock-tools [data-fullscreen-toggle]').click();
-        expect(await mobile.locator('#takeover-frame').getAttribute('data-fullscreen')).toBe('false');
+        await mobile.evaluate("document.documentElement.style.setProperty('--vv-height', '520px')");
+        const fsBox = await mobile.locator('#takeover-frame').boundingBox();
+        expect(fsBox && Math.round(fsBox.height)).toBe(520);
+        await mobile.evaluate("document.documentElement.style.removeProperty('--vv-height')");
+        receivedWsMessages.length = 0;
+        await mobile.evaluate("document.getElementById('takeover-canvas')?.focus()");
+        await mobile.keyboard.press('Escape');
+        await expect
+          .poll(() => mobile.locator('#takeover-frame').getAttribute('data-fullscreen'), { timeout: 3_000 })
+          .toBe('false');
+        expect(receivedWsMessages.some((m) => m.type === 'key' && m.key === 'Escape')).toBe(false);
+        await mobile.evaluate("document.getElementById('takeover-canvas')?.focus()");
+        await mobile.keyboard.press('Escape');
+        await expect
+          .poll(() => receivedWsMessages.some((m) => m.type === 'key' && m.key === 'Escape'), { timeout: 3_000 })
+          .toBe(true);
 
         // Two-finger pinch-to-zoom on mobile magnifies the 1280px desktop frame, expands portrait canvas, and shows Reset pill.
         const canvasBox = await mobile.locator('#takeover-canvas').boundingBox();
