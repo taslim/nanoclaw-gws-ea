@@ -2223,13 +2223,17 @@ describe('createChatSdkBridge — local Gateway webhook', () => {
     editMessage.mockImplementation(() => new Promise(() => {}) as never);
     const realSetTimeout = globalThis.setTimeout;
     const settleTimers: Array<() => void> = [];
-    vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
-      if (ms === CARD_EDIT_SETTLE_MS) {
-        settleTimers.push(fn);
-        return 0;
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: unknown[]) => void,
+      ms?: number,
+      ...args: unknown[]
+    ) => {
+      if (ms === CARD_EDIT_SETTLE_MS && args.length === 0) {
+        settleTimers.push(() => fn());
+        return 0 as unknown as ReturnType<typeof realSetTimeout>;
       }
-      return realSetTimeout(fn, ms);
-    }) as never);
+      return realSetTimeout(fn, ms, ...args);
+    }) as typeof setTimeout);
     const patches = () => discordCalls().filter(([method]) => method === 'PATCH');
     try {
       await click({ id: 'clicker-1', username: 'Ann' });
@@ -2238,7 +2242,7 @@ describe('createChatSdkBridge — local Gateway webhook', () => {
       settleTimers[0]();
       await vi.waitFor(() => expect(patches()).toEqual([['PATCH', ORIGINAL, { components: [] }]]));
     } finally {
-      vi.mocked(globalThis.setTimeout).mockRestore();
+      setTimeoutSpy.mockRestore();
       await bridge.teardown();
     }
   });

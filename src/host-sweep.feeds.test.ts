@@ -61,12 +61,16 @@ beforeEach(() => {
   vi.mocked(getActiveSessions).mockReset().mockResolvedValue([]);
 
   sweepCallbacks.length = 0;
-  setTimeoutSpy = vi.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
-    if (ms === SWEEP_INTERVAL_MS) {
-      sweepCallbacks.push(fn);
+  setTimeoutSpy = vi.spyOn(global, 'setTimeout').mockImplementation(((
+    fn: (...args: unknown[]) => void,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms === SWEEP_INTERVAL_MS && args.length === 0) {
+      sweepCallbacks.push(() => fn());
       return 0 as unknown as NodeJS.Timeout;
     }
-    return realSetTimeout(fn, ms);
+    return realSetTimeout(fn, ms, ...args);
   }) as typeof setTimeout);
 });
 
