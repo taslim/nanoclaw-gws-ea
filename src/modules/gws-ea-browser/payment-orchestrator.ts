@@ -311,7 +311,12 @@ async function postExternalStatusCard(
   provider: BrowserPaymentProvider,
   facts: PurchaseFacts,
   terms: ResolvedPaymentAuthorizationTerms,
-  options: { readonly approvalUrl?: string; readonly nextAction?: PaymentNextAction; readonly changeText?: string },
+  options: {
+    readonly approvalUrl?: string;
+    readonly nextAction?: PaymentNextAction;
+    readonly changeText?: string;
+    readonly expiresAt?: string | null;
+  },
   db: DbDriver = getDb(),
 ): Promise<string | undefined> {
   const session = await getSession(sessionId);
@@ -336,7 +341,7 @@ async function postExternalStatusCard(
       : `Approve payment in ${provider.displayName}`,
     question,
     approverUserId,
-    expiresAt: intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
+    expiresAt: options.expiresAt ?? intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
     originLine: ERRAND_ORIGIN_LINE,
     options: [{ label: 'Cancel payment', selectedLabel: '❌ Cancelled', value: REJECT_OPTION, style: 'danger' }],
   });
@@ -1054,6 +1059,7 @@ export async function executeProviderPaymentCommit(
     // LPT branch: inject token BEFORE store.begin() (so exchange failure never creates a purchase_attempt).
     if (credential.kind === 'steering_token' && activeSurface.kind === 'steering_token') {
       let exchanged = false;
+      let cleanupFailed = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
           const retry = await provider.issueCredential(externalRequestId, 'steering_token');
@@ -1062,6 +1068,7 @@ export async function executeProviderPaymentCommit(
         }
         registeredSecrets = await registerPagePaymentSecrets(page, { lpt: credential.token });
         releaseHold = holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
+        let settled = false;
         try {
           const injectRes = await injectSteeringToken(page, activeSurface, credential.token, context.assertActive);
           if (injectRes.status === 'exchanged') {
@@ -1069,11 +1076,21 @@ export async function executeProviderPaymentCommit(
             break;
           }
         } finally {
-          await clearActiveSecrets();
+          settled = await clearActiveSecrets();
+        }
+        if (!settled) {
+          cleanupFailed = true;
+          break;
         }
       }
 
       if (!exchanged) {
+        if (cleanupFailed) {
+          return await abortPreCommit(['issuing'], 'lpt_cleanup_failed', {
+            status: 'checkout_lapsed',
+            repeat_safe: true,
+          });
+        }
         const moved = await intentStore.abortToRevokingOrAborted(issuing.id, ['issuing'], 'lpt_exchange_failed');
         await authorityStore.settleRequestedCancellationForJob(context.job.id);
         let revoked = true;
@@ -1314,10 +1331,14 @@ export async function executeProviderPaymentCommit(
             }
             throw new BrowserActivationError('purchase_control');
           }
+          const liveConsented = await helpers.readWithConsent(context, page, liveRead.element, liveRead.facts);
           if (liveRead.element !== element) {
             await liveRead.element.dispose().catch(() => undefined);
           }
-          const liveDrift = materialPurchaseChange(approvedFacts, liveRead.facts, bounds, {
+          if (liveConsented.status !== 'ready' && liveConsented.status !== 'payment_entry_ready') {
+            throw new BrowserActivationError('purchase_control');
+          }
+          const liveDrift = materialPurchaseChange(approvedFacts, liveConsented.facts, bounds, {
             postSteeringExchange,
           });
           if (liveDrift) {
@@ -1538,12 +1559,13 @@ async function postNextActionStatusCard(
   intent: PaymentIntentRow,
   provider: BrowserPaymentProvider,
   nextAction: PaymentNextAction,
+  expiresAt?: string | null,
 ): Promise<string | undefined> {
   const job = await new BrowserStore(db).getJob(intent.job_id);
   const facts = JSON.parse(intent.facts_json) as PurchaseFacts;
   const terms = resolvePaymentAuthorizationTerms(facts);
   if (!job || !terms) return undefined;
-  return postExternalStatusCard(job.browser_session_id, intent, provider, facts, terms, { nextAction }, db);
+  return postExternalStatusCard(job.browser_session_id, intent, provider, facts, terms, { nextAction, expiresAt }, db);
 }
 
 export async function pollExternalPaymentIntentsOnce(
@@ -1566,6 +1588,29 @@ export async function pollExternalPaymentIntentsOnce(
         provider: readyIntent.provider_id,
         error: error instanceof Error ? error.message : String(error),
       });
+    }
+  }
+
+  if ((await db.hasTable('gws_ea_browser_pending_commits')) && (await db.hasTable('gws_ea_browser_authorities'))) {
+    const pendingCommits = await db.all<{ authority_id: string }>(
+      `SELECT pc.authority_id
+       FROM gws_ea_browser_pending_commits pc
+       JOIN gws_ea_browser_authorities a ON a.id = pc.authority_id
+       WHERE pc.queued_request_id IS NULL
+         AND a.state = 'live'
+         AND a.payment_intent_id IS NOT NULL`,
+    );
+    for (const pending of pendingCommits) {
+      if (pollerStopped) break;
+      try {
+        await enqueueCommit(queue, pending.authority_id);
+        // eslint-disable-next-line no-catch-all/no-catch-all -- one failing enqueue retry must not starve remaining commits
+      } catch (error) {
+        log.warn('Pending payment commit enqueue retry failed', {
+          authorityId: pending.authority_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
   }
 
@@ -1639,9 +1684,16 @@ export async function pollExternalPaymentIntentsOnce(
           continue;
         }
         if (nextJson && nextJson !== intent.next_action_json && polled.nextAction) {
-          const deliveredCardId = await postNextActionStatusCard(db, intent, provider, polled.nextAction);
+          const effectiveExpiresAt = polled.expiresAt ?? intent.expires_at ?? undefined;
+          const deliveredCardId = await postNextActionStatusCard(
+            db,
+            intent,
+            provider,
+            polled.nextAction,
+            effectiveExpiresAt,
+          );
           if (deliveredCardId) {
-            await intentStore.updateRequiresAction(intent.id, nextJson, polled.expiresAt);
+            await intentStore.updateRequiresAction(intent.id, nextJson, effectiveExpiresAt);
           }
         }
         continue;
@@ -1850,34 +1902,43 @@ export function registerPaymentOrchestratorHandlers(queueGetter: () => BrowserQu
     const affected = await intentStore.cancelActiveIntentsForProvider(providerId, 'provider_disconnected');
     for (const row of affected) {
       if (isInFlightPaymentIntentState(row.state)) continue;
-      if (row.state === 'revoking') {
-        let revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
-        if (!revoked) {
-          // Retry once while host credentials are still present before sign-out removes them.
-          revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
-        }
-        if (!revoked) {
-          await editOrWithdrawStatusCard(
-            row,
-            'Payment connector was disconnected before cancellation could be confirmed — please check and cancel any pending request in the payment app.',
-          );
+      try {
+        if (row.state === 'revoking') {
+          let revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
+          if (!revoked) {
+            // Retry once while host credentials are still present before sign-out removes them.
+            revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
+          }
+          if (!revoked) {
+            await editOrWithdrawStatusCard(
+              row,
+              'Payment connector was disconnected before cancellation could be confirmed — please check and cancel any pending request in the payment app.',
+            );
+            const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(row.job_id);
+            if (queue && waiting.length) {
+              await queue.wakeWaiters(waiting, `payment-disconnected-${row.id}`);
+            }
+          }
+        } else if (row.state === 'aborted') {
+          await editOrWithdrawStatusCard(row, 'Payment cancelled because the payment connector was disconnected.');
           const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(row.job_id);
           if (queue && waiting.length) {
             await queue.wakeWaiters(waiting, `payment-disconnected-${row.id}`);
           }
         }
-      } else if (row.state === 'aborted') {
-        await editOrWithdrawStatusCard(row, 'Payment cancelled because the payment connector was disconnected.');
-        const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(row.job_id);
-        if (queue && waiting.length) {
-          await queue.wakeWaiters(waiting, `payment-disconnected-${row.id}`);
-        }
+        await notifyBrowserPaymentResult(db, row, {
+          status: 'withdrawn',
+          reason: 'provider_disconnected',
+          repeat_safe: false,
+        });
+        // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-row disconnect failures so remaining intents still settle
+      } catch (error) {
+        log.warn('Failed to settle payment intent during provider disconnect', {
+          intentId: row.id,
+          provider: providerId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-      await notifyBrowserPaymentResult(db, row, {
-        status: 'withdrawn',
-        reason: 'provider_disconnected',
-        repeat_safe: false,
-      });
     }
   });
 }

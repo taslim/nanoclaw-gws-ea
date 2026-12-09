@@ -1111,15 +1111,10 @@ export async function executeBrowserPurchase(
         if (consented.status === 'payment_entry_ready') {
           const store = new PurchaseAuthorityStore(context.store.db);
           const live = await store.liveForJob(context.job.id);
-          if (live) {
-            if (live.payment_intent_id) return executeAuthorizedPurchase(context, live.id);
-            await store.db.transaction(async () => {
-              await store.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', live.id);
-              await store.db.run(
-                "UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ? AND state = 'live'",
-                live.id,
-              );
-            });
+          if (live?.payment_intent_id) return executeAuthorizedPurchase(context, live.id);
+          if (live?.kind === 'checkout') {
+            const detached = await detachPurchaseCards(context.job.id, 'superseded');
+            await finishPurchaseCardWithdrawals(detached, purchaseCardWithdrawal());
           }
           const bounds = purchaseBounds(payload, await loadPrincipalClock());
           return startPaymentIntent(context, consented.facts, bounds, consented.surface, paymentIntentHooks());

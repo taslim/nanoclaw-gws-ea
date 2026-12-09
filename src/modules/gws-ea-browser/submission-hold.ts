@@ -71,7 +71,7 @@ function compileStructuredCvcPattern(cvcValue: string | undefined): RegExp | und
   const cvcKey =
     '[\\w.\\[\\]-]*(?:cvc|cvv2?|cid|csc|security[_-]?code|card[_-]?code|verification[_-]?code)(?:\\]|\\[\\d*\\])*';
   return new RegExp(
-    `(?:(?:^|[&?;,\\s{"'])(?:${cvcKey})["']?\\s*[:=]\\s*["']?${escaped}(?=$|[&;,\\s}"'])|content-disposition:[^\\r\\n]*\\bname=["']?${cvcKey}["']?[^\\r\\n]*\\r?\\n(?:[^\\r\\n]+\\r?\\n)*\\r?\\n\\s*${escaped}(?=$|\\r?\\n|--))`,
+    `(?:(?:^|[&?;,\\s{"'])(?:${cvcKey})["']?\\s*[:=]\\s*["']?${escaped}(?=$|[&;,\\s}"'])|content-disposition:[^\\r\\n]*\\bname=["']?${cvcKey}["']?[^\\r\\n]*\\r?\\n(?:[A-Za-z][A-Za-z0-9-]*:[^\\r\\n]*\\r?\\n)*\\r?\\n[ \\t]*${escaped}[ \\t]*(?=$|\\r?\\n--))`,
     'iu',
   );
 }

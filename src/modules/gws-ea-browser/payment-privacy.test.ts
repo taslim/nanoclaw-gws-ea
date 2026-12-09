@@ -5,6 +5,7 @@ import { isPaymentFrameUrl, isStripePaymentFrameUrl, paymentDestinationSitesForC
 import type { HeldRequest } from './document-gate.js';
 import {
   formatPanVariants,
+  pageMayShowSecret,
   redactPageData,
   redactPageText,
   registerPagePaymentSecrets,
@@ -147,7 +148,8 @@ describe('registerPagePaymentSecrets redaction without 3-digit CVC oracle', () =
     } as unknown as Page;
 
     await expect(registerPagePaymentSecrets(failingPage, { pan: '4242424242424242' })).rejects.toThrow('CDP detached');
-    // Still fails cleanly without leaking active handles; redaction remains intact.
+    // Rollback must remove newly-added active/unbound secret entries while preserving lifetime redaction.
+    expect(await pageMayShowSecret(failingPage)).toBe(false);
     expect(redactPageText(failingPage, '4242424242424242')).toBe('[redacted]');
   });
 });
@@ -263,13 +265,24 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
         'evil.example',
       ),
     ).toBe(true);
-    // Secret-free multipart field with unrelated 3-digit value remains allowed.
+    // Secret-free multipart field with unrelated 3-digit value remains allowed (even after an empty CVC part).
     expect(
       checkDocument(
         {
           method: 'POST',
           url: 'https://merchant.example/checkout/confirm',
           body: '------boundary\r\nContent-Disposition: form-data; name="item_count"\r\n\r\n742\r\n------boundary--',
+          headers: { 'content-type': 'multipart/form-data; boundary=----boundary' },
+        },
+        'merchant.example',
+      ),
+    ).toBe(false);
+    expect(
+      checkDocument(
+        {
+          method: 'POST',
+          url: 'https://merchant.example/checkout/confirm',
+          body: '------boundary\r\nContent-Disposition: form-data; name="card[cvc]"\r\n\r\n\r\n------boundary\r\nContent-Disposition: form-data; name="item_count"\r\n\r\n742\r\n------boundary--',
           headers: { 'content-type': 'multipart/form-data; boundary=----boundary' },
         },
         'merchant.example',

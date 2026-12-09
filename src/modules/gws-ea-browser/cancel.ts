@@ -100,6 +100,7 @@ export interface BrowserJobView {
 async function purchaseState(
   store: BrowserStore,
   jobId: string,
+  nowIso: string = new Date().toISOString(),
 ): Promise<{ open_card?: BrowserJobCard; open_payment?: BrowserJobPayment; unconfirmed?: BrowserJobUnconfirmed[] }> {
   const hasCards = await store.db.hasTable('gws_ea_browser_purchase_cards');
   const hasPayments = await store.db.hasTable('gws_ea_browser_payment_intents');
@@ -120,7 +121,7 @@ async function purchaseState(
       }>(
         "SELECT site,provider_id,state,facts_json,expires_at FROM gws_ea_browser_payment_intents WHERE job_id = ? AND approval_mode = 'external' AND state IN ('awaiting_approval','requires_action') AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
         jobId,
-        new Date().toISOString(),
+        nowIso,
       )
     : undefined;
   const attempts = hasCards ? await new PurchaseAuthorityStore(store.db).unconfirmedOf(jobId) : [];
@@ -245,11 +246,17 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
       )
     : undefined;
   const activeTakeover = await getActiveTakeoverForJob(store.db, job.id);
+  const nowIso = new Date().toISOString();
   const hasPaymentIntents = await store.db.hasTable('gws_ea_browser_payment_intents');
   const paymentWaiting = hasPaymentIntents
     ? await store.db.get(
-        "SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN ('awaiting_approval','requires_action') LIMIT 1",
+        `SELECT 1 FROM gws_ea_browser_payment_intents
+         WHERE job_id = ?
+           AND state IN ('awaiting_approval','requires_action')
+           AND (approval_mode = 'host_card' OR expires_at IS NULL OR expires_at > ?)
+         LIMIT 1`,
         job.id,
+        nowIso,
       )
     : undefined;
   const paymentActive = hasPaymentIntents
@@ -293,7 +300,7 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
               ? 'working'
               : 'idle',
     held_sites: leases.map((lease) => lease.site),
-    ...(await purchaseState(store, job.id)),
+    ...(await purchaseState(store, job.id, nowIso)),
     ...(openTakeover ? { open_takeover: openTakeover } : {}),
     ...(text === undefined || !report ? {} : { last_report: { at: report.timestamp, text } }),
   };
@@ -739,7 +746,7 @@ export async function sweepBrowserJobSessions(
         ((await store.db.hasTable('gws_ea_browser_payment_intents')) &&
           (await store.db.get(
             `SELECT 1 FROM gws_ea_browser_payment_intents
-             WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL},'revoking')
+             WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
              LIMIT 1`,
             job.id,
           )));

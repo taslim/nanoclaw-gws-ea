@@ -785,6 +785,7 @@ export async function fillNativePaymentGroup(
       }
 
       if (field.tag === 'SELECT') {
+        options?.writtenFields?.add(field.backendNodeId);
         const res = await bounded(
           session.send('Runtime.callFunctionOn', {
             objectId,
@@ -801,7 +802,7 @@ export async function fillNativePaymentGroup(
           }),
         );
         const outcome = res.result.value as { readonly ok: boolean; readonly skipped?: boolean } | undefined;
-        if (!outcome?.skipped) options?.writtenFields?.add(field.backendNodeId);
+        if (outcome?.skipped) options?.writtenFields?.delete(field.backendNodeId);
         if (!outcome?.ok) {
           if (isOptional) continue;
           return 'changed';
@@ -809,6 +810,7 @@ export async function fillNativePaymentGroup(
         continue;
       }
 
+      options?.writtenFields?.add(field.backendNodeId);
       const setRes = await bounded(
         session.send('Runtime.callFunctionOn', {
           objectId,
@@ -819,7 +821,7 @@ export async function fillNativePaymentGroup(
       );
       const outcome = setRes.result.value as
         { readonly ok: boolean; readonly skipped?: boolean; readonly current: string } | undefined;
-      if (!outcome?.skipped) options?.writtenFields?.add(field.backendNodeId);
+      if (outcome?.skipped) options?.writtenFields?.delete(field.backendNodeId);
       if (outcome?.ok && (outcome.skipped || valueMatches(field.role, outcome.current, val))) {
         continue;
       }
@@ -900,14 +902,41 @@ const CHECK_STEERING_EXCHANGED_FN = `function() {
     const block = this.closest('.AiAgentPaymentSteering');
     if (block && block.getAttribute('data-exchanged') === 'true') return true;
   }
+  const isElVisible = (el) => {
+    if (!el || !(el instanceof Element)) return false;
+    let cur = el;
+    while (cur) {
+      if (cur.hasAttribute && (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true')) return false;
+      const st = getComputedStyle(cur);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+      const parent = cur.parentElement;
+      if (parent) {
+        cur = parent;
+      } else {
+        const root = cur.getRootNode && cur.getRootNode();
+        cur = root && root.host instanceof Element ? root.host : null;
+      }
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
   const hasVisibleCardNumber = roots.some((root) =>
-    Array.from(root.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    })
+    Array.from(root.querySelectorAll('input[autocomplete*="cc-number"]')).some((el) => isElVisible(el))
   );
   if (hasVisibleCardNumber) return false;
-  const text = roots.map((root) => (root === document ? (document.body?.innerText || '') : (root.textContent || ''))).join(' ').toLowerCase();
+  const visibleChunks = [];
+  for (const root of roots) {
+    const start = root === document ? document.body : root;
+    if (!start) continue;
+    const walker = document.createTreeWalker(start, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const txt = (node.nodeValue || '').trim();
+      if (!txt) continue;
+      if (isElVisible(node.parentElement)) visibleChunks.push(txt);
+    }
+  }
+  const text = visibleChunks.join(' ').toLowerCase();
   return /(?:••••|ending\\s+in|paid\\s+with\\s+link|paying\\s+with\\s+link|link\\s+•)/i.test(text);
 }`;
 
@@ -1003,7 +1032,7 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inPaymentFrame) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
   ${COLLECT_ROOTS_SNIPPET}
@@ -1017,8 +1046,17 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
   const matchesCvcField = (el, val) => {
     if (!cvcValue || !val) return false;
     if (val.trim() !== cvcValue) return false;
-    const hint = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.autocomplete || '') + ' ' + (el.placeholder || '')).toLowerCase();
-    if (/\\b(?:qty|quantity|count|zip|postal|year|month)\\b/.test(hint) && !/(?:cvc|cvv|csc|cid|security|card)/.test(hint)) {
+    const hint = (
+      (el.name || '') + ' ' + (el.id || '') + ' ' +
+      (el.autocomplete || '') + ' ' +
+      (el.getAttribute && (el.getAttribute('aria-label') || '') || '') + ' ' +
+      (el.placeholder || '')
+    ).toLowerCase();
+    if (/(?:cvc|cvv2?|csc|cid|security[_ -]?code|card[_ -]?code|verification[_ -]?code)/i.test(hint)) {
+      return true;
+    }
+    if (!inPaymentFrame) return false;
+    if (/\\b(?:order|ref|reference|qty|quantity|count|zip|postal|year|month)\\b/.test(hint)) {
       return false;
     }
     return true;
@@ -1042,7 +1080,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
         }
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
-        if (matchesSecret(cur) || (cvcValue && cur.trim() === cvcValue)) {
+        if (matchesSecret(cur) || (inPaymentFrame && cvcValue && cur.trim() === cvcValue)) {
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;
         }
@@ -1138,10 +1176,11 @@ export async function settleFilledPaymentSecrets(
         for (const entry of frames) {
           try {
             const executionContextId = await worldFor(entry);
+            const inPaymentFrame = isPaymentFrameUrl(entry.frame.url);
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)})`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inPaymentFrame)})`,
                 returnByValue: true,
               }),
             );

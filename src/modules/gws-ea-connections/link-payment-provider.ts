@@ -735,7 +735,17 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         }
         throw error;
       }
-      if (!(await fileExists(launch.authFile))) {
+      let authPresent: boolean;
+      try {
+        authPresent = await fileExists(launch.authFile);
+      } catch (fsError) {
+        const code = (fsError as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+          return { ok: false, reason: 'auth_refused', message: 'Link credentials are not accessible.' };
+        }
+        throw fsError;
+      }
+      if (!authPresent) {
         return { ok: false, reason: 'auth_refused', message: 'Link credentials are absent.' };
       }
       const out = await runLinkJsonCommand(launch, ['spend-request', 'cancel', externalRequestId], commandTimeoutMs);
