@@ -1,6 +1,6 @@
 import type { IncomingMessage, RequestListener } from 'node:http';
 import type { Duplex } from 'node:stream';
-import type { GuardedAction } from '../../guard/index.js';
+import type { GuardActor, GuardedAction } from '../../guard/index.js';
 import { WEB_PUBLIC_PATHS } from '../../gws-ea/web-cloudflare.js';
 import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
 import type { VerifiedWebIdentity, WebIdentity } from './access.js';
@@ -71,7 +71,7 @@ export interface PrincipalPageMount extends WebMountBase {
   /** Decides which agents may obtain this page's link. */
   readonly linkGuard: GuardedAction;
   /** Returned beside the link, so they must never carry a credential. */
-  readonly linkFacts?: () => Promise<Readonly<Record<string, unknown>>>;
+  readonly linkFacts?: (actor: GuardActor) => Promise<Readonly<Record<string, unknown>> | undefined>;
   /**
    * Optional principal-only subpath allowance for canonical `https://<host><pathname>` URLs below `path`
    * (no query, hash, or credentials). Defaults to refusing every subpath below `path`.

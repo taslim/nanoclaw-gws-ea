@@ -25,7 +25,10 @@ import '../gws-ea-profile/index.js';
 import '../gws-ea-browser/index.js';
 import { writePrivateFile } from '../gws-ea-browser/paths.js';
 import { configureBrowserAccess } from '../gws-ea-browser/testing/browser-access.js';
+import { testLoginStore } from '../gws-ea-browser/testing/login-store.js';
 import { deliverAction } from '../gws-ea-browser/testing/delivery-answer.js';
+import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
+import * as loginStoreModule from '../gws-ea-browser/login-store.js';
 import './index.js';
 import { registerWebMount, webMounts, type AppPageLink } from './mounts.js';
 import { PRINCIPAL_PAGE_ACTION, PRINCIPAL_PAGES_CAPABILITY, registerPrincipalPageDelivery } from './page-link.js';
@@ -139,6 +142,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await runtime?.stop();
   await closeDb();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
@@ -276,4 +280,69 @@ it('gives the link tool to exactly the groups some page would give a link', asyn
   for (const id of ['main', 'research', 'browser', 'external', 'other'])
     if ((await getGroupCapabilities(id)).has(PRINCIPAL_PAGES_CAPABILITY)) holders.push(id);
   expect(holders).toEqual(['main', 'research']);
+});
+
+it('returns saved login sites and account types to main alone, without credentials, and reports vault_unavailable on store errors', async () => {
+  const fixture = testLoginStore(path.join(ROOT, INSTANCE_ID.slice(0, 8), 'browser'));
+  vi.spyOn(loginStoreModule, 'getLoginStore').mockImplementation(async () => fixture.store);
+  await recordWebAlias('juno.web@example.com');
+  await fixture.store.create({
+    site: 'https://www.eventbrite.com',
+    username: 'morgan@example.com',
+    title: 'Eventbrite',
+    password: 'principal-secret-password!',
+  });
+  await fixture.store.create({
+    site: 'https://bistro.example',
+    username: 'juno.web@example.com',
+    title: 'Bistro',
+    password: 'assistant-secret-password!',
+  });
+  const expectedFacts = {
+    logins: [
+      { domain: 'bistro.example', title: 'Bistro', account: 'assistant' },
+      { domain: 'eventbrite.com', title: 'Eventbrite', account: 'principal' },
+    ],
+  };
+
+  // Main receives login facts even before web is serving, with no usernames, handles, or passwords.
+  fs.rmSync(path.join(ROOT, 'web-policy.json'));
+  const withoutWeb = await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'logins' });
+  expect(withoutWeb).toEqual({
+    id: expect.any(String),
+    ok: true,
+    data: { status: 'operator_needed', facts: expectedFacts },
+  });
+  const serialized = JSON.stringify(withoutWeb);
+  expect(serialized).not.toContain('morgan@example.com');
+  expect(serialized).not.toContain('juno.web@example.com');
+  expect(serialized).not.toContain('principal-secret-password!');
+  expect(serialized).not.toContain('assistant-secret-password!');
+  expect(serialized).not.toContain('vault_');
+
+  await writePrivateFile(path.join(ROOT, 'web-policy.json'), JSON.stringify(config));
+  await runtime.reconcile();
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'logins' })).toEqual({
+    id: expect.any(String),
+    ok: true,
+    data: { status: 'available', url: 'https://juno.example.com/logins', facts: expectedFacts },
+  });
+
+  // A non-main browser delegator still gets the /logins URL, never the principal's saved-site inventory.
+  const delegatorAnswer = await deliverAction(await session('research'), PRINCIPAL_PAGE_ACTION, { page: 'logins' });
+  expect(delegatorAnswer).toEqual({
+    id: expect.any(String),
+    ok: true,
+    data: { status: 'available', url: 'https://juno.example.com/logins' },
+  });
+
+  // An unavailable login store reports vault_unavailable to main instead of looking like zero saved logins.
+  vi.spyOn(loginStoreModule, 'getLoginStore').mockRejectedValue(
+    new loginStoreModule.LoginStoreError('vault_unavailable'),
+  );
+  expect(await deliverAction(main, PRINCIPAL_PAGE_ACTION, { page: 'logins' })).toEqual({
+    id: expect.any(String),
+    ok: true,
+    data: { status: 'available', url: 'https://juno.example.com/logins', facts: { vault_status: 'vault_unavailable' } },
+  });
 });

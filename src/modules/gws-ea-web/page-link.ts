@@ -90,7 +90,7 @@ interface PrincipalPageDependencies {
 export function registerPrincipalPageDelivery(dependencies: PrincipalPageDependencies): void {
   registerDeliveryAction(
     PRINCIPAL_PAGE_ACTION,
-    answeringAction(PRINCIPAL_PAGE_ACTION, async (content) => {
+    answeringAction(PRINCIPAL_PAGE_ACTION, async (content, session) => {
       if (Object.keys(content).some((key) => !['action', 'requestId', 'page', 'app'].includes(key)))
         throw invalidArgs('The request takes only page and app.');
       const page = pageNamed(content.page);
@@ -101,7 +101,10 @@ export function registerPrincipalPageDelivery(dependencies: PrincipalPageDepende
             .join(', ')}.`,
         );
       const lookup = appLookup(page, content.app);
-      const facts = page.linkFacts ? { facts: await page.linkFacts() } : {};
+      const rawFacts = page.linkFacts
+        ? await page.linkFacts({ kind: 'agent', agentGroupId: session.agent_group_id })
+        : undefined;
+      const facts = rawFacts ? { facts: rawFacts } : {};
       const web = await readWebPolicy();
       if (web.status !== 'enabled') return { status: 'operator_needed', ...facts };
       if (!(await dependencies.publicationReady(web.config))) return { status: 'unavailable', ...facts };
