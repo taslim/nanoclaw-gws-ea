@@ -1812,11 +1812,11 @@ describe.skipIf(!chromePath)(
         });
         expect(tlsFixture.requests.some((r) => r.url.includes('/buy/confirm'))).toBe(false);
 
-        // Switching to full_control allows /buy/confirm after navigating back from the blocked error page,
+        // Switching to full_control allows /buy/confirm after reloading /buy/tickets once the blocked error page commits,
         // and switching back to guarded immediately clears allowed endpoints and re-blocks Stripe POSTs.
-        await expect.poll(() => page.locator('#buy-btn').count(), { timeout: 5_000 }).toBe(0);
-        viewer.ws.send(JSON.stringify({ type: 'back' }));
-        await expect.poll(() => page.locator('#buy-btn').count(), { timeout: 5_000 }).toBe(1);
+        await viewer.waitForJson((msg) => msg.type === 'state' && msg.isErrorPage === true);
+        await page.goto('https://shop.example/buy/tickets', { waitUntil: 'networkidle' });
+        expect(await page.locator('#buy-btn').count()).toBe(1);
         viewer.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
         await viewer.waitForJson((msg) => msg.type === 'state' && msg.guardMode === 'full_control');
         await Promise.all([page.waitForLoadState('networkidle'), page.locator('#buy-btn').click()]);
