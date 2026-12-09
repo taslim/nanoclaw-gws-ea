@@ -802,9 +802,10 @@ export async function fillNativePaymentGroup(
       resolved.push({ field, session: target.session, objectId });
     }
 
-    // Snapshot any elements that already hold the CVC digits BEFORE any secret is written to Chrome,
-    // so cleanup preserves genuinely pre-existing content while clearing any post-fill copy regardless of element name/id.
+    // Snapshot any unrelated elements that already hold the CVC digits BEFORE any secret is written to Chrome,
+    // excluding all bound payment surface fields so written payment inputs can never be exempted from sweep/verification.
     if (options?.preExistingCvcNodes && /^\d{3,4}$/u.test(credential.cvc)) {
+      const boundNodeIds = new Set<number>(surface.fields.map((f) => f.backendNodeId));
       for (const entry of frames) {
         try {
           let ctxId = contextByFrame.get(entry.frame.id);
@@ -833,6 +834,7 @@ export async function fillNativePaymentGroup(
             for (const prop of props.result) {
               if (!/^\d+$/u.test(prop.name) || !prop.value?.objectId) continue;
               const desc = await bounded(entry.session.send('DOM.describeNode', { objectId: prop.value.objectId }));
+              if (boundNodeIds.has(desc.node.backendNodeId)) continue;
               options.preExistingCvcNodes.push({
                 frameId: entry.frame.id,
                 loaderId: entry.frame.loaderId,
@@ -1293,8 +1295,14 @@ export async function settleFilledPaymentSecrets(
           : false;
 
         const hasAttribution = options.preExistingCvcNodes !== undefined;
+        const boundSurfaceNodeIds = new Set<number>(
+          surface?.kind === 'card_form' ? surface.fields.map((f) => f.backendNodeId) : [],
+        );
         const preExistingByFrame = new Map<string, PreExistingCvcNode[]>();
         for (const node of options.preExistingCvcNodes ?? []) {
+          if (options.writtenFields?.has(node.backendNodeId) || boundSurfaceNodeIds.has(node.backendNodeId)) {
+            continue;
+          }
           const list = preExistingByFrame.get(node.frameId) ?? [];
           list.push(node);
           preExistingByFrame.set(node.frameId, list);
