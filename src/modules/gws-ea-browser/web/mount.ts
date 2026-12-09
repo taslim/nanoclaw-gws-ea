@@ -1,6 +1,7 @@
-import { ALLOW, DENY, defineGuardedAction } from '../../../guard/index.js';
+import { ALLOW, DENY, defineGuardedAction, type GuardActor } from '../../../guard/index.js';
 import type { PageSummary, PrincipalPageMount } from '../../gws-ea-web/mounts.js';
-import { hasBrowserAccess } from '../access.js';
+import { hasBrowserAccess, isMainAgentGroup } from '../access.js';
+import { CredentialAttempts } from '../credential-attempts.js';
 import { getLoginStore, LoginStoreError } from '../login-store.js';
 import { createLoginsPageHandler } from './page.js';
 
@@ -12,6 +13,36 @@ export const loginsPageGuard = defineGuardedAction({
       : DENY("Only an agent with browser access may obtain the principal's logins page.");
   },
 });
+
+export interface SavedLoginLinkFact {
+  readonly domain: string;
+  readonly title: string;
+  readonly account: 'assistant' | 'principal';
+}
+
+export type LoginsLinkFacts =
+  { readonly logins: readonly SavedLoginLinkFact[] } | { readonly vault_status: 'vault_unavailable' };
+
+/** Main learns which sites have saved logins (domain, title, account kind), never usernames, handles or passwords. */
+export async function loginsLinkFacts(actor: GuardActor): Promise<LoginsLinkFacts | undefined> {
+  if (actor.kind !== 'agent' || !(await isMainAgentGroup(actor.agentGroupId))) return undefined;
+  try {
+    const store = await getLoginStore();
+    const attempts = new CredentialAttempts({ store });
+    const logins: SavedLoginLinkFact[] = [];
+    for (const item of await store.all()) {
+      logins.push({
+        domain: item.domain,
+        title: item.title,
+        account: await attempts.accountForLogin(item),
+      });
+    }
+    return { logins };
+  } catch (error) {
+    if (error instanceof LoginStoreError) return { vault_status: 'vault_unavailable' };
+    throw error;
+  }
+}
 
 async function loginsLine(): Promise<string> {
   try {
@@ -38,5 +69,6 @@ export const loginsWebMount: PrincipalPageMount = {
   icon: 'key',
   summary: loginsSummary,
   linkGuard: loginsPageGuard,
+  linkFacts: loginsLinkFacts,
   handler: (config, identity) => createLoginsPageHandler({ hostname: config.hostname, identity }),
 };

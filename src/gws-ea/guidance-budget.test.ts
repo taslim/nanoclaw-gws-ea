@@ -50,9 +50,9 @@ type Agent = 'main' | 'external-email' | 'external-chat' | 'job' | 'browser';
 /** A raise needs its reason here; each reason records the size its budget was set from. */
 const BUDGETS: Readonly<Record<Agent, { readonly tokens: number; readonly reason: string }>> = {
   main: {
-    tokens: 8_900,
+    tokens: 8_950,
     reason:
-      "8,882 tokens (35,526 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, plus automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email; rounded up.",
+      "8,922 tokens (35,685 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, and saved-login discovery via principal_page logins facts before choosing guest checkout; rounded up.",
   },
   'external-email': {
     tokens: 4_100,
@@ -70,9 +70,9 @@ const BUDGETS: Readonly<Record<Agent, { readonly tokens: number; readonly reason
       "3,958 tokens (15,831 characters): external-chat's scheduling and trimmed WhatsApp formatting stub, job memory/documents/authority, and scannable communication craft; rounded up.",
   },
   browser: {
-    tokens: 2_350,
+    tokens: 2_400,
     reason:
-      '2,289 tokens (9,153 characters): sealed browser errand, proactive recipe saving, safety boundaries, and compact host-browser guidance with full action/status schemas and cookie/code/download details deferred to MCP tool descriptions; rounded up.',
+      '2,365 tokens (9,459 characters): sealed browser errand, proactive recipe saving, saved-login awareness on purchases/bookings and blocked guest checkouts, safety boundaries, and compact host-browser guidance with full action/status schemas and cookie/code/download details deferred to MCP tool descriptions; rounded up.',
   },
 };
 
