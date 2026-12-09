@@ -699,12 +699,40 @@ function valueMatches(role: PaymentFieldRole, actual: string, expected: string):
   return actual.trim() === expected.trim();
 }
 
+export interface PreExistingCvcNode {
+  readonly frameId: string;
+  readonly loaderId: string;
+  readonly backendNodeId: number;
+}
+
+const FIND_PREEXISTING_CVC_ELS_FN = `function(cvcValue) {
+  if (!cvcValue) return null;
+  const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  ${COLLECT_ROOTS_SNIPPET}
+  const found = [];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('input, textarea, [contenteditable]')) {
+      let cur = '';
+      if (el instanceof HTMLInputElement && inputDesc && inputDesc.get) {
+        cur = String(inputDesc.get.call(el) || '');
+      } else if (el instanceof HTMLTextAreaElement && taDesc && taDesc.get) {
+        cur = String(taDesc.get.call(el) || '');
+      } else if (el instanceof HTMLElement && el.isContentEditable) {
+        cur = String(el.textContent || '');
+      }
+      if (cur.trim() === cvcValue) found.push(el);
+    }
+  }
+  return found.length > 0 ? found : null;
+}`;
+
 export async function fillNativePaymentGroup(
   page: Page,
   surface: BoundCardFormSurface,
   credential: IssuedCardCredential,
   assertActive?: () => Promise<void>,
-  options?: { readonly writtenFields?: Set<number> },
+  options?: { readonly writtenFields?: Set<number>; readonly preExistingCvcNodes?: PreExistingCvcNode[] },
 ): Promise<PaymentFillResult> {
   assertPaymentDiagnosticsSafe();
   if (!httpsOrigin(page.url())) return 'not_inserted';
@@ -772,6 +800,51 @@ export async function fillNativePaymentGroup(
       );
       if (valid.result.value !== true) return 'not_inserted';
       resolved.push({ field, session: target.session, objectId });
+    }
+
+    // Snapshot any elements that already hold the CVC digits BEFORE any secret is written to Chrome,
+    // so cleanup preserves genuinely pre-existing content while clearing any post-fill copy regardless of element name/id.
+    if (options?.preExistingCvcNodes && /^\d{3,4}$/u.test(credential.cvc)) {
+      for (const entry of frames) {
+        try {
+          let ctxId = contextByFrame.get(entry.frame.id);
+          if (ctxId === undefined) {
+            const created = await bounded(
+              entry.session.send('Page.createIsolatedWorld', { frameId: entry.frame.id, worldName: WORLD_NAME }),
+            );
+            ctxId = created.executionContextId;
+            contextByFrame.set(entry.frame.id, ctxId);
+          }
+          const evalRes = await bounded(
+            entry.session.send('Runtime.evaluate', {
+              contextId: ctxId,
+              expression: `(${FIND_PREEXISTING_CVC_ELS_FN})(${JSON.stringify(credential.cvc)})`,
+              returnByValue: false,
+              objectGroup,
+            }),
+          );
+          if (evalRes.result.objectId && evalRes.result.subtype === 'array') {
+            const props = await bounded(
+              entry.session.send('Runtime.getProperties', {
+                objectId: evalRes.result.objectId,
+                ownProperties: true,
+              }),
+            );
+            for (const prop of props.result) {
+              if (!/^\d+$/u.test(prop.name) || !prop.value?.objectId) continue;
+              const desc = await bounded(entry.session.send('DOM.describeNode', { objectId: prop.value.objectId }));
+              options.preExistingCvcNodes.push({
+                frameId: entry.frame.id,
+                loaderId: entry.frame.loaderId,
+                backendNodeId: desc.node.backendNodeId,
+              });
+            }
+          }
+          // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable frame stays unattributed (fail-closed on cleanup)
+        } catch {
+          // no-op
+        }
+      }
     }
 
     const requiredRoles = new Set<PaymentFieldRole>(['card_number', 'cvc', 'exp_combined', 'exp_month', 'exp_year']);
@@ -1059,9 +1132,10 @@ export async function injectSteeringToken(
   }
 }
 
-const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc, verifyOnly) {
+const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue, inCvcReachableDoc, verifyOnly, hasAttribution) {
   const inputDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
   const taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+  const preExisting = globalThis.__gwsEaPreCvc;
   ${COLLECT_ROOTS_SNIPPET}
   const matchesSecret = (val) => {
     if (!val) return false;
@@ -1073,6 +1147,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
   const matchesCvcField = (el, val) => {
     if (!cvcValue || !val) return false;
     if (val.trim() !== cvcValue) return false;
+    if (preExisting && preExisting.has(el)) return false;
     const hint = (
       (el.name || '') + ' ' + (el.id || '') + ' ' +
       (el.autocomplete || '') + ' ' +
@@ -1083,6 +1158,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
       return true;
     }
     if (!inCvcReachableDoc) return false;
+    if (hasAttribution) return true;
     if (/\\b(?:order|ref|reference|qty|quantity|count|zip|postal|year|month)\\b/.test(hint)) {
       return false;
     }
@@ -1150,7 +1226,11 @@ export async function settleFilledPaymentSecrets(
   surface: BoundPaymentSurface | undefined,
   secretValues: readonly string[],
   closeJobPage: () => Promise<void>,
-  options: { readonly writtenFields?: ReadonlySet<number>; readonly cvcValue?: string } = {},
+  options: {
+    readonly writtenFields?: ReadonlySet<number>;
+    readonly cvcValue?: string;
+    readonly preExistingCvcNodes?: readonly PreExistingCvcNode[];
+  } = {},
 ): Promise<boolean> {
   let clean = true;
   if (!page.isClosed()) {
@@ -1212,17 +1292,59 @@ export async function settleFilledPaymentSecrets(
             })()
           : false;
 
+        const hasAttribution = options.preExistingCvcNodes !== undefined;
+        const preExistingByFrame = new Map<string, PreExistingCvcNode[]>();
+        for (const node of options.preExistingCvcNodes ?? []) {
+          const list = preExistingByFrame.get(node.frameId) ?? [];
+          list.push(node);
+          preExistingByFrame.set(node.frameId, list);
+        }
+
         const isCvcReachableEntry = (entry: FrameTargetEntry): boolean =>
           surface === undefined || cvcDocStillLive || isPaymentFrameUrl(entry.frame.url);
 
         for (const entry of frames) {
           try {
             const executionContextId = await worldFor(entry);
+            await bounded(
+              entry.session.send('Runtime.evaluate', {
+                contextId: executionContextId,
+                expression: 'globalThis.__gwsEaPreCvc = new WeakSet();',
+                returnByValue: true,
+              }),
+            );
+            const preNodes = preExistingByFrame.get(entry.frame.id);
+            if (preNodes) {
+              for (const node of preNodes) {
+                if (node.loaderId !== entry.frame.loaderId) continue;
+                try {
+                  const res = await bounded(
+                    entry.session.send('DOM.resolveNode', {
+                      backendNodeId: node.backendNodeId,
+                      executionContextId,
+                      objectGroup,
+                    }),
+                  );
+                  if (res.object.objectId) {
+                    await bounded(
+                      entry.session.send('Runtime.callFunctionOn', {
+                        objectId: res.object.objectId,
+                        functionDeclaration: 'function() { globalThis.__gwsEaPreCvc.add(this); }',
+                        returnByValue: true,
+                      }),
+                    );
+                  }
+                  // eslint-disable-next-line no-catch-all/no-catch-all -- detached pre-existing node needs no exemption
+                } catch {
+                  // no-op
+                }
+              }
+            }
             const inCvcReachableDoc = isCvcReachableEntry(entry);
             const swept = await bounded(
               entry.session.send('Runtime.evaluate', {
                 contextId: executionContextId,
-                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, false)`,
+                expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, false, ${JSON.stringify(hasAttribution)})`,
                 returnByValue: true,
               }),
             );
@@ -1242,7 +1364,7 @@ export async function settleFilledPaymentSecrets(
               const verified = await bounded(
                 entry.session.send('Runtime.evaluate', {
                   contextId: executionContextId,
-                  expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, true)`,
+                  expression: `(${SWEEP_AND_CLEAR_SECRETS_FN})(${JSON.stringify(secretValues)}, ${JSON.stringify(panDigits)}, ${JSON.stringify(cvcValue)}, ${JSON.stringify(inCvcReachableDoc)}, true, ${JSON.stringify(hasAttribution)})`,
                   returnByValue: true,
                 }),
               );

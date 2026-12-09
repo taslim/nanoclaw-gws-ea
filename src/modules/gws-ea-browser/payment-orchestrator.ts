@@ -65,6 +65,7 @@ import {
   inspectPaymentSurface,
   settleFilledPaymentSecrets,
   type BoundPaymentSurface,
+  type PreExistingCvcNode,
 } from './payment-submit.js';
 import type { BrowserQueue } from './queue.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
@@ -967,6 +968,7 @@ export async function executeProviderPaymentCommit(
   let registeredSecrets: readonly string[] = [];
   let activeCvc: string | undefined;
   const writtenFields = new Set<number>();
+  let preExistingCvcNodes: PreExistingCvcNode[] = [];
   let releaseHold: (() => void) | undefined;
   let beginCommitted = false;
   let pressAttempted = false;
@@ -981,7 +983,7 @@ export async function executeProviderPaymentCommit(
         registeredSecrets,
         () => context.runtime.closeJob(context.job.id),
         {
-          ...(activeSurface.kind === 'card_form' ? { writtenFields } : {}),
+          ...(activeSurface.kind === 'card_form' ? { writtenFields, preExistingCvcNodes } : {}),
           ...(activeCvc ? { cvcValue: activeCvc } : {}),
         },
       );
@@ -989,6 +991,7 @@ export async function executeProviderPaymentCommit(
       if (secretsSettled) {
         registeredSecrets = [];
         activeCvc = undefined;
+        preExistingCvcNodes = [];
       }
     }
     if (secretsSettled) {
@@ -1221,8 +1224,10 @@ export async function executeProviderPaymentCommit(
         },
       );
 
+      preExistingCvcNodes = [];
       const fillResult = await fillNativePaymentGroup(page, activeSurface, credential, context.assertActive, {
         writtenFields,
+        preExistingCvcNodes,
       });
       if (fillResult !== 'filled') {
         if (fillResult === 'focus_hijacked') {

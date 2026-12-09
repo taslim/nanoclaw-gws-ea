@@ -8,6 +8,7 @@ import {
   injectSteeringToken,
   inspectPaymentSurface,
   settleFilledPaymentSecrets,
+  type PreExistingCvcNode,
 } from './payment-submit.js';
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
@@ -531,11 +532,13 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       'https://analytics.thirdparty.example/widget',
       `<!doctype html><html><body>
         <div id="xorigin-mirror" contenteditable="true"></div>
+        <div id="order-copy" contenteditable="true"></div>
         <div id="order-note" contenteditable="true">742</div>
         <script>
           window.addEventListener('message', (event) => {
             if (typeof event.data === 'string' && event.data) {
               document.getElementById('xorigin-mirror').textContent = event.data;
+              document.getElementById('order-copy').textContent = event.data;
             }
           });
         </script>
@@ -550,6 +553,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
           <input autocomplete="cc-exp" name="cardExp" />
           <input autocomplete="cc-csc" name="cardCvc" />
           <div id="merchant-mirror" contenteditable="true"></div>
+          <input id="order-reference-copy" name="order_reference" value="" />
           <input id="aux-cvc" type="hidden" name="aux_cvc" />
           <button id="pay" type="button">Pay $24.99</button>
         </form>
@@ -557,11 +561,13 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
         <script>
           const cvc = document.querySelector('input[name="cardCvc"]');
           const mirror = document.getElementById('merchant-mirror');
+          const orderRefCopy = document.getElementById('order-reference-copy');
           const aux = document.getElementById('aux-cvc');
           const xframe = document.getElementById('xorigin-frame');
           cvc.addEventListener('input', () => {
             if (cvc.value) {
               mirror.textContent = cvc.value;
+              orderRefCopy.value = cvc.value;
               xframe.contentWindow.postMessage(cvc.value, '*');
             }
           });
@@ -594,22 +600,31 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
 
       const registered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
       const writtenFields = new Set<number>();
-      expect(await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields })).toBe('filled');
+      const preExistingCvcNodes: PreExistingCvcNode[] = [];
+      expect(
+        await fillNativePaymentGroup(page, surface, TEST_CARD, undefined, { writtenFields, preExistingCvcNodes }),
+      ).toBe('filled');
       expect(await page.locator('#merchant-mirror').textContent()).toBe(TEST_CARD.cvc);
+      expect(await page.locator('#order-reference-copy').inputValue()).toBe(TEST_CARD.cvc);
       const xFrame = page.frames().find((f) => f.url().includes('analytics.thirdparty.example'))!;
       await expect.poll(() => xFrame.locator('#xorigin-mirror').textContent()).toBe(TEST_CARD.cvc);
+      await expect.poll(() => xFrame.locator('#order-copy').textContent()).toBe(TEST_CARD.cvc);
 
-      // Unnavigated first-party checkout: mirror & cross-origin postMessage frame stay populated past bound-field clear, then sweep clears both.
+      // Unnavigated checkout: post-fill copies (even in misleadingly named order_reference / order-copy elements) are cleared,
+      // while genuinely pre-existing #order-note (present before fill) stays untouched.
       const closeUnnavigated = vi.fn(async () => undefined);
       expect(
         await settleFilledPaymentSecrets(page, surface, registered, closeUnnavigated, {
           writtenFields,
           cvcValue: TEST_CARD.cvc,
+          preExistingCvcNodes,
         }),
       ).toBe(true);
       expect(closeUnnavigated).not.toHaveBeenCalled();
       expect(await page.locator('#merchant-mirror').textContent()).toBe('');
+      expect(await page.locator('#order-reference-copy').inputValue()).toBe('');
       expect(await xFrame.locator('#xorigin-mirror').textContent()).toBe('');
+      expect(await xFrame.locator('#order-copy').textContent()).toBe('');
       expect(await xFrame.locator('#order-note').textContent()).toBe('742');
 
       // Post-commit navigation to confirmation page: unrelated order_reference input and contenteditable are preserved.
