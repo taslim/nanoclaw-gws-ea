@@ -1110,7 +1110,7 @@ const SWEEP_AND_CLEAR_SECRETS_FN = `function(secretList, panDigitsList, cvcValue
         }
       } else if (el instanceof HTMLElement && el.isContentEditable) {
         const cur = String(el.textContent || '');
-        if (matchesSecret(cur) || (inCvcReachableDoc && cvcValue && cur.trim() === cvcValue)) {
+        if (matchesSecret(cur) || matchesCvcField(el, cur)) {
           if (verifyOnly) return false;
           el.textContent = '';
           if (String(el.textContent || '') !== '') allClean = false;

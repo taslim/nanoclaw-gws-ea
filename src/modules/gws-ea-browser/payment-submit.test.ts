@@ -531,6 +531,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       'https://analytics.thirdparty.example/widget',
       `<!doctype html><html><body>
         <div id="xorigin-mirror" contenteditable="true"></div>
+        <div id="order-note" contenteditable="true">742</div>
         <script>
           window.addEventListener('message', (event) => {
             if (typeof event.data === 'string' && event.data) {
@@ -609,6 +610,7 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
       expect(closeUnnavigated).not.toHaveBeenCalled();
       expect(await page.locator('#merchant-mirror').textContent()).toBe('');
       expect(await xFrame.locator('#xorigin-mirror').textContent()).toBe('');
+      expect(await xFrame.locator('#order-note').textContent()).toBe('742');
 
       // Post-commit navigation to confirmation page: unrelated order_reference input and contenteditable are preserved.
       const reRegistered = await registerPagePaymentSecrets(page, { pan: TEST_CARD.pan });
