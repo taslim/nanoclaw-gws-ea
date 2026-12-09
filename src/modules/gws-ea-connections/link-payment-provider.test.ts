@@ -490,7 +490,7 @@ describe('link-payment-provider', () => {
   });
 
   it('returns structured inconclusive results for findOrphanAuthorization on unavailable, error, invalid response, and timeout', async () => {
-    const provider = createLinkPaymentProvider({ store: async () => store, commandTimeoutMs: 150 });
+    const provider = createLinkPaymentProvider({ store: async () => store });
     expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
       status: 'inconclusive',
       reason: 'unavailable',
@@ -525,8 +525,9 @@ describe('link-payment-provider', () => {
       reason: 'invalid_response',
     });
 
-    writeControl({ spendRequest: { listDelayMs: 600 } });
-    expect(await provider.findOrphanAuthorization?.('intent-1')).toEqual({
+    const shortTimeoutProvider = createLinkPaymentProvider({ store: async () => store, commandTimeoutMs: 250 });
+    writeControl({ spendRequest: { listDelayMs: 5_000 } });
+    expect(await shortTimeoutProvider.findOrphanAuthorization?.('intent-1')).toEqual({
       status: 'inconclusive',
       reason: 'timeout',
     });
