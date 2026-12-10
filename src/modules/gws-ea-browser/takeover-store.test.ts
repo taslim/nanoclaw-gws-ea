@@ -212,7 +212,7 @@ describe('challenge takeover store and state machine', () => {
     if (!claim.ok) throw new Error('Expected claim to succeed');
 
     expect(claim.stop.status).toBe('active');
-    expect(claim.stop.takeover_id).toMatch(/^[A-Za-z0-9_-]{32}$/u);
+    expect(claim.stop.takeover_id).toMatch(/^[0-9a-f]{48}$/u);
     expect(claim.stop.takeover_id).not.toBe(first.id);
     expect(claim.stop.activated_at).toBe(t0.toISOString());
     expect(claim.stop.expires_at).toBe(new Date(t0.getTime() + TAKEOVER_TTL_MS).toISOString());

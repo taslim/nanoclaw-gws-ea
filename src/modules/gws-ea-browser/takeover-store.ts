@@ -227,8 +227,8 @@ async function transitionChallengeStop(
 }
 
 function mintTakeoverId(stopId: string): string {
-  let token = randomBytes(24).toString('base64url');
-  while (token === stopId) token = randomBytes(24).toString('base64url');
+  let token = randomBytes(24).toString('hex');
+  while (token === stopId) token = randomBytes(24).toString('hex');
   return token;
 }
 

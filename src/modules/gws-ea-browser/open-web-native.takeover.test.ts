@@ -646,7 +646,7 @@ describe.skipIf(!chromePath)(
 
       const cardMsg = sentMessages.find((m) => m.content.includes('/browser/'));
       expect(cardMsg).toBeDefined();
-      const linkMatch = /https:\/\/aya\.example\.com\/browser\/([A-Za-z0-9_-]{32})/u.exec(cardMsg!.content);
+      const linkMatch = /https:\/\/aya\.example\.com\/browser\/([0-9a-f]{48})/u.exec(cardMsg!.content);
       expect(linkMatch).not.toBeNull();
       const takeoverId = linkMatch![1];
 
@@ -778,7 +778,7 @@ describe.skipIf(!chromePath)(
       const req2 = await sendBrowserAction('request_takeover', { stop_id: stop2 });
       expect(req2).toMatchObject({ ok: true, data: { status: 'awaiting_principal' } });
       const cardMsg = sentMessages.find((m) => m.content.includes('/browser/'))!;
-      const takeoverId = /\/browser\/([A-Za-z0-9_-]{32})/u.exec(cardMsg.content)![1];
+      const takeoverId = /\/browser\/([0-9a-f]{48})/u.exec(cardMsg.content)![1];
 
       const viewer = await openAuthenticatedWs(webPort, takeoverId);
       await viewer.waitForBinaryCount(1);
@@ -831,7 +831,7 @@ describe.skipIf(!chromePath)(
       expect(JSON.stringify(reqData)).not.toContain('/browser/');
       const cardMsg = sentMessages.find((m) => m.content.includes('/browser/'));
       expect(cardMsg?.content).toContain('shop.example needs you to step in');
-      const takeoverId = /\/browser\/([A-Za-z0-9_-]{32})/u.exec(cardMsg!.content)![1];
+      const takeoverId = /\/browser\/([0-9a-f]{48})/u.exec(cardMsg!.content)![1];
 
       // Principal connects, retries the button while guarded -> sees actionable blocked event, allows endpoint, succeeds.
       const viewer = await openAuthenticatedWs(webPort, takeoverId);

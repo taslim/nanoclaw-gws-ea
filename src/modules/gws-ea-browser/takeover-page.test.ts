@@ -280,7 +280,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
     expect(live.body).toContain('xn--80ak6aa92e.example');
 
     // Nonexistent valid-format ID -> principal 404 shell without WS script.
-    const unknownId = 'A'.repeat(32);
+    const unknownId = 'a'.repeat(48);
     const missing = await httpCall(port, {
       path: `/browser/${unknownId}`,
       headers: { 'cf-access-jwt-assertion': PRINCIPAL },
@@ -430,7 +430,7 @@ describe('takeover /browser HTTP pages and mount contract', () => {
 
     const unknownPost = await httpCall(port, {
       method: 'POST',
-      path: `/browser/${'C'.repeat(32)}/cancel`,
+      path: `/browser/${'c'.repeat(48)}/cancel`,
       headers: {
         'cf-access-jwt-assertion': PRINCIPAL,
         'content-type': 'application/json',

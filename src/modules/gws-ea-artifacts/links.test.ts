@@ -23,6 +23,8 @@ import { checkArtifactLinksOpenable } from './links.js';
 import { checkLinksOpenable } from '../gws-ea-workspace/link-access.js';
 import { DENY, defineGuardedAction } from '../../guard/index.js';
 import { principalPages, registerWebMount } from '../gws-ea-web/mounts.js';
+import { linkTargets } from '../gws-ea-privacy/outbound.js';
+import { TAKEOVER_ID_PATTERN } from '../gws-ea-browser/takeover-session.js';
 // The check reads principal pages from the registry; this one stands in when no module serves connections.
 if (!principalPages().some(({ name }) => name === 'connections'))
   registerWebMount({
@@ -508,6 +510,16 @@ it.each(['/', '/other', '/artifact', '/artifactsx', '/%61rtifacts/public/2222222
   },
 );
 
+it('keeps a handoff link whole through markdown autolinking, whatever character its ID ends in', () => {
+  const printable = Array.from({ length: 94 }, (_, index) => String.fromCharCode(33 + index));
+  const endings = printable.filter((char) => TAKEOVER_ID_PATTERN.test(`${'a'.repeat(47)}${char}`));
+  expect(endings.length).toBeGreaterThan(1);
+  for (const char of endings) {
+    const url = `https://aya.example.com/browser/${'a'.repeat(47)}${char}`;
+    expect(linkTargets(url), char).toEqual([url]);
+  }
+});
+
 it('allows host-authored live /browser/<id> links only to the principal, blocks container-originated sends and unknown IDs, and allows existing terminal IDs only on host-authored terminal card edits', async () => {
   const { recordChallengeStop, claimTakeover, settleTakeover } = await import('../gws-ea-browser/takeover-store.js');
   const { testLoginStore } = await import('../gws-ea-browser/testing/login-store.js');
@@ -544,7 +556,7 @@ it('allows host-authored live /browser/<id> links only to the principal, blocks 
   const claimed = await claimTakeover(getDb(), { stopId: stop.id, jobId: 'job-link-1' });
   if (!claimed.ok) throw new Error('expected claim');
   const liveUrl = `https://aya.example.com/browser/${claimed.stop.takeover_id}`;
-  const bogusUrl = `https://aya.example.com/browser/${'B'.repeat(32)}`;
+  const bogusUrl = `https://aya.example.com/browser/${'b'.repeat(48)}`;
 
   // Host-authored live /browser/<id> to principal is allowed.
   expect(

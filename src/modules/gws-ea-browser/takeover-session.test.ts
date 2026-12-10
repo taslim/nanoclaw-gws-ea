@@ -1236,7 +1236,7 @@ describe('TakeoverSessionManager (unit)', () => {
     expect(badPath).toBe(404);
 
     const unknownId = await new Promise<number>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${server!.port}/browser/${'B'.repeat(32)}/ws`);
+      const ws = new WebSocket(`ws://127.0.0.1:${server!.port}/browser/${'b'.repeat(48)}/ws`);
       ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0));
       ws.once('error', () => undefined);
       ws.once('open', () => reject(new Error('should not open')));

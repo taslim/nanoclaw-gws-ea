@@ -399,7 +399,7 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
 
     const stored = await getChallengeStop(getDb(), stop.id);
     expect(stored?.status).toBe('active');
-    expect(stored?.takeover_id).toMatch(/^[A-Za-z0-9_-]{32}$/u);
+    expect(stored?.takeover_id).toMatch(/^[0-9a-f]{48}$/u);
     expect(stored?.takeover_id).not.toBe(stop.id);
     expect(JSON.stringify(first)).not.toContain(stored!.takeover_id!);
 
