@@ -194,6 +194,40 @@ describe('saved account names', () => {
     registerPageRedaction(page, 'Rowan@Example.com');
     expect(redactPageText(page, 'x-rowan@example.com and rowan@example.com')).toBe('[redacted] and [redacted]');
   });
+
+  it('reads a hyphen between name characters as part of one name, and a percent escape as an edge', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'art', '[art]');
+    registerPageAccount(page, 'rowan', '[rowan]');
+    expect(redactPageText(page, 'art-deco, pop-art, Art - and Art-')).toBe('art-deco, pop-art, [art] - and [art]-');
+    expect(redactPageText(page, 'https://shop.example/u%2Frowan?q=%22rowan%22')).toBe(
+      'https://shop.example/u%2F[rowan]?q=%22[rowan]%22',
+    );
+    expect(sanitizeBrowserUrl(page, 'https://shop.example/u%2Frowan')).toBe('https://shop.example');
+  });
+
+  it('labels a name in the spelling it was saved with, from the latest login to name it', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'İlker', '[ilker]');
+    expect(redactPageText(page, 'Hi İlker and İLKER')).toBe('Hi [ilker] and [ilker]');
+    registerPageAccount(page, 'rowan@example.com', '[first site]');
+    registerPageAccount(page, 'Rowan@Example.com', '[second site]');
+    expect(redactPageText(page, 'rowan@example.com')).toBe('[second site]');
+    registerPageAccount(page, 'rowan@example.com', '[first site]');
+    expect(redactPageText(page, 'ROWAN@example.com')).toBe('[first site]');
+  });
+
+  it('leaves text a redaction wrote as written, however often the text is redacted again', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'principal', "[the principal's saved username (lg_1)]");
+    registerPageAccount(page, 'Redacted', "[the assistant's saved username (lg_2)]");
+    registerPageRedaction(page, 'hunter2');
+    const once = redactPageText(page, 'principal typed hunter2 as redacted, see https://x.example/?token=a');
+    expect(once).toBe(
+      "[the principal's saved username (lg_1)] typed [redacted] as [the assistant's saved username (lg_2)], see [redacted URL]",
+    );
+    expect(redactPageText(page, once)).toBe(once);
+  });
 });
 
 describe('holdOnPaymentDestinations request & document enforcement', () => {

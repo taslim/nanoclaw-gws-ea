@@ -712,6 +712,37 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
   }
 });
 
+it('labels saved usernames before the first look is quoted, leaving refs and roles alone', async () => {
+  const page = fakePage(
+    () => [
+      { role: 'paragraph', ref: 'e1', text: 'Signed in as Ro"wan\\' },
+      { role: 'text', text: 'e1, text and main' },
+      { role: 'button', name: 'Main menu', ref: 'e2' },
+    ],
+    'https://shop.example/account',
+  );
+  configureBrowserSiteInfo({
+    vault: async () => ({
+      info: { vault_items: [] },
+      accounts: ['Ro"wan\\', 'e1', 'text', 'main'].map((name) => ({ name, label: `[${name.length}]` })),
+    }),
+  });
+  try {
+    const first = await observePage(page);
+    expect(first.snapshot).toBe(
+      ['- paragraph [ref=e1]: "Signed in as [7]"', '- text: "[2], [4] and [4]"', '- button "[4] menu" [ref=e2]'].join(
+        '\n',
+      ),
+    );
+    const refs = await pinBrowserRefs(page, [{ ref: 'e1', generation: first.generation }]);
+    await disposeBrowserRefs(refs);
+    const part = await observePage(page, undefined, { within: { ref: 'e2', generation: first.generation } });
+    expect(part.snapshot).toBe('- button "[4] menu" [ref=e2]');
+  } finally {
+    configureBrowserSiteInfo({});
+  }
+});
+
 it('resets refs, delta baseline, and cached site metadata so post-takeover reads return a full snapshot', async () => {
   let filled = '';
   const page = fakePage(() => {

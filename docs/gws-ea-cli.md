@@ -506,8 +506,10 @@ owner-only (0600). Website, username and label remain readable so listing and
 removing logins work when the key cannot be read. Plaintext passwords exist in
 host memory when generated, saved, filled or revealed, and in the principal’s
 browser during a requested reveal. Agents receive only opaque handles and
-outcomes. Where a page shows a saved login's username, the browser agent reads
-whose login it is in its place.
+outcomes. Where a page shows a saved login's username as a whole name, the
+browser agent reads whose login it is in its place. The host reads a site's
+saved logins when the agent arrives there, so a login saved during the visit,
+or a read that fails, leaves names as the page wrote them until the next read.
 
 Any process running as the same macOS user can read the key through
 `/usr/bin/security`. Encryption protects a copied store file; it does not protect
