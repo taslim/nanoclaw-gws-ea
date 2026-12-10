@@ -196,6 +196,8 @@ export type ConnectorConsent =
       readonly status: 'ready';
       readonly agreements: readonly ConsentAgreement[];
       readonly addOns: readonly string[];
+      /** Whether the host clicked or changed any choice during the pass. */
+      readonly changed: boolean;
     }
   | { readonly status: 'consent_required'; readonly stops: readonly ConsentStopView[] }
   | { readonly status: 'unsettled' };
@@ -216,6 +218,7 @@ export async function connectorConsent(
       hosts.push(await frame.frameElement());
     const agreements: ConsentAgreement[] = [];
     const addOns: string[] = [];
+    let changed = false;
     for (const target of [control, ...hosts]) {
       const pass = await runConsentPass(page, target, {
         purchase: true,
@@ -227,6 +230,7 @@ export async function connectorConsent(
         case 'ready':
           agreements.push(...pass.agreements);
           addOns.push(...pass.addOns);
+          changed ||= pass.changed;
           break;
         case 'consent_required':
           return { status: 'consent_required', stops: pass.stops };
@@ -239,7 +243,7 @@ export async function connectorConsent(
         }
       }
     }
-    return { status: 'ready', agreements, addOns };
+    return { status: 'ready', agreements, addOns, changed };
   } catch (error) {
     // A form that cannot be read whole is never guessed at.
     if (error instanceof ControlFactsUnavailableError) return { status: 'unsettled' };

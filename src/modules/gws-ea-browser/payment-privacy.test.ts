@@ -6,9 +6,11 @@ import type { HeldRequest } from './document-gate.js';
 import {
   formatPanVariants,
   pageMayShowSecret,
+  pageTextHoldsPaymentSecret,
   redactPageData,
   redactPageText,
   registerPagePaymentSecrets,
+  registerPageRedaction,
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
 } from './page-privacy.js';
@@ -133,6 +135,18 @@ describe('registerPagePaymentSecrets redaction without 3-digit CVC oracle', () =
     // Releasing active secrets preserves redaction for the page lifetime.
     releasePagePaymentSecrets(page, registered);
     expect(redactPageText(page, pan16)).toBe('[redacted]');
+  });
+
+  it('finds a payment secret in page text, but not a filled account name that matches ordinary words', async () => {
+    const page = fakePage();
+    registerPageRedaction(page, 'Ann');
+    expect(pageTextHoldsPaymentSecret(page, 'I agree to the Annual Plan terms')).toBe(false);
+    expect(redactPageText(page, 'Signed in as Ann')).toBe('Signed in as [redacted]');
+
+    await registerPagePaymentSecrets(page, { pan: '4242424242424242', lpt: 'lpt_live_echoToken123456' });
+    expect(pageTextHoldsPaymentSecret(page, 'I agree to the Annual Plan terms')).toBe(false);
+    expect(pageTextHoldsPaymentSecret(page, 'Terms for card 4242 4242 4242 4242')).toBe(true);
+    expect(pageTextHoldsPaymentSecret(page, 'Paying with lpt_live_echoToken123456')).toBe(true);
   });
 
   it('cleans up newly-added active secret state if document loader binding throws', async () => {

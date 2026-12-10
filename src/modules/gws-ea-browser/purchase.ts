@@ -450,6 +450,7 @@ async function requestPurchaseCard(
     const earlier = { unresolved: exceptions.length, recordedNotPlaced: detached.recorded };
     const question = renderPurchaseCard(facts, bounds, earlier, await loadPrincipalClock(), change, {
       alias: await assistantWebAddress(),
+      pictured: picture !== null,
     });
     approvalId = await requestApproval({
       session: context.session,

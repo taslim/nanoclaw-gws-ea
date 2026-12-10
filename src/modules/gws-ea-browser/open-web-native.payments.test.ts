@@ -780,6 +780,30 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         };`,
   );
 
+  /** The same form from a processor that checks the card for a moment before it enables Pay. */
+  const SLOW_PROCESSOR_FORM = NESTED_PROCESSOR_FORM.replace(
+    "const check = () => { document.getElementById('pay').disabled = !ids.every((id) => value(id)); };",
+    `const check = () => {
+          if (!ids.every((id) => value(id))) return;
+          setTimeout(() => { document.getElementById('pay').disabled = false; }, 800);
+        };`,
+  );
+  /** The same form from a processor that shows its own policy, unticked, once it accepts the card. */
+  const PROCESSOR_POLICY = 'I acknowledge the non-refundable cancellation policy';
+  const POLICY_PROCESSOR_FORM = NESTED_PROCESSOR_FORM.replace(
+    "const check = () => { document.getElementById('pay').disabled = !ids.every((id) => value(id)); };",
+    `const check = () => {
+          if (!ids.every((id) => value(id)) || document.getElementById('policy')) return;
+          setTimeout(() => {
+            document.getElementById('pay').insertAdjacentHTML(
+              'beforebegin',
+              '<label><input id="policy" type="checkbox" /> ${PROCESSOR_POLICY}</label>',
+            );
+            document.getElementById('pay').disabled = false;
+          }, 800);
+        };`,
+  );
+
   function serveNestedProcessorCheckout(): void {
     fixture.serve('https://accept.authorize.net/e2e/hosted', NESTED_PROCESSOR_FORM);
     fixture.serve(
@@ -912,6 +936,86 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const committed = await executeAuthorizedPurchase(await makeContext('req-rerender-commit'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it('waits for a Pay button the processor enables only after filling ends, and presses it once', async () => {
+    expect(SLOW_PROCESSOR_FORM).not.toBe(NESTED_PROCESSOR_FORM);
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://accept.authorize.net/e2e/hosted', SLOW_PROCESSOR_FORM);
+    const pan = '4111111111111111';
+    const cvc = '7319';
+
+    const authorityId = await approveNestedCheckout('req-slow', { number: pan, cvc, postal: '94110' });
+    const committed = await executeAuthorizedPurchase(await makeContext('req-slow-commit'), authorityId);
+    expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it('stops for the principal, pressing nothing, when an agreement appears as Pay enables', async () => {
+    expect(POLICY_PROCESSOR_FORM).not.toBe(NESTED_PROCESSOR_FORM);
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://accept.authorize.net/e2e/hosted', POLICY_PROCESSOR_FORM);
+    const pan = '4111111111111111';
+    const cvc = '7320';
+
+    const authorityId = await approveNestedCheckout('req-late-policy', { number: pan, cvc, postal: '94110' });
+    const outcome = await executeAuthorizedPurchase(await makeContext('req-late-policy-commit'), authorityId);
+    expect(outcome).toMatchObject({ status: 'stopped', reason: 'consent_required', repeat_safe: true });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
+    const stops = await getDb().all<{ id: string; wording: string }>(
+      'SELECT id, wording FROM gws_ea_browser_consent_stops',
+    );
+    expect(stops.map((stop) => stop.wording)).toEqual([PROCESSOR_POLICY]);
+    // The job's later notice carries the same stop, so the agent can ask for the agreement from either.
+    const authority = await getDb().get<{ outcome_json: string }>(
+      'SELECT outcome_json FROM gws_ea_browser_authorities WHERE id = ?',
+      authorityId,
+    );
+    expect(JSON.parse(authority?.outcome_json ?? '{}')).toEqual(outcome);
+    expect(JSON.stringify(outcome)).toContain(stops[0].id);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it("spends a region watch's one booking when the connector pays in the watch's job on its site", async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const at = new Date().toISOString();
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_watches(id,job_id,site,address,bounds_json,region_json,region_baseline,region_marked_at,status,created_at,updated_at,next_check_at)
+       VALUES('gala-release',?,'events.example','https://events.example/e2e/checkout',?,'{}','Sold out',?,'armed',?,?,?)`,
+      job.id,
+      JSON.stringify({
+        kind: 'region',
+        site: 'events.example',
+        venue: { id: 'gala', name: 'Spring Gala' },
+        partySize: 1,
+        windows: [{ start: '2099-01-01T00:00:00.000Z', end: '2099-01-02T00:00:00.000Z' }],
+        financial: { freeOnly: false, currency: 'USD', maxTotalMinor: 5000, maxDueNowMinor: 5000 },
+        until: '2099-01-03T00:00:00.000Z',
+      }),
+      at,
+      at,
+      at,
+      at,
+    );
+    await getDb().run("INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available')", job.id);
+    const pan = '4111111111111111';
+    const cvc = '7321';
+
+    const authorityId = await approveNestedCheckout('req-watch', { number: pan, cvc, postal: '94110' });
+    const committed = await executeAuthorizedPurchase(await makeContext('req-watch-commit'), authorityId);
+    expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
+    expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'gala-release')).toEqual({
+      status: 'booked',
+    });
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', job.id)).toEqual({
+      state: 'booked',
+    });
     await assertNoSecretInDb([pan, cvc]);
   }, 45_000);
 

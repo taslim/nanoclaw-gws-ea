@@ -72,6 +72,7 @@ import {
 import type { BrowserQueue } from './queue.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
+import { claimRegionWatchCommit } from './watch-state.js';
 
 export const BROWSER_PAYMENT_STATUS_ACTION = 'browser_payment_status';
 export const PAYMENT_APPROVAL_TTL_MS = 30 * 60_000;
@@ -191,7 +192,7 @@ export function synthesizePaymentContext(facts: PurchaseFacts, terms: ResolvedPa
     `Items: ${itemSummary || 'checkout order'}.${recurringNote}${extraTerms}`;
   return base.length >= 100
     ? base
-    : `${base} The amount is as the merchant's checkout states it; the card is capped at it.`;
+    : `${base} The assistant read this amount from the checkout; the card is capped at it.`;
 }
 
 export function buildAuthorizationRequest(
@@ -553,7 +554,7 @@ export async function revokeIntentInProvider(
 export interface StartPaymentIntentOptions {
   /** The line the approval opens with when this payment replaces one that could not complete. */
   readonly changeText?: string;
-  /** The checkout as the browser agent saw it when it declared the charge. */
+  /** A view of the checkout near its press, taken before any card detail is filled; it may not show the total. */
   readonly picture?: RequestPicture | null;
 }
 
@@ -974,18 +975,23 @@ export async function executeProviderPaymentCommit(
     return secretsSettled;
   };
 
-  /** A begun attempt that never reached its press: nothing was placed, and the connector's approval is revoked. */
+  /**
+   * A begun attempt that never reached its press: nothing was placed, and the connector's approval is revoked. A
+   * stop's own answer is what the job hears, now or in the later notice; a repeat is safe only once the filled card is
+   * off the page.
+   */
   const notPlaced = async (
     reason: string,
     evidence: Record<string, unknown>,
-    answer?: Record<string, unknown>,
+    stop?: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
-    await clearActiveSecrets(true);
-    const outcome = { status: 'not_placed', reason, attempt_id: authority.attempt_id, repeat_safe: false };
+    const cleared = await clearActiveSecrets(true);
+    const outcome = stop
+      ? { ...stop, repeat_safe: cleared && stop.repeat_safe === true }
+      : { status: 'not_placed', reason, attempt_id: authority.attempt_id, repeat_safe: false };
     await authorityStore.resolve(authority.attempt_id, { placed: false, source: 'step', evidence, outcome });
     settled = true;
-    await abortPreCommit(['committing'], reason, outcome);
-    return answer ?? outcome;
+    return abortPreCommit(['committing'], reason, outcome);
   };
 
   /** A press that may have landed with no page proof either way: its outcome comes from the merchant's email. */
@@ -1157,6 +1163,15 @@ export async function executeProviderPaymentCommit(
     await authorityStore.begin(context, authority.id, approvedFacts, async (txDb) => {
       if (!(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id)))
         throw new PurchaseAuthorityError('cancelled');
+      // A paid purchase in a region watch's job on its site spends the watch's one booking. A declared charge names
+      // no slot to hold against the watch's bounds, so none narrows which watch it spends.
+      await claimRegionWatchCommit(txDb, {
+        jobId: context.job.id,
+        site: approvedFacts.site,
+        attemptId: authority.attempt_id,
+        requestId: context.request.id,
+        at: new Date().toISOString(),
+      });
     });
     beginCommitted = true;
 
@@ -1192,39 +1207,43 @@ export async function executeProviderPaymentCommit(
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
 
-    press = await refreshed(press);
-    element = press;
-    if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
-    // The consent pass once the card is in: entering a card can reveal choices of its own, and a checkout can keep its
-    // press disabled until its terms are agreed.
-    const consent = await connectorConsent(context, page, press);
-    if (consent.status === 'consent_required')
-      return await notPlaced(
-        'consent_required',
-        { reason: 'consent_required' },
-        {
-          status: 'stopped',
-          reason: 'consent_required',
-          consent: consentStopsForAgent(consent.stops),
-          attempt_id: authority.attempt_id,
-          repeat_safe: true,
-        },
-      );
-    if (consent.status !== 'ready') return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
-
-    // A processor keeps its press disabled until it accepts the card form: a press that never enables placed nothing.
-    const enableBy = Date.now() + Math.min(PRESS_ENABLE_TIMEOUT_MS, context.remaining());
+    // The consent pass once the card is in, repeated until a pass over the enabled press changes nothing: entering a
+    // card can reveal choices of its own, a checkout can keep its press disabled until its terms are agreed, and a
+    // processor keeps it disabled until it accepts the card form. A press that never settles placed nothing.
+    const settleBy = Date.now() + Math.min(PRESS_ENABLE_TIMEOUT_MS, context.remaining());
     for (;;) {
       press = await refreshed(press);
       element = press;
       if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
+      const consent = await connectorConsent(context, page, press);
+      if (consent.status === 'consent_required')
+        return await notPlaced(
+          'consent_required',
+          { reason: 'consent_required' },
+          {
+            status: 'stopped',
+            reason: 'consent_required',
+            consent: consentStopsForAgent(consent.stops),
+            attempt_id: authority.attempt_id,
+            repeat_safe: true,
+          },
+        );
+      if (consent.status !== 'ready') return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
+      press = await refreshed(press);
+      element = press;
+      if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
+      if (!consent.changed && (await press.isEnabled().catch(() => false))) break;
+      const unsettled = (): Promise<Record<string, unknown>> =>
+        consent.changed
+          ? notPlaced('consent_unsettled', { reason: 'consent_unsettled' })
+          : notPlaced('fill_failed', { reason: 'press_disabled' });
+      if (Date.now() >= settleBy) return await unsettled();
       try {
-        await press.waitForElementState('enabled', { timeout: Math.max(1, enableBy - Date.now()) });
-        break;
+        await press.waitForElementState('enabled', { timeout: Math.max(1, settleBy - Date.now()) });
       } catch (error) {
         const detached = !(await press.evaluate((node) => node.isConnected).catch(() => false));
         if (!(error instanceof errors.TimeoutError) && !detached) throw error;
-        if (Date.now() >= enableBy) return await notPlaced('fill_failed', { reason: 'press_disabled' });
+        if (Date.now() >= settleBy) return await unsettled();
       }
     }
 
@@ -1233,6 +1252,8 @@ export async function executeProviderPaymentCommit(
       page,
       approvedControl,
       async () => {
+        // An operation that has ended presses nothing: its deadline or abort refuses the press before it is made.
+        await context.assertActive();
         const arrived = genericCheckoutSignature
           .waitForResult(page, Math.max(1, Math.min(10_000, context.remaining())))
           .catch(() => undefined);

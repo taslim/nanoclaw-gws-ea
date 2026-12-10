@@ -129,9 +129,10 @@ export async function checkoutPicture(
 }
 
 /**
- * The picture a connector payment's card carries: the viewport around its press, as the browser agent saw the
- * checkout when it declared the charge, so the principal can check the declared total against the page. Taken before
- * any card detail is filled; the page is never resized for it, since a checkout may re-render its card frames.
+ * The picture a connector payment's card carries, so the principal can check the declared charge against the page:
+ * the viewport scrolled to its press once the consent pass settled, before any card detail is filled. It shows the
+ * total only when the total sits near the press; the page is never resized for it, since a checkout may re-render its
+ * card frames.
  */
 export async function connectorCheckoutPicture(
   context: BrowserExecutionContext,

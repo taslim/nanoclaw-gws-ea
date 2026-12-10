@@ -46,7 +46,7 @@ import {
   PROTOCOL_READ_TIMEOUT_MS,
   type IsolatedReader,
 } from './page-targets.js';
-import { pageTextHoldsSecret } from './page-privacy.js';
+import { pageTextHoldsPaymentSecret } from './page-privacy.js';
 
 // ---------------------------------------------------------------- what a choice's wording means
 
@@ -1616,7 +1616,7 @@ export async function runConsentPass(
           : decision.status === 'add_on'
             ? decision.addOns
             : [];
-    if (wordings.some((wording) => pageTextHoldsSecret(page, wording)))
+    if (wordings.some((wording) => pageTextHoldsPaymentSecret(page, wording)))
       return { status: 'unsettled', cause: 'unreadable_control' };
     switch (decision.status) {
       case 'ready':
