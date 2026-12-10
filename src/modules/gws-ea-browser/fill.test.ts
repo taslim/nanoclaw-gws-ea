@@ -511,6 +511,41 @@ it('labels each site login via real account ownership without exposing usernames
   expect(storeFixture.keyReads()).toBe(reads);
 });
 
+it('shows whose saved login a page names in place of its username, from the first look on', async () => {
+  await closeDb();
+  await runMigrations(await initTestDb());
+  await recordWebAlias('mira.web@example.com');
+  const f = fixture();
+  const assistant = await storeFixture.store.create({
+    site: 'shop.example',
+    username: 'mira.web@example.com',
+    title: 'Assistant login',
+    password: SECRET,
+  });
+  const principal = await storeFixture.store.create({
+    site: 'shop.example',
+    username: 'Rowan@Example.com',
+    title: 'Principal login',
+    password: SECRET,
+  });
+  f.page.locator = (() => ({
+    innerText: async () => '',
+    ariaSnapshotJSON: async () => [
+      { role: 'paragraph', text: 'Signed in as rowan@example.com' },
+      { role: 'paragraph', text: 'Shared with mira.web@example.com' },
+    ],
+  })) as unknown as Page['locator'];
+  const principalLabel = `[the principal's saved username (${principal.id})]`;
+  const assistantLabel = `[the assistant's saved username (${assistant.id})]`;
+  const first = await observePage(f.page);
+  expect(first.snapshot).toContain(`Signed in as ${principalLabel}`);
+  expect(first.snapshot).toContain(`Shared with ${assistantLabel}`);
+  const again = await observePage(f.page);
+  expect(again.site).toBeUndefined();
+  expect(again.snapshot).toContain(`Signed in as ${principalLabel}`);
+  expect(JSON.stringify([first, again])).not.toMatch(/rowan@|mira\.web@/iu);
+});
+
 it('refuses a login saved for another site (naming both) and one edited between grouped field reads', async () => {
   const f = fixture('https://auth.example');
   const userField = {

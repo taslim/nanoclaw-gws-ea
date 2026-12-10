@@ -177,6 +177,10 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
           setTimeout(() => response.writeHead(200).end('fixture-token'), 1200);
         } else if (request.url === '/signed-in') {
           response.writeHead(200, { 'content-type': 'text/html' }).end('<h1>Signed in</h1>');
+        } else if (request.url === '/account') {
+          response
+            .writeHead(200, { 'content-type': 'text/html' })
+            .end('<h1>Your account</h1><p>Signed in as principal@example.test</p>');
         } else if (request.url === '/u/login' || request.url === '/formless') {
           const fields =
             '<label>Email<input name="username" type="email" autocomplete="email webauthn" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button id="go" type="submit" disabled>Log in</button>';
@@ -449,7 +453,9 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     ).toEqual({ status: 'filled' });
     expect(posts).toEqual([]);
     expect(await page.locator('input[name=username]').inputValue()).toBe('principal@example.test');
-    expect(JSON.stringify(await observePage(page))).not.toContain('principal@example.test');
+    const filled = JSON.stringify(await observePage(page));
+    expect(filled).not.toContain('principal@example.test');
+    expect(filled).toContain(`[the principal's saved username (${item.id})]`);
     // The account is no host secret: the agent's own press goes ahead.
     const { next } = await refsFor({ next: 'Continue' });
     expect(
@@ -467,6 +473,17 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       { username: 'principal@example.test', password: secret },
     ]);
     expect(await page.locator('h1').textContent()).toBe('Signed in');
+  });
+
+  it('shows whose saved login an already signed-in page names, never the username', async () => {
+    const item = await saved('auth.example');
+    await page.goto('https://login.auth.example/account');
+    const label = `[the principal's saved username (${item.id})]`;
+    const first = await observePage(page);
+    expect(first.snapshot).toContain(`Signed in as ${label}`);
+    const again = await observePage(page);
+    expect(again.snapshot).toContain(`Signed in as ${label}`);
+    expect(JSON.stringify([first, again])).not.toContain('principal@example.test');
   });
 
   it('never puts a saved password into a text field or one that turns to text before the write', async () => {

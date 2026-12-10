@@ -153,7 +153,8 @@ it('emits host site metadata for changed full origins and keeps titles untrusted
   registerPageSecret(page, 'private-fixture-value');
   configureBrowserSiteInfo({
     vault: async () => ({
-      vault_items: [{ title: 'Login private-fixture-value', item_handle: 'vault_host-opaque' }],
+      info: { vault_items: [{ title: 'Login private-fixture-value', item_handle: 'vault_host-opaque' }] },
+      usernames: [],
     }),
   });
   const first = await observePage(page);
@@ -689,7 +690,7 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
       },
       vault: async () => {
         if (stalled === 'vault' && stall) await held;
-        return { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] };
+        return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, usernames: [] };
       },
     });
     try {
@@ -718,7 +719,10 @@ it('resets refs, delta baseline, and cached site metadata so post-takeover reads
     tree[0].children.unshift({ role: 'textbox', name: 'Party size', ref: 'e60', text: filled });
     return tree;
   });
-  const vault = vi.fn(async () => ({ vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] }));
+  const vault = vi.fn(async () => ({
+    info: { vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] },
+    usernames: [],
+  }));
   configureBrowserSiteInfo({ vault });
   try {
     const first = await observePageChanges(page);

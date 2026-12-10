@@ -12,6 +12,7 @@ import {
   mainDocumentLoader,
   redactPageText,
   redactPageData,
+  registerPageRedaction,
   type BrowserReplayUrl,
 } from './page-privacy.js';
 import type { CookieBannerReport } from './cookie-banners.js';
@@ -564,9 +565,14 @@ export function observedPageText(page: Page): string {
   return stateFor(page).text;
 }
 
+export interface VaultSiteInfo {
+  readonly info: Record<string, unknown>;
+  /** Host-only: each saved username for these origins, with the text the agent reads in its place. */
+  readonly usernames: readonly { readonly value: string; readonly replacement: string }[];
+}
 interface BrowserSiteInfo {
   recipes?(origin: string): Promise<Record<string, unknown>>;
-  vault?(origins: readonly string[], assertActive: () => Promise<void>): Promise<Record<string, unknown>>;
+  vault?(origins: readonly string[], assertActive: () => Promise<void>): Promise<VaultSiteInfo>;
 }
 let siteInfo: BrowserSiteInfo = {};
 /** Set by the composition; neither reader receives a Page or a native handle. */
@@ -586,12 +592,12 @@ export interface ObservePageOptions {
 }
 
 /** Allows optional site metadata up to ten seconds, reserving a second for the required answer. */
-async function optionalSiteInfo(
-  work: (assertActive: () => Promise<void>) => Promise<Record<string, unknown>>,
-  unavailable: Record<string, unknown>,
+async function optionalSiteInfo<T>(
+  work: (assertActive: () => Promise<void>) => Promise<T>,
+  unavailable: T,
   assertActive: (() => Promise<void>) | undefined,
   options: ObservePageOptions,
-): Promise<Record<string, unknown>> {
+): Promise<T> {
   const allowance = Math.min(10_000, Math.max(0, (options.remaining?.() ?? 11_000) - 1_000));
   if (!allowance || options.signal?.aborted) return unavailable;
   let active = true;
@@ -637,7 +643,7 @@ async function readPage(
     remaining: options.remaining,
     signal: options.signal,
   });
-  const url = structure.url;
+  let url = structure.url;
   const roots = ariaNodes(structure.tree);
   state.text = presentNodes(roots);
   let snapshot: string;
@@ -703,17 +709,29 @@ async function readPage(
             )
           : Promise.resolve<Record<string, unknown>>({}),
         readVault
-          ? optionalSiteInfo(
+          ? optionalSiteInfo<VaultSiteInfo>(
               (check) => readVault([...origins], check),
-              { vault_status: 'vault_unavailable' },
+              { info: { vault_status: 'vault_unavailable' }, usernames: [] },
               assertActive,
               options,
             )
-          : Promise.resolve<Record<string, unknown>>({}),
+          : Promise.resolve<VaultSiteInfo>({ info: {}, usernames: [] }),
       ]);
-      Object.assign(site, recipes, vault);
+      for (const { value, replacement } of vault.usernames) registerPageRedaction(page, value, replacement);
+      if (vault.usernames.length) {
+        // This read came before its site's saved usernames were known: the next ones redact them as they read.
+        const redact = (text: string): string => redactPageText(page, text);
+        url = redact(url);
+        snapshot = redact(snapshot);
+        if (delta) delta = { removed: delta.removed.map(redact), added: delta.added.map(redact) };
+        if (!options.within) {
+          state.url = url;
+          state.presented = snapshot;
+        }
+      }
+      Object.assign(site, recipes, vault.info);
       site = redactPageData(page, site) as BrowserObservationBase['site'];
-      if (!recipes.recipes_status && !vault.vault_status) state.siteOriginsKey = originsKey;
+      if (!recipes.recipes_status && !vault.info.vault_status) state.siteOriginsKey = originsKey;
     }
   } catch (_error) {
     /* Optional site metadata cannot prevent a redacted observation. */
