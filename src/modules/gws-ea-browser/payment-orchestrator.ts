@@ -686,7 +686,12 @@ export async function startPaymentIntent(
       if (created.reason === 'unavailable' || created.reason === 'auth_refused') {
         return { status: 'card_needed', site: facts.site, reason: created.reason, repeat_safe: true };
       }
-      return { status: 'payment_declined', reason: created.reason, repeat_safe: false };
+      return {
+        status: 'payment_declined',
+        provider: provider.displayName,
+        reason: created.reason,
+        repeat_safe: false,
+      };
     }
 
     const finished = await intentStore.finishCreate(claimed.intent.id, {
@@ -713,7 +718,12 @@ export async function startPaymentIntent(
         await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
         `payment-aborted-${intent.id}`,
       );
-      return { status: 'payment_declined', reason: intent.abort_reason ?? 'declined', repeat_safe: false };
+      return {
+        status: 'payment_declined',
+        provider: provider.displayName,
+        reason: intent.abort_reason ?? 'declined',
+        repeat_safe: false,
+      };
     }
     if (intent.state === 'approved_ready') {
       const authorityId = await promoteExternalIntentToCommit(db, undefined, intent, hooks.enqueueCommit);
@@ -1074,6 +1084,7 @@ export async function executeProviderPaymentCommit(
           created.reason,
           {
             status: 'payment_declined',
+            provider: provider.displayName,
             reason: created.reason,
             repeat_safe: false,
           },
@@ -1088,6 +1099,7 @@ export async function executeProviderPaymentCommit(
     if (!issued.ok) {
       return await abortPreCommit(['issuing'], issued.reason, {
         status: 'payment_declined',
+        provider: provider.displayName,
         reason: issued.reason,
         repeat_safe: false,
       });
@@ -1500,7 +1512,11 @@ export async function pollExternalPaymentIntentsOnce(
               await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id),
               `payment-not-found-${aborted.id}`,
             );
-            await notifyBrowserPaymentResult(db, aborted, { status: 'payment_declined', reason: 'not_found' });
+            await notifyBrowserPaymentResult(db, aborted, {
+              status: 'payment_declined',
+              provider: provider.displayName,
+              reason: 'not_found',
+            });
           }
         }
         continue;
@@ -1577,6 +1593,7 @@ export async function pollExternalPaymentIntentsOnce(
           );
           await notifyBrowserPaymentResult(db, aborted, {
             status: polled.status === 'expired' ? 'expired' : 'payment_declined',
+            provider: provider.displayName,
             reason: polled.status,
             repeat_safe: false,
           });

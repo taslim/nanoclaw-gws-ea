@@ -12,7 +12,8 @@ export interface FakeLinkSpendRequestConfig {
   readonly id?: string;
   readonly status?: string;
   readonly createStatus?: string;
-  readonly requestApprovalStatus?: string;
+  /** null answers with only what link-cli guarantees: the id and approval URL, no status. */
+  readonly requestApprovalStatus?: string | null;
   readonly requestApprovalId?: string | null;
   readonly approvalUrl?: string;
   readonly expiresAt?: string;
@@ -37,6 +38,7 @@ export interface FakeLinkSpendRequestConfig {
   readonly retrieveError?: string;
   readonly cancelError?: string;
   readonly authRefused?: boolean;
+  readonly bareStreamedOutput?: boolean;
 }
 
 export interface FakeLinkControl {
@@ -209,8 +211,12 @@ if (args.includes('--mcp')) {
     const jsonOut = (payload: unknown): void => {
       process.stdout.write(`${JSON.stringify(payload)}\n`);
     };
+    // As link-cli 1.7.0 prints them under --format json: create, request-approval and retrieve stream, so their one
+    // item comes inside an array; list and cancel print their value; a failure prints an error object and exits 1.
+    const streamedOut = (payload: Record<string, unknown>): void =>
+      jsonOut(sr.bareStreamedOutput ? payload : [payload]);
     const jsonErr = (message: string): never => {
-      process.stdout.write(`${JSON.stringify({ error: { message } })}\n`);
+      process.stdout.write(`${JSON.stringify({ code: 'UNKNOWN', message })}\n`);
       process.exit(1);
     };
     const readSpendRequests = (): Record<string, Record<string, unknown>> => {
@@ -223,13 +229,11 @@ if (args.includes('--mcp')) {
     };
     const immediateCreateStatuses = new Set([
       'approved',
-      'active',
-      'completed',
-      'declined',
-      'rejected',
+      'submitted',
+      'succeeded',
+      'denied',
       'failed',
       'expired',
-      'cancelled',
       'canceled',
     ]);
     if (sr.authRefused || !readState().auth) {
@@ -256,7 +260,7 @@ if (args.includes('--mcp')) {
         };
         requests[id] = createdPayload;
         writeSpendRequests(requests);
-        jsonOut(createdPayload);
+        streamedOut(createdPayload);
       } else {
         const createdPayload: Record<string, unknown> = {
           id,
@@ -267,7 +271,7 @@ if (args.includes('--mcp')) {
         };
         requests[id] = createdPayload;
         writeSpendRequests(requests);
-        jsonOut(createdPayload);
+        streamedOut(createdPayload);
       }
     } else if (command === 'request-approval') {
       if (sr.requestApprovalError) jsonErr(sr.requestApprovalError);
@@ -283,27 +287,34 @@ if (args.includes('--mcp')) {
         (typeof existing?.expires_at === 'string'
           ? existing.expires_at
           : new Date(Date.now() + 15 * 60_000).toISOString());
-      const updatedPayload: Record<string, unknown> = {
-        ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
-        status: nextStatus,
-        approval_url: approvalUrl,
-        expires_at: expiresAt,
-        ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
-      };
-      requests[id] = { id, ...updatedPayload };
+      const updatedPayload: Record<string, unknown> =
+        sr.requestApprovalStatus === null
+          ? { id: sr.requestApprovalId ?? id, approval_url: approvalUrl }
+          : {
+              ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
+              status: nextStatus,
+              approval_url: approvalUrl,
+              expires_at: expiresAt,
+              ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
+            };
+      requests[id] = { id, status: nextStatus, ...updatedPayload };
       writeSpendRequests(requests);
-      jsonOut(updatedPayload);
+      streamedOut({
+        ...updatedPayload,
+        instruction: 'Present the approval_url to the user and ask them to approve in the Link app.',
+        _next: { until: 'status changes from pending_approval' },
+      });
     } else if (command === 'retrieve') {
       if (sr.retrieveError) jsonErr(sr.retrieveError);
       const id = args[2] ?? sr.id ?? 'sr_fake_001';
       if (args.includes('--next-action')) {
-        jsonOut({ next_action: sr.nextAction ?? null });
+        streamedOut({ next_action: sr.nextAction ?? null });
       } else {
         const include = flagValue('include');
         const outputFile = flagValue('output-file');
         if (include === 'card' && outputFile && sr.rawCardFileContent !== undefined) {
           fs.writeFileSync(outputFile, sr.rawCardFileContent, { mode: 0o600 });
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             card_output_file: outputFile,
@@ -317,13 +328,13 @@ if (args.includes('--mcp')) {
             }),
             { mode: 0o600 },
           );
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             card_output_file: outputFile,
           });
         } else {
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             ...(sr.approvalUrl ? { approval_url: sr.approvalUrl } : {}),
@@ -339,11 +350,11 @@ if (args.includes('--mcp')) {
       if (sr.listRawResponse !== undefined) {
         jsonOut(sr.listRawResponse);
       } else {
-        jsonOut({ data: sr.listItems ?? [] });
+        jsonOut(sr.listItems ?? []);
       }
     } else if (command === 'cancel') {
       if (sr.cancelError) jsonErr(sr.cancelError);
-      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'cancelled' });
+      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'canceled' });
     } else {
       jsonErr(`Unknown spend-request subcommand: ${command ?? ''}`);
     }
