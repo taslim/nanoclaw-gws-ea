@@ -36,6 +36,7 @@ import {
 import { writeBrowserNotice } from './notices.js';
 import { resetPageObservation } from './observe.js';
 import { mainDocumentLoader, pageFieldHoldsHostSecret, sanitizeBrowserUrl } from './page-privacy.js';
+import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 import type { BrowserQueue } from './queue.js';
 import {
   bindTakeoverApproval,
@@ -398,6 +399,16 @@ async function hasOpenPurchaseHold(jobId: string): Promise<boolean> {
     (await db.hasTable('gws_ea_browser_authorities')) &&
     (await db.get(
       "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
+      jobId,
+    ))
+  )
+    return true;
+  if (
+    (await db.hasTable('gws_ea_browser_payment_intents')) &&
+    (await db.get(
+      `SELECT 1 FROM gws_ea_browser_payment_intents
+       WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
+       LIMIT 1`,
       jobId,
     ))
   )

@@ -61,6 +61,80 @@ export function releasePageSecret(page: Page, value: string): void {
   stateFor(page).activeSecrets.delete(value);
 }
 
+export function formatPanVariants(pan: string): string[] {
+  const trimmed = pan.trim();
+  if (!trimmed) return [];
+  const digits = trimmed.replace(/\D+/gu, '');
+  if (digits.length < 13) return [trimmed];
+  const variants = new Set<string>([trimmed, digits]);
+  const fourGroups = digits.match(/.{1,4}/gu);
+  if (fourGroups && fourGroups.length > 1) {
+    variants.add(fourGroups.join(' '));
+    variants.add(fourGroups.join('-'));
+  }
+  if (digits.length === 15) {
+    const amex = [digits.slice(0, 4), digits.slice(4, 10), digits.slice(10, 15)];
+    variants.add(amex.join(' '));
+    variants.add(amex.join('-'));
+  }
+  return [...variants];
+}
+
+export function extractPanDigits(values: Iterable<string>): string[] {
+  const digits = new Set<string>();
+  for (const value of values) {
+    const clean = value.replace(/\D+/gu, '');
+    if (clean.length >= 13) digits.add(clean);
+  }
+  return [...digits];
+}
+
+/**
+ * Registers high-entropy payment secrets (PAN + formatted variants, and/or Link Pay Token) and taints every current
+ * document loader before any byte reaches Chrome. Bare 3-4 digit CVCs are deliberately excluded from global substring
+ * redaction to avoid corrupting unrelated numbers; CVC exposure is prevented via document tainting, structured key-pair
+ * leak checks, and isolated-world DOM clearing.
+ */
+export async function registerPagePaymentSecrets(
+  page: Page,
+  input: { readonly pan?: string; readonly lpt?: string },
+): Promise<readonly string[]> {
+  const values = [
+    ...(input.pan ? formatPanVariants(input.pan) : []),
+    ...(input.lpt && input.lpt.trim() ? [input.lpt.trim()] : []),
+  ];
+  const state = stateFor(page);
+  const newlyActive: string[] = [];
+  const newlyUnbound: string[] = [];
+  for (const value of values) {
+    registerPageRedaction(page, value);
+    if (!state.activeSecrets.has(value)) {
+      state.activeSecrets.add(value);
+      newlyActive.push(value);
+    }
+    if (!state.unboundSecretDocuments.has(value)) {
+      state.unboundSecretDocuments.add(value);
+      newlyUnbound.push(value);
+    }
+  }
+  try {
+    const loaders = await documentLoaders(page);
+    for (const loader of loaders) state.secretDocumentLoaders.add(loader);
+    if (loaders.size > 0) {
+      for (const value of values) state.unboundSecretDocuments.delete(value);
+    }
+  } catch (error) {
+    for (const value of newlyActive) state.activeSecrets.delete(value);
+    for (const value of newlyUnbound) state.unboundSecretDocuments.delete(value);
+    throw error;
+  }
+  return values;
+}
+
+export function releasePagePaymentSecrets(page: Page, values: readonly string[]): void {
+  for (const value of values) releasePageSecret(page, value);
+}
+
 /**
  * Whether a field in any frame still holds a value the host filled and has not released: a fill whose clearing
  * failed, until its job closes. A read that cannot complete counts as finding one.
@@ -68,16 +142,40 @@ export function releasePageSecret(page: Page, value: string): void {
 export async function pageFieldHoldsHostSecret(page: Page): Promise<boolean> {
   const active = stateFor(page).activeSecrets;
   if (!active.size) return false;
+  const activePanDigits = new Set(extractPanDigits(active));
+  const matchesPanDigits = (text: string): boolean => {
+    if (!activePanDigits.size) return false;
+    const digits = text.replace(/\D+/gu, '');
+    if (digits.length < 13) return false;
+    for (const pan of activePanDigits) {
+      if (digits.includes(pan)) return true;
+    }
+    return false;
+  };
   for (const frame of page.frames()) {
     let elements: ElementHandle[] = [];
+    let editableElements: ElementHandle[] = [];
     try {
       elements = await frame.locator('input,textarea').elementHandles();
-      for (const element of elements) if (active.has(await element.inputValue())) return true;
+      for (const element of elements) {
+        const value = await element.inputValue();
+        if (active.has(value) || matchesPanDigits(value)) return true;
+      }
+      editableElements = await frame.locator('[contenteditable]:not([contenteditable="false"])').elementHandles();
+      for (const element of editableElements) {
+        if (typeof element.textContent !== 'function') continue;
+        const text = (await element.textContent()) ?? '';
+        if (!text) continue;
+        if (active.has(text) || matchesPanDigits(text)) return true;
+        for (const secret of active) {
+          if (secret && text.includes(secret)) return true;
+        }
+      }
       // eslint-disable-next-line no-catch-all/no-catch-all -- an unreadable field may hold the value; fail closed
     } catch {
       return true;
     } finally {
-      await Promise.all(elements.map((element) => element.dispose().catch(() => undefined)));
+      await Promise.all([...elements, ...editableElements].map((element) => element.dispose().catch(() => undefined)));
     }
   }
   return false;
@@ -167,17 +265,23 @@ const SECRET_URL_PARAM_SOURCE =
 const SECRET_URL_PARAM_NAME = new RegExp(`^${SECRET_URL_PARAM_SOURCE}$`, 'iu');
 const SECRET_URL_PATTERN = new RegExp(`https?:\\/\\/[^\\s"<>]*(?:[?&#]${SECRET_URL_PARAM_SOURCE}=)[^\\s"<>]*`, 'giu');
 
-function redactText(text: string, secrets: readonly string[]): string {
+function compilePanRedactionPatterns(secrets: readonly string[]): readonly RegExp[] {
+  const digitsList = extractPanDigits(secrets);
+  return digitsList.map(
+    (digits) => new RegExp(`(?<!\\d)${digits.split('').join('[\\s.\\-_/\\u2010-\\u2015\\u00a0]*')}(?!\\d)`, 'gu'),
+  );
+}
+
+function redactText(text: string, secrets: readonly string[], panPatterns: readonly RegExp[] = []): string {
   let result = text;
   for (const value of secrets) result = result.split(value).join('[redacted]');
+  for (const pattern of panPatterns) result = result.replace(pattern, '[redacted]');
   return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
 }
 
 export function redactPageText(page: Page, text: string): string {
-  return redactText(
-    text,
-    [...stateFor(page).secrets].sort((a, b) => b.length - a.length),
-  );
+  const secrets = [...stateFor(page).secrets].sort((a, b) => b.length - a.length);
+  return redactText(text, secrets, compilePanRedactionPatterns(secrets));
 }
 
 /**
@@ -212,8 +316,9 @@ export function pageHostnameIsPrivate(page: Page, hostname: string): boolean {
 /** Redacts host-read structured values before serialization, keeping object keys and JSON syntax intact. */
 export function redactPageData(page: Page, value: unknown): unknown {
   const secrets = [...stateFor(page).secrets].sort((a, b) => b.length - a.length);
+  const panPatterns = compilePanRedactionPatterns(secrets);
   const visit = (item: unknown): unknown => {
-    if (typeof item === 'string') return redactText(item, secrets);
+    if (typeof item === 'string') return redactText(item, secrets, panPatterns);
     if (Array.isArray(item)) return item.map((child: unknown) => visit(child));
     if (typeof item === 'object' && item !== null) {
       const fields = item as Record<string, unknown>;

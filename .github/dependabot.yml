@@ -51,3 +51,25 @@ updates:
       prefix: chore
       include: scope
     open-pull-requests-limit: 5
+
+  # Pinned host Link CLI package (single-source pin in package.json + pnpm-lock.yaml).
+  - package-ecosystem: npm
+    directory: /src/gws-ea/connector-packages/link
+    # release-tracks:start
+    target-branch: 'dogfood'
+    # release-tracks:end
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    allow:
+      - dependency-name: "@stripe/link-cli"
+    versioning-strategy: increase
+    labels: [dependencies, javascript]
+    commit-message:
+      prefix: chore
+      include: scope
+    open-pull-requests-limit: 3

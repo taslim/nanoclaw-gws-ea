@@ -33,7 +33,12 @@ async function install(): Promise<void> {
   fs.chmodSync(installDir, 0o755);
   fs.writeFileSync(
     path.join(packageDir, 'package.json'),
-    JSON.stringify({ name: '@stripe/link-cli', version: '1.6.0', type: 'module', bin: { 'link-cli': 'dist/cli.js' } }),
+    JSON.stringify({
+      name: '@stripe/link-cli',
+      version: linkEntry().transport.version,
+      type: 'module',
+      bin: { 'link-cli': 'dist/cli.js' },
+    }),
   );
   entryFile = path.join(packageDir, 'dist', 'cli.js');
   fs.writeFileSync(entryFile, 'export {};\n', { mode: 0o644 });

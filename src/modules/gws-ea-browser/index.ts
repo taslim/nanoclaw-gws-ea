@@ -19,6 +19,7 @@ import {
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
+  browserPaymentIntentsMigration,
   browserPurchaseMigration,
   browserPurchaseOutcomesMigration,
   browserReservationBoundsMigration,
@@ -61,6 +62,7 @@ import {
   signInCodeAction,
 } from './sign-in-mail.js';
 import {
+  enqueuePurchaseCommit,
   registerBrowserPurchaseDelivery,
   purchaseAction,
   purchaseCommitAction,
@@ -68,6 +70,12 @@ import {
   resumeBrowserPurchaseCommits,
   sweepBrowserPurchaseState,
 } from './purchase.js';
+import {
+  registerPaymentOrchestratorHandlers,
+  startPaymentPoller,
+  stopPaymentPoller,
+  sweepBrowserPaymentIntents,
+} from './payment-orchestrator.js';
 import { registerPurchaseOutcomeDelivery } from './purchase-outcome.js';
 import { registerReservationGuaranteeDelivery } from './reservation-guarantee.js';
 import { recoverConsentOutcomes, registerConsentGrantsDelivery, requestConsentAction } from './consent-approval.js';
@@ -116,6 +124,7 @@ registerMigration(browserFreeAttemptsRetiredMigration);
 registerMigration(browserWatchAddressMigration);
 registerMigration(browserTakeoverMigration);
 registerMigration(browserTakeoverStopKindMigration);
+registerMigration(browserPaymentIntentsMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -173,6 +182,7 @@ onHostStart(async ({ signal }) => {
       if (!recovered) {
         await recoverBrowserSignInMail();
         await recoverAndStartBrowserQueue(activeQueue);
+        startPaymentPoller(activeQueue, enqueuePurchaseCommit);
         recovered = true;
       }
       await reconcileBrowserGroup();
@@ -209,6 +219,7 @@ onHostStart(async ({ signal }) => {
       () => recoverTakeoverOutcomes(activeQueue),
       () => notifyOrphanCredentialAttempts(),
       () => sweepBrowserPurchaseState(activeQueue),
+      () => sweepBrowserPaymentIntents(activeQueue),
       () => notifyPendingIncidents(),
       () => runtime.releaseUnusedPages(),
     ])
@@ -286,6 +297,7 @@ for (const name of ['watch', 'list_watches', 'cancel_watch'] as const)
 registerBrowserCancellationDelivery(getBrowserQueue);
 registerSignInMailDelivery();
 registerBrowserPurchaseDelivery(getBrowserQueue);
+registerPaymentOrchestratorHandlers(getBrowserQueue);
 registerPurchaseOutcomeDelivery(getBrowserQueue);
 registerReservationGuaranteeDelivery();
 registerConsentGrantsDelivery();
@@ -318,6 +330,7 @@ onHostShutdown(async () => {
   detachTakeoverDisconnect?.();
   detachTakeoverDisconnect = undefined;
   setBrowserAdmissionReady(false);
+  const paymentPollerStopped = stopPaymentPoller();
   if (reconcileTimer) clearInterval(reconcileTimer);
   reconcileTimer = undefined;
   const scheduler = watchScheduler;
@@ -330,7 +343,12 @@ onHostShutdown(async () => {
     } catch (error) {
       takeoverShutdownError = error;
     }
-    const stopped = await Promise.allSettled([scheduler?.stop(), queue?.stop(), runtime.shutdown()]);
+    const stopped = await Promise.allSettled([
+      paymentPollerStopped,
+      scheduler?.stop(),
+      queue?.stop(),
+      runtime.shutdown(),
+    ]);
     const failure = stopped.find((result) => result.status === 'rejected');
     if (takeoverShutdownError !== undefined) throw takeoverShutdownError;
     if (failure?.status === 'rejected') throw failure.reason;

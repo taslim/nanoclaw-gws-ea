@@ -594,3 +594,59 @@ export const browserTakeoverStopKindMigration: PortableMigration & { name: Modul
     );
   },
 };
+
+/**
+ * Durable host-sealed payment intents and their link to spending authorities. At most one active intent per job
+ * is enforced by a partial unique index; checkout-drift replacements reuse `request_id` with incrementing
+ * `attempt_seq` and distinct `idempotency_key`. Card numbers, CVCs, and payment tokens are never stored here.
+ */
+export const browserPaymentIntentsMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:payment-intents',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_payment_intents (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_jobs(id),
+        request_id TEXT NOT NULL,
+        attempt_seq INTEGER NOT NULL DEFAULT 1,
+        site TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        approval_mode TEXT NOT NULL CHECK(approval_mode IN ('external','host_card')),
+        instrument_kind TEXT NOT NULL CHECK(instrument_kind IN ('card','steering_token')),
+        state TEXT NOT NULL CHECK(state IN (
+          'creating','awaiting_approval','requires_action','approved_ready',
+          'issuing','committing','committed','unconfirmed','revoking','aborted'
+        )),
+        cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        external_request_id TEXT,
+        approval_url TEXT,
+        next_action_json TEXT,
+        status_card_approval_id TEXT UNIQUE,
+        status_card_json TEXT,
+        authority_id TEXT,
+        facts_json TEXT NOT NULL,
+        bounds_json TEXT NOT NULL,
+        surface_json TEXT NOT NULL,
+        change_text TEXT,
+        abort_reason TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        notified_at TEXT
+      );
+      CREATE UNIQUE INDEX gws_ea_browser_active_payment_intent
+        ON gws_ea_browser_payment_intents(job_id)
+        WHERE state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing');
+      CREATE INDEX gws_ea_browser_payment_intent_state
+        ON gws_ea_browser_payment_intents(state, approval_mode, updated_at);
+      CREATE INDEX gws_ea_browser_payment_intent_request
+        ON gws_ea_browser_payment_intents(job_id, request_id);
+      CREATE INDEX gws_ea_browser_payment_intent_authority
+        ON gws_ea_browser_payment_intents(authority_id) WHERE authority_id IS NOT NULL;
+      ALTER TABLE gws_ea_browser_authorities
+        ADD COLUMN payment_intent_id TEXT REFERENCES gws_ea_browser_payment_intents(id);
+    `);
+  },
+};

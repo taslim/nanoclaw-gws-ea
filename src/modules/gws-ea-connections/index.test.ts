@@ -299,12 +299,12 @@ describe('retiring catalog apps the operator turned off', () => {
 
   it('disconnects a running assistant’s Link when asked, and answers that none remain', async () => {
     await connectedLink();
-    await writePolicy({ enabled: true, version: '1.6.0' });
+    await writePolicy({ enabled: true, version: '1.7.0' });
     if (!host.start) throw new Error('the connections module registered no host-start hook');
     await host.start({ signal: new AbortController().signal });
     expect(await linkStatus()).toBe('connected');
     // The operator's uninstall disables the entry first, then asks.
-    await writePolicy({ enabled: false, version: '1.6.0' });
+    await writePolicy({ enabled: false, version: '1.7.0' });
     const command = lookup(CATALOG_RETIRE_COMMAND);
     if (!command) throw new Error('the retire command is not registered');
 
@@ -318,7 +318,7 @@ describe('retiring catalog apps the operator turned off', () => {
 
   it('disconnects Link at the next start of an assistant that was stopped when the operator disabled it', async () => {
     await connectedLink();
-    await writePolicy({ enabled: false, version: '1.6.0' });
+    await writePolicy({ enabled: false, version: '1.7.0' });
     if (!host.start) throw new Error('the connections module registered no host-start hook');
 
     await host.start({ signal: new AbortController().signal });

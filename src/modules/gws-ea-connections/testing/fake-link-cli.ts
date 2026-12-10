@@ -6,6 +6,38 @@ import path from 'node:path';
 const CONTROL_FILE = 'fake-link.json';
 const LOG_FILE = 'fake-link.jsonl';
 const ANSWER_FILE = 'fake-link-answer';
+const SPEND_REQUESTS_FILE = 'fake-link-spend-requests.json';
+
+export interface FakeLinkSpendRequestConfig {
+  readonly id?: string;
+  readonly status?: string;
+  readonly createStatus?: string;
+  readonly requestApprovalStatus?: string;
+  readonly requestApprovalId?: string | null;
+  readonly approvalUrl?: string;
+  readonly expiresAt?: string;
+  readonly nextAction?: Record<string, unknown> | null;
+  readonly omitNextActionOnRetrieve?: boolean;
+  readonly card?: {
+    readonly number: string;
+    readonly exp_month: number;
+    readonly exp_year: number;
+    readonly cvc: string;
+    readonly cardholder_name?: string;
+    readonly billing_address?: { readonly postal_code?: string };
+  };
+  readonly rawCardFileContent?: string;
+  readonly linkPayToken?: string;
+  readonly listItems?: readonly Record<string, unknown>[];
+  readonly listRawResponse?: unknown;
+  readonly listError?: string;
+  readonly listDelayMs?: number;
+  readonly createError?: string;
+  readonly requestApprovalError?: string;
+  readonly retrieveError?: string;
+  readonly cancelError?: string;
+  readonly authRefused?: boolean;
+}
 
 export interface FakeLinkControl {
   readonly login?: 'wait' | 'approve' | 'deny' | 'expire' | 'timeout' | 'garbled' | 'no_phrase';
@@ -17,6 +49,7 @@ export interface FakeLinkControl {
   readonly stopDelayMs?: number;
   /** A sign-out that takes this long, as a slow revoke would. */
   readonly logoutDelayMs?: number;
+  readonly spendRequest?: FakeLinkSpendRequestConfig;
 }
 
 export interface FakeLinkRecord {
@@ -158,6 +191,158 @@ if (args.includes('--mcp')) {
     if (control.logoutFails) fail('Request failed: POST https://login.link.com/device/revoke');
     if (authFile) fs.rmSync(authFile, { force: true });
     process.stdout.write('{"authenticated":false}\n');
+  } else if (group === 'spend-request') {
+    const sr = control.spendRequest ?? {};
+    const flagValue = (name: string): string | undefined => {
+      const eqPrefix = `--${name}=`;
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i]!;
+        if (arg.startsWith(eqPrefix)) return arg.slice(eqPrefix.length);
+        if (arg === `--${name}` && i + 1 < args.length) return args[i + 1];
+      }
+      return undefined;
+    };
+    const jsonOut = (payload: unknown): void => {
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
+    };
+    const jsonErr = (message: string): never => {
+      process.stdout.write(`${JSON.stringify({ error: { message } })}\n`);
+      process.exit(1);
+    };
+    const readSpendRequests = (): Record<string, Record<string, unknown>> => {
+      const file = path.join(process.cwd(), SPEND_REQUESTS_FILE);
+      if (!fs.existsSync(file)) return {};
+      return JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, Record<string, unknown>>;
+    };
+    const writeSpendRequests = (state: Record<string, Record<string, unknown>>): void => {
+      fs.writeFileSync(path.join(process.cwd(), SPEND_REQUESTS_FILE), JSON.stringify(state));
+    };
+    const immediateCreateStatuses = new Set([
+      'approved',
+      'active',
+      'completed',
+      'declined',
+      'rejected',
+      'failed',
+      'expired',
+      'cancelled',
+      'canceled',
+    ]);
+    if (sr.authRefused || !readState().auth) {
+      jsonErr('Not authenticated. Run `link-cli auth login` first.');
+    }
+    if (command === 'create') {
+      if (sr.createError) jsonErr(sr.createError);
+      const id = sr.id ?? 'sr_fake_001';
+      const noRequestApproval = args.includes('--no-request-approval');
+      const status =
+        sr.createStatus ??
+        (noRequestApproval
+          ? sr.status && immediateCreateStatuses.has(sr.status.toLowerCase())
+            ? sr.status
+            : 'created'
+          : (sr.status ?? 'pending_approval'));
+      const expiresAt = sr.expiresAt ?? new Date(Date.now() + 15 * 60_000).toISOString();
+      const requests = readSpendRequests();
+      if (status.toLowerCase() === 'created') {
+        const createdPayload: Record<string, unknown> = {
+          id,
+          status,
+          expires_at: expiresAt,
+        };
+        requests[id] = createdPayload;
+        writeSpendRequests(requests);
+        jsonOut(createdPayload);
+      } else {
+        const createdPayload: Record<string, unknown> = {
+          id,
+          status,
+          approval_url: sr.approvalUrl ?? `https://app.link.com/approve/${id}`,
+          expires_at: expiresAt,
+          ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
+        };
+        requests[id] = createdPayload;
+        writeSpendRequests(requests);
+        jsonOut(createdPayload);
+      }
+    } else if (command === 'request-approval') {
+      if (sr.requestApprovalError) jsonErr(sr.requestApprovalError);
+      const id = args[2] ?? sr.id ?? 'sr_fake_001';
+      const requests = readSpendRequests();
+      const existing = requests[id];
+      const nextStatus =
+        sr.requestApprovalStatus ??
+        (sr.status && sr.status.toLowerCase() !== 'created' ? sr.status : 'pending_approval');
+      const approvalUrl = sr.approvalUrl ?? `https://app.link.com/approve/${id}`;
+      const expiresAt =
+        sr.expiresAt ??
+        (typeof existing?.expires_at === 'string'
+          ? existing.expires_at
+          : new Date(Date.now() + 15 * 60_000).toISOString());
+      const updatedPayload: Record<string, unknown> = {
+        ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
+        status: nextStatus,
+        approval_url: approvalUrl,
+        expires_at: expiresAt,
+        ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
+      };
+      requests[id] = { id, ...updatedPayload };
+      writeSpendRequests(requests);
+      jsonOut(updatedPayload);
+    } else if (command === 'retrieve') {
+      if (sr.retrieveError) jsonErr(sr.retrieveError);
+      const id = args[2] ?? sr.id ?? 'sr_fake_001';
+      if (args.includes('--next-action')) {
+        jsonOut({ next_action: sr.nextAction ?? null });
+      } else {
+        const include = flagValue('include');
+        const outputFile = flagValue('output-file');
+        if (include === 'card' && outputFile && sr.rawCardFileContent !== undefined) {
+          fs.writeFileSync(outputFile, sr.rawCardFileContent, { mode: 0o600 });
+          jsonOut({
+            id,
+            status: sr.status ?? 'approved',
+            card_output_file: outputFile,
+          });
+        } else if (include === 'card' && outputFile && sr.card) {
+          fs.writeFileSync(
+            outputFile,
+            JSON.stringify({
+              spend_request_id: id,
+              card: sr.card,
+            }),
+            { mode: 0o600 },
+          );
+          jsonOut({
+            id,
+            status: sr.status ?? 'approved',
+            card_output_file: outputFile,
+          });
+        } else {
+          jsonOut({
+            id,
+            status: sr.status ?? 'approved',
+            ...(sr.approvalUrl ? { approval_url: sr.approvalUrl } : {}),
+            ...(sr.expiresAt ? { expires_at: sr.expiresAt } : {}),
+            ...(!sr.omitNextActionOnRetrieve && sr.nextAction ? { next_action: sr.nextAction } : {}),
+            ...(include === 'link_pay_token' && sr.linkPayToken ? { link_pay_token: sr.linkPayToken } : {}),
+          });
+        }
+      }
+    } else if (command === 'list') {
+      if (sr.listDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, sr.listDelayMs));
+      if (sr.listError) jsonErr(sr.listError);
+      if (sr.listRawResponse !== undefined) {
+        jsonOut(sr.listRawResponse);
+      } else {
+        jsonOut({ data: sr.listItems ?? [] });
+      }
+    } else if (command === 'cancel') {
+      if (sr.cancelError) jsonErr(sr.cancelError);
+      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'cancelled' });
+    } else {
+      jsonErr(`Unknown spend-request subcommand: ${command ?? ''}`);
+    }
   } else {
     fail(`The fake Link CLI does not run ${args.join(' ')}`);
   }

@@ -2069,7 +2069,7 @@ describe('catalog rules at the relay', () => {
 
   describe('a recorded Link listing that no longer matches the rules', () => {
     const recorded = (
-      JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-1.6.0-tools.json'), 'utf8')) as {
+      JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-tools.json'), 'utf8')) as {
         readonly tools: readonly FakeToolDefinition[];
       }
     ).tools;

@@ -4,6 +4,8 @@ import { GENERIC_FLOW_ID, genericAccountKey, genericCheckoutBooks, type Purchase
 import { readMerchantPurchaseEvidence } from './merchant-read.js';
 import { merchantSignatures } from './merchant-signatures.js';
 import type { MerchantPurchaseEvidence } from './merchant-contract.js';
+import { reconcilePaymentIntentOutcome } from './payment-orchestrator.js';
+import type { BrowserQueue } from './queue.js';
 
 /**
  * Evidence is parsed by the host's merchant signature. A model verdict never enters this comparison. A generic
@@ -64,11 +66,23 @@ export async function reconcilePurchaseAttempt(
   attemptId: string,
   page: Page,
   store = new PurchaseAuthorityStore(),
+  queue?: BrowserQueue,
 ): Promise<Record<string, unknown>> {
   const inconclusive = { status: 'inconclusive', attempt_id: attemptId, purchase_blocked: true, repeat_safe: true };
   const attempt = await store.attempt(attemptId);
   if (!attempt) return inconclusive;
-  if (attempt.resolution) return recorded(attempt);
+  if (attempt.resolution) {
+    const authority = await store.get(attempt.authority_id);
+    if (authority?.payment_intent_id) {
+      await reconcilePaymentIntentOutcome(
+        authority.payment_intent_id,
+        attempt.resolution === 'committed' ? 'placed' : 'not_placed',
+        store.db,
+        queue,
+      );
+    }
+    return recorded(attempt);
+  }
   const facts = JSON.parse(attempt.facts_json) as PurchaseFacts;
   const evidence = await readMerchantPurchaseEvidence(page, facts);
   if (!evidence || !evidenceMatchesAttempt(evidence, attempt)) return inconclusive;
@@ -82,7 +96,16 @@ export async function reconcilePurchaseAttempt(
     outcome: { status, order_number: evidence.recordId, attempt_id: attempt.id, repeat_safe: false },
   });
   switch (result.status) {
-    case 'resolved':
+    case 'resolved': {
+      const authority = await store.get(result.attempt.authority_id);
+      if (authority?.payment_intent_id) {
+        await reconcilePaymentIntentOutcome(
+          authority.payment_intent_id,
+          placed ? 'placed' : 'not_placed',
+          store.db,
+          queue,
+        );
+      }
       return {
         status: placed ? 'confirmed_placed' : 'confirmed_not_placed',
         attempt_id: attempt.id,
@@ -90,8 +113,19 @@ export async function reconcilePurchaseAttempt(
         evidence,
         repeat_safe: true,
       };
-    case 'already_resolved':
+    }
+    case 'already_resolved': {
+      const authority = await store.get(result.attempt.authority_id);
+      if (authority?.payment_intent_id) {
+        await reconcilePaymentIntentOutcome(
+          authority.payment_intent_id,
+          result.attempt.resolution === 'committed' ? 'placed' : 'not_placed',
+          store.db,
+          queue,
+        );
+      }
       return recorded(result.attempt);
+    }
     case 'record_used':
     case 'no_attempt':
       return inconclusive;

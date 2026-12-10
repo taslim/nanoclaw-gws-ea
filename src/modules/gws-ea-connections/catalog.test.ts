@@ -78,7 +78,7 @@ describe('catalog entries', () => {
 
   it('titles exactly the Link tools the pinned version offers, leaving out the ones it withholds', async () => {
     const fixture = JSON.parse(
-      await readFile(path.join(import.meta.dirname, 'testing', 'link-1.6.0-tools.json'), 'utf8'),
+      await readFile(path.join(import.meta.dirname, 'testing', 'link-tools.json'), 'utf8'),
     ) as { version: string; tools: { name: string }[] };
     const link = catalogEntry('link')!;
     expect(link.transport.kind === 'host_cli' && link.transport.version).toBe(fixture.version);

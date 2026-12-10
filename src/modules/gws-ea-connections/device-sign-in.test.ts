@@ -82,7 +82,12 @@ async function fakeInstall(): Promise<void> {
   fs.mkdirSync(path.join(packageDir, 'dist'), { recursive: true });
   fs.writeFileSync(
     path.join(packageDir, 'package.json'),
-    JSON.stringify({ name: '@stripe/link-cli', version: '1.6.0', type: 'module', bin: { 'link-cli': 'dist/cli.js' } }),
+    JSON.stringify({
+      name: '@stripe/link-cli',
+      version: linkEntry().transport.version,
+      type: 'module',
+      bin: { 'link-cli': 'dist/cli.js' },
+    }),
   );
   fs.writeFileSync(
     path.join(packageDir, 'dist', 'cli.js'),

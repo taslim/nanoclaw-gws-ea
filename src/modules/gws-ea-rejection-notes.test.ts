@@ -20,6 +20,7 @@ const UPSTREAM_ACTIONS: ReadonlySet<string> = new Set([
 /** Actions whose module-owned settlement already tells the requesting job once. */
 const TOLD_BY_THEIR_MODULE = [
   'browser_consent',
+  'browser_payment_status',
   'browser_purchase',
   'browser_takeover',
   'browser_watch_setup',

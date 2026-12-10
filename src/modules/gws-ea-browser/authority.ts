@@ -25,10 +25,12 @@ import {
   guaranteeCoversReservation,
   isFreeReservation,
   materialPurchaseChange,
+  type MaterialPurchaseChangeOptions,
   type PurchaseBounds,
   type PurchaseFacts,
 } from './fingerprint.js';
 import { browserAvailability } from './availability.js';
+import { IN_FLIGHT_PAYMENT_INTENT_STATES_SQL, PaymentIntentStore } from './payment-intent-store.js';
 
 import { browserOperationId, type BrowserExecutionContext, type BrowserOperationContext } from './actions.js';
 import type { FreePressScope } from './free-press.js';
@@ -39,6 +41,7 @@ export interface SpendingAuthority {
   job_id: string;
   approval_id: string | null;
   card_id: string | null;
+  payment_intent_id?: string | null;
   kind: 'checkout' | 'watch' | 'reservation_guarantee';
   state: 'live' | 'committing' | 'committed' | 'unknown' | 'revoked';
   facts_json: string;
@@ -65,9 +68,23 @@ interface NewSpendingAuthorityFacts {
 }
 export type NewSpendingAuthority = NewSpendingAuthorityFacts &
   (
-    | { kind: 'checkout'; approvalId: string; cardId: string; guaranteeId?: never }
-    | { kind: 'watch'; watchId: string; approvalId?: string; cardId?: never; guaranteeId?: never }
-    | { kind: 'reservation_guarantee'; guaranteeId: string; approvalId?: never; cardId?: never }
+    | { kind: 'checkout'; approvalId: string; cardId: string; paymentIntentId?: string; guaranteeId?: never }
+    | { kind: 'checkout'; paymentIntentId: string; approvalId?: never; cardId?: never; guaranteeId?: never }
+    | {
+        kind: 'watch';
+        watchId: string;
+        approvalId?: string;
+        cardId?: never;
+        paymentIntentId?: never;
+        guaranteeId?: never;
+      }
+    | {
+        kind: 'reservation_guarantee';
+        guaranteeId: string;
+        approvalId?: never;
+        cardId?: never;
+        paymentIntentId?: never;
+      }
   );
 /** Where an attempt's outcome came from: its page, a later checkout step, the merchant's email or the principal. */
 export type ResolutionSource = 'page' | 'email' | 'principal' | 'step';
@@ -236,34 +253,77 @@ export class PurchaseAuthorityStore {
       );
       if (!job || job.cancelled || job.cancel_requested) throw new PurchaseAuthorityError('cancelled');
       if (input.kind === 'checkout') {
-        const card = await this.db.get<{
-          job_id: string;
-          facts_json: string;
-          bounds_json: string;
-          expires_at: string;
-          status: string;
-        }>(
-          'SELECT job_id,facts_json,bounds_json,expires_at,status FROM gws_ea_browser_purchase_cards WHERE id = ?',
-          input.cardId,
-        );
-        const grant = await this.db.get<{ payload: string; action: string }>(
-          'SELECT payload,action FROM pending_approvals WHERE approval_id = ?',
-          input.approvalId,
-        );
-        const payload: unknown = grant ? JSON.parse(grant.payload) : undefined;
-        if (
-          !card ||
-          card.job_id !== input.jobId ||
-          !['open', 'approved'].includes(card.status) ||
-          card.facts_json !== JSON.stringify(input.facts) ||
-          card.bounds_json !== JSON.stringify(input.bounds) ||
-          card.expires_at !== input.expiresAt ||
-          grant?.action !== 'browser_purchase' ||
-          !isRecord(payload) ||
-          payload.cardId !== input.cardId ||
-          payload.jobId !== input.jobId
-        )
+        if (input.cardId !== undefined && input.approvalId !== undefined) {
+          const card = await this.db.get<{
+            job_id: string;
+            facts_json: string;
+            bounds_json: string;
+            expires_at: string;
+            status: string;
+          }>(
+            'SELECT job_id,facts_json,bounds_json,expires_at,status FROM gws_ea_browser_purchase_cards WHERE id = ?',
+            input.cardId,
+          );
+          const grant = await this.db.get<{ payload: string; action: string }>(
+            'SELECT payload,action FROM pending_approvals WHERE approval_id = ?',
+            input.approvalId,
+          );
+          const payload: unknown = grant ? JSON.parse(grant.payload) : undefined;
+          if (
+            !card ||
+            card.job_id !== input.jobId ||
+            !['open', 'approved'].includes(card.status) ||
+            card.facts_json !== JSON.stringify(input.facts) ||
+            card.bounds_json !== JSON.stringify(input.bounds) ||
+            card.expires_at !== input.expiresAt ||
+            grant?.action !== 'browser_purchase' ||
+            !isRecord(payload) ||
+            payload.cardId !== input.cardId ||
+            payload.jobId !== input.jobId
+          )
+            throw new PurchaseAuthorityError('authority_unavailable');
+          if (input.paymentIntentId !== undefined) {
+            const intent = await this.db.get<{
+              job_id: string;
+              state: string;
+              cancel_requested: number;
+            }>(
+              'SELECT job_id,state,cancel_requested FROM gws_ea_browser_payment_intents WHERE id = ?',
+              input.paymentIntentId,
+            );
+            if (
+              !intent ||
+              intent.job_id !== input.jobId ||
+              intent.state !== 'approved_ready' ||
+              intent.cancel_requested
+            )
+              throw new PurchaseAuthorityError('authority_unavailable');
+          }
+        } else if (input.paymentIntentId !== undefined) {
+          const intent = await this.db.get<{
+            job_id: string;
+            approval_mode: string;
+            state: string;
+            cancel_requested: number;
+            facts_json: string;
+            bounds_json: string;
+          }>(
+            'SELECT job_id,approval_mode,state,cancel_requested,facts_json,bounds_json FROM gws_ea_browser_payment_intents WHERE id = ?',
+            input.paymentIntentId,
+          );
+          if (
+            !intent ||
+            intent.job_id !== input.jobId ||
+            intent.approval_mode !== 'external' ||
+            intent.state !== 'approved_ready' ||
+            intent.cancel_requested ||
+            intent.facts_json !== JSON.stringify(input.facts) ||
+            intent.bounds_json !== JSON.stringify(input.bounds)
+          )
+            throw new PurchaseAuthorityError('authority_unavailable');
+        } else {
           throw new PurchaseAuthorityError('authority_unavailable');
+        }
       } else if (input.kind === 'watch') {
         const watch = await getBrowserWatch(input.watchId, this.db);
         const bounds: unknown = watch ? JSON.parse(watch.bounds_json) : undefined;
@@ -328,24 +388,46 @@ export class PurchaseAuthorityStore {
       }
       const at = new Date().toISOString();
       if (input.expiresAt <= at) throw new PurchaseAuthorityError('expired');
-      await this.db.run(
-        `INSERT INTO gws_ea_browser_authorities
-        (id,job_id,approval_id,card_id,kind,state,facts_json,bounds_json,exception_ids_json,guarantee_id,watch_id,attempt_id,expires_at,created_at)
-        VALUES(?,?,?,?,?,'live',?,?,?,?,?,?,?,?)`,
-        input.id,
-        input.jobId,
-        input.approvalId ?? null,
-        input.cardId ?? null,
-        input.kind,
-        JSON.stringify(input.facts),
-        JSON.stringify(input.bounds),
-        JSON.stringify([...(input.exceptionIds ?? [])].sort()),
-        input.guaranteeId ?? null,
-        input.kind === 'watch' ? input.watchId : null,
-        input.attemptId,
-        input.expiresAt,
-        at,
-      );
+      if (input.kind === 'checkout' && input.paymentIntentId !== undefined) {
+        await this.db.run(
+          `INSERT INTO gws_ea_browser_authorities
+          (id,job_id,approval_id,card_id,payment_intent_id,kind,state,facts_json,bounds_json,exception_ids_json,guarantee_id,watch_id,attempt_id,expires_at,created_at)
+          VALUES(?,?,?,?,?,?,'live',?,?,?,?,?,?,?,?)`,
+          input.id,
+          input.jobId,
+          input.approvalId ?? null,
+          input.cardId ?? null,
+          input.paymentIntentId,
+          input.kind,
+          JSON.stringify(input.facts),
+          JSON.stringify(input.bounds),
+          JSON.stringify([...(input.exceptionIds ?? [])].sort()),
+          input.guaranteeId ?? null,
+          null,
+          input.attemptId,
+          input.expiresAt,
+          at,
+        );
+      } else {
+        await this.db.run(
+          `INSERT INTO gws_ea_browser_authorities
+          (id,job_id,approval_id,card_id,kind,state,facts_json,bounds_json,exception_ids_json,guarantee_id,watch_id,attempt_id,expires_at,created_at)
+          VALUES(?,?,?,?,?,'live',?,?,?,?,?,?,?,?)`,
+          input.id,
+          input.jobId,
+          input.approvalId ?? null,
+          input.cardId ?? null,
+          input.kind,
+          JSON.stringify(input.facts),
+          JSON.stringify(input.bounds),
+          JSON.stringify([...(input.exceptionIds ?? [])].sort()),
+          input.guaranteeId ?? null,
+          input.kind === 'watch' ? input.watchId : null,
+          input.attemptId,
+          input.expiresAt,
+          at,
+        );
+      }
       const row = await this.get(input.id);
       if (!row) throw new Error('Authority was not persisted');
       return row;
@@ -357,6 +439,7 @@ export class PurchaseAuthorityStore {
     authorityId: string,
     current: PurchaseFacts,
     claim?: (db: DbDriver, authority: SpendingAuthority, immediatelyRereadFacts: PurchaseFacts) => Promise<void>,
+    options?: MaterialPurchaseChangeOptions,
   ): Promise<SpendingAuthority> {
     await context.assertActive();
     if (!(await browserAvailability()).available) throw new PurchaseAuthorityError('authority_unavailable');
@@ -371,7 +454,7 @@ export class PurchaseAuthorityStore {
       );
       if (!job || job.cancelled || job.cancel_requested) throw new PurchaseAuthorityError('cancelled');
       if (authority.expires_at <= at) throw new PurchaseAuthorityError('expired');
-      await this.checkCurrentFacts(authority, current, context.job.id);
+      await this.checkCurrentFacts(authority, current, context.job.id, options);
       // Another purchase on the merchant waits for its earlier ones' outcomes, unless the card's one-attempt
       // exception names them.
       if (await this.waitsOnEarlier(current.site, JSON.parse(authority.exception_ids_json) as string[]))
@@ -432,11 +515,17 @@ export class PurchaseAuthorityStore {
    * The facts a press carries against its authority: nothing material changed, the facts complete, every
    * agreement still granted, and a standing guarantee still covering them.
    */
-  private async checkCurrentFacts(authority: SpendingAuthority, current: PurchaseFacts, jobId: string): Promise<void> {
+  private async checkCurrentFacts(
+    authority: SpendingAuthority,
+    current: PurchaseFacts,
+    jobId: string,
+    options?: MaterialPurchaseChangeOptions,
+  ): Promise<void> {
     const change = materialPurchaseChange(
       JSON.parse(authority.facts_json) as PurchaseFacts,
       current,
       JSON.parse(authority.bounds_json) as PurchaseBounds,
+      options,
     );
     if (change) throw new PurchaseAuthorityError('changed', change);
     if (!authorizablePurchaseFacts(current, authority.kind))
@@ -535,6 +624,13 @@ export class PurchaseAuthorityStore {
           authority.id,
         );
         await this.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
+        if (authority.payment_intent_id && (await this.db.hasTable('gws_ea_browser_payment_intents'))) {
+          await new PaymentIntentStore(this.db).reconcileUnconfirmedInTx(
+            authority.payment_intent_id,
+            resolution.placed ? 'placed' : 'not_placed',
+            at,
+          );
+        }
         await this.settleRequestedCancellation(authority.job_id, at);
       }
       // The watch whose one booking this attempt claimed, by a watch's own authority or a card or guarantee booking
@@ -611,6 +707,9 @@ export class PurchaseAuthorityStore {
           authority.id,
         );
         await this.db.run('DELETE FROM gws_ea_browser_pending_commits WHERE authority_id = ?', authority.id);
+        if (authority.payment_intent_id && (await this.db.hasTable('gws_ea_browser_payment_intents'))) {
+          await new PaymentIntentStore(this.db).markUnconfirmedInTx(authority.payment_intent_id, at);
+        }
         await this.settleRequestedCancellation(authority.job_id, at);
       }
       // A watch whose booking it claimed waits on its outcome too.
@@ -632,6 +731,14 @@ export class PurchaseAuthorityStore {
       jobId,
     );
     if (committing) return;
+    if (
+      (await this.db.hasTable('gws_ea_browser_payment_intents')) &&
+      (await this.db.get(
+        `SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${IN_FLIGHT_PAYMENT_INTENT_STATES_SQL}) LIMIT 1`,
+        jobId,
+      ))
+    )
+      return;
     // Unknown credential holds delay cancellation without discarding a purchase outcome already observed.
     try {
       if ((await heldCredentialSites(jobId)).size > 0) return;
@@ -644,6 +751,10 @@ export class PurchaseAuthorityStore {
       at,
       jobId,
     );
+  }
+  /** Settles a deferred job cancellation once no authority or payment intent remains in flight. */
+  async settleRequestedCancellationForJob(jobId: string, now: Date = new Date()): Promise<void> {
+    await this.db.transaction(() => this.settleRequestedCancellation(jobId, now.toISOString()));
   }
 }
 

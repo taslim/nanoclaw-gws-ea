@@ -65,6 +65,37 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     reason:
       'unwraps a third-party app JSON envelope for card rendering; every field of the resulting record is distilled onto the approval card',
   },
+  'gws-ea-connections/link-payment-provider.ts resolveLaunchStatus: available, reason': {
+    kind: 'host-only',
+    reason: 'host-only payment provider availability result read by payment-orchestrator; no agent reads it directly',
+  },
+  'gws-ea-connections/link-payment-provider.ts runLinkJsonAction: ok, reason': {
+    kind: 'host-only',
+    reason: 'internal host-only Link CLI error result mapped by LinkPaymentProvider; never returned raw to an agent',
+  },
+  'gws-ea-connections/link-payment-provider.ts createAuthorization: ok, reason': {
+    kind: 'host-only',
+    reason:
+      'host-only payment provider authorization failure read by payment-orchestrator; never returned raw to an agent',
+  },
+  'gws-ea-connections/link-payment-provider.ts createAuthorization: externalRequestId, ok, reason': {
+    kind: 'host-only',
+    reason:
+      'host-only payment provider authorization failure carrying an external request id for revocation; never returned to an agent',
+  },
+  'gws-ea-connections/link-payment-provider.ts pollAuthorization: ok, reason': {
+    kind: 'host-only',
+    reason: 'host-only payment provider poll failure read by payment-orchestrator; never returned to an agent',
+  },
+  'gws-ea-connections/link-payment-provider.ts issueCredential: ok, reason': {
+    kind: 'host-only',
+    reason:
+      'host-only payment provider credential-issuance failure read by payment-orchestrator; never returned to an agent',
+  },
+  'gws-ea-connections/link-payment-provider.ts cancelAuthorization: ok, reason': {
+    kind: 'host-only',
+    reason: 'host-only payment provider cancellation failure read by payment-orchestrator; never returned to an agent',
+  },
   'gws-ea-connections/relay-actions.ts errorFrame: code': {
     kind: 'host-only',
     reason:
@@ -233,6 +264,15 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'the log line written while nobody can be told yet',
   },
+  'gws-ea-browser/payment-orchestrator.ts startPaymentIntent: repeat_safe, status': {
+    kind: 'rendered',
+    reason: 'the repeated checkout change is written into the message returned to the browser',
+  },
+  'gws-ea-browser/payment-orchestrator.ts pollExternalPaymentIntentsOnce: provider, repeat_safe, resolution, site, status':
+    {
+      kind: 'read-whole',
+      reason: 'a browser payment notice: its JSON is the chat text the browser reads',
+    },
   'gws-ea-browser/purchase-wording.ts checkoutChanging: reason, repeat_safe, status': {
     kind: 'rendered',
     reason: 'the change the host read is written into the sentence',

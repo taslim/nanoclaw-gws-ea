@@ -2838,12 +2838,12 @@ exit 0
         allow?: Array<{ 'dependency-name': string }>;
       }>;
     };
-    expect(config.updates).toHaveLength(1);
-    const [entry] = config.updates;
-    expect(entry['package-ecosystem']).toBe('npm');
-    expect(entry.directory).toBe('/');
-    expect(entry['target-branch']).toBe('dogfood');
-    const allowed = (entry.allow ?? []).map((item) => item['dependency-name']);
+    expect(config.updates).toHaveLength(2);
+    const [rootEntry, linkEntry] = config.updates;
+    expect(rootEntry!['package-ecosystem']).toBe('npm');
+    expect(rootEntry!.directory).toBe('/');
+    expect(rootEntry!['target-branch']).toBe('dogfood');
+    const allowed = (rootEntry!.allow ?? []).map((item) => item['dependency-name']);
     expect(allowed.length).toBeGreaterThan(0);
     // Upstream / tightly-pinned packages must move via upstream syncs or skill pins, not Dependabot.
     expect(allowed).not.toContain('chat');
@@ -2851,6 +2851,11 @@ exit 0
     expect(allowed).not.toContain('@onecli-sh/sdk');
     expect(allowed).not.toContain('better-sqlite3');
     expect(allowed).not.toContain('typescript');
+
+    expect(linkEntry!['package-ecosystem']).toBe('npm');
+    expect(linkEntry!.directory).toBe('/src/gws-ea/connector-packages/link');
+    expect(linkEntry!['target-branch']).toBe('dogfood');
+    expect((linkEntry!.allow ?? []).map((item) => item['dependency-name'])).toEqual(['@stripe/link-cli']);
   });
 });
 

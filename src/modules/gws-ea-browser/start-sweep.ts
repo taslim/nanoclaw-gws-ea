@@ -2,6 +2,7 @@ import { recoverBrowserWatchState } from './watch-state.js';
 import { recoverConsentOutcomes } from './consent-approval.js';
 import type { BrowserQueue } from './queue.js';
 import { recoverBrowserPurchases } from './purchase.js';
+import { recoverBrowserPaymentIntents } from './payment-orchestrator.js';
 import { recoverBrowserTakeovers } from './takeover-approval.js';
 
 import { recoverCredentialAttempts } from './credential-operations.js';
@@ -9,6 +10,7 @@ import { recoverCredentialAttempts } from './credential-operations.js';
 /** Runs before workers: a marker is never interpreted as permission to repeat a press. */
 export async function sweepBrowserStartup(queue: BrowserQueue): Promise<void> {
   await recoverBrowserTakeovers(queue);
+  await recoverBrowserPaymentIntents(queue);
   await recoverBrowserPurchases(queue);
   await recoverBrowserWatchState(queue);
   await recoverConsentOutcomes();

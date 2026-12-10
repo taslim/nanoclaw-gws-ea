@@ -1317,7 +1317,7 @@ describe('exhaustive deterministic floor coverage', () => {
 
 describe('catalog apps whose tools the app confirms itself', () => {
   const recordedLink = JSON.parse(
-    fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-1.6.0-tools.json'), 'utf8'),
+    fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-tools.json'), 'utf8'),
   ) as { readonly tools: readonly ToolDefinition[] };
 
   function recordedLinkTool(name: string): ToolDefinition {

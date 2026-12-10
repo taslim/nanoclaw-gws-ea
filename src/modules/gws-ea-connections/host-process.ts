@@ -3,16 +3,23 @@
  * a fixed environment, its own working directory and its own public-only proxy. Its credentials live in a file in that
  * directory, outside every container mount, and its stderr is discarded so nothing it prints reaches a log.
  */
-import { lstat, mkdir } from 'node:fs/promises';
+import { access, lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { JSONRPCMessage, Transport, TransportSendOptions } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 
+import { isErrno } from '../../community-portal/errors.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { nodeHonorsEnvProxy } from '../../node-env-proxy.js';
 import { startPublicBrowserProxy, type PublicBrowserProxy } from '../gws-ea-browser/proxy.js';
-import { operatorEnabled, readCatalogPolicy, type CatalogEntry, type CatalogPolicy } from './catalog.js';
+import {
+  operatorEnabled,
+  readCatalogPolicy,
+  type CatalogEntry,
+  type CatalogPolicy,
+  type CatalogPolicyState,
+} from './catalog.js';
 import { connectionsRoot } from './config.js';
 import { HostCliInstallError, verifyHostCliReceipt, type HostCliTransport } from './host-cli-receipt.js';
 
@@ -74,7 +81,7 @@ function installationFor(entry: HostCliEntry, policy: CatalogPolicy): string | u
   }
 }
 
-async function privateDirectory(dir: string): Promise<void> {
+export async function privateDirectory(dir: string): Promise<void> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const info = await lstat(dir);
   if (
@@ -109,8 +116,21 @@ async function launchFrom(entry: HostCliEntry, installationDir: string | undefin
   return { entryFile, args: entry.transport.mcpArgs, workDir, authFile };
 }
 
-export async function resolveHostCliLaunch(entry: HostCliEntry): Promise<HostCliLaunch> {
-  const state = await readCatalogPolicy();
+export async function fileExists(file: string): Promise<boolean> {
+  try {
+    await access(file);
+    return true;
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+export async function resolveHostCliLaunch(
+  entry: HostCliEntry,
+  preloadedState?: CatalogPolicyState,
+): Promise<HostCliLaunch> {
+  const state = preloadedState ?? (await readCatalogPolicy());
   if (!operatorEnabled(entry, state)) throw new HostCliUnavailableError('not_enabled');
   return launchFrom(entry, state.status === 'read' ? installationFor(entry, state.policy) : undefined);
 }
@@ -136,10 +156,14 @@ export function firstText(result: { readonly content?: unknown }): string | unde
  */
 const HOST_CLI_AUTH_REFUSED = /^(?:Not authenticated\.|Token refresh failed \(40[01]\):)/u;
 
+export function isHostCliAuthRefusedMessage(message: string): boolean {
+  return HOST_CLI_AUTH_REFUSED.test(message.trim());
+}
+
 export function hostCliAuthRefused(result: Record<string, unknown>): boolean {
   if (result.isError !== true) return false;
   const text = firstText(result);
-  return text !== undefined && HOST_CLI_AUTH_REFUSED.test(text);
+  return text !== undefined && isHostCliAuthRefusedMessage(text);
 }
 
 export class HostProcessTransport implements Transport {

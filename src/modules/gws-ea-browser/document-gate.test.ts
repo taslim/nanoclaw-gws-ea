@@ -500,7 +500,7 @@ it("asks only the placed page's hold about each script request, with its body, a
   expect(await pause('newFrame', 'Fetch', {}, 'GET', 'https://cdn.example/app.js')).toBe('continued');
   // A request no hold refuses continues without being placed.
   expect(lookups.length).toBe(before);
-  expect(refuses).toHaveBeenLastCalledWith({ method: 'GET', url: 'https://cdn.example/app.js', body: '' });
+  expect(refuses).toHaveBeenLastCalledWith({ method: 'GET', url: 'https://cdn.example/app.js', body: '', headers: {} });
   const beacon = 'https://collector.example/beacon';
   expect(await pause('newFrame', 'Ping', {}, 'POST', beacon, { hasPostData: true, postData: 'token' })).toBe(
     'continued',
@@ -508,7 +508,7 @@ it("asks only the placed page's hold about each script request, with its body, a
   expect(await pause('newFrame', 'Ping', {}, 'POST', beacon, { hasPostData: true, postData: 'held-value' })).toBe(
     'refused',
   );
-  expect(refused).toHaveBeenCalledWith({ method: 'POST', url: beacon, body: 'held-value' }, 'ping');
+  expect(refused).toHaveBeenCalledWith({ method: 'POST', url: beacon, body: 'held-value', headers: {} }, 'ping');
   const entries = [
     { bytes: Buffer.from('a=held-').toString('base64') },
     { bytes: Buffer.from('value').toString('base64') },
