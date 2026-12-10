@@ -72,7 +72,7 @@ import {
 import type { BrowserQueue } from './queue.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
-import { claimRegionWatchCommit } from './watch-state.js';
+import { claimRegionWatchCommit, releaseRegionWatchCommit, type RegionWatchClaim } from './watch-state.js';
 
 export const BROWSER_PAYMENT_STATUS_ACTION = 'browser_payment_status';
 export const PAYMENT_APPROVAL_TTL_MS = 30 * 60_000;
@@ -941,6 +941,7 @@ export async function executeProviderPaymentCommit(
   let beginCommitted = false;
   let pressAttempted = false;
   let settled = false;
+  let watchClaim: RegionWatchClaim | undefined;
 
   const clearActiveSecrets = async (swallowErrors = false): Promise<boolean> => {
     let secretsSettled = true;
@@ -986,6 +987,9 @@ export async function executeProviderPaymentCommit(
     stop?: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
     const cleared = await clearActiveSecrets(true);
+    // A press never made leaves the watch's one booking unspent, as a free press that never reached the page does.
+    const claim = watchClaim;
+    if (claim) await db.transaction(() => releaseRegionWatchCommit(db, context.job.id, claim));
     const outcome = stop
       ? { ...stop, repeat_safe: cleared && stop.repeat_safe === true }
       : { status: 'not_placed', reason, attempt_id: authority.attempt_id, repeat_safe: false };
@@ -1160,12 +1164,13 @@ export async function executeProviderPaymentCommit(
 
     const beforeConfirmations = await helpers.readConfirmationBaseline(page, approvedFacts);
 
+    let claimed: RegionWatchClaim | undefined;
     await authorityStore.begin(context, authority.id, approvedFacts, async (txDb) => {
       if (!(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id)))
         throw new PurchaseAuthorityError('cancelled');
-      // A paid purchase in a region watch's job on its site spends the watch's one booking. A declared charge names
-      // no slot to hold against the watch's bounds, so none narrows which watch it spends.
-      await claimRegionWatchCommit(txDb, {
+      // A paid purchase in a region watch's job on its site claims the watch's one booking, spent once its press may
+      // have landed. A declared charge names no slot to hold against the watch's bounds, so none narrows the claim.
+      claimed = await claimRegionWatchCommit(txDb, {
         jobId: context.job.id,
         site: approvedFacts.site,
         attemptId: authority.attempt_id,
@@ -1173,6 +1178,7 @@ export async function executeProviderPaymentCommit(
         at: new Date().toISOString(),
       });
     });
+    watchClaim = claimed;
     beginCommitted = true;
 
     const allowedPressSites = new Set<string>([approvedFacts.site]);
@@ -1229,9 +1235,15 @@ export async function executeProviderPaymentCommit(
           },
         );
       if (consent.status !== 'ready') return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
+      const consented = press;
       press = await refreshed(press);
       element = press;
       if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
+      // A press the page replaced during the pass was never read by it: the next pass reads it.
+      if (press !== consented) {
+        if (Date.now() >= settleBy) return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
+        continue;
+      }
       if (!consent.changed && (await press.isEnabled().catch(() => false))) break;
       const unsettled = (): Promise<Record<string, unknown>> =>
         consent.changed

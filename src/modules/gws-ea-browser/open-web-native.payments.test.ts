@@ -981,9 +981,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await assertNoSecretInDb([pan, cvc]);
   }, 45_000);
 
-  it("spends a region watch's one booking when the connector pays in the watch's job on its site", async () => {
-    await enableConnectedLink();
-    serveNestedProcessorCheckout();
+  /** A region watch on the nested checkout's site, armed in this job with its one booking available. */
+  async function armGalaWatch(): Promise<void> {
     const at = new Date().toISOString();
     await getDb().run(
       `INSERT INTO gws_ea_browser_watches(id,job_id,site,address,bounds_json,region_json,region_baseline,region_marked_at,status,created_at,updated_at,next_check_at)
@@ -1004,18 +1003,39 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       at,
     );
     await getDb().run("INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available')", job.id);
+  }
+  const galaWatch = async (): Promise<unknown> => ({
+    watch: await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'gala-release'),
+    claim: await getDb().get('SELECT state, attempt_id FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', job.id),
+  });
+
+  it("spends a region watch's one booking when the connector pays in the watch's job on its site", async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    await armGalaWatch();
     const pan = '4111111111111111';
     const cvc = '7321';
 
     const authorityId = await approveNestedCheckout('req-watch', { number: pan, cvc, postal: '94110' });
     const committed = await executeAuthorizedPurchase(await makeContext('req-watch-commit'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
-    expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'gala-release')).toEqual({
-      status: 'booked',
-    });
-    expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', job.id)).toEqual({
-      state: 'booked',
-    });
+    expect(await galaWatch()).toMatchObject({ watch: { status: 'booked' }, claim: { state: 'booked' } });
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it("leaves a region watch's booking unspent when the connector payment stops before its press", async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    await armGalaWatch();
+    const pan = '4111111111111111';
+    const cvc = '7322';
+
+    // No billing postal code: the processor keeps Pay disabled, so nothing is pressed.
+    const authorityId = await approveNestedCheckout('req-watch-unpressed', { number: pan, cvc });
+    const outcome = await executeAuthorizedPurchase(await makeContext('req-watch-unpressed-commit'), authorityId);
+    expect(outcome).toMatchObject({ status: 'not_placed', reason: 'fill_failed' });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    expect(await galaWatch()).toEqual({ watch: { status: 'armed' }, claim: { state: 'available', attempt_id: null } });
     await assertNoSecretInDb([pan, cvc]);
   }, 45_000);
 
