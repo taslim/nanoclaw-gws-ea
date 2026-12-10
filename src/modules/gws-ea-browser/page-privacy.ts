@@ -360,9 +360,9 @@ function redactText(text: string, { secrets, panPatterns, accounts }: PageRedact
   let result = text;
   for (const value of secrets) result = result.split(value).join(REDACTED);
   for (const pattern of panPatterns) result = result.replace(pattern, REDACTED);
-  // After the secrets, so an account name inside one cannot leave the rest of it readable.
-  if (accounts) result = labelAccounts(result, accounts);
-  return result.replace(SECRET_URL_PATTERN, REDACTED_URL);
+  result = result.replace(SECRET_URL_PATTERN, REDACTED_URL);
+  // Last, so an account name inside a secret or a secret-bearing address cannot leave the rest of it readable.
+  return accounts ? labelAccounts(result, accounts) : result;
 }
 
 /**

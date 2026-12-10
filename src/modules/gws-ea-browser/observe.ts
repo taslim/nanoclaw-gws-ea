@@ -733,6 +733,15 @@ async function readPage(
         // The snapshot came before this site's saved usernames were known; later ones label them as they read.
         url = redactPageText(page, url);
         tree = redactAriaTree(page, tree);
+        // Host readers of the stored snapshot, such as step recording, see what the agent sees.
+        const stored = state.structure;
+        if (stored?.generation === structure.generation) {
+          const replayUrl =
+            stored.replayUrl && redactPageText(page, stored.replayUrl) === stored.replayUrl
+              ? stored.replayUrl
+              : undefined;
+          state.structure = { generation: stored.generation, url, tree, ...(replayUrl ? { replayUrl } : {}) };
+        }
       }
       Object.assign(site, recipes, vault.info);
       site = redactPageData(page, site) as BrowserObservationBase['site'];

@@ -5,6 +5,7 @@ import { validateBrowserBatch } from './executor.js';
 import { validateFillSecret } from './fill.js';
 import {
   BROWSER_SNAPSHOT_BUDGET,
+  browserStructureFacts,
   configureBrowserSiteInfo,
   disposeBrowserRefs,
   invalidateBrowserRefs,
@@ -734,6 +735,8 @@ it('labels saved usernames before the first look is quoted, leaving refs and rol
         '\n',
       ),
     );
+    // Host readers of the stored snapshot, such as step recording, read the labels too.
+    expect(JSON.stringify(browserStructureFacts(page)?.tree)).toContain('Signed in as [7]');
     const refs = await pinBrowserRefs(page, [{ ref: 'e1', generation: first.generation }]);
     await disposeBrowserRefs(refs);
     const part = await observePage(page, undefined, { within: { ref: 'e2', generation: first.generation } });

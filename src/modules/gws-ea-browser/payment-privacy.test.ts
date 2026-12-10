@@ -228,6 +228,14 @@ describe('saved account names', () => {
     );
     expect(redactPageText(page, once)).toBe(once);
   });
+
+  it('scrubs a secret-bearing address before labeling a name inside it', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'token', '[token]');
+    expect(redactPageText(page, 'Open https://x.example/?token=opaque123 as token')).toBe(
+      'Open [redacted URL] as [token]',
+    );
+  });
 });
 
 describe('holdOnPaymentDestinations request & document enforcement', () => {
