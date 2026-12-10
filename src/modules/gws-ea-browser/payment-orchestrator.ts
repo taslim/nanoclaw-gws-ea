@@ -1215,12 +1215,14 @@ export async function executeProviderPaymentCommit(
 
     // The consent pass once the card is in, repeated until a pass over the enabled press changes nothing: entering a
     // card can reveal choices of its own, a checkout can keep its press disabled until its terms are agreed, and a
-    // processor keeps it disabled until it accepts the card form. A press that never settles placed nothing.
+    // processor keeps it disabled until it accepts the card form, revealing wording of its own as it enables it. A
+    // press that never settles placed nothing.
     const settleBy = Date.now() + Math.min(PRESS_ENABLE_TIMEOUT_MS, context.remaining());
     for (;;) {
       press = await refreshed(press);
       element = press;
       if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
+      const enabledBefore = await press.isEnabled().catch(() => false);
       const consent = await connectorConsent(context, page, press);
       if (consent.status === 'consent_required')
         return await notPlaced(
@@ -1239,17 +1241,17 @@ export async function executeProviderPaymentCommit(
       press = await refreshed(press);
       element = press;
       if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
-      // A press the page replaced during the pass was never read by it: the next pass reads it.
-      if (press !== consented) {
-        if (Date.now() >= settleBy) return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
-        continue;
-      }
-      if (!consent.changed && (await press.isEnabled().catch(() => false))) break;
+      const enabled = await press.isEnabled().catch(() => false);
+      // Only a pass that read this very press already enabled, and changed nothing, settles it. A press the page
+      // replaced, or enabled during or after the pass, may carry wording no pass has read: the next pass reads it.
+      const replaced = press !== consented;
+      if (!replaced && enabledBefore && enabled && !consent.changed) break;
       const unsettled = (): Promise<Record<string, unknown>> =>
-        consent.changed
+        consent.changed || replaced || enabled
           ? notPlaced('consent_unsettled', { reason: 'consent_unsettled' })
           : notPlaced('fill_failed', { reason: 'press_disabled' });
       if (Date.now() >= settleBy) return await unsettled();
+      if (replaced || enabled) continue;
       try {
         await press.waitForElementState('enabled', { timeout: Math.max(1, settleBy - Date.now()) });
       } catch (error) {

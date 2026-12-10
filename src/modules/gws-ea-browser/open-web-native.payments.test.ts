@@ -32,6 +32,24 @@ vi.mock('../../container-runner.js', () => ({
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 
+/** A page change a test makes right after the next consent pass that finds nothing to change, and only then. */
+const consentPassHook = vi.hoisted(() => ({ afterQuietPass: undefined as (() => Promise<void>) | undefined }));
+vi.mock('./connector-checkout.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./connector-checkout.js')>();
+  return {
+    ...actual,
+    connectorConsent: async (...args: Parameters<typeof actual.connectorConsent>) => {
+      const consent = await actual.connectorConsent(...args);
+      const after = consentPassHook.afterQuietPass;
+      if (after && consent.status === 'ready' && !consent.changed) {
+        consentPassHook.afterQuietPass = undefined;
+        await after();
+      }
+      return consent;
+    },
+  };
+});
+
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
@@ -326,6 +344,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   });
 
   afterEach(async () => {
+    consentPassHook.afterQuietPass = undefined;
     clearProviders();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
@@ -803,6 +822,16 @@ describeNative('open-web native browser payments E2E & security regressions', ()
           }, 800);
         };`,
   );
+  /** The same form from a processor that keeps Pay disabled until the test enables it. */
+  const HELD_PROCESSOR_FORM = NESTED_PROCESSOR_FORM.replace(
+    "const check = () => { document.getElementById('pay').disabled = !ids.every((id) => value(id)); };",
+    'const check = () => {};',
+  );
+  /** Page script that shows the processor's policy, unticked, just before its Pay button. */
+  const SHOW_PROCESSOR_POLICY = `document.getElementById('pay').insertAdjacentHTML(
+    'beforebegin',
+    '<label><input id="policy" type="checkbox" /> ${PROCESSOR_POLICY}</label>',
+  );`;
 
   function serveNestedProcessorCheckout(): void {
     fixture.serve('https://accept.authorize.net/e2e/hosted', NESTED_PROCESSOR_FORM);
@@ -979,6 +1008,56 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(JSON.parse(authority?.outcome_json ?? '{}')).toEqual(outcome);
     expect(JSON.stringify(outcome)).toContain(stops[0].id);
     await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  /** The commit outcome when the processor changes its form right after a consent pass that found nothing to change. */
+  async function commitWithChangeAfterPass(requestId: string, cvc: string, change: string): Promise<unknown> {
+    const pan = '4111111111111111';
+    const authorityId = await approveNestedCheckout(requestId, { number: pan, cvc, postal: '94110' });
+    consentPassHook.afterQuietPass = async () => {
+      await frameAt('authorize.net').evaluate(`(() => { ${change} })()`);
+    };
+    const outcome = await executeAuthorizedPurchase(await makeContext(`${requestId}-commit`), authorityId);
+    expect(consentPassHook.afterQuietPass).toBeUndefined();
+    await assertNoSecretInDb([pan, cvc]);
+    return outcome;
+  }
+
+  async function expectPolicyStopWithoutPress(outcome: unknown): Promise<void> {
+    expect(outcome).toMatchObject({ status: 'stopped', reason: 'consent_required', repeat_safe: true });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    const stops = await getDb().all<{ wording: string }>('SELECT wording FROM gws_ea_browser_consent_stops');
+    expect(stops.map((stop) => stop.wording)).toEqual([PROCESSOR_POLICY]);
+  }
+
+  it('reads the wording a processor shows as it enables Pay just after a consent pass, and presses nothing', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://accept.authorize.net/e2e/hosted', HELD_PROCESSOR_FORM);
+
+    const outcome = await commitWithChangeAfterPass(
+      'req-enabled-after-pass',
+      '7323',
+      `${SHOW_PROCESSOR_POLICY} document.getElementById('pay').disabled = false;`,
+    );
+    await expectPolicyStopWithoutPress(outcome);
+  }, 45_000);
+
+  it('reads the wording on a Pay button the processor replaces just after a consent pass, and presses nothing', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+
+    const outcome = await commitWithChangeAfterPass(
+      'req-replaced-after-pass',
+      '7324',
+      `${SHOW_PROCESSOR_POLICY}
+      const pay = document.getElementById('pay');
+      const fresh = pay.cloneNode(true);
+      fresh.disabled = false;
+      fresh.addEventListener('click', () => { window.__payClicks += 1; });
+      pay.replaceWith(fresh);`,
+    );
+    await expectPolicyStopWithoutPress(outcome);
   }, 45_000);
 
   /** A region watch on the nested checkout's site, armed in this job with its one booking available. */
