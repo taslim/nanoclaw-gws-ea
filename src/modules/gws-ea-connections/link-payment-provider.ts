@@ -92,26 +92,24 @@ function sanitizeKvText(value: string, maxLen: number): string {
   return cleaned || 'Item';
 }
 
+/** Link's spend-request statuses, as link-cli 1.7.0 reads them; it treats submitted and succeeded as approval reached. */
 function mapLinkStatus(raw: unknown): PaymentAuthorizationStatus | undefined {
   if (typeof raw !== 'string') return undefined;
   switch (raw.toLowerCase()) {
     case 'created':
-    case 'pending':
     case 'pending_approval':
       return 'pending';
     case 'requires_action':
       return 'requires_action';
     case 'approved':
-    case 'active':
-    case 'completed':
+    case 'submitted':
+    case 'succeeded':
       return 'approved';
-    case 'declined':
-    case 'rejected':
+    case 'denied':
     case 'failed':
       return 'declined';
     case 'expired':
       return 'expired';
-    case 'cancelled':
     case 'canceled':
       return 'cancelled';
     default:
@@ -445,6 +443,8 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
   > => {
     // The subcommand only: a later argument can be a spend request's id.
     const command = args.slice(0, 2).join(' ');
+    // A failed credential retrieval's message can echo Link's response body, so it stays out of the log.
+    const retrievesCredential = args.some((arg) => arg.startsWith('--include='));
     const out = await runLinkJsonCommand(launch, args, commandTimeoutMs);
     if (out.timedOut || out.overflowed) {
       log.warn('Link command did not finish', { command, timedOut: out.timedOut, overflowed: out.overflowed });
@@ -463,7 +463,11 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         await handleAuthRefused();
         return { ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' };
       }
-      log.warn('Link command failed', { command, exitCode: out.exitCode, message: message.slice(0, 500) });
+      log.warn('Link command failed', {
+        command,
+        exitCode: out.exitCode,
+        ...(retrievesCredential ? {} : { message: message.slice(0, 500) }),
+      });
       return { ok: false, reason: 'error', message };
     }
     const item = streamedItem(parsed);
@@ -569,7 +573,8 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
             message: 'Link returned an invalid approval response.',
           };
         }
-        const approvalStatus = mapLinkStatus(approvalParsed.status);
+        // link-cli guarantees only the id and approval URL here; a request it accepted awaits the principal's approval.
+        const approvalStatus = approvalParsed.status === undefined ? 'pending' : mapLinkStatus(approvalParsed.status);
         if (!approvalStatus) {
           return {
             ok: false,
@@ -670,13 +675,8 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         }
         return { status: 'inconclusive', reason: 'cli_error' };
       }
-      const list: unknown[] | undefined = Array.isArray(parsed)
-        ? parsed
-        : isRecord(parsed) && Array.isArray(parsed.data)
-          ? parsed.data
-          : undefined;
-      if (!list) return { status: 'inconclusive', reason: 'invalid_response' };
-      for (const item of list) {
+      if (!Array.isArray(parsed)) return { status: 'inconclusive', reason: 'invalid_response' };
+      for (const item of parsed) {
         if (!isRecord(item) || typeof item.id !== 'string' || !item.id) continue;
         const metadata = isRecord(item.metadata) ? item.metadata : undefined;
         if (metadata?.gws_ea_intent_id === intentId) {

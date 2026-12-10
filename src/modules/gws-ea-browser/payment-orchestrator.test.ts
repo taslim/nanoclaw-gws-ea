@@ -1057,11 +1057,19 @@ describe('payment-orchestrator', () => {
     registerBrowserPaymentProvider(provider);
     const { hooks } = makeHooks();
 
-    // Poller not_found releases site lease.
+    const writtenNotices: string[] = [];
+    vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
+      writtenNotices.push(eventJson);
+    });
+
+    // Poller not_found releases site lease and tells the browser which payment app declined.
     await startPaymentIntent(makeContext('req-nf'), sampleFacts(), {}, sampleSurface(), hooks);
     pollAuthorization.mockResolvedValueOnce({ ok: false, reason: 'not_found', message: 'gone' });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
+    expect(writtenNotices.map((c) => JSON.parse(c) as Record<string, unknown>)).toContainEqual(
+      expect.objectContaining({ status: 'payment_declined', provider: 'Link', reason: 'not_found' }),
+    );
 
     // Per-intent throw does not prevent poller from finishing cleanly.
     await new SiteLeaseStore(getDb()).acquire(job.id, 'https://shop.example/');
@@ -1070,10 +1078,6 @@ describe('payment-orchestrator', () => {
     await expect(pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit)).resolves.toBeUndefined();
 
     // Provider disconnect notifies browser container and releases lease even if cancel returns auth_refused.
-    const writtenNotices: string[] = [];
-    vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
-      writtenNotices.push(eventJson);
-    });
     cancelAuthorization.mockResolvedValueOnce({ ok: false, reason: 'auth_refused', message: 'signed out' });
     await notifyPaymentProviderDisconnected('link');
     expect(writtenNotices.some((c) => c.includes('"reason":"provider_disconnected"'))).toBe(true);

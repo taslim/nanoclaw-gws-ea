@@ -12,7 +12,8 @@ export interface FakeLinkSpendRequestConfig {
   readonly id?: string;
   readonly status?: string;
   readonly createStatus?: string;
-  readonly requestApprovalStatus?: string;
+  /** null answers with only what link-cli guarantees: the id and approval URL, no status. */
+  readonly requestApprovalStatus?: string | null;
   readonly requestApprovalId?: string | null;
   readonly approvalUrl?: string;
   readonly expiresAt?: string;
@@ -228,13 +229,11 @@ if (args.includes('--mcp')) {
     };
     const immediateCreateStatuses = new Set([
       'approved',
-      'active',
-      'completed',
-      'declined',
-      'rejected',
+      'submitted',
+      'succeeded',
+      'denied',
       'failed',
       'expired',
-      'cancelled',
       'canceled',
     ]);
     if (sr.authRefused || !readState().auth) {
@@ -288,16 +287,23 @@ if (args.includes('--mcp')) {
         (typeof existing?.expires_at === 'string'
           ? existing.expires_at
           : new Date(Date.now() + 15 * 60_000).toISOString());
-      const updatedPayload: Record<string, unknown> = {
-        ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
-        status: nextStatus,
-        approval_url: approvalUrl,
-        expires_at: expiresAt,
-        ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
-      };
-      requests[id] = { id, ...updatedPayload };
+      const updatedPayload: Record<string, unknown> =
+        sr.requestApprovalStatus === null
+          ? { id: sr.requestApprovalId ?? id, approval_url: approvalUrl }
+          : {
+              ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
+              status: nextStatus,
+              approval_url: approvalUrl,
+              expires_at: expiresAt,
+              ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
+            };
+      requests[id] = { id, status: nextStatus, ...updatedPayload };
       writeSpendRequests(requests);
-      streamedOut(updatedPayload);
+      streamedOut({
+        ...updatedPayload,
+        instruction: 'Present the approval_url to the user and ask them to approve in the Link app.',
+        _next: { until: 'status changes from pending_approval' },
+      });
     } else if (command === 'retrieve') {
       if (sr.retrieveError) jsonErr(sr.retrieveError);
       const id = args[2] ?? sr.id ?? 'sr_fake_001';
@@ -348,7 +354,7 @@ if (args.includes('--mcp')) {
       }
     } else if (command === 'cancel') {
       if (sr.cancelError) jsonErr(sr.cancelError);
-      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'cancelled' });
+      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'canceled' });
     } else {
       jsonErr(`Unknown spend-request subcommand: ${command ?? ''}`);
     }

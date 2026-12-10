@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { log } from '../../log.js';
 import { normalizePaymentIsoTimestamp, onPaymentProviderDisconnected } from '../gws-ea-browser/payment-provider.js';
 import { catalogEntry } from './catalog.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from './config.js';
@@ -401,6 +402,119 @@ describe('link-payment-provider', () => {
       totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
     });
     expect(created).toEqual({ ok: false, reason: 'error', message: 'Link returned an unexpected answer.' });
+  });
+
+  it('logs Link failure text except on credential retrievals, and never a Link Pay Token', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    const provider = createLinkPaymentProvider({ store: async () => store });
+    const token = 'lpt_live_secret_token_777';
+    const warn = vi.spyOn(log, 'warn');
+    try {
+      writeControl({ spendRequest: { createError: 'Upstream approval service unavailable' } });
+      await provider.createAuthorization({
+        intentId: 'intent-log',
+        idempotencyKey: 'idem-log',
+        instrumentKind: 'card',
+        merchantName: 'Shop',
+        merchantUrl: 'https://shop.example',
+        amountMinor: 1000,
+        currency: 'USD',
+        context: 'Checkout for $10.00 USD',
+        lineItems: [{ name: 'Item', quantity: 1 }],
+        totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+      });
+      expect(warn).toHaveBeenCalledWith('Link command failed', {
+        command: 'spend-request create',
+        exitCode: 1,
+        message: 'Upstream approval service unavailable',
+      });
+
+      writeControl({
+        spendRequest: { id: 'sr_lpt_bare', status: 'approved', linkPayToken: token, bareStreamedOutput: true },
+      });
+      expect(await provider.issueCredential('sr_lpt_bare', 'steering_token')).toEqual({
+        ok: false,
+        reason: 'error',
+        message: 'Link returned an unexpected answer.',
+      });
+      expect(warn).toHaveBeenCalledWith('Link answered in an unexpected shape', {
+        command: 'spend-request retrieve',
+        shape: 'object',
+      });
+
+      writeControl({
+        spendRequest: { retrieveError: `Failed to retrieve spend request (500): {"link_pay_token":"${token}"}` },
+      });
+      expect(await provider.issueCredential('sr_lpt_err', 'steering_token')).toMatchObject({
+        ok: false,
+        reason: 'error',
+      });
+      expect(warn).toHaveBeenCalledWith('Link command failed', { command: 'spend-request retrieve', exitCode: 1 });
+
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(token);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('reads a request-approval answer with only the id and approval URL as awaiting approval', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    writeControl({
+      spendRequest: {
+        id: 'sr_minimal',
+        requestApprovalStatus: null,
+        approvalUrl: 'https://app.link.com/approve/sr_minimal',
+        expiresAt: '2026-12-11T20:00:00Z',
+      },
+    });
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    const created = await provider.createAuthorization({
+      intentId: 'intent-minimal',
+      idempotencyKey: 'idem-minimal',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(created).toEqual({
+      ok: true,
+      externalRequestId: 'sr_minimal',
+      status: 'pending',
+      approvalUrl: 'https://app.link.com/approve/sr_minimal',
+      expiresAt: '2026-12-11T20:00:00.000Z',
+    });
+  });
+
+  it('maps the spend-request statuses link-cli reports', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    const cases = [
+      ['created', 'pending'],
+      ['pending_approval', 'pending'],
+      ['approved', 'approved'],
+      ['submitted', 'approved'],
+      ['succeeded', 'approved'],
+      ['denied', 'declined'],
+      ['failed', 'declined'],
+      ['expired', 'expired'],
+      ['canceled', 'cancelled'],
+    ] as const;
+    for (const [linkStatus, status] of cases) {
+      writeControl({ spendRequest: { id: `sr_${linkStatus}`, status: linkStatus } });
+      expect(await provider.pollAuthorization(`sr_${linkStatus}`)).toMatchObject({ ok: true, status });
+    }
   });
 
   it('polls authorization, finds orphan by metadata, and issues card (cleaning tmp) and LPT credentials', async () => {
