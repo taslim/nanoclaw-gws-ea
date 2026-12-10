@@ -69,7 +69,7 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'host-only payment provider availability result read by payment-orchestrator; no agent reads it directly',
   },
-  'gws-ea-connections/link-payment-provider.ts runLinkJsonAction: ok, reason': {
+  'gws-ea-connections/link-payment-provider.ts runStreamedLinkAction: ok, reason': {
     kind: 'host-only',
     reason: 'internal host-only Link CLI error result mapped by LinkPaymentProvider; never returned raw to an agent',
   },
