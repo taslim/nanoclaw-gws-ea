@@ -13,6 +13,7 @@ import {
   formatMoney,
   hasPurchaseDueNow,
   hasPurchaseTotal,
+  recurringCadence,
   type PurchaseBounds,
   type PurchaseFacts,
 } from './fingerprint.js';
@@ -102,11 +103,14 @@ function earlierLines(earlier: EarlierPurchases, clock: PrincipalClock): string[
     `Possible duplicate: ${count} no recorded outcome. Approving permits exactly one new attempt and may buy the same thing twice.`,
   ];
 }
-/** Who the card shows for the assistant's web address: the principal knows it as their assistant's. */
-export interface CardIdentity {
+/** What the card knows beyond its facts. */
+export interface CardContext {
+  /** The assistant's web address, which the principal knows as their assistant's. */
   readonly alias?: string | null;
+  /** Whether a picture of the checkout goes out with the card. */
+  readonly pictured?: boolean;
 }
-function isAssistantAddress(address: string, identity: CardIdentity): boolean {
+function isAssistantAddress(address: string, identity: CardContext): boolean {
   return (
     Boolean(identity.alias) && identityMatchKey(`email:${address}`) === identityMatchKey(`email:${identity.alias}`)
   );
@@ -151,7 +155,7 @@ function renderGenericCard(
   earlier: EarlierPurchases,
   clock: PrincipalClock,
   change: string | undefined,
-  identity: CardIdentity,
+  card: CardContext,
 ): string {
   const generic = facts.generic;
   if (!generic) throw new Error('A generic card needs the generic facts');
@@ -160,8 +164,9 @@ function renderGenericCard(
   const money = hasCurrency ? (amount: number): string => formatMoney(amount, facts.currency) : undefined;
   const hasTotal = hasPurchaseTotal(facts);
   const hasDueNow = hasPurchaseDueNow(facts);
-  const assistant = (address: string): boolean => isAssistantAddress(address, identity);
+  const assistant = (address: string): boolean => isAssistantAddress(address, card);
   const booking = generic.booking;
+  const entry = generic.paymentEntry;
   const accountText = generic.guest
     ? 'guest checkout'
     : assistant(facts.account)
@@ -172,13 +177,15 @@ function renderGenericCard(
   const lines = [
     review
       ? "I'd like to place this purchase, but I couldn't read every detail automatically. Check the attached screenshot before approving."
-      : "I'd like to place this purchase using the facts I read from the checkout.",
+      : entry
+        ? `I'd like to place this purchase. These are the details as I read them from the checkout; the card I pay with can't be charged more than the total.${card.pictured ? ' Check the attached picture before approving.' : ''}`
+        : "I'd like to place this purchase using the facts I read from the checkout.",
     ...(change ? [change] : []),
     ...earlierLines(earlier, clock),
     `Site: ${facts.site}`,
     ...(generic.platform ? [`Checkout on: ${generic.platform} (for ${facts.site})`] : []),
     ...(review ? [`Button I'll press: ${quoted(facts.control.label, SELLER_TEXT_LIMIT)}`] : []),
-    `Account: ${accountText}`,
+    ...(entry ? [] : [`Account: ${accountText}`]),
     ...(generic.contactEmail
       ? [
           `Contact email: ${assistant(generic.contactEmail) ? "your assistant's email" : quoted(generic.contactEmail, SELLER_TEXT_LIMIT)}`,
@@ -206,7 +213,9 @@ function renderGenericCard(
     ...termLines(facts, bookedReservation(facts)?.partySize ?? booking?.partySize, money, clock),
     ...(review ? [`Could not verify automatically: ${review.missing.join(', ')}.`] : []),
   ];
-  if (!review && !facts.commitments.length)
+  if (entry?.recurring && money)
+    lines.push(`Repeats: ${recurringCadence(entry.recurring)}, at most ${money(facts.totalMinor)} each time.`);
+  else if (!review && !entry && !facts.commitments.length)
     lines.push('Due later: none shown. The checkout states no hold, deposit, fee, trial or subscription.');
   return lines.join('\n');
 }
@@ -217,16 +226,16 @@ export function renderPurchaseCard(
   earlier: EarlierPurchases,
   clock: PrincipalClock,
   change?: string,
-  identity: CardIdentity = {},
+  card: CardContext = {},
 ): string {
-  if (facts.generic) return renderGenericCard(facts, earlier, clock, change, identity);
+  if (facts.generic) return renderGenericCard(facts, earlier, clock, change, card);
   const money = (amount: number): string => formatMoney(amount, facts.currency);
   const lines = [
     "I'd like to place this purchase using the facts I read from the merchant's review page.",
     ...(change ? [change] : []),
     ...earlierLines(earlier, clock),
     `Site: ${quoted(facts.origin, SELLER_TEXT_LIMIT)}`,
-    `Account: ${isAssistantAddress(facts.account, identity) ? "your assistant's account" : quoted(facts.account, SELLER_TEXT_LIMIT)}`,
+    `Account: ${isAssistantAddress(facts.account, card) ? "your assistant's account" : quoted(facts.account, SELLER_TEXT_LIMIT)}`,
     `Button I'll press: ${quoted(facts.control.label, SELLER_TEXT_LIMIT)}`,
     ...facts.items.map((item) => `Item: ${quoted(item.title, SELLER_TEXT_LIMIT)}; quantity ${item.quantity}`),
     `Total: ${money(facts.totalMinor)} (${facts.currency})`,

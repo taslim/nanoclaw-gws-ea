@@ -168,6 +168,48 @@ describeNative('host-sealed payment-submit native Playwright primitives', () => 
     }
   }, 30_000);
 
+  it('fills a processor form’s split cardholder name and leaves the merchant’s own name fields to the agent', async () => {
+    fixture.serve(
+      'https://accept.authorize.net/payment/split-name.html',
+      `<!doctype html><html><body>
+        <label for="cn">Card Number</label><input id="cn" autocomplete="cc-number" />
+        <label for="ex">Expiration (MM/YY)</label><input id="ex" />
+        <label for="sc">Security Code</label><input id="sc" autocomplete="cc-csc" />
+        <label for="fn">First Name</label><input id="fn" />
+        <label for="ln">Last Name</label><input id="ln" />
+      </body></html>`,
+    );
+    fixture.serve(
+      'https://shop.example/pay/split-name',
+      `<!doctype html><html><body>
+        <label for="attendee-first">First name</label><input id="attendee-first" value="Juno" />
+        <label for="attendee-last">Last name</label><input id="attendee-last" value="Hale" />
+        <iframe src="https://accept.authorize.net/payment/split-name.html"></iframe>
+        <button id="pay" type="button">Place order</button>
+      </body></html>`,
+    );
+
+    const page = await fixture.newPage();
+    try {
+      await page.goto('https://shop.example/pay/split-name', { waitUntil: 'networkidle' });
+      const surface = await inspectPaymentSurface(page, (await page.$('#pay'))!, {
+        checkoutSite: 'shop.example',
+        allowSteeringToken: false,
+      });
+      expect(surface?.kind).toBe('card_form');
+      if (!surface || surface.kind !== 'card_form') return;
+
+      expect(await fillNativePaymentGroup(page, surface, TEST_CARD)).toBe('filled');
+      const authFrame = page.frames().find((f) => f.url().includes('authorize.net'))!;
+      expect(await authFrame.locator('#fn').inputValue()).toBe('Morgan');
+      expect(await authFrame.locator('#ln').inputValue()).toBe('Ellery');
+      expect(await page.locator('#attendee-first').inputValue()).toBe('Juno');
+      expect(await page.locator('#attendee-last').inputValue()).toBe('Hale');
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
   it('uses CDP Input.insertText fallback in verified Adyen iframe and aborts fail-closed on focus hijack', async () => {
     fixture.serve(
       'https://checkoutshopper-live.adyen.com/checkoutshopper/securedfields/field.html',

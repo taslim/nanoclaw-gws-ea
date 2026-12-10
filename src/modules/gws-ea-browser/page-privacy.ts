@@ -3,6 +3,8 @@ import { ControlFactsUnavailableError, readPageSecretValues } from './control-fa
 
 interface PagePrivacyState {
   secrets: Set<string>;
+  /** The card numbers and tokens a payment put on the page, for the page's lifetime as their redaction is. */
+  paymentSecrets: Set<string>;
   activeSecrets: Set<string>;
   unboundSecretDocuments: Set<string>;
   secretDocumentLoaders: Set<string>;
@@ -32,6 +34,7 @@ function stateFor(page: Page): PagePrivacyState {
   if (!state) {
     state = {
       secrets: new Set(),
+      paymentSecrets: new Set(),
       activeSecrets: new Set(),
       unboundSecretDocuments: new Set(),
       secretDocumentLoaders: new Set(),
@@ -108,6 +111,7 @@ export async function registerPagePaymentSecrets(
   const newlyUnbound: string[] = [];
   for (const value of values) {
     registerPageRedaction(page, value);
+    state.paymentSecrets.add(value);
     if (!state.activeSecrets.has(value)) {
       state.activeSecrets.add(value);
       newlyActive.push(value);
@@ -277,6 +281,18 @@ function redactText(text: string, secrets: readonly string[], panPatterns: reado
   for (const value of secrets) result = result.split(value).join('[redacted]');
   for (const pattern of panPatterns) result = result.replace(pattern, '[redacted]');
   return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
+}
+
+/**
+ * Whether `text` holds a card number, in any spacing, or a token a payment put on the page. Other redacted values,
+ * such as a filled account name, can match ordinary words and do not count.
+ */
+export function pageTextHoldsPaymentSecret(page: Page, text: string): boolean {
+  const secrets = [...stateFor(page).paymentSecrets];
+  return (
+    secrets.some((value) => text.includes(value)) ||
+    compilePanRedactionPatterns(secrets).some((pattern) => pattern.test(text))
+  );
 }
 
 export function redactPageText(page: Page, text: string): string {

@@ -728,6 +728,26 @@ describe('the engine’s decision for a form', () => {
     });
   });
 
+  it('stops a payment-app purchase on an agreement the principal has not granted, where a host card would carry it', () => {
+    const fee = 'I have read and accepted the $50 cancellation fee';
+    const choices = [box(fee, { required: true })];
+    expect(decideConsent(choices, { granted: new Set(), purchase: true, site: SITE })).toMatchObject({
+      status: 'ready',
+      agreements: [fee],
+    });
+    expect(
+      decideConsent(choices, { granted: new Set(), purchase: true, agreementsStop: true, site: SITE }),
+    ).toMatchObject({ status: 'consent_required', items: [{ id: 0, wording: fee, kind: 'agreement' }] });
+    expect(
+      decideConsent(choices, {
+        granted: new Set([normalizeConsentWording(fee)]),
+        purchase: true,
+        agreementsStop: true,
+        site: SITE,
+      }),
+    ).toMatchObject({ status: 'ready', set: [{ id: 0, checked: true }], agreements: [fee] });
+  });
+
   it('propagates inTransaction into decideConsent, preserves read-and-accepted fee clauses, and isolates legend links from clean radio declines', () => {
     // Price-filter-shaped paid extras on a checkout or purchase form are still unticked and disclosed.
     const checkoutExtra = box('Express courier from $20', { id: 0, checked: true });

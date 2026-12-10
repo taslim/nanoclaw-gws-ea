@@ -54,6 +54,7 @@ import {
   validatePurchaseRequest,
 } from './purchase.js';
 import { cancelBrowserJob, readBrowserJob } from './cancel.js';
+import { parseDeclaredCharge } from './connector-checkout.js';
 import { ERRAND_ORIGIN_LINE } from './cards.js';
 import { notes } from './principal-fixture.js';
 import { recordPurchaseOutcome } from './purchase-outcome.js';
@@ -208,6 +209,43 @@ it('accepts delivery bounds with UTC offsets, keeping window dates as written an
       delivery_window: { start: '2026-10-14T00:00:00Z', end: '2026-10-12T00:00:00Z' },
     }),
   ).toThrow('ordered');
+});
+
+it('reads a paid checkout’s declared charge in minor units of its currency, and takes one only on a commit', () => {
+  const target = { ref: 'e1', generation: 1 };
+  const charge = { total: '27.72', currency: 'usd', items: ['  1 x   General Admission '] };
+  expect(parseDeclaredCharge(charge)).toEqual({ totalMinor: 2772, currency: 'USD', items: ['1 x General Admission'] });
+  expect(parseDeclaredCharge({ total: 1500, currency: 'JPY', items: ['Plan'] })).toEqual({
+    totalMinor: 1500,
+    currency: 'JPY',
+    items: ['Plan'],
+  });
+  expect(parseDeclaredCharge({ ...charge, recurring: { interval: 'week', interval_count: 2 } })).toMatchObject({
+    recurring: { interval: 'week', intervalCount: 2 },
+  });
+  expect(parseDeclaredCharge({ ...charge, recurring: { interval: 'month' } })).toMatchObject({
+    recurring: { interval: 'month', intervalCount: 1 },
+  });
+  expect(validatePurchaseRequest({ target, charge })).toMatchObject({ charge });
+  for (const bad of [
+    { ...charge, total: '0' },
+    { ...charge, total: '27.725' },
+    { ...charge, total: '$27.72' },
+    { ...charge, currency: 'XYZ' },
+    { ...charge, items: [] },
+    { ...charge, items: [' '] },
+    { ...charge, items: ['x'.repeat(121)] },
+    { ...charge, note: 'extra' },
+    { total: '27.72', currency: 'USD' },
+  ])
+    expect(() => validatePurchaseRequest({ target, charge: bad })).toThrow('charge needs total');
+  for (const recurring of [
+    { interval: 'fortnight' },
+    { interval: 'month', interval_count: 1.5 },
+    { interval: 'day', every: 2 },
+  ])
+    expect(() => validatePurchaseRequest({ target, charge: { ...charge, recurring } })).toThrow('charge.recurring');
+  expect(() => validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'att-1', target, charge })).toThrow();
 });
 
 it('reads a date-only needed-by as the end of that day on the principal’s clock', () => {

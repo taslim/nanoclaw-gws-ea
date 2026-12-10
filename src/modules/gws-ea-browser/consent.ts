@@ -46,6 +46,7 @@ import {
   PROTOCOL_READ_TIMEOUT_MS,
   type IsolatedReader,
 } from './page-targets.js';
+import { pageTextHoldsPaymentSecret } from './page-privacy.js';
 
 // ---------------------------------------------------------------- what a choice's wording means
 
@@ -566,7 +567,8 @@ export interface ConsentItem {
   readonly wording: string;
   readonly kind: ConsentLabelKind;
 }
-export type ConsentUnsettledCause = 'target_disabled' | 'actionability_timeout';
+/** `unreadable_control`: wording holding a card number or token the host put on the page, never recorded or carried. */
+export type ConsentUnsettledCause = 'target_disabled' | 'actionability_timeout' | 'unreadable_control';
 export type ConsentDecision =
   | {
       readonly status: 'ready';
@@ -588,6 +590,11 @@ export interface ConsentContext {
    */
   readonly site: string;
   readonly purchase: boolean;
+  /**
+   * Inside a purchase whose approval is not the host's own card: wording the principal has not agreed to stops for
+   * a consent request rather than joining a card.
+   */
+  readonly agreementsStop?: boolean;
   /** True when the control's form/region is a transaction surface (always true when `purchase` is true). */
   readonly inTransaction?: boolean;
   /** Choices the host already set that did not hold. */
@@ -645,9 +652,9 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
   const addOns: string[] = [];
   let unsettled: ConsentUnsettledCause | undefined;
   const held = (id: number, disabled: boolean): boolean => disabled || context.kept?.has(id) === true;
-  /** Wording that needs the principal: a stop, or inside a purchase a line on the card. */
+  /** Wording that needs the principal: a stop, or inside a purchase a line on the card unless agreements stop. */
   const ask = (item: ConsentItem): void => {
-    if (context.purchase) agreements.push(item.wording);
+    if (context.purchase && !context.agreementsStop) agreements.push(item.wording);
     else items.push(item);
   };
   const agreed = (wording: string): void => {
@@ -886,8 +893,9 @@ export function decideConsent(choices: readonly ConsentChoice[], context: Consen
     if (items.length) return { status: 'consent_required', items };
     if (unsettled) return { status: 'unsettled', cause: unsettled };
     if (addOns.length) return { status: 'add_on', addOns };
-  } else if (unsettled) {
-    return { status: 'unsettled', cause: unsettled };
+  } else {
+    if (items.length) return { status: 'consent_required', items };
+    if (unsettled) return { status: 'unsettled', cause: unsettled };
   }
   return { status: 'ready', set, agreements, addOns };
 }
@@ -1461,8 +1469,9 @@ async function setChoice(round: ConsentRound, setting: ConsentSetting): Promise<
 
 // ---------------------------------------------------------------- the pass
 
-/** An agreement a submission carries: its frame origin and exact wording, keyed with the site. */
+/** An agreement a submission carries: the site and frame origin it stands on, and its exact wording. */
 export interface ConsentAgreement {
+  readonly site: string;
   readonly origin: string;
   readonly wording: string;
 }
@@ -1507,6 +1516,8 @@ export interface ConsentScope {
 export interface ConsentPassOptions {
   /** Inside a purchase: agreements join the card instead of stopping, and kept extras join its facts. */
   readonly purchase?: boolean;
+  /** Inside a purchase a payment connector approves: agreements stop instead, since no host card carries them. */
+  readonly agreementsStop?: boolean;
   /** The operation's job and database; omitted only when there is no job to record a stop for. */
   readonly scope?: ConsentScope;
   readonly assertActive?: () => Promise<void>;
@@ -1587,6 +1598,7 @@ export async function runConsentPass(
     decideConsent(round.read.choices, {
       granted: await liveConsentGrants(scope?.db ?? getDb(), site, round.read.origin),
       purchase,
+      ...(purchase && options.agreementsStop ? { agreementsStop: true } : {}),
       inTransaction: purchase || round.read.inTransaction,
       site,
       ...(kept ? { kept } : {}),
@@ -1596,11 +1608,21 @@ export async function runConsentPass(
     decision: ConsentDecision,
     hostChanged: boolean,
   ): Promise<ConsentPassResult> => {
+    const wordings =
+      decision.status === 'consent_required'
+        ? decision.items.map((item) => item.wording)
+        : decision.status === 'ready'
+          ? [...decision.agreements, ...decision.addOns]
+          : decision.status === 'add_on'
+            ? decision.addOns
+            : [];
+    if (wordings.some((wording) => pageTextHoldsPaymentSecret(page, wording)))
+      return { status: 'unsettled', cause: 'unreadable_control' };
     switch (decision.status) {
       case 'ready':
         return {
           status: 'ready',
-          agreements: decision.agreements.map((wording) => ({ origin: round.read.origin, wording })),
+          agreements: decision.agreements.map((wording) => ({ site, origin: round.read.origin, wording })),
           addOns: decision.addOns,
           changed: hostChanged,
         };
@@ -1772,13 +1794,9 @@ export async function liveConsentGrants(db: DbDriver, site: string, origin: stri
   return new Set(rows.map((row) => row.wording));
 }
 
-export async function agreementsGranted(
-  db: DbDriver,
-  site: string,
-  agreements: readonly ConsentAgreement[],
-): Promise<boolean> {
+export async function agreementsGranted(db: DbDriver, agreements: readonly ConsentAgreement[]): Promise<boolean> {
   for (const agreement of agreements)
-    if (!(await liveConsentGrants(db, site, agreement.origin)).has(agreement.wording)) return false;
+    if (!(await liveConsentGrants(db, agreement.site, agreement.origin)).has(agreement.wording)) return false;
   return true;
 }
 

@@ -21,6 +21,10 @@ const purchaseMessages = {
   unreadable: 'The checkout is no longer readable.',
   authority: 'authority_id required',
   consentFacts: 'A purchase consent pass answers only with its facts',
+  charge:
+    'charge needs total (the amount the checkout charges, like "27.72"), currency (an ISO code, like "USD") and items (one short line each).',
+  chargeRecurring:
+    'charge.recurring needs interval (day, week, month or year) and, when it is more than one, a whole interval_count.',
 } as const;
 
 export function purchaseMessage(kind: keyof typeof purchaseMessages): string {

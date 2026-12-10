@@ -13,8 +13,7 @@ import { merchantSignatures } from './merchant-signatures.js';
 
 export type MerchantPurchaseRead =
   | (Extract<MerchantCheckoutRead, { status: 'ready' }> & { signature: MerchantSignature })
-  | (Extract<MerchantCheckoutRead, { status: 'payment_entry_ready' }> & { signature: MerchantSignature })
-  | Exclude<MerchantCheckoutRead, { status: 'ready' | 'payment_entry_ready' }>;
+  | Exclude<MerchantCheckoutRead, { status: 'ready' }>;
 
 /** A reviewed signature takes precedence on its site; the generic one covers any other web page. */
 export function merchantSignatureFor(page: Page): MerchantSignature | undefined {
@@ -40,7 +39,7 @@ export async function readMerchantPurchase(
   const signature = merchantSignatureFor(page);
   if (!signature) return { status: 'checkout_lapsed' };
   const read = await signature.readPurchase(page, target, expected);
-  return read.status === 'ready' || read.status === 'payment_entry_ready' ? { ...read, signature } : read;
+  return read.status === 'ready' ? { ...read, signature } : read;
 }
 export async function readMerchantPurchaseEvidence(
   page: Page,

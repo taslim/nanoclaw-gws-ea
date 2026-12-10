@@ -112,6 +112,7 @@ for cfg in \
   test_no_atomic.cfg \
   test_no_revoking.cfg \
   test_no_orphan.cfg \
+  test_no_press_recheck.cfg \
   BrowserPaymentLifecycle_reach_card.cfg \
   BrowserPaymentLifecycle_reach_lpt.cfg \
   BrowserPaymentLifecycle_reach_host_card.cfg \

@@ -680,7 +680,13 @@ describe('payment-orchestrator', () => {
     const facts: PurchaseFacts = {
       ...sampleFacts(),
       addOns: ['Priority shipping insurance ($4.99)'],
-      agreements: [{ origin: 'https://shop.example', wording: 'I accept the non-refundable booking policy.' }],
+      agreements: [
+        {
+          site: 'shop.example',
+          origin: 'https://shop.example',
+          wording: 'I accept the non-refundable booking policy.',
+        },
+      ],
       commitments: [
         {
           kind: 'conditional_fee',

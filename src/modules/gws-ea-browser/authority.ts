@@ -25,7 +25,6 @@ import {
   guaranteeCoversReservation,
   isFreeReservation,
   materialPurchaseChange,
-  type MaterialPurchaseChangeOptions,
   type PurchaseBounds,
   type PurchaseFacts,
 } from './fingerprint.js';
@@ -439,7 +438,6 @@ export class PurchaseAuthorityStore {
     authorityId: string,
     current: PurchaseFacts,
     claim?: (db: DbDriver, authority: SpendingAuthority, immediatelyRereadFacts: PurchaseFacts) => Promise<void>,
-    options?: MaterialPurchaseChangeOptions,
   ): Promise<SpendingAuthority> {
     await context.assertActive();
     if (!(await browserAvailability()).available) throw new PurchaseAuthorityError('authority_unavailable');
@@ -454,7 +452,7 @@ export class PurchaseAuthorityStore {
       );
       if (!job || job.cancelled || job.cancel_requested) throw new PurchaseAuthorityError('cancelled');
       if (authority.expires_at <= at) throw new PurchaseAuthorityError('expired');
-      await this.checkCurrentFacts(authority, current, context.job.id, options);
+      await this.checkCurrentFacts(authority, current, context.job.id);
       // Another purchase on the merchant waits for its earlier ones' outcomes, unless the card's one-attempt
       // exception names them.
       if (await this.waitsOnEarlier(current.site, JSON.parse(authority.exception_ids_json) as string[]))
@@ -515,23 +513,17 @@ export class PurchaseAuthorityStore {
    * The facts a press carries against its authority: nothing material changed, the facts complete, every
    * agreement still granted, and a standing guarantee still covering them.
    */
-  private async checkCurrentFacts(
-    authority: SpendingAuthority,
-    current: PurchaseFacts,
-    jobId: string,
-    options?: MaterialPurchaseChangeOptions,
-  ): Promise<void> {
+  private async checkCurrentFacts(authority: SpendingAuthority, current: PurchaseFacts, jobId: string): Promise<void> {
     const change = materialPurchaseChange(
       JSON.parse(authority.facts_json) as PurchaseFacts,
       current,
       JSON.parse(authority.bounds_json) as PurchaseBounds,
-      options,
     );
     if (change) throw new PurchaseAuthorityError('changed', change);
     if (!authorizablePurchaseFacts(current, authority.kind))
       throw new PurchaseAuthorityError('changed', 'The financial terms are unavailable.');
     // Every agreement the press carries stands approved, none withdrawn since the card.
-    if (current.agreements?.length && !(await agreementsGranted(this.db, current.site, current.agreements)))
+    if (current.agreements?.length && !(await agreementsGranted(this.db, current.agreements)))
       throw new PurchaseAuthorityError('changed', 'An agreement on this checkout is no longer approved.');
     if (authority.guarantee_id) {
       const grant = await this.db.get<{ currency: string; max_total_minor: number; revoked_at: string | null }>(

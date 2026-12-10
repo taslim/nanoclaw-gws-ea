@@ -38,6 +38,8 @@ export type PaymentFieldRole =
   | 'exp_month'
   | 'exp_year'
   | 'cardholder_name'
+  | 'cardholder_first_name'
+  | 'cardholder_last_name'
   | 'postal_code'
   | 'billing_line1'
   | 'billing_city'
@@ -260,7 +262,7 @@ const INSPECT_CARD_FIELDS_SCRIPT = `(() => {
     const rawAc = (el.getAttribute('autocomplete') || '').trim().toLowerCase();
     const acTokens = rawAc.split(/\\s+/).filter(Boolean);
     const ac = acTokens.find((t) =>
-      ['cc-number','cc-csc','cc-exp','cc-exp-month','cc-exp-year','cc-name','postal-code','street-address','address-line1','address-level2','address-level1','country','country-name'].includes(t)
+      ['cc-number','cc-csc','cc-exp','cc-exp-month','cc-exp-year','cc-name','cc-given-name','cc-family-name','given-name','family-name','postal-code','street-address','address-line1','address-level2','address-level1','country','country-name'].includes(t)
     ) || '';
     const text = labelFor(el);
     let role = null;
@@ -270,6 +272,8 @@ const INSPECT_CARD_FIELDS_SCRIPT = `(() => {
     else if (ac === 'cc-exp-month') role = 'exp_month';
     else if (ac === 'cc-exp-year') role = 'exp_year';
     else if (ac === 'cc-name') role = 'cardholder_name';
+    else if (ac === 'cc-given-name' || ac === 'given-name') role = 'cardholder_first_name';
+    else if (ac === 'cc-family-name' || ac === 'family-name') role = 'cardholder_last_name';
     else if (ac === 'postal-code') role = 'postal_code';
     else if (ac === 'address-line1' || ac === 'street-address') role = 'billing_line1';
     else if (ac === 'address-level2') role = 'billing_city';
@@ -282,6 +286,8 @@ const INSPECT_CARD_FIELDS_SCRIPT = `(() => {
     else if (/\\b(?:exp\\w*\\s*month|expmonth|exp_month)\\b/.test(text)) role = 'exp_month';
     else if (/\\b(?:exp\\w*\\s*year|expyear|exp_year)\\b/.test(text)) role = 'exp_year';
     else if (/\\b(?:expir\\w*|exp[-_ ]?date|mm\\s*\\/\\s*yy(?:yy)?|valid\\s*thru)\\b/.test(text)) role = 'exp_combined';
+    else if (/\\b(?:first\\s*name|given\\s*name|fname|first_name)\\b/.test(text)) role = 'cardholder_first_name';
+    else if (/\\b(?:last\\s*name|family\\s*name|surname|lname|last_name)\\b/.test(text)) role = 'cardholder_last_name';
     else if (/\\b(?:name\\s+on\\s+card|cardholder|card\\s+holder)\\b/.test(text)) role = 'cardholder_name';
     else if (/\\b(?:zip|postal\\s*code|postcode)\\b/.test(text)) role = 'postal_code';
     if (!role) return null;
@@ -483,6 +489,14 @@ export async function inspectPaymentSurface(
       const list = foundByRole.get(role) ?? [];
       if (list.length === 1) boundFields.push(list[0]);
     }
+    // Name parts are the card's only inside a processor's hosted card form, where the agent cannot type; on the
+    // merchant's own page a first or last name field is the agent's to fill.
+    if (cardNumber.verifiedPaymentFrame) {
+      for (const role of ['cardholder_first_name', 'cardholder_last_name'] as const) {
+        const list = (foundByRole.get(role) ?? []).filter((field) => field.frameId === cardNumber.frameId);
+        if (list.length === 1) boundFields.push(list[0]);
+      }
+    }
 
     return {
       kind: 'card_form',
@@ -506,6 +520,17 @@ function formatExpiryValue(field: BoundPaymentField, credential: IssuedCardCrede
   return `${mm}/${yy}`;
 }
 
+/** The cardholder's name split for a form that asks for it in two: the last word is the family name. */
+function nameParts(credential: IssuedCardCredential): { first: string; last?: string } | undefined {
+  const words = (credential.cardholderName ?? credential.billingAddress?.name ?? '')
+    .trim()
+    .split(/\s+/u)
+    .filter(Boolean);
+  if (!words.length) return undefined;
+  if (words.length === 1) return { first: words[0] };
+  return { first: words.slice(0, -1).join(' '), last: words[words.length - 1] };
+}
+
 function valueForField(field: BoundPaymentField, credential: IssuedCardCredential): string | undefined {
   switch (field.role) {
     case 'card_number':
@@ -518,6 +543,10 @@ function valueForField(field: BoundPaymentField, credential: IssuedCardCredentia
       return formatExpiryValue(field, credential);
     case 'cardholder_name':
       return credential.cardholderName ?? credential.billingAddress?.name;
+    case 'cardholder_first_name':
+      return nameParts(credential)?.first;
+    case 'cardholder_last_name':
+      return nameParts(credential)?.last;
     case 'postal_code':
       return credential.billingAddress?.postalCode;
     case 'billing_line1':

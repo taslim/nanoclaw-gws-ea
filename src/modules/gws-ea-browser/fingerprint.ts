@@ -49,10 +49,12 @@ export interface GenericReviewFacts {
   /** Distinct lowercased contact-email candidates in document order when multiple email addresses were present. */
   readonly contactEmails?: readonly string[];
 }
+/** How a payment connector pays a checkout with no saved payment method, and the cadence the agent declared. */
 export interface GenericPaymentEntryFacts {
   readonly kind: 'card_form' | 'steering_token';
   readonly providerId: string;
   readonly merchantAccountId?: string;
+  readonly recurring?: PaymentRecurringTerms;
 }
 
 export interface GenericCheckoutFacts {
@@ -65,7 +67,10 @@ export interface GenericCheckoutFacts {
   items: string[];
   /** The saved payment method or explicit payment arrangement, as the page shows it. Absent on screenshot-reviewed cards when unread. */
   payment?: string;
-  /** Present only when a host-sealed payment provider will supply credentials for an empty card/steering checkout. */
+  /**
+   * Present only when a payment connector pays: then the items, total and cadence are the browser agent's
+   * declaration, which the connector caps its credential at, and the host read only the site and its card form.
+   */
   paymentEntry?: GenericPaymentEntryFacts;
   /** A note that rides along with the order or booking. */
   note?: string;
@@ -112,10 +117,10 @@ export interface PurchaseFacts {
   /** Explicit merchant evidence that a reservation has no financial commitment. Absence proves nothing. */
   noCommitmentTerms?: string;
   /**
-   * Agreements beyond the site's own terms that the checkout's form carries, each by its frame origin and exact
-   * wording: approving the card agrees to each, standing on the site. Absent when there are none.
+   * Agreements beyond the site's own terms that the checkout's form carries, each by the site and frame origin the
+   * consent pass read it on and its exact wording: approving the card agrees to each there. Absent when there are none.
    */
-  agreements?: Array<{ origin: string; wording: string }>;
+  agreements?: Array<{ site: string; origin: string; wording: string }>;
   /** Paid extras the site keeps selected after the host unticked them: charges the card names. Absent when none. */
   addOns?: string[];
   /** The generic floor's own facts; present only on an unreviewed checkout. */
@@ -223,47 +228,11 @@ export function genericCheckoutBooks(facts: PurchaseFacts): boolean {
   return Boolean(facts.generic?.booking) || (Boolean(facts.generic) && BOOKING_CONTROL.test(facts.control.label));
 }
 
-export interface MaterialPurchaseChangeOptions {
-  /**
-   * Permits the expected Stripe LPT DOM swap (steering_token -> Link saved card + Link-populated email/account)
-   * while still requiring site, origin, currency, totals, items, commitments, agreements, and addOns to match.
-   */
-  readonly postSteeringExchange?: boolean;
-}
-
-/**
- * Parses a host-read recurring cadence string (e.g. `"monthly"`, `"every 2 weeks"`, `"quarterly"`, `"annually"`)
- * into an explicit interval + count suitable for recurring payment authorization. Returns undefined if ambiguous.
- */
-export function parseRecurringFrequency(frequency: string | undefined): PaymentRecurringTerms | undefined {
-  if (!frequency) return undefined;
-  const text = frequency.trim().toLowerCase();
-  if (!text) return undefined;
-  if (text === 'daily' || text === 'day' || text === 'every day' || text === 'per day') {
-    return { interval: 'day', intervalCount: 1 };
-  }
-  if (text === 'weekly' || text === 'week' || text === 'every week' || text === 'per week') {
-    return { interval: 'week', intervalCount: 1 };
-  }
-  if (text === 'monthly' || text === 'month' || text === 'every month' || text === 'per month') {
-    return { interval: 'month', intervalCount: 1 };
-  }
-  if (text === 'quarterly' || text === 'quarter' || text === 'every quarter' || text === 'per quarter') {
-    return { interval: 'month', intervalCount: 3 };
-  }
-  if (text === 'yearly' || text === 'annually' || text === 'year' || text === 'every year' || text === 'per year') {
-    return { interval: 'year', intervalCount: 1 };
-  }
-  const match = /^(?:every|each|per)\s+(\d{1,2})\s+(day|week|month|quarter|year)s?$/u.exec(text);
-  if (!match) return undefined;
-  const count = Number.parseInt(match[1], 10);
-  if (!Number.isSafeInteger(count) || count < 1) return undefined;
-  const unit = match[2];
-  if (unit === 'quarter') return { interval: 'month', intervalCount: count * 3 };
-  if (unit === 'day' || unit === 'week' || unit === 'month' || unit === 'year') {
-    return { interval: unit, intervalCount: count };
-  }
-  return undefined;
+/** A repeating charge's cadence as the principal reads it: "every month", "every 2 weeks". */
+export function recurringCadence(recurring: PaymentRecurringTerms): string {
+  return recurring.intervalCount === 1
+    ? `every ${recurring.interval}`
+    : `every ${recurring.intervalCount} ${recurring.interval}s`;
 }
 
 export interface ResolvedPaymentAuthorizationTerms {
@@ -273,48 +242,18 @@ export interface ResolvedPaymentAuthorizationTerms {
 }
 
 /**
- * Resolves exact payment-provider authorization terms from host-verified `PurchaseFacts`.
- * Supports one-time paid checkouts (`totalMinor > 0`) as well as cleanly parsed recurring subscriptions and priced
- * trials (`amountMinor > 0` + unambiguous `day|week|month|year` cadence). Returns undefined on true technical limits
- * such as `$0` unpriced holds, missing conversion price, or unsupported billing cadence.
+ * The terms a payment connector authorizes: the charge the browser agent declared, which the connector caps its
+ * credential at. Undefined for anything but a positive amount in a known currency.
  */
-export function resolvePaymentAuthorizationTerms(facts: PurchaseFacts): ResolvedPaymentAuthorizationTerms | undefined {
-  if (currencyExponent(facts.currency) === undefined) return undefined;
-  const recurringTerms = facts.commitments.filter((term) => term.kind === 'subscription' || term.kind === 'trial');
-  if (recurringTerms.length > 0) {
-    let term: FinancialCommitment | undefined;
-    if (recurringTerms.length === 1) {
-      term = recurringTerms[0];
-    } else if (recurringTerms.length === 2) {
-      const trial = recurringTerms.find((candidate) => candidate.kind === 'trial');
-      const subscription = recurringTerms.find((candidate) => candidate.kind === 'subscription');
-      if (trial && subscription) {
-        const trialFreq = parseRecurringFrequency(trial.frequency);
-        const subFreq = parseRecurringFrequency(subscription.frequency);
-        const sameAmount =
-          trial.amountMinor !== undefined &&
-          subscription.amountMinor !== undefined &&
-          trial.amountMinor === subscription.amountMinor;
-        const sameFreq =
-          trialFreq !== undefined &&
-          subFreq !== undefined &&
-          trialFreq.interval === subFreq.interval &&
-          trialFreq.intervalCount === subFreq.intervalCount;
-        if (sameAmount && sameFreq) term = subscription;
-      }
-    }
-    if (!term) return undefined;
-    if (term.amountMinor === undefined || !Number.isSafeInteger(term.amountMinor) || term.amountMinor <= 0) {
-      return undefined;
-    }
-    const recurring = parseRecurringFrequency(term.frequency);
-    if (!recurring) return undefined;
-    const amountMinor = Math.max(facts.totalMinor, term.amountMinor);
-    if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) return undefined;
-    return { amountMinor, currency: facts.currency, recurring };
-  }
+export function declaredPaymentTerms(facts: PurchaseFacts): ResolvedPaymentAuthorizationTerms | undefined {
+  const entry = facts.generic?.paymentEntry;
+  if (!entry || currencyExponent(facts.currency) === undefined) return undefined;
   if (!Number.isSafeInteger(facts.totalMinor) || facts.totalMinor <= 0) return undefined;
-  return { amountMinor: facts.totalMinor, currency: facts.currency };
+  return {
+    amountMinor: facts.totalMinor,
+    currency: facts.currency,
+    ...(entry.recurring ? { recurring: entry.recurring } : {}),
+  };
 }
 
 /**
@@ -325,7 +264,6 @@ function genericMaterialChange(
   approved: PurchaseFacts,
   current: PurchaseFacts,
   bounds: PurchaseBounds,
-  options?: MaterialPurchaseChangeOptions,
 ): string | undefined {
   if (approved.flowId !== current.flowId || !approved.generic || !current.generic) return CHECKOUT_PAGE_CHANGED;
   if (approved.currency !== current.currency) return 'The currency changed.';
@@ -333,25 +271,19 @@ function genericMaterialChange(
     return `The total rose to ${formatMoney(current.totalMinor, current.currency)}, from ${formatMoney(approved.totalMinor, approved.currency)}.`;
   if (hasPurchaseDueNow(approved) && hasPurchaseDueNow(current) && current.dueNowMinor > approved.dueNowMinor)
     return `The amount due now rose to ${formatMoney(current.dueNowMinor, current.currency)}, from ${formatMoney(approved.dueNowMinor, approved.currency)}.`;
-  const allowSteeringSwap =
-    options?.postSteeringExchange === true && approved.generic.paymentEntry?.kind === 'steering_token';
   for (const [changed, label] of [
     [approved.site !== current.site, 'site'],
     [approved.origin !== current.origin, 'checkout page'],
-    [
-      !allowSteeringSwap && (approved.account !== current.account || approved.generic.guest !== current.generic.guest),
-      'account',
-    ],
+    [approved.account !== current.account || approved.generic.guest !== current.generic.guest, 'account'],
     [!same(approved.generic.items, current.generic.items), 'items'],
     [
-      !allowSteeringSwap &&
-        (approved.generic.payment !== current.generic.payment ||
-          approved.cardEnding !== current.cardEnding ||
-          !same(approved.generic.paymentEntry, current.generic.paymentEntry)),
+      approved.generic.payment !== current.generic.payment ||
+        approved.cardEnding !== current.cardEnding ||
+        !same(approved.generic.paymentEntry, current.generic.paymentEntry),
       'payment method',
     ],
     [!same(approved.commitments, current.commitments), 'financial terms'],
-    [!allowSteeringSwap && approved.generic.contactEmail !== current.generic.contactEmail, 'contact email'],
+    [approved.generic.contactEmail !== current.generic.contactEmail, 'contact email'],
     [approved.generic.note !== current.generic.note, 'note'],
     [!same(approved.agreements, current.agreements), 'agreements'],
     [!same(approved.addOns, current.addOns), 'extra charges'],
@@ -374,10 +306,9 @@ export function materialPurchaseChange(
   approved: PurchaseFacts,
   current: PurchaseFacts,
   bounds: PurchaseBounds,
-  options?: MaterialPurchaseChangeOptions,
 ): string | undefined {
   if (approved.flowId === GENERIC_FLOW_ID || current.flowId === GENERIC_FLOW_ID)
-    return genericMaterialChange(approved, current, bounds, options);
+    return genericMaterialChange(approved, current, bounds);
   if (approved.currency !== current.currency) return 'The currency changed.';
   if (current.totalMinor > approved.totalMinor)
     return `The total rose to ${formatMoney(current.totalMinor, current.currency)}, from ${formatMoney(approved.totalMinor, approved.currency)}.`;

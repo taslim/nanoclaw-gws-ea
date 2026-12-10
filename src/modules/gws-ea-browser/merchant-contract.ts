@@ -2,7 +2,6 @@ import type { ElementHandle, Page } from 'playwright-core';
 import type { ReviewedMerchantFlow } from './control-policy.js';
 import type { CheckoutBox } from './control-facts.js';
 import type { FinancialCommitment, FreeCommitFacts, PurchaseFacts, ReservationFacts } from './fingerprint.js';
-import type { BoundPaymentSurface } from './payment-submit.js';
 
 /**
  * Where a checkout's total and its commit control sit on the page, on the main frame's viewport as read: the
@@ -26,13 +25,6 @@ export interface CardNeeded {
  */
 export type MerchantCheckoutRead =
   | { status: 'ready'; facts: PurchaseFacts; element: ElementHandle; regions?: CheckoutRegions }
-  | {
-      status: 'payment_entry_ready';
-      facts: PurchaseFacts;
-      element: ElementHandle;
-      regions?: CheckoutRegions;
-      surface: BoundPaymentSurface;
-    }
   | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: readonly string[] }

@@ -3,6 +3,8 @@
  * whole page. The host takes none on a page that may show a secret, and a picture it cannot take only leaves the
  * card saying so: it never holds the card back. Its bytes live in memory for the card's one posting.
  */
+import type { ElementHandle } from 'playwright-core';
+
 import { log } from '../../log.js';
 import type { RequestPicture } from '../approvals/index.js';
 import type { CheckoutBox } from './control-facts.js';
@@ -13,6 +15,10 @@ import { pageMayShowSecret } from './page-privacy.js';
 import type { BrowserExecutionContext } from './actions.js';
 
 const PICTURE_TIMEOUT_MS = 10_000;
+// Never Playwright's zero, which waits without end.
+const pictureTimeout = (context: BrowserExecutionContext): number =>
+  Math.max(1, Math.min(PICTURE_TIMEOUT_MS, context.remaining()));
+const checkoutPng = (data: Buffer): RequestPicture => ({ filename: 'checkout.png', mimeType: 'image/png', data });
 const MAX_FULL_PAGE_PICTURE_BYTES = 4 * 1024 * 1024;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -44,8 +50,7 @@ export async function checkoutPicture(
   context: BrowserExecutionContext,
   facts: PurchaseFacts,
 ): Promise<RequestPicture | null> {
-  // Never Playwright's zero, which waits without end.
-  const timeout = (): number => Math.max(1, Math.min(PICTURE_TIMEOUT_MS, context.remaining()));
+  const timeout = (): number => pictureTimeout(context);
   let read: MerchantPurchaseRead | undefined;
   try {
     const page = await context.page();
@@ -84,8 +89,7 @@ export async function checkoutPicture(
         });
         const size = pngSize(data);
         // A clip past the viewport's edge comes back cut short, without all of what it shows.
-        if (size && size.width >= clip.width && size.height >= clip.height)
-          return { filename: 'checkout.png', mimeType: 'image/png', data };
+        if (size && size.width >= clip.width && size.height >= clip.height) return checkoutPng(data);
         if (!facts.generic) return null;
       } else if (!facts.generic) return null;
     }
@@ -104,7 +108,7 @@ export async function checkoutPicture(
         if ('element' in after && after.element !== read.element) await after.element.dispose().catch(() => undefined);
         if (after.status !== 'ready' || !reviewFactsMatch(facts, after.facts)) return null;
       }
-      return { filename: 'checkout.png', mimeType: 'image/png', data: full };
+      return checkoutPng(full);
     }
     // A screenshot-reviewed checkout relies on the full page to show unread terms; fail closed instead of cropping.
     if (review) return null;
@@ -114,12 +118,40 @@ export async function checkoutPicture(
       caret: 'initial',
       timeout: timeout(),
     });
-    return pngSize(viewportShot) ? { filename: 'checkout.png', mimeType: 'image/png', data: viewportShot } : null;
+    return pngSize(viewportShot) ? checkoutPng(viewportShot) : null;
     // eslint-disable-next-line no-catch-all/no-catch-all -- a picture that cannot be taken never holds back its card
   } catch (error) {
     log.warn('A purchase card goes out without its picture', { site: facts.site, err: error });
     return null;
   } finally {
     if (read && 'element' in read) await read.element.dispose().catch(() => undefined);
+  }
+}
+
+/**
+ * The picture a connector payment's card carries, so the principal can check the declared charge against the page:
+ * the viewport scrolled to its press once the consent pass settled, before any card detail is filled. It shows the
+ * total only when the total sits near the press; the page is never resized for it, since a checkout may re-render its
+ * card frames.
+ */
+export async function connectorCheckoutPicture(
+  context: BrowserExecutionContext,
+  press: ElementHandle,
+): Promise<RequestPicture | null> {
+  try {
+    const page = await context.page();
+    await press.scrollIntoViewIfNeeded({ timeout: pictureTimeout(context) });
+    if (await pageMayShowSecret(page)) return null;
+    const data = await page.screenshot({
+      type: 'png',
+      scale: 'css',
+      caret: 'initial',
+      timeout: pictureTimeout(context),
+    });
+    return pngSize(data) ? checkoutPng(data) : null;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- a picture that cannot be taken never holds back its card
+  } catch (error) {
+    log.warn('A connector payment card goes out without its picture', { err: error });
+    return null;
   }
 }

@@ -825,6 +825,55 @@ describe('a region watch', () => {
     ]);
   });
 
+  /** Puts the watch in a scheduled check on its site, as the scheduler does when the check starts. */
+  async function inCheck(watch: string, check: string): Promise<void> {
+    await getDb().run(
+      "INSERT INTO gws_ea_browser_watch_checks(id,site,trigger,scheduled_at,started_at) VALUES(?,'larder.example','timer',?,?)",
+      check,
+      '2026-11-10T03:00:00.000Z',
+      '2026-11-10T03:00:00.000Z',
+    );
+    await getDb().run(
+      "UPDATE gws_ea_browser_watches SET status='checking',pending_request_id=? WHERE id=? AND status='armed'",
+      check,
+      watch,
+    );
+  }
+  const watchCheck = (watch: string) =>
+    getDb().get('SELECT status,pending_request_id,next_check_at FROM gws_ea_browser_watches WHERE id = ?', watch);
+
+  it('gives back a watch whose check finished while the press held it, waiting for the next check that one planned', async () => {
+    const { job } = await errand('main-p', 'larder-checked');
+    await regionWatch(job, 'larder', 'larder.example');
+    await inCheck('larder', 'check-finished');
+    const press = await larderPress(job, 'held-through-check');
+    // The check finishes while the press holds the watch: its settling passes the watch by.
+    await getDb().run(
+      "UPDATE gws_ea_browser_watch_checks SET finished_at=?,outcome='region_read',next_check_at=? WHERE id='check-finished'",
+      '2026-11-10T03:01:00.000Z',
+      '2026-11-10T03:20:00.000Z',
+    );
+    await getDb().run(
+      "UPDATE gws_ea_browser_watches SET status='armed',pending_request_id=NULL WHERE id='larder' AND status='checking'",
+    );
+    await press.neverReached();
+    expect(await watchCheck('larder')).toEqual({
+      status: 'armed',
+      pending_request_id: null,
+      next_check_at: '2026-11-10T03:20:00.000Z',
+    });
+  });
+
+  it('gives back a watch to the check still running when the press never reached the page', async () => {
+    const { job } = await errand('main-p', 'larder-checking');
+    await regionWatch(job, 'larder', 'larder.example');
+    await inCheck('larder', 'check-running');
+    const before = await watchCheck('larder');
+    await (await larderPress(job, 'held-during-check')).neverReached();
+    expect(await watchCheck('larder')).toEqual(before);
+    expect(before).toMatchObject({ status: 'checking', pending_request_id: 'check-running' });
+  });
+
   it('allows a free press while an earlier paid attempt on the site is unresolved, naming that attempt', async () => {
     const { job } = await errand('main-p', 'larder-unresolved');
     const earlier = await unconfirmed(job, 'larder-paid', 'larder.example');
