@@ -217,15 +217,16 @@ describe('link-payment-provider', () => {
     expect(records[0].args).toContain('--recurring-interval-count=1');
     expect(records[0].args).toContain('--metadata=gws_ea_intent_id:intent-card-1');
     expect(records[0].args).toContain('--line-item=name:Mug Blue Large,quantity:1');
+    expect(records[0].args.slice(-2)).toEqual(['--format', 'json']);
     expect(records[0].proxy).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u);
-    expect(records[1].args).toEqual(['spend-request', 'request-approval', 'sr_card_1', '--format=json']);
+    expect(records[1].args).toEqual(['spend-request', 'request-approval', 'sr_card_1', '--format', 'json']);
 
     expect(records[2].args).toContain('--no-request-approval');
     expect(records[2].args).toContain('--credential-type=link_pay_token');
     expect(records[2].args).toContain('--merchant-account-id=acct_123456');
     expect(records[2].args.some((a) => a.startsWith('--merchant-name'))).toBe(false);
     expect(records[2].args.some((a) => a.startsWith('--merchant-url'))).toBe(false);
-    expect(records[3].args).toEqual(['spend-request', 'request-approval', 'sr_lpt_1', '--format=json']);
+    expect(records[3].args).toEqual(['spend-request', 'request-approval', 'sr_lpt_1', '--format', 'json']);
   });
 
   it('handles request-approval failure with externalRequestId, immediate create statuses, and missing merchantAccountId', async () => {

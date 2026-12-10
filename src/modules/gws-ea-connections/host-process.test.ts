@@ -50,6 +50,7 @@ import {
   resolveHostCliLaunch,
   type HostCliEntry,
 } from './host-process.js';
+import { createLinkPaymentProvider } from './link-payment-provider.js';
 import { createAppRelay, RELAY_MAX_BODY_BYTES, type AppRelay, type RelayCallOutcome } from './relay.js';
 import type { ConnectionApp, ConnectionsStore } from './store.js';
 import type { FakeAppControl, FakeAppRecord } from './testing/fake-stdio-app.js';
@@ -859,5 +860,64 @@ describe.skipIf(!linkInstall)('the real pinned Link CLI', { timeout: 60_000 }, (
       await registry.close();
       await proxy.close();
     }
+  });
+
+  it('passes real @stripe/link-cli flag and schema validation across all payment provider commands', async () => {
+    await verifiedEntry();
+    writePolicy(linkInstall ?? '');
+    fs.mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(WORK_DIR, 'auth.json'), JSON.stringify({ auth: null, pendingDeviceAuth: null }), {
+      mode: 0o600,
+    });
+    await connectLink();
+
+    const provider = createLinkPaymentProvider({ store: async () => store });
+    const context =
+      'Purchase of a ceramic mug at Example Coffee Shop for office kitchen use explicitly approved by the principal.';
+
+    const cardCreate = await provider.createAuthorization({
+      intentId: 'intent-real-card-1',
+      idempotencyKey: 'idem-real-card-1',
+      instrumentKind: 'card',
+      amountMinor: 2499,
+      currency: 'USD',
+      merchantName: '--help',
+      merchantUrl: 'https://shop.example/checkout',
+      context,
+      lineItems: [{ name: 'Ceramic Mug', quantity: 1, unitAmountMinor: 2499 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 2499 }],
+      recurring: { interval: 'month', intervalCount: 1 },
+    });
+    expect(cardCreate).toMatchObject({ ok: false, reason: 'auth_refused' });
+
+    const lptCreate = await provider.createAuthorization({
+      intentId: 'intent-real-lpt-1',
+      idempotencyKey: 'idem-real-lpt-1',
+      instrumentKind: 'steering_token',
+      merchantAccountId: 'acct_1RealCliTest',
+      amountMinor: 1500,
+      currency: 'USD',
+      merchantName: 'Stripe Merchant',
+      merchantUrl: 'https://checkout.stripe.com/c/pay/cs_test',
+      context,
+      lineItems: [{ name: 'Plan', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1500 }],
+    });
+    expect(lptCreate).toMatchObject({ ok: false, reason: 'auth_refused' });
+
+    const poll = await provider.pollAuthorization('lsrq_real_cli_1');
+    expect(poll).toMatchObject({ ok: false, reason: 'auth_refused' });
+
+    const issueCard = await provider.issueCredential('lsrq_real_cli_1', 'card');
+    expect(issueCard).toMatchObject({ ok: false, reason: 'auth_refused' });
+
+    const issueLpt = await provider.issueCredential('lsrq_real_cli_1', 'steering_token');
+    expect(issueLpt).toMatchObject({ ok: false, reason: 'auth_refused' });
+
+    const orphan = await provider.findOrphanAuthorization?.('intent-real-card-1');
+    expect(orphan).toEqual({ status: 'inconclusive', reason: 'cli_error' });
+
+    const cancel = await provider.cancelAuthorization('lsrq_real_cli_1');
+    expect(cancel).toMatchObject({ ok: false, reason: 'auth_refused' });
   });
 });

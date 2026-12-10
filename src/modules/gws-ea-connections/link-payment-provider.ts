@@ -250,7 +250,10 @@ async function runLinkJsonCommand(
   const proxy = await startPublicBrowserProxy();
   try {
     return await new Promise<LinkCommandOutput>((resolve) => {
-      const child = spawn(process.execPath, [launch.entryFile, ...args, '--format=json'], {
+      // `@stripe/link-cli`'s global flag parser requires `--format json` as two separate argv entries
+      // (`--format=json` is rejected with `Unknown flag: --format`), while command-level `--flag=value`
+      // flags stay `=`-joined so untrusted merchant strings starting with `--` cannot inject flags.
+      const child = spawn(process.execPath, [launch.entryFile, ...args, '--format', 'json'], {
         cwd: launch.workDir,
         env: hostCliEnvironment({ workDir: launch.workDir, authFile: launch.authFile, proxyUrl: proxy.url }),
         stdio: ['ignore', 'pipe', 'pipe'],

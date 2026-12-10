@@ -120,6 +120,10 @@ if (args.includes('--mcp')) {
     done('auth login');
   };
 
+  if (args.some((arg) => arg.startsWith('--format='))) {
+    fail('Unknown flag: --format');
+  }
+
   const [group, command] = args;
   if (group === 'auth' && command === 'login') {
     const { stopDelayMs } = control;
