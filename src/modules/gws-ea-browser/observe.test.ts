@@ -154,7 +154,7 @@ it('emits host site metadata for changed full origins and keeps titles untrusted
   configureBrowserSiteInfo({
     vault: async () => ({
       info: { vault_items: [{ title: 'Login private-fixture-value', item_handle: 'vault_host-opaque' }] },
-      usernames: [],
+      accounts: [],
     }),
   });
   const first = await observePage(page);
@@ -690,7 +690,7 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
       },
       vault: async () => {
         if (stalled === 'vault' && stall) await held;
-        return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, usernames: [] };
+        return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, accounts: [] };
       },
     });
     try {
@@ -721,7 +721,7 @@ it('resets refs, delta baseline, and cached site metadata so post-takeover reads
   });
   const vault = vi.fn(async () => ({
     info: { vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] },
-    usernames: [],
+    accounts: [],
   }));
   configureBrowserSiteInfo({ vault });
   try {

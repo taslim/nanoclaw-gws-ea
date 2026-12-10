@@ -12,7 +12,7 @@ import {
   mainDocumentLoader,
   redactPageText,
   redactPageData,
-  registerPageRedaction,
+  registerPageAccount,
   type BrowserReplayUrl,
 } from './page-privacy.js';
 import type { CookieBannerReport } from './cookie-banners.js';
@@ -567,7 +567,7 @@ export function observedPageText(page: Page): string {
 
 export interface VaultSiteInfo {
   readonly info: Record<string, unknown>;
-  readonly usernames: readonly { readonly value: string; readonly replacement: string }[];
+  readonly accounts: readonly { readonly name: string; readonly label: string }[];
 }
 interface BrowserSiteInfo {
   recipes?(origin: string): Promise<Record<string, unknown>>;
@@ -710,15 +710,15 @@ async function readPage(
         readVault
           ? optionalSiteInfo<VaultSiteInfo>(
               (check) => readVault([...origins], check),
-              { info: { vault_status: 'vault_unavailable' }, usernames: [] },
+              { info: { vault_status: 'vault_unavailable' }, accounts: [] },
               assertActive,
               options,
             )
-          : Promise.resolve<VaultSiteInfo>({ info: {}, usernames: [] }),
+          : Promise.resolve<VaultSiteInfo>({ info: {}, accounts: [] }),
       ]);
-      for (const { value, replacement } of vault.usernames) registerPageRedaction(page, value, replacement);
-      if (vault.usernames.length) {
-        // This read came before its site's saved usernames were known: the next ones redact them as they read.
+      for (const { name, label } of vault.accounts) registerPageAccount(page, name, label);
+      if (vault.accounts.length) {
+        // This read came before its site's saved usernames were known: the next ones label them as they read.
         const redact = (text: string): string => redactPageText(page, text);
         url = redact(url);
         snapshot = redact(snapshot);

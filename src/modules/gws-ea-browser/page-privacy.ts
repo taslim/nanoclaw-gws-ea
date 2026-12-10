@@ -2,8 +2,9 @@ import type { CDPSession, ElementHandle, Page } from 'playwright-core';
 import { ControlFactsUnavailableError, readPageSecretValues } from './control-facts.js';
 
 interface PagePrivacyState {
-  /** Each value the agent never reads, with the text it reads in its place. */
-  secrets: Map<string, string>;
+  secrets: Set<string>;
+  /** Saved logins' account names, lowercased, each with the text the agent reads in its place. */
+  accounts: Map<string, string>;
   /** The card numbers and tokens a payment put on the page, for the page's lifetime as their redaction is. */
   paymentSecrets: Set<string>;
   activeSecrets: Set<string>;
@@ -34,7 +35,8 @@ function stateFor(page: Page): PagePrivacyState {
   let state = pages.get(page);
   if (!state) {
     state = {
-      secrets: new Map(),
+      secrets: new Set(),
+      accounts: new Map(),
       paymentSecrets: new Set(),
       activeSecrets: new Set(),
       unboundSecretDocuments: new Set(),
@@ -48,13 +50,17 @@ function stateFor(page: Page): PagePrivacyState {
 const REDACTED = '[redacted]';
 
 /** Redaction only: unlike `registerPageSecret`, the value does not mark the page as possibly showing a secret. */
-export function registerPageRedaction(page: Page, value: string, replacement = REDACTED): void {
+export function registerPageRedaction(page: Page, value: string): void {
   if (!value) return;
   const secrets = stateFor(page).secrets;
-  for (const variant of new Set([value, encodeURIComponent(value)])) {
-    // A described value never reveals that the same text is also a secret.
-    if (secrets.get(variant) !== REDACTED) secrets.set(variant, replacement);
-  }
+  secrets.add(value);
+  secrets.add(encodeURIComponent(value));
+}
+
+export function registerPageAccount(page: Page, name: string, label: string): void {
+  if (!name) return;
+  const accounts = stateFor(page).accounts;
+  for (const variant of [name, encodeURIComponent(name)]) accounts.set(variant.toLowerCase(), label);
 }
 
 /** Secret values stay host-only, including after a field was cleared or navigation completed. */
@@ -281,19 +287,46 @@ function compilePanRedactionPatterns(secrets: readonly string[]): readonly RegEx
   );
 }
 
-/** Longest first, so a value inside a longer one cannot leave the rest of it readable. */
-function redactions(page: Page): readonly (readonly [string, string])[] {
-  return [...stateFor(page).secrets].sort(([a], [b]) => b.length - a.length);
+interface AccountNames {
+  readonly pattern: RegExp;
+  readonly labels: ReadonlyMap<string, string>;
+}
+interface PageRedactions {
+  readonly secrets: readonly string[];
+  readonly panPatterns: readonly RegExp[];
+  readonly accounts: AccountNames | undefined;
 }
 
-function redactText(
-  text: string,
-  secrets: readonly (readonly [string, string])[],
-  panPatterns: readonly RegExp[] = [],
-): string {
+/** Whole names only, in any case: sites show a name as they stored it, and a short one can sit inside ordinary words. */
+const ACCOUNT_NAME_EDGE = '[\\p{L}\\p{N}_]';
+const REGEXP_SYNTAX = /[.*+?^${}()|[\]\\]/gu;
+
+function accountNames(state: PagePrivacyState): AccountNames | undefined {
+  if (!state.accounts.size) return undefined;
+  const secrets = new Set([...state.secrets].map((value) => value.toLowerCase()));
+  const names = [...state.accounts.keys()].sort((a, b) => b.length - a.length);
+  const alternatives = names.map((name) => name.replace(REGEXP_SYNTAX, '\\$&')).join('|');
+  return {
+    pattern: new RegExp(`(?<!${ACCOUNT_NAME_EDGE})(?:${alternatives})(?!${ACCOUNT_NAME_EDGE})`, 'giu'),
+    // A label never reveals that the same text is also a secret.
+    labels: new Map([...state.accounts].map(([name, label]) => [name, secrets.has(name) ? REDACTED : label])),
+  };
+}
+
+function redactions(page: Page): PageRedactions {
+  const state = stateFor(page);
+  // Longest first, so a value inside a longer one cannot leave the rest of it readable.
+  const secrets = [...state.secrets].sort((a, b) => b.length - a.length);
+  return { secrets, panPatterns: compilePanRedactionPatterns(secrets), accounts: accountNames(state) };
+}
+
+function redactText(text: string, { secrets, panPatterns, accounts }: PageRedactions): string {
   let result = text;
-  for (const [value, replacement] of secrets) result = result.split(value).join(replacement);
+  for (const value of secrets) result = result.split(value).join(REDACTED);
   for (const pattern of panPatterns) result = result.replace(pattern, REDACTED);
+  // After the secrets, so an account name inside one cannot leave the rest of it readable.
+  if (accounts)
+    result = result.replace(accounts.pattern, (name) => accounts.labels.get(name.toLowerCase()) ?? REDACTED);
   return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
 }
 
@@ -310,8 +343,7 @@ export function pageTextHoldsPaymentSecret(page: Page, text: string): boolean {
 }
 
 export function redactPageText(page: Page, text: string): string {
-  const secrets = redactions(page);
-  return redactText(text, secrets, compilePanRedactionPatterns(secrets.map(([value]) => value)));
+  return redactText(text, redactions(page));
 }
 
 /**
@@ -340,15 +372,17 @@ export function sanitizeBrowserUrl(page: Page, rawUrl: string): string | undefin
 /** Case-insensitive: URL parsing lowercases the hostname a diagnostic records. */
 export function pageHostnameIsPrivate(page: Page, hostname: string): boolean {
   const canonical = hostname.toLowerCase();
-  return [...stateFor(page).secrets.keys()].some((secret) => canonical.includes(secret.toLowerCase()));
+  const state = stateFor(page);
+  if ([...state.secrets].some((secret) => canonical.includes(secret.toLowerCase()))) return true;
+  const accounts = accountNames(state);
+  return accounts !== undefined && canonical.search(accounts.pattern) !== -1;
 }
 
 /** Redacts host-read structured values before serialization, keeping object keys and JSON syntax intact. */
 export function redactPageData(page: Page, value: unknown): unknown {
-  const secrets = redactions(page);
-  const panPatterns = compilePanRedactionPatterns(secrets.map(([value]) => value));
+  const pageRedactions = redactions(page);
   const visit = (item: unknown): unknown => {
-    if (typeof item === 'string') return redactText(item, secrets, panPatterns);
+    if (typeof item === 'string') return redactText(item, pageRedactions);
     if (Array.isArray(item)) return item.map((child: unknown) => visit(child));
     if (typeof item === 'object' && item !== null) {
       const fields = item as Record<string, unknown>;

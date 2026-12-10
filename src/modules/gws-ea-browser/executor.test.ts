@@ -850,7 +850,7 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
             markReaderStarted();
             await held;
           }
-          return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, usernames: [] };
+          return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, accounts: [] };
         },
       });
 

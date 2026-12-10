@@ -32,6 +32,7 @@ import {
 } from './observe.js';
 import {
   bindPageSecretDocuments,
+  registerPageAccount,
   registerPageRedaction,
   registerPageSecret,
   releasePageSecret,
@@ -264,7 +265,7 @@ export async function fillBoundBrowserSecrets(
   context: BrowserExecutionContext,
   binding: BoundBrowserSecretFields,
   resolve: () => Promise<readonly string[]>,
-  usernameReplacement?: string,
+  usernameLabel?: string,
 ): Promise<BrowserSecretFillResult> {
   assertBrowserSecretDiagnosticsSafe();
   const { page, fields, submit } = binding;
@@ -304,8 +305,10 @@ export async function fillBoundBrowserSecrets(
     if (!sameSignInBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
     for (const [index, value] of values.entries()) {
       // An account name is no secret the page must hide: only redacted, it leaves the agent's own presses free.
-      if (fields[index].field === 'username') registerPageRedaction(page, value, usernameReplacement);
-      else {
+      if (fields[index].field === 'username') {
+        if (usernameLabel) registerPageAccount(page, value, usernameLabel);
+        else registerPageRedaction(page, value);
+      } else {
         registerPageSecret(page, value);
         await bindPageSecretDocuments(page, value);
       }
@@ -461,7 +464,7 @@ export async function readVaultSiteInfo(
 ): Promise<VaultSiteInfo> {
   try {
     const items = new Map<string, { item_handle: string; title: string; account: 'assistant' | 'principal' }>();
-    const usernames: { value: string; replacement: string }[] = [];
+    const accounts: { name: string; label: string }[] = [];
     const store = await getLoginStore();
     for (const frameOrigin of origins) {
       await assertActive();
@@ -471,15 +474,12 @@ export async function readVaultSiteInfo(
         await assertActive();
         const account = await credentialAttempts.accountForLogin(item);
         items.set(item.id, { item_handle: item.id, title: item.title, account });
-        const replacement = savedUsernameLabel(item.id, account);
-        // Sites often show an address in lower case whatever case it was saved in.
-        for (const value of new Set([item.username, item.username.toLowerCase()]))
-          usernames.push({ value, replacement });
+        accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
       }
     }
-    return { info: { vault_items: [...items.values()] }, usernames };
+    return { info: { vault_items: [...items.values()] }, accounts };
     // eslint-disable-next-line no-catch-all/no-catch-all -- optional login metadata becomes a constant status, never a failed observation
   } catch (_error) {
-    return { info: { vault_status: 'vault_unavailable' }, usernames: [] };
+    return { info: { vault_status: 'vault_unavailable' }, accounts: [] };
   }
 }
