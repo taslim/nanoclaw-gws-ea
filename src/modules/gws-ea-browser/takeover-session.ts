@@ -35,9 +35,8 @@ import {
   type ChallengeStop,
 } from './takeover-store.js';
 
-/** Raw 192-bit base64url token regex source emitted by `randomBytes(24).toString('base64url')`. */
-export const TAKEOVER_ID_SOURCE = '[A-Za-z0-9_-]{32}';
-/** Strict 192-bit base64url token format emitted by `randomBytes(24).toString('base64url')`. */
+/** A 192-bit hex token: the ID ends the handoff link the principal taps, and markdown autolinking drops a link's trailing `_`. */
+export const TAKEOVER_ID_SOURCE = '[0-9a-f]{48}';
 export const TAKEOVER_ID_PATTERN = new RegExp(`^${TAKEOVER_ID_SOURCE}$`, 'u');
 
 const WS_PATH_PATTERN = new RegExp(`^\\/browser\\/(${TAKEOVER_ID_SOURCE})\\/ws$`, 'u');
