@@ -47,10 +47,7 @@ function stateFor(page: Page): PagePrivacyState {
 
 const REDACTED = '[redacted]';
 
-/**
- * Redaction only: unlike `registerPageSecret`, the value does not mark the page as possibly showing a secret. A
- * `replacement` tells the agent what the hidden text is, such as whose saved login a username belongs to.
- */
+/** Redaction only: unlike `registerPageSecret`, the value does not mark the page as possibly showing a secret. */
 export function registerPageRedaction(page: Page, value: string, replacement = REDACTED): void {
   if (!value) return;
   const secrets = stateFor(page).secrets;

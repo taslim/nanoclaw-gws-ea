@@ -567,7 +567,6 @@ export function observedPageText(page: Page): string {
 
 export interface VaultSiteInfo {
   readonly info: Record<string, unknown>;
-  /** Host-only: each saved username for these origins, with the text the agent reads in its place. */
   readonly usernames: readonly { readonly value: string; readonly replacement: string }[];
 }
 interface BrowserSiteInfo {

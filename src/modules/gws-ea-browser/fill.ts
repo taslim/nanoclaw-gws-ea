@@ -264,7 +264,6 @@ export async function fillBoundBrowserSecrets(
   context: BrowserExecutionContext,
   binding: BoundBrowserSecretFields,
   resolve: () => Promise<readonly string[]>,
-  /** What the agent reads where the page shows the filled username. */
   usernameReplacement?: string,
 ): Promise<BrowserSecretFillResult> {
   assertBrowserSecretDiagnosticsSafe();
@@ -452,7 +451,6 @@ export async function executeFillSecret(
 }
 export const fillSecretAction: BrowserQueuedAction = { validate: validateFillSecret, execute: executeFillSecret };
 
-/** Where a page shows a saved login's username, the agent reads whose login it is instead of the name. */
 function savedUsernameLabel(handle: string, account: 'assistant' | 'principal'): string {
   return `[the ${account}'s saved username (${handle})]`;
 }
