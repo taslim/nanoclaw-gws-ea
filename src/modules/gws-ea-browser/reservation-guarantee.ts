@@ -73,7 +73,7 @@ export async function deriveReservationGuaranteeAuthority(
       (await store.unresolved(facts.site)).length ||
       !grant ||
       // An agreement the principal has not approved needs the card.
-      (facts.agreements?.length && !(await agreementsGranted(store.db, facts.site, facts.agreements)))
+      (facts.agreements?.length && !(await agreementsGranted(store.db, facts.agreements)))
     )
       return undefined;
     const prior = await store.db.all<SpendingAuthority>(

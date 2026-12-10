@@ -63,11 +63,7 @@ export async function prepareWatchPurchase(
       await emitWatchNotice(candidate, 'outside_bounds', `outside:${watchDigest(JSON.stringify(facts.reservation))}`);
     return { status: 'outside_bounds', watchId: watches[0].id };
   }
-  if (
-    boundsOf(watch).kind === 'region' &&
-    facts.agreements?.length &&
-    !(await agreementsGranted(db, facts.site, facts.agreements))
-  )
+  if (boundsOf(watch).kind === 'region' && facts.agreements?.length && !(await agreementsGranted(db, facts.agreements)))
     return undefined;
   const failure = await checkWatchCalendar(watch, facts);
   if (failure) return failure;

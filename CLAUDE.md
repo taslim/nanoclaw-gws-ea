@@ -343,11 +343,16 @@ on the job's leased site.
 A commit-class click on a free checkout is pressed by the host after its consent
 pass and records no attempt: the agent confirms it from the page or mail, and a
 repeat with the same facts answers `already_pressed`. Any other commit-class
-click answers `purchase_control`, and the agent calls `purchase`; a checkout
-with no saved payment method answers `card_needed` (there is no card entry); every paid
+click answers `purchase_control`, and the agent calls `purchase`. A card form the
+one connected payment connector can fill (`connector-checkout.ts`) is paid with
+the charge the agent declares (total, currency, items, cadence): the connector
+caps its single credential at that total and takes the principal's approval;
+the host takes the merchant from the page, binds the press and its frame's
+origin, fills the card sealed and presses only on that checkout. Any other paid
 checkout goes to the principal as a card with the host-read facts and a clipped
-picture of the checkout. Reviewed Amazon US and Resy readers keep exact facts;
-any other site uses `generic-signature.ts`. One resolve function settles every
+picture of the checkout, and one with no saved payment method or connector
+answers `card_needed`. Reviewed Amazon US and Resy readers keep exact facts; any
+other site uses `generic-signature.ts`. One resolve function settles every
 paid attempt: without page proof it is `unconfirmed`, only the next purchase on that
 merchant waits, and main records the outcome from the order email or the
 principal with `record_purchase_outcome`. A paid confirmation after an

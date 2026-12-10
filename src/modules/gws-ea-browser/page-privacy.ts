@@ -279,6 +279,15 @@ function redactText(text: string, secrets: readonly string[], panPatterns: reado
   return result.replace(SECRET_URL_PATTERN, '[redacted URL]');
 }
 
+/** Whether `text` holds a value the host put on the page: a card number in any spacing, or a token. */
+export function pageTextHoldsSecret(page: Page, text: string): boolean {
+  const secrets = [...stateFor(page).secrets];
+  return (
+    secrets.some((value) => text.includes(value)) ||
+    compilePanRedactionPatterns(secrets).some((pattern) => pattern.test(text))
+  );
+}
+
 export function redactPageText(page: Page, text: string): string {
   const secrets = [...stateFor(page).secrets].sort((a, b) => b.length - a.length);
   return redactText(text, secrets, compilePanRedactionPatterns(secrets));

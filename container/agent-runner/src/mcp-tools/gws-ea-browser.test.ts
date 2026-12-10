@@ -394,6 +394,18 @@ describe('the browser tools', () => {
     expect(purchase.tool.inputSchema.properties?.needed_by).not.toHaveProperty('format');
   });
 
+  it('takes a paid checkout’s charge on a commit and never on a reconcile', () => {
+    const validate = new Ajv({ validateFormats: false }).compile(purchase.tool.inputSchema);
+    const charge = { total: '27.72', currency: 'USD', items: ['2 x General Admission'] };
+    expect(validate({ target, charge })).toBe(true);
+    expect(validate({ target, charge: { ...charge, recurring: { interval: 'month' } } })).toBe(true);
+    expect(validate({ target, charge: { ...charge, total: '$27.72' } })).toBe(false);
+    expect(validate({ target, charge: { ...charge, items: [] } })).toBe(false);
+    expect(validate({ target, charge: { total: '27.72', currency: 'USD' } })).toBe(false);
+    expect(validate({ target, charge: { ...charge, recurring: { interval: 'fortnight' } } })).toBe(false);
+    expect(validate({ operation: 'reconcile', attempt_id: 'att-1', target, charge })).toBe(false);
+  });
+
   it('names only real tools in its mechanics instructions', async () => {
     const instructions = fs.readFileSync(new URL('./gws-ea-browser.instructions.md', import.meta.url), 'utf8');
     const cwd = process.cwd();

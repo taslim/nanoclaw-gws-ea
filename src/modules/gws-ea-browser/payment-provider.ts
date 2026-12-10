@@ -3,7 +3,8 @@ import { httpsOrigin } from './authentication-signatures.js';
 export type PaymentInstrumentKind = 'card' | 'steering_token';
 export type PaymentSteeringProtocol = 'link_pay_token';
 export type PaymentApprovalMode = 'external' | 'host_card';
-export type PaymentRecurringInterval = 'day' | 'week' | 'month' | 'year';
+export const PAYMENT_RECURRING_INTERVALS = ['day', 'week', 'month', 'year'] as const;
+export type PaymentRecurringInterval = (typeof PAYMENT_RECURRING_INTERVALS)[number];
 
 export interface PaymentRecurringTerms {
   readonly interval: PaymentRecurringInterval;

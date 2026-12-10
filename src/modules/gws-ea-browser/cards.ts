@@ -13,6 +13,7 @@ import {
   formatMoney,
   hasPurchaseDueNow,
   hasPurchaseTotal,
+  recurringCadence,
   type PurchaseBounds,
   type PurchaseFacts,
 } from './fingerprint.js';
@@ -162,6 +163,7 @@ function renderGenericCard(
   const hasDueNow = hasPurchaseDueNow(facts);
   const assistant = (address: string): boolean => isAssistantAddress(address, identity);
   const booking = generic.booking;
+  const entry = generic.paymentEntry;
   const accountText = generic.guest
     ? 'guest checkout'
     : assistant(facts.account)
@@ -172,13 +174,15 @@ function renderGenericCard(
   const lines = [
     review
       ? "I'd like to place this purchase, but I couldn't read every detail automatically. Check the attached screenshot before approving."
-      : "I'd like to place this purchase using the facts I read from the checkout.",
+      : entry
+        ? "I'd like to place this purchase. These are the details as I read them from the checkout; the card I pay with can't be charged more than the total. Check the attached picture before approving."
+        : "I'd like to place this purchase using the facts I read from the checkout.",
     ...(change ? [change] : []),
     ...earlierLines(earlier, clock),
     `Site: ${facts.site}`,
     ...(generic.platform ? [`Checkout on: ${generic.platform} (for ${facts.site})`] : []),
     ...(review ? [`Button I'll press: ${quoted(facts.control.label, SELLER_TEXT_LIMIT)}`] : []),
-    `Account: ${accountText}`,
+    ...(entry ? [] : [`Account: ${accountText}`]),
     ...(generic.contactEmail
       ? [
           `Contact email: ${assistant(generic.contactEmail) ? "your assistant's email" : quoted(generic.contactEmail, SELLER_TEXT_LIMIT)}`,
@@ -206,7 +210,9 @@ function renderGenericCard(
     ...termLines(facts, bookedReservation(facts)?.partySize ?? booking?.partySize, money, clock),
     ...(review ? [`Could not verify automatically: ${review.missing.join(', ')}.`] : []),
   ];
-  if (!review && !facts.commitments.length)
+  if (entry?.recurring && money)
+    lines.push(`Repeats: ${recurringCadence(entry.recurring)}, at most ${money(facts.totalMinor)} each time.`);
+  else if (!review && !entry && !facts.commitments.length)
     lines.push('Due later: none shown. The checkout states no hold, deposit, fee, trial or subscription.');
   return lines.join('\n');
 }

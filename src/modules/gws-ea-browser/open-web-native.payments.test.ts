@@ -54,9 +54,11 @@ import type { BrowserExecutionContext } from './actions.js';
 import { PurchaseAuthorityStore } from './authority.js';
 import { ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
 import { browserRequestId, BrowserStore, type BrowserJob } from './db.js';
+import { recordConsentGrant } from './consent.js';
 import { executeBrowserBatch } from './executor.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
+import { prepareMerchantPage } from './merchant-read.js';
 import { observePage } from './observe.js';
 import { openWebFixture, refIn, type OpenWebFixture } from './open-web-native-fixture.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
@@ -71,9 +73,14 @@ import {
   unregisterBrowserPaymentProvider,
   type BrowserPaymentProvider,
 } from './payment-provider.js';
-import { PURCHASE_APPROVAL } from './purchase.js';
+import { recordPurchaseOutcome } from './purchase-outcome.js';
 import { reconcilePurchaseAttempt } from './reconciliation.js';
-import { executeAuthorizedPurchase, executeBrowserPurchase } from './purchase.js';
+import {
+  executeAuthorizedPurchase,
+  executeBrowserPurchase,
+  PURCHASE_APPROVAL,
+  validatePurchaseRequest,
+} from './purchase.js';
 import type { BrowserQueue } from './queue.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -229,6 +236,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       'gws_ea_browser_payment_intents',
       'gws_ea_browser_authorities',
       'gws_ea_browser_purchase_attempts',
+      'gws_ea_browser_consent_stops',
       'pending_approvals',
     ];
     for (const table of tables) {
@@ -333,6 +341,18 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     });
   }
 
+  /** The browser agent's purchase call, through the same validation the queue gives it. */
+  async function purchase(
+    requestId: string,
+    target: ReturnType<typeof refIn>,
+    charge?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return executeBrowserPurchase(
+      await makeContext(requestId),
+      validatePurchaseRequest({ operation: 'commit', target, ...(charge ? { charge } : {}) }),
+    );
+  }
+
   async function enableConnectedLink(): Promise<void> {
     writePolicy(true);
     const app = await connStore.create({ name: 'Link', transport: 'host_cli', catalogId: 'link' });
@@ -431,7 +451,19 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         approvalUrl: 'https://app.link.com/approve/sr_e2e_card',
       },
     });
-    const first = await executeBrowserPurchase(await makeContext('req-e2e-1'), { operation: 'commit', target: payRef });
+    // A connector checkout asks the agent for the charge it read before anything reaches Link.
+    expect(await purchase('req-e2e-0', payRef)).toEqual({
+      status: 'facts_incomplete',
+      missing: ['charge'],
+      repeat_safe: true,
+    });
+    expect(readCliRecords()).toHaveLength(0);
+
+    const first = await purchase('req-e2e-1', payRef, {
+      total: '24.99',
+      currency: 'usd',
+      items: ['Ceramic Coffee Mug × 1'],
+    });
     expect(first).toEqual({
       status: 'awaiting_external_approval',
       provider: 'Link',
@@ -439,8 +471,16 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       repeat_safe: false,
     });
     expect(JSON.stringify(first)).not.toContain('app.link.com');
+    const createArgs = readCliRecords().find((r) => r.args[0] === 'spend-request' && r.args[1] === 'create')?.args;
+    expect(createArgs).toEqual(
+      expect.arrayContaining(['--amount=2499', '--currency=usd', '--merchant-url=https://shop.example']),
+    );
     expect(sentCards).toHaveLength(1);
-    expect(sentCards[0].content).toContain('https://app.link.com/approve/sr_e2e_card');
+    const statusCard = JSON.parse(sentCards[0].content) as { question: string; pictures?: number };
+    expect(statusCard.question).toContain('https://app.link.com/approve/sr_e2e_card');
+    expect(statusCard.question).toContain('Item: "Ceramic Coffee Mug × 1"');
+    expect(statusCard.question).toContain('as I read them from the checkout');
+    expect(statusCard.pictures).toBe(1);
 
     // Principal approves in Link app; host polls and commits atomically.
     writeControl({
@@ -527,7 +567,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         approvalUrl: 'https://app.link.com/approve/sr_e2e_lpt',
       },
     });
-    const first = await executeBrowserPurchase(await makeContext('req-lpt-1'), { operation: 'commit', target: payRef });
+    const first = await purchase('req-lpt-1', payRef, { total: '15.00', currency: 'USD', items: ['Pro Plan × 1'] });
     expect(first).toEqual({
       status: 'awaiting_external_approval',
       provider: 'Link',
@@ -621,7 +661,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         approvalUrl: 'https://app.link.com/approve/sr_authnet_cancel',
       },
     });
-    const first = await executeBrowserPurchase(await makeContext('req-an-1'), { operation: 'commit', target: payRef });
+    const charge = { total: 40, currency: 'USD', items: ['Desk Lamp × 1'] };
+    const first = await purchase('req-an-1', payRef, charge);
     expect(first).toMatchObject({ status: 'awaiting_external_approval' });
     const statusRow = await getDb().get<{ approval_id: string }>(
       'SELECT approval_id FROM pending_approvals WHERE action = ?',
@@ -657,7 +698,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         card: { number: pan, exp_month: 9, exp_year: 2030, cvc },
       },
     });
-    const second = await executeBrowserPurchase(await makeContext('req-an-2'), { operation: 'commit', target: payRef });
+    const second = await purchase('req-an-2', payRef, charge);
     expect(second).toMatchObject({ status: 'placed', order_number: 'AUTHNET-504' });
     await assertNoSecretInDb([pan, cvc]);
   }, 30_000);
@@ -686,7 +727,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const ccRef = refIn(obs, 'Card number');
 
     // Disconnected Link -> card_needed (never spawns Link CLI).
-    const res = await executeBrowserPurchase(await makeContext('req-disc-1'), { operation: 'commit', target: payRef });
+    const res = await purchase('req-disc-1', payRef, { total: '12.00', currency: 'USD', items: ['Notebook × 1'] });
     expect(res).toMatchObject({ status: 'card_needed', site: 'shop.example' });
     expect(readCliRecords()).toHaveLength(0);
 
@@ -697,128 +738,410 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(typed).toMatchObject({ status: 'stopped', reason: 'card_field' });
   }, 30_000);
 
-  it('retains purchase lease on checkout drift replacement and blocks commit when card-fill events mutate checkout total', async () => {
-    await enableConnectedLink();
-    const pan = '4242424242424242';
-    const cvc = '7412';
-
-    fixture.serve(
-      'https://shop.example/e2e/drift-and-postfill',
-      `<!doctype html><body>
-      <h1>Checkout</h1>
-      <form id="f">
-        <h2>Your order</h2>
-        <p>Widget × 1</p>
-        <p id="total">Order total $20.00</p>
-        <label>Email <input id="email" type="email" value="aya@example.test" /></label>
-        <label>Card number <input id="cc" autocomplete="cc-number" /></label>
-        <label>Expiry <input id="exp" autocomplete="cc-exp" /></label>
-        <label>CVC <input id="cvc" autocomplete="cc-csc" /></label>
-        <button id="pay" type="button">Pay</button>
+  /**
+   * An event checkout shaped like the ones that host a processor's card form: the order summary in the merchant's
+   * own checkout frame, and inside it the processor's hosted form with split name fields and a Pay button that stays
+   * disabled until the form is filled.
+   */
+  const NESTED_PROCESSOR_FORM = `<!doctype html><body>
+      <form id="card" onsubmit="return false">
+        <label>Card Number * <input id="cc" name="cardNumber" autocomplete="cc-number" /></label>
+        <label>Exp. Date * <input id="exp" name="expirationDate" placeholder="MM/YY" autocomplete="cc-exp" /></label>
+        <label>Card Code <input id="cvc" name="cardCode" autocomplete="cc-csc" /></label>
+        <label>First Name <input id="first" name="firstName" /></label>
+        <label>Last Name <input id="last" name="lastName" /></label>
+        <label>Zip <input id="zip" name="zip" autocomplete="postal-code" /></label>
+        <button id="pay" type="button" disabled>Pay</button>
       </form>
-      <div id="done"></div>
       <script>
+        const ids = ['cc', 'exp', 'cvc', 'first', 'last', 'zip'];
+        const value = (id) => document.getElementById(id).value.trim();
+        const check = () => { document.getElementById('pay').disabled = !ids.every((id) => value(id)); };
+        for (const id of ids) document.getElementById(id).addEventListener('input', check);
         window.__payClicks = 0;
-        window.__mutateOnFill = false;
-        document.getElementById('cc').addEventListener('input', () => {
-          if (window.__mutateOnFill) {
-            document.getElementById('total').textContent = 'Order total $99.00';
-          }
-        });
-        document.getElementById('pay').addEventListener('click', () => {
+        const onPay = () => {
           window.__payClicks += 1;
-          document.getElementById('done').innerHTML = '<h2>Thank you for your order</h2><p>Order #SHOULD-NOT-PLACE</p>';
+          window.__paid = { first: value('first'), last: value('last'), zip: value('zip') };
+          window.parent.postMessage({ paid: true }, 'https://events.example');
+        };
+        document.getElementById('pay').addEventListener('click', onPay);
+      </script>
+    </body>`;
+  /** The same form from a processor that swaps in a new, enabled Pay button once it accepts the card. */
+  const RERENDERING_PROCESSOR_FORM = NESTED_PROCESSOR_FORM.replace(
+    "const check = () => { document.getElementById('pay').disabled = !ids.every((id) => value(id)); };",
+    `const check = () => {
+          const pay = document.getElementById('pay');
+          if (!pay.disabled || !ids.every((id) => value(id))) return;
+          const fresh = pay.cloneNode(true);
+          fresh.disabled = false;
+          fresh.addEventListener('click', onPay);
+          pay.replaceWith(fresh);
+        };`,
+  );
+
+  function serveNestedProcessorCheckout(): void {
+    fixture.serve('https://accept.authorize.net/e2e/hosted', NESTED_PROCESSOR_FORM);
+    fixture.serve(
+      'https://events.example/e2e/checkout-modal',
+      `<!doctype html><body>
+      <div role="dialog" aria-label="Checkout">
+        <h2>Order summary</h2>
+        <p>1 x General Admission $25.00</p>
+        <p>Fees $2.72</p>
+        <p>Total $27.72</p>
+        <div>
+          <label>Email <input id="email" type="email" value="aya@example.test" /></label>
+          <label><input id="updates" type="checkbox" checked /> Keep me updated on more events and news from this organizer</label>
+        </div>
+        <iframe src="https://accept.authorize.net/e2e/hosted" title="Payment" style="width:600px;height:420px"></iframe>
+        <div id="done"></div>
+      </div>
+      <script>
+        window.addEventListener('message', (event) => {
+          if (event.origin === 'https://accept.authorize.net' && event.data && event.data.paid)
+            document.getElementById('done').innerHTML = '<h2>Thanks for your order</h2><p>Order #EVT-2772</p>';
         });
       </script>
     </body>`,
     );
+    fixture.serve(
+      'https://events.example/e2e/checkout',
+      `<!doctype html><body>
+      <h1>Spring Gala</h1>
+      <iframe src="https://events.example/e2e/checkout-modal" title="Checkout" style="width:800px;height:760px"></iframe>
+    </body>`,
+    );
+  }
 
-    await gotoGuarded('https://shop.example/e2e/drift-and-postfill', 'req-nav-drift');
-    const obs = await observePage(page, async () => undefined);
-    const payRef = refIn(obs, 'Pay');
+  function frameAt(fragment: string): import('playwright-core').Frame {
+    const frame = page.frames().find((candidate) => candidate.url().includes(fragment));
+    if (!frame) throw new Error(`Missing frame ${fragment}`);
+    return frame;
+  }
 
-    // 1. Start $20.00 intent and approve it, then drift the page to $25.00 before commit -> replacement succeeds without lease crash!
+  async function approveNestedCheckout(
+    requestId: string,
+    card: { readonly number: string; readonly cvc: string; readonly postal?: string },
+  ): Promise<string> {
+    await gotoGuarded('https://events.example/e2e/checkout', `${requestId}-nav`);
+    const payRef = refIn(await observePage(page, async () => undefined), 'Pay');
     writeControl({
       spendRequest: {
-        id: 'sr_drift_1',
+        id: `sr_${requestId}`,
         status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_drift_1',
+        approvalUrl: 'https://app.link.com/approve/x',
       },
     });
-    const started = await executeBrowserPurchase(await makeContext('req-drift-1'), {
-      operation: 'commit',
-      target: payRef,
+    const started = await purchase(requestId, payRef, {
+      total: '27.72',
+      currency: 'USD',
+      items: ['1 x General Admission'],
     });
-    expect(started).toMatchObject({ status: 'awaiting_external_approval' });
-
+    expect(started).toMatchObject({ status: 'awaiting_external_approval', site: 'events.example' });
     writeControl({
       spendRequest: {
-        id: 'sr_drift_1',
+        id: `sr_${requestId}`,
         status: 'approved',
-        card: { number: pan, exp_month: 12, exp_year: 2029, cvc },
+        card: {
+          number: card.number,
+          exp_month: 11,
+          exp_year: 2030,
+          cvc: card.cvc,
+          cardholder_name: 'Alex Morgan',
+          ...(card.postal ? { billing_address: { postal_code: card.postal } } : {}),
+        },
       },
     });
-    let auth1: string | undefined;
-    await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_q, authId) => {
-      auth1 = authId;
+    let authorityId: string | undefined;
+    await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
+      authorityId = id;
     });
-    expect(auth1).toBeTruthy();
+    if (!authorityId) throw new Error('expected the approved payment to queue its commit');
+    return authorityId;
+  }
 
-    // Mutate total to $25.00 before executeAuthorizedPurchase -> must revoke sr_drift_1 and issue replacement $25.00 intent cleanly.
-    await page.evaluate("document.getElementById('total').textContent = 'Order total $25.00'");
-    writeControl({
-      spendRequest: {
-        id: 'sr_drift_2',
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_drift_2',
-      },
-    });
-    const replaced = await executeAuthorizedPurchase(await makeContext('req-drift-commit-1'), auth1!);
-    expect(replaced).toMatchObject({ status: 'awaiting_external_approval', site: 'shop.example' });
-    expect(
-      readCliRecords().some(
-        (r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel' && r.args[2] === 'sr_drift_1',
-      ),
-    ).toBe(true);
+  it('pays a processor card form nested in the merchant checkout frame, with split names and a Pay that enables once filled', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const pan = '4111111111111111';
+    const cvc = '7310';
 
-    // 2. Approve sr_drift_2 ($25.00), arm card-fill mutation ($25 -> $99 during PAN input) -> must abort BEFORE clicking Pay!
-    writeControl({
-      spendRequest: {
-        id: 'sr_drift_2',
-        status: 'approved',
-        card: { number: pan, exp_month: 12, exp_year: 2029, cvc },
-      },
-    });
-    let auth2: string | undefined;
-    await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_q, authId) => {
-      auth2 = authId;
-    });
-    expect(auth2).toBeTruthy();
+    const authorityId = await approveNestedCheckout('req-nested', { number: pan, cvc, postal: '94110' });
+    // The consent pass reached the merchant's frame around the processor's: its marketing opt-in is off.
+    expect(await frameAt('checkout-modal').evaluate('document.getElementById("updates").checked')).toBe(false);
 
-    await page.evaluate('window.__mutateOnFill = true');
-    writeControl({
-      spendRequest: {
-        id: 'sr_drift_3',
-        status: 'approved',
-        createStatus: 'created',
-        requestApprovalStatus: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_drift_3',
-        card: { number: pan, exp_month: 12, exp_year: 2029, cvc },
-      },
+    const committed = await executeAuthorizedPurchase(await makeContext('req-nested-commit'), authorityId);
+    expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
+    expect(await frameAt('authorize.net').evaluate('window.__paid')).toEqual({
+      first: 'Alex',
+      last: 'Morgan',
+      zip: '94110',
     });
-    const afterPostFillDrift = await executeAuthorizedPurchase(await makeContext('req-drift-commit-2'), auth2!);
-    expect(afterPostFillDrift).toMatchObject({ status: 'awaiting_external_approval', site: 'shop.example' });
-    const payClicks = await page.evaluate<number>('window.__payClicks');
-    expect(payClicks).toBe(0);
-    expect(
-      readCliRecords().some(
-        (r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel' && r.args[2] === 'sr_drift_2',
-      ),
-    ).toBe(true);
     await assertNoSecretInDb([pan, cvc]);
-  }, 30_000);
+  }, 45_000);
 
-  it('completes host_card PURCHASE_APPROVAL flow end-to-end and reconciles unconfirmed intent via reconcilePurchaseAttempt', async () => {
+  it('places nothing and cancels the Link approval when the filled card form never enables Pay', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const pan = '4111111111111111';
+    const cvc = '7311';
+
+    // No billing postal code: the processor keeps Pay disabled.
+    const authorityId = await approveNestedCheckout('req-disabled', { number: pan, cvc });
+    const outcome = await executeAuthorizedPurchase(await makeContext('req-disabled-commit'), authorityId);
+    expect(outcome).toMatchObject({ status: 'not_placed', reason: 'fill_failed' });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
+    const attempt = await getDb().get<{ resolution: string | null }>(
+      'SELECT resolution FROM gws_ea_browser_purchase_attempts',
+    );
+    expect(attempt?.resolution).toBe('not_committed');
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it('presses the Pay button a processor re-renders once it accepts the card', async () => {
+    expect(RERENDERING_PROCESSOR_FORM).not.toBe(NESTED_PROCESSOR_FORM);
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://accept.authorize.net/e2e/hosted', RERENDERING_PROCESSOR_FORM);
+    const pan = '4111111111111111';
+    const cvc = '7313';
+
+    const authorityId = await approveNestedCheckout('req-rerender', { number: pan, cvc, postal: '94110' });
+    const committed = await executeAuthorizedPurchase(await makeContext('req-rerender-commit'), authorityId);
+    expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  /** After a refused commit: nothing was begun or pressed, and Link's approval was cancelled. */
+  async function expectNothingPlaced(secrets: readonly string[]): Promise<void> {
+    expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
+    expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 0 });
+    expect(await getDb().get('SELECT state FROM gws_ea_browser_payment_intents')).toEqual({ state: 'aborted' });
+    await assertNoSecretInDb(secrets);
+  }
+
+  it('presses nothing once the checkout leaves the approved merchant', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://elsewhere.example/e2e/checkout', '<!doctype html><body><h1>Elsewhere</h1></body>');
+    const pan = '4111111111111111';
+    const cvc = '7314';
+
+    const authorityId = await approveNestedCheckout('req-left', { number: pan, cvc, postal: '94110' });
+    await gotoGuarded('https://elsewhere.example/e2e/checkout', 'req-left-away');
+    expect(await executeAuthorizedPurchase(await makeContext('req-left-commit'), authorityId)).toEqual({
+      status: 'checkout_lapsed',
+      repeat_safe: true,
+    });
+    await expectNothingPlaced([pan, cvc]);
+  }, 45_000);
+
+  it('presses nothing once the approved press sits in a frame from another origin', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    fixture.serve('https://pay.elsewhere.example/e2e/hosted', NESTED_PROCESSOR_FORM);
+    const pan = '4111111111111111';
+    const cvc = '7315';
+
+    const authorityId = await approveNestedCheckout('req-origin', { number: pan, cvc, postal: '94110' });
+    await frameAt('checkout-modal').evaluate(`new Promise((resolve) => {
+      const frame = document.querySelector('iframe');
+      frame.addEventListener('load', resolve, { once: true });
+      frame.src = 'https://pay.elsewhere.example/e2e/hosted';
+    })`);
+    expect(await frameAt('pay.elsewhere.example').evaluate('document.getElementById("pay") !== null')).toBe(true);
+    expect(await executeAuthorizedPurchase(await makeContext('req-origin-commit'), authorityId)).toEqual({
+      status: 'checkout_lapsed',
+      repeat_safe: true,
+    });
+    expect(await frameAt('pay.elsewhere.example').evaluate('window.__payClicks')).toBe(0);
+    await expectNothingPlaced([pan, cvc]);
+  }, 45_000);
+
+  it('presses nothing once the approved card form leaves the checkout', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const pan = '4111111111111111';
+    const cvc = '7316';
+
+    const authorityId = await approveNestedCheckout('req-surface', { number: pan, cvc, postal: '94110' });
+    await frameAt('authorize.net').evaluate(`document.getElementById('cc').closest('label').remove()`);
+    expect(await executeAuthorizedPurchase(await makeContext('req-surface-commit'), authorityId)).toEqual({
+      status: 'checkout_lapsed',
+      repeat_safe: true,
+    });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    await expectNothingPlaced([pan, cvc]);
+  }, 45_000);
+
+  it('pays a processor-hosted checkout once the principal agrees to its policy, naming the processor on the approval', async () => {
+    await enableConnectedLink();
+    const pan = '4111111111111111';
+    const cvc = '7317';
+    fixture.serve(
+      'https://tickets.example/e2e/cart',
+      '<!doctype html><body><h1>Your cart</h1><p>2 x Balcony seats</p></body>',
+    );
+    fixture.serve(
+      'https://checkout.stripe.com/e2e/pay',
+      `<!doctype html><body>
+      <h1>Pay Ticket Hall</h1>
+      <form id="pay-form" onsubmit="return false">
+        <p>2 x Balcony seats</p>
+        <p>Total due $30.00</p>
+        <label>Email <input type="email" value="aya@example.test" /></label>
+        <label>Card number <input id="cc" autocomplete="cc-number" /></label>
+        <label>Expiry <input id="exp" autocomplete="cc-exp" placeholder="MM / YY" /></label>
+        <label>CVC <input id="cvc" autocomplete="cc-csc" /></label>
+        <label>Name on card <input id="name" autocomplete="cc-name" /></label>
+        <label><input id="policy" type="checkbox" /> I acknowledge the non-refundable cancellation policy</label>
+        <button id="pay" type="button">Pay $30.00</button>
+      </form>
+      <div id="done"></div>
+      <script>
+        window.__payClicks = 0;
+        document.getElementById('pay').addEventListener('click', () => {
+          window.__payClicks += 1;
+          if (document.getElementById('policy').checked)
+            document.getElementById('done').innerHTML = '<h2>Thanks for your order</h2><p>Order #TH-3000</p>';
+        });
+      </script>
+    </body>`,
+    );
+    // As the runtime prepares a job's page: it follows the top-level hop from the merchant to the processor's page.
+    await prepareMerchantPage(page);
+    await gotoGuarded('https://tickets.example/e2e/cart', 'req-hosted-cart');
+    await gotoGuarded('https://checkout.stripe.com/e2e/pay', 'req-hosted-nav');
+    const payRef = async (): Promise<ReturnType<typeof refIn>> =>
+      refIn(await observePage(page, async () => undefined), 'Pay $30.00');
+    const charge = { total: '30.00', currency: 'USD', items: ['2 x Balcony seats'] };
+
+    // The organizer's policy needs the principal before Link is asked.
+    expect(await purchase('req-hosted-1', await payRef(), charge)).toMatchObject({
+      status: 'stopped',
+      reason: 'consent_required',
+    });
+    expect(readCliRecords()).toHaveLength(0);
+    const stop = await getDb().get<{ site: string; origin: string; wording: string }>(
+      'SELECT site, origin, wording FROM gws_ea_browser_consent_stops',
+    );
+    if (!stop) throw new Error('expected a recorded consent stop');
+    // As the principal's consent approval records it: on the site and frame origin its stop names.
+    await recordConsentGrant(getDb(), { ...stop, approvalId: 'appr-hosted-policy', principalUserId: PRINCIPAL });
+
+    writeControl({
+      spendRequest: {
+        id: 'sr_hosted',
+        status: 'pending_approval',
+        approvalUrl: 'https://app.link.com/approve/sr_hosted',
+      },
+    });
+    expect(await purchase('req-hosted-2', await payRef(), charge)).toMatchObject({
+      status: 'awaiting_external_approval',
+      site: 'tickets.example',
+    });
+    const createArgs =
+      readCliRecords().find((r) => r.args[0] === 'spend-request' && r.args[1] === 'create')?.args ?? [];
+    // The approval names the page that takes the card, not only the merchant it was entered from.
+    expect(createArgs).toEqual(
+      expect.arrayContaining(['--merchant-name=tickets.example', '--merchant-url=https://checkout.stripe.com']),
+    );
+    expect(createArgs.find((arg) => arg.startsWith('--context='))).toContain('on tickets.example through stripe.com');
+    const statusCard = JSON.parse(sentCards[0].content) as { question: string };
+    expect(statusCard.question).toContain('Checkout on: stripe.com (for tickets.example)');
+
+    writeControl({
+      spendRequest: {
+        id: 'sr_hosted',
+        status: 'approved',
+        card: { number: pan, exp_month: 9, exp_year: 2030, cvc, cardholder_name: 'Alex Morgan' },
+      },
+    });
+    let authorityId: string | undefined;
+    await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
+      authorityId = id;
+    });
+    if (!authorityId) throw new Error('expected the approved payment to queue its commit');
+    const committed = await executeAuthorizedPurchase(await makeContext('req-hosted-commit'), authorityId);
+    expect(committed).toMatchObject({ status: 'placed', order_number: 'TH-3000' });
+    expect(await page.evaluate('window.__payClicks')).toBe(1);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it('places nothing, and records no wording, when an agreement echoes the filled card number', async () => {
+    await enableConnectedLink();
+    const pan = '4111111111111111';
+    const cvc = '7318';
+    const policy = 'I acknowledge the non-refundable cancellation policy';
+    fixture.serve(
+      'https://shop.example/e2e/echo-checkout',
+      `<!doctype html><body>
+      <form id="checkout" onsubmit="return false">
+        <h2>Your order</h2>
+        <p>Walnut cutting board x 1</p>
+        <p>Order total $42.00</p>
+        <label>Card number <input id="cc" autocomplete="cc-number" /></label>
+        <label>Expiry <input id="exp" autocomplete="cc-exp" placeholder="MM / YY" /></label>
+        <label>CVC <input id="cvc" autocomplete="cc-csc" /></label>
+        <label>Name on card <input id="name" autocomplete="cc-name" /></label>
+        <label><input id="policy" type="checkbox" /> <span id="wording">${policy}</span></label>
+        <button id="pay" type="button">Pay $42.00</button>
+      </form>
+      <script>
+        window.__payClicks = 0;
+        document.getElementById('cc').addEventListener('input', (event) => {
+          document.getElementById('wording').textContent = '${policy} for card ' + event.target.value;
+        });
+        document.getElementById('pay').addEventListener('click', () => { window.__payClicks += 1; });
+      </script>
+    </body>`,
+    );
+    await gotoGuarded('https://shop.example/e2e/echo-checkout', 'req-echo-nav');
+    const payRef = async (): Promise<ReturnType<typeof refIn>> =>
+      refIn(await observePage(page, async () => undefined), 'Pay $42.00');
+    const charge = { total: '42.00', currency: 'USD', items: ['Walnut cutting board x 1'] };
+
+    expect(await purchase('req-echo-1', await payRef(), charge)).toMatchObject({ status: 'stopped' });
+    const stop = await getDb().get<{ site: string; origin: string; wording: string }>(
+      'SELECT site, origin, wording FROM gws_ea_browser_consent_stops',
+    );
+    if (!stop) throw new Error('expected a recorded consent stop');
+    expect(stop.wording).toBe(policy);
+    await recordConsentGrant(getDb(), { ...stop, approvalId: 'appr-echo-policy', principalUserId: PRINCIPAL });
+
+    writeControl({
+      spendRequest: { id: 'sr_echo', status: 'pending_approval', approvalUrl: 'https://app.link.com/approve/sr_echo' },
+    });
+    expect(await purchase('req-echo-2', await payRef(), charge)).toMatchObject({
+      status: 'awaiting_external_approval',
+    });
+    writeControl({
+      spendRequest: {
+        id: 'sr_echo',
+        status: 'approved',
+        card: { number: pan, exp_month: 9, exp_year: 2030, cvc, cardholder_name: 'Alex Morgan' },
+      },
+    });
+    let authorityId: string | undefined;
+    await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
+      authorityId = id;
+    });
+    if (!authorityId) throw new Error('expected the approved payment to queue its commit');
+
+    const outcome = await executeAuthorizedPurchase(await makeContext('req-echo-commit'), authorityId);
+    expect(outcome).toMatchObject({ status: 'not_placed', reason: 'consent_unsettled' });
+    expect(JSON.stringify(outcome)).not.toContain(pan);
+    expect(await page.evaluate('window.__payClicks')).toBe(0);
+    expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
+    const stops = await getDb().all<{ wording: string }>('SELECT wording FROM gws_ea_browser_consent_stops');
+    expect(stops).toEqual([{ wording: policy }]);
+    await assertNoSecretInDb([pan, cvc]);
+  }, 45_000);
+
+  it('completes host_card PURCHASE_APPROVAL flow end-to-end and settles an unconfirmed intent from the order email', async () => {
     const pan = '4532015112830366';
     const cvc = '6194';
     const createAuth = vi.fn(async () => ({
@@ -881,9 +1204,13 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const payRef = refIn(obs, 'Pay $35.00');
 
     // Step 1: purchase creates PURCHASE_APPROVAL card and holds host_card intent in awaiting_approval (external_request_id = NULL).
-    const first = await executeBrowserPurchase(await makeContext('req-hc-1'), { operation: 'commit', target: payRef });
+    const first = await purchase('req-hc-1', payRef, { total: '35.00', currency: 'USD', items: ['Monitor Stand × 1'] });
     expect(first).toMatchObject({ status: 'awaiting_principal' });
     expect(createAuth).not.toHaveBeenCalled();
+    const purchaseCard = JSON.parse(sentCards[0].content) as { question: string; pictures?: number };
+    expect(purchaseCard.question).toContain("can't be charged more than the total");
+    expect(purchaseCard.question).toContain('Total: $35.00 (USD)');
+    expect(purchaseCard.pictures).toBe(1);
 
     const approvalRow = await getDb().get<{ approval_id: string }>(
       'SELECT approval_id FROM pending_approvals WHERE action = ?',
@@ -910,7 +1237,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(issueCred).toHaveBeenCalledWith('hc_sr_1', 'card');
     expect((await new PaymentIntentStore(getDb()).get(liveAuthority!.payment_intent_id!))?.state).toBe('committed');
 
-    // Step 4: Verify reconcilePurchaseAttempt reconciles a linked unconfirmed payment intent on page proof.
+    // Step 4: an unconfirmed connector charge has no host-read contact email to bind a later confirmation page to it,
+    // so it settles from the order email, and that recording settles the linked payment intent.
     await getDb().run(
       "UPDATE gws_ea_browser_payment_intents SET state = 'unconfirmed' WHERE id = ?",
       liveAuthority!.payment_intent_id!,
@@ -927,7 +1255,15 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       new PurchaseAuthorityStore(getDb()),
       makeFakeQueue(),
     );
-    expect(reconciled).toMatchObject({ status: 'confirmed_placed', order_number: 'HOSTCARD-771' });
+    expect(reconciled).toMatchObject({ status: 'inconclusive' });
+    expect((await new PaymentIntentStore(getDb()).get(liveAuthority!.payment_intent_id!))?.state).toBe('unconfirmed');
+    const { session: mainSession } = await resolveSession('main', 'dm-principal', null, 'agent-shared');
+    const recorded = await recordPurchaseOutcome(
+      { thread: job.thread_id, attempt_id: liveAuthority!.attempt_id, outcome: 'placed', source: 'email' },
+      mainSession,
+      () => makeFakeQueue(),
+    );
+    expect(recorded).toMatchObject({ status: 'recorded', outcome: 'placed' });
     expect((await new PaymentIntentStore(getDb()).get(liveAuthority!.payment_intent_id!))?.state).toBe('committed');
     await assertNoSecretInDb([pan, cvc]);
   }, 30_000);

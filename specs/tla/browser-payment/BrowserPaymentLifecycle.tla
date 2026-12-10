@@ -4,7 +4,8 @@ EXTENDS Naturals
 CONSTANTS
     FixAtomicClaim,          \* TRUE: atomic CAS transitions in SQLite; FALSE: non-atomic read-then-write
     FixRevokingOutbox,       \* TRUE: durable 'revoking' state retried by sweeper until provider confirms cancel
-    FixCreatingOrphanLookup  \* TRUE: crash in 'creating'/'issuing'(pre-extId) checks provider for orphan and revokes it
+    FixCreatingOrphanLookup, \* TRUE: crash in 'creating'/'issuing'(pre-extId) checks provider for orphan and revokes it
+    FixPressOnApprovedCheckout \* TRUE: the press re-checks the merchant and its origin after the fill, just before it presses
 
 VARIABLES
     intentState,             \* 10 persisted states + "none" (pre-insert)
@@ -17,8 +18,8 @@ VARIABLES
     extIdKnown,              \* Whether DB persisted external_request_id
     extEverApproved,         \* Ghost: principal approved (in external provider or via GWS-EA host_card)
     instrumentMode,          \* "none" | "card" | "lpt"
-    checkoutDrifted,         \* Whether live merchant checkout materially changed after authorization
-    checkoutDriftedAtPress,  \* Ghost: whether checkout had drifted when commit press ran
+    checkoutLeft,            \* Whether the tab left the approved merchant, or the press its approved origin
+    checkoutLeftAtPress,     \* Ghost: whether the checkout had left when the commit press ran
     secretsInDom,            \* Whether PAN/CVC/LPT currently sits in Chrome DOM fields
     cardTouchedChrome,       \* Ghost: PAN/CVC ever entered Chrome
     lptExchanged,            \* Whether LPT token exchange completed in Stripe iframe
@@ -32,8 +33,8 @@ VARIABLES
 
 vars == <<
     intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-    extState, extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-    checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+    extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+    checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
     siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount
 >>
 
@@ -71,8 +72,8 @@ Init ==
     /\ extIdKnown = FALSE
     /\ extEverApproved = FALSE
     /\ instrumentMode = "none"
-    /\ checkoutDrifted = FALSE
-    /\ checkoutDriftedAtPress = FALSE
+    /\ checkoutLeft = FALSE
+    /\ checkoutLeftAtPress = FALSE
     /\ secretsInDom = FALSE
     /\ cardTouchedChrome = FALSE
     /\ lptExchanged = FALSE
@@ -98,7 +99,7 @@ StartCreateExternal(mode) ==
     /\ instrumentMode' = mode
     /\ workerPc' = "creating_call"
     /\ UNCHANGED <<authState, attemptRes, intentCancel, jobCancel, extState, extIdKnown,
-                   extEverApproved, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   extEverApproved, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, hostCrashed, crashCount>>
 
@@ -112,7 +113,7 @@ StartHostCard ==
     /\ intentState' = "awaiting_approval"
     /\ instrumentMode' = "card"
     /\ UNCHANGED <<authState, attemptRes, intentCancel, jobCancel, extState, extIdKnown,
-                   extEverApproved, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   extEverApproved, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -126,7 +127,7 @@ PrincipalApprovesHostCard ==
     /\ authState' = "live"
     /\ extEverApproved' = TRUE
     /\ UNCHANGED <<approvalMode, attemptRes, intentCancel, jobCancel, extState, extIdKnown,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -138,8 +139,8 @@ ProviderCreateAccepts ==
     /\ extState = "none"
     /\ extState' \in {"pending", "requires_action"}
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
 \* Worker persists external_request_id and transitions based on exact returned status.
@@ -171,7 +172,7 @@ FinishCreateSuccess ==
                /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
                /\ UNCHANGED authState
     /\ UNCHANGED <<approvalMode, attemptRes, extState, extEverApproved, instrumentMode,
-                   checkoutDrifted, checkoutDriftedAtPress, secretsInDom, cardTouchedChrome,
+                   checkoutLeft, checkoutLeftAtPress, secretsInDom, cardTouchedChrome,
                    lptExchanged, siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 FinishCreateFailed ==
@@ -184,7 +185,7 @@ FinishCreateFailed ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, authState, attemptRes, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, hostCrashed, crashCount>>
 
@@ -196,7 +197,7 @@ PrincipalApprovesInProvider ==
     /\ extState' = "approved"
     /\ extEverApproved' = TRUE
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, instrumentMode, checkoutDrifted, checkoutDriftedAtPress,
+                   extIdKnown, instrumentMode, checkoutLeft, checkoutLeftAtPress,
                    secretsInDom, cardTouchedChrome, lptExchanged, siteBlocked, pressCount,
                    fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -204,16 +205,16 @@ PrincipalDeclinesInProvider ==
     /\ extState \in {"pending", "requires_action"}
     /\ extState' = "declined"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
 ProviderRequestExpires ==
     /\ extState \in {"pending", "requires_action", "approved"}
     /\ extState' = "expired"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
 HostCardExpires ==
@@ -222,24 +223,27 @@ HostCardExpires ==
     /\ intentState = "awaiting_approval"
     /\ intentState' = "aborted"
     /\ UNCHANGED <<approvalMode, authState, attemptRes, intentCancel, jobCancel, extState,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
 ProviderStepUpRequired ==
     /\ extState = "pending"
     /\ extState' = "requires_action"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
-MerchantCheckoutDrifts ==
-    /\ ~checkoutDrifted
-    /\ intentState \in {"awaiting_approval", "requires_action", "approved_ready", "issuing"}
-    /\ checkoutDrifted' = TRUE
+\* The host reads no total from the page: a higher charge is the connector's to decline. What the host binds is the
+\* merchant site and the press's origin, and the page can leave either at any point before the press.
+CheckoutLeavesApprovedMerchant ==
+    /\ ~checkoutLeft
+    /\ \/ intentState \in {"awaiting_approval", "requires_action", "approved_ready", "issuing"}
+       \/ intentState = "committing" /\ workerPc = "filling_and_pressing"
+    /\ checkoutLeft' = TRUE
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutDriftedAtPress,
+                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeftAtPress,
                    secretsInDom, cardTouchedChrome, lptExchanged, siteBlocked, pressCount,
                    fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -254,8 +258,8 @@ PollerRead ==
     /\ pollerSeen = "none"
     /\ pollerSeen' = extState
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, workerPc, hostCrashed, crashCount>>
 
 PollerApply ==
@@ -292,7 +296,7 @@ PollerApply ==
                       /\ pollerSeen' = "none"
                       /\ UNCHANGED <<intentState, authState>>
     /\ UNCHANGED <<approvalMode, attemptRes, intentCancel, jobCancel, extState, extIdKnown,
-                   extEverApproved, instrumentMode, checkoutDrifted, checkoutDriftedAtPress,
+                   extEverApproved, instrumentMode, checkoutLeft, checkoutLeftAtPress,
                    secretsInDom, cardTouchedChrome, lptExchanged, siteBlocked, pressCount,
                    fillCount, workerPc, hostCrashed, crashCount>>
 
@@ -307,14 +311,14 @@ WorkerClaimCommit ==
     /\ IF FixAtomicClaim THEN ~CancelActive ELSE TRUE
     /\ workerPc' = "commit_reverify_1"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerReverify1 ==
     /\ ~hostCrashed
     /\ workerPc = "commit_reverify_1"
-    /\ IF checkoutDrifted \/ (FixAtomicClaim /\ CancelActive)
+    /\ IF checkoutLeft \/ (FixAtomicClaim /\ CancelActive)
           THEN /\ intentState' = IF FixRevokingOutbox /\ extState \notin {"none", "cancelled", "declined", "expired"}
                                     THEN "revoking"
                                     ELSE "aborted"
@@ -324,7 +328,7 @@ WorkerReverify1 ==
                /\ workerPc' = "issuing_call"
                /\ UNCHANGED authState
     /\ UNCHANGED <<approvalMode, attemptRes, intentCancel, jobCancel, extState, extIdKnown,
-                   extEverApproved, instrumentMode, checkoutDrifted, checkoutDriftedAtPress,
+                   extEverApproved, instrumentMode, checkoutLeft, checkoutLeftAtPress,
                    secretsInDom, cardTouchedChrome, lptExchanged, siteBlocked, pressCount,
                    fillCount, pollerSeen, hostCrashed, crashCount>>
 
@@ -337,8 +341,8 @@ HostCardProviderCreatesInIssuing ==
     /\ extState = "none"
     /\ extState' = "approved"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
 WorkerIssueSucceeds ==
@@ -354,8 +358,8 @@ WorkerIssueSucceeds ==
                /\ secretsInDom' = TRUE
           ELSE UNCHANGED <<fillCount, lptExchanged, secretsInDom>>
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, cardTouchedChrome, siteBlocked, pressCount,
+                   extState, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, cardTouchedChrome, siteBlocked, pressCount,
                    pollerSeen, hostCrashed, crashCount>>
 
 WorkerIssueOrLptFails ==
@@ -371,14 +375,14 @@ WorkerIssueOrLptFails ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, attemptRes, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, cardTouchedChrome,
                    lptExchanged, siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerBeginCommit ==
     /\ ~hostCrashed
     /\ workerPc = "commit_reverify_2"
     /\ intentState = "issuing"
-    /\ IF checkoutDrifted \/ (FixAtomicClaim /\ CancelActive)
+    /\ IF FixAtomicClaim /\ CancelActive
           THEN /\ intentState' = IF FixRevokingOutbox /\ extState \notin {"none", "cancelled", "declined", "expired"}
                                     THEN "revoking"
                                     ELSE "aborted"
@@ -394,15 +398,16 @@ WorkerBeginCommit ==
                /\ workerPc' = "filling_and_pressing"
                /\ UNCHANGED <<intentCancel, jobCancel, secretsInDom>>
     /\ UNCHANGED <<approvalMode, extState, extIdKnown, extEverApproved, instrumentMode,
-                   checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome, lptExchanged,
+                   checkoutLeft, checkoutLeftAtPress, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerFillAndPressSucceeds ==
     /\ ~hostCrashed
     /\ workerPc = "filling_and_pressing"
     /\ intentState = "committing"
+    /\ IF FixPressOnApprovedCheckout THEN ~checkoutLeft ELSE TRUE
     /\ pressCount' = pressCount + 1
-    /\ checkoutDriftedAtPress' = checkoutDrifted
+    /\ checkoutLeftAtPress' = checkoutLeft
     /\ IF instrumentMode = "card"
           THEN /\ fillCount' = fillCount + 1
                /\ cardTouchedChrome' = TRUE
@@ -410,14 +415,15 @@ WorkerFillAndPressSucceeds ==
           ELSE UNCHANGED <<fillCount, cardTouchedChrome, secretsInDom>>
     /\ workerPc' = "awaiting_confirm"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
+                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
                    lptExchanged, siteBlocked, pollerSeen, hostCrashed, crashCount>>
 
+\* A fill that fails, a press that never enables or stops for consent, or one refused because the checkout left,
+\* in either instrument mode: nothing was pressed.
 WorkerFillFailsBeforePress ==
     /\ ~hostCrashed
     /\ workerPc = "filling_and_pressing"
     /\ intentState = "committing"
-    /\ instrumentMode = "card"
     /\ attemptRes' = "not_committed"
     /\ authState' = "revoked"
     /\ secretsInDom' = FALSE
@@ -428,7 +434,7 @@ WorkerFillFailsBeforePress ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, extState, extIdKnown, extEverApproved, instrumentMode,
-                   checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome, lptExchanged,
+                   checkoutLeft, checkoutLeftAtPress, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerConfirmPlaced ==
@@ -443,7 +449,7 @@ WorkerConfirmPlaced ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, extState, extIdKnown, extEverApproved, instrumentMode,
-                   checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome, lptExchanged,
+                   checkoutLeft, checkoutLeftAtPress, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerMerchantDeclines ==
@@ -460,7 +466,7 @@ WorkerMerchantDeclines ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, extState, extIdKnown, extEverApproved, instrumentMode,
-                   checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome, lptExchanged,
+                   checkoutLeft, checkoutLeftAtPress, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 WorkerUnconfirmed ==
@@ -475,7 +481,7 @@ WorkerUnconfirmed ==
     /\ IF intentCancel = "cancel_requested" THEN intentCancel' = "cancelled" ELSE UNCHANGED intentCancel
     /\ IF jobCancel = "cancel_requested" THEN jobCancel' = "cancelled" ELSE UNCHANGED jobCancel
     /\ UNCHANGED <<approvalMode, attemptRes, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, cardTouchedChrome,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, cardTouchedChrome,
                    lptExchanged, pressCount, fillCount, pollerSeen, hostCrashed, crashCount>>
 
 \* ------------------------------------------------------------------
@@ -489,7 +495,7 @@ ReconcilePlaced ==
     /\ intentState' = "committed"
     /\ siteBlocked' = FALSE
     /\ UNCHANGED <<approvalMode, intentCancel, jobCancel, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, pressCount, fillCount, pollerSeen, workerPc,
                    hostCrashed, crashCount>>
 
@@ -503,7 +509,7 @@ ReconcileNotPlaced ==
                          THEN "revoking"
                          ELSE "aborted"
     /\ UNCHANGED <<approvalMode, intentCancel, jobCancel, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, pressCount, fillCount, pollerSeen, workerPc,
                    hostCrashed, crashCount>>
 
@@ -523,7 +529,7 @@ CancelIntentRequested ==
                                     THEN "revoking"
                                     ELSE "aborted"
     /\ UNCHANGED <<approvalMode, attemptRes, jobCancel, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -540,7 +546,7 @@ CancelJobRequested ==
                                     THEN "revoking"
                                     ELSE "aborted"
     /\ UNCHANGED <<approvalMode, attemptRes, intentCancel, extState, extIdKnown, extEverApproved,
-                   instrumentMode, checkoutDrifted, checkoutDriftedAtPress, secretsInDom,
+                   instrumentMode, checkoutLeft, checkoutLeftAtPress, secretsInDom,
                    cardTouchedChrome, lptExchanged, siteBlocked, pressCount, fillCount,
                    pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -555,7 +561,7 @@ SweepRevokeProvider ==
           ELSE UNCHANGED extState
     /\ intentState' = "aborted"
     /\ UNCHANGED <<approvalMode, authState, attemptRes, intentCancel, jobCancel, extIdKnown,
-                   extEverApproved, instrumentMode, checkoutDrifted, checkoutDriftedAtPress,
+                   extEverApproved, instrumentMode, checkoutLeft, checkoutLeftAtPress,
                    secretsInDom, cardTouchedChrome, lptExchanged, siteBlocked, pressCount,
                    fillCount, pollerSeen, workerPc, hostCrashed, crashCount>>
 
@@ -571,8 +577,8 @@ HostCrash ==
     /\ workerPc' = "idle"
     /\ pollerSeen' = "none"
     /\ UNCHANGED <<intentState, approvalMode, authState, attemptRes, intentCancel, jobCancel,
-                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
+                   extState, extIdKnown, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, secretsInDom, cardTouchedChrome, lptExchanged,
                    siteBlocked, pressCount, fillCount>>
 
 StartupRecovery ==
@@ -609,8 +615,8 @@ StartupRecovery ==
               /\ UNCHANGED <<attemptRes, extIdKnown>>
          [] OTHER ->
               UNCHANGED <<intentState, authState, attemptRes, intentCancel, jobCancel, siteBlocked, extIdKnown>>
-    /\ UNCHANGED <<approvalMode, extState, extEverApproved, instrumentMode, checkoutDrifted,
-                   checkoutDriftedAtPress, cardTouchedChrome, lptExchanged, pressCount,
+    /\ UNCHANGED <<approvalMode, extState, extEverApproved, instrumentMode, checkoutLeft,
+                   checkoutLeftAtPress, cardTouchedChrome, lptExchanged, pressCount,
                    fillCount, pollerSeen, workerPc, crashCount>>
 
 \* ------------------------------------------------------------------
@@ -630,7 +636,7 @@ Next ==
     \/ ProviderRequestExpires
     \/ HostCardExpires
     \/ ProviderStepUpRequired
-    \/ MerchantCheckoutDrifts
+    \/ CheckoutLeavesApprovedMerchant
     \/ PollerRead
     \/ PollerApply
     \/ WorkerClaimCommit
@@ -686,8 +692,8 @@ TypeOK ==
     /\ extIdKnown \in BOOLEAN
     /\ extEverApproved \in BOOLEAN
     /\ instrumentMode \in {"none", "card", "lpt"}
-    /\ checkoutDrifted \in BOOLEAN
-    /\ checkoutDriftedAtPress \in BOOLEAN
+    /\ checkoutLeft \in BOOLEAN
+    /\ checkoutLeftAtPress \in BOOLEAN
     /\ secretsInDom \in BOOLEAN
     /\ cardTouchedChrome \in BOOLEAN
     /\ lptExchanged \in BOOLEAN
@@ -703,7 +709,7 @@ SingleCommitAtMostOnce == pressCount <= 1
 
 NoFillWithoutApproval == fillCount > 0 => extEverApproved
 
-NoFillOnCheckoutDrift == pressCount > 0 => ~checkoutDriftedAtPress
+NoPressOffApprovedCheckout == pressCount > 0 => ~checkoutLeftAtPress
 
 BeginBeforeCardChromeFill == cardTouchedChrome => attemptRes /= "none"
 
