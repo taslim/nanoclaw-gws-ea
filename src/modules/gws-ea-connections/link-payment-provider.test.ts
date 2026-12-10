@@ -381,6 +381,28 @@ describe('link-payment-provider', () => {
     });
   });
 
+  it('refuses a spend request answer that is not the one-item array link-cli streams it in', async () => {
+    writePolicy(true);
+    await connectLinkApp();
+    writeAuthFile();
+    writeControl({ spendRequest: { id: 'sr_bare', bareStreamedOutput: true } });
+    const provider = createLinkPaymentProvider({ store: async () => store });
+
+    const created = await provider.createAuthorization({
+      intentId: 'intent-bare',
+      idempotencyKey: 'idem-bare',
+      instrumentKind: 'card',
+      merchantName: 'Shop',
+      merchantUrl: 'https://shop.example',
+      amountMinor: 1000,
+      currency: 'USD',
+      context: 'Checkout for $10.00 USD',
+      lineItems: [{ name: 'Item', quantity: 1 }],
+      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1000 }],
+    });
+    expect(created).toEqual({ ok: false, reason: 'error', message: 'Link returned an unexpected answer.' });
+  });
+
   it('polls authorization, finds orphan by metadata, and issues card (cleaning tmp) and LPT credentials', async () => {
     writePolicy(true);
     await connectLinkApp();

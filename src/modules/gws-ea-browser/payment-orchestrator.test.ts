@@ -773,7 +773,7 @@ describe('payment-orchestrator', () => {
     const { hooks } = makeHooks();
 
     const answer = await startPaymentIntent(makeContext('req-err-orphan'), sampleFacts(), {}, sampleSurface(), hooks);
-    expect(answer).toEqual({ status: 'payment_declined', reason: 'error', repeat_safe: false });
+    expect(answer).toEqual({ status: 'payment_declined', provider: 'Link', reason: 'error', repeat_safe: false });
 
     const rows = await getDb().all<{ id: string; state: string; external_request_id: string | null }>(
       'SELECT id,state,external_request_id FROM gws_ea_browser_payment_intents WHERE job_id = ?',

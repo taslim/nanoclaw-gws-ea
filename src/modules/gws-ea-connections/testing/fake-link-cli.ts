@@ -37,6 +37,7 @@ export interface FakeLinkSpendRequestConfig {
   readonly retrieveError?: string;
   readonly cancelError?: string;
   readonly authRefused?: boolean;
+  readonly bareStreamedOutput?: boolean;
 }
 
 export interface FakeLinkControl {
@@ -209,8 +210,12 @@ if (args.includes('--mcp')) {
     const jsonOut = (payload: unknown): void => {
       process.stdout.write(`${JSON.stringify(payload)}\n`);
     };
+    // As link-cli 1.7.0 prints them under --format json: create, request-approval and retrieve stream, so their one
+    // item comes inside an array; list and cancel print their value; a failure prints an error object and exits 1.
+    const streamedOut = (payload: Record<string, unknown>): void =>
+      jsonOut(sr.bareStreamedOutput ? payload : [payload]);
     const jsonErr = (message: string): never => {
-      process.stdout.write(`${JSON.stringify({ error: { message } })}\n`);
+      process.stdout.write(`${JSON.stringify({ code: 'UNKNOWN', message })}\n`);
       process.exit(1);
     };
     const readSpendRequests = (): Record<string, Record<string, unknown>> => {
@@ -256,7 +261,7 @@ if (args.includes('--mcp')) {
         };
         requests[id] = createdPayload;
         writeSpendRequests(requests);
-        jsonOut(createdPayload);
+        streamedOut(createdPayload);
       } else {
         const createdPayload: Record<string, unknown> = {
           id,
@@ -267,7 +272,7 @@ if (args.includes('--mcp')) {
         };
         requests[id] = createdPayload;
         writeSpendRequests(requests);
-        jsonOut(createdPayload);
+        streamedOut(createdPayload);
       }
     } else if (command === 'request-approval') {
       if (sr.requestApprovalError) jsonErr(sr.requestApprovalError);
@@ -292,18 +297,18 @@ if (args.includes('--mcp')) {
       };
       requests[id] = { id, ...updatedPayload };
       writeSpendRequests(requests);
-      jsonOut(updatedPayload);
+      streamedOut(updatedPayload);
     } else if (command === 'retrieve') {
       if (sr.retrieveError) jsonErr(sr.retrieveError);
       const id = args[2] ?? sr.id ?? 'sr_fake_001';
       if (args.includes('--next-action')) {
-        jsonOut({ next_action: sr.nextAction ?? null });
+        streamedOut({ next_action: sr.nextAction ?? null });
       } else {
         const include = flagValue('include');
         const outputFile = flagValue('output-file');
         if (include === 'card' && outputFile && sr.rawCardFileContent !== undefined) {
           fs.writeFileSync(outputFile, sr.rawCardFileContent, { mode: 0o600 });
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             card_output_file: outputFile,
@@ -317,13 +322,13 @@ if (args.includes('--mcp')) {
             }),
             { mode: 0o600 },
           );
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             card_output_file: outputFile,
           });
         } else {
-          jsonOut({
+          streamedOut({
             id,
             status: sr.status ?? 'approved',
             ...(sr.approvalUrl ? { approval_url: sr.approvalUrl } : {}),
@@ -339,7 +344,7 @@ if (args.includes('--mcp')) {
       if (sr.listRawResponse !== undefined) {
         jsonOut(sr.listRawResponse);
       } else {
-        jsonOut({ data: sr.listItems ?? [] });
+        jsonOut(sr.listItems ?? []);
       }
     } else if (command === 'cancel') {
       if (sr.cancelError) jsonErr(sr.cancelError);
