@@ -5,10 +5,12 @@ import { isPaymentFrameUrl, isStripePaymentFrameUrl, paymentDestinationSitesForC
 import type { HeldRequest } from './document-gate.js';
 import {
   formatPanVariants,
+  pageHostnameIsPrivate,
   pageMayShowSecret,
   pageTextHoldsPaymentSecret,
   redactPageData,
   redactPageText,
+  registerPageAccount,
   registerPagePaymentSecrets,
   registerPageRedaction,
   releasePagePaymentSecrets,
@@ -165,6 +167,74 @@ describe('registerPagePaymentSecrets redaction without 3-digit CVC oracle', () =
     // Rollback must remove newly-added active/unbound secret entries while preserving lifetime redaction.
     expect(await pageMayShowSecret(failingPage)).toBe(false);
     expect(redactPageText(failingPage, '4242424242424242')).toBe('[redacted]');
+  });
+});
+
+describe('saved account names', () => {
+  it('labels a whole account name in any case, never one inside a longer word', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'art', '[art]');
+    registerPageAccount(page, 'Rowan@Example.com', '[rowan]');
+    expect(redactPageText(page, 'Start as Art or ART today')).toBe('Start as [art] or [art] today');
+    expect(redactPageText(page, 'Signed in as ROWAN@example.com.')).toBe('Signed in as [rowan].');
+    expect(redactPageText(page, 'https://shop.example/u?email=rowan%40example.com')).toBe(
+      'https://shop.example/u?email=[rowan]',
+    );
+    expect(sanitizeBrowserUrl(page, 'https://smartshop.example/start?email=rowan%40example.com')).toBe(
+      'https://smartshop.example/start',
+    );
+    expect(pageHostnameIsPrivate(page, 'smartshop.example')).toBe(false);
+    expect(pageHostnameIsPrivate(page, 'art.example')).toBe(true);
+  });
+
+  it('keeps a secret whole and unlabeled even where it holds or matches an account name', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'rowan@example.com', '[rowan]');
+    registerPageRedaction(page, 'x-rowan@example.com');
+    registerPageRedaction(page, 'Rowan@Example.com');
+    expect(redactPageText(page, 'x-rowan@example.com and rowan@example.com')).toBe('[redacted] and [redacted]');
+  });
+
+  it('reads a hyphen between name characters as part of one name, and a percent escape as an edge', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'art', '[art]');
+    registerPageAccount(page, 'rowan', '[rowan]');
+    expect(redactPageText(page, 'art-deco, pop-art, Art - and Art-')).toBe('art-deco, pop-art, [art] - and [art]-');
+    expect(redactPageText(page, 'https://shop.example/u%2Frowan?q=%22rowan%22')).toBe(
+      'https://shop.example/u%2F[rowan]?q=%22[rowan]%22',
+    );
+    expect(sanitizeBrowserUrl(page, 'https://shop.example/u%2Frowan')).toBe('https://shop.example');
+  });
+
+  it('labels a name in the spelling it was saved with, from the latest login to name it', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'İlker', '[ilker]');
+    expect(redactPageText(page, 'Hi İlker and İLKER')).toBe('Hi [ilker] and [ilker]');
+    registerPageAccount(page, 'rowan@example.com', '[first site]');
+    registerPageAccount(page, 'Rowan@Example.com', '[second site]');
+    expect(redactPageText(page, 'rowan@example.com')).toBe('[second site]');
+    registerPageAccount(page, 'rowan@example.com', '[first site]');
+    expect(redactPageText(page, 'ROWAN@example.com')).toBe('[first site]');
+  });
+
+  it('leaves text a redaction wrote as written, however often the text is redacted again', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'principal', "[the principal's saved username (lg_1)]");
+    registerPageAccount(page, 'Redacted', "[the assistant's saved username (lg_2)]");
+    registerPageRedaction(page, 'hunter2');
+    const once = redactPageText(page, 'principal typed hunter2 as redacted, see https://x.example/?token=a');
+    expect(once).toBe(
+      "[the principal's saved username (lg_1)] typed [redacted] as [the assistant's saved username (lg_2)], see [redacted URL]",
+    );
+    expect(redactPageText(page, once)).toBe(once);
+  });
+
+  it('scrubs a secret-bearing address before labeling a name inside it', () => {
+    const page = fakePage();
+    registerPageAccount(page, 'token', '[token]');
+    expect(redactPageText(page, 'Open https://x.example/?token=opaque123 as token')).toBe(
+      'Open [redacted URL] as [token]',
+    );
   });
 });
 

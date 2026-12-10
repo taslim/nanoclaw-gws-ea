@@ -10,8 +10,10 @@ import {
   browserPageReplayUrl,
   collectSecretFields,
   mainDocumentLoader,
+  pageTextRedactor,
   redactPageText,
   redactPageData,
+  registerPageAccount,
   type BrowserReplayUrl,
 } from './page-privacy.js';
 import type { CookieBannerReport } from './cookie-banners.js';
@@ -273,6 +275,35 @@ function nodeProperties(node: AriaNode, indent: string): string[] {
   return ['url', 'placeholder'].flatMap((key) =>
     typeof node[key] === 'string' ? [`${indent}  - /${key}: ${JSON.stringify(node[key])}`] : [],
   );
+}
+
+/** Playwright's own vocabulary, never page text: refs stay findable and roles readable whatever a saved value is. */
+const ARIA_STRUCTURE_KEYS = new Set([
+  'role',
+  'ref',
+  'cursor',
+  'checked',
+  'disabled',
+  'expanded',
+  'active',
+  'invalid',
+  'level',
+  'pressed',
+  'selected',
+  'box',
+]);
+/** Redacted before serialization, so a value matches as the page holds it, before JSON quoting escapes it. */
+function redactAriaTree(page: Page, tree: unknown): unknown {
+  const redact = pageTextRedactor(page);
+  const visit = (item: unknown): unknown => {
+    if (typeof item === 'string') return redact(item);
+    if (Array.isArray(item)) return item.map(visit);
+    if (!isRecord(item)) return item;
+    return Object.fromEntries(
+      Object.entries(item).map(([key, child]) => [key, ARIA_STRUCTURE_KEYS.has(key) ? child : visit(child)]),
+    );
+  };
+  return visit(tree);
 }
 
 /** Page text stays JSON-quoted, so it can never read as a line of its own. */
@@ -564,9 +595,13 @@ export function observedPageText(page: Page): string {
   return stateFor(page).text;
 }
 
+export interface VaultSiteInfo {
+  readonly info: Record<string, unknown>;
+  readonly accounts: readonly { readonly name: string; readonly label: string }[];
+}
 interface BrowserSiteInfo {
   recipes?(origin: string): Promise<Record<string, unknown>>;
-  vault?(origins: readonly string[], assertActive: () => Promise<void>): Promise<Record<string, unknown>>;
+  vault?(origins: readonly string[], assertActive: () => Promise<void>): Promise<VaultSiteInfo>;
 }
 let siteInfo: BrowserSiteInfo = {};
 /** Set by the composition; neither reader receives a Page or a native handle. */
@@ -586,12 +621,12 @@ export interface ObservePageOptions {
 }
 
 /** Allows optional site metadata up to ten seconds, reserving a second for the required answer. */
-async function optionalSiteInfo(
-  work: (assertActive: () => Promise<void>) => Promise<Record<string, unknown>>,
-  unavailable: Record<string, unknown>,
+async function optionalSiteInfo<T>(
+  work: (assertActive: () => Promise<void>) => Promise<T>,
+  unavailable: T,
   assertActive: (() => Promise<void>) | undefined,
   options: ObservePageOptions,
-): Promise<Record<string, unknown>> {
+): Promise<T> {
   const allowance = Math.min(10_000, Math.max(0, (options.remaining?.() ?? 11_000) - 1_000));
   if (!allowance || options.signal?.aborted) return unavailable;
   let active = true;
@@ -622,6 +657,22 @@ interface PageRead {
   readonly delta?: { removed: string[]; added: string[] };
 }
 
+async function assertWithinCurrent(
+  page: Page,
+  state: PageObservationState,
+  tree: unknown,
+  within: BrowserRef,
+): Promise<void> {
+  if (within.generation < state.minValidGeneration) throw new BrowserRefError('stale_ref', 'document_changed');
+  const withinPrefix = /^(f\d+)e\d+$/u.exec(within.ref)?.[1];
+  if (
+    withinPrefix &&
+    (!state.scope || !(await frameCurrent(page, state, tree, state.scope, withinPrefix, within.generation)))
+  )
+    throw new BrowserRefError('stale_ref', 'frame_changed');
+  if (!findRef(ariaNodes(tree), within.ref)) throw new BrowserRefError('stale_ref', 'ref_not_found');
+}
+
 async function readPage(
   page: Page,
   assertActive: (() => Promise<void>) | undefined,
@@ -637,43 +688,9 @@ async function readPage(
     remaining: options.remaining,
     signal: options.signal,
   });
-  const url = structure.url;
-  const roots = ariaNodes(structure.tree);
-  state.text = presentNodes(roots);
-  let snapshot: string;
-  let delta: PageRead['delta'];
-  if (options.within) {
-    if (options.within.generation < state.minValidGeneration) {
-      throw new BrowserRefError('stale_ref', 'document_changed');
-    }
-    const withinPrefix = /^(f\d+)e\d+$/u.exec(options.within.ref)?.[1];
-    if (withinPrefix) {
-      if (
-        !state.scope ||
-        !(await frameCurrent(page, state, structure.tree, state.scope, withinPrefix, options.within.generation))
-      ) {
-        throw new BrowserRefError('stale_ref', 'frame_changed');
-      }
-    }
-    const part = findRef(roots, options.within.ref);
-    if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
-    snapshot = compactSnapshot([part], presentNodes([part]));
-  } else {
-    snapshot = compactSnapshot(roots, state.text);
-    if (changes && state.url === url && state.presented) {
-      // Counted, not deduplicated: one of two identical lines going away is a change too.
-      const counts = new Map<string, number>();
-      for (const line of state.presented.split('\n')) counts.set(line, (counts.get(line) ?? 0) - 1);
-      for (const line of snapshot.split('\n')) counts.set(line, (counts.get(line) ?? 0) + 1);
-      const changed = [...counts].filter(([, count]) => count !== 0);
-      const removed = changed.filter(([, count]) => count < 0).map(([line]) => line);
-      const added = changed.filter(([, count]) => count > 0).map(([line]) => line);
-      // A changed line without its own ref cannot be placed, as text repeats across a page: show the snapshot.
-      if (changed.every(([line]) => OWN_REF.test(line))) delta = { removed, added };
-    }
-    state.url = url;
-    state.presented = snapshot;
-  }
+  // Before site metadata, which an observation reports once per set of origins.
+  if (options.within) await assertWithinCurrent(page, state, structure.tree, options.within);
+  let { url, tree } = structure;
   let site: BrowserObservationBase['site'];
   try {
     const current = new URL(page.url());
@@ -703,20 +720,59 @@ async function readPage(
             )
           : Promise.resolve<Record<string, unknown>>({}),
         readVault
-          ? optionalSiteInfo(
+          ? optionalSiteInfo<VaultSiteInfo>(
               (check) => readVault([...origins], check),
-              { vault_status: 'vault_unavailable' },
+              { info: { vault_status: 'vault_unavailable' }, accounts: [] },
               assertActive,
               options,
             )
-          : Promise.resolve<Record<string, unknown>>({}),
+          : Promise.resolve<VaultSiteInfo>({ info: {}, accounts: [] }),
       ]);
-      Object.assign(site, recipes, vault);
+      for (const { name, label } of vault.accounts) registerPageAccount(page, name, label);
+      if (vault.accounts.length) {
+        // The snapshot came before this site's saved usernames were known; later ones label them as they read.
+        url = redactPageText(page, url);
+        tree = redactAriaTree(page, tree);
+        // Host readers of the stored snapshot, such as step recording, see what the agent sees.
+        const stored = state.structure;
+        if (stored?.generation === structure.generation) {
+          const replayUrl =
+            stored.replayUrl && redactPageText(page, stored.replayUrl) === stored.replayUrl
+              ? stored.replayUrl
+              : undefined;
+          state.structure = { generation: stored.generation, url, tree, ...(replayUrl ? { replayUrl } : {}) };
+        }
+      }
+      Object.assign(site, recipes, vault.info);
       site = redactPageData(page, site) as BrowserObservationBase['site'];
-      if (!recipes.recipes_status && !vault.vault_status) state.siteOriginsKey = originsKey;
+      if (!recipes.recipes_status && !vault.info.vault_status) state.siteOriginsKey = originsKey;
     }
   } catch (_error) {
     /* Optional site metadata cannot prevent a redacted observation. */
+  }
+  const roots = ariaNodes(tree);
+  state.text = presentNodes(roots);
+  let snapshot: string;
+  let delta: PageRead['delta'];
+  if (options.within) {
+    const part = findRef(roots, options.within.ref);
+    if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
+    snapshot = compactSnapshot([part], presentNodes([part]));
+  } else {
+    snapshot = compactSnapshot(roots, state.text);
+    if (changes && state.url === url && state.presented) {
+      // Counted, not deduplicated: one of two identical lines going away is a change too.
+      const counts = new Map<string, number>();
+      for (const line of state.presented.split('\n')) counts.set(line, (counts.get(line) ?? 0) - 1);
+      for (const line of snapshot.split('\n')) counts.set(line, (counts.get(line) ?? 0) + 1);
+      const changed = [...counts].filter(([, count]) => count !== 0);
+      const removed = changed.filter(([, count]) => count < 0).map(([line]) => line);
+      const added = changed.filter(([, count]) => count > 0).map(([line]) => line);
+      // A changed line without its own ref cannot be placed, as text repeats across a page: show the snapshot.
+      if (changed.every(([line]) => OWN_REF.test(line))) delta = { removed, added };
+    }
+    state.url = url;
+    state.presented = snapshot;
   }
   return {
     observation: {
@@ -883,7 +939,7 @@ export async function snapshotBrowserStructure(
     const structure = {
       generation,
       url: redactPageText(page, page.url()),
-      tree: redactPageData(page, tree),
+      tree: redactAriaTree(page, tree),
       replayUrl: browserPageReplayUrl(page),
     };
     state.scope = scope;

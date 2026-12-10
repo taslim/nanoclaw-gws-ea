@@ -5,6 +5,7 @@ import { validateBrowserBatch } from './executor.js';
 import { validateFillSecret } from './fill.js';
 import {
   BROWSER_SNAPSHOT_BUDGET,
+  browserStructureFacts,
   configureBrowserSiteInfo,
   disposeBrowserRefs,
   invalidateBrowserRefs,
@@ -153,7 +154,8 @@ it('emits host site metadata for changed full origins and keeps titles untrusted
   registerPageSecret(page, 'private-fixture-value');
   configureBrowserSiteInfo({
     vault: async () => ({
-      vault_items: [{ title: 'Login private-fixture-value', item_handle: 'vault_host-opaque' }],
+      info: { vault_items: [{ title: 'Login private-fixture-value', item_handle: 'vault_host-opaque' }] },
+      accounts: [],
     }),
   });
   const first = await observePage(page);
@@ -689,7 +691,7 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
       },
       vault: async () => {
         if (stalled === 'vault' && stall) await held;
-        return { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] };
+        return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, accounts: [] };
       },
     });
     try {
@@ -711,6 +713,39 @@ it('keeps observations usable when recipe catalog or vault metadata stalls and r
   }
 });
 
+it('labels saved usernames before the first look is quoted, leaving refs and roles alone', async () => {
+  const page = fakePage(
+    () => [
+      { role: 'paragraph', ref: 'e1', text: 'Signed in as Ro"wan\\' },
+      { role: 'text', text: 'e1, text and main' },
+      { role: 'button', name: 'Main menu', ref: 'e2' },
+    ],
+    'https://shop.example/account',
+  );
+  configureBrowserSiteInfo({
+    vault: async () => ({
+      info: { vault_items: [] },
+      accounts: ['Ro"wan\\', 'e1', 'text', 'main'].map((name) => ({ name, label: `[${name.length}]` })),
+    }),
+  });
+  try {
+    const first = await observePage(page);
+    expect(first.snapshot).toBe(
+      ['- paragraph [ref=e1]: "Signed in as [7]"', '- text: "[2], [4] and [4]"', '- button "[4] menu" [ref=e2]'].join(
+        '\n',
+      ),
+    );
+    // Host readers of the stored snapshot, such as step recording, read the labels too.
+    expect(JSON.stringify(browserStructureFacts(page)?.tree)).toContain('Signed in as [7]');
+    const refs = await pinBrowserRefs(page, [{ ref: 'e1', generation: first.generation }]);
+    await disposeBrowserRefs(refs);
+    const part = await observePage(page, undefined, { within: { ref: 'e2', generation: first.generation } });
+    expect(part.snapshot).toBe('- button "[4] menu" [ref=e2]');
+  } finally {
+    configureBrowserSiteInfo({});
+  }
+});
+
 it('resets refs, delta baseline, and cached site metadata so post-takeover reads return a full snapshot', async () => {
   let filled = '';
   const page = fakePage(() => {
@@ -718,7 +753,10 @@ it('resets refs, delta baseline, and cached site metadata so post-takeover reads
     tree[0].children.unshift({ role: 'textbox', name: 'Party size', ref: 'e60', text: filled });
     return tree;
   });
-  const vault = vi.fn(async () => ({ vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] }));
+  const vault = vi.fn(async () => ({
+    info: { vault_items: [{ title: 'Tables', item_handle: 'vault_1' }] },
+    accounts: [],
+  }));
   configureBrowserSiteInfo({ vault });
   try {
     const first = await observePageChanges(page);
