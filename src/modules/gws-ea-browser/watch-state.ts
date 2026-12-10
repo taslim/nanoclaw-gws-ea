@@ -560,7 +560,8 @@ export interface RegionWatchClaim {
 }
 /**
  * Gives back a claim whose commit proved it never reached the site: the job's one booking is available again and the
- * watch goes on as it was. Joins the caller's transaction; a claim no longer committing is left.
+ * watch goes on as it was. A check the watch was in that finished meanwhile passed the watch by, so the watch waits for
+ * the next check that one planned. Joins the caller's transaction; a claim no longer committing is left.
  */
 export async function releaseRegionWatchCommit(db: DbDriver, jobId: string, claim: RegionWatchClaim): Promise<void> {
   const released = await db.run(
@@ -568,14 +569,23 @@ export async function releaseRegionWatchCommit(db: DbDriver, jobId: string, clai
     jobId,
     claim.attemptId,
   );
-  if (released.changes)
-    await db.run(
-      "UPDATE gws_ea_browser_watches SET status = ?,pending_request_id = ?,updated_at = ? WHERE id = ? AND status = 'booking'",
-      claim.watch.status,
-      claim.watch.pending_request_id,
-      new Date().toISOString(),
-      claim.watch.id,
-    );
+  if (!released.changes) return;
+  const { watch } = claim;
+  const finished =
+    watch.status === 'checking' && watch.pending_request_id
+      ? await db.get<{ next_check_at: string | null }>(
+          'SELECT next_check_at FROM gws_ea_browser_watch_checks WHERE id = ? AND finished_at IS NOT NULL',
+          watch.pending_request_id,
+        )
+      : undefined;
+  await db.run(
+    "UPDATE gws_ea_browser_watches SET status = ?,pending_request_id = ?,next_check_at = COALESCE(?,next_check_at),updated_at = ? WHERE id = ? AND status = 'booking'",
+    finished ? 'armed' : watch.status,
+    finished ? null : watch.pending_request_id,
+    finished?.next_check_at ?? null,
+    new Date().toISOString(),
+    watch.id,
+  );
 }
 /**
  * Ends the watch whose claim a commit took, whatever took it, once the commit's attempt is unconfirmed (`placed`
