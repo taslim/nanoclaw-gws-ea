@@ -14,9 +14,10 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SPEC_DIR="$ROOT/specs/tla/browser-payment"
 SPEC="BrowserPaymentLifecycle.tla"
 
-TLA2TOOLS_VERSION="v1.8.0"
+# A stable release: TLA+ rebuilds prerelease jars in place, which breaks the pin.
+TLA2TOOLS_VERSION="v1.7.4"
 TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar"
-TLA2TOOLS_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+TLA2TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 resolve_java() {
   if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ] && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
@@ -89,7 +90,7 @@ run_tlc() {
   out="$(mktemp)"
   set +e
   (cd "$SPEC_DIR" && "$JAVA_BIN" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC \
-    -workers auto -cleanup -noGenerateSpecTE -metadir "$meta" \
+    -workers auto -cleanup -metadir "$meta" \
     -config "$cfg" "$SPEC") >"$out" 2>&1
   rc=$?
   set -e

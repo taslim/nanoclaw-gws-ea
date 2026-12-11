@@ -69,33 +69,6 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'host-only payment provider availability result read by payment-orchestrator; no agent reads it directly',
   },
-  'gws-ea-connections/link-payment-provider.ts runStreamedLinkAction: ok, reason': {
-    kind: 'host-only',
-    reason: 'internal host-only Link CLI error result mapped by LinkPaymentProvider; never returned raw to an agent',
-  },
-  'gws-ea-connections/link-payment-provider.ts createAuthorization: ok, reason': {
-    kind: 'host-only',
-    reason:
-      'host-only payment provider authorization failure read by payment-orchestrator; never returned raw to an agent',
-  },
-  'gws-ea-connections/link-payment-provider.ts createAuthorization: externalRequestId, ok, reason': {
-    kind: 'host-only',
-    reason:
-      'host-only payment provider authorization failure carrying an external request id for revocation; never returned to an agent',
-  },
-  'gws-ea-connections/link-payment-provider.ts pollAuthorization: ok, reason': {
-    kind: 'host-only',
-    reason: 'host-only payment provider poll failure read by payment-orchestrator; never returned to an agent',
-  },
-  'gws-ea-connections/link-payment-provider.ts issueCredential: ok, reason': {
-    kind: 'host-only',
-    reason:
-      'host-only payment provider credential-issuance failure read by payment-orchestrator; never returned to an agent',
-  },
-  'gws-ea-connections/link-payment-provider.ts cancelAuthorization: ok, reason': {
-    kind: 'host-only',
-    reason: 'host-only payment provider cancellation failure read by payment-orchestrator; never returned to an agent',
-  },
   'gws-ea-connections/relay-actions.ts errorFrame: code': {
     kind: 'host-only',
     reason:

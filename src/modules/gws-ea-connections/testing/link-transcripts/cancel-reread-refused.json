@@ -1,0 +1,28 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_cancel_reread_refused",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to cancel spend request (400): This spend request cannot be canceled right now.\"\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_cancel_reread_refused",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Token refresh failed (401): The refresh token is invalid.\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

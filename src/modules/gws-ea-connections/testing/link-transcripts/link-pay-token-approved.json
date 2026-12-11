@@ -1,0 +1,74 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "create",
+        "--idempotency-key=idem-lsrq_pay_token_approved",
+        "--credential-type=link_pay_token",
+        "--amount=1500",
+        "--currency=usd",
+        "--context=Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.",
+        "--no-request-approval",
+        "--metadata=gws_ea_intent_id:intent-lsrq_pay_token_approved",
+        "--merchant-account-id=acct_1ExampleMerchant",
+        "--line-item=name:Pro Plan,quantity:1",
+        "--total=type:total,display_text:Total,amount:1500",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_pay_token_approved\",\n    \"status\": \"created\",\n    \"line_items\": [\n      {\n        \"name\": \"Pro Plan\",\n        \"quantity\": 1\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 1500\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"link_pay_token\",\n    \"merchant_account_id\": \"acct_1ExampleMerchant\",\n    \"amount\": 1500,\n    \"currency\": \"usd\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_pay_token_approved\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "request-approval",
+        "lsrq_pay_token_approved",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_pay_token_approved\",\n    \"approval_url\": \"https://app.link.com/approve/lsrq_pay_token_approved\",\n    \"instruction\": \"Present the approval_url to the user and ask them to approve in the Link app. Then invoke _next.argv directly without a shell to wait for a status change and inspect the returned status. Do not wait for the user to reply — start polling immediately.\",\n    \"_next\": {\n      \"argv\": {\n        \"command\": \"spend-request\",\n        \"args\": [\n          \"retrieve\",\n          \"lsrq_pay_token_approved\",\n          \"--interval\",\n          \"2\",\n          \"--max-attempts\",\n          \"300\"\n        ]\n      },\n      \"command\": \"spend-request retrieve lsrq_pay_token_approved --interval 2 --max-attempts 300\",\n      \"shell\": \"posix\",\n      \"until\": \"status changes from pending_approval\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_pay_token_approved",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_pay_token_approved\",\n    \"status\": \"approved\",\n    \"line_items\": [\n      {\n        \"name\": \"Pro Plan\",\n        \"quantity\": 1\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 1500\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"link_pay_token\",\n    \"merchant_account_id\": \"acct_1ExampleMerchant\",\n    \"amount\": 1500,\n    \"currency\": \"usd\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_pay_token_approved\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_pay_token_approved",
+        "--include=link_pay_token",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_pay_token_approved\",\n    \"status\": \"approved\",\n    \"line_items\": [\n      {\n        \"name\": \"Pro Plan\",\n        \"quantity\": 1\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 1500\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"link_pay_token\",\n    \"merchant_account_id\": \"acct_1ExampleMerchant\",\n    \"amount\": 1500,\n    \"currency\": \"usd\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_pay_token_approved\"\n    },\n    \"link_pay_token\": \"lpt_test_1QwErTyUiOpAsDfGh\"\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_pay_token_approved",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "{\n  \"id\": \"lsrq_pay_token_approved\",\n  \"status\": \"canceled\",\n  \"line_items\": [\n    {\n      \"name\": \"Pro Plan\",\n      \"quantity\": 1\n    }\n  ],\n  \"totals\": [\n    {\n      \"type\": \"total\",\n      \"display_text\": \"Total\",\n      \"amount\": 1500\n    }\n  ],\n  \"created_at\": \"2026-12-11T17:00:00Z\",\n  \"updated_at\": \"2026-12-11T17:00:00Z\",\n  \"expires_at\": \"2099-01-01T00:30:00Z\",\n  \"credential_type\": \"link_pay_token\",\n  \"merchant_account_id\": \"acct_1ExampleMerchant\",\n  \"amount\": 1500,\n  \"currency\": \"usd\",\n  \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n  \"metadata\": {\n    \"gws_ea_intent_id\": \"intent-lsrq_pay_token_approved\"\n  }\n}\n",
+      "cardFile": null
+    }
+  ]
+}

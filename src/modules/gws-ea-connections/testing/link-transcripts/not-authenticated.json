@@ -1,0 +1,52 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "list",
+        "--include-history",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"NOT_AUTHENTICATED\",\n  \"message\": \"Not authenticated. Run \\\"link-cli auth login\\\" first.\",\n  \"cta\": {\n    \"description\": \"Suggested command:\",\n    \"commands\": [\n      {\n        \"command\": \"link-cli auth login\",\n        \"description\": \"Log in to Link\"\n      }\n    ]\n  }\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_not_authenticated",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"NOT_AUTHENTICATED\",\n  \"message\": \"Not authenticated. Run \\\"link-cli auth login\\\" first.\",\n  \"cta\": {\n    \"description\": \"Suggested command:\",\n    \"commands\": [\n      {\n        \"command\": \"link-cli auth login\",\n        \"description\": \"Log in to Link\"\n      }\n    ]\n  }\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_not_authenticated",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"NOT_AUTHENTICATED\",\n  \"message\": \"Not authenticated. Run \\\"link-cli auth login\\\" first.\",\n  \"cta\": {\n    \"description\": \"Suggested command:\",\n    \"commands\": [\n      {\n        \"command\": \"link-cli auth login\",\n        \"description\": \"Log in to Link\"\n      }\n    ]\n  }\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_not_authenticated",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Not authenticated. Run \\\"link-cli auth login\\\" first.\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

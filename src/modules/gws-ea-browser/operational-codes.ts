@@ -80,6 +80,15 @@ export const OPERATIONAL_CODES: ReadonlySet<string> = new Set([
   'not_committed',
   'placed',
   'booked',
+  // Why a payment connector could not approve, issue or revoke a payment.
+  'auth_refused',
+  'not_found',
+  'provider_error',
+  'unexpected_answer',
+  'not_approved',
+  'card_not_issued',
+  'card_file_invalid',
+  'card_file_unwritable',
   // Sign-in.
   'filled',
   'submitted',

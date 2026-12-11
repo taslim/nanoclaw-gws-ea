@@ -1,0 +1,17 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_retrieve_fails",
+        "--include=link_pay_token",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to retrieve spend request (500): {\\\"link_pay_token\\\":\\\"lpt_test_1QwErTyUiOpAsDfGh\\\"}\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

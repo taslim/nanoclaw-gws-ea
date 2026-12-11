@@ -1,0 +1,62 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "create",
+        "--idempotency-key=idem-lsrq_refresh_refused",
+        "--credential-type=card",
+        "--amount=2499",
+        "--currency=usd",
+        "--context=Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.",
+        "--no-request-approval",
+        "--metadata=gws_ea_intent_id:intent-lsrq_refresh_refused",
+        "--merchant-name=Example Coffee Shop",
+        "--merchant-url=https://shop.example",
+        "--line-item=name:Ceramic Mug,quantity:1,unit_amount:2499",
+        "--total=type:total,display_text:Total,amount:2499",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Token refresh failed (401): The refresh token is invalid.\"\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_refresh_refused",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Token refresh failed (401): The refresh token is invalid.\"\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "list",
+        "--include-history",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Token refresh failed (401): The refresh token is invalid.\"\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_refresh_refused",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Token refresh failed (401): The refresh token is invalid.\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

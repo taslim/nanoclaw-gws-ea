@@ -1,0 +1,16 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_three_d_secure",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_three_d_secure\",\n    \"status\": \"requires_action\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_three_d_secure\"\n    },\n    \"status_details\": {\n      \"requires_action\": {\n        \"next_action\": {\n          \"type\": \"three_d_secure\",\n          \"resolution\": \"auto_resume\",\n          \"display_message\": \"Your bank requires additional verification to complete this payment. Please complete the verification to continue.\",\n          \"action_url\": \"https://example.invalid/link-simulation/finish_setup?verify=3ds_complete&spend_request_id=lsrq_simulation&intended_email=agent%2Bsimulation%40example.invalid&fromEmail=agent%2Bsimulation%40example.invalid\",\n          \"expires_at\": \"2099-01-01T00:30:00Z\"\n        }\n      }\n    },\n    \"instruction\": \"The spend request requires additional verification (three_d_secure). Your bank requires additional verification to complete this payment. Please complete the verification to continue. Present action_url (https://example.invalid/link-simulation/finish_setup?verify=3ds_complete&spend_request_id=lsrq_simulation&intended_email=agent%2Bsimulation%40example.invalid&fromEmail=agent%2Bsimulation%40example.invalid) to the user so they can complete it, then invoke _next.argv directly without a shell to keep polling until it resolves. Do not create a new spend request — this one resumes automatically once verification is completed.\",\n    \"_next\": {\n      \"argv\": {\n        \"command\": \"spend-request\",\n        \"args\": [\n          \"retrieve\",\n          \"lsrq_three_d_secure\",\n          \"--interval\",\n          \"2\",\n          \"--max-attempts\",\n          \"300\"\n        ]\n      },\n      \"command\": \"spend-request retrieve lsrq_three_d_secure --interval 2 --max-attempts 300\",\n      \"shell\": \"posix\",\n      \"until\": \"status changes from requires_action\"\n    }\n  }\n]\n",
+      "cardFile": null
+    }
+  ]
+}

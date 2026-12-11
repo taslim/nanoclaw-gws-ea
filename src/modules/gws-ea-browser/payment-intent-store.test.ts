@@ -8,20 +8,22 @@ import {
   browserQueueMigration,
   browserSiteLeasesMigration,
 } from './migration.js';
+import { OPERATIONAL_CODES } from './operational-codes.js';
 import { derivePaymentIdempotencyKey, PaymentIntentStore, type ClaimCreatingInput } from './payment-intent-store.js';
 import {
   getBrowserPaymentProvider,
   notifyPaymentProviderDisconnected,
   onPaymentProviderDisconnected,
+  PAYMENT_PROVIDER_CAUSES,
+  paymentProviderFailure,
   registerBrowserPaymentProvider,
   resolveActivePaymentProvider,
-  unregisterBrowserPaymentProvider,
   type BrowserPaymentProvider,
 } from './payment-provider.js';
 
 let db: DbDriver;
 let intentStore: PaymentIntentStore;
-const registeredProviderIds: string[] = [];
+let disposeProvider: (() => void) | undefined;
 
 function fakeProvider(overrides: Partial<BrowserPaymentProvider> & { readonly id: string }): BrowserPaymentProvider {
   return {
@@ -34,16 +36,14 @@ function fakeProvider(overrides: Partial<BrowserPaymentProvider> & { readonly id
       overrides.createAuthorization ??
       (async () => ({ ok: true, externalRequestId: 'sr_1', status: 'pending', approvalUrl: 'https://app.link.com/a' })),
     pollAuthorization: overrides.pollAuthorization ?? (async () => ({ ok: true, status: 'pending' })),
-    issueCredential:
-      overrides.issueCredential ?? (async () => ({ ok: false, reason: 'not_approved', message: 'not approved' })),
+    issueCredential: overrides.issueCredential ?? (async () => paymentProviderFailure('issue', 'not_approved')),
     cancelAuthorization: overrides.cancelAuthorization ?? (async () => ({ ok: true, status: 'cancelled' })),
     ...overrides,
   };
 }
 
-function registerTracked(provider: BrowserPaymentProvider): () => void {
-  registeredProviderIds.push(provider.id);
-  return registerBrowserPaymentProvider(provider);
+function useProvider(provider: BrowserPaymentProvider): void {
+  disposeProvider = registerBrowserPaymentProvider(provider);
 }
 
 async function seedJob(idSuffix: string): Promise<string> {
@@ -103,17 +103,15 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  while (registeredProviderIds.length > 0) {
-    const id = registeredProviderIds.pop();
-    if (id) unregisterBrowserPaymentProvider(id);
-  }
+  disposeProvider?.();
+  disposeProvider = undefined;
   await closeDb();
 });
 
 describe('BrowserPaymentProvider registry', () => {
   it('returns none when no provider is registered or available', async () => {
     expect(await resolveActivePaymentProvider()).toEqual({ status: 'none' });
-    registerTracked(
+    useProvider(
       fakeProvider({
         id: 'offline-provider',
         isAvailable: async () => ({ available: false, reason: 'not_connected', message: 'not connected' }),
@@ -122,16 +120,47 @@ describe('BrowserPaymentProvider registry', () => {
     expect(await resolveActivePaymentProvider()).toEqual({ status: 'none' });
   });
 
-  it('resolves the sole available provider and fails closed if multiple are simultaneously available', async () => {
-    registerTracked(fakeProvider({ id: 'provider-a' }));
-    const single = await resolveActivePaymentProvider();
-    expect(single.status).toBe('available');
-    if (single.status === 'available') expect(single.provider.id).toBe('provider-a');
-    expect(getBrowserPaymentProvider('provider-a')?.id).toBe('provider-a');
+  it('resolves the registered provider by its id, fails closed when its availability throws, and clears on dispose', async () => {
+    const provider = fakeProvider({ id: 'provider-a' });
+    const dispose = registerBrowserPaymentProvider(provider);
+    disposeProvider = dispose;
+    expect(await resolveActivePaymentProvider()).toEqual({ status: 'available', provider });
+    expect(getBrowserPaymentProvider('provider-a')).toBe(provider);
+    expect(getBrowserPaymentProvider('provider-b')).toBeUndefined();
 
-    registerTracked(fakeProvider({ id: 'provider-b' }));
-    const ambiguous = await resolveActivePaymentProvider();
-    expect(ambiguous).toEqual({ status: 'ambiguous', providerIds: ['provider-a', 'provider-b'] });
+    const replacement = fakeProvider({
+      id: 'provider-b',
+      isAvailable: async () => {
+        throw new Error('availability check crashed');
+      },
+    });
+    useProvider(replacement);
+    dispose();
+    expect(getBrowserPaymentProvider('provider-b')).toBe(replacement);
+    expect(await resolveActivePaymentProvider()).toEqual({ status: 'none' });
+
+    disposeProvider?.();
+    expect(getBrowserPaymentProvider('provider-b')).toBeUndefined();
+    expect(await resolveActivePaymentProvider()).toEqual({ status: 'none' });
+  });
+
+  it('marks only a not-yet-issued card, a timeout and a provider error retryable', () => {
+    expect(PAYMENT_PROVIDER_CAUSES.filter((cause) => paymentProviderFailure('issue', cause).retryable)).toEqual([
+      'provider_error',
+      'timeout',
+      'card_not_issued',
+    ]);
+    expect(paymentProviderFailure('approve', 'not_found', 'NOT_FOUND')).toEqual({
+      ok: false,
+      step: 'approve',
+      cause: 'not_found',
+      detail: 'NOT_FOUND',
+      retryable: false,
+    });
+  });
+
+  it('lets evidence keep every failure cause a provider answers with', () => {
+    expect(PAYMENT_PROVIDER_CAUSES.filter((cause) => !OPERATIONAL_CODES.has(cause))).toEqual([]);
   });
 
   it('notifies disconnect listeners and supports unsubscribing', async () => {

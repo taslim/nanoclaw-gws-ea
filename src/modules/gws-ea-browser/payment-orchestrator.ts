@@ -59,6 +59,8 @@ import {
   type PaymentAuthorizationRequest,
   type PaymentNextAction,
   type PaymentOrphanLookupResult,
+  type PaymentProviderCause,
+  type PaymentProviderFailure,
 } from './payment-provider.js';
 import {
   assertPaymentDiagnosticsSafe,
@@ -476,6 +478,30 @@ async function resolveOrphanLookup(
   }
 }
 
+/** The provider returns failures without logging them, so each failed call is logged once, where it was made. */
+function logProviderFailure(
+  message: string,
+  intentId: string,
+  providerId: string,
+  failure: PaymentProviderFailure,
+): void {
+  log.warn(message, {
+    intentId,
+    provider: providerId,
+    step: failure.step,
+    cause: failure.cause,
+    ...(failure.detail === undefined ? {} : { detail: failure.detail }),
+    retryable: failure.retryable,
+  });
+}
+
+/** Refused before anything reached the provider, so no request exists for a lookup to find. */
+const reachedNoRequest = (cause: PaymentProviderCause): boolean =>
+  cause === 'unavailable' || cause === 'auth_refused' || cause === 'invalid_request';
+
+/** Polls repeat every few seconds, so a poll that keeps failing the same way is logged when it starts failing. */
+const failingPolls = new Map<string, PaymentProviderCause>();
+
 export async function revokeIntentInProvider(
   db: DbDriver,
   intent: PaymentIntentRow,
@@ -530,10 +556,12 @@ export async function revokeIntentInProvider(
     reason: options.reason ?? 'normal',
   });
   if (!result.ok) {
-    log.warn('Payment authorization revocation failed; sweeper will retry', {
-      provider: intent.provider_id,
-      reason: result.reason,
-    });
+    logProviderFailure(
+      'Payment authorization revocation failed; sweeper will retry',
+      intent.id,
+      intent.provider_id,
+      result,
+    );
     return false;
   }
   const aborted = await intentStore.completeRevocation(intent.id);
@@ -593,12 +621,7 @@ export async function startPaymentIntent(
 
   const resolved = await resolveActivePaymentProvider();
   if (resolved.status !== 'available') {
-    return {
-      status: 'card_needed',
-      site: facts.site,
-      ...(resolved.status === 'ambiguous' ? { reason: 'multiple_payment_providers_connected' } : {}),
-      repeat_safe: true,
-    };
+    return { status: 'card_needed', site: facts.site, repeat_safe: true };
   }
   const provider = resolved.provider;
   const terms = declaredPaymentTerms(facts);
@@ -649,7 +672,8 @@ export async function startPaymentIntent(
     const req = buildAuthorizationRequest(claimed.intent.id, claimed.intent.idempotency_key, facts, surface, terms);
     const created = await provider.createAuthorization(req);
     if (!created.ok) {
-      if (created.externalRequestId || created.reason === 'error') {
+      logProviderFailure('Payment authorization create failed', claimed.intent.id, provider.id, created);
+      if (created.externalRequestId || !reachedNoRequest(created.cause)) {
         let externalRequestId = created.externalRequestId;
         let forceRevoking = externalRequestId !== undefined;
         let lookupInconclusive = false;
@@ -663,7 +687,7 @@ export async function startPaymentIntent(
             lookupInconclusive = true;
           }
         }
-        const moved = await intentStore.abortToRevokingOrAborted(claimed.intent.id, ['creating'], created.reason, {
+        const moved = await intentStore.abortToRevokingOrAborted(claimed.intent.id, ['creating'], created.cause, {
           externalRequestId,
           forceRevoking,
         });
@@ -676,20 +700,20 @@ export async function startPaymentIntent(
           `payment-create-failed-${claimed.intent.id}`,
         );
       } else {
-        await intentStore.finishCreate(claimed.intent.id, { outcome: 'failed', reason: created.reason });
+        await intentStore.finishCreate(claimed.intent.id, { outcome: 'failed', reason: created.cause });
         await authorityStore.settleRequestedCancellationForJob(context.job.id);
         await context.wakeWaiters(
           await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
           `payment-create-failed-${claimed.intent.id}`,
         );
       }
-      if (created.reason === 'unavailable' || created.reason === 'auth_refused') {
-        return { status: 'card_needed', site: facts.site, reason: created.reason, repeat_safe: true };
+      if (created.cause === 'unavailable' || created.cause === 'auth_refused') {
+        return { status: 'card_needed', site: facts.site, reason: created.cause, repeat_safe: true };
       }
       return {
         status: 'payment_declined',
         provider: provider.displayName,
-        reason: created.reason,
+        reason: created.cause,
         repeat_safe: false,
       };
     }
@@ -1068,9 +1092,10 @@ export async function executeProviderPaymentCommit(
       const req = buildAuthorizationRequest(issuing.id, issuing.idempotency_key, approvedFacts, activeSurface, terms);
       const created = await provider.createAuthorization(req);
       if (!created.ok) {
+        logProviderFailure('Payment authorization create failed', issuing.id, provider.id, created);
         let orphanId = created.externalRequestId;
         let forceRevoking = orphanId !== undefined;
-        if (!orphanId && created.reason === 'error') {
+        if (!orphanId && !reachedNoRequest(created.cause)) {
           const lookup = await resolveOrphanLookup(provider, issuing.id);
           if (lookup.status === 'found') {
             orphanId = lookup.externalRequestId;
@@ -1081,11 +1106,11 @@ export async function executeProviderPaymentCommit(
         }
         return await abortPreCommit(
           ['issuing'],
-          created.reason,
+          created.cause,
           {
             status: 'payment_declined',
             provider: provider.displayName,
-            reason: created.reason,
+            reason: created.cause,
             repeat_safe: false,
           },
           { externalRequestId: orphanId, forceRevoking },
@@ -1097,10 +1122,11 @@ export async function executeProviderPaymentCommit(
 
     const issued = await provider.issueCredential(externalRequestId, issuing.instrument_kind);
     if (!issued.ok) {
-      return await abortPreCommit(['issuing'], issued.reason, {
+      logProviderFailure('Payment credential issue failed', issuing.id, provider.id, issued);
+      return await abortPreCommit(['issuing'], issued.cause, {
         status: 'payment_declined',
         provider: provider.displayName,
-        reason: issued.reason,
+        reason: issued.cause,
         repeat_safe: false,
       });
     }
@@ -1115,6 +1141,7 @@ export async function executeProviderPaymentCommit(
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
           const retry = await provider.issueCredential(externalRequestId, 'steering_token');
+          if (!retry.ok) logProviderFailure('Payment credential issue failed', issuing.id, provider.id, retry);
           if (!retry.ok || retry.credential.kind !== 'steering_token') break;
           credential = retry.credential;
         }
@@ -1495,6 +1522,10 @@ export async function pollExternalPaymentIntentsOnce(
   }
 
   const pollable = await intentStore.listPollableExternalIntents();
+  const pollableIds = new Set(pollable.map((intent) => intent.id));
+  for (const intentId of failingPolls.keys()) {
+    if (!pollableIds.has(intentId)) failingPolls.delete(intentId);
+  }
   for (const intent of pollable) {
     if (pollerStopped) break;
     if (!intent.external_request_id) continue;
@@ -1504,7 +1535,7 @@ export async function pollExternalPaymentIntentsOnce(
       const polled = await provider.pollAuthorization(intent.external_request_id);
       if (pollerStopped) break;
       if (!polled.ok) {
-        if (polled.reason === 'not_found') {
+        if (polled.cause === 'not_found') {
           const aborted = await intentStore.markTerminalFromProvider(intent.id, 'provider_not_found');
           if (aborted) {
             await editOrWithdrawStatusCard(aborted, 'Payment request is no longer active.');
@@ -1518,9 +1549,13 @@ export async function pollExternalPaymentIntentsOnce(
               reason: 'not_found',
             });
           }
+        } else if (failingPolls.get(intent.id) !== polled.cause) {
+          failingPolls.set(intent.id, polled.cause);
+          logProviderFailure('External payment intent poll failed', intent.id, provider.id, polled);
         }
         continue;
       }
+      failingPolls.delete(intent.id);
 
       if (polled.status === 'approved') {
         if (pollerStopped) break;

@@ -1,0 +1,16 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "list",
+        "--include-history",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to list spend requests (500): Internal server error\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

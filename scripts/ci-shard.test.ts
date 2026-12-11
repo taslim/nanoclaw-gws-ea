@@ -7,14 +7,22 @@ import { describe, expect, it } from 'vitest';
 import {
   buildShardPlan,
   CHROME_HEAVY_FILES,
+  LINK_CLI_TEST_FILES,
   loadTimings,
   parseShardSpec,
   SHELL_TEST_FILES,
+  shardNeedsLink,
   shardNeedsShells,
   splitShardFiles,
 } from './ci-shard.js';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
+
+function hostTestFiles(): string[] {
+  return ['src', 'setup', 'scripts', '.claude'].flatMap((dir) =>
+    existsSync(path.join(ROOT, dir)) ? findTestFiles(path.join(ROOT, dir)) : [],
+  );
+}
 
 function findTestFiles(dir: string): string[] {
   const results: string[] = [];
@@ -84,6 +92,13 @@ describe('ci-shard', () => {
     }
   });
 
+  it('detects shards that run the real Link CLI', () => {
+    expect(shardNeedsLink(['src/other.test.ts'])).toBe(false);
+    for (const file of LINK_CLI_TEST_FILES) {
+      expect(shardNeedsLink(['src/other.test.ts', file])).toBe(true);
+    }
+  });
+
   it('parses valid shard specs and rejects invalid ones', () => {
     expect(parseShardSpec('2/4')).toEqual({ index: 2, total: 4 });
     expect(() => parseShardSpec('0/4')).toThrow();
@@ -120,14 +135,24 @@ describe('ci-shard', () => {
     for (const file of CHROME_HEAVY_FILES) {
       expect(existsSync(path.join(ROOT, file)), `missing Chrome suite: ${file}`).toBe(true);
     }
-    const testFiles = ['src', 'setup', 'scripts', '.claude'].flatMap((dir) =>
-      existsSync(path.join(ROOT, dir)) ? findTestFiles(path.join(ROOT, dir)) : [],
-    );
-    const missing = testFiles.filter(
+    const missing = hostTestFiles().filter(
       (file) =>
         file !== 'scripts/ci-shard.test.ts' &&
         !CHROME_HEAVY_FILES.has(file) &&
         /\bprocess\.env\.GWS_EA_BROWSER_TEST_CHROME\b/u.test(readFileSync(path.join(ROOT, file), 'utf8')),
+    );
+    expect(missing).toEqual([]);
+  });
+
+  it('registers every host test file that runs the real Link CLI in LINK_CLI_TEST_FILES', () => {
+    for (const file of LINK_CLI_TEST_FILES) {
+      expect(existsSync(path.join(ROOT, file)), `missing Link CLI suite: ${file}`).toBe(true);
+    }
+    const missing = hostTestFiles().filter(
+      (file) =>
+        file !== 'scripts/ci-shard.test.ts' &&
+        !LINK_CLI_TEST_FILES.has(file) &&
+        /\bprocess\.env\.GWS_EA_LINK_CLI_TEST_INSTALL\b/u.test(readFileSync(path.join(ROOT, file), 'utf8')),
     );
     expect(missing).toEqual([]);
   });

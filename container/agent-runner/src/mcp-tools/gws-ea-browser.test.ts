@@ -157,6 +157,15 @@ const UNNAMED_CODES = new Set([
   'principal_unavailable',
   'region_not_found',
   'route_changed',
+  // Why a payment connector failed, as a declined or card-needed answer's reason, which explains itself.
+  'auth_refused',
+  'not_found',
+  'provider_error',
+  'unexpected_answer',
+  'not_approved',
+  'card_not_issued',
+  'card_file_invalid',
+  'card_file_unwritable',
 ]);
 /** Everything the browser agent or a delegating agent reads about the browser, relative to this file. */
 const AGENT_FACING_FILES = [

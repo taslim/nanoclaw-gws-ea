@@ -1,0 +1,28 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_unknown",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"NOT_FOUND\",\n  \"message\": \"Spend request lsrq_unknown not found\"\n}\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_unknown",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to cancel spend request (404): No such spend request\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

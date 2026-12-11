@@ -1,0 +1,28 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "create",
+        "--idempotency-key=idem-lsrq_create_fails",
+        "--credential-type=card",
+        "--amount=2499",
+        "--currency=usd",
+        "--context=Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.",
+        "--no-request-approval",
+        "--metadata=gws_ea_intent_id:intent-lsrq_create_fails",
+        "--merchant-name=--help",
+        "--merchant-url=https://shop.example",
+        "--line-item=name:Ceramic Mug,quantity:1,unit_amount:2499",
+        "--total=type:total,display_text:Total,amount:2499",
+        "--recurring-interval=month",
+        "--recurring-interval-count=1",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to create spend request (500): Upstream approval service unavailable\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}
