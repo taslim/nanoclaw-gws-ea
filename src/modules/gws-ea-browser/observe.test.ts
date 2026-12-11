@@ -344,6 +344,31 @@ it('falls back to visible order when the screen cannot be read', async () => {
   expect(at('e11')).toBeLessThan(at('e9'));
 });
 
+it('puts a dialog first only among what shows in the same place', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const page = {
+    ...fakePage(() => [
+      {
+        role: 'generic',
+        ref: 'e1',
+        box: box(0, 0, 1280, 720),
+        children: [
+          { role: 'banner', ref: 'e2', box: box(0, 0, 1280, 48) },
+          { role: 'region', name: 'Showtimes', ref: 'e3', box: box(200, 100, 600, 400) },
+          { role: 'dialog', name: 'Choose seats', ref: 'e4', box: box(200, 100, 600, 400) },
+        ],
+      },
+    ]),
+    viewportSize: () => ({ width: 1280, height: 720 }),
+  } as Page;
+  const lines = (await observePage(page)).snapshot.split('\n');
+  expect(lines.slice(1)).toEqual([
+    '  - banner [ref=e2]',
+    '  - dialog "Choose seats" [ref=e4]',
+    '  - region "Showtimes" [ref=e3]',
+  ]);
+});
+
 it('lists cut frames by origin and unseen refs, and an empty visible frame as unreadable', async () => {
   const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
   const filler = Array.from({ length: 40 }, (_value, index) => ({
