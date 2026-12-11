@@ -603,7 +603,6 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(lateEnqueue).not.toHaveBeenCalled();
     expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
 
-    // Second attempt: Link approves as it creates -> fills <select> month/year + PAN/CVC and completes.
     writeControl({ linkScenario: 'card-approved-at-create' });
     const second = await purchase('req-an-2', payRef, charge);
     expect(second).toMatchObject({ status: 'placed', order_number: 'AUTHNET-504' });

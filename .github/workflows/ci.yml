@@ -98,7 +98,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends zsh fish lsof
 
-      # The connector's own pinned install of the Link CLI, which the real-CLI suites run against a loopback Link API.
       - name: Install the pinned Link CLI
         if: steps.shard.outputs.needs_link == 'true'
         run: node --import tsx scripts/install-link-cli-for-tests.ts "$RUNNER_TEMP/link-cli"

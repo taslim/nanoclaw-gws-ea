@@ -38,7 +38,6 @@ export interface FakeLinkControl {
   readonly logoutDelayMs?: number;
   /** The transcript, by its file name in link-transcripts, whose answers spend-request commands replay. */
   readonly linkScenario?: string;
-  /** Spend-request answers that take this long, as a slow Link API would. */
   readonly replayDelayMs?: number;
 }
 

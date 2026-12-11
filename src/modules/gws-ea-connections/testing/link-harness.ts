@@ -45,10 +45,8 @@ export const LINK_TEST_CARD = {
   valid_until: '2099-01-01T00:30:00Z',
 } as const;
 
-/** The Link Pay Token every recorded token approval issues. */
 export const LINK_TEST_PAY_TOKEN = 'lpt_test_1QwErTyUiOpAsDfGh';
 
-/** Each scenario the real-CLI suite records, by its transcript's file name. */
 export type LinkTranscriptName =
   | 'card-approved'
   | 'card-approved-without-postal-code'
@@ -149,7 +147,6 @@ export function writeFakeLinkControl(workDir: string, control: FakeLinkSetup): v
   fs.writeFileSync(path.join(workDir, 'fake-link.json'), JSON.stringify(control));
 }
 
-/** For the app the fake CLI serves under `--mcp`. */
 export function writeFakeAppControl(workDir: string, control: FakeAppControl): void {
   fs.mkdirSync(workDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(workDir, 'fake-app.json'), JSON.stringify(control));
@@ -335,7 +332,7 @@ export function linkCliCall(call: LinkCliCall, outputFile: string | undefined): 
   };
 }
 
-export function linkTranscriptText(calls: readonly LinkCliCall[]): string {
+function linkTranscriptText(calls: readonly LinkCliCall[]): string {
   const transcript: LinkTranscript = { calls };
   return `${JSON.stringify(transcript, null, 2)}\n`;
 }
@@ -344,7 +341,6 @@ export function readLinkTranscriptText(name: LinkTranscriptName): string {
   return fs.readFileSync(path.join(TRANSCRIPTS, `${name}.json`), 'utf8');
 }
 
-/** The calls must reproduce the committed transcript byte for byte. */
 export function expectLinkTranscriptText(committed: string, calls: readonly LinkCliCall[]): void {
   expect(linkTranscriptText(calls)).toBe(committed);
 }

@@ -258,7 +258,6 @@ function failed(step: PaymentProviderStep, failure: LinkFailure): PaymentProvide
   return paymentProviderFailure(step, failure.cause, failure.detail);
 }
 
-/** Why an approved request's credential could not be issued, or why a request that is not approved has none. */
 function withoutCredential(status: PaymentAuthorizationStatus | undefined): PaymentProviderCause {
   if (status === undefined || status === 'approved') return 'unexpected_answer';
   return status === 'expired' ? 'expired' : 'not_approved';
@@ -344,6 +343,16 @@ function readIssuedCardFile(
     return { ok: false, field: 'file' };
   }
   return text === undefined ? { ok: false, field: 'file' } : parseIssuedCardFile(text);
+}
+
+async function authFileState(authFile: string): Promise<'present' | 'missing' | 'inaccessible'> {
+  try {
+    return (await fileExists(authFile)) ? 'present' : 'missing';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') return 'inaccessible';
+    throw error;
+  }
 }
 
 export async function sweepLinkTempFiles(): Promise<void> {
@@ -486,24 +495,18 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
     }
     try {
       const launch = await resolveHostCliLaunch(entry, policy);
-      let authPresent = false;
-      try {
-        authPresent = await fileExists(launch.authFile);
-      } catch (fsError) {
-        const code = (fsError as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
+      switch (await authFileState(launch.authFile)) {
+        case 'inaccessible':
           return {
             available: false,
             reason: 'needs_reconnecting',
             message: 'Link sign-in credentials are not accessible.',
           };
-        }
-        throw fsError;
+        case 'missing':
+          return { available: false, reason: 'needs_reconnecting', message: 'Link sign-in credentials are missing.' };
+        case 'present':
+          return { available: true, launch };
       }
-      if (!authPresent) {
-        return { available: false, reason: 'needs_reconnecting', message: 'Link sign-in credentials are missing.' };
-      }
-      return { available: true, launch };
     } catch (error) {
       if (error instanceof HostCliUnavailableError) {
         const reason =
@@ -714,17 +717,7 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         if (error instanceof HostCliUnavailableError) return paymentProviderFailure('revoke', 'unavailable');
         throw error;
       }
-      let authPresent: boolean;
-      try {
-        authPresent = await fileExists(launch.authFile);
-      } catch (fsError) {
-        const code = (fsError as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'EACCES' || code === 'EPERM' || code === 'ENOTDIR') {
-          return paymentProviderFailure('revoke', 'unavailable');
-        }
-        throw fsError;
-      }
-      if (!authPresent) return paymentProviderFailure('revoke', 'unavailable');
+      if ((await authFileState(launch.authFile)) !== 'present') return paymentProviderFailure('revoke', 'unavailable');
 
       const cancelled = readLinkRun(
         await runLinkJsonCommand(launch, ['spend-request', 'cancel', externalRequestId], commandTimeoutMs),

@@ -13,10 +13,6 @@ const DEFAULT_WEIGHT_MS = 1_000;
  */
 export const SHELL_TEST_FILES = new Set<string>(['src/gws-ea/cli-completion.test.ts', 'src/gws-ea/cutover.test.ts']);
 
-/**
- * Suites that run the pinned real Link CLI. A shard holding any of them installs it first and points
- * GWS_EA_LINK_CLI_TEST_INSTALL at the install, which these suites require on CI.
- */
 export const LINK_CLI_TEST_FILES = new Set<string>([
   'src/modules/gws-ea-connections/host-process.test.ts',
   'src/modules/gws-ea-connections/link-cli-real.test.ts',

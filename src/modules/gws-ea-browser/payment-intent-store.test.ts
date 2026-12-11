@@ -128,7 +128,6 @@ describe('BrowserPaymentProvider registry', () => {
     expect(getBrowserPaymentProvider('provider-a')).toBe(provider);
     expect(getBrowserPaymentProvider('provider-b')).toBeUndefined();
 
-    // A later registration takes the slot, so the earlier one's disposer leaves it alone.
     const replacement = fakeProvider({
       id: 'provider-b',
       isAvailable: async () => {
