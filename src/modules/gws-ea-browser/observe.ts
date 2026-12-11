@@ -398,11 +398,14 @@ function rankTree(
         ...(frame?.origin ? { frameOrigin: frame.origin } : {}),
         ...(!children.length && box && hasArea(box) ? { unreadable: true } : {}),
       });
+      // A frame the screen read found but could not place is turned, flipped or scaled: no offset carries its
+      // content onto the screen, so what is in it keeps its page order.
+      const placeable = !frame || frame.contentOrigin !== undefined;
       place(
         children,
         frame?.id,
         [offset[0] + content.x, offset[1] + content.y],
-        onScreen && clip ? overlap(onScreen, clip) : undefined,
+        placeable && onScreen && clip ? overlap(onScreen, clip) : undefined,
         frame?.origin,
       );
       if (entry) entry.to = position;

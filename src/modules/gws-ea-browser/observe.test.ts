@@ -461,6 +461,33 @@ it('lists cut frames by origin, redacted as page text is, and unseen refs, and a
   expect(cut.split('\n').some((line) => /^\s*- button/u.test(line))).toBe(false);
 });
 
+it('keeps page order inside a frame the screen read found turned, flipped or scaled', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const page = fakePage(() => [
+    {
+      role: 'iframe',
+      name: 'Payment',
+      ref: 'e1',
+      box: box(100, 100, 400, 300),
+      children: [
+        { role: 'button', name: 'Back', ref: 'f1e1', box: box(10, 250, 160, 32) },
+        { role: 'button', name: 'Pay now', ref: 'f1e2', box: box(10, 10, 160, 32) },
+      ],
+    },
+  ]);
+  vi.mocked(readScreen).mockResolvedValueOnce({
+    viewport: { width: 1280, height: 720 },
+    mainFrameId: 'main',
+    frames: new Map([
+      ['main', { id: 'main' }],
+      ['pay', { id: 'pay', parentId: 'main', origin: 'https://pay.example', ownerBox: box(100, 100, 400, 300) }],
+    ]),
+    layers: [],
+  });
+  const lines = (await observePage(page)).snapshot.split('\n');
+  expect(lineOf(lines, 'f1e1')).toBeLessThan(lineOf(lines, 'f1e2'));
+});
+
 it('answers with the whole page when what is on top changes, though no line did', async () => {
   const page = fakePage(() => popupTree(2));
   const screen = (layers: ScreenLayer[]): ScreenRead => ({
