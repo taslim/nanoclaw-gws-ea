@@ -858,6 +858,54 @@ describe('payment-orchestrator', () => {
     expect((await intentStore.listPollableExternalIntents()).map((row) => row.id)).toEqual([intent!.id]);
   });
 
+  it('declines a create refused before it reached the provider without looking up an orphan', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, createAuthorization, findOrphanAuthorization } = makeExternalProvider();
+    createAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'invalid_request', 'INVALID_INPUT'));
+    useProvider(provider);
+    const { hooks } = makeHooks();
+
+    const answer = await startPaymentIntent(makeContext('req-invalid'), sampleFacts(), {}, sampleSurface(), hooks);
+
+    expect(answer).toEqual({
+      status: 'payment_declined',
+      provider: 'Link',
+      reason: 'invalid_request',
+      repeat_safe: false,
+    });
+    expect(findOrphanAuthorization).not.toHaveBeenCalled();
+    const rows = await getDb().all<{ state: string; abort_reason: string | null }>(
+      'SELECT state,abort_reason FROM gws_ea_browser_payment_intents WHERE job_id = ?',
+      job.id,
+    );
+    expect(rows).toEqual([{ state: 'aborted', abort_reason: 'invalid_request' }]);
+  });
+
+  it('logs a poll that keeps failing the same way once, and again when its cause changes or it fails after a success', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+    await startPaymentIntent(makeContext('req-poll-repeats'), sampleFacts(), {}, sampleSurface(), hooks);
+    const warn = vi.spyOn(log, 'warn');
+    const loggedCauses = () =>
+      warn.mock.calls
+        .filter(([message]) => message === 'External payment intent poll failed')
+        .map(([, fields]) => (fields as { cause: string }).cause);
+
+    pollAuthorization
+      .mockResolvedValueOnce(paymentProviderFailure('approve', 'provider_error', 'UNKNOWN'))
+      .mockResolvedValueOnce(paymentProviderFailure('approve', 'provider_error', 'UNKNOWN'))
+      .mockResolvedValueOnce(paymentProviderFailure('approve', 'timeout'))
+      .mockResolvedValueOnce({ ok: true, status: 'pending' })
+      .mockResolvedValueOnce(paymentProviderFailure('approve', 'timeout'));
+    for (let pass = 0; pass < 5; pass += 1) await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+
+    expect(loggedCauses()).toEqual(['provider_error', 'timeout', 'timeout']);
+  });
+
   it('unhandled throw after claimCreating aborts intent and releases site lease instead of wedging job', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
