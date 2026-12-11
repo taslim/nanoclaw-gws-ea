@@ -34,7 +34,7 @@ export interface ScreenFrame {
   readonly ownerBox?: ScreenBox;
   /**
    * Where its content starts in the parent frame, which places its own boxes on the parent's; absent when a
-   * transform scales or turns its iframe.
+   * transform on its iframe or around it turns, flips, scales or skews it.
    */
   readonly contentOrigin?: { readonly x: number; readonly y: number };
 }
@@ -108,11 +108,25 @@ const SCREEN_HELPERS = String.raw`
       (style.position === 'absolute' && style.zIndex !== 'auto')
     );
   };
-  // Where an iframe's document starts in this frame's viewport; null when a transform scales or turns the iframe,
-  // as an offset alone cannot then carry a point between the two documents.
+  // Whether nothing but offsets places an element on the screen: no transform on it or around it turns, flips,
+  // scales or skews it.
+  const offsetOnly = (element) => {
+    for (let current = element; current; current = parentOf(current)) {
+      const style = getComputedStyle(current);
+      if ((style.rotate && style.rotate !== 'none') || (style.scale && style.scale !== 'none')) return false;
+      if (style.transform && style.transform !== 'none') {
+        const matrix = new DOMMatrixReadOnly(style.transform);
+        if (!matrix.is2D || matrix.a !== 1 || matrix.b !== 0 || matrix.c !== 0 || matrix.d !== 1) return false;
+      }
+    }
+    return true;
+  };
+  // Where an iframe's document starts in this frame's viewport; null when anything but an offset sits between the
+  // two documents, as an offset alone cannot then carry a point from one to the other.
   const contentOf = (owner) => {
     const rect = owner.getBoundingClientRect();
     if (Math.abs(rect.width - owner.offsetWidth) > 1 || Math.abs(rect.height - owner.offsetHeight) > 1) return null;
+    if (!offsetOnly(owner)) return null;
     const style = getComputedStyle(owner);
     return {
       x: rect.left + owner.clientLeft + (parseFloat(style.paddingLeft) || 0),
@@ -283,7 +297,7 @@ interface Placed {
   readonly point: readonly [number, number];
 }
 
-async function readThroughFrames(sessions: Iterable<CDPSession>): Promise<ScreenRead | undefined> {
+async function readThroughFrames(sessions: Iterable<CDPSession>, signal: AbortSignal): Promise<ScreenRead | undefined> {
   const { main, frames } = await installReaders(sessions, READER, { unreadTree: true, unreadFrame: () => true });
   const top = main && frames.get(main.id);
   if (!top) return undefined;
@@ -301,6 +315,7 @@ async function readThroughFrames(sessions: Iterable<CDPSession>): Promise<Screen
     { frame: top, points: SAMPLES.map((point, sample) => ({ sample, point })) },
   ];
   while (level.length) {
+    signal.throwIfAborted();
     const next = await Promise.all(
       level.map(async ({ frame, points }) => {
         const owners = await frameOwners(frame, children.get(frame.id) ?? []);
@@ -397,7 +412,7 @@ export async function readScreen(
       withTargetSessions(
         page,
         () => true,
-        (sessions) => readThroughFrames(sessions.values()),
+        (sessions) => readThroughFrames(sessions.values(), scope),
         scope,
       ),
     );
@@ -582,6 +597,8 @@ async function diagnoseNow(
         unreadTree: true,
         unreadFrame: () => true,
       });
+      signal.throwIfAborted();
+      // A stop from here on comes between steps, so the handoff's listeners are taken down before the sessions go.
       return await withHandedElement(
         element,
         frame,
@@ -589,6 +606,7 @@ async function diagnoseNow(
         frames,
         { selectorName, global: COVER_READER.global, unavailable: () => new Error('No one frame holds the control') },
         async ({ hosted, eventName, call }) => {
+          signal.throwIfAborted();
           const answer = await call(
             hosted,
             `control(${JSON.stringify(eventName)}, ${JSON.stringify(position ?? null)})`,
@@ -597,6 +615,7 @@ async function diagnoseNow(
           let current = hosted;
           // A frame's document paints inside its iframe, so whatever the parent paints over that iframe covers it.
           while (landing?.cause === 'uncovered' && current.parentId) {
+            signal.throwIfAborted();
             const parent = frames.get(current.parentId);
             const owner = parent && (await frameOwners(parent, [current]))[0];
             if (!parent || !owner) return undefined;

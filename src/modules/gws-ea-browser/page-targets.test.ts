@@ -6,8 +6,10 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const session = (): CDPSession & { detach: ReturnType<typeof vi.fn> } =>
-  ({ detach: vi.fn(async () => undefined) }) as unknown as CDPSession & { detach: ReturnType<typeof vi.fn> };
+const session = (
+  detach: () => Promise<void> = async () => undefined,
+): CDPSession & { detach: ReturnType<typeof vi.fn> } =>
+  ({ detach: vi.fn(detach) }) as unknown as CDPSession & { detach: ReturnType<typeof vi.fn> };
 
 /** A page with one child frame, whose sessions open as `open` says. */
 function pageWith(open: (target: unknown) => Promise<CDPSession>): { page: Page; child: Frame } {
@@ -53,30 +55,50 @@ it('ends whatever an answered read left running', async () => {
   expect(seen?.aborted).toBe(true);
 });
 
-it("detaches a read's sessions as soon as it is stopped, ending its protocol work", async () => {
-  const opened = [session(), session()];
+it('lets a stopped read undo what it set up before its sessions are detached', async () => {
+  const order: string[] = [];
+  const detached = async (): Promise<void> => {
+    order.push('detached');
+  };
+  const opened = [session(detached), session(detached)];
   const { page } = pageWith(async () => opened.shift() ?? session());
-  const sessions = [...opened];
   const controller = new AbortController();
-  let running: () => void = () => undefined;
-  const started = new Promise<void>((resolve) => {
-    running = resolve;
-  });
-  void withTargetSessions(
+  const read = withTargetSessions(
     page,
     () => false,
-    () => {
-      running();
-      return new Promise<never>(() => undefined);
+    async () => {
+      try {
+        controller.abort();
+        await Promise.resolve();
+        controller.signal.throwIfAborted();
+      } finally {
+        order.push('undone');
+      }
     },
     controller.signal,
   );
-  await started;
-  expect(sessions[0].detach).not.toHaveBeenCalled();
+  await expect(read).rejects.toThrow();
+  expect(order).toEqual(['undone', 'detached', 'detached']);
+});
+
+it('detaches what opened as soon as a read stops while other sessions are still opening', async () => {
+  const pageSession = session();
+  const { page } = pageWith((target) =>
+    target === page ? Promise.resolve(pageSession) : new Promise<CDPSession>(() => undefined),
+  );
+  const controller = new AbortController();
+  const start = Date.now();
+  const read = withTargetSessions(
+    page,
+    () => true,
+    async () => 'read',
+    controller.signal,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
   controller.abort();
-  await vi.waitFor(() => {
-    for (const each of sessions) expect(each.detach).toHaveBeenCalled();
-  });
+  await expect(read).rejects.toThrow();
+  expect(pageSession.detach).toHaveBeenCalled();
+  expect(Date.now() - start).toBeLessThan(PROTOCOL_READ_TIMEOUT_MS / 2);
 });
 
 it('detaches a session that opens after its bound', async () => {

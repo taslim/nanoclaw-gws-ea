@@ -46,6 +46,7 @@ import {
   refIn,
 } from './open-web-native-fixture.js';
 import { observePage } from './observe.js';
+import { readScreen } from './hit-test.js';
 import { registerPageSecret, releasePageSecret } from './page-privacy.js';
 import { executeRecipe, saveBrowserRecipe } from './recipes.js';
 import {
@@ -1154,6 +1155,48 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(unnamed).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
     expect(unnamed).not.toHaveProperty('covered_by');
     expect(unnamed.actions?.[0]).not.toHaveProperty('covered_by');
+  });
+
+  it('carries a point into a frame through an offset only, never through a transform that turns, flips or scales it', async () => {
+    const frames = {
+      plain: '',
+      moved: 'transform:translate(30px,10px)',
+      turned: 'transform:rotate(180deg)',
+      flipped: 'transform:scaleX(-1)',
+      halved: 'transform:scale(0.5)',
+      spun: 'rotate:180deg',
+    };
+    const page = await open();
+    const shop = 'https://shop.example/frames';
+    fixture.serve(
+      shop,
+      htmlPage(
+        'Frames',
+        [
+          ...Object.entries(frames).map(
+            ([name, style]) =>
+              `<iframe title="${name}" src="https://${name}.example/frame" style="width:200px;height:100px;border:0;${style}"></iframe>`,
+          ),
+          '<div style="transform:rotate(180deg)"><iframe title="wrapped" src="https://wrapped.example/frame" style="width:200px;height:100px;border:0"></iframe></div>',
+        ].join(''),
+      ),
+    );
+    for (const name of [...Object.keys(frames), 'wrapped'])
+      fixture.serve(`https://${name}.example/frame`, htmlPage(name, '<button>Choose</button>'));
+    await go(page, shop);
+    const screen = await readScreen(page, 5_000);
+    const placed = new Map(
+      [...(screen?.frames.values() ?? [])].map((frame) => [frame.origin, frame.contentOrigin !== undefined]),
+    );
+    expect(Object.fromEntries(placed)).toMatchObject({
+      'https://plain.example': true,
+      'https://moved.example': true,
+      'https://turned.example': false,
+      'https://flipped.example': false,
+      'https://halved.example': false,
+      'https://spun.example': false,
+      'https://wrapped.example': false,
+    });
   });
 
   it('names what covers a submit, never the page part that holds both, and a control taller than the screen', async () => {
