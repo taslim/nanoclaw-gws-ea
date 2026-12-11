@@ -150,6 +150,28 @@ it('sends no further reader request once the read stops', async () => {
   expect(sent).toEqual(['page Page.getFrameTree']);
 });
 
+it('installs no reader once the read stops while its world is made, and leaves no frame quietly unread', async () => {
+  const controller = new AbortController();
+  const sent: string[] = [];
+  const reading = {
+    send: vi.fn(async (method: string) => {
+      sent.push(method);
+      if (method === 'Page.createIsolatedWorld') controller.abort();
+      return method === 'Page.getFrameTree'
+        ? { frameTree: { frame: { id: 'main', url: 'https://shop.example/' } } }
+        : { executionContextId: 1 };
+    }),
+  } as unknown as CDPSession;
+  const installing = installReaders(
+    [reading],
+    { world: 'reader', global: 'reader', source: '({})' },
+    { unreadTree: true, unreadFrame: () => true },
+    controller.signal,
+  );
+  await expect(installing).rejects.toThrow();
+  expect(sent).toEqual(['Page.getFrameTree', 'Page.createIsolatedWorld']);
+});
+
 it('hands nothing over once the read stops while the frames arm, yet still takes their listeners down', async () => {
   const controller = new AbortController();
   const sent: string[] = [];

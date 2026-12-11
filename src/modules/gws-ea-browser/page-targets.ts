@@ -217,16 +217,18 @@ export interface IsolatedReader {
 
 /**
  * Installs the reader in a fresh isolated world of the frame, so page script cannot answer for it: the world's
- * context, or undefined when the reader did not install.
+ * context, or undefined when the reader did not install. Once `signal` aborts, no further request is sent.
  */
 export async function installReader(
   session: CDPSession,
   frameId: string,
   reader: IsolatedReader,
+  signal?: AbortSignal,
 ): Promise<number | undefined> {
   const { executionContextId } = await bounded(
     session.send('Page.createIsolatedWorld', { frameId, worldName: reader.world }),
   );
+  signal?.throwIfAborted();
   const installed = await bounded(
     session.send('Runtime.evaluate', {
       contextId: executionContextId,
@@ -292,11 +294,11 @@ export async function installReaders(
   await Promise.all(
     [...listed.values()].map(async (hosted) => {
       try {
-        const context = await installReader(hosted.session, hosted.id, reader);
+        const context = await installReader(hosted.session, hosted.id, reader, signal);
         if (context === undefined) throw new Error('The reader did not install');
         frames.set(hosted.id, { ...hosted, context });
       } catch (error) {
-        if (!tolerance.unreadFrame(error)) throw error;
+        if (signal?.aborted || !tolerance.unreadFrame(error)) throw error;
       }
     }),
   );
