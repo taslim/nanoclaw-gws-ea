@@ -2,18 +2,22 @@ import { errors, type ElementHandle, type Page } from 'playwright-core';
 
 import { readPageControlFacts, withVerifiedLabelClick, type VerifiedLabelClickOutcome } from './control-facts.js';
 import { classifyControlFacts } from './control-policy.js';
+import { diagnoseCover, type CoverMark } from './hit-test.js';
 
 export type NativeClickActionabilityCause =
   'target_covered' | 'target_hidden' | 'target_disabled' | 'target_detached' | 'actionability_timeout';
 
 /**
- * Typed non-forced click actionability stop carrying a closed-enum cause derived strictly from structured DOM probes
- * (never by parsing raw Playwright error strings). Extends `errors.TimeoutError` so existing timeout callers retain
- * identical semantics.
+ * Typed non-forced click actionability stop carrying a closed-enum cause derived strictly from structured DOM reads
+ * (never by parsing raw Playwright error strings), and for a covered control what covers it. Extends
+ * `errors.TimeoutError` so existing timeout callers retain identical semantics.
  */
 export class NativeClickActionabilityError extends errors.TimeoutError {
   readonly reason = 'not_actionable' as const;
-  constructor(readonly cause: NativeClickActionabilityCause) {
+  constructor(
+    readonly cause: NativeClickActionabilityCause,
+    readonly cover?: CoverMark,
+  ) {
     super(cause);
   }
 }
@@ -22,7 +26,10 @@ export interface NativeClickOptions {
   readonly timeout: number;
   readonly noWaitAfter?: true;
   readonly signal?: AbortSignal;
-  /** When supplied, allows isolated-world verified `<label>` redirect for covered/hidden checkbox/radio inputs. */
+  /**
+   * When supplied, allows isolated-world verified `<label>` redirect for covered/hidden checkbox/radio inputs, and
+   * reads why a click that timed out was held back.
+   */
   readonly page?: Page;
 }
 
@@ -88,6 +95,8 @@ interface DomElementLike extends DomNodeLike {
 }
 
 const COVERED_POLL_MS = 100;
+/** How long reading why a click was held back may take, after the click's own wait. */
+const DIAGNOSIS_MS = 1_000;
 
 /**
  * Fallback scroll alignments tried when nearest-edge `scrollIntoViewIfNeeded` leaves a target covered
@@ -170,24 +179,6 @@ function isValidPosition(
   return (
     value.kind === 'position' && Number.isFinite(value.x) && Number.isFinite(value.y) && value.x > 0 && value.y > 0
   );
-}
-
-function probeToCause(
-  probe: ClickProbeResult | undefined,
-  fallback: NativeClickActionabilityCause,
-): NativeClickActionabilityCause {
-  switch (probe?.kind) {
-    case 'detached':
-      return 'target_detached';
-    case 'disabled':
-      return 'target_disabled';
-    case 'covered':
-      return 'target_covered';
-    case 'not_visible':
-      return 'target_hidden';
-    default:
-      return fallback;
-  }
 }
 
 /**
@@ -368,7 +359,8 @@ async function probeClickablePoint(
  * uncovered, it resolves an uncovered point and clicks there through Playwright's normal hit-target check.
  * When nearest-edge scrolling leaves a target under a fixed header/footer, it retries with Playwright's
  * alternative scroll alignments (`center`, `end`, `start`). A control wholly covered by an overlay is never
- * forced and times out with `errors.TimeoutError`.
+ * forced: it times out with a `NativeClickActionabilityError` naming what covers it, in its own document or any
+ * document above it.
  */
 export async function nativeClick(element: ElementHandle, options: NativeClickOptions): Promise<void> {
   if (typeof element.evaluate !== 'function' || typeof element.scrollIntoViewIfNeeded !== 'function') {
@@ -389,34 +381,19 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
   let triedLabelRedirect = false;
   let lastCause: NativeClickActionabilityCause = 'actionability_timeout';
 
-  const probeDiagnosticWithBudget = async (budgetMs: number): Promise<ClickProbeResult | undefined> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAbort: (() => void) | undefined;
-    try {
-      return await Promise.race([
-        probeClickablePoint(element).catch(() => undefined),
-        new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), budgetMs);
-          onAbort = () => resolve(undefined);
-          options.signal?.addEventListener('abort', onAbort, { once: true });
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-      if (onAbort) options.signal?.removeEventListener('abort', onAbort);
-    }
-  };
-
   const throwActionabilityTimeout = async (
     error: unknown,
     hintCause: NativeClickActionabilityCause,
+    position?: { readonly x: number; readonly y: number },
   ): Promise<never> => {
-    if (error instanceof errors.TimeoutError && !options.signal?.aborted) {
-      const budget = Math.min(250, remaining());
-      const finalProbe = budget > 0 ? await probeDiagnosticWithBudget(budget) : undefined;
-      throw new NativeClickActionabilityError(probeToCause(finalProbe, hintCause));
-    }
-    throw error;
+    if (!(error instanceof errors.TimeoutError) || options.signal?.aborted) throw error;
+    const found = options.page
+      ? await diagnoseCover(options.page, element, position, DIAGNOSIS_MS, options.signal)
+      : undefined;
+    if (options.signal?.aborted) throw error;
+    if (!found) throw new NativeClickActionabilityError(hintCause);
+    if (found.cause === 'uncovered') throw new NativeClickActionabilityError('actionability_timeout');
+    throw new NativeClickActionabilityError(found.cause, found.cause === 'target_covered' ? found.cover : undefined);
   };
 
   const runClick = async (
@@ -428,7 +405,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
     try {
       await element.click(clickOptions(options, timeout, position));
     } catch (error) {
-      await throwActionabilityTimeout(error, hintCause);
+      await throwActionabilityTimeout(error, hintCause, position);
     }
   };
 
@@ -512,7 +489,7 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
         return;
       case 'covered':
       case 'not_visible':
-        lastCause = probeToCause(probe, 'actionability_timeout');
+        lastCause = probe.kind === 'covered' ? 'target_covered' : 'target_hidden';
         if (
           probe.mayHaveLabel !== false &&
           (probe.kind === 'not_visible' || attempt >= RETRY_SCROLL_ALIGNMENTS.length)

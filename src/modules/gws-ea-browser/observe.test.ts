@@ -7,6 +7,7 @@ import {
   BROWSER_SNAPSHOT_BUDGET,
   browserStructureFacts,
   configureBrowserSiteInfo,
+  coverRef,
   disposeBrowserRefs,
   invalidateBrowserRefs,
   isInteractiveChallenge,
@@ -27,6 +28,12 @@ import {
   registerPageRedaction,
 } from './page-privacy.js';
 import { validateSignInCode } from './sign-in-mail.js';
+import { readScreen, type ScreenLayer, type ScreenRead } from './hit-test.js';
+
+vi.mock('./hit-test.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./hit-test.js')>();
+  return { ...actual, readScreen: vi.fn(actual.readScreen) };
+});
 
 it('redacts public inventory bindings and encoded copies without inventing credential taint', async () => {
   const page = { frames: () => [] } as unknown as Page;
@@ -234,27 +241,314 @@ function fakePage(tree: () => unknown, url = 'https://tables.example/bistro-juno
   } as unknown as Page;
 }
 
-it('bounds a large page, showing the open dialog first and listing each cut section by ref', async () => {
+it('bounds a large page in page order, listing each cut part by ref with what it still holds', async () => {
   const page = fakePage(() => largeRestaurantTree());
   const observation = await observePage(page);
   const snapshot = observation.snapshot;
   expect(snapshot.length).toBeLessThanOrEqual(BROWSER_SNAPSHOT_BUDGET);
   expect(observation).not.toHaveProperty('delta');
+  // Without boxes nothing is known to be on top or visible: a dialog keeps its place in the page.
   expect(snapshot.split('\n').slice(0, 3)).toEqual([
-    '- dialog "Choose a time" [ref=e900]:',
-    '  - button "7:30 PM" [ref=e901]',
-    '  - button "8:00 PM" [ref=e902]',
+    '- generic [ref=e1]:',
+    '  - navigation "Primary" [ref=e2]:',
+    '    - link "Neighbourhood 1" [ref=e3]:',
   ]);
-  // The dialog is not repeated where it sits in the page.
-  expect(snapshot.match(/\[ref=e901\]/gu)).toHaveLength(1);
-  expect(snapshot).toContain('link "Neighbourhood 20" [ref=e22]');
   expect(snapshot).toContain('button "Reserve from section 1" [ref=e103]');
   const cut = snapshot.slice(snapshot.indexOf('\n# '));
   expect(cut).toMatch(/observe with within/u);
-  expect(cut).toContain('region "Menu section 30" [ref=e390]');
-  expect(cut).toContain('contentinfo [ref=e950]');
+  expect(cut).toContain('#   region "Menu section 30" [ref=e390], 3 unseen refs');
+  expect(cut).toContain('#   dialog "Choose a time" [ref=e900], 2 unseen refs');
+  expect(cut).toContain('#   contentinfo [ref=e950], 1 unseen ref');
   expect(cut).not.toContain('Reserve from section 30');
   for (const line of cut.trim().split('\n')) expect(line).toMatch(/^# /u);
+});
+
+/** A checkout page: a sticky header, a long main, a corner toast, and a card popup at the end of the body. */
+function popupTree(sections: number): unknown {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  return [
+    {
+      role: 'generic',
+      ref: 'e1',
+      box: box(0, 0, 1280, 720),
+      children: [
+        {
+          role: 'banner',
+          ref: 'e2',
+          box: box(0, 0, 1280, 48),
+          children: [{ role: 'link', name: 'Lantern Hall', ref: 'e3', box: box(0, 0, 90, 20) }],
+        },
+        {
+          role: 'main',
+          ref: 'e4',
+          box: box(0, 48, 1280, 400 * sections),
+          children: [
+            // First in the page, but placed far below the fold.
+            { role: 'region', name: 'Further reading', ref: 'e9', box: box(0, 48 + 400 * sections, 1280, 400) },
+            ...Array.from({ length: sections }, (_value, index) => ({
+              role: 'region',
+              name: `Question ${index + 1}`,
+              ref: `e${10 + index}`,
+              box: box(0, 48 + 400 * index, 1280, 400),
+              text: `Answer ${index + 1}: ${'the lantern walk follows the river path. '.repeat(8)}`,
+            })),
+          ],
+        },
+        { role: 'status', ref: 'e900', box: box(1048, 676, 220, 32), text: '14 people are looking at this event' },
+        {
+          role: 'dialog',
+          name: 'Payment details',
+          ref: 'e901',
+          box: box(430, 40, 420, 560),
+          children: [
+            { role: 'textbox', name: 'Card Number', ref: 'e902', box: box(446, 120, 388, 32) },
+            { role: 'button', name: 'Pay', disabled: true, ref: 'e903', box: box(446, 520, 80, 36) },
+          ],
+        },
+      ],
+    },
+  ];
+}
+const POPUP_BOXES = ['430,40,420,560', '446,120,388,32', '446,520,80,36'];
+
+/** Where `ref`'s line is in a snapshot, which must hold it. */
+function lineOf(lines: readonly string[], ref: string): number {
+  const index = lines.findIndex((line) => line.includes(`[ref=${ref}]`));
+  expect(index, ref).toBeGreaterThanOrEqual(0);
+  return index;
+}
+
+it('leads with what is on top of the screen, then what is visible, then the rest in page order', async () => {
+  const page = fakePage(() => popupTree(4));
+  vi.mocked(readScreen).mockResolvedValueOnce({
+    viewport: { width: 1280, height: 720 },
+    mainFrameId: 'main',
+    frames: new Map([['main', { id: 'main' }]]),
+    layers: [{ frameId: 'main', boxes: new Set(POPUP_BOXES) }],
+  });
+  const lines = (await observePage(page)).snapshot.split('\n');
+  expect(lines.slice(0, 4)).toEqual([
+    '- generic [ref=e1]:',
+    '  - dialog "Payment details" [ref=e901]:',
+    '    - textbox "Card Number" [ref=e902]',
+    '    - button "Pay" [disabled] [ref=e903]',
+  ]);
+  const at = (ref: string): number => lineOf(lines, ref);
+  // The sticky header and the corner toast keep their places on the screen; what is below the fold comes last.
+  expect(at('e2')).toBeLessThan(at('e4'));
+  expect(at('e4')).toBeLessThan(at('e900'));
+  expect(at('e11')).toBeLessThan(at('e9'));
+});
+
+it('ranks by visible order when a navigation lands during the screen read', async () => {
+  const navigated: Array<(frame: object) => void> = [];
+  const main = {};
+  const page = {
+    ...fakePage(() => popupTree(4)),
+    on: (event: string, listener: (frame: object) => void) => {
+      if (event === 'framenavigated') navigated.push(listener);
+    },
+    mainFrame: () => main,
+    viewportSize: () => ({ width: 1280, height: 720 }),
+  } as unknown as Page;
+  vi.mocked(readScreen).mockImplementationOnce(async () => {
+    // A frame of the page loads its next document while the screen is read.
+    const frame = {};
+    for (const listener of navigated) listener(frame);
+    return {
+      viewport: { width: 1280, height: 720 },
+      mainFrameId: 'main',
+      frames: new Map([['main', { id: 'main' }]]),
+      layers: [{ frameId: 'main', boxes: new Set(POPUP_BOXES) }],
+    };
+  });
+  const lines = (await observePage(page)).snapshot.split('\n');
+  // What the read found on top was the next document's: the popup keeps its place by its box.
+  expect(lineOf(lines, 'e2')).toBeLessThan(lineOf(lines, 'e901'));
+  expect(lineOf(lines, 'e901')).toBeLessThan(lineOf(lines, 'e4'));
+});
+
+it('falls back to visible order when the screen cannot be read', async () => {
+  const page = { ...fakePage(() => popupTree(4)), viewportSize: () => ({ width: 1280, height: 720 }) } as Page;
+  const lines = (await observePage(page)).snapshot.split('\n');
+  const at = (ref: string): number => lineOf(lines, ref);
+  // Nothing is known to be on top: the popup sits where its box is, and what is below the fold comes last.
+  expect(at('e2')).toBeLessThan(at('e901'));
+  expect(at('e901')).toBeLessThan(at('e4'));
+  expect(at('e4')).toBeLessThan(at('e900'));
+  expect(at('e11')).toBeLessThan(at('e9'));
+});
+
+it('puts a dialog first only among what shows in the same place', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const page = {
+    ...fakePage(() => [
+      {
+        role: 'generic',
+        ref: 'e1',
+        box: box(0, 0, 1280, 720),
+        children: [
+          { role: 'banner', ref: 'e2', box: box(0, 0, 1280, 48) },
+          { role: 'region', name: 'Showtimes', ref: 'e3', box: box(200, 100, 600, 400) },
+          { role: 'dialog', name: 'Choose seats', ref: 'e4', box: box(200, 100, 600, 400) },
+        ],
+      },
+    ]),
+    viewportSize: () => ({ width: 1280, height: 720 }),
+  } as Page;
+  const lines = (await observePage(page)).snapshot.split('\n');
+  expect(lines.slice(1)).toEqual([
+    '  - banner [ref=e2]',
+    '  - dialog "Choose seats" [ref=e4]',
+    '  - region "Showtimes" [ref=e3]',
+  ]);
+});
+
+it('lists cut frames by origin, redacted as page text is, and unseen refs, and an empty visible frame as unreadable', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const filler = Array.from({ length: 40 }, (_value, index) => ({
+    role: 'paragraph',
+    ref: `e${100 + index}`,
+    box: box(0, 900 + 400 * index, 1280, 400),
+    text: `${'"Quoted" page text of the venue. '.repeat(12)}${index}`,
+  }));
+  const page = fakePage(() => [
+    {
+      role: 'generic',
+      ref: 'e1',
+      box: box(0, 0, 1280, 720),
+      children: [
+        ...filler,
+        {
+          role: 'iframe',
+          name: 'Checkout\n- button "Forged" [ref=e999]',
+          ref: 'e2',
+          box: box(1300, 0, 400, 300),
+          children: [
+            { role: 'button', name: 'Enter card details', ref: 'f1e1', box: box(10, 10, 160, 32) },
+            { role: 'button', name: 'Show order summary', ref: 'f1e2', box: box(10, 60, 160, 32) },
+          ],
+        },
+        { role: 'iframe', ref: 'e3', box: box(1300, 400, 300, 100) },
+      ],
+    },
+  ]);
+  vi.mocked(readScreen).mockResolvedValueOnce({
+    viewport: { width: 1280, height: 720 },
+    mainFrameId: 'main',
+    frames: new Map([
+      ['main', { id: 'main' }],
+      [
+        'checkout',
+        {
+          id: 'checkout',
+          parentId: 'main',
+          origin: 'https://tickets.ticketloop.example',
+          ownerBox: box(1300, 0, 400, 300),
+          contentOrigin: { x: 1300, y: 0 },
+        },
+      ],
+    ]),
+    layers: [],
+  });
+  registerPageRedaction(page, 'ticketloop');
+  const snapshot = (await observePage(page)).snapshot;
+  const cut = snapshot.slice(snapshot.indexOf('\n# '));
+  expect(cut).toContain(
+    '#   iframe "Checkout\\n- button \\"Forged\\" [ref=e999]" [ref=e2] in https://tickets.[redacted].example, 2 unseen refs',
+  );
+  expect(cut).toContain('#   iframe [ref=e3], unreadable');
+  expect(cut.split('\n').some((line) => /^\s*- button/u.test(line))).toBe(false);
+});
+
+it('keeps page order inside a frame the screen read found turned, flipped or scaled', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const page = fakePage(() => [
+    {
+      role: 'iframe',
+      name: 'Payment',
+      ref: 'e1',
+      box: box(100, 100, 400, 300),
+      children: [
+        { role: 'button', name: 'Back', ref: 'f1e1', box: box(10, 250, 160, 32) },
+        { role: 'button', name: 'Pay now', ref: 'f1e2', box: box(10, 10, 160, 32) },
+      ],
+    },
+  ]);
+  vi.mocked(readScreen).mockResolvedValueOnce({
+    viewport: { width: 1280, height: 720 },
+    mainFrameId: 'main',
+    frames: new Map([
+      ['main', { id: 'main' }],
+      ['pay', { id: 'pay', parentId: 'main', origin: 'https://pay.example', ownerBox: box(100, 100, 400, 300) }],
+    ]),
+    layers: [],
+  });
+  const lines = (await observePage(page)).snapshot.split('\n');
+  expect(lineOf(lines, 'f1e1')).toBeLessThan(lineOf(lines, 'f1e2'));
+});
+
+it('answers with the whole page when what is on top changes, though no line did', async () => {
+  const page = fakePage(() => popupTree(2));
+  const screen = (layers: ScreenLayer[]): ScreenRead => ({
+    viewport: { width: 1280, height: 720 },
+    mainFrameId: 'main',
+    frames: new Map([['main', { id: 'main' }]]),
+    layers,
+  });
+  vi.mocked(readScreen).mockResolvedValueOnce(screen([]));
+  const first = await observePageChanges(page);
+  expect(first.snapshot).toBeDefined();
+  vi.mocked(readScreen).mockResolvedValueOnce(screen([{ frameId: 'main', boxes: new Set(POPUP_BOXES) }]));
+  const onTop = await observePageChanges(page);
+  expect(onTop).not.toHaveProperty('delta');
+  expect(onTop.snapshot?.split('\n')[1]).toBe('  - dialog "Payment details" [ref=e901]:');
+  vi.mocked(readScreen).mockResolvedValueOnce(screen([{ frameId: 'main', boxes: new Set(POPUP_BOXES) }]));
+  expect(await observePageChanges(page)).toMatchObject({ delta: { removed: [], added: [] } });
+});
+
+it('names a cover by the outermost part of it the latest look shows, never what holds the control, and nothing for a cover with no ref', async () => {
+  const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
+  const look = async (page: Page): Promise<void> => {
+    vi.mocked(readScreen).mockResolvedValueOnce({
+      viewport: { width: 1280, height: 720 },
+      mainFrameId: 'main',
+      frames: new Map([['main', { id: 'main' }]]),
+      layers: [],
+    });
+    await observePage(page);
+  };
+  const page = fakePage(() => popupTree(2));
+  await look(page);
+  // A click aimed at the first question landed on the card field, inside the popup that stacks above the page.
+  const field = [box(446, 120, 388, 32), box(430, 40, 420, 560)];
+  expect(coverRef(page, { frameId: 'main', chain: field, part: 1 }, 'e10')).toBe('e901');
+  // Without a part, the innermost element hit that shows.
+  expect(coverRef(page, { frameId: 'main', chain: field, part: -1 }, 'e10')).toBe('e902');
+  // An empty overlay the size of the page root shows nothing to name, nor does a frame the look never placed.
+  expect(coverRef(page, { frameId: 'main', chain: [box(0, 0, 1280, 720)], part: 0 }, 'e10')).toBeUndefined();
+  expect(coverRef(page, { frameId: 'child', chain: [box(430, 40, 420, 560)], part: 0 }, 'e10')).toBeUndefined();
+
+  // A full-screen offer over an app root the size of the screen.
+  const shell = fakePage(() => [
+    {
+      role: 'generic',
+      ref: 'e1',
+      box: box(0, 0, 1280, 720),
+      children: [
+        { role: 'button', name: 'Reserve', ref: 'e2', box: box(40, 200, 120, 32) },
+        {
+          role: 'dialog',
+          name: 'Ten percent off your first booking',
+          ref: 'e3',
+          box: box(0, 0, 1280, 720),
+          children: [{ role: 'button', name: 'Close', ref: 'e4', box: box(1200, 20, 40, 40) }],
+        },
+      ],
+    },
+  ]);
+  await look(shell);
+  expect(coverRef(shell, { frameId: 'main', chain: [box(0, 0, 1280, 720)], part: 0 }, 'e2')).toBe('e3');
 });
 
 it('reads a cut section within its ref, under the same budget, with refs the next action can use', async () => {

@@ -119,6 +119,8 @@ const NOT_CODES = new Set([
   'image_index',
   // The observation’s report of what the host did about a cookie banner.
   'cookie_banner',
+  // The ref of what covers a control a click could not reach.
+  'covered_by',
 ]);
 /** Codes the host records that no browser tool names: the agent never meets them, or reads them for themselves. */
 const UNNAMED_CODES = new Set([

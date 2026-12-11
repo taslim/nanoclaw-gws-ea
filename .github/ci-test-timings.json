@@ -7,6 +7,7 @@
   "src/modules/gws-ea-connections/link-cli-real.test.ts": 50000,
   "src/modules/gws-ea-browser/open-web-native.purchases-flow.test.ts": 42599,
   "src/modules/gws-ea-browser/open-web-native.payments.test.ts": 25000,
+  "src/modules/gws-ea-browser/open-web-native.perception.test.ts": 15000,
   "src/modules/gws-ea-browser/payment-submit.test.ts": 15000,
   "src/modules/gws-ea-browser/fill-native.test.ts": 37706,
   "src/gws-ea/update-all.test.ts": 36177,

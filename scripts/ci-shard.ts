@@ -30,6 +30,7 @@ export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/open-web-native.purchases.test.ts',
   'src/modules/gws-ea-browser/open-web-native.purchases-flow.test.ts',
   'src/modules/gws-ea-browser/open-web-native.payments.test.ts',
+  'src/modules/gws-ea-browser/open-web-native.perception.test.ts',
   'src/modules/gws-ea-browser/payment-submit.test.ts',
   'src/modules/gws-ea-browser/open-web-native.takeover.test.ts',
   'src/modules/gws-ea-browser/takeover-session.test.ts',

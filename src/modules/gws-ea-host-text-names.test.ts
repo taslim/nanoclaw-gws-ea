@@ -7,7 +7,7 @@
  * `src/modules/gws-ea-*` is read with the TypeScript compiler, and:
  *
  * - each snake_case word is a runner tool, a word the runner's tool
- *   definitions use, a browser operational code, or listed for its file;
+ *   definitions use, a browser operational code or stop cause, or listed for its file;
  * - each `gog <service> <command>` is one of the commands gog is given;
  * - each `ncl <resource> [<verb>]` is registered;
  * - each tool, gog command and `ncl` command a text names is one its reader
@@ -54,7 +54,7 @@ import { GROUP_SCOPE_RESOURCES, listCommands, lookup } from '../cli/registry.js'
 import { runnerToolCapabilities, runnerToolVocabulary } from '../test-utils/runner-tools.js';
 import { BROWSER_CAPABILITIES } from './gws-ea-browser/group.js';
 import { BROWSER_DELEGATE_CAPABILITY, PURCHASE_OUTCOME_CAPABILITY } from './gws-ea-browser/guidance.js';
-import { OPERATIONAL_CODES } from './gws-ea-browser/operational-codes.js';
+import { BROWSER_STOP_CAUSE_SET, OPERATIONAL_CODES } from './gws-ea-browser/operational-codes.js';
 import { EXTERNAL_EMAIL_CAPABILITIES } from './gws-ea-external-email/group.js';
 import { CHAT_SHARED_SKILLS, EXTERNAL_CHAT_CAPABILITIES, JOB_CHAT_CAPABILITIES } from './gws-ea-chat-agents/shape.js';
 import { GOG_COMMANDS } from './gws-ea-google/index.js';
@@ -387,7 +387,12 @@ function check(file: string, source: string, policy: Policy = POLICY): Findings 
         continue;
       }
       if (mention.held === undefined) {
-        if (VOCABULARY.has(mention.name) || OPERATIONAL_CODES.has(mention.name)) continue;
+        if (
+          VOCABULARY.has(mention.name) ||
+          OPERATIONAL_CODES.has(mention.name) ||
+          BROWSER_STOP_CAUSE_SET.has(mention.name)
+        )
+          continue;
         if (policy.words[file]?.[mention.name] !== undefined) used.add(`${file} ${mention.name}`);
         else problems.push(`${named}: no tool, tool field or operational code`);
         continue;

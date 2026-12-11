@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 import * as controlFacts from './control-facts.js';
+import * as hitTest from './hit-test.js';
 import { nativeClick, NativeClickActionabilityError } from './native-click.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -227,25 +228,62 @@ describe('nativeClick', () => {
     }
   });
 
-  it('bounds post-timeout diagnostic probes and rechecks cancellation before the final fallback click', async () => {
-    // A hung renderer probe after click timeout falls back to hintCause within the remaining budget.
-    let evalCalls = 0;
-    const hungAfterClick = fakeElement({
+  it('answers a timed-out click with what the read after it found, else the cause it saw, and rechecks cancellation before the final fallback click', async () => {
+    const page = {} as unknown as Page;
+    const cover = { frameId: 'frame-1', chain: [{ x: 0, y: 0, width: 400, height: 300 }], part: 0 };
+    const timedOut = (): ElementHandle =>
+      fakeElement({
+        scrollIntoViewIfNeeded: async () => undefined,
+        evaluate: async () => ({ kind: 'center' }),
+        click: async () => {
+          throw new errors.TimeoutError('Timeout exceeded');
+        },
+      });
+    const diagnose = vi.spyOn(hitTest, 'diagnoseCover');
+    diagnose.mockResolvedValueOnce({ cause: 'target_covered', cover });
+    const covered = await nativeClick(timedOut(), { page, timeout: 60, noWaitAfter: true }).catch(
+      (error: unknown) => error,
+    );
+    expect(covered).toBeInstanceOf(NativeClickActionabilityError);
+    expect(covered).toMatchObject({ cause: 'target_covered', cover });
+    expect(diagnose).toHaveBeenLastCalledWith(page, expect.anything(), undefined, 1_000, undefined);
+
+    diagnose.mockResolvedValueOnce({ cause: 'target_disabled' });
+    await expect(nativeClick(timedOut(), { page, timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'target_disabled',
+      cover: undefined,
+    });
+    // Reaching the control through every frame leaves the timeout's own cause.
+    diagnose.mockResolvedValueOnce({ cause: 'uncovered' });
+    await expect(nativeClick(timedOut(), { page, timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
+      cause: 'actionability_timeout',
+    });
+    // An unreadable page keeps the cause the click's own probe saw.
+    diagnose.mockResolvedValueOnce(undefined);
+    const disabled = fakeElement({
       scrollIntoViewIfNeeded: async () => undefined,
-      evaluate: async () => {
-        evalCalls += 1;
-        if (evalCalls === 1) return { kind: 'disabled' };
-        return new Promise<never>(() => undefined);
-      },
+      evaluate: async () => ({ kind: 'disabled' }),
       click: async () => {
         throw new errors.TimeoutError('Element is disabled');
       },
     });
-    const start = Date.now();
-    await expect(nativeClick(hungAfterClick, { timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
+    await expect(nativeClick(disabled, { page, timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
       cause: 'target_disabled',
     });
-    expect(Date.now() - start).toBeLessThan(500);
+    // Cancelled while the read ran: the click answers its own timeout, not what the read found.
+    const cancelled = new AbortController();
+    diagnose.mockImplementationOnce(async () => {
+      cancelled.abort();
+      return { cause: 'target_covered', cover };
+    });
+    const unanswered = await nativeClick(timedOut(), {
+      page,
+      timeout: 60,
+      noWaitAfter: true,
+      signal: cancelled.signal,
+    }).catch((error: unknown) => error);
+    expect(unanswered).toBeInstanceOf(errors.TimeoutError);
+    expect(unanswered).not.toBeInstanceOf(NativeClickActionabilityError);
 
     // Cancellation occurring while label lookup runs aborts deterministically before any final fallback click.
     let now = 1_000;

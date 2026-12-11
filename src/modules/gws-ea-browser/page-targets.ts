@@ -1,4 +1,5 @@
-import type { CDPSession, Frame, Page } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
+import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
 
 interface PageTargetSettings {
   /** Each setting resolves once every current frame is covered; false while a live out-of-process frame is not. */
@@ -43,6 +44,32 @@ export function withinTime<T>(work: Promise<T>, ms: number): Promise<T> {
 
 export function bounded<T>(work: Promise<T>, ms = PROTOCOL_READ_TIMEOUT_MS): Promise<T> {
   return withinTime(work, ms);
+}
+
+/**
+ * `work`'s answer, or undefined as soon as `ms` pass or `signal` aborts. `work`'s own signal aborts then too, and
+ * on leaving, so it starts no further step for a caller that has moved on.
+ */
+export async function withinAllowance<T>(
+  ms: number,
+  signal: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  const scope = new AbortController();
+  const stopped = new Promise<undefined>((resolve) => {
+    scope.signal.addEventListener('abort', () => resolve(undefined), { once: true });
+  });
+  const stop = (): void => scope.abort();
+  const timer = setTimeout(stop, ms);
+  signal?.addEventListener('abort', stop, { once: true });
+  if (signal?.aborted) stop();
+  try {
+    return await Promise.race([work(scope.signal), stopped]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+    scope.abort();
+  }
 }
 
 /** Each frame id to the id of the target hosting it now; undefined when the page's targets cannot all be read. */
@@ -115,17 +142,33 @@ export async function attachFrameTarget(
  * One CDP session per target, opened together: the page's, first and under its main frame, and each
  * out-of-process frame's; an in-process frame shares its local root's. Any other frame that cannot be opened
  * fails the opening unless `leaveOut` leaves it unread; the page's own session never can be. Undefined on a
- * failure, every session opened detached again.
+ * failure, every session opened detached again. Once `signal` aborts, no opening is waited for.
  */
 export async function openTargetSessions(
   page: Page,
   leaveOut: (frame: Frame) => boolean,
+  signal?: AbortSignal,
 ): Promise<Map<Frame, CDPSession> | undefined> {
   const frames = page.frames().filter((frame) => frame !== page.mainFrame());
-  const opened = await Promise.allSettled([
-    bounded(page.context().newCDPSession(page)),
-    ...frames.map((frame) => bounded(page.context().newCDPSession(frame))),
-  ]);
+  let stop = (): void => undefined;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    stop = () => reject(new Error('The read stopped while its sessions opened'));
+  });
+  signal?.addEventListener('abort', stop, { once: true });
+  const open = (target: Page | Frame): Promise<CDPSession> => {
+    const opening = page.context().newCDPSession(target);
+    return Promise.race([bounded(opening), stopped]).catch((error: unknown) => {
+      // One that opens after its bound or the stop would stay attached, with nothing left to detach it.
+      void opening.then((session) => session.detach()).catch(() => undefined);
+      throw error;
+    });
+  };
+  let opened: Array<PromiseSettledResult<CDPSession>>;
+  try {
+    opened = await Promise.allSettled([open(page), ...frames.map(open)]);
+  } finally {
+    signal?.removeEventListener('abort', stop);
+  }
   const sessions = new Map<Frame, CDPSession>();
   let failed = false;
   opened.forEach((attempt, index) => {
@@ -134,8 +177,34 @@ export async function openTargetSessions(
     else if (index === 0 || !(sharesTargetSession(attempt.reason) || leaveOut(frame))) failed = true;
   });
   if (!failed) return sessions;
-  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+  await detachSessions(sessions);
   return undefined;
+}
+
+async function detachSessions(sessions: ReadonlyMap<Frame, CDPSession>): Promise<void> {
+  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+}
+
+/**
+ * `run` over `openTargetSessions`' sessions, detached again after it; undefined when they cannot be opened. A stop
+ * by `signal` ends the opening at once and keeps `run` from starting. A running `run` watches `signal` between its
+ * own steps, so whatever it set up in the page is undone through the sessions before they go.
+ */
+export async function withTargetSessions<T>(
+  page: Page,
+  leaveOut: (frame: Frame) => boolean,
+  run: (sessions: ReadonlyMap<Frame, CDPSession>) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
+  signal?.throwIfAborted();
+  const sessions = await openTargetSessions(page, leaveOut, signal);
+  if (!sessions) return undefined;
+  try {
+    signal?.throwIfAborted();
+    return await run(sessions);
+  } finally {
+    await detachSessions(sessions);
+  }
 }
 
 /** A reader the host installs in a fresh isolated world of each frame it reads, as a global there. */
@@ -148,16 +217,19 @@ export interface IsolatedReader {
 
 /**
  * Installs the reader in a fresh isolated world of the frame, so page script cannot answer for it: the world's
- * context, or undefined when the reader did not install.
+ * context, or undefined when the reader did not install. Once `signal` aborts, no further request is sent.
  */
 export async function installReader(
   session: CDPSession,
   frameId: string,
   reader: IsolatedReader,
+  signal?: AbortSignal,
 ): Promise<number | undefined> {
+  signal?.throwIfAborted();
   const { executionContextId } = await bounded(
     session.send('Page.createIsolatedWorld', { frameId, worldName: reader.world }),
   );
+  signal?.throwIfAborted();
   const installed = await bounded(
     session.send('Runtime.evaluate', {
       contextId: executionContextId,
@@ -188,15 +260,18 @@ export interface ReadTolerance {
 /**
  * The reader, installed in a fresh isolated world of every frame the sessions host (the page's session first),
  * each frame read through the first session whose tree lists it; with the page's main frame as its tree lists it.
+ * Once `signal` aborts, no further request is sent.
  */
 export async function installReaders(
   sessions: Iterable<CDPSession>,
   reader: IsolatedReader,
   tolerance: ReadTolerance,
+  signal?: AbortSignal,
 ): Promise<{ main?: TreeFrame; frames: Map<string, HostedFrame> }> {
   const listed = new Map<string, Omit<HostedFrame, 'context'>>();
   let main: TreeFrame | undefined;
   for (const session of sessions) {
+    signal?.throwIfAborted();
     let frameTree: FrameTreeNode;
     try {
       ({ frameTree } = await bounded(session.send('Page.getFrameTree')));
@@ -215,19 +290,94 @@ export async function installReaders(
           session,
         });
   }
+  signal?.throwIfAborted();
   const frames = new Map<string, HostedFrame>();
   await Promise.all(
     [...listed.values()].map(async (hosted) => {
       try {
-        const context = await installReader(hosted.session, hosted.id, reader);
+        const context = await installReader(hosted.session, hosted.id, reader, signal);
         if (context === undefined) throw new Error('The reader did not install');
         frames.set(hosted.id, { ...hosted, context });
       } catch (error) {
-        if (!tolerance.unreadFrame(error)) throw error;
+        if (signal?.aborted || !tolerance.unreadFrame(error)) throw error;
       }
     }),
   );
   return { ...(main ? { main } : {}), frames };
+}
+
+/** The element handed into one frame's reader world: the frame, and the event naming it there. */
+export interface HandedElement<F extends HostedFrame> {
+  readonly session: CDPSession;
+  readonly hosted: F;
+  readonly eventName: string;
+  /** Evaluates `expression` against the reader in `hosted`'s world. */
+  call(
+    hosted: F,
+    expression: string,
+    timeoutMs?: number,
+  ): Promise<{
+    readonly exceptionDetails?: unknown;
+    readonly result: { readonly value?: unknown };
+  }>;
+}
+
+/**
+ * Hands the exact element into the reader world of the frame that holds it: the reader's `arm` listens for one
+ * unguessable event, the context's handoff selector dispatches it on the element, and `received` counts it.
+ * Every frame its session hosts listens, so sibling frames with the same address are told apart by the node
+ * itself. Throws `unavailable()` unless exactly one frame received the element exactly once. Once `signal` aborts,
+ * neither it nor `run`'s calls send anything but the listeners' removal.
+ */
+export async function withHandedElement<F extends HostedFrame, T>(
+  element: ElementHandle,
+  frame: Frame,
+  sessions: ReadonlyMap<Frame, CDPSession>,
+  frames: ReadonlyMap<string, F>,
+  handoff: { readonly selectorName: string; readonly global: string; readonly unavailable: () => Error },
+  run: (handed: HandedElement<F>) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  let owner: Frame | null = frame;
+  while (owner && !sessions.has(owner)) owner = owner.parentFrame();
+  const session = owner ? sessions.get(owner) : undefined;
+  const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
+  if (!session || !candidates.length) throw handoff.unavailable();
+  const eventName = `gws-ea-auth-${randomUUID()}`;
+  const send = (hosted: F, expression: string, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
+    bounded(
+      session.send('Runtime.evaluate', {
+        contextId: hosted.context,
+        expression: `globalThis.${handoff.global}.${expression}`,
+        returnByValue: true,
+      }),
+      timeoutMs,
+    );
+  const call: HandedElement<F>['call'] = async (hosted, expression, timeoutMs) => {
+    signal?.throwIfAborted();
+    return send(hosted, expression, timeoutMs);
+  };
+  signal?.throwIfAborted();
+  try {
+    await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
+    signal?.throwIfAborted();
+    const handed = await element.$(`${handoff.selectorName}=${eventName}`);
+    await handed?.dispose();
+    const counts = await Promise.all(
+      candidates.map(async (hosted) => {
+        const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
+        return answer.exceptionDetails ? undefined : answer.result.value;
+      }),
+    );
+    const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
+    if (held.length !== 1 || held[0].count !== 1) throw handoff.unavailable();
+    signal?.throwIfAborted();
+    return await run({ session, hosted: held[0].hosted, eventName, call });
+  } finally {
+    await Promise.all(
+      candidates.map((hosted) => send(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
+    );
+  }
 }
 
 /**

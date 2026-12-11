@@ -46,6 +46,7 @@ import {
   refIn,
 } from './open-web-native-fixture.js';
 import { observePage } from './observe.js';
+import { readScreen } from './hit-test.js';
 import { registerPageSecret, releasePageSecret } from './page-privacy.js';
 import { executeRecipe, saveBrowserRecipe } from './recipes.js';
 import {
@@ -124,6 +125,17 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
   const clickWithBudget = async (page: Page, name: string, remainingMs: number): Promise<BrowserBatchResult> => {
     const observation = await observePage(page);
     return batch(page, [{ kind: 'click', ...refIn(observation, name) }], 'job-a', remainingMs);
+  };
+  /** The ref of the part that holds `text`, as a look shows the page. */
+  const refHolding = async (page: Page, text: string): Promise<string | undefined> => {
+    const lines = (await observePage(page)).snapshot.split('\n');
+    const at = lines.findIndex((line) => line.includes(text));
+    const indent = /^ */u.exec(lines[at])?.[0].length ?? 0;
+    const holder = lines
+      .slice(0, at)
+      .reverse()
+      .find((line) => (/^ */u.exec(line)?.[0].length ?? 0) < indent);
+    return holder && /\[ref=((?:f\d+)?e\d+)\]/u.exec(holder)?.[1];
   };
   const posts = (): string[] =>
     fixture.requests.filter((request) => request.method !== 'GET').map((request) => request.url);
@@ -1091,6 +1103,160 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       });
       expect(await page.locator(checkboxId).isChecked(), labelName).toBe(false);
     }
+  });
+
+  it('names what covers a control a click cannot reach, in its own document or a document above it', async () => {
+    const shop = 'https://shop.example/aprons/sizes';
+    const sizes = 'https://widgets.example/size-picker';
+    fixture.serve(
+      sizes,
+      htmlPage('Sizes', '<button id="pick" onclick="window.sizeChosen = true">Choose size M</button>'),
+    );
+    fixture.serve(
+      shop,
+      htmlPage(
+        'Linen apron',
+        `<h1>Linen apron</h1><iframe title="Sizes" src="${sizes}" style="width:400px;height:120px;border:0"></iframe>
+<button id="more" onclick="window.coloursShown = true">Show more colours</button>
+<div id="promo" style="position:fixed;inset:0;background:rgba(0,0,0,.4)"><p>Early access to the spring range</p><button>Maybe later</button></div>`,
+      ),
+    );
+    const page = await open();
+    await go(page, shop);
+    const promo = await refHolding(page, 'Early access to the spring range');
+    expect(promo).toBeDefined();
+
+    // Painted over the frame the control is in, by the page above it.
+    const framed = await clickWithBudget(page, 'Choose size M', 1_500);
+    expect(framed).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      covered_by: promo,
+      actions: [{ status: 'stopped', reason: 'not_actionable', cause: 'target_covered', covered_by: promo }],
+    });
+    expect(
+      await page
+        .frames()
+        .find((frame) => frame.url() === sizes)
+        ?.evaluate('window.sizeChosen'),
+    ).toBeUndefined();
+
+    // Over the control in its own document.
+    expect(await clickWithBudget(page, 'Show more colours', 1_500)).toMatchObject({
+      cause: 'target_covered',
+      covered_by: promo,
+    });
+    expect(await page.evaluate('window.coloursShown')).toBeUndefined();
+
+    // An empty overlay shows nothing to name.
+    await page.evaluate(`document.getElementById('promo').replaceChildren()`);
+    const unnamed = await clickWithBudget(page, 'Show more colours', 1_500);
+    expect(unnamed).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+    expect(unnamed).not.toHaveProperty('covered_by');
+    expect(unnamed.actions?.[0]).not.toHaveProperty('covered_by');
+  });
+
+  it('carries a point into a frame through an offset only, never through a transform that turns, flips or scales it', async () => {
+    const frames = {
+      plain: '',
+      moved: 'transform:translate(30px,10px)',
+      settled: 'rotate:0deg;scale:100% 100%',
+      turned: 'transform:rotate(180deg)',
+      flipped: 'transform:scaleX(-1)',
+      halved: 'transform:scale(0.5)',
+      spun: 'rotate:180deg',
+    };
+    const page = await open();
+    const shop = 'https://shop.example/frames';
+    fixture.serve(
+      shop,
+      htmlPage(
+        'Frames',
+        [
+          ...Object.entries(frames).map(
+            ([name, style]) =>
+              `<iframe title="${name}" src="https://${name}.example/frame" style="width:200px;height:100px;border:0;${style}"></iframe>`,
+          ),
+          '<div style="transform:rotate(180deg)"><iframe title="wrapped" src="https://wrapped.example/frame" style="width:200px;height:100px;border:0"></iframe></div>',
+        ].join(''),
+      ),
+    );
+    for (const name of [...Object.keys(frames), 'wrapped'])
+      fixture.serve(`https://${name}.example/frame`, htmlPage(name, '<button>Choose</button>'));
+    await go(page, shop);
+    const screen = await readScreen(page, 5_000);
+    const placed = new Map(
+      [...(screen?.frames.values() ?? [])].map((frame) => [frame.origin, frame.contentOrigin !== undefined]),
+    );
+    expect(Object.fromEntries(placed)).toMatchObject({
+      'https://plain.example': true,
+      'https://moved.example': true,
+      'https://settled.example': true,
+      'https://turned.example': false,
+      'https://flipped.example': false,
+      'https://halved.example': false,
+      'https://spun.example': false,
+      'https://wrapped.example': false,
+    });
+  });
+
+  it('names what covers a submit, never the page part that holds both, and a control taller than the screen', async () => {
+    const signUp = 'https://shop.example/stores';
+    fixture.serve(
+      signUp,
+      htmlPage(
+        'Stores',
+        `<main style="position:fixed;inset:0">
+<form onsubmit="event.preventDefault(); window.searched = true"><input aria-label="Postcode"><button>Find stores</button></form>
+<div style="position:fixed;inset:0;background:rgba(0,0,0,.4)"><p>Sign in to see stock near you</p><button>Not now</button></div>
+</main>`,
+      ),
+    );
+    const page = await open();
+    await go(page, signUp);
+    const basket = await refHolding(page, 'Sign in to see stock near you');
+    expect(basket).toBeDefined();
+    const form = await observePage(page);
+    const submitted = await batch(
+      page,
+      [
+        {
+          kind: 'form_input',
+          fields: [{ ...refIn(form, 'Postcode'), value: 'N1 9GU' }],
+          submit: refIn(form, 'Find stores'),
+        },
+      ],
+      'job-a',
+      1_500,
+    );
+    expect(submitted).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      covered_by: basket,
+    });
+    expect(await page.evaluate('window.searched')).toBeUndefined();
+
+    // A click lands in the middle of what of the control the screen shows.
+    const range = 'https://shop.example/range';
+    fixture.serve(
+      range,
+      htmlPage(
+        'Range',
+        `<button style="display:block;width:100%;height:3000px" onclick="window.browsed = true">Browse the whole range</button>
+<div style="position:fixed;inset:0;background:rgba(0,0,0,.4)"><p>Sign in to see member prices</p><button>Not now</button></div>`,
+      ),
+    );
+    await go(page, range);
+    const members = await refHolding(page, 'Sign in to see member prices');
+    expect(members).toBeDefined();
+    expect(await clickWithBudget(page, 'Browse the whole range', 1_500)).toMatchObject({
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      covered_by: members,
+    });
+    expect(await page.evaluate('window.browsed')).toBeUndefined();
   });
 
   it('supports unreffed iframe clicks, mid-snapshot ad churn, and same-doc scroll continuity while rejecting navigated child iframes, vanished within, and detached pins', async () => {
