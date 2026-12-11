@@ -81,7 +81,11 @@ async function replaySpendRequest(control: FakeLinkControl, callArgs: readonly s
     if (outputFile === undefined) return unscripted(`${scenario} wrote a card file, but this call names none`);
     fs.writeFileSync(outputFile, call.cardFile, { mode: 0o600 });
   }
-  process.stdout.write(outputFile === undefined ? call.stdout : call.stdout.replaceAll(OUTPUT_FILE, outputFile));
+  // stdout is JSON, so the path goes in as a JSON string body.
+  const jsonOutputFile = outputFile === undefined ? undefined : JSON.stringify(outputFile).slice(1, -1);
+  process.stdout.write(
+    jsonOutputFile === undefined ? call.stdout : call.stdout.replaceAll(OUTPUT_FILE, () => jsonOutputFile),
+  );
   process.exitCode = call.exitCode;
 }
 

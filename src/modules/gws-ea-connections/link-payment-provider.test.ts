@@ -23,7 +23,7 @@ import { testConnectionsStore } from './testing/store.js';
 
 /** Every log method, so a test can read everything the provider logged. */
 function spyOnLogs(): { readonly text: () => string; readonly count: () => number } {
-  const spies = (['debug', 'info', 'warn', 'error'] as const).map((level) => vi.spyOn(log, level));
+  const spies = (['debug', 'info', 'warn', 'error', 'fatal'] as const).map((level) => vi.spyOn(log, level));
   return {
     text: () => JSON.stringify(spies.map((spy) => spy.mock.calls)),
     count: () => spies.reduce((total, spy) => total + spy.mock.calls.length, 0),
@@ -455,6 +455,21 @@ describe('link-payment-provider', () => {
       retryable: true,
     });
     expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
+  });
+
+  it('refuses to issue a card into a temp directory others can read, before asking Link', async () => {
+    const provider = await signedInProvider();
+    writeControl({ linkScenario: 'card-approved' });
+    fs.mkdirSync(path.join(workDir, 'tmp'), { mode: 0o755 });
+    fs.chmodSync(path.join(workDir, 'tmp'), 0o755);
+
+    expect(await provider.issueCredential('lsrq_card_approved', 'card')).toEqual({
+      ok: false,
+      step: 'issue',
+      cause: 'card_file_unwritable',
+      retryable: false,
+    });
+    expect(readRecords()).toHaveLength(0);
   });
 
   it('refuses a card file without a security code, naming the field and logging no card data', async () => {

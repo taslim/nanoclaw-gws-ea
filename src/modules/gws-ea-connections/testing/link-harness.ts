@@ -65,6 +65,7 @@ export type LinkTranscriptName =
   | 'not-found'
   | 'cancel-already-canceled'
   | 'cancel-refused-while-live'
+  | 'cancel-reread-refused'
   | 'refresh-refused'
   | 'not-authenticated'
   | 'list-with-intent'
@@ -322,13 +323,13 @@ export async function startLinkApiForwarder(admitted: string): Promise<PublicBro
   return { port, url: `http://127.0.0.1:${port}`, close: () => closeServer(server, sockets) };
 }
 
-/** The real CLI names a call's output file as given, and prints it back, so a recording replaces it. */
+/** The real CLI names a call's output file as given, and prints it back in JSON, so a recording replaces it. */
 export function linkCliCall(call: LinkCliCall, outputFile: string | undefined): LinkCliCall {
   if (outputFile === undefined) return call;
   return {
     ...call,
     args: call.args.map((arg) => arg.replaceAll(outputFile, OUTPUT_FILE)),
-    stdout: call.stdout.replaceAll(outputFile, OUTPUT_FILE),
+    stdout: call.stdout.replaceAll(JSON.stringify(outputFile).slice(1, -1), OUTPUT_FILE),
   };
 }
 

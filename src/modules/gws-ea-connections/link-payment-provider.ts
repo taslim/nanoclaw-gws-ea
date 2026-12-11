@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 import { isRecord } from '../../gws-ea/validation.js';
@@ -679,9 +679,15 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       }
 
       const tmpBase = path.join(launch.workDir, 'tmp');
-      await privateDirectory(tmpBase);
-      const tempDir = await mkdtemp(path.join(tmpBase, 'card-'));
-      await chmod(tempDir, 0o700);
+      let tempDir: string;
+      try {
+        await privateDirectory(tmpBase);
+        // mkdtemp creates the directory owner-only (0700).
+        tempDir = await mkdtemp(path.join(tmpBase, 'card-'));
+        // eslint-disable-next-line no-catch-all/no-catch-all -- whatever stops an owner-only directory, no card file can be written safely
+      } catch {
+        return paymentProviderFailure('issue', 'card_file_unwritable');
+      }
       const outputFile = path.join(tempDir, 'card.json');
       try {
         const retrieved = await runStreamedLinkAction(launch, [
@@ -719,14 +725,16 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
       }
       if ((await authFileState(launch.authFile)) !== 'present') return paymentProviderFailure('revoke', 'unavailable');
 
+      const refusedSignIn = async (failure: LinkFailure): Promise<PaymentProviderFailure> => {
+        if (cancelOptions.reason !== 'disconnect') await handleAuthRefused();
+        return failed('revoke', failure);
+      };
+
       const cancelled = readLinkRun(
         await runLinkJsonCommand(launch, ['spend-request', 'cancel', externalRequestId], commandTimeoutMs),
       );
       if (cancelled.ok) return { ok: true, status: 'cancelled' };
-      if (cancelled.cause === 'auth_refused') {
-        if (cancelOptions.reason !== 'disconnect') await handleAuthRefused();
-        return failed('revoke', cancelled);
-      }
+      if (cancelled.cause === 'auth_refused') return refusedSignIn(cancelled);
       if (cancelled.cause === 'not_found') return { ok: true, status: 'not_found' };
       if (cancelled.cause === 'rejected') {
         // Link refuses to cancel a request that already ended, in words of its own: its status says whether it did.
@@ -740,6 +748,8 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
           }
         } else if (reread.cause === 'not_found') {
           return { ok: true, status: 'not_found' };
+        } else if (reread.cause === 'auth_refused') {
+          return refusedSignIn(reread);
         }
       }
       return failed('revoke', cancelled);

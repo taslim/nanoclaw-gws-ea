@@ -49,7 +49,7 @@ vi.mock('../gws-ea-browser/proxy.js', async (original) => {
 });
 
 import type { PaymentAuthorizationRequest } from '../gws-ea-browser/payment-provider.js';
-import { validatePublicHttpsUrl } from '../gws-ea-browser/payment-provider.js';
+import { onPaymentProviderDisconnected, validatePublicHttpsUrl } from '../gws-ea-browser/payment-provider.js';
 import { startPublicBrowserProxy } from '../gws-ea-browser/proxy.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from './config.js';
 import { verifyHostCliReceipt } from './host-cli-receipt.js';
@@ -698,6 +698,33 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       });
       expect(stub.requests.map((request) => request.route)).toEqual(['cancel', 'retrieve']);
       expectTranscript('cancel-refused-while-live');
+    });
+
+    it('answers a refused cancel as refused sign-in, and reports the disconnect, when its re-read is refused sign-in', async () => {
+      const id = 'lsrq_cancel_reread_refused';
+      stub.play({
+        cancel: [failure(400, 'This spend request cannot be canceled right now.')],
+        retrieve: [{ status: 401, body: { error: { message: 'Invalid access token' } } }],
+        refresh: [
+          { status: 401, body: { error: 'invalid_grant', error_description: 'The refresh token is invalid.' } },
+        ],
+      });
+      const disconnected = vi.fn();
+      const unsubscribe = onPaymentProviderDisconnected(disconnected);
+      try {
+        expect(await provider().cancelAuthorization(id)).toEqual({
+          ok: false,
+          step: 'revoke',
+          cause: 'auth_refused',
+          detail: 'UNKNOWN',
+          retryable: false,
+        });
+        expect(disconnected).toHaveBeenCalledWith('link');
+      } finally {
+        unsubscribe();
+      }
+      expect(stub.requests.map((request) => request.route)).toEqual(['cancel', 'retrieve', 'refresh']);
+      expectTranscript('cancel-reread-refused');
     });
 
     it('answers every call as refused sign-in once Link refuses the token refresh', async () => {
