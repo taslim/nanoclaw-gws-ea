@@ -137,10 +137,11 @@ const READER_SOURCE = String.raw`(() => {
       const box = rounded(element.getBoundingClientRect());
       if (box.width > 0 && box.height > 0) boxes.add(box.x + ',' + box.y + ',' + box.width + ',' + box.height);
       if (boxes.size > limits.boxes) return null;
-      const children = element.shadowRoot ? [...element.children, ...element.shadowRoot.children] : element.children;
-      seen += children.length;
+      const shadow = element.shadowRoot ? element.shadowRoot.children : [];
+      seen += element.children.length + shadow.length;
       if (seen > limits.elements) return null;
-      for (const child of children) pending.push(child);
+      for (const child of element.children) pending.push(child);
+      for (const child of shadow) pending.push(child);
     }
     return [...boxes];
   };
