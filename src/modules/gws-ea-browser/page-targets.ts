@@ -225,6 +225,7 @@ export async function installReader(
   reader: IsolatedReader,
   signal?: AbortSignal,
 ): Promise<number | undefined> {
+  signal?.throwIfAborted();
   const { executionContextId } = await bounded(
     session.send('Page.createIsolatedWorld', { frameId, worldName: reader.world }),
   );
@@ -326,7 +327,7 @@ export interface HandedElement<F extends HostedFrame> {
  * unguessable event, the context's handoff selector dispatches it on the element, and `received` counts it.
  * Every frame its session hosts listens, so sibling frames with the same address are told apart by the node
  * itself. Throws `unavailable()` unless exactly one frame received the element exactly once. Once `signal` aborts,
- * only the listeners' removal is still sent.
+ * neither it nor `run`'s calls send anything but the listeners' removal.
  */
 export async function withHandedElement<F extends HostedFrame, T>(
   element: ElementHandle,
@@ -343,7 +344,7 @@ export async function withHandedElement<F extends HostedFrame, T>(
   const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
   if (!session || !candidates.length) throw handoff.unavailable();
   const eventName = `gws-ea-auth-${randomUUID()}`;
-  const call: HandedElement<F>['call'] = (hosted, expression, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
+  const send = (hosted: F, expression: string, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
     bounded(
       session.send('Runtime.evaluate', {
         contextId: hosted.context,
@@ -352,13 +353,16 @@ export async function withHandedElement<F extends HostedFrame, T>(
       }),
       timeoutMs,
     );
+  const call: HandedElement<F>['call'] = async (hosted, expression, timeoutMs) => {
+    signal?.throwIfAborted();
+    return send(hosted, expression, timeoutMs);
+  };
   signal?.throwIfAborted();
   try {
     await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
     signal?.throwIfAborted();
     const handed = await element.$(`${handoff.selectorName}=${eventName}`);
     await handed?.dispose();
-    signal?.throwIfAborted();
     const counts = await Promise.all(
       candidates.map(async (hosted) => {
         const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
@@ -371,7 +375,7 @@ export async function withHandedElement<F extends HostedFrame, T>(
     return await run({ session, hosted: held[0].hosted, eventName, call });
   } finally {
     await Promise.all(
-      candidates.map((hosted) => call(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
+      candidates.map((hosted) => send(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
     );
   }
 }

@@ -256,17 +256,21 @@ function originOf(url: string): string | undefined {
 async function frameOwners(
   parent: HostedFrame,
   children: readonly HostedFrame[],
+  signal: AbortSignal,
 ): Promise<Array<{ child: HostedFrame; objectId: string }>> {
   const owners = await Promise.all(
     children.map(async (child) => {
       try {
+        signal.throwIfAborted();
         const { backendNodeId } = await bounded(parent.session.send('DOM.getFrameOwner', { frameId: child.id }));
+        signal.throwIfAborted();
         const { object } = await bounded(
           parent.session.send('DOM.resolveNode', { backendNodeId, executionContextId: parent.context }),
         );
         return object.objectId ? { child, objectId: object.objectId } : undefined;
-        // eslint-disable-next-line no-catch-all/no-catch-all -- a frame whose iframe cannot be found is left unread, never fails the look
-      } catch {
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // A frame whose iframe cannot be found is left unread, never fails the look.
         return undefined;
       }
     }),
@@ -279,7 +283,9 @@ async function readFrame(
   points: readonly (readonly [number, number])[],
   fractional: boolean,
   owners: readonly { objectId: string }[],
+  signal: AbortSignal,
 ): Promise<FrameRead | undefined> {
+  signal.throwIfAborted();
   const answer = await bounded(
     frame.session.send('Runtime.callFunctionOn', {
       executionContextId: frame.context,
@@ -324,16 +330,16 @@ async function readThroughFrames(sessions: Iterable<CDPSession>, signal: AbortSi
     { frame: top, points: SAMPLES.map((point, sample) => ({ sample, point })) },
   ];
   while (level.length) {
-    signal.throwIfAborted();
     const next = await Promise.all(
       level.map(async ({ frame, points }) => {
-        const owners = await frameOwners(frame, children.get(frame.id) ?? []);
+        const owners = await frameOwners(frame, children.get(frame.id) ?? [], signal);
         const isTop = frame === top;
         const read = await readFrame(
           frame,
           points.map(({ point }) => point),
           isTop,
           owners,
+          signal,
         );
         if (!read) return [];
         if (isTop) viewport = read.viewport;
@@ -575,7 +581,9 @@ async function landAbove(
   frame: HostedFrame,
   point: { readonly x: number; readonly y: number },
   ownerId: string,
+  signal: AbortSignal,
 ): Promise<Landing | undefined> {
+  signal.throwIfAborted();
   const answer = await bounded(
     frame.session.send('Runtime.callFunctionOn', {
       executionContextId: frame.context,
@@ -608,7 +616,7 @@ async function diagnoseNow(
         { unreadTree: true, unreadFrame: () => true },
         signal,
       );
-      // A stop from here on comes between steps, so the handoff's listeners are taken down before the sessions go.
+      // Each request checks the stop before it goes, so the handoff's listeners are taken down before the sessions go.
       return await withHandedElement(
         element,
         frame,
@@ -624,11 +632,10 @@ async function diagnoseNow(
           let current = hosted;
           // A frame's document paints inside its iframe, so whatever the parent paints over that iframe covers it.
           while (landing?.cause === 'uncovered' && current.parentId) {
-            signal.throwIfAborted();
             const parent = frames.get(current.parentId);
-            const owner = parent && (await frameOwners(parent, [current]))[0];
+            const owner = parent && (await frameOwners(parent, [current], signal))[0];
             if (!parent || !owner) return undefined;
-            landing = await landAbove(parent, landing.point, owner.objectId);
+            landing = await landAbove(parent, landing.point, owner.objectId, signal);
             current = parent;
           }
           if (!landing) return undefined;
