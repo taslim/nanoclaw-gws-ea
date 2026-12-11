@@ -1,4 +1,5 @@
-import type { CDPSession, Frame, Page } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
+import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
 
 interface PageTargetSettings {
   /** Each setting resolves once every current frame is covered; false while a live out-of-process frame is not. */
@@ -134,8 +135,27 @@ export async function openTargetSessions(
     else if (index === 0 || !(sharesTargetSession(attempt.reason) || leaveOut(frame))) failed = true;
   });
   if (!failed) return sessions;
-  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+  await detachSessions(sessions);
   return undefined;
+}
+
+async function detachSessions(sessions: ReadonlyMap<Frame, CDPSession>): Promise<void> {
+  await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
+}
+
+/** `run` over `openTargetSessions`' sessions, detached again after it; undefined when they cannot be opened. */
+export async function withTargetSessions<T>(
+  page: Page,
+  leaveOut: (frame: Frame) => boolean,
+  run: (sessions: ReadonlyMap<Frame, CDPSession>) => Promise<T>,
+): Promise<T | undefined> {
+  const sessions = await openTargetSessions(page, leaveOut);
+  if (!sessions) return undefined;
+  try {
+    return await run(sessions);
+  } finally {
+    await detachSessions(sessions);
+  }
 }
 
 /** A reader the host installs in a fresh isolated world of each frame it reads, as a global there. */
@@ -228,6 +248,71 @@ export async function installReaders(
     }),
   );
   return { ...(main ? { main } : {}), frames };
+}
+
+/** The element handed into one frame's reader world: the frame, and the event naming it there. */
+export interface HandedElement<F extends HostedFrame> {
+  readonly session: CDPSession;
+  readonly hosted: F;
+  readonly eventName: string;
+  /** Evaluates `expression` against the reader in `hosted`'s world. */
+  call(
+    hosted: F,
+    expression: string,
+    timeoutMs?: number,
+  ): Promise<{
+    readonly exceptionDetails?: unknown;
+    readonly result: { readonly value?: unknown };
+  }>;
+}
+
+/**
+ * Hands the exact element into the reader world of the frame that holds it: the reader's `arm` listens for one
+ * unguessable event, the context's handoff selector dispatches it on the element, and `received` counts it.
+ * Every frame its session hosts listens, so sibling frames with the same address are told apart by the node
+ * itself. Throws `unavailable()` unless exactly one frame received the element exactly once.
+ */
+export async function withHandedElement<F extends HostedFrame, T>(
+  element: ElementHandle,
+  frame: Frame,
+  sessions: ReadonlyMap<Frame, CDPSession>,
+  frames: ReadonlyMap<string, F>,
+  handoff: { readonly selectorName: string; readonly global: string; readonly unavailable: () => Error },
+  run: (handed: HandedElement<F>) => Promise<T>,
+): Promise<T> {
+  let owner: Frame | null = frame;
+  while (owner && !sessions.has(owner)) owner = owner.parentFrame();
+  const session = owner ? sessions.get(owner) : undefined;
+  const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
+  if (!session || !candidates.length) throw handoff.unavailable();
+  const eventName = `gws-ea-auth-${randomUUID()}`;
+  const call: HandedElement<F>['call'] = (hosted, expression, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
+    bounded(
+      session.send('Runtime.evaluate', {
+        contextId: hosted.context,
+        expression: `globalThis.${handoff.global}.${expression}`,
+        returnByValue: true,
+      }),
+      timeoutMs,
+    );
+  try {
+    await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
+    const handed = await element.$(`${handoff.selectorName}=${eventName}`);
+    await handed?.dispose();
+    const counts = await Promise.all(
+      candidates.map(async (hosted) => {
+        const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
+        return answer.exceptionDetails ? undefined : answer.result.value;
+      }),
+    );
+    const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
+    if (held.length !== 1 || held[0].count !== 1) throw handoff.unavailable();
+    return await run({ session, hosted: held[0].hosted, eventName, call });
+  } finally {
+    await Promise.all(
+      candidates.map((hosted) => call(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
+    );
+  }
 }
 
 /**

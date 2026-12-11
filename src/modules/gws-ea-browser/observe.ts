@@ -5,6 +5,7 @@ import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { httpsOrigin } from './authentication-signatures.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
+import { boxKey, parseBox, readScreen, type CoverMark, type ScreenBox, type ScreenRead } from './hit-test.js';
 import {
   browserDocumentIdentity,
   browserPageReplayUrl,
@@ -228,8 +229,12 @@ interface PageObservationState {
   /** The agent's last whole-page snapshot and its address, which a delta is measured from. */
   url: string;
   presented: string;
+  /** What was on top of the screen in that snapshot. */
+  topKey: string;
   /** The latest page read uncut, for host checks. */
   text: string;
+  /** The latest read's refs by frame and box, for naming a cover. */
+  located: BoxRefs;
   siteOriginsKey?: string;
   structure?: BrowserStructure;
   scope?: RefScope;
@@ -245,9 +250,8 @@ export interface BrowserStructure {
 export const BROWSER_SNAPSHOT_BUDGET = 12_000;
 /** Kept within the budget for listing what was cut. */
 const CUT_LIST_ROOM = 2_000;
-const CUT_NAME_LENGTH = 60;
+const CUT_ENTRY_NAME_LENGTH = 60;
 const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
-const NO_NODES: ReadonlySet<AriaNode> = new Set();
 const OWN_REF = /\[ref=(?:f\d+)?e\d+\]/u;
 
 type AriaNode = Record<string, unknown> & { role: string };
@@ -259,7 +263,244 @@ function ariaNodes(value: unknown): AriaNode[] {
   return isAriaNode(value) ? [value] : [];
 }
 
-function nodeLabel(node: AriaNode): string {
+interface NodeFacts {
+  /** The origin of the child frame the node is in, or that an iframe opens. */
+  readonly frameOrigin?: string;
+  /** A visible iframe whose document gave no snapshot. */
+  readonly unreadable?: boolean;
+  /** Leads a part that is on top of the screen. */
+  readonly onTop?: boolean;
+}
+const NO_FACTS: NodeFacts = {};
+
+/** Each frame's refs by box key, outermost first where boxes coincide. */
+type BoxRefs = ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
+
+/** The page's nodes in the order the agent reads them. */
+interface RankedTree {
+  readonly roots: readonly AriaNode[];
+  children(node: AriaNode): readonly AriaNode[];
+  facts(node: AriaNode): NodeFacts;
+  /** The refs that lead the parts on top; a change in them is a change in what is on top. */
+  readonly topKey: string;
+  readonly located: BoxRefs;
+}
+
+function pageOrder(roots: readonly AriaNode[]): RankedTree {
+  return { roots, children: (node) => ariaNodes(node.children), facts: () => NO_FACTS, topKey: '', located: new Map() };
+}
+
+const hasArea = (box: ScreenBox): boolean => box.width > 0 && box.height > 0;
+function overlap(left: ScreenBox, right: ScreenBox): ScreenBox | undefined {
+  const x = Math.max(left.x, right.x);
+  const y = Math.max(left.y, right.y);
+  const width = Math.min(left.x + left.width, right.x + right.width) - x;
+  const height = Math.min(left.y + left.height, right.y + right.height) - y;
+  return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+}
+
+interface Placement {
+  readonly frameId?: string;
+  readonly box?: ScreenBox;
+  /** The box's key, when the box has an area. */
+  readonly areaKey?: string;
+  /** Where the node shows on the screen, when any of it does. */
+  readonly visibleAt?: readonly [number, number];
+}
+
+/**
+ * Orders what the agent reads: the parts on top of the screen first, then what is visible, top to bottom and left
+ * to right, then the rest in page order. Dialog roles only break ties between visible nodes in the same place.
+ * A node without a box, such as text, keeps its place after the node before it. Child-frame boxes are placed on
+ * the screen by their iframe's content box; without a screen read, by the iframe's own box.
+ */
+function rankTree(
+  roots: readonly AriaNode[],
+  screen: ScreenRead | undefined,
+  viewport: { width: number; height: number } | null,
+): RankedTree {
+  const placements = new Map<AriaNode, Placement>();
+  const facts = new Map<AriaNode, NodeFacts>();
+  const located = new Map<string, Map<string, string[]>>();
+  const screenSize = screen?.viewport ?? viewport;
+  const place = (
+    nodes: readonly AriaNode[],
+    frameId: string | undefined,
+    offset: readonly [number, number],
+    clip: ScreenBox | undefined,
+    frameOrigin: string | undefined,
+  ): void => {
+    for (const node of nodes) {
+      const box = parseBox(node.box);
+      const areaKey = box && hasArea(box) ? boxKey(box) : undefined;
+      if (frameId && areaKey && typeof node.ref === 'string') {
+        const refs = located.get(frameId) ?? new Map<string, string[]>();
+        located.set(frameId, refs);
+        refs.set(areaKey, [...(refs.get(areaKey) ?? []), node.ref]);
+      }
+      const onScreen = box && { x: box.x + offset[0], y: box.y + offset[1], width: box.width, height: box.height };
+      const shown = onScreen && clip && overlap(onScreen, clip);
+      placements.set(node, {
+        ...(frameId ? { frameId } : {}),
+        ...(box ? { box } : {}),
+        ...(areaKey ? { areaKey } : {}),
+        ...(shown ? { visibleAt: [shown.y, shown.x] as const } : {}),
+      });
+      const children = ariaNodes(node.children);
+      if (node.role !== 'iframe') {
+        if (frameOrigin) facts.set(node, { frameOrigin });
+        place(children, frameId, offset, clip, frameOrigin);
+        continue;
+      }
+      const owned =
+        box && screen && frameId
+          ? [...screen.frames.values()].filter(
+              (frame) => frame.parentId === frameId && frame.ownerBox && boxKey(frame.ownerBox) === boxKey(box),
+            )
+          : [];
+      const frame = owned.length === 1 ? owned[0] : undefined;
+      const content = frame?.contentOrigin ?? (box ? { x: box.x, y: box.y } : { x: 0, y: 0 });
+      facts.set(node, {
+        ...(frame?.origin ? { frameOrigin: frame.origin } : {}),
+        ...(!children.length && box && hasArea(box) ? { unreadable: true } : {}),
+      });
+      place(
+        children,
+        frame?.id,
+        [offset[0] + content.x, offset[1] + content.y],
+        onScreen && clip ? overlap(onScreen, clip) : undefined,
+        frame?.origin,
+      );
+    }
+  };
+  place(
+    roots,
+    screen?.mainFrameId,
+    [0, 0],
+    screenSize ? { x: 0, y: 0, width: screenSize.width, height: screenSize.height } : undefined,
+    undefined,
+  );
+
+  // A node is in a part on top when its box and every box in it, in its own frame, are the part's.
+  const partOf = new Map<AriaNode, number>();
+  (screen?.layers ?? []).forEach((layer, index) => {
+    const inside = new Map<AriaNode, boolean>();
+    const within = (node: AriaNode): boolean => {
+      const key = placements.get(node)?.areaKey;
+      let all = key === undefined || layer.boxes.has(key);
+      // An iframe's frame follows the iframe.
+      if (node.role !== 'iframe') for (const child of ariaNodes(node.children)) all = within(child) && all;
+      inside.set(node, all);
+      return all;
+    };
+    const mark = (node: AriaNode): void => {
+      const key = placements.get(node)?.areaKey;
+      if (inside.get(node) && key !== undefined && layer.boxes.has(key)) {
+        if (!partOf.has(node)) partOf.set(node, index);
+        return;
+      }
+      if (node.role !== 'iframe') for (const child of ariaNodes(node.children)) mark(child);
+    };
+    const visit = (nodes: readonly AriaNode[]): void => {
+      for (const node of nodes) {
+        if (placements.get(node)?.frameId === layer.frameId) {
+          within(node);
+          mark(node);
+        } else visit(ariaNodes(node.children));
+      }
+    };
+    visit(roots);
+  });
+
+  const topOf = new Map<AriaNode, number>();
+  const top = (node: AriaNode): number => {
+    let rank = topOf.get(node);
+    if (rank === undefined) {
+      rank = Math.min(partOf.get(node) ?? Infinity, ...ariaNodes(node.children).map(top));
+      topOf.set(node, rank);
+    }
+    return rank;
+  };
+  const shownAt = new Map<AriaNode, readonly [number, number] | undefined>();
+  const visibleAt = (node: AriaNode): readonly [number, number] | undefined => {
+    if (!shownAt.has(node)) {
+      let at = placements.get(node)?.visibleAt;
+      if (!at)
+        for (const child of ariaNodes(node.children)) {
+          const childAt = visibleAt(child);
+          if (childAt && (!at || childAt[0] < at[0] || (childAt[0] === at[0] && childAt[1] < at[1]))) at = childAt;
+        }
+      shownAt.set(node, at);
+    }
+    return shownAt.get(node);
+  };
+  interface Keyed {
+    readonly node: AriaNode;
+    readonly index: number;
+    top: number;
+    at: readonly [number, number] | undefined;
+    dialog: boolean;
+  }
+  const compare = (left: Keyed, right: Keyed): number => {
+    if (left.top !== right.top) return left.top < right.top ? -1 : 1;
+    if (Boolean(left.at) !== Boolean(right.at)) return left.at ? -1 : 1;
+    if (left.at && right.at) {
+      const position = left.at[0] - right.at[0] || left.at[1] - right.at[1];
+      if (position) return position;
+      if (left.dialog !== right.dialog) return left.dialog ? -1 : 1;
+    }
+    return left.index - right.index;
+  };
+  const follow = (entry: Keyed, neighbour: Keyed): void => {
+    entry.top = Math.min(entry.top, neighbour.top);
+    entry.at ??= neighbour.at;
+    entry.dialog = neighbour.dialog;
+  };
+  const order = (nodes: readonly AriaNode[]): AriaNode[] => {
+    const keyed = nodes.map((node, index): Keyed => ({
+      node,
+      index,
+      top: top(node),
+      at: visibleAt(node),
+      dialog: DIALOG_ROLES.has(node.role),
+    }));
+    let lead: Keyed | undefined;
+    const boxless: Keyed[] = [];
+    for (const entry of keyed) {
+      if (placements.get(entry.node)?.box) {
+        for (const before of boxless.splice(0)) follow(before, entry);
+        lead = entry;
+      } else if (lead) follow(entry, lead);
+      else boxless.push(entry);
+    }
+    return keyed.sort(compare).map(({ node }) => node);
+  };
+  const ordered = new Map<AriaNode, AriaNode[]>();
+  const children = (node: AriaNode): readonly AriaNode[] => {
+    let list = ordered.get(node);
+    if (!list) {
+      list = order(ariaNodes(node.children));
+      ordered.set(node, list);
+    }
+    return list;
+  };
+  const leaders = [...partOf]
+    .sort((left, right) => left[1] - right[1])
+    .map(([node]) => (typeof node.ref === 'string' ? node.ref : ''));
+  return {
+    roots: order(roots),
+    children,
+    facts: (node) => {
+      const found = facts.get(node);
+      if (!partOf.has(node)) return found ?? NO_FACTS;
+      return { ...found, onTop: true };
+    },
+    topKey: leaders.join(','),
+    located,
+  };
+}
+
+function nodeLabel(node: AriaNode, facts: NodeFacts): string {
   let label = node.role;
   if (typeof node.name === 'string' && node.name) label += ` ${JSON.stringify(node.name)}`;
   for (const name of ['checked', 'disabled', 'expanded', 'active', 'invalid', 'level', 'pressed', 'selected']) {
@@ -269,6 +510,7 @@ function nodeLabel(node: AriaNode): string {
   }
   if (typeof node.ref === 'string') label += ` [ref=${node.ref}]`;
   if (node.cursor === 'pointer') label += ' [cursor=pointer]';
+  if (facts.unreadable) label += ' [unreadable]';
   return label;
 }
 function nodeProperties(node: AriaNode, indent: string): string[] {
@@ -305,16 +547,22 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
   };
   return visit(tree);
 }
+/** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
+function withoutBoxes(item: unknown): unknown {
+  if (Array.isArray(item)) return item.map(withoutBoxes);
+  if (!isRecord(item)) return item;
+  return Object.fromEntries(
+    Object.entries(item).flatMap(([key, child]) => (key === 'box' ? [] : [[key, withoutBoxes(child)]])),
+  );
+}
 
 /** Page text stays JSON-quoted, so it can never read as a line of its own. */
-function presentNode(node: AriaNode, depth: number, shownElsewhere: ReadonlySet<AriaNode>): string[] {
+function presentNode(ranked: RankedTree, node: AriaNode, depth: number): string[] {
   const indent = '  '.repeat(depth);
   if (node.role === 'text') return [`${indent}- text: ${JSON.stringify(String(node.text ?? ''))}`];
-  const label = nodeLabel(node);
+  const label = nodeLabel(node, ranked.facts(node));
   const properties = nodeProperties(node, indent);
-  const children = ariaNodes(node.children)
-    .filter((child) => !shownElsewhere.has(child))
-    .flatMap((child) => presentNode(child, depth + 1, shownElsewhere));
+  const children = ranked.children(node).flatMap((child) => presentNode(ranked, child, depth + 1));
   if (!properties.length && !children.length && typeof node.text === 'string')
     return [`${indent}- ${label}: ${JSON.stringify(node.text)}`];
   return [
@@ -323,30 +571,53 @@ function presentNode(node: AriaNode, depth: number, shownElsewhere: ReadonlySet<
     ...(typeof node.text === 'string' ? [`${indent}  - text: ${JSON.stringify(node.text)}`] : children),
   ];
 }
-function presentNodes(nodes: readonly AriaNode[]): string {
-  return nodes.flatMap((node) => presentNode(node, 0, NO_NODES)).join('\n');
+function presentNodes(ranked: RankedTree, nodes: readonly AriaNode[]): string {
+  return nodes.flatMap((node) => presentNode(ranked, node, 0)).join('\n');
 }
 function textSize(lines: readonly string[]): number {
   return lines.reduce((total, line) => total + line.length + 1, 0);
 }
 
-function cutLabel(node: AriaNode): string {
-  const name =
-    typeof node.name === 'string' && node.name
-      ? ` ${JSON.stringify(node.name.length > CUT_NAME_LENGTH ? `${node.name.slice(0, CUT_NAME_LENGTH)}…` : node.name)}`
-      : '';
-  return `${node.role}${name} [ref=${String(node.ref)}]`;
+function unseenRefs(ranked: RankedTree, node: AriaNode): number {
+  return ranked
+    .children(node)
+    .reduce((total, child) => total + (typeof child.ref === 'string' ? 1 : 0) + unseenRefs(ranked, child), 0);
 }
 
-/** Shallow parts first: whatever goes unlisted sits inside a part whose ref the snapshot shows. */
-function cutList(cut: ReadonlyArray<{ node: AriaNode; depth: number }>): string[] {
-  if (!cut.length) return [];
-  const listed = cut.filter(({ node }) => typeof node.ref === 'string').sort((a, b) => a.depth - b.depth);
+/** A cut part as the agent can read it: its frame's origin alone, never a path or query, and what it still holds. */
+function cutEntry(ranked: RankedTree, node: AriaNode): string {
+  const name =
+    typeof node.name === 'string' && node.name
+      ? ` ${JSON.stringify(node.name.length > CUT_ENTRY_NAME_LENGTH ? `${node.name.slice(0, CUT_ENTRY_NAME_LENGTH)}…` : node.name)}`
+      : '';
+  const facts = ranked.facts(node);
+  const frame = facts.frameOrigin ? ` in ${facts.frameOrigin}` : '';
+  const count = unseenRefs(ranked, node);
+  const unseen = facts.unreadable ? 'unreadable' : `${count} unseen ref${count === 1 ? '' : 's'}`;
+  return `${node.role}${name} [ref=${String(node.ref)}]${frame}, ${unseen}`;
+}
+
+/**
+ * Top-level parts first, as nothing shown holds them, then frames, then parts on top, then the rest, shallow
+ * before deep: whatever goes unlisted sits inside a part whose ref the snapshot shows. The part being read is
+ * never listed as a part of itself.
+ */
+function cutLines(
+  ranked: RankedTree,
+  cut: ReadonlyArray<{ node: AriaNode; depth: number }>,
+  reading: readonly AriaNode[],
+): string[] {
+  const group = ({ node, depth }: { node: AriaNode; depth: number }): number =>
+    depth === 0 ? 0 : node.role === 'iframe' ? 1 : ranked.facts(node).onTop ? 2 : 3;
+  const listed = cut
+    .filter(({ node }) => typeof node.ref === 'string' && !reading.includes(node))
+    .sort((left, right) => group(left) - group(right) || left.depth - right.depth);
+  if (!listed.length) return [];
   const lines = ['# Cut to fit. To read a part, observe with within set to its ref:'];
   let used = textSize(lines);
   let shown = 0;
   for (const { node } of listed) {
-    const line = `#   ${cutLabel(node)}`;
+    const line = `#   ${cutEntry(ranked, node)}`;
     if (used + line.length + 1 > CUT_LIST_ROOM - 80) break;
     lines.push(line);
     used += line.length + 1;
@@ -357,41 +628,13 @@ function cutList(cut: ReadonlyArray<{ node: AriaNode; depth: number }>): string[
 }
 
 /**
- * Bounds what the agent reads: an open dialog first, then the focused form, then the rest in page order. A part too
- * large for the space left is opened into its children; once the space is spent, the remaining parts are listed by
- * ref so a scoped read can reach every control.
+ * Bounds what the agent reads, in ranked order. A part too large for the space left is opened into its
+ * children; once the space is spent, the remaining parts are listed by ref so a scoped read can reach every
+ * control.
  */
-function compactSnapshot(roots: readonly AriaNode[], text: string): string {
+function compactSnapshot(ranked: RankedTree, reading: readonly AriaNode[]): string {
+  const text = presentNodes(ranked, reading);
   if (text.length <= BROWSER_SNAPSHOT_BUDGET) return text;
-  const parents = new Map<AriaNode, AriaNode>();
-  const order: AriaNode[] = [];
-  const index = (node: AriaNode): void => {
-    order.push(node);
-    for (const child of ariaNodes(node.children)) {
-      parents.set(child, node);
-      index(child);
-    }
-  };
-  roots.forEach(index);
-  const ancestors = (node: AriaNode): AriaNode[] => {
-    const found: AriaNode[] = [];
-    for (let parent = parents.get(node); parent; parent = parents.get(parent)) found.push(parent);
-    return found;
-  };
-  const isDialog = (node: AriaNode): boolean => DIALOG_ROLES.has(node.role);
-  const dialog = order.filter((node) => isDialog(node) && !ancestors(node).some(isDialog)).at(-1);
-  // A focused body reads as an active generic; only a focused control has a form worth leading with.
-  const focus = order.filter((node) => node.active === true && node.role !== 'generic').at(-1);
-  let form: AriaNode | undefined;
-  if (focus && !(dialog && ancestors(focus).includes(dialog))) {
-    for (const node of [focus, ...ancestors(focus)]) {
-      if (textSize(presentNode(node, 0, NO_NODES)) > BROWSER_SNAPSHOT_BUDGET / 3) break;
-      form = node;
-      if (node.role === 'form') break;
-    }
-  }
-  const leading = [dialog, form].filter((node): node is AriaNode => node !== undefined);
-  const shownElsewhere = new Set(leading);
   const room = BROWSER_SNAPSHOT_BUDGET - CUT_LIST_ROOM;
   const lines: string[] = [];
   const cut: Array<{ node: AriaNode; depth: number }> = [];
@@ -402,16 +645,15 @@ function compactSnapshot(roots: readonly AriaNode[], text: string): string {
       cut.push({ node, depth });
       return;
     }
-    const rendered = presentNode(node, depth, shownElsewhere);
+    const rendered = presentNode(ranked, node, depth);
     if (used + textSize(rendered) <= room) {
       lines.push(...rendered);
       used += textSize(rendered);
       return;
     }
     const indent = '  '.repeat(depth);
-    const header = [`${indent}- ${nodeLabel(node)}:`, ...nodeProperties(node, indent)];
-    const children =
-      typeof node.text === 'string' ? [] : ariaNodes(node.children).filter((child) => !shownElsewhere.has(child));
+    const header = [`${indent}- ${nodeLabel(node, ranked.facts(node))}:`, ...nodeProperties(node, indent)];
+    const children = typeof node.text === 'string' ? [] : ranked.children(node);
     if (children.length && used + textSize(header) <= room) {
       lines.push(...header);
       used += textSize(header);
@@ -421,9 +663,8 @@ function compactSnapshot(roots: readonly AriaNode[], text: string): string {
     spent = true;
     cut.push({ node, depth });
   };
-  for (const node of leading) visit(node, 0);
-  for (const node of roots) if (!shownElsewhere.has(node)) visit(node, 0);
-  return [...lines, ...cutList(cut)].join('\n');
+  for (const node of reading) visit(node, 0);
+  return [...lines, ...cutLines(ranked, cut, reading)].join('\n');
 }
 
 function findRef(nodes: readonly AriaNode[], ref: string): AriaNode | undefined {
@@ -456,7 +697,9 @@ function stateFor(page: Page): PageObservationState {
       frameMinValidGeneration: new WeakMap(),
       url: '',
       presented: '',
+      topKey: '',
       text: '',
+      located: new Map(),
     };
     pages.set(page, state);
   }
@@ -595,6 +838,21 @@ export function observedPageText(page: Page): string {
   return stateFor(page).text;
 }
 
+/**
+ * The ref the latest read gives a cover: the outermost element that shows of the part it stacks in, else the
+ * innermost element hit that shows. Undefined when none of it shows, as for an empty overlay.
+ */
+export function coverRef(page: Page, cover: CoverMark): string | undefined {
+  const refs = stateFor(page).located.get(cover.frameId);
+  const at = (index: number): readonly string[] => refs?.get(boxKey(cover.chain[index])) ?? [];
+  if (cover.part >= 0) {
+    for (let index = cover.part; index >= 0; index--) if (at(index).length) return at(index)[0];
+    return undefined;
+  }
+  for (let index = 0; index < cover.chain.length; index++) if (at(index).length) return at(index).at(-1);
+  return undefined;
+}
+
 export interface VaultSiteInfo {
   readonly info: Record<string, unknown>;
   readonly accounts: readonly { readonly name: string; readonly label: string }[];
@@ -650,6 +908,11 @@ async function optionalSiteInfo<T>(
   }
 }
 
+/** The screen read is optional: up to a second and a half, leaving a second for the required answer. */
+function screenAllowance(options: ObservePageOptions): number {
+  return Math.min(1_500, Math.max(0, (options.remaining?.() ?? 2_500) - 1_000));
+}
+
 interface PageRead {
   readonly observation: BrowserObservationBase;
   readonly snapshot: string;
@@ -684,13 +947,15 @@ async function readPage(
     const staleCause = await refStalenessCause(page, [options.within], options.continuity ?? 'strict');
     if (staleCause) throw new BrowserRefError('stale_ref', staleCause);
   }
-  const structure = await snapshotBrowserStructure(page, {
+  const { structure, boxed } = await takeSnapshot(page, {
     remaining: options.remaining,
     signal: options.signal,
   });
   // Before site metadata, which an observation reports once per set of origins.
   if (options.within) await assertWithinCurrent(page, state, structure.tree, options.within);
-  let { url, tree } = structure;
+  const screen = options.signal?.aborted ? undefined : readScreen(page, screenAllowance(options));
+  let { url } = structure;
+  let tree = boxed;
   let site: BrowserObservationBase['site'];
   try {
     const current = new URL(page.url());
@@ -740,7 +1005,12 @@ async function readPage(
             stored.replayUrl && redactPageText(page, stored.replayUrl) === stored.replayUrl
               ? stored.replayUrl
               : undefined;
-          state.structure = { generation: stored.generation, url, tree, ...(replayUrl ? { replayUrl } : {}) };
+          state.structure = {
+            generation: stored.generation,
+            url,
+            tree: withoutBoxes(tree),
+            ...(replayUrl ? { replayUrl } : {}),
+          };
         }
       }
       Object.assign(site, recipes, vault.info);
@@ -751,16 +1021,19 @@ async function readPage(
     /* Optional site metadata cannot prevent a redacted observation. */
   }
   const roots = ariaNodes(tree);
-  state.text = presentNodes(roots);
+  state.text = presentNodes(pageOrder(roots), roots);
+  const ranked = rankTree(roots, await screen, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
+  state.located = ranked.located;
   let snapshot: string;
   let delta: PageRead['delta'];
   if (options.within) {
     const part = findRef(roots, options.within.ref);
     if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
-    snapshot = compactSnapshot([part], presentNodes([part]));
+    snapshot = compactSnapshot(ranked, [part]);
   } else {
-    snapshot = compactSnapshot(roots, state.text);
-    if (changes && state.url === url && state.presented) {
+    snapshot = compactSnapshot(ranked, ranked.roots);
+    // Whatever came on top is new to the agent, so it gets the whole page.
+    if (changes && state.url === url && state.presented && state.topKey === ranked.topKey) {
       // Counted, not deduplicated: one of two identical lines going away is a change too.
       const counts = new Map<string, number>();
       for (const line of state.presented.split('\n')) counts.set(line, (counts.get(line) ?? 0) - 1);
@@ -773,6 +1046,7 @@ async function readPage(
     }
     state.url = url;
     state.presented = snapshot;
+    state.topKey = ranked.topKey;
   }
   return {
     observation: {
@@ -866,7 +1140,9 @@ export function resetPageObservation(page: Page): void {
   const state = stateFor(page);
   state.url = '';
   state.presented = '';
+  state.topKey = '';
   state.text = '';
+  state.located = new Map();
   state.siteOriginsKey = undefined;
 }
 
@@ -897,6 +1173,14 @@ export async function snapshotBrowserStructure(
   page: Page,
   options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
 ): Promise<BrowserStructure> {
+  return (await takeSnapshot(page, options)).structure;
+}
+
+/** The stored structure, and the same redacted tree with each node's box for ranking a look. */
+async function takeSnapshot(
+  page: Page,
+  options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
+): Promise<{ structure: BrowserStructure; boxed: unknown }> {
   const state = stateFor(page);
   const counts = navigationsFor(page);
   for (let attempt = 0; attempt < SNAPSHOT_MAX_ATTEMPTS; attempt++) {
@@ -914,7 +1198,7 @@ export async function snapshotBrowserStructure(
       mainDocument: await mainDocumentLoader(page).catch(() => undefined),
       frames: new Map(page.frames().map((frame) => [frame, counts.frames.get(frame) ?? 0])),
     };
-    const tree: unknown = await page.locator('body').ariaSnapshotJSON({ mode: 'ai' });
+    const tree: unknown = await page.locator('body').ariaSnapshotJSON({ mode: 'ai', boxes: true });
     // Any frame's navigation during the read may have brought a document the secret-field scan never saw.
     if (document !== browserDocumentIdentity(page)) {
       if (await waitSnapshotRetry(attempt, options)) {
@@ -936,15 +1220,16 @@ export async function snapshotBrowserStructure(
         state.frameMinValidGeneration.set(frame, { navCount, minGen: generation });
       }
     }
+    const boxed = redactAriaTree(page, tree);
     const structure = {
       generation,
       url: redactPageText(page, page.url()),
-      tree: redactAriaTree(page, tree),
+      tree: withoutBoxes(boxed),
       replayUrl: browserPageReplayUrl(page),
     };
     state.scope = scope;
     state.structure = structure;
-    return structuredClone(structure);
+    return { structure: structuredClone(structure), boxed };
   }
   throw new BrowserRefError('stale_ref', 'observation_raced');
 }

@@ -1093,6 +1093,68 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     }
   });
 
+  it('names what covers a control a click cannot reach, in its own document or a document above it', async () => {
+    const shop = 'https://shop.example/aprons/sizes';
+    const sizes = 'https://widgets.example/size-picker';
+    fixture.serve(
+      sizes,
+      htmlPage('Sizes', '<button id="pick" onclick="window.sizeChosen = true">Choose size M</button>'),
+    );
+    fixture.serve(
+      shop,
+      htmlPage(
+        'Linen apron',
+        `<h1>Linen apron</h1><iframe title="Sizes" src="${sizes}" style="width:400px;height:120px;border:0"></iframe>
+<button id="more" onclick="window.coloursShown = true">Show more colours</button>
+<div id="promo" style="position:fixed;inset:0;background:rgba(0,0,0,.4)"><p>Early access to the spring range</p><button>Maybe later</button></div>`,
+      ),
+    );
+    const page = await open();
+    await go(page, shop);
+    const promoRef = async (): Promise<string | undefined> => {
+      const lines = (await observePage(page)).snapshot.split('\n');
+      const text = lines.findIndex((line) => line.includes('Early access to the spring range'));
+      const indent = /^ */u.exec(lines[text])?.[0].length ?? 0;
+      const holder = lines
+        .slice(0, text)
+        .reverse()
+        .find((line) => (/^ */u.exec(line)?.[0].length ?? 0) < indent);
+      return holder && /\[ref=(e\d+)\]/u.exec(holder)?.[1];
+    };
+    const promo = await promoRef();
+    expect(promo).toBeDefined();
+
+    // Painted over the frame the control is in, by the page above it.
+    const framed = await clickWithBudget(page, 'Choose size M', 1_500);
+    expect(framed).toMatchObject({
+      status: 'stopped',
+      reason: 'not_actionable',
+      cause: 'target_covered',
+      covered_by: promo,
+      actions: [{ status: 'stopped', reason: 'not_actionable', cause: 'target_covered', covered_by: promo }],
+    });
+    expect(
+      await page
+        .frames()
+        .find((frame) => frame.url() === sizes)
+        ?.evaluate('window.sizeChosen'),
+    ).toBeUndefined();
+
+    // Over the control in its own document.
+    expect(await clickWithBudget(page, 'Show more colours', 1_500)).toMatchObject({
+      cause: 'target_covered',
+      covered_by: promo,
+    });
+    expect(await page.evaluate('window.coloursShown')).toBeUndefined();
+
+    // An empty overlay shows nothing to name.
+    await page.evaluate(`document.getElementById('promo').replaceChildren()`);
+    const unnamed = await clickWithBudget(page, 'Show more colours', 1_500);
+    expect(unnamed).toMatchObject({ status: 'stopped', reason: 'not_actionable', cause: 'target_covered' });
+    expect(unnamed).not.toHaveProperty('covered_by');
+    expect(unnamed.actions?.[0]).not.toHaveProperty('covered_by');
+  });
+
   it('supports unreffed iframe clicks, mid-snapshot ad churn, and same-doc scroll continuity while rejecting navigated child iframes, vanished within, and detached pins', async () => {
     const page = await open();
     const origLocator = page.locator.bind(page);

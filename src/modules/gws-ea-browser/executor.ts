@@ -35,9 +35,11 @@ import type { FreePressAnswer, FreePressFacts } from './free-press.js';
 import { stopForUnapprovedCommit, type UnapprovedCommit } from './incidents.js';
 import { SiteLeaseStore } from './leases.js';
 import { nativeClick, NativeClickActionabilityError } from './native-click.js';
+import type { CoverMark } from './hit-test.js';
 import {
   BrowserRefError,
   browserStructureFacts,
+  coverRef,
   disposeBrowserRefs,
   observePage,
   observePageChanges,
@@ -275,6 +277,8 @@ class BrowserBatchStop extends Error {
     readonly reason: BrowserStopReason,
     readonly cause?: BrowserStopCause,
     readonly diagnosticRecorded?: boolean,
+    /** What covers a control that is not actionable for being covered. */
+    readonly cover?: CoverMark,
   ) {
     super(reason);
   }
@@ -306,8 +310,9 @@ async function nativeAction(
   } catch (error) {
     // With no wait after it, an action that timed out never ran: its control stayed covered, hidden or disabled.
     if (error instanceof errors.TimeoutError && context.remaining() > 0 && !context.signal.aborted) {
-      const cause = error instanceof NativeClickActionabilityError ? error.cause : 'actionability_timeout';
-      throw new BrowserBatchStop('not_actionable', cause);
+      if (error instanceof NativeClickActionabilityError)
+        throw new BrowserBatchStop('not_actionable', error.cause, undefined, error.cover);
+      throw new BrowserBatchStop('not_actionable', 'actionability_timeout');
     }
     throw error;
   }
@@ -487,6 +492,8 @@ async function executeBatch(
   let challenge: BrowserChallengeStopView | undefined;
   let takeover: BrowserChallengeStopView | undefined;
   let unapproved: UnapprovedCommit | undefined;
+  /** The covered control's action, and what covers it, named once the closing look gives it a ref. */
+  let covered: { readonly index: number; readonly cover: CoverMark } | undefined;
   let completedMutationOrNav = false;
   let completedNavOrSubmit = false;
   /** A free checkout's press, or the earlier one a repeat would have repeated: either ends the batch. */
@@ -871,6 +878,7 @@ async function executeBatch(
         recordStopDiagnostic(page, 'action', error, guard, stop);
         if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
         if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
+        if (error instanceof BrowserBatchStop && error.cover) covered = { index, cover: error.cover };
         results[index] = {
           index,
           status: 'stopped',
@@ -1073,6 +1081,13 @@ async function executeBatch(
   } finally {
     await capturedCommit?.dispose();
   }
+  const coveredBy =
+    covered && observation && stop?.reason === 'not_actionable' && stop.cause === 'target_covered'
+      ? coverRef(page, covered.cover)
+      : undefined;
+  const coveredResult = covered && results[covered.index];
+  if (coveredBy && coveredResult?.status === 'stopped')
+    results[coveredResult.index] = { ...coveredResult, covered_by: coveredBy };
   let recording: { status: 'complete' | 'unavailable'; trace_indices: number[] } | undefined;
   if (options.record !== false && context.kind !== 'watch_check') {
     let complete = true;
@@ -1100,6 +1115,7 @@ async function executeBatch(
             status: 'stopped' as const,
             reason: stop.reason,
             ...(stop.cause ? { cause: stop.cause } : {}),
+            ...(coveredBy ? { covered_by: coveredBy } : {}),
             ...(continuation ? { continuation } : {}),
           }
         : { status: 'completed' as const }),

@@ -20,6 +20,8 @@ import {
   installReaders,
   openTargetSessions,
   PROTOCOL_READ_TIMEOUT_MS,
+  withHandedElement,
+  type HandedElement,
   type HostedFrame,
   type IsolatedReader,
 } from './page-targets.js';
@@ -1691,62 +1693,22 @@ async function scanFrames(
   }
 }
 
-interface HandedIsolatedControl {
-  readonly session: CDPSession;
-  readonly hosted: ScannedFrame;
-  readonly eventName: string;
-  readonly selectorName: string;
-  call(
-    hosted: ScannedFrame,
-    expression: string,
-    timeoutMs?: number,
-  ): Promise<{
-    readonly exceptionDetails?: unknown;
-    readonly result: { readonly value?: unknown };
-  }>;
-}
-
 async function withHandedIsolatedElement<T>(
   element: ElementHandle,
   frame: Frame,
   sessions: ReadonlyMap<Frame, CDPSession>,
   frames: ReadonlyMap<string, ScannedFrame>,
   selectorName: string,
-  run: (handed: HandedIsolatedControl) => Promise<T>,
+  run: (handed: HandedElement<ScannedFrame>) => Promise<T>,
 ): Promise<T> {
-  let owner: Frame | null = frame;
-  while (owner && !sessions.has(owner)) owner = owner.parentFrame();
-  const session = owner ? sessions.get(owner) : undefined;
-  const candidates = [...frames.values()].filter((hosted) => hosted.session === session);
-  if (!session || !candidates.length) throw new ControlFactsUnavailableError();
-  const eventName = `gws-ea-auth-${randomUUID()}`;
-  const call: HandedIsolatedControl['call'] = (hosted, expression, timeoutMs = PROTOCOL_READ_TIMEOUT_MS) =>
-    bounded(
-      session.send('Runtime.evaluate', {
-        contextId: hosted.context,
-        expression: `globalThis.${LIBRARY}.${expression}`,
-        returnByValue: true,
-      }),
-      timeoutMs,
-    );
-  try {
-    await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
-    const handed = await element.$(`${selectorName}=${eventName}`);
-    await handed?.dispose();
-    const counts = await Promise.all(
-      candidates.map(async (hosted) => {
-        const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
-        return answer.exceptionDetails ? undefined : answer.result.value;
-      }),
-    );
-    const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
-    if (held.length !== 1 || held[0].count !== 1) throw new ControlFactsUnavailableError();
-    return await run({ session, hosted: held[0].hosted, eventName, selectorName, call });
-  } finally {
-    await Promise.all(
-      candidates.map((hosted) => call(hosted, `disarm(${JSON.stringify(eventName)})`).catch(() => undefined)),
-    );
-  }
+  return withHandedElement(
+    element,
+    frame,
+    sessions,
+    frames,
+    { selectorName, global: LIBRARY, unavailable: () => new ControlFactsUnavailableError() },
+    run,
+  );
 }
 
 /**

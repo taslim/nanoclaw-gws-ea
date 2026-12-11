@@ -14,6 +14,7 @@ import { chromium, type Browser, type Page } from 'playwright-core';
 
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import type { BrowserRef } from './observe.js';
+import { realCheckoutPages } from './testing/real-checkouts.js';
 
 export function refIn(observation: { snapshot: string; generation: number }, name: string): BrowserRef {
   const line = observation.snapshot.split('\n').find((candidate) => candidate.includes(`"${name}"`));
@@ -1389,6 +1390,7 @@ function openWebPages(): Record<string, OpenWebRoute> {
     ...genericCheckoutPages(),
     ...guestBookingPages(),
     ...archetypePages(),
+    ...realCheckoutPages(),
   };
 }
 
