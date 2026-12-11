@@ -181,6 +181,21 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     } as unknown as BrowserQueue;
   }
 
+  /**
+   * The host ids a row holds in its id fields, its JSON columns' included. A host id such as appr-<ms>-<tail> ends
+   * in the millisecond clock and a random tail, whose digits can spell a short secret.
+   */
+  function hostIds(value: unknown, key = ''): string[] {
+    if (typeof value === 'string') {
+      if (key.endsWith('_json')) return hostIds(JSON.parse(value));
+      return /(?:^|_)id$|Id$/u.test(key) && /^[a-z]+(?:-[a-z]+)*-\d{13}-[0-9a-z]{6}$/u.test(value) ? [value] : [];
+    }
+    if (Array.isArray(value)) return value.flatMap((item) => hostIds(item));
+    if (typeof value === 'object' && value !== null)
+      return Object.entries(value).flatMap(([field, inner]) => hostIds(inner, field));
+    return [];
+  }
+
   async function assertNoSecretInDb(secrets: readonly string[]): Promise<void> {
     const db = getDb();
     const tables = [
@@ -193,12 +208,10 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     for (const table of tables) {
       const rows = await db.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
       const dump = JSON.stringify(rows);
-      // A host id, such as appr-<ms>-<tail>, ends in the millisecond clock and a random tail, whose digits can
-      // spell a short secret; only whole ids are set aside.
-      const nonOpaqueDump = dump
+      const nonOpaqueDump = hostIds(rows)
+        .reduce((text, id) => text.replaceAll(id, ''), dump)
         .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu, '')
         .replace(/[0-9a-f]{16,}/giu, '')
-        .replace(/\b[a-z]+(?:-[a-z]+)*-\d{13}-[0-9a-z]{6}\b/gu, '')
         .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/gu, '');
       for (const secret of secrets) {
         expect(secret.length <= 4 ? nonOpaqueDump : dump).not.toContain(secret);
