@@ -323,7 +323,8 @@ export interface HandedElement<F extends HostedFrame> {
  * Hands the exact element into the reader world of the frame that holds it: the reader's `arm` listens for one
  * unguessable event, the context's handoff selector dispatches it on the element, and `received` counts it.
  * Every frame its session hosts listens, so sibling frames with the same address are told apart by the node
- * itself. Throws `unavailable()` unless exactly one frame received the element exactly once.
+ * itself. Throws `unavailable()` unless exactly one frame received the element exactly once. Once `signal` aborts,
+ * only the listeners' removal is still sent.
  */
 export async function withHandedElement<F extends HostedFrame, T>(
   element: ElementHandle,
@@ -332,6 +333,7 @@ export async function withHandedElement<F extends HostedFrame, T>(
   frames: ReadonlyMap<string, F>,
   handoff: { readonly selectorName: string; readonly global: string; readonly unavailable: () => Error },
   run: (handed: HandedElement<F>) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   let owner: Frame | null = frame;
   while (owner && !sessions.has(owner)) owner = owner.parentFrame();
@@ -348,10 +350,13 @@ export async function withHandedElement<F extends HostedFrame, T>(
       }),
       timeoutMs,
     );
+  signal?.throwIfAborted();
   try {
     await Promise.all(candidates.map((hosted) => call(hosted, `arm(${JSON.stringify(eventName)})`)));
+    signal?.throwIfAborted();
     const handed = await element.$(`${handoff.selectorName}=${eventName}`);
     await handed?.dispose();
+    signal?.throwIfAborted();
     const counts = await Promise.all(
       candidates.map(async (hosted) => {
         const answer = await call(hosted, `received(${JSON.stringify(eventName)})`);
@@ -360,6 +365,7 @@ export async function withHandedElement<F extends HostedFrame, T>(
     );
     const held = candidates.flatMap((hosted, index) => (counts[index] === 0 ? [] : [{ hosted, count: counts[index] }]));
     if (held.length !== 1 || held[0].count !== 1) throw handoff.unavailable();
+    signal?.throwIfAborted();
     return await run({ session, hosted: held[0].hosted, eventName, call });
   } finally {
     await Promise.all(

@@ -608,7 +608,6 @@ async function diagnoseNow(
         { unreadTree: true, unreadFrame: () => true },
         signal,
       );
-      signal.throwIfAborted();
       // A stop from here on comes between steps, so the handoff's listeners are taken down before the sessions go.
       return await withHandedElement(
         element,
@@ -617,7 +616,6 @@ async function diagnoseNow(
         frames,
         { selectorName, global: COVER_READER.global, unavailable: () => new Error('No one frame holds the control') },
         async ({ hosted, eventName, call }) => {
-          signal.throwIfAborted();
           const answer = await call(
             hosted,
             `control(${JSON.stringify(eventName)}, ${JSON.stringify(position ?? null)})`,
@@ -640,6 +638,7 @@ async function diagnoseNow(
             ? { cause: 'target_covered', cover: { frameId: current.id, ...landing.cover } }
             : { cause: 'target_covered' };
         },
+        signal,
       );
     },
     signal,

@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import type { CDPSession, Frame, Page } from 'playwright-core';
+import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
 import {
   installReaders,
   openTargetSessions,
   PROTOCOL_READ_TIMEOUT_MS,
+  withHandedElement,
   withinAllowance,
   withTargetSessions,
 } from './page-targets.js';
@@ -147,4 +148,31 @@ it('sends no further reader request once the read stops', async () => {
   );
   await expect(installing).rejects.toThrow();
   expect(sent).toEqual(['page Page.getFrameTree']);
+});
+
+it('hands nothing over once the read stops while the frames arm, yet still takes their listeners down', async () => {
+  const controller = new AbortController();
+  const sent: string[] = [];
+  const reader = {
+    send: vi.fn(async (_method: string, params: { expression: string }) => {
+      const step = params.expression.replace('globalThis.reader.', '').split('(')[0];
+      sent.push(step);
+      if (step === 'arm') controller.abort();
+      return { result: { value: true } };
+    }),
+  } as unknown as CDPSession;
+  const frame = { parentFrame: () => null } as unknown as Frame;
+  const element = { $: vi.fn() };
+  const handing = withHandedElement(
+    element as unknown as ElementHandle,
+    frame,
+    new Map([[frame, reader]]),
+    new Map([['main', { id: 'main', url: 'https://shop.example/', session: reader, context: 1 }]]),
+    { selectorName: 'handoff', global: 'reader', unavailable: () => new Error('unavailable') },
+    async () => 'read',
+    controller.signal,
+  );
+  await expect(handing).rejects.toThrow();
+  expect(element.$).not.toHaveBeenCalled();
+  expect(sent).toEqual(['arm', 'disarm']);
 });
