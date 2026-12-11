@@ -493,7 +493,7 @@ async function executeBatch(
   let takeover: BrowserChallengeStopView | undefined;
   let unapproved: UnapprovedCommit | undefined;
   /** The covered control's action, and what covers it, named once the closing look gives it a ref. */
-  let covered: { readonly index: number; readonly cover: CoverMark } | undefined;
+  let covered: { readonly index: number; readonly cover: CoverMark; readonly aimed: string | undefined } | undefined;
   let completedMutationOrNav = false;
   let completedNavOrSubmit = false;
   /** A free checkout's press, or the earlier one a repeat would have repeated: either ends the batch. */
@@ -878,7 +878,8 @@ async function executeBatch(
         recordStopDiagnostic(page, 'action', error, guard, stop);
         if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
         if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
-        if (error instanceof BrowserBatchStop && error.cover) covered = { index, cover: error.cover };
+        if (error instanceof BrowserBatchStop && error.cover)
+          covered = { index, cover: error.cover, aimed: 'ref' in action ? action.ref : undefined };
         results[index] = {
           index,
           status: 'stopped',
@@ -1083,7 +1084,7 @@ async function executeBatch(
   }
   const coveredBy =
     covered && observation && stop?.reason === 'not_actionable' && stop.cause === 'target_covered'
-      ? coverRef(page, covered.cover)
+      ? coverRef(page, covered.cover, covered.aimed)
       : undefined;
   const coveredResult = covered && results[covered.index];
   if (coveredBy && coveredResult?.status === 'stopped')

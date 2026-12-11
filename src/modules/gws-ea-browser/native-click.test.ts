@@ -270,6 +270,20 @@ describe('nativeClick', () => {
     await expect(nativeClick(disabled, { page, timeout: 60, noWaitAfter: true })).rejects.toMatchObject({
       cause: 'target_disabled',
     });
+    // Cancelled while the read ran: the click answers its own timeout, not what the read found.
+    const cancelled = new AbortController();
+    diagnose.mockImplementationOnce(async () => {
+      cancelled.abort();
+      return { cause: 'target_covered', cover };
+    });
+    const unanswered = await nativeClick(timedOut(), {
+      page,
+      timeout: 60,
+      noWaitAfter: true,
+      signal: cancelled.signal,
+    }).catch((error: unknown) => error);
+    expect(unanswered).toBeInstanceOf(errors.TimeoutError);
+    expect(unanswered).not.toBeInstanceOf(NativeClickActionabilityError);
 
     // Cancellation occurring while label lookup runs aborts deterministically before any final fallback click.
     let now = 1_000;

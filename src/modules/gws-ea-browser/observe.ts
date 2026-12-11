@@ -233,8 +233,8 @@ interface PageObservationState {
   topKey: string;
   /** The latest page read uncut, for host checks. */
   text: string;
-  /** The latest read's refs by frame and box, for naming a cover. */
-  located: BoxRefs;
+  /** Where the latest read placed its refs, for naming a cover. */
+  located: Located;
   siteOriginsKey?: string;
   structure?: BrowserStructure;
   scope?: RefScope;
@@ -273,8 +273,18 @@ interface NodeFacts {
 }
 const NO_FACTS: NodeFacts = {};
 
-/** Each frame's refs by box key, outermost first where boxes coincide. */
-type BoxRefs = ReadonlyMap<string, ReadonlyMap<string, readonly string[]>>;
+/** A ref a look placed, and the run of page order its node and everything in it take. */
+interface LocatedRef {
+  readonly ref: string;
+  readonly from: number;
+  readonly to: number;
+}
+/** Each frame's refs by box key, outermost first where boxes coincide, and every ref's place in page order. */
+interface Located {
+  readonly boxes: ReadonlyMap<string, ReadonlyMap<string, readonly LocatedRef[]>>;
+  readonly order: ReadonlyMap<string, number>;
+}
+const NOTHING_LOCATED: Located = { boxes: new Map(), order: new Map() };
 
 /** The page's nodes in the order the agent reads them. */
 interface RankedTree {
@@ -283,11 +293,17 @@ interface RankedTree {
   facts(node: AriaNode): NodeFacts;
   /** The refs that lead the parts on top; a change in them is a change in what is on top. */
   readonly topKey: string;
-  readonly located: BoxRefs;
+  readonly located: Located;
 }
 
 function pageOrder(roots: readonly AriaNode[]): RankedTree {
-  return { roots, children: (node) => ariaNodes(node.children), facts: () => NO_FACTS, topKey: '', located: new Map() };
+  return {
+    roots,
+    children: (node) => ariaNodes(node.children),
+    facts: () => NO_FACTS,
+    topKey: '',
+    located: NOTHING_LOCATED,
+  };
 }
 
 const hasArea = (box: ScreenBox): boolean => box.width > 0 && box.height > 0;
@@ -321,7 +337,10 @@ function rankTree(
 ): RankedTree {
   const placements = new Map<AriaNode, Placement>();
   const facts = new Map<AriaNode, NodeFacts>();
-  const located = new Map<string, Map<string, string[]>>();
+  type Placed = { -readonly [Key in keyof LocatedRef]: LocatedRef[Key] };
+  const located = new Map<string, Map<string, Placed[]>>();
+  const refOrder = new Map<string, number>();
+  let position = 0;
   const screenSize = screen?.viewport ?? viewport;
   const place = (
     nodes: readonly AriaNode[],
@@ -333,10 +352,15 @@ function rankTree(
     for (const node of nodes) {
       const box = parseBox(node.box);
       const areaKey = box && hasArea(box) ? boxKey(box) : undefined;
-      if (frameId && areaKey && typeof node.ref === 'string') {
-        const refs = located.get(frameId) ?? new Map<string, string[]>();
+      const ref = typeof node.ref === 'string' ? node.ref : undefined;
+      const from = position++;
+      if (ref) refOrder.set(ref, from);
+      let entry: Placed | undefined;
+      if (frameId && areaKey && ref) {
+        entry = { ref, from, to: from + 1 };
+        const refs = located.get(frameId) ?? new Map<string, Placed[]>();
         located.set(frameId, refs);
-        refs.set(areaKey, [...(refs.get(areaKey) ?? []), node.ref]);
+        refs.set(areaKey, [...(refs.get(areaKey) ?? []), entry]);
       }
       const onScreen = box && { x: box.x + offset[0], y: box.y + offset[1], width: box.width, height: box.height };
       const shown = onScreen && clip && overlap(onScreen, clip);
@@ -350,6 +374,7 @@ function rankTree(
       if (node.role !== 'iframe') {
         if (frameOrigin) facts.set(node, { frameOrigin });
         place(children, frameId, offset, clip, frameOrigin);
+        if (entry) entry.to = position;
         continue;
       }
       const owned =
@@ -371,6 +396,7 @@ function rankTree(
         onScreen && clip ? overlap(onScreen, clip) : undefined,
         frame?.origin,
       );
+      if (entry) entry.to = position;
     }
   };
   place(
@@ -496,7 +522,7 @@ function rankTree(
       return { ...found, onTop: true };
     },
     topKey: leaders.join(','),
-    located,
+    located: { boxes: located, order: refOrder },
   };
 }
 
@@ -699,7 +725,7 @@ function stateFor(page: Page): PageObservationState {
       presented: '',
       topKey: '',
       text: '',
-      located: new Map(),
+      located: NOTHING_LOCATED,
     };
     pages.set(page, state);
   }
@@ -840,11 +866,19 @@ export function observedPageText(page: Page): string {
 
 /**
  * The ref the latest read gives a cover: the outermost element that shows of the part it stacks in, else the
- * innermost element hit that shows. Undefined when none of it shows, as for an empty overlay.
+ * innermost element hit that shows. Undefined when none of it shows, as for an empty overlay. `aimed` is the ref
+ * of the control the click was aimed at.
  */
-export function coverRef(page: Page, cover: CoverMark): string | undefined {
-  const refs = stateFor(page).located.get(cover.frameId);
-  const at = (index: number): readonly string[] => refs?.get(boxKey(cover.chain[index])) ?? [];
+export function coverRef(page: Page, cover: CoverMark, aimed: string | undefined): string | undefined {
+  const { boxes, order } = stateFor(page).located;
+  const refs = boxes.get(cover.frameId);
+  const control = aimed === undefined ? undefined : order.get(aimed);
+  // An element around the control can share the cover's box, as a page root the size of the screen shares a
+  // backdrop's, and it is not the cover.
+  const at = (index: number): readonly string[] =>
+    (refs?.get(boxKey(cover.chain[index])) ?? [])
+      .filter((entry) => control === undefined || control < entry.from || control >= entry.to)
+      .map((entry) => entry.ref);
   if (cover.part >= 0) {
     for (let index = cover.part; index >= 0; index--) if (at(index).length) return at(index)[0];
     return undefined;
@@ -1142,7 +1176,7 @@ export function resetPageObservation(page: Page): void {
   state.presented = '';
   state.topKey = '';
   state.text = '';
-  state.located = new Map();
+  state.located = NOTHING_LOCATED;
   state.siteOriginsKey = undefined;
 }
 

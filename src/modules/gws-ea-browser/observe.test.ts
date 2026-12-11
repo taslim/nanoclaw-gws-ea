@@ -419,27 +419,48 @@ it('answers with the whole page when what is on top changes, though no line did'
   expect(await observePageChanges(page)).toMatchObject({ delta: { removed: [], added: [] } });
 });
 
-it('names a cover by the outermost part of it the latest look shows, and nothing for a cover with no ref', async () => {
-  const page = fakePage(() => popupTree(2));
-  vi.mocked(readScreen).mockResolvedValueOnce({
-    viewport: { width: 1280, height: 720 },
-    mainFrameId: 'main',
-    frames: new Map([['main', { id: 'main' }]]),
-    layers: [],
-  });
-  await observePage(page);
+it('names a cover by the outermost part of it the latest look shows, never what holds the control, and nothing for a cover with no ref', async () => {
   const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
-  // A click landed on the card field, inside the popup that stacks above the page.
-  expect(coverRef(page, { frameId: 'main', chain: [box(446, 120, 388, 32), box(430, 40, 420, 560)], part: 1 })).toBe(
-    'e901',
-  );
+  const look = async (page: Page): Promise<void> => {
+    vi.mocked(readScreen).mockResolvedValueOnce({
+      viewport: { width: 1280, height: 720 },
+      mainFrameId: 'main',
+      frames: new Map([['main', { id: 'main' }]]),
+      layers: [],
+    });
+    await observePage(page);
+  };
+  const page = fakePage(() => popupTree(2));
+  await look(page);
+  // A click aimed at the first question landed on the card field, inside the popup that stacks above the page.
+  const field = [box(446, 120, 388, 32), box(430, 40, 420, 560)];
+  expect(coverRef(page, { frameId: 'main', chain: field, part: 1 }, 'e10')).toBe('e901');
   // Without a part, the innermost element hit that shows.
-  expect(coverRef(page, { frameId: 'main', chain: [box(446, 120, 388, 32), box(430, 40, 420, 560)], part: -1 })).toBe(
-    'e902',
-  );
-  // An empty overlay shows nothing to name, and neither does a frame the look never placed.
-  expect(coverRef(page, { frameId: 'main', chain: [box(0, 0, 1280, 720 + 1)], part: 0 })).toBeUndefined();
-  expect(coverRef(page, { frameId: 'child', chain: [box(430, 40, 420, 560)], part: 0 })).toBeUndefined();
+  expect(coverRef(page, { frameId: 'main', chain: field, part: -1 }, 'e10')).toBe('e902');
+  // An empty overlay the size of the page root shows nothing to name, nor does a frame the look never placed.
+  expect(coverRef(page, { frameId: 'main', chain: [box(0, 0, 1280, 720)], part: 0 }, 'e10')).toBeUndefined();
+  expect(coverRef(page, { frameId: 'child', chain: [box(430, 40, 420, 560)], part: 0 }, 'e10')).toBeUndefined();
+
+  // A full-screen offer over an app root the size of the screen.
+  const shell = fakePage(() => [
+    {
+      role: 'generic',
+      ref: 'e1',
+      box: box(0, 0, 1280, 720),
+      children: [
+        { role: 'button', name: 'Reserve', ref: 'e2', box: box(40, 200, 120, 32) },
+        {
+          role: 'dialog',
+          name: 'Ten percent off your first booking',
+          ref: 'e3',
+          box: box(0, 0, 1280, 720),
+          children: [{ role: 'button', name: 'Close', ref: 'e4', box: box(1200, 20, 40, 40) }],
+        },
+      ],
+    },
+  ]);
+  await look(shell);
+  expect(coverRef(shell, { frameId: 'main', chain: [box(0, 0, 1280, 720)], part: 0 }, 'e2')).toBe('e3');
 });
 
 it('reads a cut section within its ref, under the same budget, with refs the next action can use', async () => {
