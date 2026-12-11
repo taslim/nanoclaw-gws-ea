@@ -1,0 +1,28 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "list",
+        "--include-history",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_other_intent\",\n    \"status\": \"expired\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-other\"\n    }\n  },\n  {\n    \"id\": \"lsrq_lost_intent\",\n    \"status\": \"pending_approval\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lost\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "list",
+        "--include-history",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_other_intent\",\n    \"status\": \"expired\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-other\"\n    }\n  },\n  {\n    \"id\": \"lsrq_lost_intent\",\n    \"status\": \"pending_approval\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lost\"\n    }\n  }\n]\n",
+      "cardFile": null
+    }
+  ]
+}

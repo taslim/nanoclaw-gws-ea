@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 
 import { chromium } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -21,21 +20,25 @@ import type { Session } from '../../types.js';
 import { mainSession, seedMain } from '../gws-ea-matters/testing/main-conversation.js';
 import type { NoteForMain } from '../gws-ea-profile/main-note.js';
 import '../gws-ea-profile/index.js';
-import { catalogEntry } from './catalog.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from './config.js';
 import { cancelAllDeviceSignIns, cancelDeviceSignIn } from './device-sign-in.js';
-import { recordHostCliReceipt } from './host-cli-receipt.js';
-import { isHostCliEntry, type HostCliEntry } from './host-process.js';
 import { ConnectionOperations } from './operations.js';
 import { createConnectionsPageHandler } from './web/page.js';
 import { createConnectionsRefresher, type RefusedApp } from './refresher.js';
 import { createAppRelay, type AppRelay } from './relay.js';
 import type { ConnectionApp, ConnectionsStore } from './store.js';
-import type { FakeLinkControl, FakeLinkRecord } from './testing/fake-link-cli.js';
+import type { FakeLinkRecord } from './testing/fake-link-cli.js';
 import type { FakeAppControl } from './testing/fake-stdio-app.js';
+import {
+  installFakeLinkCli,
+  readFakeLinkRecords,
+  writeFakeAppControl,
+  writeFakeLinkControl,
+  writeLinkPolicy,
+  type FakeLinkSetup,
+} from './testing/link-harness.js';
 import { testConnectionsStore } from './testing/store.js';
 
-const FAKE_LINK = path.join(import.meta.dirname, 'testing', 'fake-link-cli.ts');
 const HOST = 'juno.example.test';
 const PRINCIPAL = 'morgan@example.test';
 const ADDRESS = 'https://app.link.com/device?code=juno-sentinel';
@@ -57,70 +60,17 @@ let notes: NoteForMain[];
 let disconnected: { readonly appId: string; readonly logoutsBefore: number }[];
 const relays: AppRelay[] = [];
 
-function linkEntry(): HostCliEntry {
-  const entry = catalogEntry('link');
-  if (!entry || !isHostCliEntry(entry)) throw new Error('Link must be a host-run catalog entry');
-  return entry;
-}
-
-function writePolicy(link: { readonly enabled: boolean; readonly version?: string }): void {
-  const version = link.version ?? linkEntry().transport.version;
-  fs.writeFileSync(
-    policyFile,
-    JSON.stringify({
-      schemaVersion: 1,
-      link: { enabled: link.enabled, versions: { [version]: { installationDir: installDir } } },
-      shop: null,
-    }),
-    { mode: 0o600 },
-  );
-}
-
-/** The pinned package's layout, its entry file running the fake CLI, with a receipt the host verifies. */
-async function fakeInstall(): Promise<void> {
-  const packageDir = path.join(installDir, 'node_modules', '@stripe', 'link-cli');
-  fs.mkdirSync(path.join(packageDir, 'dist'), { recursive: true });
-  fs.writeFileSync(
-    path.join(packageDir, 'package.json'),
-    JSON.stringify({
-      name: '@stripe/link-cli',
-      version: linkEntry().transport.version,
-      type: 'module',
-      bin: { 'link-cli': 'dist/cli.js' },
-    }),
-  );
-  fs.writeFileSync(
-    path.join(packageDir, 'dist', 'cli.js'),
-    `import ${JSON.stringify(pathToFileURL(FAKE_LINK).href)};\n`,
-  );
-  const undiciDir = path.join(installDir, 'node_modules', 'undici');
-  fs.mkdirSync(undiciDir, { recursive: true });
-  fs.writeFileSync(path.join(undiciDir, 'package.json'), JSON.stringify({ name: 'undici', version: '7.30.2' }));
-  fs.writeFileSync(path.join(undiciDir, 'index.js'), 'module.exports = {};\n');
-  await recordHostCliReceipt(installDir, linkEntry().transport);
-}
-
-function control(value: FakeLinkControl & FakeAppControl): void {
-  fs.writeFileSync(path.join(workDir, 'fake-link.json'), JSON.stringify(value));
-  fs.writeFileSync(path.join(workDir, 'fake-app.json'), JSON.stringify(value));
+function control(value: FakeLinkSetup & FakeAppControl): void {
+  writeFakeLinkControl(workDir, value);
+  writeFakeAppControl(workDir, value);
 }
 
 function answer(value: 'approve' | 'deny'): void {
   fs.writeFileSync(path.join(workDir, 'fake-link-answer'), value);
 }
 
-function commands(): FakeLinkRecord[] {
-  const file = path.join(workDir, 'fake-link.jsonl');
-  if (!fs.existsSync(file)) return [];
-  return fs
-    .readFileSync(file, 'utf8')
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as FakeLinkRecord);
-}
-
-const ran = (command: string): FakeLinkRecord[] => commands().filter((entry) => entry.args[1] === command);
+const ran = (command: string): FakeLinkRecord[] =>
+  readFakeLinkRecords(workDir).filter((entry) => entry.args[1] === command);
 const authFile = (): string => path.join(workDir, 'auth.json');
 const pendingFiles = (): string[] => fs.readdirSync(workDir).filter((name) => name.startsWith('auth.pending'));
 
@@ -217,8 +167,8 @@ beforeEach(async () => {
   fs.chmodSync(connections, 0o700);
   process.env[CONNECTIONS_ROOT_ENV] = connections;
   process.env[CATALOG_POLICY_FILE_ENV] = policyFile;
-  await fakeInstall();
-  writePolicy({ enabled: true });
+  await installFakeLinkCli(installDir);
+  writeLinkPolicy(policyFile, installDir, { enabled: true });
   ({ store } = testConnectionsStore(connections));
   notes = [];
   disconnected = [];
@@ -454,7 +404,7 @@ describe('connecting Link from the page', () => {
     control({ login: 'wait', verificationUrl: ADDRESS, phrase: PHRASE, token: SENTINEL_TOKEN });
     await connectLink();
     const app = await linkApp();
-    writePolicy({ enabled: false });
+    writeLinkPolicy(policyFile, installDir, { enabled: false });
 
     answer('approve');
     const status = await eventually(
@@ -645,7 +595,7 @@ describe('a relayed call Link cannot authenticate', () => {
 describe('retiring Link', () => {
   it('disconnects a connected Link once the operator disables it, signs it out and notes main without waking it', async () => {
     const app = await connectedLink();
-    writePolicy({ enabled: false });
+    writeLinkPolicy(policyFile, installDir, { enabled: false });
     notes.splice(0);
 
     const reply = await operations().retireCatalogEntry('link');
@@ -664,7 +614,7 @@ describe('retiring Link', () => {
     const app = await connectedLink();
     // The grant ended, but the host stopped before the sign-out that follows it.
     await store.disconnect(app.id, app.version);
-    writePolicy({ enabled: false });
+    writeLinkPolicy(policyFile, installDir, { enabled: false });
 
     const reply = await operations().retireCatalogEntry('link');
 
@@ -675,7 +625,7 @@ describe('retiring Link', () => {
 
   it('counts credentials it could not delete as remaining, and retires them on a later run', async () => {
     await connectedLink();
-    writePolicy({ enabled: false });
+    writeLinkPolicy(policyFile, installDir, { enabled: false });
     // A path the sign-out cannot delete stands in for any failed deletion.
     fs.rmSync(authFile());
     fs.mkdirSync(authFile());
@@ -696,7 +646,7 @@ describe('retiring Link', () => {
 
   it('retires nothing when only the pinned version is missing from the policy', async () => {
     await connectedLink();
-    writePolicy({ enabled: true, version: '0.0.1' });
+    writeLinkPolicy(policyFile, installDir, { enabled: true, version: '0.0.1' });
     notes.splice(0);
 
     const reply = await operations().retireCatalogEntry('link');

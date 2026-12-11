@@ -14,6 +14,15 @@ const DEFAULT_WEIGHT_MS = 1_000;
 export const SHELL_TEST_FILES = new Set<string>(['src/gws-ea/cli-completion.test.ts', 'src/gws-ea/cutover.test.ts']);
 
 /**
+ * Suites that run the pinned real Link CLI. A shard holding any of them installs it first and points
+ * GWS_EA_LINK_CLI_TEST_INSTALL at the install, which these suites require on CI.
+ */
+export const LINK_CLI_TEST_FILES = new Set<string>([
+  'src/modules/gws-ea-connections/host-process.test.ts',
+  'src/modules/gws-ea-connections/link-cli-real.test.ts',
+]);
+
+/**
  * Suites that launch real native Chrome processes. Spreading them evenly across
  * shards and running each shard's Chrome subset sequentially under Xvfb prevents
  * multiple Chrome processes from competing for 4-core CPU and a single Xvfb
@@ -165,6 +174,10 @@ export function shardNeedsShells(shardFiles: readonly string[]): boolean {
   return shardFiles.some((file) => SHELL_TEST_FILES.has(file));
 }
 
+export function shardNeedsLink(shardFiles: readonly string[]): boolean {
+  return shardFiles.some((file) => LINK_CLI_TEST_FILES.has(file));
+}
+
 export function splitShardFiles(shardFiles: readonly string[]): {
   readonly parallelFiles: readonly string[];
   readonly chromeFiles: readonly string[];
@@ -228,8 +241,9 @@ function main(args: readonly string[]): void {
         chromeFiles.reduce((sum, file) => sum + (timings[file] ?? DEFAULT_WEIGHT_MS), 0) / 1000
       ).toFixed(1);
       const shells = shardNeedsShells(shardFiles) ? ' [shells]' : '';
+      const link = shardNeedsLink(shardFiles) ? ' [link]' : '';
       process.stdout.write(
-        `shard ${i + 1}/${total}: ${shardFiles.length} files (${parallelFiles.length} parallel + ${chromeFiles.length} chrome), est ${weightS}s (${chromeWeightS}s chrome)${shells}\n`,
+        `shard ${i + 1}/${total}: ${shardFiles.length} files (${parallelFiles.length} parallel + ${chromeFiles.length} chrome), est ${weightS}s (${chromeWeightS}s chrome)${shells}${link}\n`,
       );
     }
     return;
@@ -247,6 +261,7 @@ function main(args: readonly string[]): void {
     writeFileSync(outFile, parallelFiles.length > 0 ? `${parallelFiles.join('\n')}\n` : '', 'utf8');
     writeFileSync(chromeOutFile, chromeFiles.length > 0 ? `${chromeFiles.join('\n')}\n` : '', 'utf8');
     process.stdout.write(`needs_shells=${shardNeedsShells(shardFiles) ? 'true' : 'false'}\n`);
+    process.stdout.write(`needs_link=${shardNeedsLink(shardFiles) ? 'true' : 'false'}\n`);
     process.stdout.write(`file_count=${shardFiles.length}\n`);
     process.stdout.write(`parallel_count=${parallelFiles.length}\n`);
     process.stdout.write(`chrome_count=${chromeFiles.length}\n`);

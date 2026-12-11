@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 import { Client } from '@modelcontextprotocol/client';
@@ -39,24 +38,27 @@ import type { Session } from '../../types.js';
 import { startPublicBrowserProxy, type PublicBrowserProxy } from '../gws-ea-browser/proxy.js';
 import { mainSession, seedMain } from '../gws-ea-matters/testing/main-conversation.js';
 import '../gws-ea-profile/index.js';
-import { catalogEntry } from './catalog.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from './config.js';
-import { HOST_CLI_RECEIPT_FILE, recordHostCliReceipt, verifyHostCliReceipt } from './host-cli-receipt.js';
+import { HOST_CLI_RECEIPT_FILE, verifyHostCliReceipt } from './host-cli-receipt.js';
 import {
   hostCliEnvironment,
   HostCliUnavailableError,
   HostProcessTransport,
-  isHostCliEntry,
   resolveHostCliLaunch,
-  type HostCliEntry,
 } from './host-process.js';
-import { createLinkPaymentProvider } from './link-payment-provider.js';
 import { createAppRelay, RELAY_MAX_BODY_BYTES, type AppRelay, type RelayCallOutcome } from './relay.js';
 import type { ConnectionApp, ConnectionsStore } from './store.js';
-import type { FakeAppControl, FakeAppRecord } from './testing/fake-stdio-app.js';
+import type { FakeAppRecord } from './testing/fake-stdio-app.js';
+import {
+  installFakeLinkCli,
+  pinnedLinkEntry,
+  readFakeAppRecords,
+  writeFakeAppControl,
+  writeLinkAuthFile,
+  writeLinkPolicy,
+} from './testing/link-harness.js';
 import { testConnectionsStore } from './testing/store.js';
 
-const FAKE_APP = path.join(import.meta.dirname, 'testing', 'fake-stdio-app.ts');
 const RECORDED = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, 'testing', 'link-tools.json'), 'utf8')) as {
   readonly tools: readonly { readonly name: string; readonly inputSchema: Record<string, unknown> }[];
 };
@@ -73,12 +75,6 @@ const WITHHELD = [
 const SENTINEL_ONECLI = 'http://sentinel-onecli.invalid:10254';
 const SENTINEL_PROVIDER_KEY = 'sentinel-provider-key-Q7r2';
 const SENTINEL_STDERR = 'sentinel-child-stderr-Z3v8';
-
-function linkEntry(): HostCliEntry {
-  const entry = catalogEntry('link');
-  if (!entry || !isHostCliEntry(entry)) throw new Error('Link must be a host-run catalog entry');
-  return entry;
-}
 
 const CHILD_ENV_KEYS = [
   'HOME',
@@ -109,57 +105,15 @@ let store: ConnectionsStore;
 let session: Session;
 const relays: AppRelay[] = [];
 
-function writePolicy(installationDir: string): void {
-  fs.writeFileSync(
-    POLICY_FILE,
-    JSON.stringify({
-      schemaVersion: 1,
-      link: { enabled: true, versions: { [linkEntry().transport.version]: { installationDir } } },
-      shop: null,
-    }),
-    { mode: 0o600 },
-  );
-}
-
 /** A package laid out the way a frozen-lockfile install lays out the pinned CLI, running the fake app. */
 async function fakeInstall(): Promise<{ readonly dir: string; readonly entryFile: string }> {
   const dir = path.join(BASE, 'install');
-  const packageDir = path.join(dir, 'node_modules', '@stripe', 'link-cli');
-  fs.mkdirSync(path.join(packageDir, 'dist'), { recursive: true });
-  fs.writeFileSync(
-    path.join(packageDir, 'package.json'),
-    JSON.stringify({
-      name: '@stripe/link-cli',
-      version: linkEntry().transport.version,
-      type: 'module',
-      bin: { 'link-cli': 'dist/cli.js' },
-    }),
-  );
-  const entryFile = path.join(packageDir, 'dist', 'cli.js');
-  fs.writeFileSync(entryFile, `import ${JSON.stringify(pathToFileURL(FAKE_APP).href)};\n`);
-  const undiciDir = path.join(dir, 'node_modules', 'undici');
-  fs.mkdirSync(undiciDir, { recursive: true });
-  fs.writeFileSync(path.join(undiciDir, 'package.json'), JSON.stringify({ name: 'undici', version: '7.30.2' }));
-  fs.writeFileSync(path.join(undiciDir, 'index.js'), 'module.exports = {};\n');
-  await recordHostCliReceipt(dir, linkEntry().transport);
-  return { dir, entryFile };
+  await installFakeLinkCli(dir);
+  return { dir, entryFile: path.join(dir, 'node_modules', '@stripe', 'link-cli', 'dist', 'cli.js') };
 }
 
-function control(value: FakeAppControl): void {
-  fs.mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(WORK_DIR, 'fake-app.json'), JSON.stringify(value));
-}
-
-function records(): FakeAppRecord[] {
-  const file = path.join(WORK_DIR, 'fake-app.jsonl');
-  if (!fs.existsSync(file)) return [];
-  return fs
-    .readFileSync(file, 'utf8')
-    .trim()
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as FakeAppRecord);
-}
+const writePolicy = (installationDir: string): void => writeLinkPolicy(POLICY_FILE, installationDir);
+const records = (): FakeAppRecord[] => readFakeAppRecords(WORK_DIR);
 
 function starts(): Extract<FakeAppRecord, { kind: 'start' }>[] {
   return records().filter((entry): entry is Extract<FakeAppRecord, { kind: 'start' }> => entry.kind === 'start');
@@ -294,12 +248,12 @@ describe('host-run app receipts', () => {
     expect(receipt).toEqual({
       schemaVersion: 2,
       package: '@stripe/link-cli',
-      version: linkEntry().transport.version,
+      version: pinnedLinkEntry().transport.version,
       entryFile,
       tree: expect.stringMatching(/^[a-f0-9]{64}$/u),
       undici: path.join(dir, 'node_modules', 'undici', 'index.js'),
     });
-    await expect(verifyHostCliReceipt(dir, linkEntry().transport)).resolves.toEqual({ entryFile });
+    await expect(verifyHostCliReceipt(dir, pinnedLinkEntry().transport)).resolves.toEqual({ entryFile });
   });
 });
 
@@ -388,7 +342,7 @@ describe('host-run apps through the relay', () => {
   it('sends a command without readOnlyHint through call_write_tool and a read-only one through call_read_tool', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({ readOnly: ['spend-request_list'] });
+    writeFakeAppControl(WORK_DIR, { readOnly: ['spend-request_list'] });
     const app = await connectLink();
     const relay = relayWith();
     await pinAndAllow(relay, app);
@@ -442,7 +396,7 @@ describe('host-run apps through the relay', () => {
   it('gives the child only its own directory, auth file and public-only proxy, and no host secret', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     const app = await connectLink();
 
     await relayWith().pinApp(app.id);
@@ -466,7 +420,7 @@ describe('host-run apps through the relay', () => {
   it('discards the child stderr, so nothing it prints reaches a log', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({ stderrText: SENTINEL_STDERR });
+    writeFakeAppControl(WORK_DIR, { stderrText: SENTINEL_STDERR });
     const app = await connectLink();
 
     await relayWith().pinApp(app.id);
@@ -478,7 +432,7 @@ describe('host-run apps through the relay', () => {
   it('settles a call the child never answers as unknown after the timeout, and closes that child', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({ hang: ['balances_list'] });
+    writeFakeAppControl(WORK_DIR, { hang: ['balances_list'] });
     const app = await connectLink();
     const relay = relayWith({ timeoutMs: 1_000 });
     await pinAndAllow(relay, app);
@@ -493,7 +447,7 @@ describe('host-run apps through the relay', () => {
   it('settles an answer over 4 MiB as too large', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({ largeResult: 'transactions_list', largeResultBytes: RELAY_MAX_BODY_BYTES + 1024 });
+    writeFakeAppControl(WORK_DIR, { largeResult: 'transactions_list', largeResultBytes: RELAY_MAX_BODY_BYTES + 1024 });
     const app = await connectLink();
     const relay = relayWith();
     await pinAndAllow(relay, app);
@@ -506,7 +460,7 @@ describe('host-run apps through the relay', () => {
   it('closes an idle child and its proxy, and spawns a fresh one for the next call', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     const app = await connectLink();
     const relay = relayWith({ hostProcessIdleMs: 300 });
     await pinAndAllow(relay, app);
@@ -526,7 +480,7 @@ describe('host-run apps through the relay', () => {
   it('closes the child and its proxy when the relay drains at shutdown', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     const app = await connectLink();
     const relay = relayWith();
     await relay.pinApp(app.id);
@@ -542,7 +496,7 @@ describe('host-run apps through the relay', () => {
   it('finishes an explicit close only after the proxy is closed and the close is reported', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     // A proxy that takes a moment to close, so the child's exit is still cleaning up when the explicit close arrives.
     proxyFront.wrap = (proxy) =>
       Promise.resolve({
@@ -552,7 +506,7 @@ describe('host-run apps through the relay', () => {
           await proxy.close();
         },
       });
-    const transport = new HostProcessTransport(await resolveHostCliLaunch(linkEntry()));
+    const transport = new HostProcessTransport(await resolveHostCliLaunch(pinnedLinkEntry()));
     let reported = 0;
     transport.onclose = () => {
       reported += 1;
@@ -579,7 +533,7 @@ describe('host-run apps through the relay', () => {
   ])('refuses to spawn after %s and settles the call unsent, writing nothing to a child', async (_case, tamper) => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     const app = await connectLink();
     const relay = relayWith();
     await pinAndAllow(relay, app);
@@ -597,7 +551,7 @@ describe('host-run apps through the relay', () => {
   it('refuses to spawn on a host Node that ignores NODE_USE_ENV_PROXY, so no request can go direct', async () => {
     const { dir } = await fakeInstall();
     writePolicy(dir);
-    control({});
+    writeFakeAppControl(WORK_DIR, {});
     const app = await connectLink();
     const relay = relayWith();
     await pinAndAllow(relay, app);
@@ -619,13 +573,13 @@ describe('host-run apps through the relay', () => {
 });
 
 /**
- * Against the real pinned CLI, installed from the committed lockfile with
- * `pnpm install --frozen-lockfile --ignore-scripts --prod`; point GWS_EA_LINK_CLI_TEST_INSTALL at that directory.
- * No sign-in: the auth file holds placeholder tokens and every destination is a loopback listener.
+ * Against the real pinned CLI, which scripts/install-link-cli-for-tests.ts installs; point
+ * GWS_EA_LINK_CLI_TEST_INSTALL at that directory. Required on CI. No sign-in: the auth file holds placeholder tokens
+ * and every destination is a loopback listener.
  */
 const linkInstall = process.env.GWS_EA_LINK_CLI_TEST_INSTALL;
 
-describe.skipIf(!linkInstall)('the real pinned Link CLI', { timeout: 60_000 }, () => {
+describe.skipIf(!linkInstall && !process.env.CI)('the real pinned Link CLI', { timeout: 60_000 }, () => {
   const run = promisify(execFile);
 
   interface Listener {
@@ -734,30 +688,19 @@ describe.skipIf(!linkInstall)('the real pinned Link CLI', { timeout: 60_000 }, (
     return exchanges;
   }
 
-  function authFile(home: string, expiresAt: number): string {
-    fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-    const file = path.join(home, 'auth.json');
-    const auth = {
-      access_token: 'placeholder-access',
-      refresh_token: 'placeholder-refresh',
-      token_type: 'Bearer',
-      expires_in: 3600,
-      expires_at: expiresAt,
-    };
-    fs.writeFileSync(file, JSON.stringify({ auth, pendingDeviceAuth: null }), { mode: 0o600 });
-    return file;
-  }
-
   async function verifiedEntry(): Promise<string> {
-    if (!linkInstall) throw new Error('Set GWS_EA_LINK_CLI_TEST_INSTALL to the frozen-lockfile install.');
-    await recordHostCliReceipt(linkInstall, linkEntry().transport);
-    return (await verifyHostCliReceipt(linkInstall, linkEntry().transport)).entryFile;
+    if (!linkInstall) {
+      throw new Error(
+        'Set GWS_EA_LINK_CLI_TEST_INSTALL to a directory scripts/install-link-cli-for-tests.ts installed.',
+      );
+    }
+    return (await verifyHostCliReceipt(linkInstall, pinnedLinkEntry().transport)).entryFile;
   }
 
   it('pins the recorded listing and sends mpp_pay through the proxy, which refuses a loopback target', async () => {
     await verifiedEntry();
     writePolicy(linkInstall ?? '');
-    authFile(WORK_DIR, Date.now() + 3_600_000);
+    writeLinkAuthFile(WORK_DIR);
     const exchanges = recordProxies();
     const target = await listener();
     try {
@@ -794,7 +737,7 @@ describe.skipIf(!linkInstall)('the real pinned Link CLI', { timeout: 60_000 }, (
     const signIn = await listener();
     try {
       const home = path.join(BASE, 'refresh');
-      const file = authFile(home, Date.now() - 120_000);
+      const file = writeLinkAuthFile(home, { expiresAt: Date.now() - 120_000 });
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [entryFile, '--mcp'],
@@ -860,64 +803,5 @@ describe.skipIf(!linkInstall)('the real pinned Link CLI', { timeout: 60_000 }, (
       await registry.close();
       await proxy.close();
     }
-  });
-
-  it('passes real @stripe/link-cli flag and schema validation across all payment provider commands', async () => {
-    await verifiedEntry();
-    writePolicy(linkInstall ?? '');
-    fs.mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(WORK_DIR, 'auth.json'), JSON.stringify({ auth: null, pendingDeviceAuth: null }), {
-      mode: 0o600,
-    });
-    await connectLink();
-
-    const provider = createLinkPaymentProvider({ store: async () => store });
-    const context =
-      'Purchase of a ceramic mug at Example Coffee Shop for office kitchen use explicitly approved by the principal.';
-
-    const cardCreate = await provider.createAuthorization({
-      intentId: 'intent-real-card-1',
-      idempotencyKey: 'idem-real-card-1',
-      instrumentKind: 'card',
-      amountMinor: 2499,
-      currency: 'USD',
-      merchantName: '--help',
-      merchantUrl: 'https://shop.example/checkout',
-      context,
-      lineItems: [{ name: 'Ceramic Mug', quantity: 1, unitAmountMinor: 2499 }],
-      totals: [{ type: 'total', displayText: 'Total', amountMinor: 2499 }],
-      recurring: { interval: 'month', intervalCount: 1 },
-    });
-    expect(cardCreate).toMatchObject({ ok: false, reason: 'auth_refused' });
-
-    const lptCreate = await provider.createAuthorization({
-      intentId: 'intent-real-lpt-1',
-      idempotencyKey: 'idem-real-lpt-1',
-      instrumentKind: 'steering_token',
-      merchantAccountId: 'acct_1RealCliTest',
-      amountMinor: 1500,
-      currency: 'USD',
-      merchantName: 'Stripe Merchant',
-      merchantUrl: 'https://checkout.stripe.com/c/pay/cs_test',
-      context,
-      lineItems: [{ name: 'Plan', quantity: 1 }],
-      totals: [{ type: 'total', displayText: 'Total', amountMinor: 1500 }],
-    });
-    expect(lptCreate).toMatchObject({ ok: false, reason: 'auth_refused' });
-
-    const poll = await provider.pollAuthorization('lsrq_real_cli_1');
-    expect(poll).toMatchObject({ ok: false, reason: 'auth_refused' });
-
-    const issueCard = await provider.issueCredential('lsrq_real_cli_1', 'card');
-    expect(issueCard).toMatchObject({ ok: false, reason: 'auth_refused' });
-
-    const issueLpt = await provider.issueCredential('lsrq_real_cli_1', 'steering_token');
-    expect(issueLpt).toMatchObject({ ok: false, reason: 'auth_refused' });
-
-    const orphan = await provider.findOrphanAuthorization?.('intent-real-card-1');
-    expect(orphan).toEqual({ status: 'inconclusive', reason: 'cli_error' });
-
-    const cancel = await provider.cancelAuthorization('lsrq_real_cli_1');
-    expect(cancel).toMatchObject({ ok: false, reason: 'auth_refused' });
   });
 });

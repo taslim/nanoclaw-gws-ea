@@ -6,39 +6,24 @@ import path from 'node:path';
 const CONTROL_FILE = 'fake-link.json';
 const LOG_FILE = 'fake-link.jsonl';
 const ANSWER_FILE = 'fake-link-answer';
-const SPEND_REQUESTS_FILE = 'fake-link-spend-requests.json';
+const REPLAY_FILE = 'fake-link-replay.json';
+const TRANSCRIPTS = new URL('./link-transcripts/', import.meta.url);
 
-export interface FakeLinkSpendRequestConfig {
-  readonly id?: string;
-  readonly status?: string;
-  readonly createStatus?: string;
-  /** null answers with only what link-cli guarantees: the id and approval URL, no status. */
-  readonly requestApprovalStatus?: string | null;
-  readonly requestApprovalId?: string | null;
-  readonly approvalUrl?: string;
-  readonly expiresAt?: string;
-  readonly nextAction?: Record<string, unknown> | null;
-  readonly omitNextActionOnRetrieve?: boolean;
-  readonly card?: {
-    readonly number: string;
-    readonly exp_month: number;
-    readonly exp_year: number;
-    readonly cvc: string;
-    readonly cardholder_name?: string;
-    readonly billing_address?: { readonly postal_code?: string };
-  };
-  readonly rawCardFileContent?: string;
-  readonly linkPayToken?: string;
-  readonly listItems?: readonly Record<string, unknown>[];
-  readonly listRawResponse?: unknown;
-  readonly listError?: string;
-  readonly listDelayMs?: number;
-  readonly createError?: string;
-  readonly requestApprovalError?: string;
-  readonly retrieveError?: string;
-  readonly cancelError?: string;
-  readonly authRefused?: boolean;
-  readonly bareStreamedOutput?: boolean;
+/** Stands in a transcript for the call's output file path, which differs on every run. */
+export type LinkOutputFilePlaceholder = '<output-file>';
+const OUTPUT_FILE: LinkOutputFilePlaceholder = '<output-file>';
+
+/** One spend-request command as the pinned real CLI answered it against the Link API stub. */
+export interface LinkCliCall {
+  readonly args: readonly string[];
+  readonly exitCode: number;
+  readonly stdout: string;
+  /** What the command wrote to its output file, or null when it wrote none. */
+  readonly cardFile: string | null;
+}
+
+export interface LinkTranscript {
+  readonly calls: readonly LinkCliCall[];
 }
 
 export interface FakeLinkControl {
@@ -51,7 +36,10 @@ export interface FakeLinkControl {
   readonly stopDelayMs?: number;
   /** A sign-out that takes this long, as a slow revoke would. */
   readonly logoutDelayMs?: number;
-  readonly spendRequest?: FakeLinkSpendRequestConfig;
+  /** The transcript, by its file name in link-transcripts, whose answers spend-request commands replay. */
+  readonly linkScenario?: string;
+  /** Spend-request answers that take this long, as a slow Link API would. */
+  readonly replayDelayMs?: number;
 }
 
 export interface FakeLinkRecord {
@@ -59,6 +47,43 @@ export interface FakeLinkRecord {
   readonly authFile: string | null;
   readonly proxy: string | null;
   readonly pid: number;
+}
+
+const replayKey = (callArgs: readonly string[]): string =>
+  [callArgs[1], ...callArgs.filter((arg) => arg.startsWith('--include='))].join(' ');
+
+function unscripted(message: string): void {
+  process.stderr.write(`fake link-cli: ${message}\n`);
+  process.exitCode = 70;
+}
+
+/**
+ * Answers with the scenario's next recorded call of the same subcommand and inclusions, so every answer is one the
+ * real CLI gave; a scenario's calls of one kind replay in the order they were recorded.
+ */
+async function replaySpendRequest(control: FakeLinkControl, callArgs: readonly string[]): Promise<void> {
+  if (control.replayDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, control.replayDelayMs));
+  const key = replayKey(callArgs);
+  const scenario = control.linkScenario;
+  if (scenario === undefined) return unscripted(`no linkScenario answers spend-request ${key}`);
+  const transcript = JSON.parse(fs.readFileSync(new URL(`${scenario}.json`, TRANSCRIPTS), 'utf8')) as LinkTranscript;
+  const replayFile = path.join(process.cwd(), REPLAY_FILE);
+  const replayed = fs.existsSync(replayFile)
+    ? (JSON.parse(fs.readFileSync(replayFile, 'utf8')) as Record<string, number>)
+    : {};
+  const position = `${scenario}: ${key}`;
+  const index = replayed[position] ?? 0;
+  const call = transcript.calls.filter((candidate) => replayKey(candidate.args) === key)[index];
+  if (!call) return unscripted(`${scenario} recorded no call ${index + 1} of spend-request ${key}`);
+  fs.writeFileSync(replayFile, JSON.stringify({ ...replayed, [position]: index + 1 }));
+  const outputFlag = callArgs.find((arg) => arg.startsWith('--output-file='));
+  const outputFile = outputFlag === undefined ? undefined : path.resolve(outputFlag.slice('--output-file='.length));
+  if (call.cardFile !== null) {
+    if (outputFile === undefined) return unscripted(`${scenario} wrote a card file, but this call names none`);
+    fs.writeFileSync(outputFile, call.cardFile, { mode: 0o600 });
+  }
+  process.stdout.write(outputFile === undefined ? call.stdout : call.stdout.replaceAll(OUTPUT_FILE, outputFile));
+  process.exitCode = call.exitCode;
 }
 
 const args = process.argv.slice(2);
@@ -198,166 +223,7 @@ if (args.includes('--mcp')) {
     if (authFile) fs.rmSync(authFile, { force: true });
     process.stdout.write('{"authenticated":false}\n');
   } else if (group === 'spend-request') {
-    const sr = control.spendRequest ?? {};
-    const flagValue = (name: string): string | undefined => {
-      const eqPrefix = `--${name}=`;
-      for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i]!;
-        if (arg.startsWith(eqPrefix)) return arg.slice(eqPrefix.length);
-        if (arg === `--${name}` && i + 1 < args.length) return args[i + 1];
-      }
-      return undefined;
-    };
-    const jsonOut = (payload: unknown): void => {
-      process.stdout.write(`${JSON.stringify(payload)}\n`);
-    };
-    // As link-cli 1.7.0 prints them under --format json: create, request-approval and retrieve stream, so their one
-    // item comes inside an array; list and cancel print their value; a failure prints an error object and exits 1.
-    const streamedOut = (payload: Record<string, unknown>): void =>
-      jsonOut(sr.bareStreamedOutput ? payload : [payload]);
-    const jsonErr = (message: string): never => {
-      process.stdout.write(`${JSON.stringify({ code: 'UNKNOWN', message })}\n`);
-      process.exit(1);
-    };
-    const readSpendRequests = (): Record<string, Record<string, unknown>> => {
-      const file = path.join(process.cwd(), SPEND_REQUESTS_FILE);
-      if (!fs.existsSync(file)) return {};
-      return JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, Record<string, unknown>>;
-    };
-    const writeSpendRequests = (state: Record<string, Record<string, unknown>>): void => {
-      fs.writeFileSync(path.join(process.cwd(), SPEND_REQUESTS_FILE), JSON.stringify(state));
-    };
-    const immediateCreateStatuses = new Set([
-      'approved',
-      'submitted',
-      'succeeded',
-      'denied',
-      'failed',
-      'expired',
-      'canceled',
-    ]);
-    if (sr.authRefused || !readState().auth) {
-      jsonErr('Not authenticated. Run `link-cli auth login` first.');
-    }
-    if (command === 'create') {
-      if (sr.createError) jsonErr(sr.createError);
-      const id = sr.id ?? 'sr_fake_001';
-      const noRequestApproval = args.includes('--no-request-approval');
-      const status =
-        sr.createStatus ??
-        (noRequestApproval
-          ? sr.status && immediateCreateStatuses.has(sr.status.toLowerCase())
-            ? sr.status
-            : 'created'
-          : (sr.status ?? 'pending_approval'));
-      const expiresAt = sr.expiresAt ?? new Date(Date.now() + 15 * 60_000).toISOString();
-      const requests = readSpendRequests();
-      if (status.toLowerCase() === 'created') {
-        const createdPayload: Record<string, unknown> = {
-          id,
-          status,
-          expires_at: expiresAt,
-        };
-        requests[id] = createdPayload;
-        writeSpendRequests(requests);
-        streamedOut(createdPayload);
-      } else {
-        const createdPayload: Record<string, unknown> = {
-          id,
-          status,
-          approval_url: sr.approvalUrl ?? `https://app.link.com/approve/${id}`,
-          expires_at: expiresAt,
-          ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
-        };
-        requests[id] = createdPayload;
-        writeSpendRequests(requests);
-        streamedOut(createdPayload);
-      }
-    } else if (command === 'request-approval') {
-      if (sr.requestApprovalError) jsonErr(sr.requestApprovalError);
-      const id = args[2] ?? sr.id ?? 'sr_fake_001';
-      const requests = readSpendRequests();
-      const existing = requests[id];
-      const nextStatus =
-        sr.requestApprovalStatus ??
-        (sr.status && sr.status.toLowerCase() !== 'created' ? sr.status : 'pending_approval');
-      const approvalUrl = sr.approvalUrl ?? `https://app.link.com/approve/${id}`;
-      const expiresAt =
-        sr.expiresAt ??
-        (typeof existing?.expires_at === 'string'
-          ? existing.expires_at
-          : new Date(Date.now() + 15 * 60_000).toISOString());
-      const updatedPayload: Record<string, unknown> =
-        sr.requestApprovalStatus === null
-          ? { id: sr.requestApprovalId ?? id, approval_url: approvalUrl }
-          : {
-              ...(sr.requestApprovalId === null ? {} : { id: sr.requestApprovalId ?? id }),
-              status: nextStatus,
-              approval_url: approvalUrl,
-              expires_at: expiresAt,
-              ...(sr.nextAction ? { next_action: sr.nextAction } : {}),
-            };
-      requests[id] = { id, status: nextStatus, ...updatedPayload };
-      writeSpendRequests(requests);
-      streamedOut({
-        ...updatedPayload,
-        instruction: 'Present the approval_url to the user and ask them to approve in the Link app.',
-        _next: { until: 'status changes from pending_approval' },
-      });
-    } else if (command === 'retrieve') {
-      if (sr.retrieveError) jsonErr(sr.retrieveError);
-      const id = args[2] ?? sr.id ?? 'sr_fake_001';
-      if (args.includes('--next-action')) {
-        streamedOut({ next_action: sr.nextAction ?? null });
-      } else {
-        const include = flagValue('include');
-        const outputFile = flagValue('output-file');
-        if (include === 'card' && outputFile && sr.rawCardFileContent !== undefined) {
-          fs.writeFileSync(outputFile, sr.rawCardFileContent, { mode: 0o600 });
-          streamedOut({
-            id,
-            status: sr.status ?? 'approved',
-            card_output_file: outputFile,
-          });
-        } else if (include === 'card' && outputFile && sr.card) {
-          fs.writeFileSync(
-            outputFile,
-            JSON.stringify({
-              spend_request_id: id,
-              card: sr.card,
-            }),
-            { mode: 0o600 },
-          );
-          streamedOut({
-            id,
-            status: sr.status ?? 'approved',
-            card_output_file: outputFile,
-          });
-        } else {
-          streamedOut({
-            id,
-            status: sr.status ?? 'approved',
-            ...(sr.approvalUrl ? { approval_url: sr.approvalUrl } : {}),
-            ...(sr.expiresAt ? { expires_at: sr.expiresAt } : {}),
-            ...(!sr.omitNextActionOnRetrieve && sr.nextAction ? { next_action: sr.nextAction } : {}),
-            ...(include === 'link_pay_token' && sr.linkPayToken ? { link_pay_token: sr.linkPayToken } : {}),
-          });
-        }
-      }
-    } else if (command === 'list') {
-      if (sr.listDelayMs !== undefined) await new Promise((resolve) => setTimeout(resolve, sr.listDelayMs));
-      if (sr.listError) jsonErr(sr.listError);
-      if (sr.listRawResponse !== undefined) {
-        jsonOut(sr.listRawResponse);
-      } else {
-        jsonOut(sr.listItems ?? []);
-      }
-    } else if (command === 'cancel') {
-      if (sr.cancelError) jsonErr(sr.cancelError);
-      jsonOut({ id: args[2] ?? sr.id ?? 'sr_fake_001', status: 'canceled' });
-    } else {
-      jsonErr(`Unknown spend-request subcommand: ${command ?? ''}`);
-    }
+    await replaySpendRequest(control, args);
   } else {
     fail(`The fake Link CLI does not run ${args.join(' ')}`);
   }

@@ -4,6 +4,7 @@
   "src/modules/gws-ea-browser/credential-native.test.ts": 55372,
   "src/modules/gws-ea-browser/open-web-native.test.ts": 54636,
   "src/modules/gws-ea-browser/open-web-native.purchases.test.ts": 53487,
+  "src/modules/gws-ea-connections/link-cli-real.test.ts": 50000,
   "src/modules/gws-ea-browser/open-web-native.purchases-flow.test.ts": 42599,
   "src/modules/gws-ea-browser/open-web-native.payments.test.ts": 25000,
   "src/modules/gws-ea-browser/payment-submit.test.ts": 15000,

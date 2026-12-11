@@ -230,6 +230,37 @@ async function removeOwned(target: string): Promise<void> {
 }
 
 /**
+ * Installs the pinned Link CLI from its committed lockfile into an empty directory. pnpm keeps its settings, store and
+ * caches under HOME: a throwaway `home` keeps the operator's configuration out, and the copied install needs nothing
+ * from it afterwards.
+ */
+export async function installPinnedLinkPackage(input: {
+  readonly directory: string;
+  readonly home: string;
+  readonly environment?: NodeJS.ProcessEnv;
+}): Promise<void> {
+  for (const file of LINK_PACKAGE_FILES)
+    await copyFile(path.join(LINK_PACKAGE_DIRECTORY, file), path.join(input.directory, file));
+  await runSanitizedCommand({
+    command: 'pnpm',
+    args: [
+      'install',
+      '--frozen-lockfile',
+      '--ignore-scripts',
+      '--prod',
+      // Copied files keep the receipt's bytes independent of pnpm's store.
+      '--package-import-method=copy',
+      // The lockfile alone decides what is installed; the package's packageManager field must not fetch a pnpm.
+      '--config.manage-package-manager-versions=false',
+    ],
+    cwd: input.directory,
+    env: buildToolEnvironment(input.environment ?? process.env, { HOME: input.home }),
+    timeoutMs: LINK_INSTALL_TIMEOUT_MS,
+    stream: true,
+  });
+}
+
+/**
  * Reuses a version whose receipt still verifies; otherwise installs it afresh from the committed lockfile in a
  * staging directory, so a partial install never sits under the version's name.
  */
@@ -251,30 +282,10 @@ async function ensureLinkVersion(
   await preparePrivateDirectory(root);
   dependencies.recordEffect?.(null);
   const work = await mkdtemp(path.join(root, '.install-'));
-  // pnpm keeps its settings, store and caches under HOME: a throwaway one keeps the operator's configuration out, and
-  // the copied install needs nothing from it afterwards.
   const home = await mkdtemp(path.join(root, '.home-'));
   try {
-    for (const file of LINK_PACKAGE_FILES)
-      await copyFile(path.join(LINK_PACKAGE_DIRECTORY, file), path.join(work, file));
     dependencies.progress?.(`Installing Link ${transport.version} from its pinned lockfile…`);
-    await runSanitizedCommand({
-      command: 'pnpm',
-      args: [
-        'install',
-        '--frozen-lockfile',
-        '--ignore-scripts',
-        '--prod',
-        // Copied files keep the receipt's bytes independent of pnpm's store.
-        '--package-import-method=copy',
-        // The lockfile alone decides what is installed; the package's packageManager field must not fetch a pnpm.
-        '--config.manage-package-manager-versions=false',
-      ],
-      cwd: work,
-      env: buildToolEnvironment(dependencies.environment ?? process.env, { HOME: home }),
-      timeoutMs: LINK_INSTALL_TIMEOUT_MS,
-      stream: true,
-    });
+    await installPinnedLinkPackage({ directory: work, home, environment: dependencies.environment });
     await removeOwned(destination);
     await rename(work, destination);
   } finally {

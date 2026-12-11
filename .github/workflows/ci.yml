@@ -98,10 +98,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends zsh fish lsof
 
+      # The connector's own pinned install of the Link CLI, which the real-CLI suites run against a loopback Link API.
+      - name: Install the pinned Link CLI
+        if: steps.shard.outputs.needs_link == 'true'
+        run: node --import tsx scripts/install-link-cli-for-tests.ts "$RUNNER_TEMP/link-cli"
+
       - name: Host tests including native browser fixtures, shard ${{ matrix.shard }} of ${{ env.HOST_TEST_SHARDS }}
         env:
           GWS_EA_FISH_TEST_BINARY: /usr/bin/fish
           GWS_EA_BROWSER_TEST_CHROME: /usr/bin/google-chrome
+          GWS_EA_LINK_CLI_TEST_INSTALL: ${{ steps.shard.outputs.needs_link == 'true' && format('{0}/link-cli', runner.temp) || '' }}
         run: |
           test -x "$GWS_EA_BROWSER_TEST_CHROME"
           mapfile -t parallel_files < "$RUNNER_TEMP/shard-parallel-files.txt"

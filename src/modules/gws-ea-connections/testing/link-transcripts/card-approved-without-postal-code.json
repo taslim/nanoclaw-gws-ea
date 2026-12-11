@@ -1,0 +1,76 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "create",
+        "--idempotency-key=idem-lsrq_card_no_postal_code",
+        "--credential-type=card",
+        "--amount=2499",
+        "--currency=usd",
+        "--context=Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.",
+        "--no-request-approval",
+        "--metadata=gws_ea_intent_id:intent-lsrq_card_no_postal_code",
+        "--merchant-name=Example Coffee Shop",
+        "--merchant-url=https://shop.example",
+        "--line-item=name:Ceramic Mug,quantity:1,unit_amount:2499",
+        "--total=type:total,display_text:Total,amount:2499",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_card_no_postal_code\",\n    \"status\": \"created\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_card_no_postal_code\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "request-approval",
+        "lsrq_card_no_postal_code",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_card_no_postal_code\",\n    \"approval_url\": \"https://app.link.com/approve/lsrq_card_no_postal_code\",\n    \"instruction\": \"Present the approval_url to the user and ask them to approve in the Link app. Then invoke _next.argv directly without a shell to wait for a status change and inspect the returned status. Do not wait for the user to reply — start polling immediately.\",\n    \"_next\": {\n      \"argv\": {\n        \"command\": \"spend-request\",\n        \"args\": [\n          \"retrieve\",\n          \"lsrq_card_no_postal_code\",\n          \"--interval\",\n          \"2\",\n          \"--max-attempts\",\n          \"300\"\n        ]\n      },\n      \"command\": \"spend-request retrieve lsrq_card_no_postal_code --interval 2 --max-attempts 300\",\n      \"shell\": \"posix\",\n      \"until\": \"status changes from pending_approval\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_card_no_postal_code",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_card_no_postal_code\",\n    \"status\": \"approved\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_card_no_postal_code\"\n    }\n  }\n]\n",
+      "cardFile": null
+    },
+    {
+      "args": [
+        "spend-request",
+        "retrieve",
+        "lsrq_card_no_postal_code",
+        "--include=card",
+        "--output-file=<output-file>",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "[\n  {\n    \"id\": \"lsrq_card_no_postal_code\",\n    \"status\": \"approved\",\n    \"line_items\": [\n      {\n        \"name\": \"Ceramic Mug\",\n        \"quantity\": 1,\n        \"unit_amount\": 2499\n      }\n    ],\n    \"totals\": [\n      {\n        \"type\": \"total\",\n        \"display_text\": \"Total\",\n        \"amount\": 2499\n      }\n    ],\n    \"created_at\": \"2026-12-11T17:00:00Z\",\n    \"updated_at\": \"2026-12-11T17:00:00Z\",\n    \"expires_at\": \"2099-01-01T00:30:00Z\",\n    \"credential_type\": \"card\",\n    \"amount\": 2499,\n    \"currency\": \"usd\",\n    \"merchant_name\": \"Example Coffee Shop\",\n    \"merchant_url\": \"https://shop.example\",\n    \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n    \"metadata\": {\n      \"gws_ea_intent_id\": \"intent-lsrq_card_no_postal_code\"\n    },\n    \"card_output_file\": \"<output-file>\"\n  }\n]\n",
+      "cardFile": "{\n  \"spend_request_id\": \"lsrq_card_no_postal_code\",\n  \"merchant_name\": \"Example Coffee Shop\",\n  \"merchant_url\": \"https://shop.example\",\n  \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n  \"created_at\": \"2026-12-11T17:00:00Z\",\n  \"card\": {\n    \"number\": \"4242424242424242\",\n    \"cvc\": \"749\",\n    \"exp_month\": 9,\n    \"exp_year\": 2030,\n    \"brand\": \"visa\",\n    \"billing_address\": {\n      \"name\": \"Alex Morgan\",\n      \"line1\": \"100 Harbor Lane\",\n      \"city\": \"San Francisco\",\n      \"state\": \"CA\",\n      \"country\": \"US\"\n    },\n    \"valid_until\": \"2099-01-01T00:30:00Z\"\n  }\n}"
+    },
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_card_no_postal_code",
+        "--format",
+        "json"
+      ],
+      "exitCode": 0,
+      "stdout": "{\n  \"id\": \"lsrq_card_no_postal_code\",\n  \"status\": \"canceled\",\n  \"line_items\": [\n    {\n      \"name\": \"Ceramic Mug\",\n      \"quantity\": 1,\n      \"unit_amount\": 2499\n    }\n  ],\n  \"totals\": [\n    {\n      \"type\": \"total\",\n      \"display_text\": \"Total\",\n      \"amount\": 2499\n    }\n  ],\n  \"created_at\": \"2026-12-11T17:00:00Z\",\n  \"updated_at\": \"2026-12-11T17:00:00Z\",\n  \"expires_at\": \"2099-01-01T00:30:00Z\",\n  \"credential_type\": \"card\",\n  \"amount\": 2499,\n  \"currency\": \"usd\",\n  \"merchant_name\": \"Example Coffee Shop\",\n  \"merchant_url\": \"https://shop.example\",\n  \"context\": \"Purchase of one ceramic mug at Example Coffee Shop for the office kitchen, which the principal approved in chat today.\",\n  \"metadata\": {\n    \"gws_ea_intent_id\": \"intent-lsrq_card_no_postal_code\"\n  }\n}\n",
+      "cardFile": null
+    }
+  ]
+}

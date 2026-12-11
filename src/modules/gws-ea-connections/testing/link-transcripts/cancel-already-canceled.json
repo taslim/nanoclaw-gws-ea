@@ -1,0 +1,16 @@
+{
+  "calls": [
+    {
+      "args": [
+        "spend-request",
+        "cancel",
+        "lsrq_already_canceled",
+        "--format",
+        "json"
+      ],
+      "exitCode": 1,
+      "stdout": "{\n  \"code\": \"UNKNOWN\",\n  \"message\": \"Failed to cancel spend request (400): This spend request is already canceled.\"\n}\n",
+      "cardFile": null
+    }
+  ]
+}

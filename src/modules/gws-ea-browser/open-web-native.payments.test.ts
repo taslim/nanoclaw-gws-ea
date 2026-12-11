@@ -7,7 +7,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import type { Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -55,13 +54,19 @@ import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
-import { catalogEntry } from '../gws-ea-connections/catalog.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from '../gws-ea-connections/config.js';
-import { recordHostCliReceipt } from '../gws-ea-connections/host-cli-receipt.js';
-import { isHostCliEntry, type HostCliEntry } from '../gws-ea-connections/host-process.js';
 import { createLinkPaymentProvider } from '../gws-ea-connections/link-payment-provider.js';
 import type { ConnectionsStore } from '../gws-ea-connections/store.js';
-import type { FakeLinkControl, FakeLinkRecord } from '../gws-ea-connections/testing/fake-link-cli.js';
+import {
+  installFakeLinkCli,
+  LINK_TEST_CARD,
+  LINK_TEST_PAY_TOKEN,
+  readFakeLinkRecords,
+  writeFakeLinkControl,
+  writeLinkAuthFile,
+  writeLinkPolicy,
+  type FakeLinkSetup,
+} from '../gws-ea-connections/testing/link-harness.js';
 import { testConnectionsStore } from '../gws-ea-connections/testing/store.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
 import { upsertUser } from '../permissions/db/users.js';
@@ -106,13 +111,6 @@ import { testLoginStore } from './testing/login-store.js';
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const describeNative = chromePath ? describe : describe.skip;
 const PRINCIPAL = 'gchat:users/principal';
-const FAKE_LINK = path.join(import.meta.dirname, '..', 'gws-ea-connections', 'testing', 'fake-link-cli.ts');
-
-function linkEntry(): HostCliEntry {
-  const entry = catalogEntry('link');
-  if (!entry || !isHostCliEntry(entry)) throw new Error('Link must be a host CLI entry');
-  return entry;
-}
 
 function clearProviders(): void {
   for (const p of listBrowserPaymentProviders()) unregisterBrowserPaymentProvider(p.id);
@@ -140,71 +138,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     fs.rmSync(root, { recursive: true, force: true });
   }, 30_000);
 
-  function writePolicy(enabled = true): void {
-    fs.writeFileSync(
-      policyFile,
-      JSON.stringify({
-        schemaVersion: 1,
-        link: { enabled, versions: { [linkEntry().transport.version]: { installationDir: linkInstallDir } } },
-        shop: null,
-      }),
-      { mode: 0o600 },
-    );
-  }
-
-  function writeAuthFile(): void {
-    fs.mkdirSync(linkWorkDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(
-      path.join(linkWorkDir, 'auth.json'),
-      JSON.stringify({
-        auth: {
-          access_token: 'tok_e2e',
-          refresh_token: 'rt_e2e',
-          expires_in: 3600,
-          token_type: 'Bearer',
-          expires_at: Date.now() + 3_600_000,
-        },
-        pendingDeviceAuth: null,
-      }),
-      { mode: 0o600 },
-    );
-  }
-
-  function writeControl(control: FakeLinkControl): void {
-    fs.mkdirSync(linkWorkDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(linkWorkDir, 'fake-link.json'), JSON.stringify(control));
-  }
-
-  function readCliRecords(): FakeLinkRecord[] {
-    const file = path.join(linkWorkDir, 'fake-link.jsonl');
-    if (!fs.existsSync(file)) return [];
-    return fs
-      .readFileSync(file, 'utf8')
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as FakeLinkRecord);
-  }
-
-  async function installFakeLinkCli(): Promise<void> {
-    const pkgDir = path.join(linkInstallDir, 'node_modules', '@stripe', 'link-cli');
-    fs.mkdirSync(path.join(pkgDir, 'dist'), { recursive: true });
-    fs.writeFileSync(
-      path.join(pkgDir, 'package.json'),
-      JSON.stringify({
-        name: '@stripe/link-cli',
-        version: linkEntry().transport.version,
-        type: 'module',
-        bin: { 'link-cli': 'dist/cli.js' },
-      }),
-    );
-    fs.writeFileSync(path.join(pkgDir, 'dist', 'cli.js'), `import ${JSON.stringify(pathToFileURL(FAKE_LINK).href)};\n`);
-    const undiciDir = path.join(linkInstallDir, 'node_modules', 'undici');
-    fs.mkdirSync(undiciDir, { recursive: true });
-    fs.writeFileSync(path.join(undiciDir, 'package.json'), JSON.stringify({ name: 'undici', version: '7.30.2' }));
-    fs.writeFileSync(path.join(undiciDir, 'index.js'), 'module.exports = {};\n');
-    await recordHostCliReceipt(linkInstallDir, linkEntry().transport);
-  }
+  const writeControl = (control: FakeLinkSetup): void => writeFakeLinkControl(linkWorkDir, control);
+  const readCliRecords = () => readFakeLinkRecords(linkWorkDir);
 
   async function makeContext(requestId: string): Promise<BrowserExecutionContext> {
     const store = new BrowserStore(getDb());
@@ -285,7 +220,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     ({ store: connStore } = testConnectionsStore(connectionsDir));
     vi.stubEnv(CONNECTIONS_ROOT_ENV, connectionsDir);
     vi.stubEnv(CATALOG_POLICY_FILE_ENV, policyFile);
-    await installFakeLinkCli();
+    await installFakeLinkCli(linkInstallDir);
 
     await runMigrations(await initTestDb());
     vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(testLoginStore(`${root}/browser`).store);
@@ -373,16 +308,15 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   }
 
   async function enableConnectedLink(): Promise<void> {
-    writePolicy(true);
+    writeLinkPolicy(policyFile, linkInstallDir);
     const app = await connStore.create({ name: 'Link', transport: 'host_cli', catalogId: 'link' });
     await connStore.connect(app.id, app.version, { kind: 'none' });
-    writeAuthFile();
+    writeLinkAuthFile(linkWorkDir);
   }
 
   it('completes Link single-use card checkout across 3 Stripe Elements iframes, blocks hostile exfil, and leaks zero secrets', async () => {
     await enableConnectedLink();
-    const pan = '4532015112830366';
-    const cvc = '749';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
     fixture.serve(
       'https://js.stripe.com/e2e/number',
@@ -463,13 +397,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const obs = await observePage(page, async () => undefined);
     const payRef = refIn(obs, 'Pay $24.99');
 
-    writeControl({
-      spendRequest: {
-        id: 'sr_e2e_card',
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_e2e_card',
-      },
-    });
+    writeControl({ linkScenario: 'card-approved' });
     // A connector checkout asks the agent for the charge it read before anything reaches Link.
     expect(await purchase('req-e2e-0', payRef)).toEqual({
       status: 'facts_incomplete',
@@ -496,19 +424,12 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     );
     expect(sentCards).toHaveLength(1);
     const statusCard = JSON.parse(sentCards[0].content) as { question: string; pictures?: number };
-    expect(statusCard.question).toContain('https://app.link.com/approve/sr_e2e_card');
+    expect(statusCard.question).toContain('https://app.link.com/approve/lsrq_card_approved');
     expect(statusCard.question).toContain('Item: "Ceramic Coffee Mug × 1"');
     expect(statusCard.question).toContain('as I read them from the checkout');
     expect(statusCard.pictures).toBe(1);
 
     // Principal approves in Link app; host polls and commits atomically.
-    writeControl({
-      spendRequest: {
-        id: 'sr_e2e_card',
-        status: 'approved',
-        card: { number: pan, exp_month: 8, exp_year: 2029, cvc, cardholder_name: 'Alex Morgan' },
-      },
-    });
     const queue = makeFakeQueue();
     let enqueuedAuthorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(queue, async (_q, authId) => {
@@ -531,12 +452,12 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(postObs.snapshot).not.toContain(cvc);
     expect(JSON.stringify(committed)).not.toContain(pan);
     expect(JSON.stringify(committed)).not.toContain(cvc);
-    await assertNoSecretInDb([pan, '4532 0151', cvc]);
+    await assertNoSecretInDb([pan, '4242 4242', cvc]);
   }, 30_000);
 
   it('completes Stripe .AiAgentPaymentSteering link_pay_token checkout end-to-end without PANs', async () => {
     await enableConnectedLink();
-    const lpt = 'lpt_live_e2e_secret_888';
+    const lpt = LINK_TEST_PAY_TOKEN;
 
     fixture.serve(
       'https://checkout.stripe.com/e2e/lpt',
@@ -579,13 +500,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const obs = await observePage(page, async () => undefined);
     const payRef = refIn(obs, 'Pay $15.00');
 
-    writeControl({
-      spendRequest: {
-        id: 'sr_e2e_lpt',
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_e2e_lpt',
-      },
-    });
+    writeControl({ linkScenario: 'link-pay-token-approved' });
     const first = await purchase('req-lpt-1', payRef, { total: '15.00', currency: 'USD', items: ['Pro Plan × 1'] });
     expect(first).toEqual({
       status: 'awaiting_external_approval',
@@ -599,13 +514,6 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(createRec?.args).toContain('--merchant-account-id=acct_1E2EStripeDemo');
     expect(createRec?.args.some((a) => a.startsWith('--merchant-name'))).toBe(false);
 
-    writeControl({
-      spendRequest: {
-        id: 'sr_e2e_lpt',
-        status: 'approved',
-        linkPayToken: lpt,
-      },
-    });
     let enqueuedAuthorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_q, authId) => {
       enqueuedAuthorityId = authId;
@@ -620,8 +528,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
   it('fills Authorize.net <select> expiry controls end-to-end and handles DM Cancel-vs-approve race cleanly', async () => {
     await enableConnectedLink();
-    const pan = '4111111111111111';
-    const cvc = '8947';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
     fixture.serve(
       'https://accept.authorize.net/e2e/card',
@@ -673,13 +580,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const payRef = refIn(obs, 'Pay $40.00');
 
     // First attempt: principal taps Cancel on DM card -> revokes in Link, late poller approval does nothing.
-    writeControl({
-      spendRequest: {
-        id: 'sr_authnet_cancel',
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_authnet_cancel',
-      },
-    });
+    writeControl({ linkScenario: 'card-approved' });
     const charge = { total: 40, currency: 'USD', items: ['Desk Lamp × 1'] };
     const first = await purchase('req-an-1', payRef, charge);
     expect(first).toMatchObject({ status: 'awaiting_external_approval' });
@@ -697,26 +598,15 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     });
     expect(readCliRecords().some((r) => r.args[0] === 'spend-request' && r.args[1] === 'cancel')).toBe(true);
 
-    // Deliver a late `approved` response for the cancelled request and verify the poller enqueues nothing.
-    writeControl({
-      spendRequest: {
-        id: 'sr_authnet_cancel',
-        status: 'approved',
-      },
-    });
+    // The scenario's next retrieval answers `approved`: a late approval of the cancelled request, which the poller
+    // must not enqueue.
     const lateEnqueue = vi.fn(async () => undefined);
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), lateEnqueue);
     expect(lateEnqueue).not.toHaveBeenCalled();
     expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
 
-    // Second attempt: principal approves -> fills <select> month/year + PAN/CVC and completes.
-    writeControl({
-      spendRequest: {
-        id: 'sr_authnet_ok',
-        status: 'approved',
-        card: { number: pan, exp_month: 9, exp_year: 2030, cvc },
-      },
-    });
+    // Second attempt: Link approves as it creates -> fills <select> month/year + PAN/CVC and completes.
+    writeControl({ linkScenario: 'card-approved-at-create' });
     const second = await purchase('req-an-2', payRef, charge);
     expect(second).toMatchObject({ status: 'placed', order_number: 'AUTHNET-504' });
     await assertNoSecretInDb([pan, cvc]);
@@ -875,37 +765,17 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
   async function approveNestedCheckout(
     requestId: string,
-    card: { readonly number: string; readonly cvc: string; readonly postal?: string },
+    scenario: 'card-approved' | 'card-approved-without-postal-code' = 'card-approved',
   ): Promise<string> {
     await gotoGuarded('https://events.example/e2e/checkout', `${requestId}-nav`);
     const payRef = refIn(await observePage(page, async () => undefined), 'Pay');
-    writeControl({
-      spendRequest: {
-        id: `sr_${requestId}`,
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/x',
-      },
-    });
+    writeControl({ linkScenario: scenario });
     const started = await purchase(requestId, payRef, {
       total: '27.72',
       currency: 'USD',
       items: ['1 x General Admission'],
     });
     expect(started).toMatchObject({ status: 'awaiting_external_approval', site: 'events.example' });
-    writeControl({
-      spendRequest: {
-        id: `sr_${requestId}`,
-        status: 'approved',
-        card: {
-          number: card.number,
-          exp_month: 11,
-          exp_year: 2030,
-          cvc: card.cvc,
-          cardholder_name: 'Alex Morgan',
-          ...(card.postal ? { billing_address: { postal_code: card.postal } } : {}),
-        },
-      },
-    });
     let authorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
       authorityId = id;
@@ -917,10 +787,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   it('pays a processor card form nested in the merchant checkout frame, with split names and a Pay that enables once filled', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
-    const pan = '4111111111111111';
-    const cvc = '7310';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-nested', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-nested');
     // The consent pass reached the merchant's frame around the processor's: its marketing opt-in is off.
     expect(await frameAt('checkout-modal').evaluate('document.getElementById("updates").checked')).toBe(false);
 
@@ -937,11 +806,10 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   it('places nothing and cancels the Link approval when the filled card form never enables Pay', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
-    const pan = '4111111111111111';
-    const cvc = '7311';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
     // No billing postal code: the processor keeps Pay disabled.
-    const authorityId = await approveNestedCheckout('req-disabled', { number: pan, cvc });
+    const authorityId = await approveNestedCheckout('req-disabled', 'card-approved-without-postal-code');
     const outcome = await executeAuthorizedPurchase(await makeContext('req-disabled-commit'), authorityId);
     expect(outcome).toMatchObject({ status: 'not_placed', reason: 'fill_failed' });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
@@ -958,10 +826,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://accept.authorize.net/e2e/hosted', RERENDERING_PROCESSOR_FORM);
-    const pan = '4111111111111111';
-    const cvc = '7313';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-rerender', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-rerender');
     const committed = await executeAuthorizedPurchase(await makeContext('req-rerender-commit'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
@@ -973,10 +840,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://accept.authorize.net/e2e/hosted', SLOW_PROCESSOR_FORM);
-    const pan = '4111111111111111';
-    const cvc = '7319';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-slow', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-slow');
     const committed = await executeAuthorizedPurchase(await makeContext('req-slow-commit'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
@@ -988,10 +854,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://accept.authorize.net/e2e/hosted', POLICY_PROCESSOR_FORM);
-    const pan = '4111111111111111';
-    const cvc = '7320';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-late-policy', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-late-policy');
     const outcome = await executeAuthorizedPurchase(await makeContext('req-late-policy-commit'), authorityId);
     expect(outcome).toMatchObject({ status: 'stopped', reason: 'consent_required', repeat_safe: true });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
@@ -1011,9 +876,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   }, 45_000);
 
   /** The commit outcome when the processor changes its form right after a consent pass that found nothing to change. */
-  async function commitWithChangeAfterPass(requestId: string, cvc: string, change: string): Promise<unknown> {
-    const pan = '4111111111111111';
-    const authorityId = await approveNestedCheckout(requestId, { number: pan, cvc, postal: '94110' });
+  async function commitWithChangeAfterPass(requestId: string, change: string): Promise<unknown> {
+    const { number: pan, cvc } = LINK_TEST_CARD;
+    const authorityId = await approveNestedCheckout(requestId);
     consentPassHook.afterQuietPass = async () => {
       await frameAt('authorize.net').evaluate(`(() => { ${change} })()`);
     };
@@ -1037,7 +902,6 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
     const outcome = await commitWithChangeAfterPass(
       'req-enabled-after-pass',
-      '7323',
       `${SHOW_PROCESSOR_POLICY} document.getElementById('pay').disabled = false;`,
     );
     await expectPolicyStopWithoutPress(outcome);
@@ -1049,7 +913,6 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
     const outcome = await commitWithChangeAfterPass(
       'req-replaced-after-pass',
-      '7324',
       `${SHOW_PROCESSOR_POLICY}
       const pay = document.getElementById('pay');
       const fresh = pay.cloneNode(true);
@@ -1092,10 +955,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     await armGalaWatch();
-    const pan = '4111111111111111';
-    const cvc = '7321';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-watch', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-watch');
     const committed = await executeAuthorizedPurchase(await makeContext('req-watch-commit'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'EVT-2772' });
     expect(await galaWatch()).toMatchObject({ watch: { status: 'booked' }, claim: { state: 'booked' } });
@@ -1106,11 +968,10 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     await armGalaWatch();
-    const pan = '4111111111111111';
-    const cvc = '7322';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
     // No billing postal code: the processor keeps Pay disabled, so nothing is pressed.
-    const authorityId = await approveNestedCheckout('req-watch-unpressed', { number: pan, cvc });
+    const authorityId = await approveNestedCheckout('req-watch-unpressed', 'card-approved-without-postal-code');
     const outcome = await executeAuthorizedPurchase(await makeContext('req-watch-unpressed-commit'), authorityId);
     expect(outcome).toMatchObject({ status: 'not_placed', reason: 'fill_failed' });
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
@@ -1130,10 +991,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://elsewhere.example/e2e/checkout', '<!doctype html><body><h1>Elsewhere</h1></body>');
-    const pan = '4111111111111111';
-    const cvc = '7314';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-left', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-left');
     await gotoGuarded('https://elsewhere.example/e2e/checkout', 'req-left-away');
     expect(await executeAuthorizedPurchase(await makeContext('req-left-commit'), authorityId)).toEqual({
       status: 'checkout_lapsed',
@@ -1146,10 +1006,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://pay.elsewhere.example/e2e/hosted', NESTED_PROCESSOR_FORM);
-    const pan = '4111111111111111';
-    const cvc = '7315';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-origin', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-origin');
     await frameAt('checkout-modal').evaluate(`new Promise((resolve) => {
       const frame = document.querySelector('iframe');
       frame.addEventListener('load', resolve, { once: true });
@@ -1167,10 +1026,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   it('presses nothing once the approved card form leaves the checkout', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
-    const pan = '4111111111111111';
-    const cvc = '7316';
+    const { number: pan, cvc } = LINK_TEST_CARD;
 
-    const authorityId = await approveNestedCheckout('req-surface', { number: pan, cvc, postal: '94110' });
+    const authorityId = await approveNestedCheckout('req-surface');
     await frameAt('authorize.net').evaluate(`document.getElementById('cc').closest('label').remove()`);
     expect(await executeAuthorizedPurchase(await makeContext('req-surface-commit'), authorityId)).toEqual({
       status: 'checkout_lapsed',
@@ -1182,8 +1040,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
   it('pays a processor-hosted checkout once the principal agrees to its policy, naming the processor on the approval', async () => {
     await enableConnectedLink();
-    const pan = '4111111111111111';
-    const cvc = '7317';
+    const { number: pan, cvc } = LINK_TEST_CARD;
     fixture.serve(
       'https://tickets.example/e2e/cart',
       '<!doctype html><body><h1>Your cart</h1><p>2 x Balcony seats</p></body>',
@@ -1235,13 +1092,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     // As the principal's consent approval records it: on the site and frame origin its stop names.
     await recordConsentGrant(getDb(), { ...stop, approvalId: 'appr-hosted-policy', principalUserId: PRINCIPAL });
 
-    writeControl({
-      spendRequest: {
-        id: 'sr_hosted',
-        status: 'pending_approval',
-        approvalUrl: 'https://app.link.com/approve/sr_hosted',
-      },
-    });
+    writeControl({ linkScenario: 'card-approved' });
     expect(await purchase('req-hosted-2', await payRef(), charge)).toMatchObject({
       status: 'awaiting_external_approval',
       site: 'tickets.example',
@@ -1256,13 +1107,6 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const statusCard = JSON.parse(sentCards[0].content) as { question: string };
     expect(statusCard.question).toContain('Checkout on: stripe.com (for tickets.example)');
 
-    writeControl({
-      spendRequest: {
-        id: 'sr_hosted',
-        status: 'approved',
-        card: { number: pan, exp_month: 9, exp_year: 2030, cvc, cardholder_name: 'Alex Morgan' },
-      },
-    });
     let authorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
       authorityId = id;
@@ -1276,8 +1120,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
 
   it('places nothing, and records no wording, when an agreement echoes the filled card number', async () => {
     await enableConnectedLink();
-    const pan = '4111111111111111';
-    const cvc = '7318';
+    const { number: pan, cvc } = LINK_TEST_CARD;
     const policy = 'I acknowledge the non-refundable cancellation policy';
     fixture.serve(
       'https://shop.example/e2e/echo-checkout',
@@ -1315,18 +1158,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(stop.wording).toBe(policy);
     await recordConsentGrant(getDb(), { ...stop, approvalId: 'appr-echo-policy', principalUserId: PRINCIPAL });
 
-    writeControl({
-      spendRequest: { id: 'sr_echo', status: 'pending_approval', approvalUrl: 'https://app.link.com/approve/sr_echo' },
-    });
+    writeControl({ linkScenario: 'card-approved' });
     expect(await purchase('req-echo-2', await payRef(), charge)).toMatchObject({
       status: 'awaiting_external_approval',
-    });
-    writeControl({
-      spendRequest: {
-        id: 'sr_echo',
-        status: 'approved',
-        card: { number: pan, exp_month: 9, exp_year: 2030, cvc, cardholder_name: 'Alex Morgan' },
-      },
     });
     let authorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
