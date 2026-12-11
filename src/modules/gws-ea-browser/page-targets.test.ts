@@ -1,6 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CDPSession, Frame, Page } from 'playwright-core';
-import { openTargetSessions, PROTOCOL_READ_TIMEOUT_MS, withinAllowance, withTargetSessions } from './page-targets.js';
+import {
+  installReaders,
+  openTargetSessions,
+  PROTOCOL_READ_TIMEOUT_MS,
+  withinAllowance,
+  withTargetSessions,
+} from './page-targets.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -120,4 +126,25 @@ it('detaches a session that opens after its bound', async () => {
   attach(late);
   await vi.advanceTimersByTimeAsync(0);
   expect(late.detach).toHaveBeenCalled();
+});
+
+it('sends no further reader request once the read stops', async () => {
+  const controller = new AbortController();
+  const sent: string[] = [];
+  const reading = (id: string, stop: boolean): CDPSession =>
+    ({
+      send: vi.fn(async (method: string) => {
+        sent.push(`${id} ${method}`);
+        if (stop) controller.abort();
+        return { frameTree: { frame: { id, url: `https://${id}.example/` } } };
+      }),
+    }) as unknown as CDPSession;
+  const installing = installReaders(
+    [reading('page', true), reading('frame', false)],
+    { world: 'reader', global: 'reader', source: '({})' },
+    { unreadTree: true, unreadFrame: () => true },
+    controller.signal,
+  );
+  await expect(installing).rejects.toThrow();
+  expect(sent).toEqual(['page Page.getFrameTree']);
 });

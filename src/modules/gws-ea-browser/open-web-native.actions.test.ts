@@ -1161,6 +1161,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     const frames = {
       plain: '',
       moved: 'transform:translate(30px,10px)',
+      settled: 'rotate:0deg;scale:100% 100%',
       turned: 'transform:rotate(180deg)',
       flipped: 'transform:scaleX(-1)',
       halved: 'transform:scale(0.5)',
@@ -1191,6 +1192,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(Object.fromEntries(placed)).toMatchObject({
       'https://plain.example': true,
       'https://moved.example': true,
+      'https://settled.example': true,
       'https://turned.example': false,
       'https://flipped.example': false,
       'https://halved.example': false,

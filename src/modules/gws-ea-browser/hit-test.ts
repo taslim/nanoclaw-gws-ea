@@ -108,12 +108,16 @@ const SCREEN_HELPERS = String.raw`
       (style.position === 'absolute' && style.zIndex !== 'auto')
     );
   };
+  // Chrome gives a rotate property's angle last, in degrees, and a scale property's factors as numbers.
+  const turns = (rotate) => Boolean(rotate) && rotate !== 'none' && parseFloat(rotate.split(' ').at(-1)) % 360 !== 0;
+  const resizes = (scale) =>
+    Boolean(scale) && scale !== 'none' && scale.split(' ').some((factor) => parseFloat(factor) !== 1);
   // Whether nothing but offsets places an element on the screen: no transform on it or around it turns, flips,
   // scales or skews it.
   const offsetOnly = (element) => {
     for (let current = element; current; current = parentOf(current)) {
       const style = getComputedStyle(current);
-      if ((style.rotate && style.rotate !== 'none') || (style.scale && style.scale !== 'none')) return false;
+      if (turns(style.rotate) || resizes(style.scale)) return false;
       if (style.transform && style.transform !== 'none') {
         const matrix = new DOMMatrixReadOnly(style.transform);
         if (!matrix.is2D || matrix.a !== 1 || matrix.b !== 0 || matrix.c !== 0 || matrix.d !== 1) return false;
@@ -298,7 +302,12 @@ interface Placed {
 }
 
 async function readThroughFrames(sessions: Iterable<CDPSession>, signal: AbortSignal): Promise<ScreenRead | undefined> {
-  const { main, frames } = await installReaders(sessions, READER, { unreadTree: true, unreadFrame: () => true });
+  const { main, frames } = await installReaders(
+    sessions,
+    READER,
+    { unreadTree: true, unreadFrame: () => true },
+    signal,
+  );
   const top = main && frames.get(main.id);
   if (!top) return undefined;
   const children = new Map<string, HostedFrame[]>();
@@ -593,10 +602,12 @@ async function diagnoseNow(
     page,
     () => true,
     async (sessions) => {
-      const { frames } = await installReaders(sessions.values(), COVER_READER, {
-        unreadTree: true,
-        unreadFrame: () => true,
-      });
+      const { frames } = await installReaders(
+        sessions.values(),
+        COVER_READER,
+        { unreadTree: true, unreadFrame: () => true },
+        signal,
+      );
       signal.throwIfAborted();
       // A stop from here on comes between steps, so the handoff's listeners are taken down before the sessions go.
       return await withHandedElement(

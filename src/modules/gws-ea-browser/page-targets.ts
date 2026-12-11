@@ -257,15 +257,18 @@ export interface ReadTolerance {
 /**
  * The reader, installed in a fresh isolated world of every frame the sessions host (the page's session first),
  * each frame read through the first session whose tree lists it; with the page's main frame as its tree lists it.
+ * Once `signal` aborts, no further request is sent.
  */
 export async function installReaders(
   sessions: Iterable<CDPSession>,
   reader: IsolatedReader,
   tolerance: ReadTolerance,
+  signal?: AbortSignal,
 ): Promise<{ main?: TreeFrame; frames: Map<string, HostedFrame> }> {
   const listed = new Map<string, Omit<HostedFrame, 'context'>>();
   let main: TreeFrame | undefined;
   for (const session of sessions) {
+    signal?.throwIfAborted();
     let frameTree: FrameTreeNode;
     try {
       ({ frameTree } = await bounded(session.send('Page.getFrameTree')));
@@ -284,6 +287,7 @@ export async function installReaders(
           session,
         });
   }
+  signal?.throwIfAborted();
   const frames = new Map<string, HostedFrame>();
   await Promise.all(
     [...listed.values()].map(async (hosted) => {
