@@ -61,11 +61,11 @@ import {
 import { PURCHASE_CARD_LIFE_MS, detachPurchaseCards } from './cards.js';
 import * as noticesModule from './notices.js';
 import { sweepBrowserStartup } from './start-sweep.js';
+import { log } from '../../log.js';
 import {
-  listBrowserPaymentProviders,
   notifyPaymentProviderDisconnected,
+  paymentProviderFailure,
   registerBrowserPaymentProvider,
-  unregisterBrowserPaymentProvider,
   type BrowserPaymentProvider,
   type PaymentAuthorizationCreateResult,
   type PaymentAuthorizationPollResult,
@@ -139,8 +139,15 @@ function makeFakeQueue(db = getDb()): BrowserQueue {
   } as unknown as BrowserQueue;
 }
 
-function clearProviders(): void {
-  for (const p of listBrowserPaymentProviders()) unregisterBrowserPaymentProvider(p.id);
+let disposeProvider: (() => void) | undefined;
+
+function useProvider(provider: BrowserPaymentProvider): void {
+  disposeProvider = registerBrowserPaymentProvider(provider);
+}
+
+function clearProvider(): void {
+  disposeProvider?.();
+  disposeProvider = undefined;
 }
 
 describe('payment-orchestrator', () => {
@@ -149,7 +156,7 @@ describe('payment-orchestrator', () => {
   let sentCards: Array<{ platformId: string; content: string }>;
 
   beforeEach(async () => {
-    clearProviders();
+    clearProvider();
     fs.rmSync(root, { recursive: true, force: true });
     fs.mkdirSync(`${root}/browser`, { recursive: true });
     process.env.GWS_EA_BROWSER_ROOT = `${root}/browser`;
@@ -207,7 +214,7 @@ describe('payment-orchestrator', () => {
   });
 
   afterEach(async () => {
-    clearProviders();
+    clearProvider();
     vi.restoreAllMocks();
     await closeDb();
   });
@@ -267,11 +274,9 @@ describe('payment-orchestrator', () => {
       ok: true,
       status: 'pending',
     }));
-    const issueCredential = vi.fn(async (): Promise<PaymentCredentialIssueResult> => ({
-      ok: false,
-      reason: 'unavailable',
-      message: 'unused in unit test',
-    }));
+    const issueCredential = vi.fn(async (): Promise<PaymentCredentialIssueResult> =>
+      paymentProviderFailure('issue', 'unavailable'),
+    );
     const cancelAuthorization = vi.fn(async (): Promise<PaymentCancelResult> => ({ ok: true, status: 'cancelled' }));
     const findOrphanAuthorization = vi.fn(async (): Promise<PaymentOrphanLookupResult> => ({ status: 'not_found' }));
     const provider: BrowserPaymentProvider = {
@@ -348,7 +353,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
 
     const answer = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
@@ -413,7 +418,7 @@ describe('payment-orchestrator', () => {
         expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
       })),
     });
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks, executeAuthorizedPurchase } = makeHooks();
 
     const answer = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
@@ -426,7 +431,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
@@ -481,7 +486,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const pollAuthorization = vi.fn();
-    registerBrowserPaymentProvider({
+    useProvider({
       id: 'corp-card',
       displayName: 'CorpCard',
       approvalMode: 'host_card',
@@ -507,7 +512,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks, enqueueCommit } = makeHooks();
 
     await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
@@ -555,9 +560,9 @@ describe('payment-orchestrator', () => {
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization } = makeExternalProvider();
     cancelAuthorization
-      .mockResolvedValueOnce({ ok: false, reason: 'error', message: 'network timeout' })
+      .mockResolvedValueOnce(paymentProviderFailure('revoke', 'timeout'))
       .mockResolvedValueOnce({ ok: true, status: 'cancelled' });
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
@@ -579,7 +584,7 @@ describe('payment-orchestrator', () => {
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization, findOrphanAuthorization } = makeExternalProvider();
     findOrphanAuthorization.mockResolvedValueOnce({ status: 'found', externalRequestId: 'sr_orphan_99' });
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
 
     const intentStore = new PaymentIntentStore(getDb());
     const claimed = await intentStore.claimCreating({
@@ -640,7 +645,7 @@ describe('payment-orchestrator', () => {
     configureBrowserCancellation(queue);
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     await startPaymentIntent(makeContext('req-disc'), sampleFacts(), {}, sampleSurface(), hooks);
@@ -723,7 +728,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     const withdrawnMessages: string[] = [];
@@ -765,15 +770,15 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, createAuthorization, findOrphanAuthorization, cancelAuthorization } = makeExternalProvider();
-    createAuthorization.mockResolvedValueOnce({ ok: false, reason: 'error', message: 'Link request timed out.' });
+    createAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'timeout'));
     findOrphanAuthorization
       .mockResolvedValueOnce({ status: 'inconclusive', reason: 'timeout' })
       .mockResolvedValueOnce({ status: 'found', externalRequestId: 'sr_delayed_orphan' });
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     const answer = await startPaymentIntent(makeContext('req-err-orphan'), sampleFacts(), {}, sampleSurface(), hooks);
-    expect(answer).toEqual({ status: 'payment_declined', provider: 'Link', reason: 'error', repeat_safe: false });
+    expect(answer).toEqual({ status: 'payment_declined', provider: 'Link', reason: 'timeout', repeat_safe: false });
 
     const rows = await getDb().all<{ id: string; state: string; external_request_id: string | null }>(
       'SELECT id,state,external_request_id FROM gws_ea_browser_payment_intents WHERE job_id = ?',
@@ -789,12 +794,76 @@ describe('payment-orchestrator', () => {
     expect((await new PaymentIntentStore(getDb()).get(rows[0].id))?.state).toBe('aborted');
   });
 
+  it('answers a create the provider refused for its sign-in as card_needed with the cause, logs it once, and looks up no orphan', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, createAuthorization, findOrphanAuthorization } = makeExternalProvider();
+    createAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'auth_refused', 'NOT_AUTHENTICATED'));
+    useProvider(provider);
+    const warn = vi.spyOn(log, 'warn');
+    const { hooks } = makeHooks();
+
+    const answer = await startPaymentIntent(makeContext('req-signed-out'), sampleFacts(), {}, sampleSurface(), hooks);
+
+    expect(answer).toEqual({ status: 'card_needed', site: 'shop.example', reason: 'auth_refused', repeat_safe: true });
+    expect(findOrphanAuthorization).not.toHaveBeenCalled();
+    const rows = await getDb().all<{ id: string; state: string; abort_reason: string | null }>(
+      'SELECT id,state,abort_reason FROM gws_ea_browser_payment_intents WHERE job_id = ?',
+      job.id,
+    );
+    expect(rows).toEqual([{ id: expect.any(String), state: 'aborted', abort_reason: 'auth_refused' }]);
+    expect(warn.mock.calls.filter(([message]) => message === 'Payment authorization create failed')).toEqual([
+      [
+        'Payment authorization create failed',
+        {
+          intentId: rows[0].id,
+          provider: 'link',
+          step: 'approve',
+          cause: 'auth_refused',
+          detail: 'NOT_AUTHENTICATED',
+          retryable: false,
+        },
+      ],
+    ]);
+  });
+
+  it('logs a failed poll once with its step and cause and keeps polling the intent', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+    await startPaymentIntent(makeContext('req-poll-fails'), sampleFacts(), {}, sampleSurface(), hooks);
+    const intentStore = new PaymentIntentStore(getDb());
+    const intent = await intentStore.activeForJob(job.id);
+    const warn = vi.spyOn(log, 'warn');
+
+    pollAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'provider_error', 'UNKNOWN'));
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+
+    expect(warn.mock.calls.filter(([message]) => message === 'External payment intent poll failed')).toEqual([
+      [
+        'External payment intent poll failed',
+        {
+          intentId: intent!.id,
+          provider: 'link',
+          step: 'approve',
+          cause: 'provider_error',
+          detail: 'UNKNOWN',
+          retryable: true,
+        },
+      ],
+    ]);
+    expect((await intentStore.get(intent!.id))?.state).toBe('awaiting_approval');
+    expect((await intentStore.listPollableExternalIntents()).map((row) => row.id)).toEqual([intent!.id]);
+  });
+
   it('unhandled throw after claimCreating aborts intent and releases site lease instead of wedging job', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, createAuthorization } = makeExternalProvider();
     createAuthorization.mockRejectedValueOnce(new Error('boom'));
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     await expect(
@@ -809,7 +878,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     await startPaymentIntent(makeContext('req-mid-commit'), sampleFacts(), {}, sampleSurface(), hooks);
@@ -845,7 +914,7 @@ describe('payment-orchestrator', () => {
   it('host_card intents use PURCHASE_CARD_LIFE_MS, detachPurchaseCards preserves issuing, and sweeper withdraws expired cards', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
-    registerBrowserPaymentProvider({
+    useProvider({
       id: 'corp-card',
       displayName: 'CorpCard',
       approvalMode: 'host_card',
@@ -941,7 +1010,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
 
     const intentStore = new PaymentIntentStore(getDb());
     const authorityStore = new PurchaseAuthorityStore(getDb());
@@ -1054,7 +1123,7 @@ describe('payment-orchestrator', () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
-    registerBrowserPaymentProvider(provider);
+    useProvider(provider);
     const { hooks } = makeHooks();
 
     const writtenNotices: string[] = [];
@@ -1064,7 +1133,7 @@ describe('payment-orchestrator', () => {
 
     // Poller not_found releases site lease and tells the browser which payment app declined.
     await startPaymentIntent(makeContext('req-nf'), sampleFacts(), {}, sampleSurface(), hooks);
-    pollAuthorization.mockResolvedValueOnce({ ok: false, reason: 'not_found', message: 'gone' });
+    pollAuthorization.mockResolvedValueOnce(paymentProviderFailure('approve', 'not_found', 'NOT_FOUND'));
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
     expect(writtenNotices.map((c) => JSON.parse(c) as Record<string, unknown>)).toContainEqual(
@@ -1078,7 +1147,7 @@ describe('payment-orchestrator', () => {
     await expect(pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit)).resolves.toBeUndefined();
 
     // Provider disconnect notifies browser container and releases lease even if cancel returns auth_refused.
-    cancelAuthorization.mockResolvedValueOnce({ ok: false, reason: 'auth_refused', message: 'signed out' });
+    cancelAuthorization.mockResolvedValueOnce(paymentProviderFailure('revoke', 'auth_refused', 'NOT_AUTHENTICATED'));
     await notifyPaymentProviderDisconnected('link');
     expect(writtenNotices.some((c) => c.includes('"reason":"provider_disconnected"'))).toBe(true);
     expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();

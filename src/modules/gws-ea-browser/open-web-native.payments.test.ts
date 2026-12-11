@@ -90,12 +90,7 @@ import {
   pollExternalPaymentIntentsOnce,
   registerPaymentOrchestratorHandlers,
 } from './payment-orchestrator.js';
-import {
-  listBrowserPaymentProviders,
-  registerBrowserPaymentProvider,
-  unregisterBrowserPaymentProvider,
-  type BrowserPaymentProvider,
-} from './payment-provider.js';
+import { registerBrowserPaymentProvider, type BrowserPaymentProvider } from './payment-provider.js';
 import { recordPurchaseOutcome } from './purchase-outcome.js';
 import { reconcilePurchaseAttempt } from './reconciliation.js';
 import {
@@ -112,8 +107,11 @@ const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const describeNative = chromePath ? describe : describe.skip;
 const PRINCIPAL = 'gchat:users/principal';
 
-function clearProviders(): void {
-  for (const p of listBrowserPaymentProviders()) unregisterBrowserPaymentProvider(p.id);
+let disposeProvider: (() => void) | undefined;
+
+function clearProvider(): void {
+  disposeProvider?.();
+  disposeProvider = undefined;
 }
 
 describeNative('open-web native browser payments E2E & security regressions', () => {
@@ -206,7 +204,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
   }
 
   beforeEach(async () => {
-    clearProviders();
+    clearProvider();
     fixture.reset();
     fs.rmSync(root, { recursive: true, force: true });
     fs.mkdirSync(`${root}/browser`, { recursive: true });
@@ -274,13 +272,13 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     page = await fixture.newPage();
     await ensureBrowserNavigationGuard(page);
 
-    registerBrowserPaymentProvider(createLinkPaymentProvider({ store: async () => connStore }));
+    disposeProvider = registerBrowserPaymentProvider(createLinkPaymentProvider({ store: async () => connStore }));
     registerPaymentOrchestratorHandlers(() => makeFakeQueue());
   });
 
   afterEach(async () => {
     consentPassHook.afterQuietPass = undefined;
-    clearProviders();
+    clearProvider();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     if (page && !page.isClosed()) await page.close().catch(() => undefined);
@@ -1208,7 +1206,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       issueCredential: issueCred,
       cancelAuthorization: vi.fn(async () => ({ ok: true as const, status: 'cancelled' as const })),
     };
-    registerBrowserPaymentProvider(hostCardProvider);
+    disposeProvider = registerBrowserPaymentProvider(hostCardProvider);
 
     fixture.serve(
       'https://shop.example/e2e/host-card',

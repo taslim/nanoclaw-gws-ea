@@ -1143,8 +1143,6 @@ export async function executeBrowserPurchase(
           switch (connector.status) {
             case 'bound':
               return await payWithConnector(context, payload, page, ref.element, connector.checkout);
-            case 'ambiguous':
-              return { status: 'card_needed', reason: 'multiple_payment_providers_connected', repeat_safe: true };
             case 'unlocatable':
               return { status: 'facts_incomplete', missing: ["the checkout's place-order button"], repeat_safe: true };
             case 'none':

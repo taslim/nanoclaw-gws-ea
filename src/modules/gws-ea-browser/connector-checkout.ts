@@ -98,18 +98,15 @@ export type ConnectorCheckoutRead =
   | { readonly status: 'bound'; readonly checkout: ConnectorCheckout }
   /** No connector, or no card form the host can fill: a saved card on the site is the site's own checkout. */
   | { readonly status: 'none' }
-  /** More than one connector is connected, so none pays. */
-  | { readonly status: 'ambiguous' }
   /** A card form a connector could pay, behind a press the host cannot find again. */
   | { readonly status: 'unlocatable' };
 
 /**
- * Reads whether a connector pays the checkout `element` commits: one connected connector and a card form the host
+ * Reads whether a connector pays the checkout `element` commits: a connected connector and a card form the host
  * can fill for it. Called only for a control the classifier calls a purchase.
  */
 export async function readConnectorCheckout(page: Page, element: ElementHandle): Promise<ConnectorCheckoutRead> {
   const resolved = await resolveActivePaymentProvider();
-  if (resolved.status === 'ambiguous') return { status: 'ambiguous' };
   if (resolved.status !== 'available') return { status: 'none' };
   const provider = resolved.provider;
   const frame = await element.ownerFrame();

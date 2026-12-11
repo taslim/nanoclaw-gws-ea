@@ -53,6 +53,73 @@ export interface PaymentNextAction {
 export type PaymentAuthorizationStatus =
   'pending' | 'requires_action' | 'approved' | 'declined' | 'expired' | 'cancelled';
 
+/** Which of the provider's jobs failed: getting the principal's approval, issuing the credential, or revoking it. */
+export type PaymentProviderStep = 'approve' | 'issue' | 'revoke';
+
+export const PAYMENT_PROVIDER_CAUSES = [
+  /** The provider cannot run here: not enabled, connected or installed, or its sign-in is missing. */
+  'unavailable',
+  'auth_refused',
+  'not_found',
+  /** Refused before the request reached the provider. */
+  'invalid_request',
+  'rejected',
+  'provider_error',
+  'timeout',
+  /** The provider answered, but not in the shape it documents. */
+  'unexpected_answer',
+  'not_approved',
+  'expired',
+  'card_not_issued',
+  'card_file_invalid',
+  'card_file_unwritable',
+] as const;
+export type PaymentProviderCause = (typeof PAYMENT_PROVIDER_CAUSES)[number];
+
+/** A provider's own error code, or the card-file field a refused card failed on. */
+export type PaymentProviderDetail =
+  | 'NOT_FOUND'
+  | 'NOT_AUTHENTICATED'
+  | 'POLLING_TIMEOUT'
+  | 'OUTPUT_FILE_EXISTS'
+  | 'OUTPUT_FILE_WRITE_ERROR'
+  | 'INVALID_INPUT'
+  | 'UNKNOWN'
+  | 'file'
+  | 'json'
+  | 'number'
+  | 'cvc'
+  | 'exp_month'
+  | 'exp_year'
+  | 'billing_address'
+  | 'merchant_account_id';
+
+/** A failure in closed terms only: a provider's own wording can echo its response body, a credential included. */
+export interface PaymentProviderFailure {
+  readonly ok: false;
+  readonly step: PaymentProviderStep;
+  readonly cause: PaymentProviderCause;
+  readonly detail?: PaymentProviderDetail;
+  /** The same call may succeed if made again later. */
+  readonly retryable: boolean;
+}
+
+const RETRYABLE_CAUSES: ReadonlySet<PaymentProviderCause> = new Set(['card_not_issued', 'timeout', 'provider_error']);
+
+export function paymentProviderFailure(
+  step: PaymentProviderStep,
+  cause: PaymentProviderCause,
+  detail?: PaymentProviderDetail,
+): PaymentProviderFailure {
+  return {
+    ok: false,
+    step,
+    cause,
+    ...(detail === undefined ? {} : { detail }),
+    retryable: RETRYABLE_CAUSES.has(cause),
+  };
+}
+
 export type PaymentAuthorizationCreateResult =
   | {
       readonly ok: true;
@@ -62,12 +129,8 @@ export type PaymentAuthorizationCreateResult =
       readonly nextAction?: PaymentNextAction;
       readonly expiresAt?: string;
     }
-  | {
-      readonly ok: false;
-      readonly reason: 'unavailable' | 'auth_refused' | 'rejected' | 'error';
-      readonly message: string;
-      readonly externalRequestId?: string;
-    };
+  /** Names the request when the provider created it before failing, so it can be revoked. */
+  | (PaymentProviderFailure & { readonly externalRequestId?: string });
 
 export type PaymentAuthorizationPollResult =
   | {
@@ -77,11 +140,7 @@ export type PaymentAuthorizationPollResult =
       readonly nextAction?: PaymentNextAction;
       readonly expiresAt?: string;
     }
-  | {
-      readonly ok: false;
-      readonly reason: 'unavailable' | 'auth_refused' | 'not_found' | 'error';
-      readonly message: string;
-    };
+  | PaymentProviderFailure;
 
 export interface IssuedCardBillingAddress {
   readonly name?: string;
@@ -99,35 +158,22 @@ export interface IssuedCardCredential {
   readonly cvc: string;
   readonly expMonth: number;
   readonly expYear: number;
-  readonly cardholderName?: string;
   readonly billingAddress?: IssuedCardBillingAddress;
-  readonly validUntil?: string;
 }
 
 export interface IssuedSteeringToken {
   readonly kind: 'steering_token';
   readonly protocol: PaymentSteeringProtocol;
   readonly token: string;
-  readonly validUntil?: string;
 }
 
 export type IssuedPaymentCredential = IssuedCardCredential | IssuedSteeringToken;
 
 export type PaymentCredentialIssueResult =
-  | { readonly ok: true; readonly credential: IssuedPaymentCredential }
-  | {
-      readonly ok: false;
-      readonly reason: 'unavailable' | 'auth_refused' | 'not_approved' | 'expired' | 'error';
-      readonly message: string;
-    };
+  { readonly ok: true; readonly credential: IssuedPaymentCredential } | PaymentProviderFailure;
 
 export type PaymentCancelResult =
-  | { readonly ok: true; readonly status: 'cancelled' | 'already_terminal' }
-  | {
-      readonly ok: false;
-      readonly reason: 'unavailable' | 'auth_refused' | 'error';
-      readonly message: string;
-    };
+  { readonly ok: true; readonly status: 'cancelled' | 'already_terminal' | 'not_found' } | PaymentProviderFailure;
 
 export type PaymentProviderAvailability =
   | { readonly available: true }
@@ -161,50 +207,35 @@ export interface BrowserPaymentProvider {
 }
 
 export type ActivePaymentProviderResolution =
-  | { readonly status: 'available'; readonly provider: BrowserPaymentProvider }
-  | { readonly status: 'none' }
-  | { readonly status: 'ambiguous'; readonly providerIds: readonly string[] };
+  { readonly status: 'available'; readonly provider: BrowserPaymentProvider } | { readonly status: 'none' };
 
 export type PaymentProviderDisconnectListener = (providerId: string) => Promise<void> | void;
 
-const providers = new Map<string, BrowserPaymentProvider>();
+/** The host registers one payment provider. */
+let registered: BrowserPaymentProvider | undefined;
 const disconnectListeners = new Set<PaymentProviderDisconnectListener>();
 
 export function registerBrowserPaymentProvider(provider: BrowserPaymentProvider): () => void {
-  providers.set(provider.id, provider);
+  registered = provider;
   return () => {
-    if (providers.get(provider.id) === provider) providers.delete(provider.id);
+    if (registered === provider) registered = undefined;
   };
 }
 
-export function unregisterBrowserPaymentProvider(providerId: string): void {
-  providers.delete(providerId);
-}
-
 export function getBrowserPaymentProvider(providerId: string): BrowserPaymentProvider | undefined {
-  return providers.get(providerId);
-}
-
-export function listBrowserPaymentProviders(): readonly BrowserPaymentProvider[] {
-  return [...providers.values()];
+  return registered?.id === providerId ? registered : undefined;
 }
 
 export async function resolveActivePaymentProvider(): Promise<ActivePaymentProviderResolution> {
-  const available: BrowserPaymentProvider[] = [];
-  let indeterminate = false;
-  for (const provider of providers.values()) {
-    try {
-      const status = await provider.isAvailable();
-      if (status.available) available.push(provider);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- unexpected availability error fails closed without selecting another provider
-    } catch {
-      indeterminate = true;
-    }
+  const provider = registered;
+  if (!provider) return { status: 'none' };
+  try {
+    const status = await provider.isAvailable();
+    return status.available ? { status: 'available', provider } : { status: 'none' };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- an unexpected availability error fails closed
+  } catch {
+    return { status: 'none' };
   }
-  if (indeterminate) return { status: 'none' };
-  if (available.length === 0) return { status: 'none' };
-  if (available.length === 1) return { status: 'available', provider: available[0] };
-  return { status: 'ambiguous', providerIds: available.map((provider) => provider.id).sort() };
 }
 
 export function onPaymentProviderDisconnected(listener: PaymentProviderDisconnectListener): () => void {

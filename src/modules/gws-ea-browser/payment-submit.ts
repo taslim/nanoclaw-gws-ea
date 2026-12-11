@@ -522,10 +522,7 @@ function formatExpiryValue(field: BoundPaymentField, credential: IssuedCardCrede
 
 /** The cardholder's name split for a form that asks for it in two: the last word is the family name. */
 function nameParts(credential: IssuedCardCredential): { first: string; last?: string } | undefined {
-  const words = (credential.cardholderName ?? credential.billingAddress?.name ?? '')
-    .trim()
-    .split(/\s+/u)
-    .filter(Boolean);
+  const words = (credential.billingAddress?.name ?? '').trim().split(/\s+/u).filter(Boolean);
   if (!words.length) return undefined;
   if (words.length === 1) return { first: words[0] };
   return { first: words.slice(0, -1).join(' '), last: words[words.length - 1] };
@@ -542,7 +539,7 @@ function valueForField(field: BoundPaymentField, credential: IssuedCardCredentia
     case 'exp_year':
       return formatExpiryValue(field, credential);
     case 'cardholder_name':
-      return credential.cardholderName ?? credential.billingAddress?.name;
+      return credential.billingAddress?.name;
     case 'cardholder_first_name':
       return nameParts(credential)?.first;
     case 'cardholder_last_name':

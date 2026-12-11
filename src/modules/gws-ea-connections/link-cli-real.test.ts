@@ -415,11 +415,7 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       const issued = await provider().issueCredential(id, 'card');
 
-      expect(issued).toEqual({
-        ok: false,
-        reason: 'error',
-        message: 'Card credential file was unavailable or invalid.',
-      });
+      expect(issued).toEqual({ ok: false, step: 'issue', cause: 'card_not_issued', retryable: true });
       expect(observed).toHaveLength(1);
       expect(observed[0]?.call).toMatchObject({ exitCode: 0, cardFile: null });
       expect(parsedStdout(0)).toEqual([expect.not.objectContaining({ card_output_file: expect.anything() })]);
@@ -434,7 +430,7 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       const issued = await provider().issueCredential(id, 'card');
 
-      expect(issued).toEqual({ ok: false, reason: 'error', message: 'Issued card credential was incomplete.' });
+      expect(issued).toEqual({ ok: false, step: 'issue', cause: 'card_file_invalid', detail: 'cvc', retryable: false });
       const written = JSON.parse(observed[0]?.call.cardFile ?? 'null') as { card: Record<string, unknown> };
       expect(written.card).not.toHaveProperty('cvc');
       expect(written.card.number).toBe(LINK_TEST_CARD.number);
@@ -510,8 +506,9 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       });
       expect(await link.issueCredential(id, 'steering_token')).toEqual({
         ok: false,
-        reason: 'not_approved',
-        message: 'Link Pay Token was not present on the spend request.',
+        step: 'issue',
+        cause: 'not_approved',
+        retryable: false,
       });
       expectTranscript('link-pay-token-pending-approval');
     });
@@ -541,14 +538,20 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       expect(await provider().createAuthorization(cardRequest(id))).toEqual({
         ok: false,
-        reason: 'error',
+        step: 'approve',
+        cause: 'provider_error',
+        detail: 'UNKNOWN',
+        retryable: true,
         externalRequestId: id,
+      });
+      expect(parsedStdout(1)).toEqual({
+        code: 'UNKNOWN',
         message: 'Failed to request approval (503): Upstream approval service unavailable',
       });
       expectTranscript('request-approval-fails');
     });
 
-    it('sends a recurring request whose merchant name looks like a flag, and answers its failed create with the cause', async () => {
+    it('sends a recurring request whose merchant name looks like a flag, and answers its failed create as a provider error', async () => {
       stub.play({ create: [failure(500, 'Upstream approval service unavailable')] });
 
       const created = await provider().createAuthorization({
@@ -559,8 +562,10 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       expect(created).toEqual({
         ok: false,
-        reason: 'error',
-        message: 'Failed to create spend request (500): Upstream approval service unavailable',
+        step: 'approve',
+        cause: 'provider_error',
+        detail: 'UNKNOWN',
+        retryable: true,
       });
       const create = stub.requests.find((request) => request.route === 'create');
       expect(JSON.parse(create?.body ?? 'null')).toMatchObject({
@@ -633,11 +638,11 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       const link = provider();
 
       expect(await link.pollAuthorization(id)).toMatchObject({ ok: true, status: 'expired' });
-      expect(await link.issueCredential(id, 'steering_token')).toMatchObject({ ok: false, reason: 'expired' });
+      expect(await link.issueCredential(id, 'steering_token')).toMatchObject({ ok: false, cause: 'expired' });
       expectTranscript('expired');
     });
 
-    it('answers a request Link does not know with NOT_FOUND on retrieval', async () => {
+    it('answers a request Link does not know as not found, with NOT_FOUND on retrieval and a 404 on cancel', async () => {
       const id = 'lsrq_unknown';
       stub.play({
         retrieve: [failure(404, 'No such spend request')],
@@ -647,24 +652,52 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       expect(await link.pollAuthorization(id)).toEqual({
         ok: false,
-        reason: 'not_found',
-        message: 'Spend request not found.',
+        step: 'approve',
+        cause: 'not_found',
+        detail: 'NOT_FOUND',
+        retryable: false,
       });
-      expect(await link.cancelAuthorization(id)).toEqual({
-        ok: false,
-        reason: 'error',
-        message: 'Link cancel failed.',
-      });
+      expect(await link.cancelAuthorization(id)).toEqual({ ok: true, status: 'not_found' });
       expect(parsedStdout(0)).toMatchObject({ code: 'NOT_FOUND' });
+      expect(parsedStdout(1)).toEqual({
+        code: 'UNKNOWN',
+        message: 'Failed to cancel spend request (404): No such spend request',
+      });
       expectTranscript('not-found');
     });
 
-    it('settles a cancel Link refuses because the request is already canceled', async () => {
+    it('settles a cancel Link refuses once a re-read finds the request already canceled', async () => {
       const id = 'lsrq_already_canceled';
-      stub.play({ cancel: [failure(400, 'This spend request is already canceled.')] });
+      stub.play({
+        cancel: [failure(400, 'This spend request is already canceled.')],
+        retrieve: [ok(cardSpendRequest(id, 'canceled'))],
+      });
 
       expect(await provider().cancelAuthorization(id)).toEqual({ ok: true, status: 'already_terminal' });
+      expect(stub.requests.map((request) => request.route)).toEqual(['cancel', 'retrieve']);
+      expect(parsedStdout(0)).toEqual({
+        code: 'UNKNOWN',
+        message: 'Failed to cancel spend request (400): This spend request is already canceled.',
+      });
       expectTranscript('cancel-already-canceled');
+    });
+
+    it('keeps a cancel Link refuses as refused while a re-read finds the request still live', async () => {
+      const id = 'lsrq_cancel_refused_live';
+      stub.play({
+        cancel: [failure(400, 'This spend request cannot be canceled right now.')],
+        retrieve: [ok(cardSpendRequest(id, 'approved'))],
+      });
+
+      expect(await provider().cancelAuthorization(id)).toEqual({
+        ok: false,
+        step: 'revoke',
+        cause: 'rejected',
+        detail: 'UNKNOWN',
+        retryable: false,
+      });
+      expect(stub.requests.map((request) => request.route)).toEqual(['cancel', 'retrieve']);
+      expectTranscript('cancel-refused-while-live');
     });
 
     it('answers every call as refused sign-in once Link refuses the token refresh', async () => {
@@ -686,10 +719,11 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       const orphan = await link.findOrphanAuthorization?.(`intent-${id}`);
       const cancelled = await link.cancelAuthorization(id, { reason: 'disconnect' });
 
-      expect(created).toEqual({ ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' });
-      expect(polled).toEqual({ ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' });
+      const refused = { ok: false, cause: 'auth_refused', detail: 'UNKNOWN', retryable: false };
+      expect(created).toEqual({ ...refused, step: 'approve' });
+      expect(polled).toEqual({ ...refused, step: 'approve' });
       expect(orphan).toEqual({ status: 'inconclusive', reason: 'cli_error' });
-      expect(cancelled).toEqual({ ok: false, reason: 'auth_refused', message: 'Link sign-in needs reconnecting.' });
+      expect(cancelled).toEqual({ ...refused, step: 'revoke' });
       expect(stub.requests.filter((request) => request.route === 'refresh')).toHaveLength(4);
       expectTranscript('refresh-refused');
     });
@@ -705,13 +739,13 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       const polled = await link.pollAuthorization(id);
 
       expect(orphan).toEqual({ status: 'inconclusive', reason: 'cli_error' });
-      expect([onDisconnect, onCancel, polled]).toEqual(
-        Array.from({ length: 3 }, () => ({
-          ok: false,
-          reason: 'auth_refused',
-          message: 'Link sign-in needs reconnecting.',
-        })),
-      );
+      const refused = { ok: false, cause: 'auth_refused', retryable: false };
+      expect([onDisconnect, onCancel]).toEqual([
+        { ...refused, step: 'revoke', detail: 'NOT_AUTHENTICATED' },
+        { ...refused, step: 'revoke', detail: 'NOT_AUTHENTICATED' },
+      ]);
+      // retrieve reports the missing sign-in without its code, in the same words.
+      expect(polled).toEqual({ ...refused, step: 'approve', detail: 'UNKNOWN' });
       expect(stub.requests).toEqual([]);
       expectTranscript('not-authenticated');
     });
@@ -753,13 +787,15 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       expectTranscript('list-fails');
     });
 
-    it("answers a failed token retrieval with Link's message, which can echo the token", async () => {
+    it("answers a failed token retrieval with a closed cause, since Link's message can echo the token", async () => {
       const id = 'lsrq_retrieve_fails';
       stub.play({ retrieve_link_pay_token: [{ status: 500, body: { link_pay_token: LINK_TEST_PAY_TOKEN } }] });
 
-      expect(await provider().issueCredential(id, 'steering_token')).toEqual({
-        ok: false,
-        reason: 'error',
+      const issued = await provider().issueCredential(id, 'steering_token');
+
+      expect(issued).toEqual({ ok: false, step: 'issue', cause: 'provider_error', detail: 'UNKNOWN', retryable: true });
+      expect(parsedStdout(0)).toEqual({
+        code: 'UNKNOWN',
         message: `Failed to retrieve spend request (500): {"link_pay_token":"${LINK_TEST_PAY_TOKEN}"}`,
       });
       expectTranscript('retrieve-fails-echoing-token');

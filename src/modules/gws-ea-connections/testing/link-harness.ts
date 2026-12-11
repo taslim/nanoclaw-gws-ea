@@ -66,6 +66,7 @@ export type LinkTranscriptName =
   | 'expired'
   | 'not-found'
   | 'cancel-already-canceled'
+  | 'cancel-refused-while-live'
   | 'refresh-refused'
   | 'not-authenticated'
   | 'list-with-intent'

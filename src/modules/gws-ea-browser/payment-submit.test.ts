@@ -20,8 +20,7 @@ const TEST_CARD: IssuedCardCredential = {
   cvc: '742',
   expMonth: 3,
   expYear: 2029,
-  cardholderName: 'Morgan Ellery',
-  billingAddress: { postalCode: '98101' },
+  billingAddress: { name: 'Morgan Ellery', postalCode: '98101' },
 };
 
 let fixture: OpenWebFixture;

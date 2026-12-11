@@ -21,6 +21,15 @@ import {
 } from './testing/link-harness.js';
 import { testConnectionsStore } from './testing/store.js';
 
+/** Every log method, so a test can read everything the provider logged. */
+function spyOnLogs(): { readonly text: () => string; readonly count: () => number } {
+  const spies = (['debug', 'info', 'warn', 'error'] as const).map((level) => vi.spyOn(log, level));
+  return {
+    text: () => JSON.stringify(spies.map((spy) => spy.mock.calls)),
+    count: () => spies.reduce((total, spy) => total + spy.mock.calls.length, 0),
+  };
+}
+
 const cardRequest = (overrides: Partial<PaymentAuthorizationRequest> = {}): PaymentAuthorizationRequest => ({
   intentId: 'intent-mug',
   idempotencyKey: 'idem-mug',
@@ -176,20 +185,28 @@ describe('link-payment-provider', () => {
   it('handles request-approval failure with externalRequestId, immediate create statuses, and missing merchantAccountId', async () => {
     const provider = await signedInProvider();
 
-    // Steering token without merchantAccountId is rejected before spawning CLI.
+    // Steering token without merchantAccountId is refused before spawning CLI.
     const missingAccount = await provider.createAuthorization(
       cardRequest({ instrumentKind: 'steering_token', steeringProtocol: 'link_pay_token' }),
     );
-    expect(missingAccount).toMatchObject({ ok: false, reason: 'rejected' });
+    expect(missingAccount).toEqual({
+      ok: false,
+      step: 'approve',
+      cause: 'invalid_request',
+      detail: 'merchant_account_id',
+      retryable: false,
+    });
     expect(readRecords()).toHaveLength(0);
 
     // request-approval failure preserves createdId in externalRequestId for durable revocation.
     writeControl({ linkScenario: 'request-approval-fails' });
     expect(await provider.createAuthorization(cardRequest())).toEqual({
       ok: false,
-      reason: 'error',
+      step: 'approve',
+      cause: 'provider_error',
+      detail: 'UNKNOWN',
+      retryable: true,
       externalRequestId: 'lsrq_approval_fails',
-      message: 'Failed to request approval (503): Upstream approval service unavailable',
     });
 
     // Immediate non-created status skips request-approval completely.
@@ -202,38 +219,33 @@ describe('link-payment-provider', () => {
     });
     expect(readRecords().slice(countBeforeImmediate)).toHaveLength(1);
 
-    // Ambiguous create CLI error preserves reason: 'error' so orphan recovery still checks Link.
+    // A failed create may still have reached Link, so its cause is one orphan recovery checks Link for.
     writeControl({ linkScenario: 'create-fails' });
     expect(await provider.createAuthorization(cardRequest())).toEqual({
       ok: false,
-      reason: 'error',
-      message: 'Failed to create spend request (500): Upstream approval service unavailable',
+      step: 'approve',
+      cause: 'provider_error',
+      detail: 'UNKNOWN',
+      retryable: true,
     });
   });
 
-  it('logs Link failure text except on credential retrievals, and never a Link Pay Token', async () => {
+  it("keeps Link's own failure text, which can echo a Link Pay Token, out of every result and log", async () => {
     const provider = await signedInProvider();
-    const warn = vi.spyOn(log, 'warn');
-    try {
-      writeControl({ linkScenario: 'create-fails' });
-      await provider.createAuthorization(cardRequest());
-      expect(warn).toHaveBeenCalledWith('Link command failed', {
-        command: 'spend-request create',
-        exitCode: 1,
-        message: 'Failed to create spend request (500): Upstream approval service unavailable',
-      });
+    const logs = spyOnLogs();
 
-      writeControl({ linkScenario: 'retrieve-fails-echoing-token' });
-      expect(await provider.issueCredential('lsrq_retrieve_fails', 'steering_token')).toMatchObject({
-        ok: false,
-        reason: 'error',
-      });
-      expect(warn).toHaveBeenCalledWith('Link command failed', { command: 'spend-request retrieve', exitCode: 1 });
+    writeControl({ linkScenario: 'create-fails' });
+    const created = await provider.createAuthorization(cardRequest());
+    writeControl({ linkScenario: 'retrieve-fails-echoing-token' });
+    const issued = await provider.issueCredential('lsrq_retrieve_fails', 'steering_token');
 
-      expect(JSON.stringify(warn.mock.calls)).not.toContain(LINK_TEST_PAY_TOKEN);
-    } finally {
-      warn.mockRestore();
-    }
+    expect(created).toMatchObject({ ok: false, cause: 'provider_error' });
+    expect(issued).toEqual({ ok: false, step: 'issue', cause: 'provider_error', detail: 'UNKNOWN', retryable: true });
+    const answers = JSON.stringify([created, issued]);
+    expect(answers).not.toContain('Upstream approval service unavailable');
+    expect(answers).not.toContain(LINK_TEST_PAY_TOKEN);
+    // The caller logs a failure the provider returns.
+    expect(logs.count()).toBe(0);
   });
 
   it('maps the spend-request statuses link-cli reports', async () => {
@@ -331,12 +343,18 @@ describe('link-payment-provider', () => {
     try {
       writeControl({ linkScenario: 'not-authenticated' });
       const refused = await provider.cancelAuthorization('lsrq_not_authenticated', { reason: 'disconnect' });
-      expect(refused).toMatchObject({ ok: false, reason: 'auth_refused' });
+      expect(refused).toEqual({
+        ok: false,
+        step: 'revoke',
+        cause: 'auth_refused',
+        detail: 'NOT_AUTHENTICATED',
+        retryable: false,
+      });
       expect(disconnectedSpy).not.toHaveBeenCalled();
 
       // Normal auth refusal DOES notify payment provider disconnect.
       const refusedNormal = await provider.cancelAuthorization('lsrq_not_authenticated', { reason: 'normal' });
-      expect(refusedNormal).toMatchObject({ ok: false, reason: 'auth_refused' });
+      expect(refusedNormal).toMatchObject({ ok: false, cause: 'auth_refused' });
       expect(disconnectedSpy).toHaveBeenCalledWith('link');
     } finally {
       unsub();
@@ -394,49 +412,81 @@ describe('link-payment-provider', () => {
     expect(normalizePaymentIsoTimestamp(1733774400000)).toBeUndefined();
   });
 
-  it('handles poll not_found, unusable card outputs, absent tokens, and cancel already_terminal', async () => {
+  it('answers a request Link does not know as not_found, polled or cancelled', async () => {
     const provider = await signedInProvider();
-
     writeControl({ linkScenario: 'not-found' });
+
     expect(await provider.pollAuthorization('lsrq_unknown')).toEqual({
       ok: false,
-      reason: 'not_found',
-      message: 'Spend request not found.',
+      step: 'approve',
+      cause: 'not_found',
+      detail: 'NOT_FOUND',
+      retryable: false,
     });
+    expect(await provider.cancelAuthorization('lsrq_unknown')).toEqual({ ok: true, status: 'not_found' });
+    expect(readRecords().map((record) => record.args.slice(0, 2).join(' '))).toEqual([
+      'spend-request retrieve',
+      'spend-request cancel',
+    ]);
+  });
 
-    // An approved request whose card Link has not issued leaves no card file; the temp directory still goes.
-    writeControl({ linkScenario: 'card-approved-without-card' });
-    expect(await provider.issueCredential('lsrq_card_not_issued', 'card')).toEqual({
-      ok: false,
-      reason: 'error',
-      message: 'Card credential file was unavailable or invalid.',
-    });
-    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
-
-    writeControl({ linkScenario: 'card-approved-missing-cvc' });
-    expect(await provider.issueCredential('lsrq_card_missing_cvc', 'card')).toEqual({
-      ok: false,
-      reason: 'error',
-      message: 'Issued card credential was incomplete.',
-    });
-    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
-
-    writeControl({ linkScenario: 'link-pay-token-pending-approval' });
-    expect(await provider.issueCredential('lsrq_pay_token_pending', 'steering_token')).toMatchObject({
-      ok: false,
-      reason: 'not_approved',
-    });
-
-    writeControl({ linkScenario: 'expired' });
-    expect(await provider.issueCredential('lsrq_expired', 'steering_token')).toMatchObject({
-      ok: false,
-      reason: 'expired',
-    });
-
+  it('settles a cancel Link refuses once a re-read finds the request already canceled', async () => {
+    const provider = await signedInProvider();
     writeControl({ linkScenario: 'cancel-already-canceled' });
+
     expect(await provider.cancelAuthorization('lsrq_already_canceled')).toEqual({
       ok: true,
       status: 'already_terminal',
+    });
+    expect(readRecords().map((record) => record.args.slice(0, 3))).toEqual([
+      ['spend-request', 'cancel', 'lsrq_already_canceled'],
+      ['spend-request', 'retrieve', 'lsrq_already_canceled'],
+    ]);
+  });
+
+  it('answers an approved card Link has not issued yet as retryable, leaving no card file', async () => {
+    const provider = await signedInProvider();
+    writeControl({ linkScenario: 'card-approved-without-card' });
+
+    expect(await provider.issueCredential('lsrq_card_not_issued', 'card')).toEqual({
+      ok: false,
+      step: 'issue',
+      cause: 'card_not_issued',
+      retryable: true,
+    });
+    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
+  });
+
+  it('refuses a card file without a security code, naming the field and logging no card data', async () => {
+    const provider = await signedInProvider();
+    const logs = spyOnLogs();
+    writeControl({ linkScenario: 'card-approved-missing-cvc' });
+
+    const issued = await provider.issueCredential('lsrq_card_missing_cvc', 'card');
+
+    expect(issued).toEqual({ ok: false, step: 'issue', cause: 'card_file_invalid', detail: 'cvc', retryable: false });
+    expect(JSON.stringify(issued)).not.toContain(LINK_TEST_CARD.number);
+    expect(logs.text()).not.toContain(LINK_TEST_CARD.number);
+    expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
+  });
+
+  it('answers a token asked for before approval or after expiry without one', async () => {
+    const provider = await signedInProvider();
+
+    writeControl({ linkScenario: 'link-pay-token-pending-approval' });
+    expect(await provider.issueCredential('lsrq_pay_token_pending', 'steering_token')).toEqual({
+      ok: false,
+      step: 'issue',
+      cause: 'not_approved',
+      retryable: false,
+    });
+
+    writeControl({ linkScenario: 'expired' });
+    expect(await provider.issueCredential('lsrq_expired', 'steering_token')).toEqual({
+      ok: false,
+      step: 'issue',
+      cause: 'expired',
+      retryable: false,
     });
   });
 });
