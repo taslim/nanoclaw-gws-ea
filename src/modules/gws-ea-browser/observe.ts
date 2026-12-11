@@ -5,7 +5,15 @@ import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { httpsOrigin } from './authentication-signatures.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
-import { boxKey, parseBox, readScreen, type CoverMark, type ScreenBox, type ScreenRead } from './hit-test.js';
+import {
+  boxKey,
+  parseBox,
+  readScreen,
+  type CoverMark,
+  type ScreenBox,
+  type ScreenFrame,
+  type ScreenRead,
+} from './hit-test.js';
 import {
   browserDocumentIdentity,
   browserPageReplayUrl,
@@ -15,6 +23,7 @@ import {
   redactPageText,
   redactPageData,
   registerPageAccount,
+  type BrowserDocumentIdentity,
   type BrowserReplayUrl,
 } from './page-privacy.js';
 import type { CookieBannerReport } from './cookie-banners.js';
@@ -573,6 +582,19 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
   };
   return visit(tree);
 }
+/** Cut parts name their frames' origins, which the agent reads as it reads the page's own text. */
+function redactFrameOrigins(page: Page, screen: ScreenRead): ScreenRead {
+  const redact = pageTextRedactor(page);
+  return {
+    ...screen,
+    frames: new Map(
+      [...screen.frames].map(([id, frame]): [string, ScreenFrame] => [
+        id,
+        frame.origin ? { ...frame, origin: redact(frame.origin) } : frame,
+      ]),
+    ),
+  };
+}
 /** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
 function withoutBoxes(item: unknown): unknown {
   if (Array.isArray(item)) return item.map(withoutBoxes);
@@ -981,13 +1003,13 @@ async function readPage(
     const staleCause = await refStalenessCause(page, [options.within], options.continuity ?? 'strict');
     if (staleCause) throw new BrowserRefError('stale_ref', staleCause);
   }
-  const { structure, boxed } = await takeSnapshot(page, {
+  const { structure, boxed, document } = await takeSnapshot(page, {
     remaining: options.remaining,
     signal: options.signal,
   });
   // Before site metadata, which an observation reports once per set of origins.
   if (options.within) await assertWithinCurrent(page, state, structure.tree, options.within);
-  const screen = options.signal?.aborted ? undefined : readScreen(page, screenAllowance(options));
+  const screen = readScreen(page, screenAllowance(options), options.signal);
   let { url } = structure;
   let tree = boxed;
   let site: BrowserObservationBase['site'];
@@ -1056,7 +1078,10 @@ async function readPage(
   }
   const roots = ariaNodes(tree);
   state.text = presentNodes(pageOrder(roots), roots);
-  const ranked = rankTree(roots, await screen, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
+  const read = await screen;
+  // A screen read across a navigation saw another document than the tree's: it can neither rank nor place it.
+  const shown = read && browserDocumentIdentity(page) === document ? redactFrameOrigins(page, read) : undefined;
+  const ranked = rankTree(roots, shown, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
   state.located = ranked.located;
   let snapshot: string;
   let delta: PageRead['delta'];
@@ -1210,11 +1235,14 @@ export async function snapshotBrowserStructure(
   return (await takeSnapshot(page, options)).structure;
 }
 
-/** The stored structure, and the same redacted tree with each node's box for ranking a look. */
+/**
+ * The stored structure, the same redacted tree with each node's box for ranking a look, and the documents it was
+ * read from.
+ */
 async function takeSnapshot(
   page: Page,
   options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
-): Promise<{ structure: BrowserStructure; boxed: unknown }> {
+): Promise<{ structure: BrowserStructure; boxed: unknown; document: BrowserDocumentIdentity }> {
   const state = stateFor(page);
   const counts = navigationsFor(page);
   for (let attempt = 0; attempt < SNAPSHOT_MAX_ATTEMPTS; attempt++) {
@@ -1263,7 +1291,7 @@ async function takeSnapshot(
     };
     state.scope = scope;
     state.structure = structure;
-    return { structure: structuredClone(structure), boxed };
+    return { structure: structuredClone(structure), boxed, document };
   }
   throw new BrowserRefError('stale_ref', 'observation_raced');
 }

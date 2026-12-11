@@ -322,6 +322,12 @@ async function nativeAction(
 const ENTER_KEY = /^(?:Shift\+)?Enter$/u;
 const SPACE_KEY = /^(?:Shift\+)?Space$/u;
 
+/** The control an action clicks: nothing around it is ever named as what covers it. */
+function pressedRef(action: BrowserAction): string | undefined {
+  if (action.kind === 'form_input') return action.submit?.ref;
+  return 'ref' in action ? action.ref : undefined;
+}
+
 /** Whether an action may run an ordinary press, whose result the confirmation check reads. */
 function mayPress(action: BrowserAction): boolean {
   if (action.kind === 'click') return true;
@@ -879,7 +885,7 @@ async function executeBatch(
         if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
         if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
         if (error instanceof BrowserBatchStop && error.cover)
-          covered = { index, cover: error.cover, aimed: 'ref' in action ? action.ref : undefined };
+          covered = { index, cover: error.cover, aimed: pressedRef(action) };
         results[index] = {
           index,
           status: 'stopped',

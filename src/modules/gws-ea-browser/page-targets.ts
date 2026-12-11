@@ -46,6 +46,32 @@ export function bounded<T>(work: Promise<T>, ms = PROTOCOL_READ_TIMEOUT_MS): Pro
   return withinTime(work, ms);
 }
 
+/**
+ * `work`'s answer, or undefined as soon as `ms` pass or `signal` aborts. `work`'s own signal aborts then too, and
+ * on leaving, so whatever it still has in flight stops instead of acting for a caller that has moved on.
+ */
+export async function withinAllowance<T>(
+  ms: number,
+  signal: AbortSignal | undefined,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  const scope = new AbortController();
+  const stopped = new Promise<undefined>((resolve) => {
+    scope.signal.addEventListener('abort', () => resolve(undefined), { once: true });
+  });
+  const stop = (): void => scope.abort();
+  const timer = setTimeout(stop, ms);
+  signal?.addEventListener('abort', stop, { once: true });
+  if (signal?.aborted) stop();
+  try {
+    return await Promise.race([work(scope.signal), stopped]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+    scope.abort();
+  }
+}
+
 /** Each frame id to the id of the target hosting it now; undefined when the page's targets cannot all be read. */
 export async function pageTargetFrameHosts(page: Page): Promise<ReadonlyMap<string, string> | undefined> {
   for (const read of settingsFor(page).frameHosts) {
@@ -123,10 +149,15 @@ export async function openTargetSessions(
   leaveOut: (frame: Frame) => boolean,
 ): Promise<Map<Frame, CDPSession> | undefined> {
   const frames = page.frames().filter((frame) => frame !== page.mainFrame());
-  const opened = await Promise.allSettled([
-    bounded(page.context().newCDPSession(page)),
-    ...frames.map((frame) => bounded(page.context().newCDPSession(frame))),
-  ]);
+  const open = (target: Page | Frame): Promise<CDPSession> => {
+    const opening = page.context().newCDPSession(target);
+    return bounded(opening).catch((error: unknown) => {
+      // One that opens after its bound would stay attached, with nothing left to detach it.
+      void opening.then((session) => session.detach()).catch(() => undefined);
+      throw error;
+    });
+  };
+  const opened = await Promise.allSettled([open(page), ...frames.map(open)]);
   const sessions = new Map<Frame, CDPSession>();
   let failed = false;
   opened.forEach((attempt, index) => {
@@ -143,17 +174,28 @@ async function detachSessions(sessions: ReadonlyMap<Frame, CDPSession>): Promise
   await Promise.all([...sessions.values()].map((session) => session.detach().catch(() => undefined)));
 }
 
-/** `run` over `openTargetSessions`' sessions, detached again after it; undefined when they cannot be opened. */
+/**
+ * `run` over `openTargetSessions`' sessions, detached again after it, or as soon as `signal` aborts so that every
+ * protocol step still in flight ends with them; undefined when they cannot be opened.
+ */
 export async function withTargetSessions<T>(
   page: Page,
   leaveOut: (frame: Frame) => boolean,
   run: (sessions: ReadonlyMap<Frame, CDPSession>) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T | undefined> {
+  signal?.throwIfAborted();
   const sessions = await openTargetSessions(page, leaveOut);
   if (!sessions) return undefined;
+  const release = (): void => {
+    void detachSessions(sessions);
+  };
+  signal?.addEventListener('abort', release, { once: true });
   try {
+    signal?.throwIfAborted();
     return await run(sessions);
   } finally {
+    signal?.removeEventListener('abort', release);
     await detachSessions(sessions);
   }
 }

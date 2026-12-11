@@ -6,7 +6,7 @@ import {
   bounded,
   installReaders,
   withHandedElement,
-  withinTime,
+  withinAllowance,
   withTargetSessions,
   type HostedFrame,
   type IsolatedReader,
@@ -32,7 +32,10 @@ export interface ScreenFrame {
   readonly origin?: string;
   /** Its iframe's box in the parent frame. */
   readonly ownerBox?: ScreenBox;
-  /** Where its content starts in the parent frame, which places its own boxes on the parent's. */
+  /**
+   * Where its content starts in the parent frame, which places its own boxes on the parent's; absent when a
+   * transform scales or turns its iframe.
+   */
   readonly contentOrigin?: { readonly x: number; readonly y: number };
 }
 
@@ -59,8 +62,10 @@ const SAMPLES: ReadonlyArray<readonly [number, number]> = [
   ),
 ];
 const GRID_QUARTER = 4;
-/** A part holding more elements than this is most of the page, not something on top of it. */
+/** A part holding more boxes than this is most of the page, not something on top of it. */
 const MAX_LAYER_BOXES = 4_000;
+/** The most elements read for one part's boxes, so hidden or stacked ones cannot hold the page up. */
+const MAX_LAYER_ELEMENTS = 20_000;
 
 /**
  * What both isolated-world readers share, so page script cannot answer for either. A point lands on the element
@@ -103,9 +108,11 @@ const SCREEN_HELPERS = String.raw`
       (style.position === 'absolute' && style.zIndex !== 'auto')
     );
   };
-  // Where an iframe's document starts in this frame's viewport.
+  // Where an iframe's document starts in this frame's viewport; null when a transform scales or turns the iframe,
+  // as an offset alone cannot then carry a point between the two documents.
   const contentOf = (owner) => {
     const rect = owner.getBoundingClientRect();
+    if (Math.abs(rect.width - owner.offsetWidth) > 1 || Math.abs(rect.height - owner.offsetHeight) > 1) return null;
     const style = getComputedStyle(owner);
     return {
       x: rect.left + owner.clientLeft + (parseFloat(style.paddingLeft) || 0),
@@ -121,28 +128,31 @@ const READER_SOURCE = String.raw`(() => {
     for (let current = element; current; current = parentOf(current)) if (stacks(current)) return current;
     return null;
   };
-  const boxesOf = (layer, limit) => {
+  const boxesOf = (layer, limits) => {
     const boxes = new Set();
     const pending = [layer];
+    let seen = 1;
     while (pending.length) {
       const element = pending.pop();
       const box = rounded(element.getBoundingClientRect());
       if (box.width > 0 && box.height > 0) boxes.add(box.x + ',' + box.y + ',' + box.width + ',' + box.height);
-      if (boxes.size > limit) return null;
-      pending.push(...element.children);
-      if (element.shadowRoot) pending.push(...element.shadowRoot.children);
+      if (boxes.size > limits.boxes) return null;
+      const children = element.shadowRoot ? [...element.children, ...element.shadowRoot.children] : element.children;
+      seen += children.length;
+      if (seen > limits.elements) return null;
+      for (const child of children) pending.push(child);
     }
     return [...boxes];
   };
   return {
-    read(points, fractional, limit, owners) {
+    read(points, fractional, limits, owners) {
       const viewport = { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight };
       const layers = [];
       const indexes = new Map();
       const layerIndex = (layer) => {
         if (!indexes.has(layer)) {
           indexes.set(layer, layers.length);
-          layers.push(boxesOf(layer, limit));
+          layers.push(boxesOf(layer, limits));
         }
         return indexes.get(layer);
       };
@@ -166,7 +176,7 @@ interface FrameRead {
   readonly viewport: { readonly width: number; readonly height: number };
   readonly owners: ReadonlyArray<{
     readonly box: ScreenBox;
-    readonly content: { readonly x: number; readonly y: number };
+    readonly content?: { readonly x: number; readonly y: number };
   }>;
   readonly hits: ReadonlyArray<{ readonly owner: number; readonly layer: number }>;
   readonly layers: ReadonlyArray<readonly string[] | null>;
@@ -190,10 +200,11 @@ function parseFrameRead(value: unknown, owners: number, points: number): FrameRe
   if (value.owners.length !== owners || value.hits.length !== points) return undefined;
   const placed: Array<FrameRead['owners'][number]> = [];
   for (const owner of value.owners as unknown[]) {
-    const box = isRecord(owner) ? parseBox(owner.box) : undefined;
-    const content = isRecord(owner) ? parsePoint(owner.content) : undefined;
-    if (!box || !content) return undefined;
-    placed.push({ box, content });
+    if (!isRecord(owner)) return undefined;
+    const box = parseBox(owner.box);
+    const content = owner.content === null ? null : parsePoint(owner.content);
+    if (!box || content === undefined) return undefined;
+    placed.push({ box, ...(content ? { content } : {}) });
   }
   const layers: Array<readonly string[] | null> = [];
   for (const layer of value.layers as unknown[]) {
@@ -253,11 +264,11 @@ async function readFrame(
   const answer = await bounded(
     frame.session.send('Runtime.callFunctionOn', {
       executionContextId: frame.context,
-      functionDeclaration: `function (points, fractional, limit, ...owners) { return globalThis.${READER.global}.read(points, fractional, limit, owners); }`,
+      functionDeclaration: `function (points, fractional, limits, ...owners) { return globalThis.${READER.global}.read(points, fractional, limits, owners); }`,
       arguments: [
         { value: points },
         { value: fractional },
-        { value: MAX_LAYER_BOXES },
+        { value: { boxes: MAX_LAYER_BOXES, elements: MAX_LAYER_ELEMENTS } },
         ...owners.map(({ objectId }) => ({ objectId })),
       ],
       returnByValue: true,
@@ -304,12 +315,13 @@ async function readThroughFrames(sessions: Iterable<CDPSession>): Promise<Screen
         const routed = new Map<HostedFrame, Placed[]>(owners.map(({ child }) => [child, []]));
         owners.forEach(({ child }, index) => {
           const origin = originOf(child.url);
+          const { box, content } = read.owners[index];
           placed.set(child.id, {
             id: child.id,
             parentId: frame.id,
             ...(origin ? { origin } : {}),
-            ownerBox: read.owners[index].box,
-            contentOrigin: read.owners[index].content,
+            ownerBox: box,
+            ...(content ? { contentOrigin: content } : {}),
           });
         });
         read.hits.forEach((hit, index) => {
@@ -320,9 +332,10 @@ async function readThroughFrames(sessions: Iterable<CDPSession>): Promise<Screen
             if (!boxes.has(id)) boxes.set(id, layer ? new Set(layer) : undefined);
             paths[sample].push(id);
           }
-          if (hit.owner >= 0) {
+          const content = hit.owner >= 0 ? read.owners[hit.owner].content : undefined;
+          if (content) {
             const { child } = owners[hit.owner];
-            const { x, y } = read.owners[hit.owner].content;
+            const { x, y } = content;
             routed.get(child)?.push({
               sample,
               point: isTop
@@ -368,17 +381,24 @@ function winningLayers(
   });
 }
 
-/** What is on top of the screen, read within `allowanceMs`; undefined whenever it cannot be read in time. */
-export async function readScreen(page: Page, allowanceMs: number): Promise<ScreenRead | undefined> {
+/**
+ * What is on top of the screen, read within `allowanceMs` unless `signal` aborts first; undefined whenever it
+ * cannot be read in time.
+ */
+export async function readScreen(
+  page: Page,
+  allowanceMs: number,
+  signal?: AbortSignal,
+): Promise<ScreenRead | undefined> {
   try {
-    if (allowanceMs <= 0 || page.isClosed()) return undefined;
-    return await withinTime(
+    if (allowanceMs <= 0 || signal?.aborted || page.isClosed()) return undefined;
+    return await withinAllowance(allowanceMs, signal, (scope) =>
       withTargetSessions(
         page,
         () => true,
         (sessions) => readThroughFrames(sessions.values()),
+        scope,
       ),
-      allowanceMs,
     );
     // eslint-disable-next-line no-catch-all/no-catch-all -- an optional read: the look ranks by visible boxes instead
   } catch {
@@ -470,14 +490,25 @@ const COVER_SOURCE = String.raw`(() => {
       const box = node.getBoundingClientRect();
       if (!(box.width > 0 && box.height > 0) || !node.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true }))
         return { cause: 'target_hidden' };
-      // Playwright places a click's position past the border's whole pixels.
+      // Playwright places a click's position past the border's whole pixels, and with none clicks the middle of
+      // what of the control the viewport shows.
       const style = getComputedStyle(node);
-      const x = position ? box.left + (parseInt(style.borderLeftWidth, 10) || 0) + position.x : box.left + box.width / 2;
-      const y = position ? box.top + (parseInt(style.borderTopWidth, 10) || 0) + position.y : box.top + box.height / 2;
+      const shown = (start, end, size) => {
+        const from = Math.max(start, 0);
+        const to = Math.min(end, size);
+        return to > from ? (from + to) / 2 : (start + end) / 2;
+      };
+      const x = position
+        ? box.left + (parseInt(style.borderLeftWidth, 10) || 0) + position.x
+        : shown(box.left, box.right, document.documentElement.clientWidth);
+      const y = position
+        ? box.top + (parseInt(style.borderTopWidth, 10) || 0) + position.y
+        : shown(box.top, box.bottom, document.documentElement.clientHeight);
       return landing(x, y, node, (element) => holds(node, element));
     },
     above(point, owner) {
       const content = contentOf(owner);
+      if (!content) return null;
       return landing(content.x + point.x, content.y + point.y, owner, (element) => element === owner);
     },
   };
@@ -535,14 +566,16 @@ async function diagnoseNow(
   page: Page,
   element: ElementHandle,
   position: { readonly x: number; readonly y: number } | undefined,
+  signal: AbortSignal,
 ): Promise<CoverDiagnosis | undefined> {
   const selector = isolationSelector(page.context());
   const frame = await element.ownerFrame();
   if (!selector || !frame || frame.page() !== page) return undefined;
   const selectorName = await selector;
+  // A frame left unread fails the walk only if the control or a frame above it is in it.
   return withTargetSessions(
     page,
-    (child) => child.isDetached(),
+    () => true,
     async (sessions) => {
       const { frames } = await installReaders(sessions.values(), COVER_READER, {
         unreadTree: true,
@@ -578,6 +611,7 @@ async function diagnoseNow(
         },
       );
     },
+    signal,
   );
 }
 
@@ -593,19 +627,11 @@ export async function diagnoseCover(
   allowanceMs: number,
   signal?: AbortSignal,
 ): Promise<CoverDiagnosis | undefined> {
-  if (allowanceMs <= 0 || signal?.aborted) return undefined;
-  let stop: (() => void) | undefined;
-  const aborted = new Promise<undefined>((resolve) => {
-    stop = () => resolve(undefined);
-    signal?.addEventListener('abort', stop, { once: true });
-  });
   try {
-    if (page.isClosed()) return undefined;
-    return await Promise.race([withinTime(diagnoseNow(page, element, position), allowanceMs), aborted]);
+    if (allowanceMs <= 0 || signal?.aborted || page.isClosed()) return undefined;
+    return await withinAllowance(allowanceMs, signal, (scope) => diagnoseNow(page, element, position, scope));
     // eslint-disable-next-line no-catch-all/no-catch-all -- an optional read: the click answers its own cause instead
   } catch {
     return undefined;
-  } finally {
-    if (stop) signal?.removeEventListener('abort', stop);
   }
 }

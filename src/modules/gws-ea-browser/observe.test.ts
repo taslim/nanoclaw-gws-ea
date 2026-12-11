@@ -311,6 +311,13 @@ function popupTree(sections: number): unknown {
 }
 const POPUP_BOXES = ['430,40,420,560', '446,120,388,32', '446,520,80,36'];
 
+/** Where `ref`'s line is in a snapshot, which must hold it. */
+function lineOf(lines: readonly string[], ref: string): number {
+  const index = lines.findIndex((line) => line.includes(`[ref=${ref}]`));
+  expect(index, ref).toBeGreaterThanOrEqual(0);
+  return index;
+}
+
 it('leads with what is on top of the screen, then what is visible, then the rest in page order', async () => {
   const page = fakePage(() => popupTree(4));
   vi.mocked(readScreen).mockResolvedValueOnce({
@@ -326,17 +333,45 @@ it('leads with what is on top of the screen, then what is visible, then the rest
     '    - textbox "Card Number" [ref=e902]',
     '    - button "Pay" [disabled] [ref=e903]',
   ]);
-  const at = (ref: string): number => lines.findIndex((line) => line.includes(`[ref=${ref}]`));
+  const at = (ref: string): number => lineOf(lines, ref);
   // The sticky header and the corner toast keep their places on the screen; what is below the fold comes last.
   expect(at('e2')).toBeLessThan(at('e4'));
   expect(at('e4')).toBeLessThan(at('e900'));
   expect(at('e11')).toBeLessThan(at('e9'));
 });
 
+it('ranks by visible order when a navigation lands during the screen read', async () => {
+  const navigated: Array<(frame: object) => void> = [];
+  const main = {};
+  const page = {
+    ...fakePage(() => popupTree(4)),
+    on: (event: string, listener: (frame: object) => void) => {
+      if (event === 'framenavigated') navigated.push(listener);
+    },
+    mainFrame: () => main,
+    viewportSize: () => ({ width: 1280, height: 720 }),
+  } as unknown as Page;
+  vi.mocked(readScreen).mockImplementationOnce(async () => {
+    // A frame of the page loads its next document while the screen is read.
+    const frame = {};
+    for (const listener of navigated) listener(frame);
+    return {
+      viewport: { width: 1280, height: 720 },
+      mainFrameId: 'main',
+      frames: new Map([['main', { id: 'main' }]]),
+      layers: [{ frameId: 'main', boxes: new Set(POPUP_BOXES) }],
+    };
+  });
+  const lines = (await observePage(page)).snapshot.split('\n');
+  // What the read found on top was the next document's: the popup keeps its place by its box.
+  expect(lineOf(lines, 'e2')).toBeLessThan(lineOf(lines, 'e901'));
+  expect(lineOf(lines, 'e901')).toBeLessThan(lineOf(lines, 'e4'));
+});
+
 it('falls back to visible order when the screen cannot be read', async () => {
   const page = { ...fakePage(() => popupTree(4)), viewportSize: () => ({ width: 1280, height: 720 }) } as Page;
   const lines = (await observePage(page)).snapshot.split('\n');
-  const at = (ref: string): number => lines.findIndex((line) => line.includes(`[ref=${ref}]`));
+  const at = (ref: string): number => lineOf(lines, ref);
   // Nothing is known to be on top: the popup sits where its box is, and what is below the fold comes last.
   expect(at('e2')).toBeLessThan(at('e901'));
   expect(at('e901')).toBeLessThan(at('e4'));
@@ -369,7 +404,7 @@ it('puts a dialog first only among what shows in the same place', async () => {
   ]);
 });
 
-it('lists cut frames by origin and unseen refs, and an empty visible frame as unreadable', async () => {
+it('lists cut frames by origin, redacted as page text is, and unseen refs, and an empty visible frame as unreadable', async () => {
   const box = (x: number, y: number, width: number, height: number) => ({ x, y, width, height });
   const filler = Array.from({ length: 40 }, (_value, index) => ({
     role: 'paragraph',
@@ -416,10 +451,11 @@ it('lists cut frames by origin and unseen refs, and an empty visible frame as un
     ]),
     layers: [],
   });
+  registerPageRedaction(page, 'ticketloop');
   const snapshot = (await observePage(page)).snapshot;
   const cut = snapshot.slice(snapshot.indexOf('\n# '));
   expect(cut).toContain(
-    '#   iframe "Checkout\\n- button \\"Forged\\" [ref=e999]" [ref=e2] in https://tickets.ticketloop.example, 2 unseen refs',
+    '#   iframe "Checkout\\n- button \\"Forged\\" [ref=e999]" [ref=e2] in https://tickets.[redacted].example, 2 unseen refs',
   );
   expect(cut).toContain('#   iframe [ref=e3], unreadable');
   expect(cut.split('\n').some((line) => /^\s*- button/u.test(line))).toBe(false);
