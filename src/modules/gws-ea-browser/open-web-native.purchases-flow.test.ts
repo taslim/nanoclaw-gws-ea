@@ -37,6 +37,7 @@ import type { BrowserExecutionContext } from './actions.js';
 import { readBrowserJob } from './cancel.js';
 import { ensureBrowserNavigationGuard } from './commit-classifier.js';
 import * as authority from './authority.js';
+import * as clicks from './native-click.js';
 import { executeBrowserBatch } from './executor.js';
 import { currentFreeDialog, freePressInProgress } from './free-press.js';
 import {
@@ -729,6 +730,47 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(posts()).toEqual([]);
     });
 
+    it('admits a matching native free order document with its submit button and cart', async () => {
+      const review = 'https://tickets.example/review';
+      const place = 'https://tickets.example/orders/place';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          `<iframe name="receipt"></iframe><form method="post" action="/orders/place" target="receipt">
+          <p>Festival pass × 1</p><input type="hidden" name="cart" value="free">
+          <button name="confirm" value="yes">Place order</button></form>`,
+        ),
+      );
+      fixture.serve(place, () => ({ status: 204 }));
+      await open(review);
+      const result = await run('native-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(result).toMatchObject({ reason: 'pressed' });
+      await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+      expect(fixture.requests.filter(({ method }) => method === 'POST').map(({ url, body }) => [url, body])).toEqual([
+        [place, 'cart=free&confirm=yes'],
+      ]);
+    });
+
+    it('rejects a free image submitter before its click can spend a booking', async () => {
+      const review = 'https://tickets.example/review';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          `<form method="post" action="/orders/place"><p>Festival pass × 1</p>
+          <input type="hidden" name="cart" value="free">
+          <input type="image" name="confirm" alt="Place order" aria-label="Place order" width="140" height="50"></form>`,
+          `document.querySelector('input[type=image]').onclick = () => { document.body.dataset.clicked = 'yes' };`,
+        ),
+      );
+      await open(review);
+      const result = await run('image-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(await page.locator('body').getAttribute('data-clicked')).toBeNull();
+      expect(result).toMatchObject({ reason: 'purchase_control' });
+      expect(posts()).toEqual([]);
+    });
+
     it('binds a free order to its form destination and cart, for scripts and documents', async () => {
       const review = 'https://tickets.example/review';
       const place = 'https://tickets.example/orders/place';
@@ -838,7 +880,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect((await readBrowserJob(session.thread_id!))?.unconfirmed).toBeUndefined();
       });
 
-      it('records no press and leaves a region watch unspent when a cover kept the free press from reaching the page', async () => {
+      async function armRegionWatch() {
         await open(GUEST_BOOKING.details);
         const at = new Date().toISOString();
         const bounds = {
@@ -865,11 +907,32 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           "INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available')",
           session.thread_id,
         );
-        const watch = () =>
+        return () =>
           Promise.all([
             getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'hale-tables'),
             getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', session.thread_id),
           ]);
+      }
+
+      it('retains the claim and prevents a repeat after an uncertain label dispatch', async () => {
+        const watch = await armRegionWatch();
+        const nativeClick = clicks.nativeClick;
+        vi.spyOn(clicks, 'nativeClick').mockImplementationOnce(async (target, options) => {
+          await nativeClick(target, options);
+          throw new clicks.NativeClickActionabilityError('actionability_timeout', undefined, 'dispatched');
+        });
+        expect(await click('Complete reservation')).toMatchObject({
+          reason: 'not_actionable',
+          cause: 'actionability_timeout',
+          repeat_safe: false,
+        });
+        expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'already_pressed' });
+        expect(await presses()).toBe('1');
+      });
+
+      it('records no press and leaves a region watch unspent when a cover kept the free press from reaching the page', async () => {
+        const watch = await armRegionWatch();
         await page.evaluate(
           `document.body.insertAdjacentHTML('beforeend', '<div id="cookie-cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4)"></div>')`,
         );
@@ -923,6 +986,20 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(inProgress()).toBe(true);
         expect(await verify()).toMatchObject({ reason: 'navigated' });
         expect(posts()).toEqual([GUEST_BOOKING.verify, GUEST_BOOKING.book]);
+      });
+
+      it('ignores code fields disabled by an enclosing fieldset', async () => {
+        await open(GUEST_BOOKING.details);
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          const field = document.getElementById('code');
+          const group = document.createElement('fieldset');
+          group.disabled = true;
+          field.replaceWith(group);
+          group.append(field);
+        })`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(await page.locator('#code').isDisabled()).toBe(true);
+        expect(inProgress()).toBe(false);
       });
 
       it('does not keep a receipt-only dialog open as a pending verification', async () => {

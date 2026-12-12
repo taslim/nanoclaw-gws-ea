@@ -308,7 +308,8 @@ async function nativeAction(
   try {
     await act({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()), noWaitAfter: true });
   } catch (error) {
-    // With no wait after it, an action that timed out never ran: its control stayed covered, hidden or disabled.
+    // Preserve a dispatched label's outcome until the free press has settled its claim.
+    if (error instanceof NativeClickActionabilityError && error.dispatch === 'dispatched') throw error;
     if (error instanceof errors.TimeoutError && context.remaining() > 0 && !context.signal.aborted) {
       if (error instanceof NativeClickActionabilityError)
         throw new BrowserBatchStop('not_actionable', error.cause, undefined, error.cover);
@@ -403,6 +404,13 @@ function batchErrorStop(
   if (error instanceof BrowserBatchStop || error instanceof BrowserActivationError || error instanceof BrowserRefError)
     return { reason: error.reason, ...(error.cause ? { cause: error.cause } : {}) };
   if (error instanceof BrowserConsentStop) return { reason: error.reason };
+  if (
+    error instanceof NativeClickActionabilityError &&
+    error.dispatch === 'dispatched' &&
+    context.remaining() > 0 &&
+    !context.signal.aborted
+  )
+    return { reason: error.reason, cause: error.cause };
   const blocked = guard.reason();
   if (blocked) {
     const blockedCause = guard.cause();

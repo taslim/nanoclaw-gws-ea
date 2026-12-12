@@ -240,13 +240,20 @@ function inventory(capture: Capture | undefined, venueId: string, partySize: num
   }
   return { capture, venueId, venueName, partySize, currency, timeZone, slots };
 }
+/** Chrome and the receipt reader must agree on exactly one value per form field. */
+function bookingForm(raw: string | undefined): Record<string, string> | undefined {
+  if (!raw || raw.startsWith('?') || Buffer.byteLength(raw) > 65_536) return undefined;
+  const fields = new URLSearchParams(raw);
+  const form = Object.fromEntries(fields);
+  return Object.keys(form).length === fields.size ? form : undefined;
+}
 function requestBody(response: Response): Record<string, unknown> | undefined {
   const request = response.request();
   const raw = request.postData();
   if (raw !== null && Buffer.byteLength(raw) > 65_536) return undefined;
   try {
     if (request.method() === 'GET') return Object.fromEntries(new URL(response.url()).searchParams);
-    if (new URL(response.url()).pathname === '/3/book') return Object.fromEntries(new URLSearchParams(raw ?? ''));
+    if (new URL(response.url()).pathname === '/3/book') return bookingForm(raw ?? undefined);
     return object(JSON.parse(raw ?? '{}') as unknown);
   } catch (error) {
     if (!(error instanceof SyntaxError) && !(error instanceof TypeError)) throw error;
@@ -765,15 +772,35 @@ async function readPurchase(
   // is ever taken, and its card says the picture is unavailable.
   return { status: 'ready', facts, element };
 }
-function parsedPayment(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value !== 'string') return undefined;
-  try {
-    return object(JSON.parse(value) as unknown);
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return undefined;
-  }
+const bookingFields = new Set([
+  'book_token',
+  'struct_payment_method',
+  'venue_marketing_opt_in',
+  'affiliate_id',
+  'offer_id',
+  'source_id',
+  'struct_reference',
+  'rwg_token',
+  'merchant_changed',
+]);
+
+/** The pre-send gate and receipt check enforce the same token, saved card and consent. */
+function matchesBooking(expected: Checkout, fields: Record<string, unknown> | undefined): boolean {
+  if (
+    !fields ||
+    fields.book_token !== expected.bookToken ||
+    Object.keys(fields).some((key) => !bookingFields.has(key)) ||
+    (fields.venue_marketing_opt_in !== undefined && fields.venue_marketing_opt_in !== '0')
+  )
+    return false;
+  const payment = fields.struct_payment_method;
+  if (!expected.paymentId) return payment === undefined;
+  if (typeof payment !== 'string') return false;
+  // A single numeric or quoted ID only. JSON.parse alone silently drops duplicate keys.
+  const match = /^\s*\{\s*"id"\s*:\s*(?:"([1-9]\d*)"|([1-9]\d*))\s*\}\s*$/u.exec(payment);
+  return !!match && (match[1] ?? match[2]) === expected.paymentId;
 }
+
 function bookEvidence(state: PageState): MerchantPurchaseEvidence | undefined {
   const expected = state.checkout,
     book = state.captures.get('/3/book');
@@ -785,31 +812,7 @@ function bookEvidence(state: PageState): MerchantPurchaseEvidence | undefined {
     book.sequence <= expected.readSequence ||
     book.frame !== expected.capture.frame ||
     book.generation !== expected.capture.generation ||
-    book.request.book_token !== expected.bookToken ||
-    book.request.replace !== undefined ||
-    book.request.resy_token !== undefined ||
-    Object.keys(book.request).some(
-      (key) =>
-        ![
-          'book_token',
-          'struct_payment_method',
-          'venue_marketing_opt_in',
-          'affiliate_id',
-          'offer_id',
-          'source_id',
-          'struct_reference',
-          'rwg_token',
-          'merchant_changed',
-        ].includes(key),
-    ) ||
-    (book.request.venue_marketing_opt_in !== undefined && book.request.venue_marketing_opt_in !== '0')
-  )
-    return undefined;
-  const payment = parsedPayment(book.request.struct_payment_method);
-  if (
-    expected.paymentId
-      ? id(payment?.id) !== expected.paymentId || Object.keys(payment ?? {}).some((key) => key !== 'id')
-      : payment !== undefined
+    !matchesBooking(expected, book.request)
   )
     return undefined;
   const recordId = id(book.data.reservation_id);
@@ -838,7 +841,27 @@ export const resyReservationSignature: MerchantSignature = {
   },
   preparePage,
   async verifyPurchaseControl(page, element) {
-    return Boolean(await commitFrame(page, element));
+    const state = states.get(page);
+    const expected = state?.checkout;
+    if (!state || !expected || (await commitFrame(page, element)) !== expected.capture.frame) return undefined;
+    // Re-reading identical facts at commit is fine. A newer reservation, a replacement
+    // details response or a navigation cannot retarget this press to another booking.
+    const current = (): boolean =>
+      state.checkout?.facts.checkoutReference === expected.facts.checkoutReference &&
+      state.captures.get('/3/details') === expected.capture &&
+      fresh(expected.capture);
+    if (!current()) return undefined;
+    return {
+      kind: 'submission',
+      matches(request) {
+        if (request.method !== 'POST' || request.url !== `${API}/3/book` || !current()) return false;
+        const type = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
+        return (
+          type?.split(';')[0].trim().toLowerCase() === 'application/x-www-form-urlencoded' &&
+          matchesBooking(expected, bookingForm(request.body))
+        );
+      },
+    };
   },
   async classifyControl(page, element, facts: ControlFacts): Promise<ActionClass | undefined> {
     if (await commitFrame(page, element)) return 'purchase_control';

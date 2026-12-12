@@ -17,6 +17,8 @@ export class NativeClickActionabilityError extends errors.TimeoutError {
   constructor(
     readonly cause: NativeClickActionabilityCause,
     readonly cover?: CoverMark,
+    /** A label's capture guard can fail after Playwright has already dispatched the click. */
+    readonly dispatch: 'not_dispatched' | 'dispatched' = 'not_dispatched',
   ) {
     super(cause);
   }
@@ -497,9 +499,10 @@ export async function nativeClick(element: ElementHandle, options: NativeClickOp
           const labelOutcome = await tryVerifiedLabelClick();
           if (labelOutcome.status === 'clicked') {
             if (labelOutcome.guard === 'allowed') return;
-            if (options.signal?.aborted) throw new errors.TimeoutError('Click aborted');
             throw new NativeClickActionabilityError(
               labelOutcome.guard === 'blocked' ? lastCause : 'actionability_timeout',
+              undefined,
+              'dispatched',
             );
           }
         }

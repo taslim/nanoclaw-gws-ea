@@ -291,6 +291,17 @@ describe('the free-commit test', () => {
     frameUrl: 'https://table.example/book/r-8',
   };
 
+  it('requires a predictable submitter for a free checkout', () => {
+    const checkout = read({ lines: ['Festival pass × 1'] });
+    const context = { merchant: 'pottery.example', locator, controlBox: checkout.region.controlBox };
+    expect(decideGenericCheckout(checkout, context).status).toBe('free');
+    const image = { ...checkout, facts: { ...checkout.facts, tag: 'input', type: 'image' } };
+    expect(decideGenericCheckout(image, context)).toEqual({
+      status: 'facts_incomplete',
+      missing: ['a confirmation button without click coordinates'],
+    });
+  });
+
   it('frees a booking that states no money and offers no way to pay, whatever the page says outside its form', () => {
     const decision = decide(
       {

@@ -54,6 +54,9 @@ const region = (changes: Partial<ControlRegion> = {}): ControlRegion => ({
   ...changes,
 });
 
+const braintreeMethods = 'https://api.braintreegateway.com/merchants/shop/client_api/v1/payment_methods';
+const braintreeLookup = `${braintreeMethods}/nonce/three_d_secure/lookup`;
+
 const box = (label: string, changes: Partial<ControlFacts> = {}): ControlFacts =>
   button(label, { tag: 'label', type: '', toggles: { kind: 'checkbox', label }, ...changes });
 const link = (name: string, href: string, changes: Partial<ControlFacts> = {}): ControlFacts =>
@@ -490,6 +493,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
         ['other-path', 'https://m.stripe.com/preferences'],
         ['challenge', 'https://hcaptcha.com/checkcaptcha'],
         ['bank', 'https://api.stripe.com/v1/3ds2/authenticate'],
+        ['braintree', braintreeLookup],
         ['telemetry', 'https://m.stripe.com/6'],
       ]) {
         fixture.gateEvents.get('Fetch.requestPaused')?.({
@@ -505,6 +509,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
         expect(fixture.answers.get('telemetry')).toBe('continued');
         expect(fixture.answers.get('challenge')).toBe('continued');
         expect(fixture.answers.get('bank')).toBe('continued');
+        expect(fixture.answers.get('braintree')).toBe('continued');
         expect(fixture.answers.get('other-service')).toBe('refused');
         expect(fixture.answers.get('spoofed-telemetry')).toBe('refused');
         expect(fixture.answers.get('other-path')).toBe('refused');
@@ -722,7 +727,7 @@ it('strips Referer for subresources at the browser gate while a sign-in scope is
 /** An approved press through the actual closed reviewed flow; only its DOM verification is a fake here. */
 function approveReviewedFixture(): void {
   vi.spyOn(amazonRetailSignature, 'classifyControl').mockResolvedValue('purchase_control');
-  vi.spyOn(amazonRetailSignature, 'verifyPurchaseControl').mockResolvedValue(true);
+  vi.spyOn(amazonRetailSignature, 'verifyPurchaseControl').mockResolvedValue({ kind: 'control' });
 }
 
 it('decides a document under the purchase press that was approved when it paused', async () => {
@@ -849,7 +854,12 @@ it('lets a document no operation asked for load only as a GET on the leased site
 });
 
 function freeAdmission(origin: string): PaymentAdmission<'free'> {
-  return { kind: 'free', matches: (target) => target.origin === origin, classify: (_url, route) => route };
+  return {
+    kind: 'free',
+    scripts: 'guarded',
+    matches: (target) => target.origin === origin,
+    classify: (_url, route) => route,
+  };
 }
 
 describe("an ordinary action's script-request window", () => {
@@ -1225,7 +1235,10 @@ describe("an ordinary action's script-request window", () => {
 it('admits the reviewed Resy booking API only for the free press’s script, never as a cross-origin document', async () => {
   const fixture = guardedPageFixture('https://resy.com/reservation-details', { frame: { id: 'fixture-page' } });
   const guard = await ensureBrowserNavigationGuard(fixture.page);
-  vi.spyOn(resyReservationSignature, 'verifyPurchaseControl').mockResolvedValue(true);
+  vi.spyOn(resyReservationSignature, 'verifyPurchaseControl').mockResolvedValue({
+    kind: 'submission',
+    matches: (request) => request.body === 'book_token=verified',
+  });
   const admission = await approvedPress(fixture.page, {} as ElementHandle, 'free', resyReservationSignature, undefined);
   if (!admission) throw new Error('Missing reviewed free admission');
   await guard.runWithPolicy({}, () =>
@@ -1237,7 +1250,12 @@ it('admits the reviewed Resy booking API only for the free press’s script, nev
             requestId: resourceType,
             frameId: 'fixture-page',
             resourceType,
-            request: { url: 'https://api.resy.com/3/book', method: 'POST', headers: {} },
+            request: {
+              url: 'https://api.resy.com/3/book',
+              method: 'POST',
+              headers: {},
+              postData: 'book_token=verified',
+            },
           });
         }
         await vi.waitFor(() => expect(fixture.answers.size).toBe(2));
@@ -1309,6 +1327,14 @@ it('refuses commit routes and payment objects while letting verification, teleme
       ['POST', 'https://api.stripe.com/v1/payment_intents/pi_1/confirm'],
       ['POST', 'https://api.stripe.com/v1/setup_intents/seti_fixture/confirm'],
       ['POST', 'https://api.stripe.com/v1/payment_methods'],
+      ['POST', braintreeMethods],
+      ['POST', `${braintreeMethods}/nonce`],
+      ['POST', `${braintreeLookup}/save`],
+      ['POST', `${braintreeLookup}?action=pay`],
+      ['POST', `${braintreeMethods}/a%2Fb/three_d_secure/lookup`],
+      ['PUT', braintreeLookup],
+      ['POST', braintreeLookup.replace('https:', 'http:')],
+      ['POST', braintreeLookup.replace('.com/', '.com.example/')],
       ['POST', 'https://api.stripe.com/v1/tokens'],
       ['POST', 'https://api.stripe.com/v1/charges'],
       ['POST', 'https://api.stripe.com/v1/sources'],
@@ -1375,6 +1401,8 @@ it('refuses commit routes and payment objects while letting verification, teleme
       ['POST', 'https://js.authorize.net/cdn-cgi/challenge-platform/h/b'],
       ['POST', 'https://hcaptcha.com/checkcaptcha'],
       ['POST', 'https://api.stripe.com/v1/3ds2/authenticate'],
+      ['POST', braintreeLookup],
+      ['POST', braintreeLookup.replace('api.', 'api.sandbox.')],
       ['POST', 'https://example.org/oauth/token'],
       ['POST', 'https://notstripe.com/v1/tokens'],
       ['GET', 'https://shop.example/account/change-password'],
@@ -1800,13 +1828,15 @@ it('applies the fixed takeover policy to documents and scripts, without carrying
   pause('/book/confirmed');
   pause('/orders/1/place?__cf_chl_tk=check');
   pause('https://api.stripe.com/v1/payment_methods', 'XHR');
+  pause(braintreeLookup, 'XHR');
   pause('https://m.stripe.com/6', 'Ping');
-  await vi.waitFor(() => expect(fixture.answers.size).toBe(6));
+  await vi.waitFor(() => expect(fixture.answers.size).toBe(7));
   expect([...fixture.answers.entries()].sort()).toEqual([
     ['/book/confirmed', 'refused'],
     ['/issuer/verify', 'continued'],
     ['/orders/1/place?__cf_chl_tk=check', 'refused'],
     ['/verify?__cf_chl_tk=check', 'continued'],
+    [braintreeLookup, 'continued'],
     ['https://api.stripe.com/v1/payment_methods', 'refused'],
     ['https://m.stripe.com/6', 'continued'],
   ]);

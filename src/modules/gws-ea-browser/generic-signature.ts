@@ -638,6 +638,9 @@ export function decideGenericCheckout(
     if (!items.length) return { status: 'facts_incomplete', missing: ['the items'] };
     if (!VOCABULARY.finalFreeControl.test(label) || VOCABULARY.stepControl.test(label))
       return { status: 'facts_incomplete', missing: ['the final confirmation button'] };
+    // A free press needs a predictable submission before it can claim a watch.
+    if (read.facts.tag === 'input' && read.facts.type === 'image')
+      return { status: 'facts_incomplete', missing: ['a confirmation button without click coordinates'] };
     return {
       status: 'free',
       facts: {
@@ -1125,7 +1128,9 @@ export const genericCheckoutSignature: MerchantSignature = {
   classifyNavigation: () => undefined,
   async verifyPurchaseControl(page, element) {
     const frame = await element.ownerFrame();
-    return Boolean(frame && frame.page() === page && (await element.isVisible()) && (await element.isEnabled()));
+    return frame && frame.page() === page && (await element.isVisible()) && (await element.isEnabled())
+      ? { kind: 'control' }
+      : undefined;
   },
   preparePage: prepareGenericPage,
   readPurchase: readGenericPurchase,

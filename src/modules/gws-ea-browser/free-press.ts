@@ -11,6 +11,7 @@ import { bookingDialogNode } from './control-facts.js';
 import { isBookingConfirmation, reviewedMerchantFlow } from './control-policy.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import { readFreeCheckout, type FreeCheckout } from './merchant-read.js';
+import { NativeClickActionabilityError } from './native-click.js';
 import { mainDocumentLoader, pageFieldHoldsHostSecret } from './page-privacy.js';
 
 /** The job a free checkout's press belongs to, and what the press spends. */
@@ -111,6 +112,7 @@ function openFreeDialog(page: Page, dialog: FreeDialog): void {
 function verificationAdmission(checkout: FreeCheckout, admission: PaymentAdmission<'free'>): PaymentAdmission<'free'> {
   return {
     kind: 'free',
+    scripts: 'guarded',
     matches(url, resource, request) {
       if (admission.matches(url, resource, request)) return isBookingConfirmation(url);
       // A script-only guest dialog has no checkout form endpoint. Its confirmation
@@ -268,11 +270,11 @@ export async function pressFreeCheckout(
 }
 
 /**
- * Whether a press's own failure proves its click never reached the page. Playwright's click waits for nothing after
- * it dispatches, so its timeout means the actionability checks never passed: the control stayed covered, hidden or
- * disabled. The executor answers that timeout as `not_actionable`.
+ * A native click waits for nothing after dispatch, but the label guard can report a failed or
+ * unreadable result after the click. Only a pre-dispatch timeout can release the claim.
  */
 function neverDispatched(error: unknown): boolean {
+  if (error instanceof NativeClickActionabilityError) return error.dispatch === 'not_dispatched';
   return (
     error instanceof errors.TimeoutError ||
     (error instanceof Error && 'reason' in error && error.reason === 'not_actionable')

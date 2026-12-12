@@ -45,6 +45,8 @@ export async function consentBeforeSubmission(
  */
 export interface PaymentAdmission<Kind extends 'free' | 'paid' = 'free' | 'paid'> {
   readonly kind: Kind;
+  /** A bound merchant submission needs the script gate even under spending authority. */
+  readonly scripts: 'guarded' | 'unrestricted';
   /** Matches the verified checkout and any bound processor sites. */
   matches(url: URL, resource: 'document' | 'script', request: HeldRequest): boolean;
   /** A reviewed flow admits only its known routes. A generic checkout uses the open rule's classification. */
@@ -90,11 +92,20 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
     | undefined,
 ): Promise<PaymentAdmission<Kind> | undefined> {
   if (flow) {
-    if (!flow.verifyPurchaseControl || !(await flow.verifyPurchaseControl(page, element))) return undefined;
+    const verified = await flow.verifyPurchaseControl?.(page, element);
+    if (!verified) return undefined;
     const origin = new URL(page.url()).origin;
     return {
       kind,
-      matches: (url, resource) => (resource === 'script' || url.origin === origin) && flow.matches(url),
+      scripts: kind === 'free' || verified.kind === 'submission' ? 'guarded' : 'unrestricted',
+      matches(url, resource, request) {
+        if ((resource === 'document' && url.origin !== origin) || !flow.matches(url)) return false;
+        return (
+          verified.kind === 'control' ||
+          flow.classifyNavigation(url) !== 'purchase_control' ||
+          verified.matches(request)
+        );
+      },
       classify: (url) => flow.classifyNavigation(url),
     };
   }
@@ -125,7 +136,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     return site !== undefined && extraSites.has(site);
   };
-  return { kind, matches, classify: (_url, route) => route };
+  return { kind, scripts: kind === 'free' ? 'guarded' : 'unrestricted', matches, classify: (_url, route) => route };
 }
 
 export const DEFAULT_ACTION_BUDGET_MS = 10_000;

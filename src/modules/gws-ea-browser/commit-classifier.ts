@@ -416,7 +416,7 @@ async function decideNavigation(
   purpose: NavigationUrlPurpose,
   idle: () => ActionClass,
 ): Promise<NavigationDecision> {
-  const route = classifyNavigationRoute(url, purpose);
+  const route = classifyNavigationRoute(url, purpose, document.method);
   let classification = navigationClass(route);
   const target = URL.canParse(url) ? new URL(url) : undefined;
   // Whether the approved press refused a route its flow does not know: a sign-in scope's own reading replaces it.
@@ -522,7 +522,7 @@ function scriptRefusal(
   admission: PaymentAdmission | undefined,
   windows: readonly ActionWindow[],
 ): { reason: NavigationRefusal; cause?: BrowserStopCause } | undefined {
-  const route = classifyNavigationRoute(request.url, 'submission');
+  const route = classifyNavigationRoute(request.url, 'submission', request.method);
   switch (route) {
     case 'blocked_address':
       return { reason: route, cause: 'navigation_blocked' };
@@ -636,9 +636,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           }
         : undefined;
       const scriptHold: CapturedHold | undefined =
-        takeover || active.length || (dialog && !paid)
+        takeover || active.length || (dialog && !paid) || approved?.scripts === 'guarded'
           ? (request) => {
-              const refusal = scriptRefusal(request, free, takeover ? [] : active);
+              const refusal = scriptRefusal(request, approved, takeover ? [] : active);
               if (!refusal) return undefined;
               return (resource) => {
                 const { reason, cause } = refusal;

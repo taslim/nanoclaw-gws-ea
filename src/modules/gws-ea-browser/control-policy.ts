@@ -3,6 +3,7 @@ import { getDomain } from 'tldts';
 import { httpsOrigin, type CredentialKind } from './authentication-signatures.js';
 import { consentClassChoice } from './consent.js';
 import { hasProcessorHint, type ControlFacts } from './control-facts.js';
+import type { HeldRequest } from './document-gate.js';
 import { merchantSignatures } from './merchant-signatures.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
@@ -14,6 +15,11 @@ export type ActionClass =
   'ordinary' | 'purchase_control' | 'speaks_as_principal' | 'account_security' | 'consent_control' | 'blocked_address';
 /** A credential operation's own strict outcome: anything outside its vocabulary is an unsupported control. */
 export type CredentialActivationClass = ActionClass | 'unsupported_control';
+
+/** A reviewed checkout can require a specific submission in addition to its control and route. */
+export type VerifiedPurchaseControl =
+  { readonly kind: 'control' } | { readonly kind: 'submission'; matches(request: HeldRequest): boolean };
+
 export interface ReviewedMerchantFlow {
   readonly id: string;
   matches(url: URL): boolean;
@@ -21,7 +27,7 @@ export interface ReviewedMerchantFlow {
   classifyControl(page: Page, element: ElementHandle, facts: ControlFacts): Promise<ActionClass | undefined>;
   /** The flow's exact reading of a route on its origins; undefined leaves the route to the open rule. */
   classifyNavigation(url: URL): ActionClass | undefined;
-  verifyPurchaseControl?(page: Page, element: ElementHandle): Promise<boolean>;
+  verifyPurchaseControl?(page: Page, element: ElementHandle): Promise<VerifiedPurchaseControl | undefined>;
 }
 /** The reviewed flow owning this page, from trusted host code only. */
 export function reviewedMerchantFlow(url: URL): ReviewedMerchantFlow | undefined {
@@ -443,10 +449,20 @@ const consentBackgroundPosts = new Set([
   'https://www.recaptcha.net/recaptcha/api2/reload',
 ]);
 
+/** Braintree's client SDK verifies an existing nonce here before a 3-D Secure challenge. */
+function braintreeLookup(url: URL, method: string | undefined): boolean {
+  return (
+    method === 'POST' &&
+    (url.origin === 'https://api.braintreegateway.com' || url.origin === 'https://api.sandbox.braintreegateway.com') &&
+    !url.search &&
+    /^\/merchants\/[\w-]+\/client_api\/v1\/payment_methods\/[\w-]+\/three_d_secure\/lookup$/u.test(url.pathname)
+  );
+}
+
 export function isConsentBackgroundPost(method: string, raw: string): boolean {
   const url = httpsOrigin(raw);
   if (method !== 'POST' || !url || url.port) return false;
-  if (consentBackgroundPosts.has(url.origin + url.pathname)) return true;
+  if (consentBackgroundPosts.has(url.origin + url.pathname) || braintreeLookup(url, method)) return true;
   if (url.hostname === 'hcaptcha.com' || url.hostname === 'api.hcaptcha.com')
     return /^\/checkcaptcha(?:\/[\w-]+)?$/u.test(url.pathname);
   return (
@@ -496,7 +512,7 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
  * parameter or submitted to a non-GET/script endpoint. A reviewed flow keeps its exact routes; its other routes
  * take the open rule.
  */
-export function classifyNavigationRoute(raw: string, purpose: NavigationUrlPurpose): NavigationRoute {
+export function classifyNavigationRoute(raw: string, purpose: NavigationUrlPurpose, method?: string): NavigationRoute {
   let url: URL;
   try {
     url = new URL(raw);
@@ -517,7 +533,7 @@ export function classifyNavigationRoute(raw: string, purpose: NavigationUrlPurpo
   if (speaking.test(words) || speaking.test(actions)) return 'speaks_as_principal';
   // Keep a specific payment object distinct even if it also matches a merchant commit verb.
   // Free checkout admission covers only merchant commits. Only ambiguous objects need a processor hint.
-  if (purpose !== 'document') {
+  if (purpose !== 'document' && !braintreeLookup(url, method)) {
     const object = paymentObject(url.hostname, normalizedSegments);
     if (object !== 'ordinary') return object;
   }

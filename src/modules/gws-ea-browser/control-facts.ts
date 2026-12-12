@@ -1034,7 +1034,7 @@ const librarySource = String.raw`(sources) => {
     const members = elements(dialog);
     if (members.some(cardEntryField) || container(dialog).transaction) return null;
     const code = members.find((field) => field instanceof HTMLInputElement &&
-      oneTimeCodeField(field) && visible(field) && !field.disabled && !field.readOnly &&
+      oneTimeCodeField(field) && visible(field) && !field.matches(':disabled') && !field.readOnly &&
       !credentialField(field) && !cardEntryField(field) && (mode === 'opening' || holdsText(field)));
     if (!code) return null;
     if (mode === 'opening') return dialog;
@@ -1171,6 +1171,8 @@ const librarySource = String.raw`(sources) => {
   // Snapshot successful controls without constructing FormData, which would run the page's formdata handlers.
   // Only the digest leaves this world. Unsupported submissions get no generic free-commit permission.
   const submissionDigest = async (node, form) => {
+    // Image inputs are missing from form.elements and their x/y values are chosen at dispatch.
+    if (node instanceof HTMLInputElement && node.type === 'image') return;
     if (!globalThis.crypto?.subtle) return;
     let method = 'GET';
     let body = '';
