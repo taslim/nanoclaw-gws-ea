@@ -273,15 +273,16 @@ describe('held ask-first calls', () => {
 
     expect(deliveredCards).toHaveLength(1);
     const card = deliveredCards[0]!;
-    expect(card.title).toContain('Bistro');
-    expect(card.title).toContain('confirm_checkout');
+    expect(card.title).toBe('Allow this action once?');
+    expect(card.question).toContain('"Bistro" at mcp.food.example.test');
+    expect(card.question).toContain('Tool: "confirm_checkout"');
+    expect(card.question).toContain('Details to send');
     expect(card.question).toContain('chk_order_7788');
     expect(card.question).toContain(
       'Prepared checkout chk_order_7788: 1x Grain Bowl from Corner Kitchen, total $18.50.',
     );
-    expect(card.question).toContain("Assistant's description:");
-    expect(card.question).toContain('Place Grain Bowl order for $18.50');
-    expect(card.question).toContain('Expires:');
+    expect(card.question).toContain('My summary: "Place Grain Bowl order for $18.50"');
+    expect(card.question).toContain('Respond by ');
 
     await respondToCard(card.questionId, 'approve');
 
@@ -320,7 +321,8 @@ describe('held ask-first calls', () => {
     expect(first.status).toBe('held');
     expect(replay.status).toBe('held');
     expect(deliveredCards).toHaveLength(1);
-    expect(deliveredCards[0]!.question).toContain('no summary given');
+    expect(deliveredCards[0]!.question).not.toMatch(/no summary given|My summary/u);
+    expect(deliveredCards[0]!.question).toContain('chk_1');
 
     const second = await relay!.callTool({
       serverKey: app.serverKey,
@@ -548,7 +550,7 @@ describe('held ask-first calls', () => {
     const resolvedHeld = await getPendingHeldCallApproval(linkMatch![1]!);
     expect(resolvedHeld?.approval.approval_id).toBe(longCard.questionId);
     expect(longCard.question).toContain('chk_long');
-    expect(longCard.question).toContain('too long');
+    expect(longCard.question).toContain('Some details are hidden. Review everything before approving.');
 
     await relay!.callTool({
       serverKey: app.serverKey,
@@ -1142,7 +1144,7 @@ describe('held ask-first calls', () => {
     const declined = await resolveHeldCallFromWeb(declineItem.viewId, 'reject');
     expect(declined.status).toBe('declined');
     expect(fake.toolCalls.filter((call) => call.name === 'confirm_checkout')).toHaveLength(1);
-    expect(editedCards.some((card) => card.text.includes('Rejected'))).toBe(true);
+    expect(editedCards.some((card) => card.text.includes('❌ Declined'))).toBe(true);
     expect(readMainMessages().some((msg) => JSON.stringify(msg.content).includes('declined'))).toBe(true);
     expect(await listPendingHeldCallApprovals()).toHaveLength(0);
   });
@@ -1262,7 +1264,7 @@ describe('held ask-first calls', () => {
     expect(declineItem).toBeDefined();
     const declined = await resolveHeldCallFromWeb(declineItem!.viewId, 'reject');
     expect(declined.status).toBe('declined');
-    expect(editedCards.some((card) => card.text.includes('Rejected'))).toBe(true);
+    expect(editedCards.some((card) => card.text.includes('❌ Declined'))).toBe(true);
 
     // 3) Third long held call expires and edits the chat card cleanly through the guard.
     const expireHold = await relay!.callTool({
@@ -1279,7 +1281,7 @@ describe('held ask-first calls', () => {
     expect(
       await expireApproval(expireItem!.approval.approval_id, new Date(Date.now() + 25 * 60 * 60_000).toISOString()),
     ).toBe(true);
-    expect(editedCards.some((card) => card.text.includes('Timed out'))).toBe(true);
+    expect(editedCards.some((card) => card.text.includes('This request expired.'))).toBe(true);
   });
 
   it('distills opaque tokens and verbose checkout JSON on the card while keeping full raw payload for web review and execution', async () => {
@@ -1371,7 +1373,7 @@ describe('held ask-first calls', () => {
     expect(card.question).toContain('Payment: method: wallet, label: Wallet balance');
     expect(card.question).not.toContain('small order');
     expect(card.question).not.toContain('voucher');
-    expect(card.question).toContain(`Full details: https://${HOSTNAME}/connections/held/`);
+    expect(card.question).toContain(`Review all details before approving.\nhttps://${HOSTNAME}/connections/held/`);
 
     // Stored payload preserves the complete raw arguments and raw app context for web review and execution.
     const [pending] = await listPendingHeldCallApprovals();

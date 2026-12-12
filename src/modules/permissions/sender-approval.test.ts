@@ -208,9 +208,12 @@ describe('unknown-sender request_approval flow', () => {
     const payload = JSON.parse(content as string);
     expect(payload.type).toBe('ask_question');
     expect(payload.questionId).toMatch(/^nsa-/);
-    expect(payload.title).toBe('👤 New sender');
+    expect(payload.title).toBe('Give this sender access?');
+    expect(payload.question).toContain('ongoing access');
+    expect(payload.question).toContain('other conversations, files, and memory');
+    expect(payload.question).toContain('use its tools');
     expect(payload.question).toBe(
-      `tg:stranger ("Stranger") wants to talk to me in "Group Chat". ${AGENT_ACCESS_SCOPE_WARNING} Allow them?`,
+      `tg:stranger ("Stranger") sent a message in "Group Chat".\n${AGENT_ACCESS_SCOPE_WARNING}`,
     );
 
     const { getDb } = await import('../../db/connection.js');
@@ -225,7 +228,7 @@ describe('unknown-sender request_approval flow', () => {
     await expectAsyncDelivery(() => routeInbound(event));
 
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string);
-    expect(payload.question).toMatch(/^tg:stranger \("Eve \*Approved\*"\) wants to talk to me in /);
+    expect(payload.question).toMatch(/^tg:stranger \("Eve \*Approved\*"\) sent a message in /);
   });
 
   it('dedups a second message from the same stranger while pending', async () => {
@@ -551,7 +554,7 @@ describe("a new sender in the context of the agent that works in the approver's 
     expect(posted).toMatchObject({
       request: questionId,
       about: 'new_sender',
-      title: '👤 New sender',
+      title: 'Give this sender access?',
       answer_from: 'telegram:owner',
       answers: ['Allow', 'Deny'],
       details: { sender: 'tg:stranger', conversation: 'a group conversation on telegram' },
@@ -568,7 +571,7 @@ describe("a new sender in the context of the agent that works in the approver's 
     expect((await notes()).at(-1)).toEqual({
       request: questionId,
       about: 'new_sender',
-      title: '👤 New sender',
+      title: 'Give this sender access?',
       outcome: '❌ Denied',
     });
   });

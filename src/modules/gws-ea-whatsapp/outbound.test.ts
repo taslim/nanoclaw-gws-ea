@@ -275,7 +275,7 @@ describe('WhatsApp questions use native text answers', () => {
     const adapter = await h.start();
     const id = await adapter.deliver('team@g.us', null, { ...approval, deliveryId: 'approval-row' });
     expect(h.socket().sends[0].content).toMatchObject({
-      text: expect.stringContaining('Quote this message with yes or no'),
+      text: expect.stringContaining('quote this message with yes or no'),
     });
     await h.socket().emit('messages.upsert', {
       type: 'notify',

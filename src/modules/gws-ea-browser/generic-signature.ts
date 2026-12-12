@@ -1031,6 +1031,12 @@ async function waitForGenericResult(page: Page, timeoutMs: number): Promise<void
   }
 }
 
+/** The decline the page shows, bounded, for the attempt's evidence. */
+export function pressRefusalWording(lines: readonly string[]): string | undefined {
+  const line = lines.find((candidate) => VOCABULARY.decline.test(candidate));
+  return line?.slice(0, 300);
+}
+
 export function pressRefusal(lines: readonly string[]): 'declined' | 'failed' | undefined {
   if (lines.some((line) => VOCABULARY.decline.test(line))) return 'declined';
   return lines.some((line) => VOCABULARY.failure.test(line)) ? 'failed' : undefined;
@@ -1107,7 +1113,7 @@ async function readGenericEvidence(
   if (!attempted) return undefined;
   const accountKey = genericAccountKey(attempted);
   if (!accountKey) return undefined;
-  return selectGenericEvidence(await readConfirmations(page), attempted, accountKey);
+  return selectGenericEvidence(await readConfirmations(page, 'order'), attempted, accountKey);
 }
 
 /**
@@ -1118,9 +1124,12 @@ export async function readGenericPostPressEvidence(
   page: Page,
   attempted: PurchaseFacts,
   beforeReferences: ReadonlySet<string>,
+  confirmations?: readonly ConfirmationEvidence[],
 ): Promise<{ evidence: MerchantPurchaseEvidence; recordAccount: string | null } | undefined> {
   if (!attempted.generic) return undefined;
-  const fresh = (await readConfirmations(page)).filter((confirmation) => !beforeReferences.has(confirmation.reference));
+  const fresh = (confirmations ?? (await readConfirmations(page, 'order'))).filter(
+    (confirmation) => !beforeReferences.has(confirmation.reference),
+  );
   const accountKey = genericAccountKey(attempted);
   const evidence = selectGenericEvidence(fresh, attempted, accountKey ?? attempted.account);
   return evidence ? { evidence, recordAccount: accountKey ?? null } : undefined;

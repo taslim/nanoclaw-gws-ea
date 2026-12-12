@@ -149,9 +149,35 @@ describe('durable WhatsApp inbound and trusted context', () => {
     expect(h.content()[0].text).toBe('A reply');
     expect(h.messages()[0].isMention).toBe(true);
   });
-  it('names a quoted member by their name, with their key', async () => {
+  it('keeps the reply and reaction but drops private details from a replaced payment request', async () => {
+    const adapter = await h.start();
+    const id = await adapter.deliver('team@g.us', null, {
+      kind: 'chat',
+      content: { text: 'Finish this step in Link\nOpen app.example\nhttps://app.example/action/private' },
+      deliveryId: 'verify',
+    });
+    await h.socket().emit('messages.upsert', {
+      type: 'notify',
+      messages: [
+        incoming('reply', '', { message: { extendedTextMessage: { text: 'All set', contextInfo: { stanzaId: id } } } }),
+        incoming('reaction', '', {
+          message: { reactionMessage: { key: { remoteJid: 'team@g.us', id, fromMe: true }, text: '👍' } },
+        }),
+      ],
+    });
+    expect(h.content()).toContainEqual(
+      expect.objectContaining({ text: 'All set', replyTo: expect.objectContaining({ id, text: '' }) }),
+    );
+    expect(h.content()).toContainEqual(
+      expect.objectContaining({
+        reaction: expect.objectContaining({ target: expect.objectContaining({ excerpt: '' }) }),
+      }),
+    );
+    expect(JSON.stringify(h.content())).not.toContain('app.example');
+  });
+  it.each(['Friday works', 'Cancel payment'])('preserves a member’s own words, name and key for “%s”', async (text) => {
     await h.start();
-    await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', 'Friday works')] });
+    await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', text)] });
     await h.socket().emit('messages.upsert', {
       type: 'notify',
       messages: [
@@ -166,7 +192,7 @@ describe('durable WhatsApp inbound and trusted context', () => {
     });
     expect(h.content()[1].replyTo).toEqual({
       id: 'original',
-      text: 'Friday works',
+      text,
       sender: 'Pat',
       senderId: 'whatsapp:12000',
     });

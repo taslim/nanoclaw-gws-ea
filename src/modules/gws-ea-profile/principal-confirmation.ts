@@ -15,8 +15,8 @@ export interface PrincipalConfirmation {
   /** Stored exactly as given, so a grant binds to this one change. */
   readonly payload: Record<string, unknown>;
   readonly title: string;
-  /** What the assistant would like to do, worded to follow "I'd like": "to record …". */
-  readonly asks: string;
+  /** The decision’s consequences, in the assistant’s voice. */
+  readonly question: string;
   /** The change as main's note about the request holds it (request-context.ts). */
   readonly details: RequestDetails;
 }
@@ -44,7 +44,7 @@ export async function requestPrincipalConfirmation(
     action: card.action,
     payload: card.payload,
     title: card.title,
-    question: `I'd like ${card.asks}`,
+    question: card.question,
     details: card.details,
     approverUserId,
   });

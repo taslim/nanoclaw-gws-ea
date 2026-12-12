@@ -223,10 +223,8 @@ describe('create_agent — guard-based authorization (wrapped delivery action)',
     await runCreateAgent({ name: 'Scout <users/all>\n*now* team', instructions: 'help' });
 
     expect(mockRequestApproval.mock.calls[0][0]).toMatchObject({
-      title: 'Create an agent',
-      question:
-        'Name: "Scout <users/all> *now* team"\n' +
-        "I'd like to create a new agent for this, with its own workspace and container.",
+      title: 'Create this agent?',
+      question: 'Name: "Scout <users/all> *now* team"\nThe agent will have its own workspace and container.',
       details: { supplied: { name: { text: 'Scout <users/all>\n*now* team', source: 'agent' } } },
     });
   });

@@ -334,8 +334,7 @@ export async function reservationGuaranteeRequest(
       }
       await getDb().run("UPDATE gws_ea_browser_guarantee_proposals SET status = 'withdrawn' WHERE status = 'open'");
     });
-    for (const row of detached)
-      await finishApprovalWithdrawal(row, 'Withdrawn: the standing reservation guarantee was revoked.');
+    for (const row of detached) await finishApprovalWithdrawal(row, 'Permission withdrawn.');
     return { status: 'revoked' };
   }
   if (!(await browserAvailability()).available)
@@ -392,18 +391,21 @@ export async function reservationGuaranteeRequest(
       new Date().toISOString(),
     );
   });
-  for (const row of detached)
-    await finishApprovalWithdrawal(row, 'Withdrawn: a newer standing-guarantee proposal replaced this card.');
+  for (const row of detached) await finishApprovalWithdrawal(row, 'A newer request replaced this one.');
   const approvalId = await requestApproval({
     session,
     agentName: session.agent_group_id,
     action: GUARANTEE_APPROVAL,
     payload,
-    title: 'Allow conditional reservation guarantees?',
-    question: `I'd like permission to confirm reservations with nothing due at booking and a total conditional cancellation or no-show fee of at most ${formatMoney(maximum, content.currency)} (${content.currency}) per reservation, within the venue, party size and time bounds you delegate. Per-person fees count for the whole party. This never covers holds, deposits, prepayments, trials or subscriptions. You can revoke this permission at any time.`,
+    title: 'Allow cancellation and no-show fees on future reservations?',
+    question: [
+      `Up to ${formatMoney(maximum, content.currency)} (${content.currency}) per reservation for the whole group. Nothing due at booking.`,
+      'I’ll book only the venue, party size, and times you specify. Holds, deposits, prepayments, trials, and subscriptions need separate approval.',
+      'This replaces any previous limit. You can withdraw permission at any time.',
+    ].join('\n'),
     approverUserId: decision.approverUserId,
     expiresAt: expires,
-    originLine: 'From your reservation-guarantee request.',
+    originLine: 'From your reservation request',
     details: { facts: { currency: content.currency, max_total: content.max_total } },
   });
   if (approvalId)

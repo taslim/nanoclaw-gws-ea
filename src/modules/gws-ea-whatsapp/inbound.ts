@@ -2,6 +2,7 @@ import { chatAcceptsInbound } from '../gws-ea-chats/db.js';
 import { normalizeMessageContent, type WAMessage } from '@whiskeysockets/baileys';
 
 import type { ChannelSetup, InboundMessage } from '../../channels/adapter.js';
+import { requestExcerpt } from '../../channels/ask-question.js';
 import type { Answers } from '../../channels/answers.js';
 import { log } from '../../log.js';
 import type { WhatsAppSocket } from './adapter.js';
@@ -170,7 +171,9 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
       forwarded,
       ...(mentions.size ? { mentions: [...mentions] } : {}),
       ...(attachments.length ? { attachments } : {}),
-      ...(quotedId ? { replyTo: { id: quotedId, ...(quoted ? { text: quoted.text, ...author(quoted) } : {}) } } : {}),
+      ...(quotedId
+        ? { replyTo: { id: quotedId, ...(quoted ? { text: requestExcerpt(quoted.text), ...author(quoted) } : {}) } }
+        : {}),
       ...(reaction?.key?.id
         ? {
             reaction: {
@@ -178,7 +181,7 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
               target: {
                 ...(target ? author(target) : { sender: 'unknown' }),
                 self: target?.fromMe === true,
-                excerpt: target?.text.slice(0, 280) ?? '',
+                excerpt: requestExcerpt(target?.text ?? '').slice(0, 280),
               },
             },
           }

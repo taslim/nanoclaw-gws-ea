@@ -1,3 +1,4 @@
+import { MAX_CARD_TITLE_CHARS } from '../../card-text.js';
 import { getDb } from '../../db/connection.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { getSession } from '../../db/sessions.js';
@@ -14,6 +15,7 @@ import {
   hasPurchaseDueNow,
   hasPurchaseTotal,
   recurringCadence,
+  type FinancialCommitment,
   type PurchaseBounds,
   type PurchaseFacts,
 } from './fingerprint.js';
@@ -42,7 +44,18 @@ export interface PurchaseCard {
  * Where a browser errand's card (purchase, consent or watch) says it comes from: the errand, in words the
  * principal knows, never its internal thread.
  */
-export const ERRAND_ORIGIN_LINE = "From a website errand I'm working on for you.";
+export { BROWSER_REQUEST_ORIGIN as ERRAND_ORIGIN_LINE } from '../../channels/ask-question.js';
+// Keep the full domain on channels that clip long titles.
+export function siteCard(
+  site: string,
+  title: string,
+  fallback: string,
+  question: string,
+): { title: string; question: string } {
+  return title.length <= MAX_CARD_TITLE_CHARS
+    ? { title, question }
+    : { title: fallback, question: [site, question].filter(Boolean).join('\n') };
+}
 /** The longest seller-controlled string a card quotes without a bound of its own; each is quoted (`quoted`). */
 export const SELLER_TEXT_LIMIT = 360;
 function cardSpan(start: string, end: string, startZone: string, endZone: string): string {
@@ -91,16 +104,13 @@ export const NO_EARLIER_PURCHASES: EarlierPurchases = { unresolved: 0, recordedN
 function earlierLines(earlier: EarlierPurchases, clock: PrincipalClock): string[] {
   const lines = earlier.recordedNotPlaced.map(
     (recorded) =>
-      `Earlier purchase here, tried ${formatLocalTimeWithZone(recorded.attemptedAt, clock(recorded.attemptedAt))}: I recorded it as not placed, from ${recorded.source === 'email' ? "the merchant's email" : 'what you told me'}.`,
+      `${recorded.source === 'email' ? 'The merchant emailed to say' : 'You told me'} the earlier purchase on ${formatLocalTimeWithZone(recorded.attemptedAt, clock(recorded.attemptedAt))} didn’t go through.`,
   );
   if (!earlier.unresolved) return lines;
-  const count =
-    earlier.unresolved > 1
-      ? `${earlier.unresolved} earlier purchases on this site have`
-      : 'An earlier purchase on this site has';
+  const count = earlier.unresolved > 1 ? `${earlier.unresolved} purchases here are` : 'An earlier purchase here is';
   return [
+    `Possible duplicate. ${count} still unconfirmed. Approving lets me try once more. You could pay twice.`,
     ...lines,
-    `Possible duplicate: ${count} no recorded outcome. Approving permits exactly one new attempt and may buy the same thing twice.`,
   ];
 }
 /** What the card knows beyond its facts. */
@@ -115,40 +125,82 @@ function isAssistantAddress(address: string, identity: CardContext): boolean {
     Boolean(identity.alias) && identityMatchKey(`email:${address}`) === identityMatchKey(`email:${identity.alias}`)
   );
 }
+const commitmentLabels = {
+  retail: 'Purchase terms',
+  hold: 'Card hold',
+  deposit: 'Deposit',
+  prepayment: 'Prepayment',
+  conditional_fee: 'Conditional fee',
+  trial: 'Trial',
+  subscription: 'Subscription',
+} satisfies Record<FinancialCommitment['kind'], string>;
+
+/** A checkout often uses one sentence for the terms, trigger and cancellation policy. Quote it once. */
+export function commitmentLines(
+  term: FinancialCommitment,
+  partySize: number | undefined,
+  money: ((amount: number) => string) | undefined,
+  clock: PrincipalClock,
+  termsLimit = 700,
+): string[] {
+  const label =
+    term.conditionalTrigger === 'no_show'
+      ? 'No-show fee'
+      : term.conditionalTrigger === 'cancellation'
+        ? 'Cancellation fee'
+        : commitmentLabels[term.kind];
+  const lines = [`${label}: ${quoted(term.terms, termsLimit)}`];
+  if (term.amountMinor !== undefined && money)
+    lines.push(
+      `Amount: ${money(term.amountMinor)}${term.perPerson ? ` per person × ${partySize ?? 'unknown party size'}` : ' total'}`,
+    );
+  if (term.trigger && term.trigger !== term.terms && term.trigger !== term.cancellationTerms)
+    lines.push(`Applies when: ${quoted(term.trigger, SELLER_TEXT_LIMIT)}`);
+  if (term.cancellationDeadline)
+    lines.push(
+      `Cancellation deadline: ${formatLocalTimeWithZone(term.cancellationDeadline, clock(term.cancellationDeadline))}`,
+    );
+  if (term.cancellationTerms && term.cancellationTerms !== term.terms)
+    lines.push(`Cancellation terms: ${quoted(term.cancellationTerms, 700)}`);
+  if (term.conversionAt)
+    lines.push(`Trial ends: ${formatLocalTimeWithZone(term.conversionAt, clock(term.conversionAt))}`);
+  if (term.frequency) lines.push(`Repeats: ${quoted(term.frequency, SELLER_TEXT_LIMIT)}`);
+  return lines;
+}
+
 export function termLines(
   facts: PurchaseFacts,
   partySize: number | undefined,
   money: ((amount: number) => string) | undefined,
   clock: PrincipalClock,
 ): string[] {
-  const lines: string[] = [];
-  for (const term of facts.commitments) {
-    lines.push(`Financial commitment: ${term.kind}; ${quoted(term.terms, 700)}`);
-    if (term.amountMinor !== undefined && money)
-      lines.push(
-        `Amount due later/exposure: ${money(term.amountMinor)}${term.perPerson ? ` per person × ${partySize ?? 'unknown party size'}` : ' total'}`,
-      );
-    if (term.trigger) lines.push(`Trigger: ${quoted(term.trigger, SELLER_TEXT_LIMIT)}`);
-    if (term.cancellationDeadline)
-      lines.push(
-        `Cancellation deadline: ${formatLocalTimeWithZone(term.cancellationDeadline, clock(term.cancellationDeadline))}`,
-      );
-    if (term.cancellationTerms) lines.push(`Cancellation terms: ${quoted(term.cancellationTerms, 700)}`);
-    if (term.conversionAt)
-      lines.push(`Trial conversion: ${formatLocalTimeWithZone(term.conversionAt, clock(term.conversionAt))}`);
-    if (term.frequency) lines.push(`Recurring frequency: ${quoted(term.frequency, SELLER_TEXT_LIMIT)}`);
+  return facts.commitments.flatMap((term) => {
+    const covered =
+      term.kind === 'retail' && !term.perPerson && hasPurchaseTotal(facts) && term.amountMinor === facts.totalMinor;
+    return commitmentLines(term, partySize, covered ? undefined : money, clock);
+  });
+}
+
+export function choiceLines(facts: PurchaseFacts): string[] {
+  const lines = (facts.addOns ?? []).map((addOn) => `Selected extra: ${quoted(addOn, SELLER_TEXT_LIMIT)}`);
+  if (facts.agreements?.length) {
+    for (const agreement of facts.agreements) lines.push(`Agreement: ${quoted(agreement.wording, 2000)}`);
+    lines.push(
+      `If you approve, I’ll agree each time I see these exact words on ${facts.site} until you ask me to stop.`,
+    );
   }
   return lines;
 }
-export function choiceLines(facts: PurchaseFacts): string[] {
-  return [
-    ...(facts.addOns ?? []).map((addOn) => `Extra charge the site keeps selected: ${quoted(addOn, SELLER_TEXT_LIMIT)}`),
-    ...(facts.agreements ?? []).map(
-      (agreement) =>
-        `Agreement: ${quoted(agreement.wording, 2000)}. Approving agrees to it, here and whenever this exact wording appears on ${facts.site} again, until you withdraw it.`,
-    ),
-  ];
+
+/** Missing amounts on screenshot-backed cards are unknown even when the stored number is zero. */
+function totalLines(facts: PurchaseFacts, money: (amount: number) => string): string[] {
+  if (!hasPurchaseTotal(facts)) return [];
+  const total = `${money(facts.totalMinor)} (${facts.currency})`;
+  if (!hasPurchaseDueNow(facts)) return [`Total: ${total}`];
+  if (facts.dueNowMinor === facts.totalMinor) return [`Total due now: ${total}`];
+  return [`Total: ${total}`, `Due now: ${money(facts.dueNowMinor)}`];
 }
+
 /** An unreviewed checkout's card. The assistant's own web address reads as the assistant's; no internal id appears. */
 function renderGenericCard(
   facts: PurchaseFacts,
@@ -162,8 +214,6 @@ function renderGenericCard(
   const review = generic.review;
   const hasCurrency = currencyExponent(facts.currency) !== undefined;
   const money = hasCurrency ? (amount: number): string => formatMoney(amount, facts.currency) : undefined;
-  const hasTotal = hasPurchaseTotal(facts);
-  const hasDueNow = hasPurchaseDueNow(facts);
   const assistant = (address: string): boolean => isAssistantAddress(address, card);
   const booking = generic.booking;
   const entry = generic.paymentEntry;
@@ -175,15 +225,16 @@ function renderGenericCard(
         ? facts.account
         : quoted(facts.account, SELLER_TEXT_LIMIT);
   const lines = [
-    review
-      ? "I'd like to place this purchase, but I couldn't read every detail automatically. Check the attached screenshot before approving."
-      : entry
-        ? `I'd like to place this purchase. These are the details as I read them from the checkout; the card I pay with can't be charged more than the total.${card.pictured ? ' Check the attached picture before approving.' : ''}`
-        : "I'd like to place this purchase using the facts I read from the checkout.",
     ...(change ? [change] : []),
     ...earlierLines(earlier, clock),
     `Site: ${facts.site}`,
-    ...(generic.platform ? [`Checkout on: ${generic.platform} (for ${facts.site})`] : []),
+    ...(money ? totalLines(facts, money) : []),
+    ...(generic.platform ? [`Checkout on: ${generic.platform}`] : []),
+    ...(review ? [`I couldn’t verify ${review.missing.join(', ')}. Check the screenshot before approving.`] : []),
+    ...(entry
+      ? ['I read the items and amount from the checkout. The card can’t be charged more than this total.']
+      : []),
+    ...(entry && card.pictured && !review ? ['Check the screenshot before approving.'] : []),
     ...(review ? [`Button I'll press: ${quoted(facts.control.label, SELLER_TEXT_LIMIT)}`] : []),
     ...(entry ? [] : [`Account: ${accountText}`]),
     ...(generic.contactEmail
@@ -198,9 +249,9 @@ function renderGenericCard(
           ]
         : []),
     ...generic.items.map((item) => `Item: ${quoted(item, SELLER_TEXT_LIMIT)}`),
-    ...(hasTotal && money ? [`Total: ${money(facts.totalMinor)} (${facts.currency})`] : []),
-    ...(hasDueNow && money ? [`Due now: ${money(facts.dueNowMinor)}`] : []),
-    ...(generic.payment ? [`Payment: ${quoted(generic.payment, SELLER_TEXT_LIMIT)}`] : []),
+    ...(generic.payment
+      ? [entry ? quoted(generic.payment, SELLER_TEXT_LIMIT) : `Payment: ${quoted(generic.payment, SELLER_TEXT_LIMIT)}`]
+      : []),
     ...(generic.note ? [`Note: ${quoted(generic.note, 700)}`] : []),
     ...(booking?.venue ? [`Venue: ${quoted(booking.venue, SELLER_TEXT_LIMIT)}`] : []),
     ...(booking?.partySize !== undefined ? [`Party size: ${booking.partySize}`] : []),
@@ -211,12 +262,11 @@ function renderGenericCard(
         : []),
     ...choiceLines(facts),
     ...termLines(facts, bookedReservation(facts)?.partySize ?? booking?.partySize, money, clock),
-    ...(review ? [`Could not verify automatically: ${review.missing.join(', ')}.`] : []),
   ];
   if (entry?.recurring && money)
-    lines.push(`Repeats: ${recurringCadence(entry.recurring)}, at most ${money(facts.totalMinor)} each time.`);
+    lines.push(`Repeats ${recurringCadence(entry.recurring)}, up to this total each time.`);
   else if (!review && !entry && !facts.commitments.length)
-    lines.push('Due later: none shown. The checkout states no hold, deposit, fee, trial or subscription.');
+    lines.push('No hold, deposit, fee, trial, or subscription shown.');
   return lines.join('\n');
 }
 /** Deadlines, charge dates and conversions read on the principal's clock; events on the venue's. */
@@ -231,15 +281,13 @@ export function renderPurchaseCard(
   if (facts.generic) return renderGenericCard(facts, earlier, clock, change, card);
   const money = (amount: number): string => formatMoney(amount, facts.currency);
   const lines = [
-    "I'd like to place this purchase using the facts I read from the merchant's review page.",
     ...(change ? [change] : []),
     ...earlierLines(earlier, clock),
     `Site: ${quoted(facts.origin, SELLER_TEXT_LIMIT)}`,
+    ...totalLines(facts, money),
     `Account: ${isAssistantAddress(facts.account, card) ? "your assistant's account" : quoted(facts.account, SELLER_TEXT_LIMIT)}`,
     `Button I'll press: ${quoted(facts.control.label, SELLER_TEXT_LIMIT)}`,
-    ...facts.items.map((item) => `Item: ${quoted(item.title, SELLER_TEXT_LIMIT)}; quantity ${item.quantity}`),
-    `Total: ${money(facts.totalMinor)} (${facts.currency})`,
-    `Due now: ${money(facts.dueNowMinor)}`,
+    ...facts.items.map((item) => `Item: ${quoted(item.title, SELLER_TEXT_LIMIT)} × ${item.quantity}`),
     ...(facts.reservation
       ? [
           `Venue: ${quoted(facts.reservation.venueName, SELLER_TEXT_LIMIT)}`,
@@ -248,8 +296,8 @@ export function renderPurchaseCard(
         ]
       : []),
     facts.cardEnding === null ? 'Payment card: not required' : `Card ending: ${facts.cardEnding}`,
-    facts.address === null ? 'Address: not applicable' : `Address: ${quoted(facts.address, SELLER_TEXT_LIMIT)}`,
-    `Delivery: ${facts.delivery ? quoted(facts.delivery.text, SELLER_TEXT_LIMIT) : 'Not applicable'}`,
+    ...(facts.address === null ? [] : [`Address: ${quoted(facts.address, SELLER_TEXT_LIMIT)}`]),
+    ...(facts.delivery ? [`Delivery: ${quoted(facts.delivery.text, SELLER_TEXT_LIMIT)}`] : []),
     ...(bounds.deliveryWindow
       ? [
           `Approved delivery window: ${quoted(bounds.deliveryWindow.start, SELLER_TEXT_LIMIT)} through ${quoted(bounds.deliveryWindow.end, SELLER_TEXT_LIMIT)}`,
@@ -261,7 +309,7 @@ export function renderPurchaseCard(
   ];
   if (facts.noCommitmentTerms) lines.push(`No financial commitment: ${quoted(facts.noCommitmentTerms, 1200)}`);
   if (facts.commitments.length && facts.commitments.every((term) => term.kind === 'retail'))
-    lines.push('Due later: none. One-time retail purchase; no hold, deposit, conditional fee, trial or subscription.');
+    lines.push('One-time purchase. Nothing due later.');
   return lines.join('\n');
 }
 

@@ -118,7 +118,7 @@ export function startHostSweep(): void {
         }
         await retryPendingAdoptions();
       },
-      // Finalize any "Reject with reason…" holds whose reply window elapsed
+      // Finalize any "Decline with a reason" holds whose reply window elapsed
       // (admin ghosted, or the host restarted mid-capture). Central-DB scan,
       // once per tick — not per session.
       // MODULE-HOOK:approvals-reason-sweep:start

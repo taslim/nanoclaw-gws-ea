@@ -7,6 +7,7 @@
  * approved request is checked again when it runs, and runs once however often a restart replays it. Main changes
  * its MCP servers no other way: the policy here refuses its raw config commands and self-modification requests.
  */
+import { quoteForCard } from '../../card-text.js';
 import { ActionRefusal, forbidden, invalidArgs, requestIdOf, writeActionResponse } from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
 import { registerMcpServerPolicy } from '../../cli/guard.js';
@@ -306,11 +307,11 @@ function authorizationHost(signIn: SignInServer): string {
 function signInLine(method: SignInMethod): string {
   switch (method.kind) {
     case 'none':
-      return 'It asks for no sign-in.';
+      return 'No sign-in needed.';
     case 'token':
-      return 'It signs in with a token you would enter on your Connections page.';
+      return 'Enter your token in Connections after adding the app.';
     case 'oauth':
-      return `You would sign in at ${authorizationHost(method.signIn)}.`;
+      return `Sign in at ${authorizationHost(method.signIn)} after adding the app.`;
   }
 }
 
@@ -499,10 +500,9 @@ export function createAppActions(dependencies: AppActionDependencies) {
     await hold(session, request, ADD_APP_ACTION, payload, {
       title: 'Add this app?',
       question: [
-        `I'd like to add an app at ${admission.host}.`,
+        `${quoted(request.name, NAME_MAX)} at ${admission.host}`,
         signInLine(probe.method),
-        `The name I gave it: ${quoted(request.name, NAME_MAX)}`,
-        "Your operator hasn't reviewed this server, and I'll send it information when I use it.",
+        'Your operator hasn’t reviewed this server. I’ll send it information when I use the app.',
       ].join('\n'),
       facts: { host: admission.host, sign_in: signInHost(probe.method), name: request.name },
     });
@@ -564,11 +564,8 @@ export function createAppActions(dependencies: AppActionDependencies) {
     }
     const payload = { action: DELETE_APP_ACTION, requestId: request.requestId, app: app.serverKey, id: app.id };
     await hold(session, request, DELETE_APP_ACTION, payload, {
-      title: 'Delete this app?',
-      question: [
-        `I'd like to delete your app at ${app.host}, named ${quoted(app.name, NAME_MAX)}.`,
-        'It would be disconnected and removed from your Connections page.',
-      ].join('\n'),
+      title: 'Remove this app from Connections?',
+      question: `I’ll disconnect ${quoted(app.name, NAME_MAX)} at ${app.host} and remove it from your list.`,
       facts: { host: app.host, name: app.name },
     });
   }
@@ -628,19 +625,15 @@ export function createAppActions(dependencies: AppActionDependencies) {
       ask_first: request.askFirst,
       ...(request.reason === undefined ? {} : { reason: request.reason }),
     };
-    const title = request.askFirst
-      ? `Start asking before ${app.name} runs ${tool.name}?`
-      : `Stop asking before ${app.name} runs ${tool.name}?`;
-    const lines = [
-      request.askFirst
-        ? `I'd like to start checking with you before running ${tool.name} on ${app.name} (${app.host}).`
-        : `I'd like to run ${tool.name} on ${app.name} (${app.host}) without asking you first.`,
-      ...(request.reason ? [`Assistant's note: ${quoted(request.reason, 200)}`] : []),
-      'You can always change this anytime on your Connections page.',
-    ];
     await hold(session, request, APP_TOOL_ASK_ACTION, payload, {
-      title: title.slice(0, 120),
-      question: lines.join('\n'),
+      title: request.askFirst ? 'Ask you each time I use this tool?' : 'Let me use this tool without asking first?',
+      question: [
+        `${quoted(app.name, NAME_MAX)} at ${app.host}`,
+        // Whitespace is significant in a tool name, including a trailing space.
+        `Tool: ${quoteForCard(tool.name)}`,
+        ...(request.reason ? [`My note: ${quoted(request.reason, 200)}`] : []),
+        'This applies to future requests. You can change it in Connections.',
+      ].join('\n'),
       facts: { app: app.name, tool: tool.name, ask_first: String(request.askFirst) },
     });
   }

@@ -184,7 +184,7 @@ describe('command-gate denial', () => {
         'testchat:C1',
         null,
         'chat',
-        JSON.stringify({ text: 'Permission denied: /clear requires admin access.' }),
+        JSON.stringify({ text: 'You need admin access to run /clear.' }),
         undefined,
         'testchat',
         undefined,

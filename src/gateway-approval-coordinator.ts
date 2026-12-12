@@ -40,7 +40,7 @@ export const GATEWAY_APPROVAL_ACTION = 'gateway_request';
 
 const OPTIONS: RawOption[] = [
   { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve', style: 'primary' },
-  { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject', style: 'danger' },
+  { label: 'Decline', selectedLabel: '❌ Declined', value: 'reject', style: 'danger' },
 ];
 const MAX_TITLE_CHARS = 200;
 const MAX_QUESTION_CHARS = 2_600;
@@ -482,7 +482,7 @@ async function processGatewayRequest(
               request.delivery?.threadId ?? null,
               'chat',
               JSON.stringify({
-                text: 'Approval request not shown: this channel cannot display the complete request. No approval was granted.',
+                text: 'The full request won’t fit in this chat. It wasn’t approved.',
               }),
               undefined,
               target.messagingGroup.instance,
@@ -630,12 +630,12 @@ export async function handleGatewayApprovalResponse(payload: ResponsePayload): P
       state.decided = true;
     }
     if (approvalSource?.durable) {
-      await editGatewayApprovalCard(approval, decision === 'approve' ? '✅ Approved' : '❌ Rejected');
+      await editGatewayApprovalCard(approval, decision === 'approve' ? '✅ Approved' : '❌ Declined');
       await deliverDurableDecision({ ...approval, status: decision === 'approve' ? 'approved' : 'rejected' });
       if (state) settle(approval.approval_id, state, decision);
       return 'accepted';
     }
-    await editGatewayApprovalCard(approval, decision === 'approve' ? '✅ Approved' : '❌ Rejected');
+    await editGatewayApprovalCard(approval, decision === 'approve' ? '✅ Approved' : '❌ Declined');
     await deletePendingApproval(approval.approval_id);
     if (state) settle(approval.approval_id, state, decision);
     else {
@@ -650,7 +650,7 @@ export async function handleGatewayApprovalResponse(payload: ResponsePayload): P
       if (decision === 'approve' && !delivered) {
         await editGatewayApprovalCard(
           approval,
-          '✅ Approved, but the request ended when I restarted. Ask me to retry it.',
+          'You approved this request. I couldn’t confirm the result. Check before trying again.',
         );
       }
     }
@@ -710,12 +710,12 @@ export async function editExpiredGatewayApprovalCard(
 ): Promise<void> {
   const resolution =
     reason === 'no response'
-      ? '⏱️ Timed out — no response'
+      ? 'This request expired without a decision.'
       : reason === 'host restarted'
-        ? '⏱️ Timed out — I restarted before it was answered'
+        ? 'This request expired when I restarted.'
         : reason === 'request changed'
-          ? '❌ Expired — request changed'
-          : '❌ Denied — approval bridge failed';
+          ? 'The request changed. This approval expired.'
+          : 'The approval service was unavailable. This request wasn’t approved.';
   await editGatewayApprovalCard(row, resolution);
 }
 
@@ -885,8 +885,8 @@ async function resolveGatewayRequest(requestId: string): Promise<void> {
       decision === 'approve'
         ? '✅ Approved'
         : current.status === 'rejected'
-          ? '❌ Rejected'
-          : 'Request ended at the gateway.',
+          ? '❌ Declined'
+          : 'This request ended before I received a decision.',
     );
     await deletePendingApproval(row.approval_id);
     if (state) settle(row.approval_id, state, decision);

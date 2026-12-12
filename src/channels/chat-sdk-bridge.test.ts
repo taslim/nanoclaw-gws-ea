@@ -1938,6 +1938,20 @@ describe('createChatSdkBridge — reactions an adapter reads itself', () => {
     }
   });
 
+  it('removes a private verification prompt before clipping a reaction excerpt', async () => {
+    const source = await startReactionSource();
+    try {
+      const text =
+        'Open Link (app.example)\nhttps://app.example/private\n' + 'Order '.repeat(50) + 'From your browser task';
+      await source.react(
+        thumbsUp('fixture:spaces/AAAAjuno:dm', { userId: 'users/9', fullName: 'Morgan', isMe: true }, text),
+      );
+      expect(source.routed[0]?.message.content).toMatchObject({ reaction: { target: { excerpt: '' } } });
+    } finally {
+      await source.bridge.teardown();
+    }
+  });
+
   it('carries an excerpt of a long message, cut to 200 characters', async () => {
     const source = await startReactionSource();
     try {
@@ -3261,11 +3275,16 @@ describe('createChatSdkBridge — requests as text', () => {
 
   it.each([
     [
+      'a single cancellation action',
+      [{ label: 'Cancel payment', value: 'reject' }],
+      'Quote this message with “Cancel payment”.',
+    ],
+    [
       'an approval whose rejection takes a reason',
       APPROVAL_OPTIONS,
-      'Quote this message with yes or no, or react 👍 or 👎. To say why, quote it with no and your reason.',
+      'React 👍 or 👎, or quote this message with yes or no. You can add a reason after no.',
     ],
-    ['a plain approval', APPROVAL_OPTIONS.slice(0, 2), 'Quote this message with yes or no, or react 👍 or 👎.'],
+    ['a plain approval', APPROVAL_OPTIONS.slice(0, 2), 'React 👍 or 👎, or quote this message with yes or no.'],
     [
       'any other request, numbering its options,',
       [
@@ -3273,7 +3292,7 @@ describe('createChatSdkBridge — requests as text', () => {
         { label: 'Connect new agent', value: 'new_agent' },
         { label: 'Reject', value: 'reject' },
       ],
-      '1. Connect to main\n2. Connect new agent\n3. Reject\n\nQuote this message with the number or name of your choice.',
+      '1. Connect to main\n2. Connect new agent\n3. Reject\n\nQuote this message with your choice’s number or name.',
     ],
   ] as const)('posts %s in words, with no code and no card, and records it', async (_asked, options, howToAnswer) => {
     const { bridge, posts, posted } = await textBridge();
@@ -3493,7 +3512,8 @@ describe('createChatSdkBridge — requests as text', () => {
           threadId: DM,
           messageId: 'spaces/AAAAjuno/messages/morgan.1',
           message: {
-            markdown: '**Credentials request**\n\nPOST api.example.com/v1/charges\n\n⏱️ Timed out — no response',
+            markdown:
+              '**Credentials request**\n\nPOST api.example.com/v1/charges\n\nThis request expired without a decision.',
           },
         },
       ]);
@@ -3553,8 +3573,8 @@ describe('createChatSdkBridge — pictures on requests', () => {
     { label: 'Approve', selectedLabel: '✅ Approved', value: 'approve' },
     { label: 'Reject', selectedLabel: '❌ Rejected', value: 'reject' },
   ];
-  const HOW_TO_ANSWER = 'Quote this message with yes or no, or react 👍 or 👎.';
-  const NO_PICTURE = "I couldn't attach the picture that goes with this.";
+  const HOW_TO_ANSWER = 'React 👍 or 👎, or quote this message with yes or no.';
+  const NO_PICTURE = 'I couldn’t attach the picture.';
   const PICTURE: OutboundFile = { filename: 'checkout.png', mimeType: 'image/png', data: Buffer.from('png bytes') };
 
   type Attaching = 'attaches' | 'fails' | 'unattached';
@@ -3669,7 +3689,7 @@ describe('createChatSdkBridge — pictures on requests', () => {
   it.each([
     ['the adapter cannot attach files', undefined, 1, [PICTURE], NO_PICTURE],
     ['its bytes did not come with it, as on a re-post after a restart', 'attaches', 1, undefined, NO_PICTURE],
-    ['only some of them came with it', 'attaches', 2, [PICTURE], "I couldn't attach the pictures that go with this."],
+    ['only some of them came with it', 'attaches', 2, [PICTURE], 'I couldn’t attach the pictures.'],
   ] as const)(
     'says the pictures a request names are unavailable when %s',
     async (_when, attaching, pictures, files, line) => {

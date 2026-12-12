@@ -24,7 +24,7 @@ import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-prof
 import { browserAvailability } from './availability.js';
 import { hasBrowserAccess } from './access.js';
 import { browserDelegateGuard } from './cancel.js';
-import { ERRAND_ORIGIN_LINE, SELLER_TEXT_LIMIT } from './cards.js';
+import { siteCard, ERRAND_ORIGIN_LINE, SELLER_TEXT_LIMIT } from './cards.js';
 import {
   getConsentStop,
   liveConsentGrants,
@@ -91,11 +91,10 @@ function siteKey(raw: string): string {
 
 function consentQuestion(stop: ConsentStop): string {
   return [
-    `To continue your errand, ${stop.site} asks me to agree to this:`,
     quoted(stop.wording, 2000),
     // A form another site serves inside this one, such as a booking widget, is named by its own address.
-    ...(siteKey(stop.origin) !== stop.site ? [`It is in a form from ${quoted(stop.origin, SELLER_TEXT_LIMIT)}.`] : []),
-    `If you approve, I'll tick it there now and whenever this exact wording appears on ${stop.site} again, until you ask me to stop. If the wording changes, I'll ask you again.`,
+    ...(siteKey(stop.origin) !== stop.site ? [`Form from ${quoted(stop.origin, SELLER_TEXT_LIMIT)}`] : []),
+    'If you approve, I’ll agree each time I see these exact words here until you ask me to stop. If the wording changes, I’ll ask again.',
   ].join('\n');
 }
 
@@ -166,8 +165,7 @@ export async function executeConsentRequest(
       agentName: 'browser',
       action: CONSENT_APPROVAL,
       payload: approval,
-      title: `Agree to this on ${stop.site}?`,
-      question: consentQuestion(stop),
+      ...siteCard(stop.site, `Agree to this on ${stop.site}?`, 'Agree to these terms?', consentQuestion(stop)),
       approverUserId: decision.approverUserId,
       expiresAt: new Date(Date.now() + CONSENT_CARD_LIFE_MS).toISOString(),
       originLine: ERRAND_ORIGIN_LINE,

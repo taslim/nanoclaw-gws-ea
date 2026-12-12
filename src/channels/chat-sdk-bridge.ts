@@ -39,7 +39,8 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import {
-  approveRejectRequest,
+  answerInstructions,
+  requestExcerpt,
   CardTooLongError,
   cardQuestionTooLong,
   normalizeOptions,
@@ -666,24 +667,13 @@ export async function readPostedRequest(
   return (await state.get<PostedRequest>(postedRequestKey(adapterName, messageId))) ?? undefined;
 }
 
-function howToAnswer(options: readonly NormalizedOption[]): string {
-  const approval = approveRejectRequest(options);
-  if (approval) {
-    const yesOrNo = 'Quote this message with yes or no, or react 👍 or 👎.';
-    return approval.takesReason ? `${yesOrNo} To say why, quote it with no and your reason.` : yesOrNo;
-  }
-  if (options.length === 0) return '';
-  const list = options.map((option, index) => `${index + 1}. ${option.label}`).join('\n');
-  return `${list}\n\nQuote this message with the number or name of your choice.`;
-}
-
 function textRequest(
   title: string,
   question: string,
   options: readonly NormalizedOption[],
   missing: string | undefined,
 ): string {
-  return [`**${title}**`, question, missing, howToAnswer(options)].filter(Boolean).join('\n\n');
+  return [`**${title}**`, question, missing, answerInstructions(options)].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -711,9 +701,7 @@ function requestPictures(
 }
 
 function picturesMissing(named: number): string {
-  return named === 1
-    ? "I couldn't attach the picture that goes with this."
-    : "I couldn't attach the pictures that go with this.";
+  return named === 1 ? 'I couldn’t attach the picture.' : 'I couldn’t attach the pictures.';
 }
 
 function textOutcome({ title, question, resolution }: TerminalApprovalCard): string {
@@ -1363,7 +1351,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     // Extract reply context via platform-specific hook
     if (config.extractReplyContext && message.raw) {
       const replyTo = config.extractReplyContext(message.raw as Record<string, unknown>);
-      if (replyTo) serialized.replyTo = replyTo;
+      if (replyTo) serialized.replyTo = { ...replyTo, text: requestExcerpt(replyTo.text) };
     }
     if (config.extractMentions && message.raw) {
       const mentions = config.extractMentions(message.raw as Record<string, unknown>);
@@ -1418,7 +1406,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             self,
             sender: target.fullName || target.userName || target.userId,
             senderId: target.userId,
-            excerpt: excerpt(reaction.message.text),
+            excerpt: excerpt(requestExcerpt(reaction.message.text)),
           },
         },
       },

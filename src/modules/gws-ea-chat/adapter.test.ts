@@ -437,6 +437,26 @@ describe('messages', () => {
     expect(content().mentions).toEqual(['users/2001', 'you']);
   });
 
+  it('keeps a quoted reply id without echoing the payment link to the agent', async () => {
+    await start();
+    api.addMessage(
+      chatMessage(DM, 'verify.2', {
+        text: 'Done',
+        quotedMessageMetadata: {
+          name: DM + '/messages/assistant.1',
+          quoteType: 'REPLY',
+          quotedMessageSnapshot: {
+            sender: ASSISTANT,
+            text: 'Open Link\nhttps://app.example/private\nFrom your browser task',
+          },
+        },
+      }),
+    );
+    await deliver!(messageEvent(DM + '/messages/verify.2'));
+    expect(content().replyTo).toMatchObject({ id: DM + '/messages/assistant.1', text: '', self: true });
+    expect(JSON.stringify(content())).not.toContain('app.example');
+  });
+
   it('preserves forwarded audio facts, caption, authenticated participant and original source ID', async () => {
     await start();
     api.media.set('ref-voice', Buffer.from('recording'));
@@ -732,7 +752,7 @@ describe('durable acceptance across Chat dispatch restart', () => {
       await deliver!(messageEvent(`${DM}/messages/denied.1`));
       await deliver!(messageEvent(`${DM}/messages/denied.1`));
 
-      expect(denials).toEqual([JSON.stringify({ text: 'Permission denied: /clear requires admin access.' })]);
+      expect(denials).toEqual([JSON.stringify({ text: 'You need admin access to run /clear.' })]);
     },
   );
 
@@ -1324,7 +1344,7 @@ describe('requests', () => {
     expect(name).toBe(`${DM}/messages/morgan.1`);
     expect(api.messages.get(name!)?.text).toBe(
       '*Install a package?*\n\nI would like jq to read the export.\n\n' +
-        'Quote this message with yes or no, or react 👍 or 👎.',
+        'React 👍 or 👎, or quote this message with yes or no.',
     );
     const state = new SqliteStateAdapter();
     await state.connect();
@@ -1433,9 +1453,8 @@ describe('a picture on an approval request', () => {
   const PRINCIPAL = 'gchat:users/2001';
   const QUESTION = 'Checkout at shop.example: 41.20 USD due now, paid with the saved card ending 4242.';
   const ORIGIN = 'From your browser errand thread-7.';
-  const HOW_TO_ANSWER =
-    'Quote this message with yes or no, or react 👍 or 👎. To say why, quote it with no and your reason.';
-  const NO_PICTURE = "I couldn't attach the picture that goes with this.";
+  const HOW_TO_ANSWER = 'React 👍 or 👎, or quote this message with yes or no. You can add a reason after no.';
+  const NO_PICTURE = 'I couldn’t attach the picture.';
   /** A checkout's picture: PNG bytes, distinct enough to find wherever they might be written. */
   const PICTURE = {
     filename: 'checkout.png',

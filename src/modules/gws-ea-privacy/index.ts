@@ -188,8 +188,8 @@ async function requestRemovalCard(ctx: CallerContext, value: PrivateValue, appro
   await requestPrincipalConfirmation(ctx, approverUserId, {
     action: REMOVAL_APPROVAL,
     payload: removalPayload(value.id),
-    title: 'Stop protecting a private detail?',
-    asks: `to stop protecting your private ${KIND_NOUNS[value.kind]} ${quoted(value.label, NAME_LIMIT)}. Once it is removed, I may share it with people other than you.`,
+    title: 'Stop protecting this detail?',
+    question: `I’ll be able to share your ${KIND_NOUNS[value.kind]} ${quoted(value.label, NAME_LIMIT)} with other people.`,
     details: { facts: { kind: value.kind, label: value.label } },
   });
   return {

@@ -1,5 +1,5 @@
 import { formatLocalTimeWithZone } from '../../timezone.js';
-import { cardEventSpan, SELLER_TEXT_LIMIT } from './cards.js';
+import { cardEventSpan, commitmentLines, SELLER_TEXT_LIMIT } from './cards.js';
 import { quoted } from '../approvals/request-text.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { boundsOf, type WatchRow } from './watch-state.js';
@@ -36,6 +36,16 @@ export function watchMessage(kind: keyof typeof watchMessages): string {
   return watchMessages[kind];
 }
 
+/** Preserve elapsed time exactly, including across changes to the venue’s clock. */
+function cancellationCutoff(beforeMs: number): string {
+  if (beforeMs === 0) return 'at arrival';
+  const minutes = beforeMs / 60_000;
+  const hours = minutes / 60;
+  return Number.isInteger(hours)
+    ? `${hours} ${hours === 1 ? 'hour' : 'hours'} before arrival`
+    : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} before arrival`;
+}
+
 /**
  * Arrival windows read on the venue's clock; conversions and the deadline on the principal's.
  * to: principal
@@ -43,29 +53,33 @@ export function watchMessage(kind: keyof typeof watchMessages): string {
 export function renderWatchCard(watch: WatchRow, venueTimeZone: string, clock: PrincipalClock): string {
   const bounds = boundsOf(watch),
     financial = bounds.financial;
+  const money = (amount: number): string => formatMoney(amount, financial.currency);
   const lines = [
-    'Approve one reservation across this errand’s watches, within these bounds:',
-    `Site: ${quoted(watch.site, SELLER_TEXT_LIMIT)}`,
     `Venue: ${quoted(bounds.venue.name, SELLER_TEXT_LIMIT)}`,
+    `Site: ${quoted(watch.site, SELLER_TEXT_LIMIT)}`,
     `Party size: ${bounds.partySize}`,
     ...bounds.windows.map(
       (window) => `Arrival window: ${cardEventSpan(window.start, window.end, venueTimeZone, clock)}`,
     ),
-    `Maximum total exposure, all guests and fees: ${formatMoney(financial.maxTotalMinor, financial.currency)} (${financial.currency})`,
+    `Up to ${money(financial.maxTotalMinor)} (${financial.currency}) for the whole group, including fees.`,
   ];
-  if (bounds.kind === 'region')
+  if (bounds.kind === 'region') {
     lines.push(
-      'A booking goes ahead without asking you again only when the site’s own checkout shows this venue, party and arrival window, with its total, amount due now and every fee within that maximum. Any other booking, a recurring charge included, comes to you on its own card.',
+      'I’ll book only if checkout confirms these details and the total, amount due now, and fees fit this limit. I’ll ask first about changes, extras, trials, or subscriptions.',
     );
-  else
-    lines.push(
-      `Maximum due now: ${formatMoney(financial.maxDueNowMinor, financial.currency)}`,
-      ...financial.policy!.commitments.map(
-        (term) =>
-          `Merchant financial terms: ${quoted(term.terms, 1200)}; ${term.kind}; amount ${term.amountMinor === undefined ? 'unreadable' : formatMoney(term.amountMinor, financial.currency)}${term.perPerson ? ` per guest × ${bounds.partySize}` : ' total'}; trigger ${quoted(term.trigger ?? '', SELLER_TEXT_LIMIT)}; cancellation ${quoted(term.cancellationTerms ?? '', SELLER_TEXT_LIMIT)}${term.cancellationBeforeMs === undefined ? '' : `; cutoff ${term.cancellationBeforeMs / 60_000} minutes before arrival`}${term.frequency ? `; frequency ${quoted(term.frequency, SELLER_TEXT_LIMIT)}` : ''}${term.conversionAt ? `; converts ${formatLocalTimeWithZone(term.conversionAt, clock(term.conversionAt))}` : ''}`,
-      ),
-    );
-  lines.push(`Watch deadline: ${formatLocalTimeWithZone(bounds.until, clock(bounds.until))}`);
+  } else {
+    lines.push(`Maximum due now: ${money(financial.maxDueNowMinor)}`);
+    for (const term of financial.policy!.commitments) {
+      lines.push(...commitmentLines(term, bounds.partySize, money, clock, 1200));
+      if (term.amountMinor === undefined) lines.push('I couldn’t read the amount.');
+      if (term.cancellationBeforeMs !== undefined)
+        lines.push(`Cancellation deadline: ${cancellationCutoff(term.cancellationBeforeMs)}`);
+    }
+  }
+  lines.push(
+    `I’ll check until ${formatLocalTimeWithZone(bounds.until, clock(bounds.until))}.`,
+    'I’ll make at most one reservation across all the places I’m watching for this task.',
+  );
   return lines.join('\n');
 }
 
@@ -98,9 +112,9 @@ export function rejectedWatchMessage(delegator: string | undefined, reason: stri
 
 /** to: principal */
 export function watchCardTitle(): string {
-  return 'Approve this reservation watch?';
+  return 'Book automatically if a table opens?';
 }
 /** to: principal */
 export function watchCardWithdrawal(): string {
-  return 'Withdrawn: this watch was cancelled.';
+  return 'Reservation watch cancelled.';
 }

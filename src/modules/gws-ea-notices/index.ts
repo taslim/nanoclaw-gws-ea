@@ -18,13 +18,13 @@
  *
  *   - one of main's own, where the principal sent one of them, a chat from a
  *     verified principal user or mail on their own email conversation: the
- *     principal, one plain sentence in their direct message, never in the
+ *     principal, one short notice in their direct message, never in the
  *     conversation the failure came from. A failure in that direct message
  *     keeps its thread there; any other goes to the top of it. A failed turn
  *     whose provider recognized an outage only whoever runs the assistant can
- *     fix (a rejected credential, a spent balance) gets a sentence saying the
- *     fix is not theirs and to send it again later, since a resend now fails
- *     the same way. The notice is one direct send through the delivery
+ *     fix (a rejected credential, a spent balance) tells them to check back
+ *     later. A lost reply may follow a completed action, so never tell the
+ *     principal to repeat it. The notice is one direct send through the delivery
  *     adapter, so it passes the outbound guard; it is never queued or retried,
  *     so a failing channel cannot turn one notice into a stream of them. Why
  *     it failed goes to the host log only.
@@ -87,10 +87,13 @@ import { gwsEaNoticesMigration } from './migration.js';
 
 registerMigration(gwsEaNoticesMigration);
 
-const FAILURE_NOTICE_TEXT = "Something went wrong on my side and I couldn't finish that. Please send it again.";
+const FAILURE_NOTICE = {
+  'delivery-failed': 'I couldn’t send my reply. Ask me for an update before repeating your request.',
+  'inbound-failed': 'I couldn’t finish processing your message. Ask me to check what went through before trying again.',
+  'turn-failed': 'I was interrupted. Ask me to check what I finished before trying again.',
+} satisfies Record<Cause, string>;
 
-const OUTAGE_NOTICE_TEXT =
-  "I can't do anything at the moment: something on my side needs fixing first, and it isn't anything you need to do. Please send this again later.";
+const OUTAGE_NOTICE_TEXT = 'I’m unavailable right now. There’s nothing you need to fix. Please check back later.';
 
 /** Characters of a provider error the host log keeps; the container writes the report, so the host bounds it. */
 const REPORTED_ERROR_LIMIT = 2000;
@@ -254,7 +257,7 @@ async function tellPrincipal(
   session: Session,
   own: readonly InboundOrigin[],
   route: Route,
-  text: string = FAILURE_NOTICE_TEXT,
+  text: string = FAILURE_NOTICE[cause],
 ): Promise<void> {
   const fresh = await unreported(own.map((message) => message.id));
   if (fresh.size === 0) return;
@@ -516,7 +519,7 @@ registerDeliveryAction(
     }
     const [first] = principal;
     if (first !== undefined) {
-      await tellPrincipal('turn-failed', session, principal, first, outage ? OUTAGE_NOTICE_TEXT : FAILURE_NOTICE_TEXT);
+      await tellPrincipal('turn-failed', session, principal, first, outage ? OUTAGE_NOTICE_TEXT : undefined);
     }
     // A turn the principal started only partly, or not at all.
     if (first === undefined || rest.length > 0) await tellMainOfItsOwn('turn-failed', batch, carriedBy(rest, false));

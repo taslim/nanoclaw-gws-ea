@@ -23,7 +23,7 @@ import { principalApproverUserId } from '../gws-ea-profile/db.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import { browserAvailability } from './availability.js';
-import { ERRAND_ORIGIN_LINE } from './cards.js';
+import { siteCard, ERRAND_ORIGIN_LINE } from './cards.js';
 import { hasPageSubmissionHold, registrableSite } from './commit-classifier.js';
 import { BrowserStore } from './db.js';
 import { closeFreeDialog } from './free-press.js';
@@ -319,17 +319,17 @@ async function finishPendingUnsafeTakeover(stopId: string): Promise<void> {
 export function takeoverCardResolution(status: ChallengeStop['status']): string {
   switch (status) {
     case 'handed_back':
-      return 'Handed back — continuing now.';
+      return 'Handed back. I’ll check the page.';
     case 'expired':
-      return 'Time’s up — the 10-minute window ended.';
+      return 'The 10-minute window ended.';
     case 'cancelled':
-      return 'Cancelled — stopped waiting.';
+      return 'Security check cancelled.';
     case 'withdrawn':
-      return 'Task cancelled — stopped waiting.';
+      return 'Task cancelled.';
     case 'disconnected':
-      return 'Tab closed — session ended.';
+      return 'The tab closed.';
     default:
-      return 'Closed — no longer open.';
+      return 'Security check closed.';
   }
 }
 
@@ -856,21 +856,16 @@ export async function executeTakeoverRequest(
       const linkUrl = `https://${webHostname}/browser/${activeStop.takeover_id}`;
       const approvalExpiresAt = new Date(Date.parse(activeStop.expires_at) + APPROVAL_EXPIRY_OFFSET_MS).toISOString();
       const expiresLabel = await formatPrincipalExpiryWithZone(activeStop.expires_at);
-      const cardTitle = `${activeStop.site} needs a quick check`;
-      const cardQuestion = [
-        `${activeStop.site} is asking for a quick security check before I can continue.`,
-        `Open it here: ${linkUrl}`,
-        `Available until ${expiresLabel}. Complete the check, then tap Hand back.`,
-      ].join('\n');
+      const cardTitle = `Security check on ${activeStop.site}`;
+      const cardQuestion = `Complete the check by ${expiresLabel}, then choose Hand back.\n${linkUrl}`;
 
       const approvalId = await requestApproval({
         session: context.session,
         agentName: 'browser',
         action: TAKEOVER_APPROVAL_ACTION,
         payload: approvalPayload,
-        title: cardTitle,
-        question: cardQuestion,
-        options: [{ label: 'Cancel check', value: REJECT_OPTION, style: 'danger' }],
+        ...siteCard(activeStop.site, cardTitle, 'Security check', cardQuestion),
+        options: [{ label: 'Cancel check', selectedLabel: 'Check cancelled', value: REJECT_OPTION, style: 'danger' }],
         approverUserId: decision.approverUserId,
         expiresAt: approvalExpiresAt,
         originLine: ERRAND_ORIGIN_LINE,

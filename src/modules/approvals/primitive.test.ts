@@ -176,7 +176,7 @@ describe('requestApproval delivery failure', () => {
     expect(JSON.parse(deliver.mock.calls[1][4])).toMatchObject({
       operation: 'edit',
       messageId: 'pm-unbound',
-      terminalCard: { resolution: '⚠️ Canceled — approval request could not be recorded' },
+      terminalCard: { resolution: 'I couldn’t save this request, so I cancelled it.' },
     });
     expect(lastNotifyText()).toMatch(/test_action failed: could not record the delivered approval request/);
   });

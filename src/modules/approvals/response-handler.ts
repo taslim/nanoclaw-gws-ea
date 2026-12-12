@@ -6,7 +6,7 @@
  *      some free-form `action` string and registered a handler via
  *      `registerApprovalHandler(action, handler)`. On approve, we look up the
  *      handler and call it; on plain reject we relay a decline to the agent; on
- *      "Reject with reason…" we hold the row and capture the admin's next DM as
+ *      "Decline with a reason" we hold the row and capture the admin's next DM as
  *      a one-line reason (see reason-capture.ts). Reject finalization is shared
  *      via finalizeReject.
  *
@@ -68,7 +68,7 @@ async function handleRegisteredApproval(
     return 'closed';
   }
 
-  // "Reject with reason…" — hold the row and capture the admin's next DM
+  // "Decline with a reason" — hold the row and capture the admin's next DM
   // instead of finalizing now. The agent is notified exactly once: after the
   // reason arrives, or after the sweep's timeout if the admin ghosts.
   if (selectedOption === REJECT_WITH_REASON_OPTION) {

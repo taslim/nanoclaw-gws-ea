@@ -4,7 +4,7 @@ import type { AnyMessageContent } from '@whiskeysockets/baileys';
 
 import { ChannelNotConnectedError, type OutboundMessage } from '../../channels/adapter.js';
 import { escapeInvisibles } from '../../card-text.js';
-import { approveRejectRequest, normalizeOptions, type RawOption } from '../../channels/ask-question.js';
+import { answerInstructions, normalizeOptions, type RawOption } from '../../channels/ask-question.js';
 import { indexPostedRequest } from '../../channels/answers.js';
 import { OutboundRefusedError } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
@@ -50,12 +50,7 @@ function words(content: Record<string, unknown>): string {
     if (content.requirePresentation === true)
       throw new Error('WhatsApp cannot present a request requiring a custom card');
     const options = normalizeOptions(rawOptions(content.options));
-    const approval = approveRejectRequest(options);
-    const how = approval
-      ? 'Quote this message with yes or no, or react 👍 or 👎.' +
-        (approval.takesReason ? ' To say why, quote it with no and your reason.' : '')
-      : options.map((option, i) => `${i + 1}. ${option.label}`).join('\n') +
-        '\n\nQuote this message with the number or name of your choice.';
+    const how = answerInstructions(options);
     return [`**${content.title}**`, typeof content.question === 'string' ? content.question : '', how]
       .filter(Boolean)
       .join('\n\n');

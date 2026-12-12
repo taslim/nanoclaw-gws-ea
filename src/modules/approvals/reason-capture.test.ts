@@ -1,5 +1,5 @@
 /**
- * "Reject with reason…" capture flow.
+ * "Decline with a reason" capture flow.
  *
  * Covers the three entry points end to end against the real central DB:
  *   - arming (handleApprovalsResponse with the third option) holds the row and
@@ -103,7 +103,7 @@ function dmReply(text?: string, threadId: string | null = null): InboundEvent {
   };
 }
 
-/** Click the "Reject with reason…" button as the seeded admin. */
+/** Click the "Decline with a reason" button as the seeded admin. */
 async function clickRejectWithReason(approvalId: string): Promise<void> {
   const { handleApprovalsResponse } = await import('./response-handler.js');
   await handleApprovalsResponse({

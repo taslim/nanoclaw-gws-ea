@@ -2,37 +2,25 @@
  * The inbox's plain sentences to the principal. Each goes once, through
  * gws-ea-notices, to the principal's direct message only.
  */
-import { formatLocalTime } from '../../timezone.js';
+import { formatLocalTimeWithZone } from '../../timezone.js';
+import { quoted } from '../approvals/request-text.js';
 import { sendPrincipalNotice } from '../gws-ea-notices/index.js';
 import type { PrincipalRefusal } from './authentication.js';
 import { domainOf, oneLine, type ParsedMail } from './mime.js';
 
-const SET_ASIDE_NOTICE = "I couldn't process an email in my inbox, so I set it aside and kept going with the rest.";
-
-const UNHEALTHY_NOTICE = "I can't reach my email inbox right now, so new email waits until it's back.";
+const UNHEALTHY_NOTICE = 'I can’t reach my inbox. I’ll check new email when I’m back online.';
 
 /** Enough of a sender's name, or a subject, to recognize the email by. */
 const SENDER_LIMIT = 60;
 const SUBJECT_LIMIT = 80;
 
-function short(text: string, limit: number): string {
-  const characters = Array.from(oneLine(text));
-  return characters.length <= limit
-    ? characters.join('')
-    : `${characters
-        .slice(0, limit - 1)
-        .join('')
-        .trimEnd()}…`;
-}
-
-/** The one email set aside, by who it says sent it and its subject, as written; otherwise "an email". */
 function setAsideNotice(emails: readonly (Pick<ParsedMail, 'from' | 'subject'> | undefined)[]): string {
-  const [email, ...more] = emails;
-  if (email === undefined || more.length > 0 || email.from === undefined) return SET_ASIDE_NOTICE;
-  const sender = short(email.from.displayName ?? '', SENDER_LIMIT) || email.from.address;
-  const subject = short(email.subject, SUBJECT_LIMIT);
-  if (subject === '') return SET_ASIDE_NOTICE;
-  return `I couldn't process the email from ${sender} about "${subject}", so I set it aside and kept going with the rest.`;
+  const [email] = emails;
+  if (emails.length > 1) return `I set aside ${emails.length} emails I couldn’t process and kept going with the rest.`;
+  if (!email?.from || !oneLine(email.subject))
+    return 'I set aside an email I couldn’t process and kept going with the rest.';
+  const sender = oneLine(email.from.displayName ?? '') || email.from.address;
+  return `I couldn’t process ${quoted(email.subject, SUBJECT_LIMIT)} from ${quoted(sender, SENDER_LIMIT)}. I set it aside and kept going with the rest.`;
 }
 
 /** One notice for however many messages one pass set aside, each as it was read, or undefined when it never was. */
@@ -50,16 +38,13 @@ export async function noticeUnhealthy(): Promise<void> {
 function unsignedFix(reason: PrincipalRefusal, domain: string): string {
   switch (reason) {
     case 'no-own-dkim':
-      return `your email provider needs to sign mail for ${domain} (DKIM) so I can tell it's yours.`;
+      return `ask your email provider to check DKIM signing for ${domain}.`;
     case 'no-dmarc':
-      return `whoever runs email for ${domain} needs to publish a DMARC policy for it so I can tell it's yours.`;
+      return `ask your email provider to check the DMARC policy for ${domain}.`;
     case 'sender-differs':
-      return 'send it straight from that address rather than through a service that sends it for you.';
-    // Mail with a List-Id is settled as automated before any notice, so this case only keeps the switch exhaustive.
     case 'mailing-list':
-      return 'send it to me straight from that address rather than through a mailing list.';
     case 'no-gmail-results':
-      return 'send it to me straight from that address rather than forwarding it.';
+      return 'email me directly from that account.';
     default: {
       const unreachable: never = reason;
       throw new Error(`Unknown refusal: ${String(unreachable)}`);
@@ -77,10 +62,10 @@ export async function noticeUnsignedMail(input: {
   readonly receivedAt: Date;
   readonly timezone: string;
 }): Promise<boolean> {
-  const time = formatLocalTime(input.receivedAt.toISOString(), input.timezone);
+  const time = formatLocalTimeWithZone(input.receivedAt.toISOString(), input.timezone);
   return sendPrincipalNotice(
-    `An email I received on ${time} shows ${input.address} as the sender, but Gmail couldn't confirm it's from you, ` +
-      "so I'm treating it like mail from someone I don't know. " +
+    `Gmail couldn’t verify that you sent the email from ${input.address} on ${time}. ` +
+      'I won’t treat it as instructions from you. ' +
       `If you sent it, ${unsignedFix(input.reason, domainOf(input.address))}`,
     'inbox-unsigned-mail',
   );

@@ -9,7 +9,7 @@
  *     to whatever module registered for the row's `action` string. Also
  *     dispatches only generic module approvals.
  *   - A message-interceptor (via ./reason-capture.js) that captures an admin's
- *     one-line reply after they click "Reject with reason…".
+ *     one-line reply after they click "Decline with a reason".
  *
  * Exposes `sweepAwaitingReasonRejects` for the host sweep to finalize ghosted
  * reject-with-reason holds (re-exported here, which also loads reason-capture
@@ -36,7 +36,7 @@ export type {
   RequestApprovalOptions,
   RequestPicture,
 } from './primitive.js';
-// Host-sweep hook for ghosted "Reject with reason…" holds. The re-export also
+// Host-sweep hook for ghosted "Decline with a reason" holds. The re-export also
 // loads reason-capture.js, registering its message-interceptor on import.
 export { sweepAwaitingReasonRejects } from './reason-capture.js';
 

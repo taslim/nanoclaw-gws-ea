@@ -676,8 +676,9 @@ export class PurchaseAuthorityStore {
    * it once, after commit. Its authority is spent, and its job hears `unconfirmed`. Returns what the attempt's job
    * answers.
    */
-  async unconfirm(attemptId: string): Promise<Record<string, unknown>> {
+  async unconfirm(attemptId: string, paymentStatus?: 'merchant_reported_paid'): Promise<Record<string, unknown>> {
     const outcome = unconfirmedOutcome(attemptId);
+    if (paymentStatus) outcome.payment_status = paymentStatus;
     const changed = await this.db.transaction(async () => {
       const attempt = await this.attempt(attemptId);
       if (!attempt || attempt.resolution || attempt.unconfirmed_at) return false;

@@ -219,6 +219,10 @@ describe('standing reservation guarantees through native host delivery', () => {
     );
     const [row] = await getDb().all<PendingApproval>('SELECT * FROM pending_approvals');
     expect(row.approver_user_id).toBe(PRINCIPAL);
+    expect(row.title).toBe('Allow cancellation and no-show fees on future reservations?');
+    expect(row.question).toContain('Up to $100.00 (USD) per reservation for the whole group. Nothing due at booking.');
+    expect(row.question).toContain('Holds, deposits, prepayments, trials, and subscriptions need separate approval.');
+    expect(row.question).toContain('This replaces any previous limit. You can withdraw permission at any time.');
     await answer(row, 'approve', OPERATOR);
     expect(await getDb().all('SELECT * FROM gws_ea_browser_reservation_guarantees')).toEqual([]);
     await answer(row, 'approve');
@@ -282,6 +286,8 @@ describe('standing reservation guarantees through native host delivery', () => {
       );
       const [row] = await getDb().all<PendingApproval>('SELECT * FROM pending_approvals');
       expect(row).toBeDefined();
+      expect(row.question).toContain(`(${currency}) per reservation for the whole group`);
+      expect(row.question).toContain(maximum);
       await answer(row, 'approve');
       expect(await getDb().get('SELECT currency,max_total_minor FROM gws_ea_browser_reservation_guarantees')).toEqual({
         currency,

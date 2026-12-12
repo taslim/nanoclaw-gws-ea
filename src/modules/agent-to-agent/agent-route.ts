@@ -328,7 +328,7 @@ export async function routeAgentMessage(
 }
 
 const GATE_CARD_BODY_MAX = 1500;
-const GATE_CARD_TITLE = 'Message approval';
+const GATE_CARD_TITLE = 'Send this message between agents?';
 
 function parseMessageContent(contentStr: string): { text: string; files: string[] } {
   try {
@@ -346,10 +346,7 @@ function parseMessageContent(contentStr: string): { text: string; files: string[
 export function buildGateQuestion(sourceName: string, targetName: string, contentStr: string): string {
   const { text, files } = parseMessageContent(contentStr);
   const head = `From: ${quoted(sourceName, NAME_LIMIT)}\nTo: ${quoted(targetName, NAME_LIMIT)}\nMessage:\n`;
-  const tailLines =
-    files.length > 0 ? [`Attachments: ${files.map((file) => quoted(file, NAME_LIMIT)).join(', ')}`] : [];
-  tailLines.push("I'd like to pass this message between my agents.");
-  const tail = `\n${tailLines.join('\n')}`;
+  const tail = files.length ? `\nAttachments: ${files.map((file) => quoted(file, NAME_LIMIT)).join(', ')}` : '';
   // The body gets whatever the card limit leaves once title, frame and fence
   // count; escaping can grow text several times, so the cap is on escaped text.
   const room = MAX_CARD_QUESTION_LENGTH - GATE_CARD_TITLE.length - head.length - tail.length - fenceForCard('').length;

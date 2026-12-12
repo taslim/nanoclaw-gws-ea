@@ -621,7 +621,7 @@ export async function deliverWatchNotices(db: DbDriver = getDb()): Promise<void>
   for (const watch of withdrawn) {
     await finishApprovalWithdrawal(
       JSON.parse(watch.approval_json!) as PendingApproval,
-      watch.status === 'expired' ? 'Expired: the watch deadline passed.' : 'Withdrawn: this watch ended.',
+      watch.status === 'expired' ? 'The reservation watch expired.' : 'Reservation watch cancelled.',
       watch.status === 'expired' ? 'expired' : 'withdrawn',
     );
     await db.run(
@@ -718,7 +718,7 @@ export async function expireBrowserWatches(db: DbDriver = getDb()): Promise<void
     if (Date.parse(boundsOf(watch).until) <= Date.now()) {
       const withdrawn = await db.transaction(() => detachBrowserWatchCards(watch.job_id, 'expired', watch.id));
       for (const approval of withdrawn) {
-        await finishApprovalWithdrawal(approval, 'Expired: the watch deadline passed.', 'expired');
+        await finishApprovalWithdrawal(approval, 'The reservation watch expired.', 'expired');
         await db.run(
           'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
           new Date().toISOString(),

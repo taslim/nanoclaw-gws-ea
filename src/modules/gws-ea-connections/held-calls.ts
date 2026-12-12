@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
+import { quoteForCard } from '../../card-text.js';
 import { APPROVE_OPTION, MAX_CARD_QUESTION_LENGTH, REJECT_OPTION } from '../../channels/ask-question.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
@@ -8,7 +9,7 @@ import { getPendingApproval, getPendingApprovalsByAction, getSession } from '../
 import { getDeliveryAdapter } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
-import { formatLocalTime, resolveTimezone } from '../../timezone.js';
+import { formatLocalTimeWithZone, resolveTimezone } from '../../timezone.js';
 import type { PendingApproval } from '../../types.js';
 import { expireApproval, withdrawApproval } from '../approvals/lifecycle.js';
 import {
@@ -212,9 +213,10 @@ async function buildHeldCallCard(input: {
   readonly timezone: string;
   readonly readHostname: () => Promise<string | undefined>;
 }): Promise<BuiltHeldCallCard> {
-  const displayToolName = capUtf16(input.toolName, TOOL_CARD_MAX);
-  const toolNameTruncated = displayToolName !== input.toolName;
-  const title = capUtf16(`Allow ${input.appName} to run ${displayToolName}?`, 120);
+  const tool = escapeInvisibleChars(input.toolName);
+  const displayToolName = capUtf16(tool.rendered, TOOL_CARD_MAX);
+  const toolNameTruncated = displayToolName !== tool.rendered;
+  const title = 'Allow this action once?';
   const rawArgs = renderCompactArgs(input.args);
   const distilledArgs = renderDistilledArgs(input.args);
   const summaryOut = input.summary && input.summary.trim() ? escapeInvisibleChars(input.summary.trim()) : undefined;
@@ -224,6 +226,7 @@ async function buildHeldCallCard(input: {
     ? renderDistilledContext(input.appContext.text, distilledArgs.opaqueTokens)
     : undefined;
   const hasInvisible =
+    tool.hasInvisible ||
     rawArgs.hasInvisible ||
     distilledArgs.hasInvisible ||
     summaryOut?.hasInvisible === true ||
@@ -231,27 +234,21 @@ async function buildHeldCallCard(input: {
     contextToolOut?.hasInvisible === true ||
     distilledContext?.hasInvisible === true;
   const detailsCompacted = distilledArgs.compacted || distilledContext?.compacted === true;
-  const summaryLine = summaryOut
-    ? `Assistant's description: ${quoted(summaryOut.rendered, SUMMARY_CARD_MAX)}`
-    : "Assistant's description: no summary given";
-  const invisibleLine = hasInvisible
-    ? 'Warning: call details contain invisible or hidden characters (shown as [U+...]).'
-    : undefined;
-  const expiryLine = `Expires: ${formatLocalTime(input.expiresAt, input.timezone)}`;
-
+  const expiryLine = `Respond by ${formatLocalTimeWithZone(input.expiresAt, input.timezone)}`;
+  const argsHeading = 'Details to send\n';
   const headerLines = [
-    `App: ${input.appName} (${input.appHost})`,
-    `Tool: ${displayToolName}`,
-    summaryLine,
-    ...(invisibleLine ? [invisibleLine] : []),
+    `${quoteForCard(input.appName)} at ${input.appHost}`,
+    `Tool: ${quoteForCard(displayToolName)}`,
+    ...(summaryOut ? [`My summary: ${quoted(summaryOut.rendered, SUMMARY_CARD_MAX)}`] : []),
+    ...(hasInvisible ? ['Check the invisible characters marked [U+...].'] : []),
   ];
 
   const contextHeader = input.appContext
-    ? `From ${input.appName} (${capUtf16(contextToolOut?.rendered ?? input.appContext.toolName, TOOL_CARD_MAX)}):\n`
+    ? `Earlier result from ${quoteForCard(capUtf16(contextToolOut?.rendered ?? input.appContext.toolName, TOOL_CARD_MAX))}\n`
     : '';
   const rawQuestion = [
     ...headerLines,
-    `Arguments:\n${rawArgs.text}`,
+    `${argsHeading}${rawArgs.text}`,
     ...(rawContextOut ? [`${contextHeader}${rawContextOut.rendered}`] : []),
     expiryLine,
   ].join('\n');
@@ -269,10 +266,10 @@ async function buildHeldCallCard(input: {
   }
 
   const detailsUrl = `https://${webHostname}/connections/held/${encodeURIComponent(input.viewId)}`;
-  const compactLinkLine = `Full details: ${detailsUrl}`;
+  const compactLinkLine = `Review all details before approving.\n${detailsUrl}`;
   const distilledQuestion = [
     ...headerLines,
-    `Arguments:\n${distilledArgs.text}`,
+    `${argsHeading}${distilledArgs.text}`,
     ...(distilledContext ? [`${contextHeader}${distilledContext.text}`] : []),
     compactLinkLine,
     expiryLine,
@@ -281,12 +278,12 @@ async function buildHeldCallCard(input: {
     return { kind: 'card', title, question: distilledQuestion };
   }
 
-  const linkLine = `Full details are too long for this message — review them in full: ${detailsUrl}`;
+  const linkLine = `Some details are hidden. Review everything before approving.\n${detailsUrl}`;
   const overhead =
     title.length +
     headerLines.join('\n').length +
     1 +
-    'Arguments:\n'.length +
+    argsHeading.length +
     (distilledContext ? 1 + contextHeader.length : 0) +
     1 +
     linkLine.length +
@@ -305,7 +302,7 @@ async function buildHeldCallCard(input: {
 
   const trimmedParts = [
     ...headerLines,
-    `Arguments:\n${capUtf16(distilledArgs.text, argsBudget)}`,
+    `${argsHeading}${capUtf16(distilledArgs.text, argsBudget)}`,
     ...(distilledContext ? [`${contextHeader}${capUtf16(distilledContext.text, contextBudget)}`] : []),
     linkLine,
     expiryLine,
@@ -833,7 +830,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
 
 export async function withdrawHeldAppCalls(
   appId: string,
-  resolution = 'Withdrawn — app changed or disconnected',
+  resolution = 'The app changed or disconnected. This request is closed.',
 ): Promise<number> {
   if (!(await getDb().hasTable('pending_approvals'))) return 0;
   const rows = await getPendingApprovalsByAction(HELD_APP_CALL_ACTION);
@@ -849,7 +846,7 @@ export async function withdrawHeldAppCalls(
 
 export async function withdrawToolAskApprovals(
   appId: string,
-  resolution = 'Withdrawn — app changed or disconnected',
+  resolution = 'The app changed or disconnected. This request is closed.',
 ): Promise<number> {
   if (!(await getDb().hasTable('pending_approvals'))) return 0;
   const rows = await getPendingApprovalsByAction(APP_TOOL_ASK_ACTION_NAME);
@@ -1005,7 +1002,7 @@ export async function resolveHeldCallFromWeb(
           accepted: () => {
             const adapter = getDeliveryAdapter();
             if (adapter) {
-              cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Rejected', {
+              cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Declined', {
                 threadId,
                 recordOutcome: false,
               });

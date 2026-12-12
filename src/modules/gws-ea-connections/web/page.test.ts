@@ -2976,7 +2976,7 @@ describe('tool approvals review and held-call details', () => {
       expect(declined.body).toContain('Declined. Nothing was sent.');
       expect(declined.body).not.toContain('Needs you');
       expect(executedCalls).toHaveLength(1);
-      expect(editedCards.some((entry) => entry.includes('Rejected'))).toBe(true);
+      expect(editedCards.some((entry) => entry.includes('Declined'))).toBe(true);
       const reloadedDeclined = await request('/connections?outcome=declined');
       expect(reloadedDeclined.status).toBe(200);
       expect(reloadedDeclined.body).toContain('Declined. Nothing was sent.');

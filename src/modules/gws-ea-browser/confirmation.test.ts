@@ -27,6 +27,17 @@ describe('the confirmation reader', () => {
     expect(evidence && showsCharge(evidence)).toBe(true);
   });
 
+  it('keeps payment evidence separate from order evidence', () => {
+    const text = lines('Payment successful', 'Transaction ID: PAY-123', 'Complete order');
+    expect(confirmationEvidence(PAGE, text, [])).toMatchObject({ reference: 'PAY-123' });
+    expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, text + '\nThank you for your payment', [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, 'Payment confirmation #PAY-123', [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, text + '\nOrder confirmed\nOrder #EVT-123', [], 'order')).toMatchObject({
+      reference: 'EVT-123',
+    });
+  });
+
   it('takes an amount alone on the line after a short label, and the largest of several charges', () => {
     expect(
       confirmationEvidence(

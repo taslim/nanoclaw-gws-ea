@@ -666,6 +666,16 @@ steps and retries never restart the timer. Once Link is ready, the host rechecks
 the merchant, checkout control and payment form before proceeding automatically.
 If Link requires a new spend request, the principal must approve it separately.
 Other running browser containers retain their own pages.
+
+After submitting a connector payment the host clears the credential, then checks
+the same page for a fresh receipt for up to 8 seconds. If the merchant shows
+payment processing, the window extends to 40 seconds within the operation budget.
+The host never submits again while checking. Some ticket sellers report payment
+success before collecting attendee details. The host can report that update
+separately while keeping the order unconfirmed. Another purchase on that site
+waits for a matching receipt, the merchant’s email or the principal’s answer.
+Ordinary browsing remains available.
+
 Watches keep their schedules in the database and open temporary pages for each
 check; waiting for the next check keeps no browser process alive. Chrome closes
 30 seconds after its last page and operation are released, preserving the profile

@@ -1,5 +1,5 @@
 /**
- * "Reject with reason…" capture flow.
+ * "Decline with a reason" capture flow.
  *
  * When an admin clicks the third approval button, the reject is held instead of
  * finalized: the row is parked at status='awaiting_reason' and the admin is
@@ -40,8 +40,7 @@ const REASON_CAPTURE_WINDOW_MS = 5 * 60 * 1000;
 const MAX_REASON_LEN = 280;
 
 const PROMPT_TEXT =
-  "Reply with a one-line reason for the rejection — I'll relay it to the agent. " +
-  'No reply within ~5 min declines it without a reason.';
+  'I’ll share your next reply with the agent. Send a one-line reason within 5 minutes, or I’ll decline without a reason.';
 
 interface ReasonArming {
   approvalId: string;

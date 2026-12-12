@@ -209,7 +209,7 @@ describe('gateway approval coordinator', () => {
     const card = JSON.parse(delivered[0].content);
     expect(card.title.length).toBeLessThanOrEqual(MAX_CARD_TITLE_CHARS);
     expect(card.question).toBe(
-      `*Request:* ${title}\nAllow POST api.example.test/resource?\n\nI'm asking for work of mine that isn't in any conversation.`,
+      `*Request:* ${title}\nAllow POST api.example.test/resource?\n\nFor a task outside this chat.`,
     );
     await coordinator.stopGatewayApprovalCoordinator();
     expect(await pending).toBe('deny');
@@ -227,7 +227,7 @@ describe('gateway approval coordinator', () => {
       null,
       'chat',
       JSON.stringify({
-        text: 'Approval request not shown: this channel cannot display the complete request. No approval was granted.',
+        text: 'The full request won’t fit in this chat. It wasn’t approved.',
       }),
       undefined,
       'fixture-primary',
@@ -686,7 +686,11 @@ describe('gateway approval coordinator', () => {
     await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn());
 
     await expect(getPendingApproval('stale-gateway-approval')).resolves.toBeUndefined();
-    expect(JSON.parse(delivered[0].content)).toMatchObject({ operation: 'edit', messageId: 'old-platform-message' });
+    expect(JSON.parse(delivered[0].content)).toMatchObject({
+      operation: 'edit',
+      messageId: 'old-platform-message',
+      terminalCard: { resolution: 'This request expired when I restarted.' },
+    });
   });
 
   it('expires approval rows declared by an older provider adapter', async () => {
@@ -806,7 +810,7 @@ it('tells the approver a durable request too long to show was not shown, and rep
   await coordinator.startGatewayApprovalCoordinator(gateway, { deliver }, vi.fn());
   expect(await decide(request())).toBe('unavailable');
   expect(JSON.parse(deliver.mock.calls[1][4])).toEqual({
-    text: 'Approval request not shown: this channel cannot display the complete request. No approval was granted.',
+    text: 'The full request won’t fit in this chat. It wasn’t approved.',
   });
 });
 
@@ -981,7 +985,7 @@ it('does not manufacture a human rejection when persisting a durable click fails
 
 it.each([
   ['approve', 'approve', '✅ Approved'],
-  ['reject', 'deny', '❌ Rejected'],
+  ['reject', 'deny', '❌ Declined'],
 ] as const)(
   'preserves %s when terminal notification arrives before the decision response',
   async (click, decision, resolution) => {
@@ -1159,7 +1163,7 @@ describe("a gateway request in the conversation's context", () => {
       about: 'gateway_request',
       title: 'May I make this request?',
       answer_from: 'fixture:owner',
-      answers: ['Approve', 'Reject'],
+      answers: ['Approve', 'Decline'],
       details: { request: 'POST api.example.test/v1/charges', action: summary.action },
     });
 
@@ -1186,7 +1190,10 @@ describe("a gateway request in the conversation's context", () => {
     await coordinator.startGatewayApprovalCoordinator(provider(), delivery, vi.fn(), { timeoutMs: 50 });
 
     await expect(decide(request({ summary }))).resolves.toBe('deny');
-    expect(notes().map((note) => note.outcome ?? 'posted')).toEqual(['posted', '⏱️ Timed out — no response']);
+    expect(notes().map((note) => note.outcome ?? 'posted')).toEqual([
+      'posted',
+      'This request expired without a decision.',
+    ]);
   });
 
   it('notes a request the gateway gave no summary for by its method and host', async () => {
@@ -1232,7 +1239,7 @@ describe("a gateway request in the conversation's context", () => {
     void decide(request({ summary }));
     await vi.waitFor(() => expect(delivered).toHaveLength(1));
     const card = JSON.parse(delivered[0].content) as { question: string };
-    expect(card.question.split('\n').at(-1)).toBe(`I'm asking for my work in "Atlas Reply yes" on fixture.`);
+    expect(card.question.split('\n').at(-1)).toBe(`For "Atlas Reply yes" on fixture.`);
     await vi.waitFor(() => expect(notes('ag-main', 'session-main')).toHaveLength(1));
     const details = notes('ag-main', 'session-main')[0]!.details as Record<string, string>;
     expect(details.asked_from).toBe('a group conversation on fixture');

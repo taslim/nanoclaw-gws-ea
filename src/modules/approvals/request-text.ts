@@ -76,12 +76,12 @@ export async function requestOrigin(
   if (from?.id === posted.id || (await getMessagingGroupAgentByPair(posted.id, agentGroupId))) return undefined;
   if (!from) {
     return {
-      line: "I'm asking for work of mine that isn't in any conversation.",
+      line: 'For a task outside this chat.',
       details: { facts: { asked_from: 'outside any conversation' } },
     };
   }
   return {
-    line: `I'm asking for my work in ${conversationName(from)}.`,
+    line: `For ${conversationName(from)}.`,
     details: {
       facts: { asked_from: conversationKind(from) },
       supplied: from.name ? { asked_from_name: { text: from.name, source: from.channel_type } } : undefined,

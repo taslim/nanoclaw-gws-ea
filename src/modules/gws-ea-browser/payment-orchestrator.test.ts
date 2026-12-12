@@ -27,7 +27,6 @@ import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
-import * as approvalLifecycle from '../approvals/lifecycle.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
@@ -370,9 +369,13 @@ describe('payment-orchestrator', () => {
     // Principal DM receives Cancel-only card with approval_url.
     expect(sentCards).toHaveLength(1);
     const cardPayload = JSON.parse(sentCards[0].content) as {
+      title: string;
       options: Array<{ label: string; value: string }>;
       question: string;
     };
+    expect(cardPayload.title).toBe('shop.example · $24.99 USD');
+    expect(cardPayload.question).toContain('Ceramic Coffee Mug');
+    expect(cardPayload.question).not.toMatch(/Tap Cancel|as I read|Site:|Amount:/u);
     expect(cardPayload.question).toContain('https://app.link.com/approve/sr_123');
     expect(cardPayload.options).toHaveLength(1);
     expect(cardPayload.options[0].value).toBe('reject');
@@ -428,6 +431,37 @@ describe('payment-orchestrator', () => {
     expect(executeAuthorizedPurchase).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps an unusually long merchant domain visible and counts all items on a compact card', async () => {
+    const { provider } = makeExternalProvider();
+    useProvider(provider);
+    const site = 'long'.repeat(13) + '.example';
+    const facts = sampleFacts({
+      site,
+      generic: {
+        ...sampleFacts().generic!,
+        items: Array.from({ length: 20 }, (_, i) => 'Item ' + i + ' ' + 'x'.repeat(110)),
+      },
+    });
+    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://' + site + '/');
+    await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    const card = JSON.parse(sentCards[0].content) as { title: string; question: string };
+    expect(card.title).toBe('Payment · $24.99 USD');
+    expect(card.question).toContain(site);
+    expect(card.question).toContain('15 more (20 items in all)');
+    expect(card.question).toContain('https://app.link.com/approve/sr_123');
+  });
+
+  it('refuses unshowable obligations before seeking any external approval', async () => {
+    const { provider, createAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const facts = sampleFacts({
+      commitments: Array.from({ length: 5 }, () => ({ kind: 'subscription' as const, terms: 'x'.repeat(550) })),
+    });
+    const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
+    expect(createAuthorization).not.toHaveBeenCalled();
+  });
+
   it('requires_action updates DM card for auto_resume and revokes non-resumable actions', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
@@ -461,6 +495,15 @@ describe('payment-orchestrator', () => {
     });
     expect(questionCards).toHaveLength(2);
     expect(questionCards[1].content).toContain('https://app.link.com/stepup/1');
+    const verification = JSON.parse(questionCards[1].content) as { title: string; question: string };
+    expect(verification.title).toBe('shop.example · $24.99 USD');
+    expect(verification.question).toContain('Confirm your bank card in Link');
+    expect(verification.question).toContain('automatically');
+    expect(verification.question).not.toMatch(/Ceramic Coffee Mug|approve\/sr_|One-time purchase|Cancel payment/u);
+    const previous = sentCards.find((c) => c.content.includes('"operation":"edit"'));
+    expect(previous?.content).toContain('shop.example');
+    expect(previous?.content).toContain('Ceramic Coffee Mug');
+    expect(previous?.content).not.toMatch(/https:|Approve in Link/u);
 
     // Non-resumable next_action revokes the authorization and cancels it in provider.
     pollAuthorization.mockResolvedValueOnce({
@@ -834,11 +877,11 @@ describe('payment-orchestrator', () => {
       terms,
       approvalUrl: 'https://app.link.com/approve/sr_terms',
     });
-    expect(card).toContain('Financial commitment: conditional_fee');
-    expect(card).toContain('Amount due later/exposure: $25.00');
+    expect(card).toContain('Conditional fee:');
+    expect(card).toContain('Amount: $25.00 total');
     expect(card).toContain('Cancellation deadline:');
-    expect(card).toContain('Trial conversion:');
-    expect(card).toContain('Extra charge the site keeps selected:');
+    expect(card).toContain('Trial ends:');
+    expect(card).toContain('Selected extra:');
     expect(card).toContain('Agreement:');
 
     const ctx = synthesizePaymentContext(facts, terms);
@@ -920,7 +963,6 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    const withdrawal = vi.spyOn(approvalLifecycle, 'finishApprovalWithdrawal');
     const writtenNotices: string[] = [];
     vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
       writtenNotices.push(eventJson);
@@ -934,9 +976,9 @@ describe('payment-orchestrator', () => {
     });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
-    expect(withdrawal).toHaveBeenCalledTimes(1);
-    expect(withdrawal.mock.calls[0][1]).toContain(restartAction.displayMessage);
-    expect(withdrawal.mock.calls[0][1]).toContain(restartAction.actionUrl);
+    expect(sentCards.find((c) => c.content.includes(restartAction.actionUrl))?.content).toContain(
+      restartAction.displayMessage,
+    );
     expect(sentCards.filter((card) => card.content.includes(restartAction.actionUrl))).toHaveLength(1);
 
     const restartNotice = writtenNotices.find((c) => c.includes('requires_action_restart'));

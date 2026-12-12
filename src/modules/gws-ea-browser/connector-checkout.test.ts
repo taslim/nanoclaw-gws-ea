@@ -53,11 +53,13 @@ it('binds the host’s merchant, press and card form to the agent’s declared c
   expect(authorizablePurchaseFacts(facts, 'checkout')).toBe(true);
 
   const card = renderPurchaseCard(facts, {}, NO_EARLIER_PURCHASES, () => 'UTC');
-  expect(card).toContain("the card I pay with can't be charged more than the total");
-  expect(card).toContain('Checkout on: authorize.net (for events.example)');
-  expect(card).toContain('Total: $27.72 (USD)');
+  expect(card).toContain('The card can’t be charged more than this total.');
+  expect(card).toContain('Site: events.example');
+  expect(card).toContain('Checkout on: authorize.net');
+  expect(card.match(/events\.example/gu)).toHaveLength(1);
+  expect(card).toContain('Total due now: $27.72 (USD)');
   expect(card).not.toContain('Account:');
-  expect(card).not.toContain('Due later: none shown');
+  expect(card).not.toContain('No hold, deposit, fee, trial, or subscription shown.');
 });
 
 it('states a repeating charge’s cadence and its cap on each charge', () => {
@@ -73,5 +75,6 @@ it('states a repeating charge’s cadence and its cap on each charge', () => {
     NO_EARLIER_PURCHASES,
     () => 'UTC',
   );
-  expect(card).toContain('Repeats: every 2 weeks, at most $9.99 each time.');
+  expect(card).toContain('Total due now: $9.99 (USD)');
+  expect(card).toContain('Repeats every 2 weeks, up to this total each time.');
 });

@@ -138,7 +138,7 @@ export async function requestCreateAgentHold(content: Record<string, unknown>, s
     agentName: sourceGroup.name,
     action: 'create_agent',
     payload: createAgentHoldPayload(content),
-    title: 'Create an agent',
+    title: 'Create this agent?',
     question: [
       `Name: ${quoted(name, NAME_LIMIT)}`,
       ...(template
@@ -146,7 +146,7 @@ export async function requestCreateAgentHold(content: Record<string, unknown>, s
             `Template: ${quoted(template, NAME_LIMIT)}, ${hasLocalTemplate(template) ? 'already on this machine' : 'downloaded from the public template library'}`,
           ]
         : []),
-      "I'd like to create a new agent for this, with its own workspace and container.",
+      'The agent will have its own workspace and container.',
     ].join('\n'),
     details: {
       supplied: {
