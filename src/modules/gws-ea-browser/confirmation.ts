@@ -187,7 +187,9 @@ function referencesIn(
   const references = [...structured];
   if (purpose === 'order')
     lines = lines.map((line) =>
-      line.replace(/\b(?:payment|transaction|card)\s+(?:confirmation|reference|receipt)\b/giu, ' '),
+      line
+        .replace(/\bthank(?:s|\s+you)\s+for\s+(?:your\s+|the\s+)?(?:payment|paying)\b/giu, ' ')
+        .replace(/\b(?:payment|transaction|card)\s+(?:confirmation|reference|receipt)\b/giu, ' '),
     );
   const words = purpose === 'order' ? ORDER_WORDS : CHARGE_WORDS;
   if (purpose === 'baseline' || lines.some((line) => words.confirmed.test(line))) {

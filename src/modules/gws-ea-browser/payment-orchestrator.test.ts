@@ -464,6 +464,33 @@ describe('payment-orchestrator', () => {
     expect(createAuthorization).not.toHaveBeenCalled();
   });
 
+  it('leaves room for verification and a link before creating an authorization', async () => {
+    const { provider, createAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const facts = sampleFacts({
+      generic: { ...sampleFacts().generic!, items: Array.from({ length: 5 }, () => 'x'.repeat(260)) },
+    });
+    const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
+    expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
+    expect(createAuthorization).not.toHaveBeenCalled();
+    expect(sentCards).toHaveLength(0);
+  });
+
+  it('revokes an authorization if the returned URL cannot fit the full card', async () => {
+    const { provider, createAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    createAuthorization.mockResolvedValueOnce({
+      ok: true,
+      externalRequestId: 'sr_long',
+      status: 'pending',
+      approvalUrl: 'https://app.link.com/approve/' + 'x'.repeat(2100),
+    });
+    const result = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), makeHooks().hooks);
+    expect(result).toMatchObject({ status: 'withdrawn', reason: 'card_delivery_failed' });
+    expect(cancelAuthorization).toHaveBeenCalledExactlyOnceWith('sr_long', { reason: 'normal' });
+    expect(sentCards).toHaveLength(0);
+  });
+
   it('requires_action updates DM card for auto_resume and revokes non-resumable actions', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);

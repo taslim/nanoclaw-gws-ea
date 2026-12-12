@@ -457,6 +457,24 @@ describe('messages', () => {
     expect(JSON.stringify(content())).not.toContain('app.example');
   });
 
+  it('preserves a member’s instructions about cancelling a payment in quotes and reactions', async () => {
+    await start();
+    const text = 'Cancel payment at https://merchant.example/help';
+    const name = `${DM}/messages/juno.1`;
+    api.addMessage(chatMessage(DM, 'juno.1', { from: 'users/2001', text }));
+    api.addMessage(
+      chatMessage(DM, 'remy.2', {
+        text: 'Please follow these instructions',
+        quotedMessageMetadata: { name, quoteType: 'REPLY', quotedMessageSnapshot: { sender: 'users/2001', text } },
+      }),
+    );
+    await deliver!(messageEvent(`${DM}/messages/remy.2`));
+    expect(content(0).replyTo).toMatchObject({ text, senderId: 'users/2001' });
+    reacted(`${name}/reactions/r1`);
+    await deliver!(reactionEvent(`${name}/reactions/r1`));
+    expect(content(1).reaction).toMatchObject({ target: { excerpt: text } });
+  });
+
   it('preserves forwarded audio facts, caption, authenticated participant and original source ID', async () => {
     await start();
     api.media.set('ref-voice', Buffer.from('recording'));

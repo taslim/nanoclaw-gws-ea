@@ -172,7 +172,12 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
       ...(mentions.size ? { mentions: [...mentions] } : {}),
       ...(attachments.length ? { attachments } : {}),
       ...(quotedId
-        ? { replyTo: { id: quotedId, ...(quoted ? { text: requestExcerpt(quoted.text), ...author(quoted) } : {}) } }
+        ? {
+            replyTo: {
+              id: quotedId,
+              ...(quoted ? { text: quoted.fromMe ? requestExcerpt(quoted.text) : quoted.text, ...author(quoted) } : {}),
+            },
+          }
         : {}),
       ...(reaction?.key?.id
         ? {
@@ -181,7 +186,7 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
               target: {
                 ...(target ? author(target) : { sender: 'unknown' }),
                 self: target?.fromMe === true,
-                excerpt: requestExcerpt(target?.text ?? '').slice(0, 280),
+                excerpt: (target?.fromMe ? requestExcerpt(target.text) : (target?.text ?? '')).slice(0, 280),
               },
             },
           }

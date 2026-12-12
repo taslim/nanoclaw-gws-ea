@@ -178,28 +178,31 @@ describe('durable WhatsApp inbound and trusted context', () => {
     );
     expect(JSON.stringify(h.content())).not.toContain('app.example');
   });
-  it.each(['Friday works', 'Cancel payment'])('preserves a member’s own words, name and key for “%s”', async (text) => {
-    await h.start();
-    await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', text)] });
-    await h.socket().emit('messages.upsert', {
-      type: 'notify',
-      messages: [
-        incoming('answer', '', {
-          key: { id: 'answer', remoteJid: 'team@g.us', participant: '14000@lid' },
-          pushName: 'Maya',
-          message: {
-            extendedTextMessage: { text: 'Agreed', contextInfo: { stanzaId: 'original', participant: '12000@lid' } },
-          },
-        }),
-      ],
-    });
-    expect(h.content()[1].replyTo).toEqual({
-      id: 'original',
-      text,
-      sender: 'Pat',
-      senderId: 'whatsapp:12000',
-    });
-  });
+  it.each(['Friday works', 'Cancel payment at https://merchant.example/help'])(
+    'preserves a member’s own words, name and key for “%s”',
+    async (text) => {
+      await h.start();
+      await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', text)] });
+      await h.socket().emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          incoming('answer', '', {
+            key: { id: 'answer', remoteJid: 'team@g.us', participant: '14000@lid' },
+            pushName: 'Maya',
+            message: {
+              extendedTextMessage: { text: 'Agreed', contextInfo: { stanzaId: 'original', participant: '12000@lid' } },
+            },
+          }),
+        ],
+      });
+      expect(h.content()[1].replyTo).toEqual({
+        id: 'original',
+        text,
+        sender: 'Pat',
+        senderId: 'whatsapp:12000',
+      });
+    },
+  );
   it('never repeats an unknown quote’s claimed sender or text', async () => {
     await h.start();
     await h.socket().emit('messages.upsert', {

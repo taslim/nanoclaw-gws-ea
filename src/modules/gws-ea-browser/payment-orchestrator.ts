@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
-import { cardQuestionTooLong, PRIVATE_PAYMENT_STEP, REJECT_OPTION } from '../../channels/ask-question.js';
+import {
+  cardQuestionTooLong,
+  MAX_CARD_QUESTION_LENGTH,
+  PRIVATE_PAYMENT_STEP,
+  REJECT_OPTION,
+} from '../../channels/ask-question.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
@@ -97,6 +102,10 @@ const PAYMENT_POLL_INTERVAL_MS = 3_000;
 /** How long a filled card form gets to enable its press: a processor checks the card before it lets the press go. */
 const PRESS_ENABLE_TIMEOUT_MS = 10_000;
 const PAYMENT_CARD_TEXT_LIMIT = 300;
+// The provider only returns its link and next step after authorization. Allow for
+// the quoted instruction, 512 characters of link and host, and a localized deadline.
+const PROVIDER_STEP_RESERVE = PAYMENT_CARD_TEXT_LIMIT + 512 + 160;
+const PAYMENT_CARD_LIMIT = MAX_CARD_QUESTION_LENGTH - ERRAND_ORIGIN_LINE.length - 2;
 const STRIPE_LPT_SITES: ReadonlySet<string> = new Set(['stripe.com', 'stripe.network']);
 
 let orchestratorQueue: (() => BrowserQueue) | undefined;
@@ -388,6 +397,8 @@ async function postExternalStatusCard(
     changeText,
     clock,
   });
+  const card = paymentCard(facts.site, terms, question);
+  if (cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) return undefined;
   const approvalId = await requestApproval({
     session,
     agentName: 'browser',
@@ -401,7 +412,7 @@ async function postExternalStatusCard(
         intent.status_card_approval_id ? '' : paymentSummary(facts, terms, clock, changeText),
       ).question,
     },
-    ...paymentCard(facts.site, terms, question),
+    ...card,
     approverUserId,
     expiresAt: intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
     originLine: ERRAND_ORIGIN_LINE,
@@ -726,15 +737,9 @@ export async function startPaymentIntent(
     const preview = paymentCard(
       facts.site,
       terms,
-      renderExternalStatusCard({
-        providerName: provider.displayName,
-        facts,
-        terms,
-        changeText: options.changeText,
-        clock: await loadPrincipalClock(),
-      }),
+      paymentSummary(facts, terms, await loadPrincipalClock(), options.changeText),
     );
-    if (cardQuestionTooLong(preview.title, preview.question))
+    if (cardQuestionTooLong(preview.title, preview.question, PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE))
       return {
         status: 'facts_incomplete',
         missing: ['Checkout terms are too long to show in full.'],
@@ -1508,7 +1513,8 @@ export async function executeProviderPaymentCommit(
       context,
       page,
       approvedFacts,
-      beforeConfirmations ? beforePayment : { kind: 'unreadable' },
+      // Reviewed merchants verify placement independently, without a generic reference baseline.
+      approvedFacts.generic && !beforeConfirmations ? { kind: 'unreadable' } : beforePayment,
       (confirmations) =>
         helpers.verifyPlaced(page, authority, authorityStore, approvedFacts, beforeConfirmations, confirmations),
     );

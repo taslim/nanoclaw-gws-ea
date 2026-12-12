@@ -1220,6 +1220,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     const processor = frameAt('authorize.net');
     const merchant = frameAt('checkout-modal');
     const facts = { site: 'events.example', origin: 'https://accept.authorize.net' };
+    const quiet = await merchantPaymentProgress(page, facts);
+    expect(quiet.kind).toBe('quiet');
     await processor
       .locator('body')
       .evaluate((node) => node.insertAdjacentHTML('beforeend', '<p>Payment successful</p>'));
@@ -1245,9 +1247,11 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       kind: 'unconfirmed',
     });
     await processor.getByText('Payment successful', { exact: true }).evaluate((node) => node.remove());
-    expect(await waitForPaymentResult(limited, page, facts, { kind: 'quiet' }, noReceipt)).toMatchObject({
+    expect(await waitForPaymentResult(limited, page, facts, quiet, noReceipt)).toMatchObject({
       kind: 'declined',
     });
+    const stale = await merchantPaymentProgress(page, facts);
+    expect(await waitForPaymentResult(limited, page, facts, stale, noReceipt)).toEqual({ kind: 'unconfirmed' });
     expect(await waitForPaymentResult(limited, page, facts, baseline, noReceipt)).toEqual({ kind: 'unconfirmed' });
   }, 30_000);
 

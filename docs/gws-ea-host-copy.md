@@ -99,7 +99,7 @@ In Google Chat and WhatsApp, reacting 👎 to the current payment message reques
 
 During a card-issuance wait, the host says it is waiting for the card. A new authorization is described explicitly when the old one cannot resume. A provider’s shorter deadline wins, and another poll cannot give the same request five more minutes.
 
-If the merchant name and amount cannot share a 60-character heading, the heading keeps the amount and currency and the full site moves into the body. A large cart shows five item descriptions and counts the remainder. The host preserves the spending limit, recurrence, disclosed fees, add-ons, agreements and applicable deadlines. If those terms cannot fit, the host stops before requesting external approval. A response with an unusually long link still goes through the channel’s own size check.
+If the merchant name and amount cannot share a 60-character heading, the heading keeps the amount and currency and the full site moves into the body. A large cart shows five item descriptions and counts the remainder. The host preserves the spending limit, recurrence, disclosed fees, add-ons, agreements and applicable deadlines. Before requesting approval, it reserves room for the provider’s instructions, link and deadline. If the terms cannot fit, it stops. If the provider returns an unusually long link that makes the initial card too large, the host revokes the request.
 
 ### Tell the truth about the order
 

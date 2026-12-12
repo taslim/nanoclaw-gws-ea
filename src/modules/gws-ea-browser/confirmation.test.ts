@@ -32,6 +32,11 @@ describe('the confirmation reader', () => {
     expect(confirmationEvidence(PAGE, text, [])).toMatchObject({ reference: 'PAY-123' });
     expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();
     expect(confirmationEvidence(PAGE, text + '\nThank you for your payment', [], 'order')).toBeUndefined();
+    for (const thanks of ['Thank you for your payment', 'Thanks for the payment', 'Thank you for paying']) {
+      const paymentOnly = lines(thanks, 'Reference #PAY-123', 'Complete order');
+      expect(confirmationEvidence(PAGE, paymentOnly, [], 'order')).toBeUndefined();
+      expect(confirmationEvidence(PAGE, paymentOnly, [], 'charge')).toMatchObject({ reference: 'PAY-123' });
+    }
     expect(confirmationEvidence(PAGE, 'Payment confirmation #PAY-123', [], 'order')).toBeUndefined();
     expect(confirmationEvidence(PAGE, text + '\nOrder confirmed\nOrder #EVT-123', [], 'order')).toMatchObject({
       reference: 'EVT-123',

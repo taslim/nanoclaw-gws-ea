@@ -1352,7 +1352,11 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     // Extract reply context via platform-specific hook
     if (config.extractReplyContext && message.raw) {
       const replyTo = config.extractReplyContext(message.raw as Record<string, unknown>);
-      if (replyTo) serialized.replyTo = { ...replyTo, text: requestExcerpt(replyTo.text) };
+      if (replyTo) {
+        // Unknown authors can include old host snapshots. Only a named member bypasses redaction.
+        serialized.replyTo =
+          replyTo.senderId && !replyTo.self ? replyTo : { ...replyTo, text: requestExcerpt(replyTo.text) };
+      }
     }
     if (config.extractMentions && message.raw) {
       const mentions = config.extractMentions(message.raw as Record<string, unknown>);
@@ -1407,7 +1411,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             self,
             sender: target.fullName || target.userName || target.userId,
             senderId: target.userId,
-            excerpt: excerpt(requestExcerpt(reaction.message.text)),
+            excerpt: excerpt(self ? requestExcerpt(reaction.message.text) : reaction.message.text),
           },
         },
       },
