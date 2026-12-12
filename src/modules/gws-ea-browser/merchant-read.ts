@@ -8,7 +8,12 @@ import {
   type PurchaseFacts,
 } from './fingerprint.js';
 import { genericCheckoutSignature, offersPayment } from './generic-signature.js';
-import type { MerchantCheckoutRead, MerchantPurchaseEvidence, MerchantSignature } from './merchant-contract.js';
+import type {
+  FreeSubmission,
+  MerchantCheckoutRead,
+  MerchantPurchaseEvidence,
+  MerchantSignature,
+} from './merchant-contract.js';
 import { merchantSignatures } from './merchant-signatures.js';
 
 export type MerchantPurchaseRead =
@@ -55,8 +60,10 @@ export async function readMerchantPurchaseEvidence(
 export interface FreeCheckout {
   /** The merchant. */
   readonly site: string;
-  /** The checkout origin, whose own routes the press may load. */
+  /** The checkout origin. */
   readonly origin: string;
+  /** Kept out of the repeat-press facts and job history. Reviewed flows supply their own verifier. */
+  readonly submission: FreeSubmission | { readonly destination: 'reviewed' };
   readonly facts: FreeCommitFacts | PurchaseFacts;
   /** Whether it books rather than buys, which spends a region watch's one booking. */
   readonly books: boolean;
@@ -88,12 +95,19 @@ export async function freeCheckoutOf(
     return {
       site: read.facts.site,
       origin: read.facts.origin,
+      submission: read.submission,
       facts: read.facts,
       books: freeCommitBooks(read.facts),
       ...(read.facts.booking ? { booking: read.facts.booking } : {}),
     };
   if (read.status === 'ready' && (await freeReservation(page, read.facts, element)))
-    return { site: read.facts.site, origin: read.facts.origin, facts: read.facts, books: true };
+    return {
+      site: read.facts.site,
+      origin: read.facts.origin,
+      submission: { destination: 'reviewed' },
+      facts: read.facts,
+      books: true,
+    };
   return undefined;
 }
 

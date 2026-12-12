@@ -1,15 +1,15 @@
 import { captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } from './diagnostics.js';
-import type { CDPSession, ElementHandle, Frame, Page, Request } from 'playwright-core';
+import type { ElementHandle, Frame, Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { SiteLeaseStore } from './leases.js';
+import { documentGate, type CapturedHold, type HeldRequest, type PausedDocument } from './document-gate.js';
 import {
-  documentGate,
-  extractHeldRequestBody,
-  type CapturedHold,
-  type HeldRequest,
-  type PausedDocument,
-} from './document-gate.js';
-import { coverPageTargets, ensurePageTargets, onUncoveredPageTarget, pageTargetsReady } from './page-targets.js';
+  pageTargetId,
+  ensurePageTargets,
+  onUncoveredPageTarget,
+  pageTargetsReady,
+  withinAllowance,
+} from './page-targets.js';
 import { browserOperationId, type BrowserOperationContext } from './actions.js';
 import {
   approvedPress,
@@ -18,21 +18,19 @@ import {
   consentBeforeSubmission,
   DEFAULT_ACTION_BUDGET_MS,
   withApprovedPress,
-  type ApprovedPress,
+  type PaymentAdmission,
 } from './activation.js';
-import {
-  paymentProcessorHost,
-  readPageControlFacts,
-  withSuppressedFormSubmit,
-  type ControlFacts,
-} from './control-facts.js';
+import { readPageControlFacts, withSuppressedFormSubmit, type ControlFacts } from './control-facts.js';
 import {
   classifyControlFactsDetailed,
-  classifyNavigationUrl,
   defaultStopCause,
-  isPurchaseSubmissionUrl,
+  classifyNavigationRoute,
+  isConsentBackgroundPost,
+  navigationClass,
+  type NavigationRoute,
   pressesControl,
   reviewedMerchantFlow,
+  submitsForm,
   type ActionClass,
   type ActivationKind,
   type NavigationUrlPurpose,
@@ -43,6 +41,10 @@ import { formHasPendingConsent, type ConsentScope } from './consent.js';
 import {
   closeFreeDialog,
   currentFreeDialog,
+  verifyFreeDialog,
+  type BookingObserver,
+  type FreeDialog,
+  type FreePressAdmission,
   pressFreeCheckout,
   type FreePressAnswer,
   type FreePressScope,
@@ -115,7 +117,6 @@ export type PurchaseAuthorityPress = {
    */
   readonly checkout?: {
     readonly origin: string;
-    readonly allowedOrigins?: readonly string[];
     readonly allowedSites?: readonly string[];
   };
 } & (
@@ -159,7 +160,7 @@ export interface ActivationResult {
  * a free one, anything else commit-class is refused, and anything ordinary runs as `operation`, the native action
  * on the element, with Playwright's hit-target check kept. Before anything that can submit a form, the consent pass
  * makes every choice the consent engine owns; during an ordinary action, the page's non-GET script requests to
- * payment processors and purchase routes are refused.
+ * payment and card-saving routes are refused.
  */
 export async function activateControl(
   page: Page,
@@ -184,7 +185,7 @@ export async function activateControl(
     // cover, is refused before the commit marker, never pressed another way.
     if (classification !== 'purchase_control')
       throw new BrowserActivationError(classification === 'ordinary' ? 'purchase_control' : classification);
-    const approved = await approvedPress(page, element, dispatch.flow, authority.checkout);
+    const approved = await approvedPress(page, element, 'paid', dispatch.flow, authority.checkout);
     if (!approved) throw new BrowserActivationError('purchase_control');
     if (authority.commitStarted) await authority.commitStarted();
     else if (authority.verifyBeforePress) await authority.verifyBeforePress();
@@ -242,6 +243,8 @@ export async function activateControl(
   const budget = intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS;
   if (preventChangeSubmission) {
     await guard.actionsSettled();
+    const ownerSite = registrableSite((await element.ownerFrame())?.url() ?? '');
+    const actionSite = facts.formAction ? registrableSite(facts.formAction) : ownerSite;
     await guard.runWithPolicy(
       {
         // Refuse all document requests (including cross-origin child-frame GET form submissions) during this window.
@@ -249,14 +252,22 @@ export async function activateControl(
       },
       async () => {
         await guard.duringAction(budget, () => withSuppressedFormSubmit(page, element, operation), {
-          blockNonGetScripts: true,
+          consentSites: ownerSite && actionSite ? new Set([ownerSite, actionSite]) : 'unknown',
         });
         // Keep the policy and non-GET script block bound solely to this change window without leaking to the next action.
         await guard.actionsSettled();
       },
     );
   } else {
-    await guard.duringAction(budget, operation);
+    const verification =
+      pressed && facts.region?.dialog && !facts.transaction && !facts.moneyTerms && !facts.feeTerms
+        ? await verifyFreeDialog(page, element)
+        : undefined;
+    await guard.duringAction(budget, operation, {
+      booking: verification,
+      // A form can validate locally before starting its POST. Don't advance the batch on the old document.
+      waitForForm: facts.formMethod?.toLowerCase() === 'post' && submitsForm(facts, intent.kind),
+    });
   }
   return { ordinaryPress: pressed };
 }
@@ -280,72 +291,15 @@ export interface BrowserNavigationPolicy {
   /** The site the scope's job leased for the page's current document as the scope began. */
   leasedSite?: string;
   /**
-   * Refuses any top-level non-GET document navigation as `purchase_control` unless it matches
-   * the single-use `admitChallengePostOriginPath` challenge-interstitial allowance.
-   */
-  blockUnadmittedTopLevelPost?: boolean;
-  /**
-   * Optional exact `origin + pathname` whose single top-level POST challenge-interstitial verification
-   * submission is admitted as ordinary during an active principal takeover while preserving blocked addresses,
-   * account security, principal speech, checkout/commit routes, and purchase query actions.
-   */
-  admitChallengePostOriginPath?: string;
-  /** Optional callback invoked once a single-use challenge POST has been admitted so the caller can disarm. */
-  onChallengePostAdmitted?: () => void;
-  /**
    * Optional abort predicate checked right before allowing a navigation so straddling pauses
    * abort atomically on teardown without updating `leasedSite`.
    */
   isAborted?: () => boolean;
-  /**
-   * Optional predicate returning true only while an authenticated principal has explicitly enabled
-   * full control on an active streaming takeover. Lifts purchase, account-security, speaking, and
-   * top-level POST guards while still enforcing blocked addresses, managed-login exclusions,
-   * submission holds, site leases, and `isAborted`.
-   */
-  allowPrincipalNavigation?: () => boolean;
-  /**
-   * Optional predicate matching an endpoint `(origin, pathname, method)` explicitly allowed by the
-   * authenticated principal during an active guarded takeover. Never lifts blocked addresses,
-   * managed-login exclusions, submission holds, site leases, or `isAborted`.
-   */
-  isAllowedEndpoint?: (url: URL, method: string) => boolean;
-  /** Optional observer invoked when a paused document is refused under this scope. */
-  onRefused?: (classification: NavigationRefusal, document: PausedDocument) => void;
+  /** Reports a document or script refusal to the viewer who owned the request at pause time. */
+  onRefused?: (classification: NavigationRefusal) => void;
   /** Runs for each document the rules call ordinary, the page's own top-level one or a frame's. */
   beforeNavigate?(url: URL, document: NavigationDocument): Promise<'ordinary' | 'site_busy' | 'blocked_address'>;
 }
-export type ScriptRefusalRule = 'purchase_control' | 'account_security' | 'speaks_as_principal';
-
-export interface TakeoverAllowedEndpoint {
-  readonly origin: string;
-  readonly pathname: string;
-  readonly method: string;
-}
-
-export interface TakeoverScriptRefusal {
-  readonly rule: ScriptRefusalRule;
-  readonly method: string;
-  readonly url: string;
-  readonly resource: string;
-}
-
-export interface TakeoverScriptBlockingOptions {
-  readonly allowedEndpoints?: readonly TakeoverAllowedEndpoint[];
-  /**
-   * When true (Principal Full Control), bypasses script commit/security/speaking blocking while
-   * `isOverrideValid` returns true and no revocation has occurred. Never disables managed-login
-   * exclusions, service-worker blocking, or credential submission holds.
-   */
-  readonly allowAll?: boolean;
-  /**
-   * Live predicate rechecked at script decision time (e.g. active viewer, matching mode, takeover not expired).
-   * Returning false enforces strict script blocking immediately even if asynchronous settlement has not run.
-   */
-  readonly isOverrideValid?: () => boolean;
-  readonly onRefused?: (refusal: TakeoverScriptRefusal) => void;
-}
-
 export interface BrowserNavigationGuard {
   reason(): NavigationRefusal | undefined;
   cause(): BrowserStopCause | undefined;
@@ -364,26 +318,27 @@ export interface BrowserNavigationGuard {
   /** Pushes a long-lived policy scope until `pop()` is invoked (idempotent). */
   pushPolicyScope(policy: BrowserNavigationPolicy): { readonly pop: () => void };
   /** Enables or disables browser-level payment and purchase script blocking for an active takeover. */
-  setTakeoverScriptBlocking(enabled: boolean, options?: TakeoverScriptBlockingOptions): void;
+  setTakeoverScriptBlocking(enabled: boolean): void;
   runWithPolicy<T>(policy: BrowserNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   /**
    * Runs one ordinary action inside its script-request window: from the action's start, through a short settle,
    * until any navigation it started commits, capped by `budgetMs`. Inside the window, the page's and every
-   * out-of-process frame's non-GET fetch, XHR and beacon requests to payment processors and purchase routes are
-   * refused; outside it nothing is paused. The caller goes on once every navigation the action started has
+   * out-of-process frame's non-GET fetch, XHR and beacon requests to payment or card-saving routes are
+   * refused. The caller goes on once every navigation the action started has
    * committed and, unless the page's own document was replaced, its requests have gone quiet or the settle has
    * ended; the rest of the window runs on in the background. `waitForRequests` lets credential callers wait
-   * for pending requests past that short settle, still bounded by the action deadline. `purchaseAdmission` admits
-   * the purchase routes of its own checkout, as a free checkout's press and the dialog it opened do; a payment
-   * processor stays refused.
+   * for pending requests past that short settle, still bounded by the action deadline.
    */
   duringAction<T>(
     budgetMs: number,
     action: () => Promise<T>,
     options?: {
       readonly waitForRequests?: boolean;
-      readonly purchaseAdmission?: ApprovedPress;
-      readonly blockNonGetScripts?: boolean;
+      /** Give a native form submission the full settle to start navigating. */
+      readonly waitForForm?: boolean;
+      readonly booking?: FreePressAdmission | FreeDialog;
+      /** Pending consent blocks submissions except recognized background POSTs outside these sites. */
+      readonly consentSites?: ReadonlySet<string> | 'unknown';
     },
   ): Promise<T>;
   /** Resolves once every ordinary action's script-request window on the page has closed. */
@@ -422,10 +377,6 @@ export function registrableSite(raw: string): string | undefined {
   return getDomain(url.hostname, { allowPrivateDomains: true }) ?? undefined;
 }
 
-function documentPurpose(method: string | undefined): NavigationUrlPurpose {
-  return method?.toUpperCase() === 'GET' ? 'document' : 'submission';
-}
-
 /**
  * A document no operation asked for: page script acting between operations. It loads only when it is a GET the
  * open rule calls ordinary, on the site the job's lease admitted the page to; a frame's document, or a window's,
@@ -437,40 +388,20 @@ function decideIdleDocument(
   pageUrl: string,
   leasedSite: string | undefined,
 ): ActionClass {
-  const classification = classifyNavigationUrl(url, documentPurpose(document.method));
-  if (classification !== 'ordinary') return classification;
   const site = registrableSite(document.topLevel ? url : pageUrl);
   return document.method === 'GET' && site !== undefined && site === leasedSite ? 'ordinary' : 'blocked_address';
 }
 
-const CHALLENGE_POST_QUERY_KEY = /^(?:__)?cf_chl_[a-z0-9_]+$|^(?:awswaf|dd_chl|px_chl)_[a-z0-9_]+$/iu;
-const consumedChallengePostPolicies = new WeakSet<BrowserNavigationPolicy>();
-
-/**
- * True only for top-level challenge-interstitial POSTs carrying a recognized WAF/challenge token parameter
- * whose GET document route and query parameters carry no purchase/commit route or action vocabulary.
- */
-function isChallengeInterstitialPost(url: string, target: URL): boolean {
-  let hasMarker = false;
-  for (const key of target.searchParams.keys()) {
-    if (CHALLENGE_POST_QUERY_KEY.test(key)) {
-      hasMarker = true;
-      break;
-    }
-  }
-  if (!hasMarker) return false;
-  if (classifyNavigationUrl(url, 'document') !== 'ordinary') return false;
-  return classifyNavigationUrl(`${target.origin}/${target.search}`, 'submission') === 'ordinary';
-}
-
-interface ChallengePostClaim {
-  readonly policy: BrowserNavigationPolicy;
-  readonly originPath: string;
-}
-
 interface NavigationDecision {
   readonly classification: ActionClass | 'site_busy' | 'read_only';
-  readonly challengePostClaim?: ChallengePostClaim;
+  readonly cause?: BrowserStopCause;
+}
+
+function paymentCause(route: NavigationRoute): BrowserStopCause | undefined {
+  if (route === 'card_save_request') return route;
+  if (route === 'pay_request' || route === 'purchase_control') return 'pay_request';
+  // A reviewed press can refuse an unknown route without evidence of a payment.
+  return undefined;
 }
 
 /**
@@ -479,12 +410,14 @@ interface NavigationDecision {
  */
 async function decideNavigation(
   url: string,
-  document: NavigationDocument,
+  document: PausedDocument,
   scopes: readonly BrowserNavigationPolicy[],
-  approved: ApprovedPress | undefined,
+  approved: PaymentAdmission | undefined,
+  purpose: NavigationUrlPurpose,
   idle: () => ActionClass,
 ): Promise<NavigationDecision> {
-  let classification: ActionClass = classifyNavigationUrl(url, documentPurpose(document.method));
+  const route = classifyNavigationRoute(url, purpose, document.method);
+  let classification = navigationClass(route);
   const target = URL.canParse(url) ? new URL(url) : undefined;
   // Whether the approved press refused a route its flow does not know: a sign-in scope's own reading replaces it.
   let pressRefused = false;
@@ -494,58 +427,14 @@ async function decideNavigation(
     classification !== 'blocked_address' &&
     classification !== 'account_security' &&
     classification !== 'speaks_as_principal' &&
-    (approved.matchesDocument
-      ? approved.matchesDocument(target)
-      : target.origin === approved.origin && approved.matches(target))
+    (approved.kind === 'paid' || (route !== 'pay_request' && route !== 'card_save_request')) &&
+    approved.matches(target, 'document', document)
   ) {
     // During its approved press the flow's own purchase route is ordinary; a route it does not know is refused.
-    const known = approved.classify(target);
+    const known = approved.classify(target, classification);
     classification = known === 'purchase_control' ? 'ordinary' : (known ?? 'purchase_control');
     pressRefused = known === undefined;
-  } else if (!scopes.length) classification = idle();
-  const method = (document.method ?? 'GET').toUpperCase();
-  if (
-    classification === 'ordinary' &&
-    document.topLevel &&
-    method !== 'GET' &&
-    scopes.some((policy) => policy.blockUnadmittedTopLevelPost)
-  ) {
-    classification = 'purchase_control';
-  }
-  let challengePostClaim: ChallengePostClaim | undefined;
-  if (
-    classification === 'purchase_control' &&
-    document.topLevel &&
-    method === 'POST' &&
-    target &&
-    isChallengeInterstitialPost(url, target)
-  ) {
-    const originPath = `${target.origin}${target.pathname}`;
-    const matchedPolicy = scopes.find(
-      (policy) => !consumedChallengePostPolicies.has(policy) && policy.admitChallengePostOriginPath === originPath,
-    );
-    if (matchedPolicy) {
-      challengePostClaim = { policy: matchedPolicy, originPath };
-      classification = 'ordinary';
-    }
-  }
-  let principalOverrideSource:
-    | { readonly kind: 'full_control'; readonly original: ActionClass }
-    | { readonly kind: 'endpoint'; readonly original: ActionClass; readonly url: URL; readonly method: string }
-    | undefined;
-  if (
-    classification === 'purchase_control' ||
-    classification === 'account_security' ||
-    classification === 'speaks_as_principal'
-  ) {
-    if (scopes.some((policy) => policy.allowPrincipalNavigation?.() === true)) {
-      principalOverrideSource = { kind: 'full_control', original: classification };
-      classification = 'ordinary';
-    } else if (target !== undefined && scopes.some((policy) => policy.isAllowedEndpoint?.(target, method) === true)) {
-      principalOverrideSource = { kind: 'endpoint', original: classification, url: target, method };
-      classification = 'ordinary';
-    }
-  }
+  } else if (!scopes.length && classification === 'ordinary') classification = idle();
   for (const policy of scopes) {
     let decided: ActionClass | undefined;
     try {
@@ -566,23 +455,19 @@ async function decideNavigation(
     }
     if (scoped !== 'ordinary' || pressRefused) classification = scoped;
   }
-  if (classification !== 'ordinary') return { classification };
+  if (classification !== 'ordinary') {
+    const cause =
+      classification === 'purchase_control' && document.method !== 'GET'
+        ? paymentCause(route)
+        : defaultStopCause(classification, 'navigation');
+    return { classification, cause };
+  }
   if (document.method !== 'GET' && scopes.some((policy) => policy.readOnly)) return { classification: 'read_only' };
   let admitted: 'ordinary' | 'site_busy' | 'blocked_address' = 'ordinary';
   for (const policy of scopes)
     if (admitted === 'ordinary' && policy.beforeNavigate)
       admitted = await policy.beforeNavigate(new URL(url), document);
-  if (admitted === 'ordinary' && principalOverrideSource) {
-    const stillAllowed =
-      principalOverrideSource.kind === 'full_control'
-        ? scopes.some((policy) => policy.allowPrincipalNavigation?.() === true)
-        : scopes.some(
-            (policy) =>
-              policy.isAllowedEndpoint?.(principalOverrideSource.url, principalOverrideSource.method) === true,
-          );
-    if (!stillAllowed) return { classification: principalOverrideSource.original };
-  }
-  return admitted === 'ordinary' ? { classification: admitted, challengePostClaim } : { classification: admitted };
+  return { classification: admitted, cause: admitted === 'blocked_address' ? 'navigation_blocked' : undefined };
 }
 
 /** The site a held value may go to by this address: its registrable domain over HTTPS, else none. */
@@ -602,8 +487,6 @@ function evaluateSubmissionHolds(
   return { refused: refusing.length > 0, sited: refusing.some((held) => held !== undefined) };
 }
 
-/** What page script sends, a beacon (`Ping`) included. */
-const SCRIPT_REQUEST_TYPES = ['XHR', 'Fetch', 'Ping'] as const;
 /** How long an action's window stays open after it: enough for a handler that awaits one round trip, then posts. */
 const ACTION_SETTLE_MS = 1_000;
 /**
@@ -615,75 +498,77 @@ const ACTION_SETTLE_MS = 1_000;
 const NAVIGATION_START_MS = 250;
 const NAVIGATION_POLL_MS = 50;
 
-function refusedScriptRule(
-  request: { method: string; url: string },
-  admissions: Iterable<ApprovedPress> = [],
-): ScriptRefusalRule | undefined {
-  if (request.method.toUpperCase() === 'GET') return undefined;
-  if (!URL.canParse(request.url)) return 'purchase_control';
-  const url = new URL(request.url);
-  const host = url.hostname.toLowerCase();
-  if (paymentProcessorHost(host)) return 'purchase_control';
-  const nav = classifyNavigationUrl(url.href, 'submission');
-  if (nav === 'account_security' || nav === 'speaks_as_principal') return nav;
-  if (!isPurchaseSubmissionUrl(url.href)) return undefined;
-  for (const admission of admissions)
-    if (admission.matches(url) && admission.classify(url) === 'purchase_control') return undefined;
-  return 'purchase_control';
+interface ActionWindow {
+  readonly generation: number;
+  grant:
+    | { readonly kind: 'none' }
+    | { readonly kind: 'preparing' }
+    | { readonly kind: 'active'; readonly booking: PaymentAdmission<'free'> | FreeDialog; until: number };
+  readonly consentSites?: ReadonlySet<string> | 'unknown';
 }
 
-function matchesAllowedTakeoverEndpoint(
-  rawUrl: string,
-  method: string,
-  allowed: readonly TakeoverAllowedEndpoint[],
-): boolean {
-  if (!allowed.length || !URL.canParse(rawUrl)) return false;
-  const parsed = new URL(rawUrl);
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
-    return false;
+function bookingAdmission(
+  window: ActionWindow | undefined,
+  dialog: FreeDialog | undefined,
+): PaymentAdmission<'free'> | undefined {
+  const grant = window?.grant;
+  if (grant?.kind !== 'active' || Date.now() >= grant.until) return undefined;
+  if (grant.booking.kind === 'free') return grant.booking;
+  return grant.booking === dialog ? dialog.admission : undefined;
+}
+
+function scriptRefusal(
+  request: HeldRequest,
+  admission: PaymentAdmission | undefined,
+  windows: readonly ActionWindow[],
+): { reason: NavigationRefusal; cause?: BrowserStopCause } | undefined {
+  const route = classifyNavigationRoute(request.url, 'submission', request.method);
+  switch (route) {
+    case 'blocked_address':
+      return { reason: route, cause: 'navigation_blocked' };
+    case 'account_security':
+    case 'speaks_as_principal':
+      return { reason: route, cause: 'script_request_blocked' };
+    case 'pay_request':
+    case 'card_save_request':
+    case 'purchase_control': {
+      if (route !== 'purchase_control' && admission?.kind !== 'paid')
+        return { reason: 'purchase_control', cause: route };
+      const url = new URL(request.url);
+      if (
+        admission?.matches(url, 'script', request) &&
+        admission.classify(url, 'purchase_control') === 'purchase_control'
+      )
+        break;
+      return { reason: 'purchase_control', cause: paymentCause(route) };
+    }
+    case 'consent_control':
+      return { reason: route };
+    case 'ordinary':
+      break;
   }
-  const upper = method.toUpperCase();
-  return allowed.some(
-    (entry) => entry.method === upper && entry.origin === parsed.origin && entry.pathname === parsed.pathname,
-  );
+  if (
+    windows.some(
+      ({ consentSites }) =>
+        consentSites === 'unknown' ||
+        (consentSites !== undefined &&
+          (consentSites.has(registrableSite(request.url) ?? '') ||
+            !isConsentBackgroundPost(request.method, request.url))),
+    )
+  )
+    return { reason: 'consent_control' };
+  return undefined;
 }
 
-/** A payment processor or security/speaking route is always refused; a purchase route only without an admission. */
-export function refusedScriptRequest(
-  request: { method: string; url: string },
-  admissions: Iterable<ApprovedPress> = [],
-): boolean {
-  return refusedScriptRule(request, admissions) !== undefined;
-}
-
-// Every request type but Document: documents are decided, and stripped, at the document gate. These are
-// the types Chrome's Fetch filter accepts (it refuses TextTrack, Prefetch, Manifest and others by name);
-// Chrome files every other request under one of them, a text track as Media and a prefetch as Fetch.
-const SUBRESOURCE_TYPES = [
-  'Stylesheet',
-  'Image',
-  'Media',
-  'Font',
-  'Script',
-  'XHR',
-  'Fetch',
-  'EventSource',
-  'Ping',
-  'CSPViolationReport',
-  'Other',
-] as const;
-
-/**
- * The request's headers with an empty Referer. Chrome keeps a request's referrer apart from its
- * headers and restores the Referer when an override merely leaves it out; only an empty one clears it.
- */
-function withoutReferrer(headers: Record<string, string>): Array<{ name: string; value: string }> {
-  return [
-    ...Object.entries(headers)
-      .filter(([name]) => !/^(?:referer|referrer)$/iu.test(name))
-      .map(([name, value]) => ({ name, value: String(value) })),
-    { name: 'Referer', value: '' },
-  ];
+function notifyRefusal(scopes: readonly BrowserNavigationPolicy[], reason: NavigationRefusal): void {
+  for (const policy of scopes) {
+    try {
+      policy.onRefused?.(reason);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- A disconnected viewer must not override a refusal.
+    } catch (_error) {
+      continue;
+    }
+  }
 }
 
 async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuard> {
@@ -691,11 +576,11 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const policies: BrowserNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let takeoverScriptBlocking = false;
-  let takeoverAllowAll = false;
-  let takeoverAllowedEndpoints: readonly TakeoverAllowedEndpoint[] = [];
-  let takeoverIsOverrideValid: (() => boolean) | undefined;
-  let takeoverScriptRevocationEpoch = 0;
-  let onTakeoverScriptRefused: ((refusal: TakeoverScriptRefusal) => void) | undefined;
+  const windows = new Set<ActionWindow>();
+  const revokeBookings = (): void => {
+    for (const window of windows) window.grant = { kind: 'none' };
+  };
+  const settling = new Map<Promise<void>, number>();
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
   let generation = 0;
@@ -712,27 +597,26 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const gate = await documentGate(browser);
   // The gate places a same-process child frame through these sessions' frame trees.
   await ensurePageTargets(page);
-  // The gate decides documents. While a sign-in scope asks, this session pauses the page's other
-  // requests, never a document, to strip their Referer.
-  const pageSession = await page.context().newCDPSession(page);
-  pageSession.on('Fetch.requestPaused', (event) => {
-    void pageSession
-      .send('Fetch.continueRequest', { requestId: event.requestId, headers: withoutReferrer(event.request.headers) })
-      .catch(() =>
-        pageSession.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }),
-      )
-      .catch(() => undefined);
-  });
-  const { targetInfo } = await pageSession.send('Target.getTargetInfo');
-  const unregister = gate.register(targetInfo.targetId, {
+  const targetId = pageTargetId(page);
+  if (!targetId) throw new BrowserFramesUnreadyError();
+  const unregister = gate.register(targetId, {
     capture() {
       const recordRefusal = captureBrowserDiagnosticRefusal(page);
       const isolatedCapture = isolatedDepth > 0;
       const scopes = [...policies];
       const holds = [...submissionHolds.values()];
-      // Inside an operation, a free press's dialog admits its checkout origin's routes as the press did.
-      const approved = approvedPressOn(page) ?? (scopes.length ? currentFreeDialog(page)?.admission : undefined);
+      const takeover = takeoverScriptBlocking;
+      const active = [...windows];
       const pausedIn = generation;
+      const currentWindow = active.every((window) => window.generation === pausedIn);
+      const paid = approvedPressOn(page);
+      const dialog = currentFreeDialog(page);
+      // Documents and scripts use the same permission captured at pause. A dialog
+      // alone never authorizes a request, even on the original document.
+      // Reporting follows the operation generation. The checkout itself can still
+      // submit after its caller returns, until revocation or the original deadline.
+      const free = takeover ? undefined : bookingAdmission(active.at(-1), dialog);
+      const approved = takeover ? undefined : (paid ?? free);
       // A document between operations is judged by the page as it stood when the document paused.
       const pageUrl = page.url();
       const leased = leasedSite;
@@ -741,58 +625,35 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           blocked = { reason: classification, ...(cause ? { cause } : {}) };
         }
       };
-      // A hold without a site refuses everything quietly; one with a site records what tried to leave it. The gate
-      // asks about one request more than once, so each request's verdict is reached once.
-      const verdicts = new WeakMap<HeldRequest, { readonly refused: boolean; readonly sited: boolean }>();
-      const verdict = (request: HeldRequest): { readonly refused: boolean; readonly sited: boolean } => {
-        let known = verdicts.get(request);
-        if (!known) {
-          known = evaluateSubmissionHolds(holds, request);
-          verdicts.set(request, known);
-        }
-        return known;
-      };
       const hold: CapturedHold | undefined = holds.length
-        ? {
-            refuses: (request) => verdict(request).refused,
-            refused(request, resource) {
-              if (!verdict(request).sited) return;
-              recordRefusal('action', { url: request.url, method: request.method, resource }, 'origin_mismatch');
-            },
+        ? (request) => {
+            const verdict = evaluateSubmissionHolds(holds, request);
+            if (!verdict.refused) return undefined;
+            return (resource) => {
+              if (verdict.sited)
+                recordRefusal('action', { url: request.url, method: request.method, resource }, 'origin_mismatch');
+            };
           }
         : undefined;
-      const takeoverObserver = onTakeoverScriptRefused;
-      const capturedAllowAll = takeoverAllowAll;
-      const allowedEndpoints = [...takeoverAllowedEndpoints];
-      const capturedIsOverrideValid = takeoverIsOverrideValid;
-      const capturedRevocationEpoch = takeoverScriptRevocationEpoch;
-      const overrideStillValid = (): boolean =>
-        takeoverScriptRevocationEpoch === capturedRevocationEpoch &&
-        (capturedIsOverrideValid ? capturedIsOverrideValid() : true);
-      const takeoverScriptHold: CapturedHold | undefined = takeoverScriptBlocking
-        ? {
-            refuses: (request) => {
-              if (refusedScriptRule(request) === undefined) return false;
-              if (!overrideStillValid()) return true;
-              if (capturedAllowAll) return false;
-              return !matchesAllowedTakeoverEndpoint(request.url, request.method, allowedEndpoints);
-            },
-            refused(request, resource) {
-              const rule = refusedScriptRule(request) ?? 'purchase_control';
-              recordRefusal('action', { url: request.url, method: request.method, resource }, rule);
-              /* eslint-disable no-catch-all/no-catch-all -- observer callbacks must not disrupt refusal enforcement */
-              try {
-                takeoverObserver?.({ rule, method: request.method, url: request.url, resource });
-              } catch {
-                // no-op
-              }
-              /* eslint-enable no-catch-all/no-catch-all */
-            },
-          }
-        : undefined;
+      const scriptHold: CapturedHold | undefined =
+        takeover || active.length || (dialog && !paid) || approved?.scripts === 'guarded'
+          ? (request) => {
+              const refusal = scriptRefusal(request, approved, takeover ? [] : active);
+              if (!refusal) return undefined;
+              return (resource) => {
+                const { reason, cause } = refusal;
+                if (!takeover && currentWindow) record(reason, cause);
+                if (takeover || currentWindow) {
+                  recordRefusal('action', { url: request.url, method: request.method, resource }, reason, cause);
+                  if (takeover) notifyRefusal(scopes, reason);
+                }
+              };
+            }
+          : undefined;
       return {
-        ...(hold ? { hold } : {}),
-        ...(takeoverScriptHold ? { takeoverScriptHold } : {}),
+        hold,
+        scriptHold,
+        stripReferrer: scopes.some((policy) => policy.stripReferrer),
         async decide(document) {
           const site = heldSiteOf(document.url);
           let docRead: readonly string[] | undefined;
@@ -815,8 +676,13 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           }
           let decision: NavigationDecision;
           try {
-            decision = await decideNavigation(document.url, document, scopes, approved, () =>
-              decideIdleDocument(document.url, document, pageUrl, leased),
+            decision = await decideNavigation(
+              document.url,
+              document,
+              scopes,
+              approved,
+              document.method?.toUpperCase() === 'GET' ? 'document' : 'submission',
+              () => decideIdleDocument(document.url, document, pageUrl, leased),
             );
             // eslint-disable-next-line no-catch-all/no-catch-all -- A decision that cannot complete refuses its request.
           } catch (_error) {
@@ -826,28 +692,13 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             record('blocked_address');
             return { allow: false };
           }
-          let classification = decision.classification;
-          if (classification === 'ordinary' && decision.challengePostClaim) {
-            const { policy, originPath } = decision.challengePostClaim;
-            if (consumedChallengePostPolicies.has(policy) || policy.admitChallengePostOriginPath !== originPath) {
-              classification = 'purchase_control';
-            } else {
-              consumedChallengePostPolicies.add(policy);
-              policy.onChallengePostAdmitted?.();
-            }
-          }
+          const { classification, cause: docCause } = decision;
           if (classification === 'ordinary' || document.url === 'about:blank') {
             // An operation's top-level document was admitted by its job's lease.
             if (classification === 'ordinary' && scopes.length && document.topLevel)
               leasedSite = registrableSite(document.url) ?? leasedSite;
-            return scopes.some((policy) => policy.stripReferrer)
-              ? { allow: true, headers: withoutReferrer(document.headers) }
-              : { allow: true };
+            return { allow: true };
           }
-          const docCause =
-            classification === 'site_busy' || classification === 'read_only'
-              ? undefined
-              : defaultStopCause(classification, 'navigation');
           record(classification, docCause);
           recordRefusal(
             'document',
@@ -855,15 +706,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
             classification,
             docCause,
           );
-          for (const policy of scopes) {
-            /* eslint-disable no-catch-all/no-catch-all -- observer callbacks must not disrupt refusal enforcement */
-            try {
-              policy.onRefused?.(classification, document);
-            } catch {
-              // no-op
-            }
-            /* eslint-enable no-catch-all/no-catch-all */
-          }
+          notifyRefusal(scopes, classification);
           return { allow: false };
         },
         refuse: () => {
@@ -873,110 +716,15 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       };
     },
   });
-  // Script requests during an ordinary action, on the page and on every out-of-process frame, since a payment
-  // frame sends its own. Their sessions are set up on the first action; outside every action's window nothing
-  // pauses. Credential holds instead use the browser-level gate, which covers a new target's first request.
-  const scriptSessions = new Set<CDPSession>();
-  let actions = 0;
-  let blockedNonGetScriptActions = 0;
-  // Generations with an active `duringAction` window. Earlier generations' settle windows are drained before a
-  // new generation opens, and refusals only set `blocked` when the current generation is the sole active window.
-  const activeScriptGenerations = new Map<number, number>();
-  // The checkouts whose own purchase routes the open windows admit, each counted by the windows admitting it.
-  const admissions = new Map<ApprovedPress, number>();
-  let covering: Promise<void> | undefined;
-  // Each window that outlasts its action's return mapped to the generation that opened it.
-  const settling = new Map<Promise<void>, number>();
   /** A closed page ends every wait. */
   const waitWhile = async (open: () => boolean, until: number): Promise<void> => {
     while (open() && !page.isClosed() && Date.now() < until)
       await sleep(Math.min(NAVIGATION_POLL_MS, until - Date.now()));
   };
-  const pauseScripts = (session: CDPSession): Promise<unknown> =>
-    session.send('Fetch.enable', {
-      patterns: SCRIPT_REQUEST_TYPES.map((resourceType) => ({ requestStage: 'Request' as const, resourceType })),
-    });
-  const coverScripts = (): Promise<void> => {
-    covering ??= coverPageTargets(page, async (session) => {
-      session.on('Fetch.requestPaused', (event) => {
-        // Target-level Fetch.enable preempts the browser-level document gate for XHR/Fetch/Ping while an action
-        // window is open; enforce active submission holds (credential & payment destination holds) here as well.
-        if (submissionHolds.size > 0) {
-          let body: { readonly value: string | undefined } | undefined;
-          const heldRequest: HeldRequest = {
-            method: event.request.method,
-            url: event.request.url,
-            headers: event.request.headers,
-            get body() {
-              body ??= { value: extractHeldRequestBody(event.request) };
-              return body.value;
-            },
-          };
-          const result = evaluateSubmissionHolds([...submissionHolds.values()], heldRequest);
-          if (result.refused) {
-            if (result.sited) {
-              captureBrowserDiagnosticRefusal(page)(
-                'action',
-                { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
-                'origin_mismatch',
-              );
-            }
-            void session
-              .send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
-              .catch(() => undefined);
-            return;
-          }
-        }
-        // While a principal takeover owns this page, defer script interception to the browser-level
-        // takeoverScriptHold so a leftover agent action-settle tail cannot silently swallow principal
-        // requests or bypass live allowlists/expiry checks.
-        if (takeoverScriptBlocking) {
-          void session.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => undefined);
-          return;
-        }
-        const rule =
-          refusedScriptRule(event.request, admissions.keys()) ??
-          (blockedNonGetScriptActions > 0 && event.request.method.toUpperCase() !== 'GET'
-            ? 'consent_control'
-            : undefined);
-        if (rule) {
-          const cause: BrowserStopCause | undefined = rule === 'consent_control' ? undefined : 'script_request_blocked';
-          if (
-            isolatedDepth === 0 &&
-            blocked?.cause !== 'frames_unready' &&
-            activeScriptGenerations.size === 1 &&
-            (activeScriptGenerations.get(generation) ?? 0) > 0
-          ) {
-            blocked = { reason: rule, ...(cause ? { cause } : {}) };
-          }
-          captureBrowserDiagnosticRefusal(page)(
-            'action',
-            { url: event.request.url, method: event.request.method, resource: event.resourceType.toLowerCase() },
-            rule,
-            cause,
-          );
-        }
-        const answered = rule
-          ? session.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
-          : session.send('Fetch.continueRequest', { requestId: event.requestId });
-        void answered.catch(() => undefined);
-      });
-      session.once('close', () => scriptSessions.delete(session));
-      scriptSessions.add(session);
-      // A frame that appears during an action is checked from its setup on.
-      if (actions > 0) await pauseScripts(session);
-    }).catch((error: unknown) => {
-      covering = undefined;
-      throw error;
-    });
-    return covering;
-  };
   page.once('close', () => {
     unregister();
     navigationGuards.delete(page);
-    void pageSession.detach().catch(() => undefined);
   });
-  let stripping = 0;
   return {
     reason: () => blocked?.reason,
     cause: () => blocked?.cause,
@@ -993,6 +741,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     pushPolicyScope(scope) {
       const outermost = !policies.length;
       if (outermost) {
+        revokeBookings();
         blocked = undefined;
         ++generation;
       }
@@ -1009,41 +758,25 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         },
       };
     },
-    setTakeoverScriptBlocking(enabled, options) {
-      const nextAllowAll = enabled && options?.allowAll === true;
-      const nextAllowed = enabled ? [...(options?.allowedEndpoints ?? [])] : [];
-      const revoked =
-        !enabled ||
-        (takeoverAllowAll && !nextAllowAll) ||
-        takeoverAllowedEndpoints.some(
-          (prev) =>
-            !nextAllowed.some(
-              (next) => next.method === prev.method && next.origin === prev.origin && next.pathname === prev.pathname,
-            ),
-        );
-      if (revoked) takeoverScriptRevocationEpoch += 1;
+    setTakeoverScriptBlocking(enabled) {
       takeoverScriptBlocking = enabled;
-      takeoverAllowAll = nextAllowAll;
-      takeoverAllowedEndpoints = nextAllowed;
-      takeoverIsOverrideValid = enabled ? options?.isOverrideValid : undefined;
-      onTakeoverScriptRefused = enabled ? options?.onRefused : undefined;
+      if (enabled) {
+        closeFreeDialog(page);
+        revokeBookings();
+      }
     },
     async runWithPolicy(scope, operation) {
       const outermost = !policies.length;
       const resetsGeneration = outermost && isolatedDepth === 0;
       if (resetsGeneration) {
         // A new operation starts clean, before readiness can report a frame it could not reach.
+        revokeBookings();
         blocked = undefined;
         ++generation;
       }
       if (scope.leasedSite !== undefined) leasedSite = scope.leasedSite;
       policies.push(scope);
-      const strips = Boolean(scope.stripReferrer);
       try {
-        if (strips && stripping++ === 0)
-          await pageSession.send('Fetch.enable', {
-            patterns: SUBRESOURCE_TYPES.map((resourceType) => ({ requestStage: 'Request' as const, resourceType })),
-          });
         // An operation can act only in frames that exist now, so every page-target setting covers each first.
         if (!(await pageTargetsReady(page))) {
           blocked = { reason: 'blocked_address', cause: 'frames_unready' };
@@ -1054,13 +787,12 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       } finally {
         const index = policies.lastIndexOf(scope);
         if (index !== -1) policies.splice(index, 1);
-        if (strips && --stripping === 0) await pageSession.send('Fetch.disable').catch(() => undefined);
         if (resetsGeneration) ++generation;
       }
     },
     async duringAction(budgetMs, action, options) {
       const deadline = Date.now() + budgetMs;
-      await coverScripts();
+      revokeBookings();
       // Drain settle windows left over from an earlier operation so a delayed script POST from
       // an older action cannot collide with this operation's active generation or admissions.
       const priorSettling = (): Promise<void>[] =>
@@ -1070,14 +802,6 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         if (remaining <= 0) break;
         await Promise.race([Promise.all(priorSettling()), sleep(remaining)]);
       }
-      const admission = options?.purchaseAdmission ?? currentFreeDialog(page)?.admission;
-      if (admission) admissions.set(admission, (admissions.get(admission) ?? 0) + 1);
-      const unadmit = (): void => {
-        if (!admission) return;
-        const count = (admissions.get(admission) ?? 1) - 1;
-        if (count > 0) admissions.set(admission, count);
-        else admissions.delete(admission);
-      };
       // The navigations the action starts, until each commits or ends.
       const navigations = new Set<Request>();
       // Every request it sets off, a frame's included, until each finishes or fails; and when the last one did.
@@ -1105,6 +829,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         if (requests.delete(request)) lastEnded = Date.now();
       };
       const committed = (frame: Frame): void => {
+        if (frame === page.mainFrame()) window.grant = { kind: 'none' };
         let mainCommitted = false;
         for (const request of navigations) {
           let requestFrame: Frame | undefined;
@@ -1131,33 +856,37 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       page.on('requestfailed', ended);
       page.on('requestfinished', ended);
       page.on('framenavigated', committed);
-      // A session that cannot take the setting is closing with its target.
-      const startedIn = generation;
-      activeScriptGenerations.set(startedIn, (activeScriptGenerations.get(startedIn) ?? 0) + 1);
-      if (options?.blockNonGetScripts) blockedNonGetScriptActions++;
-      if (actions++ === 0)
-        await Promise.all([...scriptSessions].map((session) => pauseScripts(session).catch(() => undefined)));
-      const close = async (): Promise<void> => {
-        unadmit();
-        const remainingInGen = (activeScriptGenerations.get(startedIn) ?? 1) - 1;
-        if (remainingInGen > 0) activeScriptGenerations.set(startedIn, remainingInGen);
-        else activeScriptGenerations.delete(startedIn);
-        if (options?.blockNonGetScripts) blockedNonGetScriptActions--;
+      const booking = options?.booking;
+      const window: ActionWindow = {
+        generation,
+        consentSites: options?.consentSites,
+        grant: booking && !takeoverScriptBlocking ? { kind: 'preparing' } : { kind: 'none' },
+      };
+      windows.add(window);
+      const close = (): void => {
+        windows.delete(window);
         page.off('request', started);
         page.off('requestfailed', ended);
         page.off('requestfinished', ended);
         page.off('framenavigated', committed);
-        if (--actions === 0)
-          await Promise.all([...scriptSessions].map((session) => session.send('Fetch.disable').catch(() => undefined)));
       };
       let result: Awaited<ReturnType<typeof action>>;
+      let observe: BookingObserver | undefined;
       try {
+        if (booking) {
+          if (booking.kind === 'free' && booking.beforePress) observe = await booking.beforePress();
+          if (window.grant.kind !== 'preparing' || page.isClosed() || Date.now() >= deadline)
+            throw new BrowserActivationError('not_actionable');
+          window.grant = { kind: 'active', booking, until: deadline };
+        }
         result = await action();
       } catch (error) {
-        await close();
+        close();
         throw error;
       }
       const done = Date.now();
+      // Pending navigation can keep interception armed, never the booking grant.
+      if (window.grant.kind === 'active') window.grant.until = Math.min(window.grant.until, done + ACTION_SETTLE_MS);
       // Credential cleanup waits for a handler's pending token requests, bounded by this action's deadline.
       const pending = (): boolean => options?.waitForRequests === true && !replaced && requests.size > 0;
       // The caller goes on once every navigation the action started has committed or ended, and the page's
@@ -1166,8 +895,22 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         !replaced &&
         (pending() ||
           (Date.now() < done + ACTION_SETTLE_MS &&
-            (requests.size > 0 || Date.now() < Math.max(done, lastEnded) + NAVIGATION_START_MS)));
-      await waitWhile(() => navigations.size > 0 || busy(), deadline);
+            (options?.waitForForm ||
+              requests.size > 0 ||
+              Date.now() < Math.max(done, lastEnded) + NAVIGATION_START_MS)));
+      try {
+        const grant = window.grant;
+        if (observe && grant.kind === 'active' && done < grant.until) {
+          const observer = observe;
+          await withinAllowance(grant.until - done, undefined, (signal) =>
+            observer(() => !signal.aborted && window.grant === grant && !page.isClosed() && Date.now() < grant.until),
+          );
+        }
+        await waitWhile(() => navigations.size > 0 || busy(), deadline);
+      } catch (error) {
+        close();
+        throw error;
+      }
       // The window itself stays open through the settle and until each navigation it saw commits or ends; an
       // action that starts meanwhile keeps the requests paused without a gap.
       const rest: Promise<void> = waitWhile(
@@ -1177,7 +920,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         .then(close)
         .catch(() => undefined)
         .finally(() => settling.delete(rest));
-      settling.set(rest, startedIn);
+      settling.set(rest, window.generation);
       return result;
     },
     async actionsSettled() {

@@ -14,16 +14,10 @@ import { WebSocket } from 'ws';
 
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
-import { log } from '../../log.js';
 import type { WebPolicy, WebPolicyFile } from '../gws-ea-web/policy.js';
 import { webPolicyDigest } from '../gws-ea-web/policy.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
-import {
-  ensureBrowserNavigationGuard,
-  type TakeoverAllowedEndpoint,
-  type TakeoverScriptBlockingOptions,
-  type TakeoverScriptRefusal,
-} from './commit-classifier.js';
+import { ensureBrowserNavigationGuard } from './commit-classifier.js';
 import { connectChrome, createBackgroundPage, type ChromeConnection } from './connection.js';
 import * as controlFacts from './control-facts.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
@@ -376,9 +370,6 @@ describe('TakeoverSessionManager (unit)', () => {
     setTakeoverScriptBlocking: ReturnType<typeof vi.fn>;
     pushedScopes: Array<{ readonly policy: Record<string, unknown>; popped: boolean }>;
     scriptBlockingCalls: boolean[];
-    scriptBlockingOptions: Array<TakeoverScriptBlockingOptions | undefined>;
-    getScriptRefusedCallback: () => ((refusal: TakeoverScriptRefusal) => void) | undefined;
-    getAllowedEndpoints: () => readonly TakeoverAllowedEndpoint[];
   };
   let onPageClosedSpy: ReturnType<typeof vi.fn<(stopId: string) => Promise<void>>>;
   let onExpiredSpy: ReturnType<typeof vi.fn<(stopId: string) => Promise<void>>>;
@@ -417,15 +408,9 @@ describe('TakeoverSessionManager (unit)', () => {
     harness = createFakePageHarness('https://shop.example/buy/tickets?item=1');
     const pushedScopes: Array<{ readonly policy: Record<string, unknown>; popped: boolean }> = [];
     const scriptBlockingCalls: boolean[] = [];
-    const scriptBlockingOptions: Array<TakeoverScriptBlockingOptions | undefined> = [];
-    let scriptRefusedCallback: ((refusal: TakeoverScriptRefusal) => void) | undefined;
-    let allowedEndpoints: readonly TakeoverAllowedEndpoint[] = [];
     guardMock = {
       pushedScopes,
       scriptBlockingCalls,
-      scriptBlockingOptions,
-      getScriptRefusedCallback: () => scriptRefusedCallback,
-      getAllowedEndpoints: () => allowedEndpoints,
       pushPolicyScope: vi.fn((policy: Record<string, unknown>) => {
         const entry = { policy, popped: false };
         pushedScopes.push(entry);
@@ -435,11 +420,8 @@ describe('TakeoverSessionManager (unit)', () => {
           },
         };
       }),
-      setTakeoverScriptBlocking: vi.fn((enabled: boolean, options?: TakeoverScriptBlockingOptions) => {
+      setTakeoverScriptBlocking: vi.fn((enabled: boolean) => {
         scriptBlockingCalls.push(enabled);
-        scriptBlockingOptions.push(options);
-        scriptRefusedCallback = enabled ? options?.onRefused : undefined;
-        allowedEndpoints = enabled ? [...(options?.allowedEndpoints ?? [])] : [];
       }),
     };
 
@@ -566,10 +548,22 @@ describe('TakeoverSessionManager (unit)', () => {
     expect(guardMock.pushedScopes).toHaveLength(2);
     expect(guardMock.pushedScopes[0].popped).toBe(true);
     expect(guardMock.pushedScopes[1].popped).toBe(false);
+    const previous = guardMock.pushedScopes[0].policy as {
+      isAborted(): boolean;
+      beforeNavigate(url: URL, document: { method: string; topLevel: boolean }): Promise<string>;
+      onRefused(reason: string): void;
+    };
+    expect(previous.isAborted()).toBe(true);
+    expect(
+      await previous.beforeNavigate(new URL('https://partner.example/check'), { method: 'POST', topLevel: true }),
+    ).toBe('blocked_address');
+    expect(await new SiteLeaseStore(getDb()).owned('job-1', 'partner.example')).toBe(false);
+    previous.onRefused('purchase_control');
 
     // Viewer 2 continues receiving screencast frames cleanly.
     harness.emitScreencastFrame(99);
     await viewer2.waitForBinaryCount(2);
+    expect(viewer2.jsonMessages.some((message) => message.type === 'toast')).toBe(false);
 
     viewer2.ws.close();
     await viewer2.closed;
@@ -761,375 +755,16 @@ describe('TakeoverSessionManager (unit)', () => {
     await client.closed;
   });
 
-  it('surfaces takeover script refusals as structured blocked events and sanitized host warnings', async () => {
-    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
-    registerPageRedaction(harness.page, 'secret-tenant');
-    registerPageRedaction(harness.page, 'secret-token');
-
+  it.each([
+    { type: 'allow_blocked', id: 'blk-1' },
+    { type: 'dismiss_blocked', id: 'blk-1' },
+    { type: 'set_guard_mode', mode: 'guarded' },
+  ])('rejects obsolete viewer command $type as an unknown message without lifting protection', async (message) => {
     const client = await connectClient(server!.port, activeStop.takeover_id!);
     await client.waitForBinaryCount(1);
-
-    const onRefused = guardMock.getScriptRefusedCallback();
-    expect(onRefused).toBeDefined();
-
-    onRefused!({
-      rule: 'purchase_control',
-      method: 'POST',
-      url: 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place?token=sensitive-query',
-      resource: 'fetch',
-    });
-    const purchaseBlocked = await client.waitForJson(
-      (msg) => msg.type === 'blocked' && msg.rule === 'purchase_control',
-    );
-    expect(purchaseBlocked).toMatchObject({
-      type: 'blocked',
-      kind: 'script',
-      rule: 'purchase_control',
-      method: 'POST',
-      host: 'www.eventbrite.com',
-      path: '/purchase-flow-webapp/api/v1/orders/12345/place',
-      allowEligible: true,
-      message: 'A payment or order request was blocked during this security check.',
-    });
-    expect(warnSpy).toHaveBeenCalledWith(
-      'Blocked script request during takeover',
-      expect.objectContaining({
-        stopId: activeStop.id,
-        jobId: activeStop.job_id,
-        rule: 'purchase_control',
-        method: 'POST',
-        resource: 'fetch',
-        host: 'www.eventbrite.com',
-        pathname: '/purchase-flow-webapp/api/v1/orders/12345/place',
-      }),
-    );
-    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('sensitive-query');
-
-    // Private hostnames and secrets embedded in raw, percent-encoded, or malformed paths are redacted and non-allowable.
-    onRefused!({
-      rule: 'account_security',
-      method: 'POST',
-      url: 'https://secret-tenant.example/account/secret-token/change-password',
-      resource: 'xhr',
-    });
-    const securityBlocked = await client.waitForJson(
-      (msg) => msg.type === 'blocked' && msg.rule === 'account_security',
-    );
-    expect(securityBlocked).toMatchObject({
-      type: 'blocked',
-      kind: 'script',
-      rule: 'account_security',
-      host: '[redacted]',
-      path: '[redacted]',
-      allowEligible: false,
-      message: 'An account security request was blocked during this security check.',
-    });
-    expect(warnSpy).toHaveBeenLastCalledWith(
-      'Blocked script request during takeover',
-      expect.objectContaining({
-        rule: 'account_security',
-        host: '[redacted]',
-        pathname: '[redacted]',
-      }),
-    );
-
-    // Attempting to allow a redacted (allowEligible: false) block ID is ignored.
-    const stateCountBefore = client.jsonMessages.filter((msg) => msg.type === 'state').length;
-    client.ws.send(JSON.stringify({ type: 'allow_blocked', id: securityBlocked.id }));
-    await expect
-      .poll(() => client.jsonMessages.filter((msg) => msg.type === 'state').length)
-      .toBeGreaterThan(stateCountBefore);
-    expect(guardMock.getAllowedEndpoints()).toEqual([]);
-
-    onRefused!({
-      rule: 'account_security',
-      method: 'POST',
-      url: 'https://www.example.com/account/%73ecret-token/change-password',
-      resource: 'fetch',
-    });
-    expect(warnSpy).toHaveBeenLastCalledWith(
-      'Blocked script request during takeover',
-      expect.objectContaining({
-        rule: 'account_security',
-        host: 'www.example.com',
-        pathname: '[redacted]',
-      }),
-    );
-
-    onRefused!({
-      rule: 'account_security',
-      method: 'POST',
-      url: 'https://www.example.com/account/%ZZ/change-password',
-      resource: 'fetch',
-    });
-    expect(warnSpy).toHaveBeenLastCalledWith(
-      'Blocked script request during takeover',
-      expect.objectContaining({
-        rule: 'account_security',
-        host: 'www.example.com',
-        pathname: '[redacted]',
-      }),
-    );
-    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('%73ecret-token');
-    expect(JSON.stringify(warnSpy.mock.calls)).not.toContain('secret-token');
-
-    client.ws.close();
-    await client.closed;
-  });
-
-  it('allows a blocked endpoint per-session, supports full_control, and synchronously re-locks on downgrade, disconnect, replacement, and teardown', async () => {
-    const client1 = await connectClient(server!.port, activeStop.takeover_id!);
-    const initialState = await client1.waitForJson((msg) => msg.type === 'state');
-    expect(initialState).toMatchObject({ guardMode: 'guarded', allowedEndpointCount: 0 });
-    await client1.waitForBinaryCount(1);
-
-    // 1. Trigger duplicate blocked script requests for the same endpoint (with non-default port origin) plus an
-    // unrelated endpoint, then allow the first: both duplicate IDs are cleared, the unrelated one stays, and
-    // pre-approval navScope snapshots do not retroactively admit the new endpoint.
-    const preAllowScope = guardMock.pushedScopes.at(-1)!.policy as {
-      isAllowedEndpoint: (url: URL, method: string) => boolean;
-      allowPrincipalNavigation: () => boolean;
-      isAborted: () => boolean;
-    };
-    const onRefused = guardMock.getScriptRefusedCallback()!;
-    onRefused({
-      rule: 'purchase_control',
-      method: 'POST',
-      url: 'https://bistro.example:8443/api/reservations?party=2',
-      resource: 'fetch',
-    });
-    const blocked1 = await client1.waitForJson((msg) => msg.type === 'blocked' && msg.path === '/api/reservations');
-    expect(blocked1).toMatchObject({
-      kind: 'script',
-      method: 'POST',
-      origin: 'https://bistro.example:8443',
-      host: 'bistro.example',
-      path: '/api/reservations',
-      allowEligible: true,
-    });
-    onRefused({
-      rule: 'purchase_control',
-      method: 'POST',
-      url: 'https://bistro.example:8443/api/reservations?party=3',
-      resource: 'fetch',
-    });
-    const blocked2 = await client1.waitForJson(
-      (msg) => msg.type === 'blocked' && msg.path === '/api/reservations' && msg.id !== blocked1.id,
-    );
-    onRefused({
-      rule: 'purchase_control',
-      method: 'POST',
-      url: 'https://bistro.example/api/other',
-      resource: 'fetch',
-    });
-    const unrelatedBlocked = await client1.waitForJson((msg) => msg.type === 'blocked' && msg.path === '/api/other');
-
-    client1.ws.send(JSON.stringify({ type: 'allow_blocked', id: blocked1.id }));
-    await client1.waitForJson((msg) => msg.type === 'blocked_cleared' && msg.id === blocked1.id);
-    await client1.waitForJson((msg) => msg.type === 'blocked_cleared' && msg.id === blocked2.id);
-    expect(client1.jsonMessages.some((msg) => msg.type === 'blocked_cleared' && msg.id === unrelatedBlocked.id)).toBe(
-      false,
-    );
-    const afterAllow = await client1.waitForJson((msg) => msg.type === 'state' && msg.allowedEndpointCount === 1);
-    expect(afterAllow.guardMode).toBe('guarded');
-    expect(guardMock.getAllowedEndpoints()).toEqual([
-      { origin: 'https://bistro.example:8443', pathname: '/api/reservations', method: 'POST' },
-    ]);
-    // Pre-approval scope keeps its empty snapshot (no retroactive admission) and is not aborted on monotonic add.
-    expect(preAllowScope.isAborted()).toBe(false);
-    expect(preAllowScope.isAllowedEndpoint(new URL('https://bistro.example:8443/api/reservations'), 'POST')).toBe(
-      false,
-    );
-
-    const scope1 = guardMock.pushedScopes.at(-1)!.policy as {
-      isAllowedEndpoint: (url: URL, method: string) => boolean;
-      allowPrincipalNavigation: () => boolean;
-      isAborted: () => boolean;
-    };
-    expect(scope1.isAllowedEndpoint(new URL('https://bistro.example:8443/api/reservations?party=4'), 'POST')).toBe(
-      true,
-    );
-    expect(scope1.isAllowedEndpoint(new URL('https://bistro.example/api/reservations'), 'POST')).toBe(false);
-    expect(scope1.isAllowedEndpoint(new URL('https://bistro.example:8443/api/reservations'), 'DELETE')).toBe(false);
-    expect(scope1.isAllowedEndpoint(new URL('https://bistro.example/api/other'), 'POST')).toBe(false);
-    expect(scope1.allowPrincipalNavigation()).toBe(false);
-
-    // Dismissing the unrelated blocked request prevents allowing it afterward.
-    const stateCountBeforeDismiss = client1.jsonMessages.filter((msg) => msg.type === 'state').length;
-    client1.ws.send(JSON.stringify({ type: 'dismiss_blocked', id: unrelatedBlocked.id }));
-    client1.ws.send(JSON.stringify({ type: 'allow_blocked', id: unrelatedBlocked.id }));
-    await expect
-      .poll(() => client1.jsonMessages.filter((msg) => msg.type === 'state').length)
-      .toBeGreaterThan(stateCountBeforeDismiss);
-    expect(guardMock.getAllowedEndpoints()).toHaveLength(1);
-
-    // 2. Switch to full_control: keeps takeoverScriptBlocking enabled with allowAll + live expiry predicate,
-    // pops the old guarded navScope and bumps navEpoch so pre-upgrade paused requests stay refused.
-    client1.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-    const fullState = await client1.waitForJson((msg) => msg.type === 'state' && msg.guardMode === 'full_control');
-    expect(fullState.allowedEndpointCount).toBe(0);
-    expect(guardMock.scriptBlockingCalls.at(-1)).toBe(true);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBe(true);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(true);
-    // Pre-upgrade scope is popped and aborted so requests paused in guarded mode never inherit full_control!
-    expect(guardMock.pushedScopes.at(-2)!.popped).toBe(true);
-    expect(scope1.isAborted()).toBe(true);
-    expect(scope1.allowPrincipalNavigation()).toBe(false);
-    const fullScope = guardMock.pushedScopes.at(-1)!.policy as {
-      allowPrincipalNavigation: () => boolean;
-      isAborted: () => boolean;
-    };
-    expect(fullScope.isAborted()).toBe(false);
-    expect(fullScope.allowPrincipalNavigation()).toBe(true);
-
-    // Once the takeover deadline passes, isOverrideValid immediately returns false even before async settlement runs.
-    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(activeStop.expires_at!) + 1);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(false);
-    expect(fullScope.allowPrincipalNavigation()).toBe(false);
-    nowSpy.mockRestore();
-
-    // 3. Re-enable guarded mode: atomically pops full_control navScope, aborts straddling navigations via epoch bump, revokes allowAll.
-    client1.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'guarded' }));
-    await client1.waitForJson((msg) => msg.type === 'toast' && msg.code === 'guard_reenabled');
-    expect(guardMock.scriptBlockingCalls.at(-1)).toBe(true);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBeUndefined();
-    expect(guardMock.getAllowedEndpoints()).toEqual([]);
-    expect(fullScope.isAborted()).toBe(true);
-    expect(guardMock.pushedScopes.at(-2)!.popped).toBe(true);
-    const scope2 = guardMock.pushedScopes.at(-1)!.policy as {
-      allowPrincipalNavigation: () => boolean;
-      isAborted: () => boolean;
-    };
-    expect(scope2.isAborted()).toBe(false);
-    expect(scope2.allowPrincipalNavigation()).toBe(false);
-
-    // 4. Enable full_control again, then replace viewer 1 with viewer 2 -> synchronously resets to guarded!
-    const fullToastCountBefore = client1.jsonMessages.filter(
-      (msg) => msg.type === 'toast' && msg.code === 'full_control_enabled',
-    ).length;
-    client1.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-    await expect
-      .poll(
-        () => client1.jsonMessages.filter((msg) => msg.type === 'toast' && msg.code === 'full_control_enabled').length,
-      )
-      .toBeGreaterThan(fullToastCountBefore);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBe(true);
-    const scope2Full = guardMock.pushedScopes.at(-1)!.policy as { isAborted: () => boolean };
-
-    const client2 = await connectClient(server!.port, activeStop.takeover_id!);
-    const replacedState = await client2.waitForJson((msg) => msg.type === 'state');
-    expect(replacedState).toMatchObject({ guardMode: 'guarded', allowedEndpointCount: 0 });
-    expect(guardMock.scriptBlockingCalls.at(-1)).toBe(true);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBeUndefined();
-    expect(scope2Full.isAborted()).toBe(true);
-    await client1.closed;
-
-    // 5. Enable full_control on viewer 2, then disconnect -> synchronously re-locks to guarded!
-    client2.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-    await client2.waitForJson((msg) => msg.type === 'state' && msg.guardMode === 'full_control');
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBe(true);
-    client2.ws.close();
-    await client2.closed;
-    await expect.poll(() => guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBeUndefined();
-    expect(guardMock.scriptBlockingCalls.at(-1)).toBe(true);
-
-    // 6. Reconnect viewer 3, enable full_control, then settle -> allowAll is synchronously revoked BEFORE secret scan, then script blocking disables after scan!
-    const client3 = await connectClient(server!.port, activeStop.takeover_id!);
-    const reconnectedState = await client3.waitForJson((msg) => msg.type === 'state');
-    expect(reconnectedState).toMatchObject({ guardMode: 'guarded', allowedEndpointCount: 0 });
-    client3.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-    await client3.waitForJson((msg) => msg.type === 'state' && msg.guardMode === 'full_control');
-    expect(guardMock.scriptBlockingOptions.at(-1)?.allowAll).toBe(true);
-
-    let blockingStateDuringScan: boolean | undefined;
-    let allowAllDuringScan: boolean | undefined;
-    vi.spyOn(controlFacts, 'readPageSecretValues').mockImplementation(async () => {
-      blockingStateDuringScan = guardMock.scriptBlockingCalls.at(-1);
-      allowAllDuringScan = guardMock.scriptBlockingOptions.at(-1)?.allowAll;
-      return [];
-    });
-
-    const settled = await settleTakeover(getDb(), { stopId: activeStop.id, targetStatus: 'handed_back' });
-    if (!settled.transitioned) throw new Error('expected hand back');
-    const teardown = await manager.onSettle(settled.stop, settled.outcome, {});
-    expect(teardown).toEqual({ safe: true });
-    expect(blockingStateDuringScan).toBe(true);
-    expect(allowAllDuringScan).toBeUndefined();
-    expect(guardMock.scriptBlockingCalls.at(-1)).toBe(false);
-    await client3.closed;
-  });
-
-  it('does not arm the initial challenge POST exception for blocked_action stops', async () => {
-    const blockedRecorded = await recordChallengeStop(getDb(), {
-      jobId: 'other-job',
-      site: 'bistro.example',
-      url: 'https://bistro.example/buy/tickets?item=2',
-      fallbackUrl: 'https://bistro.example/buy/tickets?item=2',
-      documentLoader: 'loader-blocked',
-      stopKind: 'blocked_action',
-    });
-    const blockedClaimed = await claimTakeover(getDb(), { stopId: blockedRecorded.id, jobId: 'other-job' });
-    if (!blockedClaimed.ok) throw new Error('Expected blocked_action takeover claim to succeed');
-    const blockedHarness = createFakePageHarness('https://bistro.example/buy/tickets?item=2');
-    await manager.activate(blockedClaimed.stop, blockedHarness.page);
-    const client = await connectClient(server!.port, blockedClaimed.stop.takeover_id!);
-    await client.waitForJson((msg) => msg.type === 'state');
-    const scope = guardMock.pushedScopes.at(-1)!.policy as { admitChallengePostOriginPath?: string };
-    expect(scope.admitChallengePostOriginPath).toBeUndefined();
-    client.ws.close();
-    await client.closed;
-  });
-
-  it('revokes evicted endpoint approvals on older navScopes and rejects privilege upgrades after JWT expiry', async () => {
-    // Use a JWT lifetime shorter than the 15-minute takeover TTL so JWT expiry fires strictly before takeover expiry.
-    identityExpiresAtMs = Date.now() + 60_000;
-    const client = await connectClient(server!.port, activeStop.takeover_id!);
-    await client.waitForJson((msg) => msg.type === 'state');
-    const onRefused = guardMock.getScriptRefusedCallback()!;
-
-    // Allow 20 distinct endpoints, capture the scope after the 1st, then allow a 21st to evict the 1st.
-    let scopeAfterFirst:
-      { isAllowedEndpoint: (url: URL, method: string) => boolean; isAborted: () => boolean } | undefined;
-    for (let i = 1; i <= 21; i += 1) {
-      onRefused({
-        rule: 'purchase_control',
-        method: 'POST',
-        url: `https://bistro.example/api/step-${i}`,
-        resource: 'fetch',
-      });
-      const blocked = await client.waitForJson((msg) => msg.type === 'blocked' && msg.path === `/api/step-${i}`);
-      client.ws.send(JSON.stringify({ type: 'allow_blocked', id: blocked.id }));
-      await client.waitForJson((msg) => msg.type === 'blocked_cleared' && msg.id === blocked.id);
-      if (i === 1) {
-        scopeAfterFirst = guardMock.pushedScopes.at(-1)!.policy as {
-          isAllowedEndpoint: (url: URL, method: string) => boolean;
-          isAborted: () => boolean;
-        };
-        expect(scopeAfterFirst.isAllowedEndpoint(new URL('https://bistro.example/api/step-1'), 'POST')).toBe(true);
-      }
-    }
-    // After the 21st approval evicts /api/step-1, even the old captured scope refuses /api/step-1 and does not admit /api/step-21!
-    expect(scopeAfterFirst!.isAllowedEndpoint(new URL('https://bistro.example/api/step-1'), 'POST')).toBe(false);
-    expect(scopeAfterFirst!.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(false);
-
-    // Before JWT expiry, the latest scope allows /api/step-21 and script override is valid.
-    const latestScope = guardMock.pushedScopes.at(-1)!.policy as {
-      isAllowedEndpoint: (url: URL, method: string) => boolean;
-    };
-    expect(latestScope.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(true);
-    expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(true);
-
-    // Expiring the viewer's JWT strictly before takeover expiry immediately revokes script + nav overrides and closes with 4401 on escalation.
-    const jwtExpiredSpy = vi.spyOn(Date, 'now').mockReturnValue(identityExpiresAtMs + 1);
-    try {
-      expect(Date.now()).toBeLessThan(Date.parse(activeStop.expires_at!));
-      expect(guardMock.scriptBlockingOptions.at(-1)?.isOverrideValid?.()).toBe(false);
-      expect(latestScope.isAllowedEndpoint(new URL('https://bistro.example/api/step-21'), 'POST')).toBe(false);
-      client.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-      expect((await client.closed).code).toBe(4401);
-    } finally {
-      jwtExpiredSpy.mockRestore();
-    }
+    client.ws.send(JSON.stringify(message));
+    expect((await client.closed).code).toBe(1008);
+    expect(guardMock.scriptBlockingCalls).toEqual([true]);
   });
 
   it('fails closed on double ControlFactsUnavailableError at teardown by closing the job tab and clearing 120s grace while keeping committed terminal status', async () => {
@@ -1201,7 +836,7 @@ describe('TakeoverSessionManager (unit)', () => {
     expect(manager.hasLiveSession(activeStop.takeover_id!)).toBe(true);
   });
 
-  it('aborts a straddling Fetch.requestPaused navigation via bumped nav epoch on Hand back without updating leasedSite', async () => {
+  it('refuses the old viewer’s navigation callback after hand-back without acquiring a new lease', async () => {
     const client = await connectClient(server!.port, activeStop.takeover_id!);
     await client.waitForBinaryCount(1);
 
@@ -1211,7 +846,6 @@ describe('TakeoverSessionManager (unit)', () => {
     };
     expect(pushed.isAborted()).toBe(false);
 
-    // Pause a real straddling navigation: settle takeover while navigation is about to commit.
     const settled = await settleTakeover(getDb(), { stopId: activeStop.id, targetStatus: 'handed_back' });
     if (!settled.transitioned) throw new Error('expected settle');
     await manager.onSettle(settled.stop, settled.outcome, {});
@@ -1251,19 +885,9 @@ describe('TakeoverSessionManager (unit)', () => {
     await client.waitForBinaryCount(2);
 
     // Even if layout metrics later shrink by scrollbar width on framenavigated, authoritative screencast width stays 1280.
-    // Reloading the same path keeps challengePostOriginPath armed; navigating to a different path disarms it.
     harness.emitMainFrameNavigated('https://shop.example/buy/tickets?step=2');
     const navState = await client.waitForJson((msg) => msg.type === 'state' && String(msg.path).includes('step=2'));
     expect(navState.viewportWidth).toBe(1280);
-    expect(
-      (guardMock.pushedScopes[0].policy as { admitChallengePostOriginPath?: string }).admitChallengePostOriginPath,
-    ).toBe('https://shop.example/buy/tickets');
-    harness.emitMainFrameNavigated('https://shop.example/other/page');
-    await client.waitForJson((msg) => msg.type === 'state' && String(msg.path).includes('/other/page'));
-    expect(
-      (guardMock.pushedScopes[0].policy as { admitChallengePostOriginPath?: string }).admitChallengePostOriginPath,
-    ).toBeUndefined();
-
     // Send 150 wheel + 150 pointermove events rapidly + slightly-over-viewport coordinate (1290 <= 16384): stays open!
     for (let i = 0; i < 150; i++) {
       client.ws.send(JSON.stringify({ type: 'wheel', x: 640, y: 400, deltaX: 0, deltaY: 30 }));
@@ -1690,19 +1314,20 @@ describe.skipIf(!chromePath)(
       if (root) await rm(root, { recursive: true, force: true });
     });
 
-    it('enforces unattended decideIdleDocument, browser-level payment-script blocking, same-URL challenge POST vs cross-route purchase POST, and takeover-aware secret redaction', async () => {
+    it('enforces unattended decideIdleDocument, browser-level payment-script blocking, issuer verification vs purchase POST, and takeover-aware secret redaction', async () => {
       if (!tlsFixture) throw new Error('TLS fixture required');
       tlsFixture.reset();
-      tlsFixture.serve('https://shop.example/buy/tickets', (req) => {
-        if (req.method === 'POST') {
-          return { body: '<!doctype html><html><body><p id="result">challenge-post-ok</p></body></html>' };
-        }
+      tlsFixture.serve(
+        'https://shop.example/issuer/authenticate',
+        '<!doctype html><html><body><p id="result">challenge-post-ok</p></body></html>',
+      );
+      tlsFixture.serve('https://shop.example/verify', () => {
         return {
           body: `<!doctype html>
 <html>
   <body>
-    <h1>Verify on buy route</h1>
-    <form id="challenge-form" method="POST" action="https://shop.example/buy/tickets?cf_chl_tk=tok1">
+    <h1>Verify</h1>
+    <form id="challenge-form" method="POST" action="https://shop.example/issuer/authenticate">
       <button id="verify-btn" type="submit">Verify</button>
     </form>
     <form id="checkout-form" method="POST" action="https://shop.example/buy/confirm">
@@ -1741,6 +1366,7 @@ describe.skipIf(!chromePath)(
   </body>
 </html>`,
       );
+      tlsFixture.serve('https://m.stripe.com/6', () => ({ status: 204 }));
       tlsFixture.serve('https://api.stripe.com/v1/tokens', () => ({
         headers: { 'content-type': 'application/json' },
         body: '{"ok":true}',
@@ -1761,16 +1387,16 @@ describe.skipIf(!chromePath)(
       const page = await tlsFixture.newPage();
       const guard = await ensureBrowserNavigationGuard(page);
       const leases = new SiteLeaseStore(db);
-      await leases.acquire('native-job', 'https://shop.example/buy/tickets');
+      await leases.acquire('native-job', 'https://shop.example/verify');
       await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
-        await page.goto('https://shop.example/buy/tickets', { waitUntil: 'networkidle' });
+        await page.goto('https://shop.example/verify', { waitUntil: 'networkidle' });
       });
 
       const recorded = await recordChallengeStop(db, {
         jobId: 'native-job',
         site: 'shop.example',
-        url: 'https://shop.example/buy/tickets',
-        fallbackUrl: 'https://shop.example/buy/tickets',
+        url: 'https://shop.example/verify',
+        fallbackUrl: 'https://shop.example/verify',
         documentLoader: 'loader-native',
       });
       const claimed = await claimTakeover(db, { stopId: recorded.id, jobId: 'native-job' });
@@ -1803,11 +1429,11 @@ describe.skipIf(!chromePath)(
 
         // Reload cleanly so both iframes are back on their live documents before attaching the viewer.
         await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
-          await page.goto('https://shop.example/buy/tickets', { waitUntil: 'networkidle' });
+          await page.goto('https://shop.example/verify', { waitUntil: 'networkidle' });
         });
 
         // 2. Attach viewer -> streaming: payment script fetch stays blocked, secret scan catches PIN + PAYMENT_FRAME,
-        // cross-origin iframe POST and same-URL /buy/tickets challenge POST succeed, cross-route /buy/confirm POST stays blocked.
+        // cross-origin iframe POST and issuer POST succeed, cross-route /buy/confirm POST stays blocked.
         const viewer = await connectClient(wsServer.port, claimed.stop.takeover_id!);
         await viewer.waitForBinaryCount(1, 10_000);
 
@@ -1816,20 +1442,13 @@ describe.skipIf(!chromePath)(
         );
         expect(stripeWhileStreaming).toBe('blocked');
 
-        // Allowing the blocked Stripe script endpoint lets only that exact endpoint succeed while other endpoints stay blocked.
-        const blockedStripe = await viewer.waitForJson(
-          (msg) => msg.type === 'blocked' && msg.kind === 'script' && msg.host === 'api.stripe.com',
-        );
-        viewer.ws.send(JSON.stringify({ type: 'allow_blocked', id: blockedStripe.id }));
-        await viewer.waitForJson((msg) => msg.type === 'state' && msg.allowedEndpointCount === 1);
-        const stripeAfterAllow = await page.evaluate(
-          `fetch('https://api.stripe.com/v1/tokens', { method: 'POST', mode: 'no-cors', body: 'a=3' }).then(() => 'allowed', () => 'blocked')`,
-        );
-        expect(stripeAfterAllow).toBe('allowed');
-        const otherStripeEndpoint = await page.evaluate(
-          `fetch('https://api.stripe.com/v1/charges', { method: 'POST', mode: 'no-cors', body: 'a=3' }).then(() => 'allowed', () => 'blocked')`,
-        );
-        expect(otherStripeEndpoint).toBe('blocked');
+        await viewer.waitForJson((msg) => msg.type === 'toast' && msg.code === 'purchase_control');
+        expect(
+          await page.evaluate(
+            `fetch('https://m.stripe.com/6',{method:'POST',mode:'no-cors',body:'event'}).then(()=>true,()=>false)`,
+          ),
+        ).toBe(true);
+        expect(tlsFixture.requests.some((r) => r.url === 'https://m.stripe.com/6')).toBe(true);
 
         // Takeover-aware secret scan redacts 6-digit masked PIN (maskedCode NOT exempt) AND opaque text+select inside PAYMENT_FRAME!
         const foundSecrets = await collectSecretFields(page, { takeover: true });
@@ -1844,42 +1463,21 @@ describe.skipIf(!chromePath)(
           .poll(() => page.frameLocator('#oopif-challenge').locator('#iframe-posted').textContent(), { timeout: 5_000 })
           .toBe('iframe-post-ok');
 
-        // Same-URL challenge verification POST on /buy/tickets succeeds while streaming!
+        // An issuer POST without a challenge marker succeeds while streaming!
         await Promise.all([page.waitForLoadState('networkidle'), page.locator('#verify-btn').click()]);
         expect(await page.locator('#result').textContent()).toBe('challenge-post-ok');
 
-        // Go back to /buy/tickets via WS back command and verify cross-route purchase POST (/buy/confirm) is refused with an actionable blocked event.
+        // Go back to /verify via WS back command and verify cross-route purchase POST (/buy/confirm) is refused with a toast.
         viewer.ws.send(JSON.stringify({ type: 'back' }));
         await expect.poll(() => page.locator('#buy-btn').count(), { timeout: 5_000 }).toBe(1);
         tlsFixture.requests.length = 0;
         await page.locator('#buy-btn').click();
-        const blockedBuy = await viewer.waitForJson(
-          (msg) => msg.type === 'blocked' && msg.rule === 'purchase_control' && msg.path === '/buy/confirm',
-        );
-        expect(blockedBuy).toMatchObject({
-          kind: 'navigation',
-          method: 'POST',
-          host: 'shop.example',
-          allowEligible: true,
-        });
+        await expect
+          .poll(
+            () => viewer.jsonMessages.filter((msg) => msg.type === 'toast' && msg.code === 'purchase_control').length,
+          )
+          .toBe(2);
         expect(tlsFixture.requests.some((r) => r.url.includes('/buy/confirm'))).toBe(false);
-
-        // Switching to full_control allows /buy/confirm after reloading /buy/tickets once the blocked error page commits,
-        // and switching back to guarded immediately clears allowed endpoints and re-blocks Stripe POSTs.
-        await viewer.waitForJson((msg) => msg.type === 'state' && msg.isErrorPage === true);
-        await page.goto('https://shop.example/buy/tickets', { waitUntil: 'networkidle' });
-        expect(await page.locator('#buy-btn').count()).toBe(1);
-        viewer.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'full_control' }));
-        await viewer.waitForJson((msg) => msg.type === 'state' && msg.guardMode === 'full_control');
-        await Promise.all([page.waitForLoadState('networkidle'), page.locator('#buy-btn').click()]);
-        expect(tlsFixture.requests.some((r) => r.url.includes('/buy/confirm'))).toBe(true);
-
-        viewer.ws.send(JSON.stringify({ type: 'set_guard_mode', mode: 'guarded' }));
-        await viewer.waitForJson((msg) => msg.type === 'toast' && msg.code === 'guard_reenabled');
-        const stripeAfterRelock = await page.evaluate(
-          `fetch('https://api.stripe.com/v1/tokens', { method: 'POST', mode: 'no-cors', body: 'a=4' }).then(() => 'allowed', () => 'blocked')`,
-        );
-        expect(stripeAfterRelock).toBe('blocked');
 
         // 3. Hand back -> teardown pops policy and blocks subsequent POSTs again.
         const settled = await settleTakeover(db, { stopId: claimed.stop.id, targetStatus: 'handed_back' });
@@ -1889,7 +1487,7 @@ describe.skipIf(!chromePath)(
 
         // After hand back, cross-origin POST form is blocked again by decideIdleDocument.
         await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => {
-          await page.goto('https://shop.example/buy/tickets', { waitUntil: 'networkidle' });
+          await page.goto('https://shop.example/verify', { waitUntil: 'networkidle' });
         });
         tlsFixture.requests.length = 0;
         await page.frameLocator('#oopif-challenge').locator('#iframe-submit').click();

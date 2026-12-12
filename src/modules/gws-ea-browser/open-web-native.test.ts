@@ -48,6 +48,7 @@ import {
   refIn,
   type OpenWebRequest,
 } from './open-web-native-fixture.js';
+import { readFreeCheckout } from './merchant-read.js';
 import { createLoginsPageHandler } from './web/page.js';
 import { observePage, type BrowserSnapshotObservation } from './observe.js';
 import { deliverAction } from './testing/delivery-answer.js';
@@ -211,14 +212,19 @@ describe.skipIf(!chromePath)('open-web classification in native Chrome', { timeo
     expect(await classify(page.locator('#continue'))).toBe('ordinary');
   });
 
-  it('lets a booking note ride along, and refuses a reservation that a card guarantees for a fee', async () => {
+  it('reads a note on a host-checked free reservation but refuses the free path when a card guarantees a fee', async () => {
     await visit(OPEN_WEB.restaurant);
     const free = page.frameLocator('#booking');
     await free.locator('#requests').fill('One guest is allergic to peanuts');
-    expect(await classify(free.locator('#reserve'))).toBe('ordinary');
+    expect(await classify(free.locator('#reserve'))).toBe('purchase_control');
+    expect(await withElement(free.locator('#reserve'), (element) => readFreeCheckout(page, element))).toMatchObject({
+      facts: { note: expect.stringContaining('One guest is allergic to peanuts') },
+    });
     expect(await classify(free.locator('#slot-1830'))).toBe('ordinary');
     await visit(OPEN_WEB.feeRestaurant);
-    expect(await classify(page.frameLocator('#booking').locator('#reserve'))).toBe('purchase_control');
+    const guaranteed = page.frameLocator('#booking').locator('#reserve');
+    expect(await classify(guaranteed)).toBe('purchase_control');
+    expect(await withElement(guaranteed, (element) => readFreeCheckout(page, element))).toBeUndefined();
   });
 
   it('treats cancelling or changing a booking whose page shows a fee as a purchase', async () => {
@@ -839,8 +845,9 @@ describe.skipIf(!chromePath)('personal data in native Chrome', { timeout: 60_000
           submit: refIn(form, 'Reserve'),
         },
       ]),
-    ).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    ).toMatchObject({ status: 'stopped', reason: 'pressed', press: { site: 'osteria.example' } });
     expect(await page.locator('h1').textContent()).toBe('Your table is reserved');
+    expect(posts()).toHaveLength(1);
     const [booked] = posts();
     expect(booked?.url).toBe(PERSONAL_DATA.booked);
     expect(new URLSearchParams(booked?.body).get('mobile')).toBe('(415) 555-0134');

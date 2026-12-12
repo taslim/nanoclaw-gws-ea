@@ -3,6 +3,7 @@ import {
   compareWatchBounds,
   claimRegionWatchCommit,
   finishWatchCommit,
+  matchingRegionWatch,
   releaseRegionWatchCommit,
 } from './watch-state.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
@@ -767,22 +768,26 @@ export function freePressScope(context: BrowserOperationContext): FreePressScope
         ? await new PurchaseAuthorityStore(db).unresolved(checkout.site)
         : [];
       const press = `free-press-${browserOperationId(context)}`;
+      const booking = { jobId, site: checkout.site, booking: checkout.booking };
       const claim = checkout.books
-        ? await db.transaction(() =>
-            claimRegionWatchCommit(db, {
-              jobId,
-              site: checkout.site,
+        ? await db.transaction(async () => {
+            if (checkout.submission.destination === 'ordinary')
+              return (await matchingRegionWatch(db, booking)) ? 'refused' : undefined;
+            return claimRegionWatchCommit(db, {
+              ...booking,
               attemptId: press,
               requestId: browserOperationId(context),
               at,
-              ...(checkout.booking ? { booking: checkout.booking } : {}),
-            }),
-          )
+            });
+          })
         : undefined;
+      if (claim === 'refused') return undefined;
       return {
         unresolved,
         pressedAt,
-        reached: () => db.transaction(() => finishWatchCommit(db, jobId, press, undefined)),
+        reached: async () => {
+          if (claim) await db.transaction(() => finishWatchCommit(db, jobId, press, undefined));
+        },
         neverReached: async () => {
           if (claim) await db.transaction(() => releaseRegionWatchCommit(db, jobId, claim));
         },

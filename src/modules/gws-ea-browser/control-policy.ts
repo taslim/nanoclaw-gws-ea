@@ -2,7 +2,8 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { httpsOrigin, type CredentialKind } from './authentication-signatures.js';
 import { consentClassChoice } from './consent.js';
-import type { ControlFacts } from './control-facts.js';
+import { hasProcessorHint, type ControlFacts } from './control-facts.js';
+import type { HeldRequest } from './document-gate.js';
 import { merchantSignatures } from './merchant-signatures.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
@@ -14,6 +15,11 @@ export type ActionClass =
   'ordinary' | 'purchase_control' | 'speaks_as_principal' | 'account_security' | 'consent_control' | 'blocked_address';
 /** A credential operation's own strict outcome: anything outside its vocabulary is an unsupported control. */
 export type CredentialActivationClass = ActionClass | 'unsupported_control';
+
+/** A reviewed checkout can require a specific submission in addition to its control and route. */
+export type VerifiedPurchaseControl =
+  { readonly kind: 'control' } | { readonly kind: 'submission'; matches(request: HeldRequest): boolean };
+
 export interface ReviewedMerchantFlow {
   readonly id: string;
   matches(url: URL): boolean;
@@ -21,14 +27,14 @@ export interface ReviewedMerchantFlow {
   classifyControl(page: Page, element: ElementHandle, facts: ControlFacts): Promise<ActionClass | undefined>;
   /** The flow's exact reading of a route on its origins; undefined leaves the route to the open rule. */
   classifyNavigation(url: URL): ActionClass | undefined;
-  verifyPurchaseControl?(page: Page, element: ElementHandle): Promise<boolean>;
+  verifyPurchaseControl?(page: Page, element: ElementHandle): Promise<VerifiedPurchaseControl | undefined>;
 }
 /** The reviewed flow owning this page, from trusted host code only. */
 export function reviewedMerchantFlow(url: URL): ReviewedMerchantFlow | undefined {
   return merchantSignatures.find((candidate) => candidate.matches(url));
 }
 
-/** Whether the host is opening a document or judging a submission/script endpoint. */
+/** The same submission rule applies to forms, scripts and security-check handoffs. */
 export type NavigationUrlPurpose = 'document' | 'submission';
 
 // Vocabulary is data: widen or narrow it here, never by bypassing the classification order.
@@ -111,6 +117,14 @@ export function defaultStopCause(
   return undefined;
 }
 
+/** A press that can submit its form natively, including implicit submission by Enter. */
+export function submitsForm(facts: ControlFacts, kind: ActivationKind): boolean {
+  return (
+    pressesControl(facts, kind) &&
+    (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image')
+  );
+}
+
 /**
  * The open rule with its closed-enum structural sub-cause for `blocked_address` and `speaks_as_principal`.
  * Every control is decided fresh, in this order: blocked address, account security, speaking,
@@ -125,8 +139,7 @@ export function classifyControlFactsDetailed(
   const pressed = pressesControl(facts, kind);
   const activatesControl = pressed || kind === 'submit' || kind === 'form_submit';
   const region = facts.region;
-  const submitsForm =
-    pressed && (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image');
+  const submitting = submitsForm(facts, kind);
   const hrefRoute = facts.href
     ? classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document')
     : undefined;
@@ -134,14 +147,14 @@ export function classifyControlFactsDetailed(
     pressed && facts.formAction
       ? classifyNavigationUrl(
           facts.formAction,
-          submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
+          submitting && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
         )
       : undefined;
-  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address'))
+  if (hrefRoute === 'blocked_address' || (submitting && formRoute === 'blocked_address'))
     return { classification: 'blocked_address', cause: 'control_address_blocked' };
   const routes: ActionClass[] = [
     ...(hrefRoute ? [hrefRoute] : []),
-    ...(formRoute && (submitsForm || formRoute !== 'blocked_address') ? [formRoute] : []),
+    ...(formRoute && (submitting || formRoute !== 'blocked_address') ? [formRoute] : []),
   ];
   if (
     security.test(evidence) ||
@@ -396,57 +409,100 @@ function terminalSegmentIsLookup(lastSegment: string | undefined): boolean {
   return Boolean(lastSegment && submissionLookup.test(lastSegment) && !terminalBookingVerb.test(lastSegment));
 }
 
-function submissionCommits(
-  words: string,
-  pathOnly: string,
-  paramKeys: readonly string[],
-  lastSegment: string | undefined,
-): boolean {
+// A code can finish the booking, never a different merchant commit on the same origin.
+export function isBookingConfirmation(url: URL, binding: 'checkout' | 'session' = 'checkout'): boolean {
+  const segments = decodedPathSegments(url);
+  if (!segments || actionParameterWords(url)) return false;
+  // A session-only SMS dialog has no verified destination containing a booking ID.
+  // Only a bound checkout may select a record in the path or query.
+  if (
+    binding === 'session' &&
+    (url.search ||
+      segments.slice(0, -1).some((part) => !/^(?:api|v\d+|bookings?|reservations?|appointments?)$/iu.test(part)))
+  )
+    return false;
+  const prefix = routeWords(pathnameWords(segments.slice(0, -1)), queryParamKeys(url));
+  if (
+    purchase.test(prefix) ||
+    purchaseRoute.test(prefix) ||
+    orderOrPaymentContextSegment.test(prefix) ||
+    checkoutOrCartContextSegment.test(prefix)
+  )
+    return false;
+  const last = segments.at(-1) ?? '';
   return (
-    matchesPathOrKey(commitPurchase, pathOnly, paramKeys) ||
-    matchesPathOrKey(purchaseRoute, pathOnly, paramKeys) ||
-    matchesPathOrKey(purchase, pathOnly, paramKeys) ||
-    commitPurchase.test(words) ||
-    purchaseRoute.test(words) ||
-    purchase.test(words) ||
-    (submissionBooking.test(pathOnly) && !terminalSegmentIsLookup(lastSegment))
+    /^(?:book|reserve|bookings?|reservations?|appointments?|(?:confirm|complete) ?(?:booking|reservation|appointment))$/iu.test(
+      last,
+    ) ||
+    (submissionBooking.test(pathnameWords(segments)) && /^(?:confirm|complete)$/iu.test(last))
   );
 }
 
-/**
- * Whether a non-GET script or form submission targets a purchase or booking commit endpoint, independent of
- * whether query parameters also carry security or speaking terms.
- */
-export function isPurchaseSubmissionUrl(raw: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch (_error) {
-    return true;
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return true;
-  const segments = decodedPathSegments(url);
-  if (!segments) return true;
-  const normalizedSegments = normalizePathSegments(segments, 'submission');
-  const routeSegments = routePathSegments(normalizedSegments);
-  const pathOnly = pathnameWords(routeSegments);
-  const paramKeys = queryParamKeys(url);
-  const words = routeWords(pathOnly, paramKeys);
-  const actions = actionParameterWords(url);
-  const reviewed = reviewedMerchantFlow(url)?.classifyNavigation(url);
-  if (reviewed === 'ordinary' && !actions) return false;
-  if (reviewed === 'purchase_control') return true;
+// A change with pending consent must not submit to an unrelated service. Only known
+// background endpoints may receive a POST. A payment or other restricted route still wins.
+const consentBackgroundPosts = new Set([
+  'https://m.stripe.com/6',
+  'https://r.stripe.com/b',
+  'https://errors.stripe.com/',
+  'https://api.stripe.com/v1/3ds2/authenticate',
+  'https://www.google.com/recaptcha/api2/reload',
+  'https://www.recaptcha.net/recaptcha/api2/reload',
+]);
+
+/** Braintree's client SDK verifies an existing nonce here before a 3-D Secure challenge. */
+function braintreeLookup(url: URL, method: string | undefined): boolean {
   return (
-    submissionCommits(words, pathOnly, paramKeys, routeSegments.at(-1)) ||
-    hasTransactionalCommitSegment(normalizedSegments) ||
-    Boolean(
-      actions &&
-      (purchase.test(actions) ||
-        purchaseRoute.test(actions) ||
-        submissionBooking.test(actions) ||
-        actionParameterCommits(normalizedSegments, actions)),
-    )
+    method === 'POST' &&
+    (url.origin === 'https://api.braintreegateway.com' || url.origin === 'https://api.sandbox.braintreegateway.com') &&
+    !url.search &&
+    /^\/merchants\/[\w-]+\/client_api\/v1\/payment_methods\/[\w-]+\/three_d_secure\/lookup$/u.test(url.pathname)
   );
+}
+
+export function isConsentBackgroundPost(method: string, raw: string): boolean {
+  const url = httpsOrigin(raw);
+  if (method !== 'POST' || !url || url.port) return false;
+  if (consentBackgroundPosts.has(url.origin + url.pathname) || braintreeLookup(url, method)) return true;
+  if (url.hostname === 'hcaptcha.com' || url.hostname === 'api.hcaptcha.com')
+    return /^\/checkcaptcha(?:\/[\w-]+)?$/u.test(url.pathname);
+  return (
+    (url.hostname === 'js.authorize.net' || url.hostname === 'challenges.cloudflare.com') &&
+    url.pathname.startsWith('/cdn-cgi/challenge-platform/')
+  );
+}
+
+export type NavigationRoute = ActionClass | 'pay_request' | 'card_save_request';
+
+const payObject = /^(?:payment intents|charges?|payin|pay)$/iu;
+const cardObject = /^(?:setup intents|payment methods|payment sources|confirmation tokens)$/iu;
+const processorCardObject = /^(?:tokens|sources)$/iu;
+
+function paymentObject(host: string, segments: readonly string[]): NavigationRoute {
+  let processorRoute: NavigationRoute = 'ordinary';
+  for (const [i, segment] of segments.entries()) {
+    if (/^payments$/iu.test(segment)) processorRoute = 'pay_request';
+    else if (processorRoute === 'ordinary' && processorCardObject.test(segment)) processorRoute = 'card_save_request';
+    if (
+      payObject.test(segment) ||
+      (/^payment pages$/iu.test(segment) && /^confirm$/iu.test(segments[i + 2] ?? '')) ||
+      (processorRoute === 'pay_request' && /^confirm$/iu.test(segment))
+    )
+      return 'pay_request';
+    if (
+      cardObject.test(segment) ||
+      (/^consumers$/iu.test(segment) && /^payment details$/iu.test(segments[i + 1] ?? ''))
+    )
+      return 'card_save_request';
+  }
+  return processorRoute !== 'ordinary' && hasProcessorHint(host) ? processorRoute : 'ordinary';
+}
+
+export function navigationClass(route: NavigationRoute): ActionClass {
+  return route === 'pay_request' || route === 'card_save_request' ? 'purchase_control' : route;
+}
+
+export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose): ActionClass {
+  return navigationClass(classifyNavigationRoute(raw, purpose));
 }
 
 /**
@@ -456,7 +512,7 @@ export function isPurchaseSubmissionUrl(raw: string): boolean {
  * parameter or submitted to a non-GET/script endpoint. A reviewed flow keeps its exact routes; its other routes
  * take the open rule.
  */
-export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose): ActionClass {
+export function classifyNavigationRoute(raw: string, purpose: NavigationUrlPurpose, method?: string): NavigationRoute {
   let url: URL;
   try {
     url = new URL(raw);
@@ -472,31 +528,35 @@ export function classifyNavigationUrl(raw: string, purpose: NavigationUrlPurpose
   const paramKeys = queryParamKeys(url);
   const words = routeWords(pathOnly, paramKeys);
   const actions = actionParameterWords(url);
-  if (security.test(words) || securityRoute.test(words)) return 'account_security';
-  if (speaking.test(words)) return 'speaks_as_principal';
+  if (security.test(words) || securityRoute.test(words) || security.test(actions) || securityRoute.test(actions))
+    return 'account_security';
+  if (speaking.test(words) || speaking.test(actions)) return 'speaks_as_principal';
+  // Keep a specific payment object distinct even if it also matches a merchant commit verb.
+  // Free checkout admission covers only merchant commits. Only ambiguous objects need a processor hint.
+  if (purpose !== 'document' && !braintreeLookup(url, method)) {
+    const object = paymentObject(url.hostname, normalizedSegments);
+    if (object !== 'ordinary') return object;
+  }
   const reviewed = reviewedMerchantFlow(url)?.classifyNavigation(url);
   if (reviewed === 'ordinary' && !actions) return 'ordinary';
+  const commit = purpose === 'document' ? explicitCommitPurchase : purchase;
   if (
-    matchesPathOrKey(explicitCommitPurchase, pathOnly, paramKeys) ||
+    matchesPathOrKey(commit, pathOnly, paramKeys) ||
     matchesPathOrKey(purchaseRoute, pathOnly, paramKeys) ||
-    explicitCommitPurchase.test(words) ||
+    commit.test(words) ||
     purchaseRoute.test(words)
   )
     return 'purchase_control';
   if (
-    purpose === 'submission' &&
-    (matchesPathOrKey(purchase, pathOnly, paramKeys) ||
-      purchase.test(words) ||
+    purpose !== 'document' &&
+    ((submissionBooking.test(pathOnly) && !terminalSegmentIsLookup(routeSegments.at(-1))) ||
+      submissionBooking.test(actions) ||
       hasTransactionalCommitSegment(normalizedSegments) ||
       actionParameterCommits(normalizedSegments, actions))
   )
     return 'purchase_control';
-  if (actions) {
-    if (security.test(actions) || securityRoute.test(actions)) return 'account_security';
-    if (speaking.test(actions)) return 'speaks_as_principal';
-    if (purchase.test(actions) || purchaseRoute.test(actions)) return 'purchase_control';
-  }
-  return reviewed && reviewed !== 'ordinary' ? reviewed : 'ordinary';
+  if (purchase.test(actions) || purchaseRoute.test(actions)) return 'purchase_control';
+  return reviewed ?? 'ordinary';
 }
 
 const passwordChange = /\b(?:change|update|set|save)\s+(?:(?:your|my)\s+)?(?:new\s+)?password\b/giu;

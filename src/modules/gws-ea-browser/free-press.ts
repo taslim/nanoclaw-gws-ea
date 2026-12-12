@@ -4,20 +4,21 @@ import {
   BrowserActivationError,
   consentBeforeSubmission,
   DEFAULT_ACTION_BUDGET_MS,
-  withApprovedPress,
-  type ApprovedPress,
+  type PaymentAdmission,
 } from './activation.js';
 import type { ActivationIntent, BrowserNavigationGuard } from './commit-classifier.js';
-import { reviewedMerchantFlow } from './control-policy.js';
+import { bookingDialogNode } from './control-facts.js';
+import { isBookingConfirmation, reviewedMerchantFlow } from './control-policy.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import { readFreeCheckout, type FreeCheckout } from './merchant-read.js';
+import { NativeClickActionabilityError } from './native-click.js';
 import { mainDocumentLoader, pageFieldHoldsHostSecret } from './page-privacy.js';
 
 /** The job a free checkout's press belongs to, and what the press spends. */
 export interface FreePressScope {
   readonly jobId: string;
-  /** Runs once every check has passed, immediately before the press: claims what a booking spends in the job. */
-  pressStarting(checkout: FreeCheckout, at: string): Promise<FreePressStart>;
+  /** Claims what the booking spends, or refuses a formless step that would need a watch claim. */
+  pressStarting(checkout: FreeCheckout, at: string): Promise<FreePressStart | undefined>;
 }
 
 /** A free press about to run, and how what it claimed settles. */
@@ -54,24 +55,37 @@ interface FreePress {
 const freePresses = new Map<string, readonly FreePress[]>();
 const latestFreePress = (jobId: string): FreePress | undefined => freePresses.get(jobId)?.at(-1);
 
-/**
- * The dialog a free press opened over its own document: until that document changes, the agent's steps in it load
- * the checkout origin's own purchase routes, as the press did, so a verification step can book. A site's hold on a
- * table lasts minutes, and a code relayed through main may take several.
- */
-interface FreeDialog {
-  readonly admission: ApprovedPress;
+/** Only an eligible press returns an observer. The guard owns its deadline and revocation. */
+export type BookingObserver = (active: () => boolean) => Promise<void>;
+export interface FreePressAdmission extends PaymentAdmission<'free'> {
+  beforePress?(): Promise<BookingObserver | undefined>;
+}
+
+// A dialog is a candidate for a later verification action, never an ambient grant.
+export interface FreeDialog {
+  readonly kind: 'verification';
+  readonly admission: PaymentAdmission<'free'>;
   readonly document: string;
+  readonly node: number;
   readonly until: number;
 }
-const freeDialogs = new WeakMap<Page, FreeDialog>();
+const freeDialogs = new WeakMap<Page, FreeDialog | { readonly kind: 'opening' }>();
 const FREE_DIALOG_MS = 15 * 60_000;
 const watchedDocuments = new WeakSet<Page>();
 
 export function currentFreeDialog(page: Page): FreeDialog | undefined {
   const dialog = freeDialogs.get(page);
-  if (dialog && dialog.until <= Date.now()) freeDialogs.delete(page);
-  return freeDialogs.get(page);
+  if (dialog?.kind !== 'verification') return undefined;
+  if (dialog.until > Date.now()) return dialog;
+  freeDialogs.delete(page);
+  return undefined;
+}
+
+export async function verifyFreeDialog(page: Page, control: ElementHandle): Promise<FreeDialog | undefined> {
+  const dialog = currentFreeDialog(page);
+  if (!dialog || (await bookingDialogNode(page, control).catch(() => undefined)) !== dialog.node) return undefined;
+  const document = await mainDocumentLoader(page).catch(() => undefined);
+  return document === dialog.document && currentFreeDialog(page) === dialog ? dialog : undefined;
 }
 
 export function closeFreeDialog(page: Page): void {
@@ -84,14 +98,47 @@ function openFreeDialog(page: Page, dialog: FreeDialog): void {
   watchedDocuments.add(page);
   // A same-document navigation keeps the dialog; a new main document ends it.
   page.on('framenavigated', (frame) => {
-    if (frame !== page.mainFrame() || !freeDialogs.has(page)) return;
+    const active = currentFreeDialog(page);
+    if (frame !== page.mainFrame() || !active) return;
     void mainDocumentLoader(page)
-      .then((loader) => loader !== freeDialogs.get(page)?.document)
-      .catch(() => true)
-      .then((changed) => {
-        if (changed) freeDialogs.delete(page);
+      .catch(() => undefined)
+      .then((loader) => {
+        if (loader !== active.document && freeDialogs.get(page) === active) freeDialogs.delete(page);
       });
   });
+}
+
+/** A code dialog can finish the original form or a session booking. It cannot name a new cart. */
+function verificationAdmission(checkout: FreeCheckout, admission: PaymentAdmission<'free'>): PaymentAdmission<'free'> {
+  return {
+    kind: 'free',
+    scripts: 'guarded',
+    matches(url, resource, request) {
+      if (admission.matches(url, resource, request)) return isBookingConfirmation(url);
+      // A script-only guest dialog has no checkout form endpoint. Its confirmation
+      // can carry the party size already read from the booking, never another ID.
+      if (
+        checkout.facts.flowId !== genericCheckoutSignature.id ||
+        url.origin !== checkout.origin ||
+        resource !== 'script' ||
+        request.method !== 'POST' ||
+        !isBookingConfirmation(url, 'session')
+      )
+        return false;
+      if (request.body === '') return true;
+      const party = checkout.booking?.partySize;
+      if (!request.body || party === undefined) return false;
+      const fields = new URLSearchParams(request.body);
+      const [[name, size] = []] = fields;
+      return (
+        fields.size === 1 &&
+        size === String(party) &&
+        name !== undefined &&
+        /^(?:party(?:[_-]?size)?|guests?|people|persons?|covers|diners|adults|group[_-]?size)$/iu.test(name)
+      );
+    },
+    classify: admission.classify,
+  };
 }
 
 /** When job `jobId` last pressed a free checkout, which counts as a step toward a booking. */
@@ -109,7 +156,7 @@ export function freePressInProgress(jobId: string): boolean {
 /**
  * A free checkout's press, as the host presses an approved one: the consent pass, a fresh read immediately before
  * that finds it still free and unchanged, and the press under the checkout origin's admission. Its script requests
- * to payment processors stay refused. A repeat of any of the job's free presses with the same facts presses nothing.
+ * to payment objects stay refused. A repeat of any of the job's free presses with the same facts presses nothing.
  */
 export async function pressFreeCheckout(
   page: Page,
@@ -130,57 +177,96 @@ export async function pressFreeCheckout(
   await guard.actionsSettled();
   if (await pageFieldHoldsHostSecret(page)) throw new BrowserActivationError('secret_field');
   await consentBeforeSubmission(page, element, intent);
-  const admission = await approvedPress(
-    page,
-    element,
-    reviewedMerchantFlow(new URL(page.url())),
-    checkout.facts.flowId === genericCheckoutSignature.id ? { origin: checkout.origin } : undefined,
-  );
-  if (!admission) throw new BrowserActivationError('purchase_control');
   await intent.assertActive?.();
   // The consent pass may have changed the form: the booking must still read as the same free one.
   const latest = await readFreeCheckout(page, element);
-  if (!latest || latest.site !== checkout.site || JSON.stringify(latest.facts) !== facts)
+  if (
+    !latest ||
+    latest.site !== checkout.site ||
+    latest.submission.destination !== checkout.submission.destination ||
+    JSON.stringify(latest.facts) !== facts
+  )
     throw new BrowserActivationError('purchase_control');
-  const document = await mainDocumentLoader(page).catch(() => undefined);
+  const flow = reviewedMerchantFlow(new URL(page.url()));
+  const admission = await approvedPress(
+    page,
+    element,
+    'free',
+    flow,
+    latest.submission.destination === 'reviewed' ? undefined : { origin: latest.origin, submission: latest.submission },
+  );
+  if (!admission) throw new BrowserActivationError('purchase_control');
+  const document =
+    checkout.books && (await element.ownerFrame()) === page.mainFrame()
+      ? await mainDocumentLoader(page).catch(() => undefined)
+      : undefined;
+  const opening = { kind: 'opening' } as const;
   const at = new Date().toISOString();
-  const start = await scope.pressStarting(checkout, at);
+  const start = await scope.pressStarting(latest, at);
+  if (!start) throw new BrowserActivationError('purchase_control');
   freePresses.set(scope.jobId, [
     ...earlier,
     { site: checkout.site, facts, at, pressedAt: start.pressedAt, page: new WeakRef(page) },
   ]);
-  // Until the click runs, and again when it fails before dispatching, nothing reached the site.
-  let reached = false;
+  const previous = currentFreeDialog(page);
+  const booking: FreePressAdmission = {
+    ...admission,
+    async beforePress() {
+      // The watch claim may have yielded to a new dialog. Inspect immediately before dispatch.
+      if (!document || (await bookingDialogNode(page, 'any').catch(() => 'unreadable')) !== undefined) return undefined;
+      return async (active) => {
+        const current = (): boolean => active() && freeDialogs.get(page) === opening;
+        while (current()) {
+          const node = await bookingDialogNode(page, 'opening').catch(() => undefined);
+          if (!current()) return;
+          if (node === undefined) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 50));
+            continue;
+          }
+          const loader = await mainDocumentLoader(page).catch(() => undefined);
+          if (loader !== document || !current()) return;
+          openFreeDialog(page, {
+            kind: 'verification',
+            document,
+            node,
+            until: Date.parse(at) + FREE_DIALOG_MS,
+            admission: verificationAdmission(latest, admission),
+          });
+          return;
+        }
+      };
+    },
+  };
+  // A failed preflight or a proven miss releases the claim. Once dispatched, a press is never retried.
+  let outcome: 'not_dispatched' | 'possibly_dispatched' = 'not_dispatched';
   const press = async (): Promise<void> => {
-    reached = true;
+    freeDialogs.set(page, opening);
+    outcome = 'possibly_dispatched';
     try {
       await operation();
     } catch (error) {
-      if (neverDispatched(error)) reached = false;
+      if (neverDispatched(error)) outcome = 'not_dispatched';
       throw error;
     }
   };
   try {
-    await withApprovedPress(page, admission, () =>
-      guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press, {
-        purchaseAdmission: admission,
-      }),
-    );
+    await guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press, { booking });
   } finally {
     // A press that may have landed is never repeated, and an earlier dialog's admission never outlives it; one that
     // never ran leaves the job as it was.
-    if (reached) {
-      freeDialogs.delete(page);
+    if (outcome !== 'not_dispatched') {
+      if (freeDialogs.get(page) === opening) freeDialogs.delete(page);
       await start.reached();
     } else {
+      if (freeDialogs.get(page) === opening) {
+        if (previous) freeDialogs.set(page, previous);
+        else freeDialogs.delete(page);
+      }
       if (earlier.length) freePresses.set(scope.jobId, earlier);
       else freePresses.delete(scope.jobId);
       await start.neverReached();
     }
   }
-  // A press that loaded a new document opened no dialog over the checkout: later steps are ordinary.
-  if (document && !page.isClosed() && (await mainDocumentLoader(page).catch(() => undefined)) === document)
-    openFreeDialog(page, { admission, document, until: Date.now() + FREE_DIALOG_MS });
   return {
     status: 'pressed',
     site: checkout.site,
@@ -190,11 +276,11 @@ export async function pressFreeCheckout(
 }
 
 /**
- * Whether a press's own failure proves its click never reached the page. Playwright's click waits for nothing after
- * it dispatches, so its timeout means the actionability checks never passed: the control stayed covered, hidden or
- * disabled. The executor answers that timeout as `not_actionable`.
+ * A native click waits for nothing after dispatch, but the label guard can report a failed or
+ * unreadable result after the click. Only a pre-dispatch timeout can release the claim.
  */
 function neverDispatched(error: unknown): boolean {
+  if (error instanceof NativeClickActionabilityError) return error.dispatch === 'not_dispatched';
   return (
     error instanceof errors.TimeoutError ||
     (error instanceof Error && 'reason' in error && error.reason === 'not_actionable')

@@ -9,7 +9,7 @@ import {
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
   paymentDestinationSitesForCardFrames,
-  paymentProcessorHost,
+  hostedCheckoutHost,
 } from './control-facts.js';
 import { extractPanDigits, pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
 import {
@@ -203,7 +203,7 @@ const EXTRACT_MERCHANT_ACCOUNT_SNIPPET = `const extractMerchantAccount = (block,
 function isEligibleCardFrame(frameUrl: string, checkoutSite: string): boolean {
   const parsed = httpsOrigin(frameUrl);
   if (!parsed) return false;
-  if (isPaymentFrameUrl(frameUrl) || paymentProcessorHost(parsed.hostname)) return true;
+  if (isPaymentFrameUrl(frameUrl) || hostedCheckoutHost(parsed.hostname)) return true;
   const site = getDomain(parsed.hostname, { allowPrivateDomains: true })?.toLowerCase();
   return site === checkoutSite.toLowerCase();
 }

@@ -261,8 +261,8 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     expect(result).toMatchObject({
       status: 'stopped',
       reason: 'purchase_control',
-      cause: 'script_request_blocked',
-      actions: [{ status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' }],
+      cause: 'pay_request',
+      actions: [{ status: 'stopped', reason: 'purchase_control', cause: 'pay_request' }],
     });
     await expect.poll(() => page.locator('body').getAttribute('data-posted')).toBe('refused');
     fs.writeFileSync(source, 'A subsequent container edit must not change the selected document.');

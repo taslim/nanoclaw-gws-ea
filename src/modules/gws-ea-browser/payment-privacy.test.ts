@@ -1,7 +1,13 @@
 import type { Page } from 'playwright-core';
 import { describe, expect, it } from 'vitest';
 
-import { isPaymentFrameUrl, isStripePaymentFrameUrl, paymentDestinationSitesForCardFrames } from './control-facts.js';
+import {
+  hasProcessorHint,
+  hostedCheckoutHost,
+  isPaymentFrameUrl,
+  isStripePaymentFrameUrl,
+  paymentDestinationSitesForCardFrames,
+} from './control-facts.js';
 import type { HeldRequest } from './document-gate.js';
 import {
   formatPanVariants,
@@ -63,6 +69,18 @@ describe('payment frame & destination site classification', () => {
     );
   });
 
+  it('normalizes a DNS root dot for hosted checkout attribution and bound card frames', () => {
+    for (const host of ['WWW.PAYPAL.COM.', 'pay.shopify.com.', 'js.stripe.com.'])
+      expect(hostedCheckoutHost(host), host).toBe(true);
+    expect(hasProcessorHint('www.paypal.com.')).toBe(false);
+    expect(hasProcessorHint('JS.STRIPE.COM.')).toBe(true);
+    expect(hostedCheckoutHost('notpaypal.com.')).toBe(false);
+    expect(hostedCheckoutHost('www.paypal.com.evil.example.')).toBe(false);
+    expect(
+      paymentDestinationSitesForCardFrames('https://www.paypal.com.', 'https://www.paypal.com', 'merchant.example'),
+    ).toEqual(new Set(['paypal.com']));
+  });
+
   it('derives PAN/CVC allowedSites strictly from card_number and cvc frames only', () => {
     const stripe = paymentDestinationSitesForCardFrames(
       'https://js.stripe.com',
@@ -78,6 +96,16 @@ describe('payment frame & destination site classification', () => {
       'merchant.example',
     );
     expect(adyen).toEqual(new Set(['adyen.com', 'adyenpayments.com']));
+
+    expect(
+      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://www.paypal.com', 'merchant.example'),
+    ).toEqual(new Set(['paypal.com']));
+    expect(
+      paymentDestinationSitesForCardFrames('https://shop.app', 'https://pay.shopify.com', 'merchant.example'),
+    ).toEqual(new Set(['shop.app', 'shopify.com']));
+    expect(
+      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://shop.app', 'merchant.example'),
+    ).toBeUndefined();
 
     const firstParty = paymentDestinationSitesForCardFrames(
       'https://shop.merchant.example',

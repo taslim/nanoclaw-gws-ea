@@ -225,26 +225,52 @@ export function isStripePaymentFrameUrl(rawUrl: string): boolean {
   return STRIPE_PAYMENT_FRAME.test(`${parsed.host}${parsed.pathname}`);
 }
 
-const PAYMENT_PROCESSOR_FAMILIES: readonly (readonly string[])[] = [
+const PROCESSOR_HINTS: readonly (readonly string[])[] = [
   ['stripe.com', 'stripe.network'],
   ['adyen.com', 'adyenpayments.com'],
   ['braintreegateway.com', 'braintree-api.com'],
   ['authorize.net'],
   ['squareup.com', 'squareupsandbox.com'],
-  ['paypal.com'],
   ['checkout.com'],
   ['worldpay.com'],
   ['cybersource.com'],
   ['mollie.com'],
   ['razorpay.com'],
-  ['shop.app', 'shopify.com'],
 ];
 
-function processorFamilyForHost(host: string): readonly string[] | undefined {
-  const lower = host.toLowerCase();
-  return PAYMENT_PROCESSOR_FAMILIES.find((family) =>
-    family.some((domain) => lower === domain || lower.endsWith(`.${domain}`)),
-  );
+const CARD_FRAME_FAMILIES = [...PROCESSOR_HINTS, ['paypal.com'], ['shop.app', 'shopify.com']];
+const HOSTED_CHECKOUTS = [
+  'paypal.com',
+  'shop.app',
+  'pay.shopify.com',
+  'klarna.com',
+  'klarnaservices.com',
+  'affirm.com',
+  'afterpay.com',
+  'clearpay.co.uk',
+  'pay.google.com',
+  'payments.google.com',
+  'pay.amazon.com',
+  'payments.amazon.com',
+  'pay-api.amazon.com',
+];
+
+function normalizedHost(host: string): string {
+  return host.toLowerCase().replace(/\.$/u, '');
+}
+
+function hostMatches(host: string, domains: readonly string[]): boolean {
+  return domains.some((domain) => host === domain || host.endsWith('.' + domain));
+}
+
+export function hasProcessorHint(host: string): boolean {
+  const name = normalizedHost(host);
+  return PROCESSOR_HINTS.some((family) => hostMatches(name, family));
+}
+
+/** Hosted checkouts keep the merchant's purchase block even when their API names are ambiguous. */
+export function hostedCheckoutHost(host: string): boolean {
+  return hasProcessorHint(host) || hostMatches(normalizedHost(host), HOSTED_CHECKOUTS);
 }
 
 /**
@@ -263,7 +289,8 @@ export function paymentDestinationSitesForCardFrames(
   if (cardUrl.protocol !== 'https:' || cvcUrl.protocol !== 'https:') return undefined;
   const normalizedCheckout = checkoutSite.toLowerCase();
   const resolveFrameFamily = (url: URL): { readonly key: string; readonly sites: readonly string[] } | undefined => {
-    const family = processorFamilyForHost(url.hostname);
+    const host = normalizedHost(url.hostname);
+    const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(host, domains));
     if (family) return { key: `processor:${family[0]}`, sites: family };
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     if (site && site === normalizedCheckout) return { key: `merchant:${site}`, sites: [site] };
@@ -273,44 +300,6 @@ export function paymentDestinationSitesForCardFrames(
   const cvcFamily = resolveFrameFamily(cvcUrl);
   if (!cardFamily || !cvcFamily || cardFamily.key !== cvcFamily.key) return undefined;
   return new Set(cardFamily.sites);
-}
-/**
- * Payment processors, by registrable domain or host: their APIs take a payment from page script, a payment
- * frame's included, and their own pages take a merchant's payment. Vocabulary is data: widen or narrow it here.
- */
-const PAYMENT_PROCESSORS: readonly string[] = [
-  'stripe.com',
-  'stripe.network',
-  'adyen.com',
-  'adyenpayments.com',
-  'braintreegateway.com',
-  'braintree-api.com',
-  'paypal.com',
-  'squareup.com',
-  'squareupsandbox.com',
-  'checkout.com',
-  'klarna.com',
-  'klarnaservices.com',
-  'affirm.com',
-  'afterpay.com',
-  'clearpay.co.uk',
-  'authorize.net',
-  'worldpay.com',
-  'cybersource.com',
-  'mollie.com',
-  'razorpay.com',
-  'shop.app',
-  'pay.shopify.com',
-  'pay.google.com',
-  'payments.google.com',
-  'pay.amazon.com',
-  'payments.amazon.com',
-  'pay-api.amazon.com',
-];
-
-export function paymentProcessorHost(host: string): boolean {
-  const name = host.toLowerCase();
-  return PAYMENT_PROCESSORS.some((processor) => name === processor || name.endsWith(`.${processor}`));
 }
 
 /** Chat-widget providers, recognized for a child frame only. */
@@ -1035,6 +1024,28 @@ const librarySource = String.raw`(sources) => {
     verifiedLabels.delete(eventName);
     return slots.delete(eventName);
   };
+  // A follow-up may use only the actual dialog the booking opened. Keep the code
+  // in this isolated world and return the dialog node, never any field contents.
+  const verificationDialog = (mode, eventName) => {
+    const dialogs = elements(document).filter(openDialog);
+    if (dialogs.length > 1) throw new Error('Ambiguous dialog');
+    const dialog = dialogs[0];
+    if (!dialog || mode === 'any') return dialog || null;
+    const members = elements(dialog);
+    if (members.some(cardEntryField) || container(dialog).transaction) return null;
+    const code = members.find((field) => field instanceof HTMLInputElement &&
+      oneTimeCodeField(field) && visible(field) && !field.matches(':disabled') && !field.readOnly &&
+      !credentialField(field) && !cardEntryField(field) && (mode === 'opening' || holdsText(field)));
+    if (!code) return null;
+    if (mode === 'opening') return dialog;
+    const slot = slots.get(eventName);
+    const node = slot && slot.count === 1 && slot.node;
+    if (!node || !node.isConnected || !visible(node) || !ancestry(node).includes(dialog) ||
+        formOf(code) !== formOf(node)) return null;
+    if (node === code) return dialog;
+    return pressable(node) && /^(?:verify|confirm|submit|check)(?: (?:my |your )?(?:code|otp|phone|phone number|mobile|sms|verification code))?$/iu.test(nameOf(node))
+      ? dialog : null;
+  };
   const received = (eventName) => (slots.has(eventName) ? slots.get(eventName).count : 0);
   const read = (eventName) => {
     const slot = slots.get(eventName);
@@ -1157,9 +1168,58 @@ const librarySource = String.raw`(sources) => {
       checked: choice ? element.checked : null,
     };
   };
+  // Snapshot successful controls without constructing FormData, which would run the page's formdata handlers.
+  // Keep field values here. Only the digest and how the destination was chosen leave this world.
+  const checkoutSubmission = async (node, form) => {
+    // Image inputs are missing from form.elements and their x/y values are chosen at dispatch.
+    if (node instanceof HTMLInputElement && node.type === 'image') return;
+    if (!globalThis.crypto?.subtle) return;
+    let method = 'GET';
+    let body = '';
+    let target;
+    let destination = 'declared';
+    if (node instanceof HTMLAnchorElement && node.hasAttribute('href')) {
+      target = new URL(node.href);
+    } else if (form) {
+      const own = (name) => (node instanceof HTMLInputElement || node instanceof HTMLButtonElement) && node.hasAttribute(name);
+      // The reflected action defaults to this document even when no destination was declared.
+      // An empty submitter override takes precedence over the form's own action.
+      const override = own('formaction');
+      const action = override ? node.getAttribute('formaction') : Element.prototype.getAttribute.call(form, 'action');
+      if (!action?.trim() || action.trimStart().startsWith('#')) destination = 'implicit';
+      target = new URL(override ? node.formAction : formProperty(form, 'action'));
+      method = (own('formmethod') ? node.formMethod : formProperty(form, 'method')).toUpperCase();
+      const encoding = own('formenctype') ? node.formEnctype : formProperty(form, 'enctype');
+      if (method !== 'GET' && (method !== 'POST' || encoding !== 'application/x-www-form-urlencoded')) return;
+      const entries = new URLSearchParams();
+      const crlf = (value) => value.replace(/\r\n?|\n/gu, '\r\n');
+      for (const field of formFields(form)) {
+        const name = field.getAttribute('name');
+        if (!name || field.matches(':disabled') || field.closest('datalist')) continue;
+        if (field instanceof HTMLSelectElement) {
+          for (const option of field.selectedOptions)
+            if (!option.matches(':disabled')) entries.append(crlf(name), crlf(option.value));
+          continue;
+        }
+        if (field instanceof HTMLFieldSetElement || field instanceof HTMLOutputElement) continue;
+        if (!(field instanceof HTMLInputElement || field instanceof HTMLButtonElement || field instanceof HTMLTextAreaElement)) return;
+        if (field.type === 'reset' || field.type === 'button' || (field.type === 'submit' && field !== node)) continue;
+        if ((field.type === 'checkbox' || field.type === 'radio') && !field.checked) continue;
+        if (field.type === 'file' || field.type === 'password' || cardEntryField(field) || oneTimeCodeField(field)) return;
+        entries.append(crlf(name), crlf(field.value));
+      }
+      if (method === 'GET') target.search = entries.toString();
+      else body = entries.toString();
+    } else return;
+    target.hash = '';
+    const bytes = new TextEncoder().encode(JSON.stringify([method, target.href, body]));
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return { destination, digest };
+  };
   // The checkout around the handed control: its form, else the open dialog around it, else its document. Its
   // lines carry the box of the block each sits in, on this document's viewport.
-  const checkout = (eventName) => {
+  const checkout = async (eventName) => {
     const slot = slots.get(eventName);
     const node = slot && slot.count === 1 ? slot.node : null;
     if (!(node instanceof Element) || !node.isConnected) return null;
@@ -1177,6 +1237,7 @@ const librarySource = String.raw`(sources) => {
         .map(checkoutField),
       times: elements(root).filter((element) => element.tagName === 'TIME' && visible(element))
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
+      submission: await checkoutSubmission(node, form).catch(() => undefined),
     };
   };
   const submitGuards = (globalThis.__gwsEaSubmitGuards ||= new Map());
@@ -1279,6 +1340,7 @@ const librarySource = String.raw`(sources) => {
     disarm,
     received,
     read,
+    verificationDialog,
     checkout,
     secretValue,
     suppressSubmit,
@@ -1326,8 +1388,15 @@ export interface CheckoutField {
   /** A box's or a radio option's state; null for any other field. */
   readonly checked: boolean | null;
 }
+export interface CheckoutSubmission {
+  /** Only native document submissions may use the browser's implicit destination. */
+  readonly destination: 'declared' | 'implicit';
+  /** Host-only binding of the effective method, destination and encoded form, including hidden cart IDs. */
+  readonly digest: string;
+}
 /** The checkout around a control: its form, else the open dialog around it, else its document. */
 export interface CheckoutRegion {
+  readonly submission?: CheckoutSubmission;
   readonly kind: 'form' | 'dialog' | 'document';
   /** The control's own accessible name. */
   readonly label: string;
@@ -1534,10 +1603,20 @@ function parseRegion(value: unknown): CheckoutRegion | undefined {
     return datetime !== undefined && words !== undefined ? { datetime, text: words } : undefined;
   });
   if (lines.some((line) => !line) || fields.some((field) => !field) || times.some((time) => !time)) return undefined;
+  let submission: CheckoutSubmission | undefined;
+  if (region.submission !== undefined) {
+    const binding = record(region.submission);
+    const destination = binding?.destination;
+    const digest = text(binding?.digest);
+    if ((destination !== 'declared' && destination !== 'implicit') || !digest || !/^[a-f0-9]{64}$/u.test(digest))
+      return undefined;
+    submission = { destination, digest };
+  }
   return {
     kind,
     label,
     controlBox,
+    ...(submission ? { submission } : {}),
     lines: lines.filter((line) => line !== undefined),
     fields: fields.filter((field) => field !== undefined),
     times: times.filter((time) => time !== undefined),
@@ -1728,7 +1807,15 @@ async function readHandedControl(
     const facts = answer.exceptionDetails ? undefined : parseControl(answer.result.value);
     if (!facts) throw new ControlFactsUnavailableError();
     if (!checkout) return { hosted, facts };
-    const read = await call(hosted, `checkout(${JSON.stringify(eventName)})`, READ_TIMEOUT_MS);
+    const read = await bounded(
+      hosted.session.send('Runtime.evaluate', {
+        contextId: hosted.context,
+        expression: `globalThis.${LIBRARY}.checkout(${JSON.stringify(eventName)})`,
+        awaitPromise: true,
+        returnByValue: true,
+      }),
+      READ_TIMEOUT_MS,
+    );
     const region = read.exceptionDetails ? undefined : parseRegion(read.result.value);
     if (!region) throw new ControlFactsUnavailableError();
     return { hosted, facts, region };
@@ -1742,6 +1829,41 @@ async function readHandedControl(
  */
 export async function readPageControlFacts(page: Page, element: ElementHandle): Promise<ControlFacts> {
   return (await readIsolated(page, element, false)).facts;
+}
+
+/**
+ * Before the press, any visible dialog disqualifies it. At opening a code field
+ * may be empty. At submission the exact control must submit a populated code.
+ * A backend node ID survives a fresh isolated world but not a cloned dialog.
+ */
+export async function bookingDialogNode(
+  page: Page,
+  probe: 'any' | 'opening' | ElementHandle,
+): Promise<number | undefined> {
+  return withOpenSessions(page, async (sessions, frames) => {
+    const main = [...frames.values()].find((frame) => !frame.parentId);
+    if (!main) throw new ControlFactsUnavailableError();
+    const read = async (eventName?: string): Promise<number | undefined> => {
+      const answer = await bounded(
+        main.session.send('Runtime.evaluate', {
+          contextId: main.context,
+          expression: `globalThis.${LIBRARY}.verificationDialog(${JSON.stringify(typeof probe === 'string' ? probe : 'submit')}, ${JSON.stringify(eventName ?? '')})`,
+        }),
+      );
+      if (answer.exceptionDetails) throw new ControlFactsUnavailableError();
+      const objectId = answer.result.objectId;
+      if (!objectId) return undefined;
+      const { node } = await bounded(main.session.send('DOM.describeNode', { objectId }));
+      return node.backendNodeId;
+    };
+    if (typeof probe === 'string') return read();
+    const selector = isolationSelector(page.context());
+    const frame = await probe.ownerFrame();
+    if (!selector || frame !== page.mainFrame()) return undefined;
+    return withHandedIsolatedElement(probe, frame, sessions, frames, await selector, ({ hosted, eventName }) =>
+      hosted === main ? read(eventName) : Promise.resolve(undefined),
+    );
+  });
 }
 
 /** Verified associated `<label>` target plus an isolated-world-verified padding-box click point. */

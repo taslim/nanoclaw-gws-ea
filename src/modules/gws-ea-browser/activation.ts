@@ -1,13 +1,11 @@
+import { createHash } from 'node:crypto';
 import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
-import {
-  classifyNavigationUrl,
-  isPurchaseSubmissionUrl,
-  type ActionClass,
-  type ReviewedMerchantFlow,
-} from './control-policy.js';
+import type { FreeSubmission } from './merchant-contract.js';
+import type { ActionClass, ReviewedMerchantFlow } from './control-policy.js';
+import type { HeldRequest } from './document-gate.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
@@ -46,19 +44,24 @@ export async function consentBeforeSubmission(
  * An approved purchase's own press, or a free checkout's: the documents and script requests it may send while it
  * runs, beyond the open rule.
  */
-export interface ApprovedPress {
-  /** The origin of the document the approved control commits from. */
-  readonly origin: string;
-  matches(url: URL): boolean;
-  /** Optional document-navigation matcher when a generic checkout explicitly allows cross-origin sites/origins. */
-  matchesDocument?(url: URL): boolean;
-  /** The flow's reading of its own route; undefined for a route it does not know, which stays refused. */
-  classify(url: URL): ActionClass | undefined;
+export interface PaymentAdmission<Kind extends 'free' | 'paid' = 'free' | 'paid'> {
+  readonly kind: Kind;
+  /** A bound merchant submission needs the script gate even under spending authority. */
+  readonly scripts: 'guarded' | 'unrestricted';
+  /** Matches the verified checkout and any bound processor sites. */
+  matches(url: URL, resource: 'document' | 'script', request: HeldRequest): boolean;
+  /** A reviewed flow admits only its known routes. A generic checkout uses the open rule's classification. */
+  classify(url: URL, route: ActionClass): ActionClass | undefined;
 }
-const approvedPresses = new WeakMap<Page, ApprovedPress>();
+// A free press belongs only to its action window. Only a paid press can span the page.
+const approvedPresses = new WeakMap<Page, PaymentAdmission<'paid'>>();
 
 /** The page's documents take `admission`'s reading only while `run` presses. */
-export async function withApprovedPress<T>(page: Page, admission: ApprovedPress, run: () => Promise<T>): Promise<T> {
+export async function withApprovedPress<T>(
+  page: Page,
+  admission: PaymentAdmission<'paid'>,
+  run: () => Promise<T>,
+): Promise<T> {
   approvedPresses.set(page, admission);
   try {
     return await run();
@@ -67,61 +70,83 @@ export async function withApprovedPress<T>(page: Page, admission: ApprovedPress,
   }
 }
 
-export function approvedPressOn(page: Page): ApprovedPress | undefined {
+export function approvedPressOn(page: Page): PaymentAdmission<'paid'> | undefined {
   return approvedPresses.get(page);
 }
 
 /**
  * The press an approval, or a free checkout, admits: a reviewed flow's exact control on its page, or a generic
- * checkout's control in its checkout origin. A reviewed flow's page never takes the generic verifier: that flow
- * fails closed.
+ * checkout's control in its checkout origin. A free press must also match the verified submission.
+ * A reviewed flow that fails verification cannot fall through to the generic verifier.
  */
-export async function approvedPress(
+export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   page: Page,
   element: ElementHandle,
+  kind: Kind,
   flow: ReviewedMerchantFlow | undefined,
   checkout:
     | {
         readonly origin: string;
-        readonly allowedOrigins?: readonly string[];
+        readonly submission?: FreeSubmission;
         readonly allowedSites?: readonly string[];
       }
     | undefined,
-): Promise<ApprovedPress | undefined> {
+): Promise<PaymentAdmission<Kind> | undefined> {
   if (flow) {
-    if (!flow.verifyPurchaseControl || !(await flow.verifyPurchaseControl(page, element))) return undefined;
+    const verified = await flow.verifyPurchaseControl?.(page, element);
+    if (!verified) return undefined;
+    const origin = new URL(page.url()).origin;
     return {
-      origin: new URL(page.url()).origin,
-      matches: (url) => flow.matches(url),
+      kind,
+      scripts: kind === 'free' || verified.kind === 'submission' ? 'guarded' : 'unrestricted',
+      matches(url, resource, request) {
+        if ((resource === 'document' && url.origin !== origin) || !flow.matches(url)) return false;
+        return (
+          verified.kind === 'control' ||
+          flow.classifyNavigation(url) !== 'purchase_control' ||
+          verified.matches(request)
+        );
+      },
       classify: (url) => flow.classifyNavigation(url),
     };
   }
   const frame = await element.ownerFrame();
   if (
     !checkout ||
+    (kind === 'free' && !checkout.submission) ||
     !frame ||
     !URL.canParse(frame.url()) ||
     new URL(frame.url()).origin !== checkout.origin ||
     !(await genericCheckoutSignature.verifyPurchaseControl?.(page, element))
   )
     return undefined;
-  const extraOrigins = new Set(checkout.allowedOrigins ?? []);
   const extraSites = new Set((checkout.allowedSites ?? []).map((site) => site.toLowerCase()));
-  const matches = (url: URL): boolean => {
-    if (url.origin === checkout.origin || extraOrigins.has(url.origin)) return true;
+  const matches: PaymentAdmission['matches'] = (url, resource, request) => {
+    if (kind === 'free') {
+      const { submission } = checkout;
+      if (
+        !submission ||
+        submission.destination === 'ordinary' ||
+        url.origin !== checkout.origin ||
+        request.body === undefined
+      )
+        return false;
+      if (resource === 'script' && submission.destination !== 'declared') return false;
+      if (request.method === 'POST' && request.body) {
+        const type = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
+        if (type?.split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') return false;
+      }
+      const digest = createHash('sha256')
+        .update(JSON.stringify([request.method, url.href, request.body]))
+        .digest('hex');
+      return digest === submission.digest;
+    }
+    if (url.origin === checkout.origin) return true;
     if (!extraSites.size) return false;
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     return site !== undefined && extraSites.has(site);
   };
-  return {
-    origin: checkout.origin,
-    matches,
-    ...(extraOrigins.size > 0 || extraSites.size > 0 ? { matchesDocument: matches } : {}),
-    classify: (url) => {
-      const nav = classifyNavigationUrl(url.href, 'submission');
-      return nav === 'ordinary' && isPurchaseSubmissionUrl(url.href) ? 'purchase_control' : nav;
-    },
-  };
+  return { kind, scripts: kind === 'free' ? 'guarded' : 'unrestricted', matches, classify: (_url, route) => route };
 }
 
 export const DEFAULT_ACTION_BUDGET_MS = 10_000;

@@ -332,6 +332,7 @@ describe('nativeClick', () => {
     });
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockResolvedValueOnce({ status: 'clicked', guard: 'unknown' });
     await expect(nativeClick(inputEl1, { page, timeout: 1_000, noWaitAfter: true })).rejects.toMatchObject({
+      dispatch: 'dispatched',
       cause: 'actionability_timeout',
     });
     expect(inputClickAfterUnknown).not.toHaveBeenCalled();
@@ -345,8 +346,19 @@ describe('nativeClick', () => {
     });
     vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockResolvedValueOnce({ status: 'clicked', guard: 'blocked' });
     await expect(nativeClick(inputEl2, { page, timeout: 1_000, noWaitAfter: true })).rejects.toMatchObject({
+      dispatch: 'dispatched',
       cause: 'target_hidden',
     });
+    expect(inputClickAfterBlocked).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    vi.spyOn(controlFacts, 'withVerifiedLabelClick').mockImplementationOnce(async () => {
+      controller.abort();
+      return { status: 'clicked', guard: 'unknown' };
+    });
+    await expect(
+      nativeClick(inputEl2, { page, timeout: 1_000, noWaitAfter: true, signal: controller.signal }),
+    ).rejects.toMatchObject({ dispatch: 'dispatched' });
     expect(inputClickAfterBlocked).not.toHaveBeenCalled();
 
     // 3. Callback error (e.g. detached label) propagates directly without falling back to the original input.

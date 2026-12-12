@@ -250,7 +250,9 @@ export const amazonRetailFlow: ReviewedMerchantFlow = {
       return 'ordinary';
     return undefined;
   },
-  verifyPurchaseControl: isAmazonRetailCommit,
+  async verifyPurchaseControl(page, element) {
+    return (await isAmazonRetailCommit(page, element)) ? { kind: 'control' } : undefined;
+  },
   classifyNavigation(url) {
     if (!sameOrigin(url)) return undefined;
     if (url.pathname === AMAZON_RETAIL.submitPath) return 'purchase_control';

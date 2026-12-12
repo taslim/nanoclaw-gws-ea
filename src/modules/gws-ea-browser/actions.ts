@@ -179,7 +179,6 @@ export type BrowserBatchResult = (
   repeat_safe: boolean;
   consent?: readonly import('./consent.js').ConsentStopView[];
   challenge?: BrowserChallengeStopView;
-  takeover?: BrowserChallengeStopView;
   recording?: { status: 'complete' | 'unavailable'; trace_indices: number[] };
   images?: ReadonlyArray<{ mime_type: 'image/png'; data: string }>;
   observation?: import('./observe.js').BrowserObservation;

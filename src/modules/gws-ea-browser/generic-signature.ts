@@ -21,7 +21,7 @@ import {
 import {
   ControlFactsUnavailableError,
   PAYMENT_VOCABULARY,
-  paymentProcessorHost,
+  hostedCheckoutHost,
   readCheckoutRegion,
   readPageControlFacts,
   type CheckoutBox,
@@ -43,6 +43,7 @@ import {
 import type {
   CardNeeded,
   CheckoutRegions,
+  FreeSubmission,
   MerchantCheckoutRead,
   MerchantPurchaseEvidence,
   MerchantSignature,
@@ -169,7 +170,7 @@ interface Line {
 }
 
 export type GenericDecision =
-  | { status: 'free'; facts: FreeCommitFacts }
+  | { status: 'free'; facts: FreeCommitFacts; submission: FreeSubmission }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: string[] }
   | { status: 'ready'; facts: PurchaseFacts; regions: CheckoutRegions };
@@ -638,8 +639,20 @@ export function decideGenericCheckout(
     if (!items.length) return { status: 'facts_incomplete', missing: ['the items'] };
     if (!VOCABULARY.finalFreeControl.test(label) || VOCABULARY.stepControl.test(label))
       return { status: 'facts_incomplete', missing: ['the final confirmation button'] };
+    // A free press needs a predictable submission before it can claim a watch.
+    if (read.facts.tag === 'input' && read.facts.type === 'image')
+      return { status: 'facts_incomplete', missing: ['a confirmation button without click coordinates'] };
+    // Only a genuinely formless booking can open a guest dialog without a submission.
+    // A failed form or link read must never become an ordinary step.
+    const { submission } = read.region;
+    if (
+      !submission &&
+      (read.region.kind === 'form' || read.facts.href !== null || !booking || !VOCABULARY.bookingControl.test(label))
+    )
+      return { status: 'facts_incomplete', missing: ['a verifiable checkout submission'] };
     return {
       status: 'free',
+      submission: submission ?? { destination: 'ordinary' },
       facts: {
         flowId: GENERIC_FLOW_ID,
         site: context.merchant,
@@ -856,7 +869,7 @@ async function prepareGenericPage(page: Page): Promise<void> {
       (root.method() !== 'GET' || VOCABULARY.checkoutPath.test(new URL(root.url()).pathname))
     )
       merchant = rootSite === previous ? from : rootSite;
-    else if (previous && request && (request.method() !== 'GET' || paymentProcessorHost(new URL(frame.url()).hostname)))
+    else if (previous && request && (request.method() !== 'GET' || hostedCheckoutHost(new URL(frame.url()).hostname)))
       merchant = from;
     entry.merchant = merchant === site ? undefined : merchant;
   });
@@ -950,7 +963,7 @@ async function readGenericPurchase(
     switch (decision.status) {
       case 'free':
         kept = true;
-        return { status: 'free', facts: decision.facts, element };
+        return { ...decision, element };
       case 'ready':
         kept = true;
         return { status: 'ready', facts: decision.facts, element, regions: decision.regions };
@@ -1125,7 +1138,9 @@ export const genericCheckoutSignature: MerchantSignature = {
   classifyNavigation: () => undefined,
   async verifyPurchaseControl(page, element) {
     const frame = await element.ownerFrame();
-    return Boolean(frame && frame.page() === page && (await element.isVisible()) && (await element.isEnabled()));
+    return frame && frame.page() === page && (await element.isVisible()) && (await element.isEnabled())
+      ? { kind: 'control' }
+      : undefined;
   },
   preparePage: prepareGenericPage,
   readPurchase: readGenericPurchase,

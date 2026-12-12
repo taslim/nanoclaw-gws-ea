@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import type { Frame, Page, Response } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { resyReservationSignature } from './resy-signature.js';
+import { approvedPress, withApprovedPress } from './activation.js';
 import { ensureBrowserNavigationGuard } from './commit-classifier.js';
 
 const TOKEN = 'opaque-native-slot-token';
@@ -278,6 +279,88 @@ describe.skipIf(!chromePath)('source-backed Resy checkout in owned native Chrome
       await page.locator('body[data-ready="yes"]').waitFor();
       expect((await resyReservationSignature.readPurchase(page)).status).toBe('ready');
     });
+  });
+  it.each(['free', 'paid'] as const)('checks the %s reservation before a booking POST leaves Chrome', async (kind) => {
+    const state = checkoutFixture(
+      kind === 'free'
+        ? []
+        : ['We have a 24-hour cancellation/no-show policy of $25 per person for guests booking with us.'],
+    );
+    if (kind === 'free') state.selectedPayment = null;
+    const page = await loadPage(state);
+    const guard = await ensureBrowserNavigationGuard(page);
+    const checkout = await resyReservationSignature.readPurchase(page);
+    if (checkout.status !== 'ready') throw new Error(checkout.status);
+    const submit = async (): Promise<void> => {
+      const results = await page.evaluate(async (payment) => {
+        const endpoint = 'https://api.resy.com/3/book';
+        const valid = new URLSearchParams({ book_token: 'secret-book-token' });
+        if (payment) valid.set('struct_payment_method', '{"id":101}');
+        const other = new URLSearchParams(valid);
+        other.set('book_token', 'other');
+        const send = async (body: URLSearchParams | string | undefined, url = endpoint) =>
+          fetch(url, { method: 'POST', body }).then(
+            (r) => r.ok,
+            () => false,
+          );
+        const cases = {
+          missing: send(undefined),
+          other: send(other),
+          duplicate: send(new URLSearchParams('book_token=other&' + valid)),
+          replace: send(new URLSearchParams(valid + '&replace=1')),
+          consent: send(new URLSearchParams(valid + '&venue_marketing_opt_in=1')),
+          card: send(new URLSearchParams({ book_token: 'secret-book-token', struct_payment_method: '{"id":102}' })),
+          ambiguousCard: send(
+            new URLSearchParams({ book_token: 'secret-book-token', struct_payment_method: '{"id":102,"id":101}' }),
+          ),
+          text: send(valid.toString()),
+          query: send(valid, endpoint + '?book_token=other'),
+          valid: send(valid),
+        };
+        return (
+          await Promise.all(Object.entries(cases).map(async ([name, sent]) => ((await sent) ? name : undefined)))
+        ).filter(Boolean);
+      }, kind === 'paid');
+      expect(results).toEqual(['valid']);
+      expect(fixture.submitted()).toBe(1);
+    };
+    await guard.runWithPolicy({}, async () => {
+      if (kind === 'free') {
+        const booking = await approvedPress(page, checkout.element, 'free', resyReservationSignature, undefined);
+        if (!booking) throw new Error('Missing free admission');
+        await guard.duringAction(3000, submit, { booking });
+      } else {
+        const paid = await approvedPress(page, checkout.element, 'paid', resyReservationSignature, undefined);
+        if (!paid) throw new Error('Missing approved admission');
+        // A commit re-reads the same checkout inside its authority callback.
+        expect((await resyReservationSignature.readPurchase(page, checkout.element)).status).toBe('ready');
+        await withApprovedPress(page, paid, submit);
+      }
+    });
+  });
+  it('does not retarget a verified admission when the reservation changes', async () => {
+    const page = await loadPage(checkoutFixture());
+    const checkout = await resyReservationSignature.readPurchase(page);
+    if (checkout.status !== 'ready') throw new Error(checkout.status);
+    const admission = await approvedPress(page, checkout.element, 'free', resyReservationSignature, undefined);
+    if (!admission) throw new Error('Missing verified admission');
+    const url = new URL('https://api.resy.com/3/book');
+    const accepts = (token: string) =>
+      admission.matches(url, 'script', {
+        url: url.href,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ book_token: token, struct_payment_method: '{"id":101}' }).toString(),
+      });
+    expect(accepts('secret-book-token')).toBe(true);
+    const next = checkoutFixture();
+    next.details.book_token = { value: 'replacement' };
+    fixture.setState(next);
+    await page.reload();
+    await page.locator('body[data-ready="yes"]').waitFor();
+    expect((await resyReservationSignature.readPurchase(page)).status).toBe('ready');
+    expect(accepts('secret-book-token')).toBe(false);
+    expect(accepts('replacement')).toBe(false);
   });
   it('reads explicit free facts and binds native commit result to the exact book token/card', async () => {
     const page = await loadPage(checkoutFixture());

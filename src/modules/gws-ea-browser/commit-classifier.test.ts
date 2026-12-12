@@ -4,6 +4,7 @@ import {
   classifyCredentialControlFacts,
   classifyCredentialNavigation,
   classifyNavigationUrl,
+  isBookingConfirmation,
   pressesControl,
   type ActionClass,
 } from './control-policy.js';
@@ -13,6 +14,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ElementHandle, Page } from 'playwright-core';
 import { amazonRetailSignature, AMAZON_RETAIL } from './merchant-signatures.js';
 import * as isolatedFacts from './control-facts.js';
+import { resyReservationSignature } from './resy-signature.js';
+import { approvedPress, withApprovedPress, type PaymentAdmission } from './activation.js';
 import * as consentEngine from './consent.js';
 import * as managementUrlPolicy from './management-url-policy.js';
 import {
@@ -28,7 +31,6 @@ import {
   activateControl,
   classifyActivation,
   ensureBrowserNavigationGuard,
-  refusedScriptRequest,
   type ActivationIntent,
 } from './commit-classifier.js';
 
@@ -51,6 +53,9 @@ const region = (changes: Partial<ControlRegion> = {}): ControlRegion => ({
   accountFields: false,
   ...changes,
 });
+
+const braintreeMethods = 'https://api.braintreegateway.com/merchants/shop/client_api/v1/payment_methods';
+const braintreeLookup = `${braintreeMethods}/nonce/three_d_secure/lookup`;
 
 const box = (label: string, changes: Partial<ControlFacts> = {}): ControlFacts =>
   button(label, { tag: 'label', type: '', toggles: { kind: 'checkbox', label }, ...changes });
@@ -427,7 +432,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
     childFrames: [{ frame: { id: 'child-target-frame', url: 'about:blank', loaderId: 'child' } }],
   });
   const { page } = fixture;
-  const element = {} as ElementHandle;
+  const element = { ownerFrame: async () => page.mainFrame() } as unknown as ElementHandle;
   const consentSpy = vi
     .spyOn(consentEngine, 'runConsentPass')
     .mockResolvedValue({ status: 'ready', agreements: [], addOns: [], changed: false });
@@ -446,7 +451,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
     href: null,
     inForm: true,
     formMethod: 'post',
-    formAction: url,
+    formAction: 'https://booking.example/preferences',
     transaction: false,
     toggles: { kind: 'select', label: 'Passenger 1', options: ['Adult (16-64)', 'Senior (65+)'] },
   };
@@ -460,7 +465,7 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
   expect(suppressSpy).not.toHaveBeenCalled();
 
   // When the form holds an unapproved sibling consent choice, submissions during the select change are suppressed
-  // and any document navigation or non-GET script submission is refused as consent_control.
+  // along with same-site script submissions. Off-site telemetry can continue.
   pendingSpy.mockResolvedValueOnce(true);
   const guard = await ensureBrowserNavigationGuard(page);
   await activateControl(
@@ -480,7 +485,34 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
         resourceType: 'Document',
         request: { url: 'https://partner.example/submit?agreed=1', method: 'GET', headers: {} },
       });
+      for (const [requestId, endpoint] of [
+        ['form-api', 'https://api.flights.example/preferences'],
+        ['form-target', 'https://booking.example/preferences'],
+        ['other-service', 'https://forms.example/accept'],
+        ['spoofed-telemetry', 'https://m.stripe.com.other.example/6'],
+        ['other-path', 'https://m.stripe.com/preferences'],
+        ['challenge', 'https://hcaptcha.com/checkcaptcha'],
+        ['bank', 'https://api.stripe.com/v1/3ds2/authenticate'],
+        ['braintree', braintreeLookup],
+        ['telemetry', 'https://m.stripe.com/6'],
+      ]) {
+        fixture.gateEvents.get('Fetch.requestPaused')?.({
+          requestId,
+          frameId: 'fixture-page',
+          resourceType: 'Fetch',
+          request: { url: endpoint, method: 'POST', headers: {} },
+        });
+      }
       await vi.waitFor(() => {
+        expect(fixture.answers.get('form-api')).toBe('refused');
+        expect(fixture.answers.get('form-target')).toBe('refused');
+        expect(fixture.answers.get('telemetry')).toBe('continued');
+        expect(fixture.answers.get('challenge')).toBe('continued');
+        expect(fixture.answers.get('bank')).toBe('continued');
+        expect(fixture.answers.get('braintree')).toBe('continued');
+        expect(fixture.answers.get('other-service')).toBe('refused');
+        expect(fixture.answers.get('spoofed-telemetry')).toBe('refused');
+        expect(fixture.answers.get('other-path')).toBe('refused');
         expect(fixture.answers.has('change-nav')).toBe(true);
         expect(fixture.answers.has('change-child-get')).toBe(true);
       });
@@ -617,17 +649,16 @@ describe('the credential activation scope', () => {
 /** A page whose sessions and browser record what the guard sends; the gate's pauses are driven by hand. */
 function guardedPageFixture(url: string, frameTree: unknown, lookup?: () => Promise<never>) {
   const sends: Array<{ method: string; params?: Record<string, unknown> }> = [];
-  const pageEvents = new Map<string, (event: unknown) => void>();
+  const sentHeaders = new Map<string, unknown>();
   const gateEvents = new Map<string, (event: unknown) => void>();
   const answers = new Map<string, string>();
   const frame = { isDetached: () => false, url: () => url };
   const pageSession = {
-    on: (name: string, handler: (event: unknown) => void) => pageEvents.set(name, handler),
+    on: () => undefined,
     once: () => undefined,
     detach: async () => undefined,
     send: async (method: string, params?: Record<string, unknown>) => {
       sends.push({ method, params });
-      if (method === 'Fetch.continueRequest') throw new Error('Invalid InterceptionId.');
       if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'fixture-page' } };
       if (method === 'Page.getFrameTree') return { frameTree };
       return {};
@@ -635,12 +666,16 @@ function guardedPageFixture(url: string, frameTree: unknown, lookup?: () => Prom
   };
   const gateSession = {
     on: (name: string, handler: (event: unknown) => void) => gateEvents.set(name, handler),
-    send: async (method: string, params?: { requestId?: string }) => {
+    send: async (method: string, params?: { requestId?: string; headers?: unknown }) => {
       if (method === 'Target.getTargetInfo') {
         if (lookup) return lookup();
         throw new Error('Protocol error (Target.getTargetInfo): No target with given id found');
       }
       if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'fixture-page', type: 'page' }] };
+      if (method === 'Fetch.continueRequest') {
+        sentHeaders.set(String(params?.requestId), params?.headers);
+        if (params?.requestId === 'bad') throw new Error('Invalid InterceptionId.');
+      }
       if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest')
         answers.set(String(params?.requestId), method === 'Fetch.continueRequest' ? 'continued' : 'refused');
       return {};
@@ -663,36 +698,36 @@ function guardedPageFixture(url: string, frameTree: unknown, lookup?: () => Prom
     newBrowserCDPSession: async () => gateSession,
   };
   Object.assign(page, { context: () => ({ newCDPSession: async () => pageSession, browser: () => browser }) });
-  return { page, sends, pageEvents, gateEvents, answers };
+  return { page, sends, sentHeaders, gateEvents, answers };
 }
 
-it('strips Referer only from subresources, once across nested sign-in scopes, and fails what it cannot continue', async () => {
+it('strips Referer for subresources at the browser gate while a sign-in scope is active and fails a bad continuation', async () => {
   const fixture = guardedPageFixture('https://sign-in.example/', { frame: { id: 'fixture-page' } });
   const guard = await ensureBrowserNavigationGuard(fixture.page);
-  const fetch = () => fixture.sends.filter((send) => send.method.startsWith('Fetch.'));
+  const image = (requestId: string) =>
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      resourceType: 'Image',
+      frameId: 'fixture-page',
+      request: { url: 'https://sign-in.example/image', method: 'GET', headers: { Referer: 'private' } },
+    });
   await guard.runWithPolicy({ stripReferrer: true }, async () => {
     await guard.runWithPolicy({ stripReferrer: true }, async () => undefined);
-    // The inner scope's end leaves the outer one stripping.
-    expect(fetch().map((send) => send.method)).toEqual(['Fetch.enable']);
-    fixture.pageEvents.get('Fetch.requestPaused')?.({ requestId: 'image', request: { headers: { Referer: 'x' } } });
-    await vi.waitFor(() => expect(fetch().map((send) => send.method)).toContain('Fetch.failRequest'));
+    image('inside');
+    image('bad');
   });
-  expect(fetch().map((send) => send.method)).toEqual([
-    'Fetch.enable',
-    'Fetch.continueRequest',
-    'Fetch.failRequest',
-    'Fetch.disable',
-  ]);
-  // Documents are the gate's alone: the page session never pauses one.
-  const patterns = fetch()[0].params?.patterns as Array<{ resourceType?: string }>;
-  expect(patterns.length).toBeGreaterThan(0);
-  expect(patterns.every((pattern) => pattern.resourceType && pattern.resourceType !== 'Document')).toBe(true);
+  image('outside');
+  await vi.waitFor(() => expect(fixture.answers.size).toBe(3));
+  expect(fixture.answers.get('bad')).toBe('refused');
+  expect(fixture.sentHeaders.get('inside')).toEqual([{ name: 'Referer', value: '' }]);
+  expect(fixture.sentHeaders.get('outside')).toBeUndefined();
+  expect(fixture.sends.some(({ method }) => method === 'Fetch.enable')).toBe(false);
 });
 
 /** An approved press through the actual closed reviewed flow; only its DOM verification is a fake here. */
 function approveReviewedFixture(): void {
   vi.spyOn(amazonRetailSignature, 'classifyControl').mockResolvedValue('purchase_control');
-  vi.spyOn(amazonRetailSignature, 'verifyPurchaseControl').mockResolvedValue(true);
+  vi.spyOn(amazonRetailSignature, 'verifyPurchaseControl').mockResolvedValue({ kind: 'control' });
 }
 
 it('decides a document under the purchase press that was approved when it paused', async () => {
@@ -727,6 +762,65 @@ it('decides a document under the purchase press that was approved when it paused
   await vi.waitFor(() => expect(fixture.answers.get('receipt')).toBe('continued'));
 });
 
+it('refuses an unknown reviewed checkout POST without labeling it a payment', async () => {
+  const fixture = guardedPageFixture(AMAZON_RETAIL.origin, { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  approveReviewedFixture();
+  const admission = await approvedPress(fixture.page, {} as ElementHandle, 'paid', amazonRetailSignature, undefined);
+  if (!admission) throw new Error('Missing reviewed admission');
+  await guard.runWithPolicy({}, () =>
+    withApprovedPress(fixture.page, admission, async () => {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'unknown',
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: AMAZON_RETAIL.origin + '/preferences/unrecognized', method: 'POST', headers: {} },
+      });
+      await vi.waitFor(() => expect(fixture.answers.get('unknown')).toBe('refused'));
+      expect(guard.reason()).toBe('purchase_control');
+      expect(guard.cause()).toBeUndefined();
+    }),
+  );
+});
+
+it('keeps verification on booking routes that do not carry another commit', () => {
+  const accepts = (path: string) => isBookingConfirmation(new URL(path, 'https://booking.example/'));
+  const session = (path: string) => isBookingConfirmation(new URL(path, 'https://booking.example/'), 'session');
+  expect(session('/api/v1/reservations/confirm')).toBe(true);
+  expect(session('/bookings/42/confirm')).toBe(false);
+  expect(session('/api/reservations?id=42')).toBe(false);
+  for (const path of ['/api/confirmbooking', '/3/book', '/bookings/42/confirm', '/api/reservations?party=2'])
+    expect(accepts(path), path).toBe(true);
+  for (const path of [
+    '/api/confirmbooking?place_order=1',
+    '/orders/1/place',
+    '/donate/book',
+    '/api/bookings?action=buy',
+    '/api/booking/search',
+  ])
+    expect(accepts(path), path).toBe(false);
+});
+
+it('requires admission for booking documents while permitting availability and slot searches', async () => {
+  const fixture = guardedPageFixture('https://tickets.example/', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  await guard.runWithPolicy({}, async () => {
+    for (const path of ['/api/bookings', '/api/reservations/availability', '/api/bookings/slots/search']) {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: path,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://tickets.example' + path, method: 'POST', headers: {} },
+      });
+    }
+    await vi.waitFor(() => expect(fixture.answers.size).toBe(3));
+    expect(fixture.answers.get('/api/reservations/availability')).toBe('continued');
+    expect(fixture.answers.get('/api/bookings/slots/search')).toBe('continued');
+    expect(fixture.answers.get('/api/bookings')).toBe('refused');
+    expect(guard.cause()).toBe('pay_request');
+  });
+});
+
 it('lets a document no operation asked for load only as a GET on the leased site, judging a frame by its page', async () => {
   const fixture = guardedPageFixture('https://shop.example/deals', {
     frame: { id: 'fixture-page' },
@@ -759,6 +853,15 @@ it('lets a document no operation asked for load only as a GET on the leased site
   expect(await pause('https://widgets.example/vote', 'POST', 'widget-frame')).toBe('refused');
 });
 
+function freeAdmission(origin: string): PaymentAdmission<'free'> {
+  return {
+    kind: 'free',
+    scripts: 'guarded',
+    matches: (target) => target.origin === origin,
+    classify: (_url, route) => route,
+  };
+}
+
 describe("an ordinary action's script-request window", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -779,9 +882,17 @@ describe("an ordinary action's script-request window", () => {
       ...fixture,
       guard,
       events,
-      /** What the script-request setting was told, in order. */
-      armed: () =>
-        fixture.sends.map((send) => send.method).filter((method) => /^Fetch\.(?:enable|disable)$/u.test(method)),
+      async paymentPost(url = 'https://api.stripe.com/v1/charges', resourceType = 'Fetch') {
+        const requestId = String(fixture.answers.size);
+        fixture.gateEvents.get('Fetch.requestPaused')?.({
+          requestId,
+          frameId: 'fixture-page',
+          resourceType,
+          request: { url, method: 'POST', headers: {} },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        return fixture.answers.get(requestId);
+      },
       /** The request listeners a window still holds on the page. */
       listening: () =>
         ['request', 'requestfailed', 'requestfinished'].reduce((count, name) => count + events.listenerCount(name), 0),
@@ -791,6 +902,144 @@ describe("an ordinary action's script-request window", () => {
       },
     };
   }
+
+  it('retains a free booking only for its originating document while the action settles', async () => {
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/api/bookings';
+    vi.useFakeTimers();
+    const press = window.guard.duringAction(10_000, async () => undefined, {
+      booking: freeAdmission(new URL(url).origin),
+    });
+    await vi.advanceTimersByTimeAsync(700);
+    await press;
+    expect(await window.paymentPost(url)).toBe('continued');
+    expect(await window.paymentPost('https://tickets.example/payment_methods')).toBe('refused');
+    window.events.emit('framenavigated', window.page.mainFrame());
+    expect(await window.paymentPost(url)).toBe('refused');
+    await vi.advanceTimersByTimeAsync(300);
+    await window.guard.actionsSettled();
+  });
+
+  it('keeps only the originating booking after its policy returns, until a new operation starts', async () => {
+    vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/api/bookings';
+    vi.useFakeTimers();
+    const press = window.guard.runWithPolicy({}, () =>
+      window.guard.duringAction(10_000, async () => undefined, { booking: freeAdmission(new URL(url).origin) }),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await press;
+    expect(await window.paymentPost(url)).toBe('continued');
+    expect(await window.paymentPost(url, 'Document')).toBe('continued');
+    expect(await window.paymentPost('https://tickets.example/payment_methods')).toBe('refused');
+    expect(window.guard.reason()).toBeUndefined();
+    await window.guard.runWithPolicy({}, async () => {
+      expect(await window.paymentPost(url)).toBe('refused');
+      expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    });
+    expect(await window.paymentPost(url)).toBe('refused');
+    await vi.advanceTimersByTimeAsync(500);
+    await window.guard.actionsSettled();
+  });
+
+  it('holds back the grant until dispatch and cancels a pending press on navigation', async () => {
+    const window = await windowFixture('tickets.example');
+    vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.useFakeTimers();
+    const url = 'https://tickets.example/api/bookings';
+    const action = vi.fn(async () => undefined);
+    let finish!: () => void;
+    const checking = new Promise<undefined>((resolve) => {
+      finish = () => resolve(undefined);
+    });
+    const result = window.guard.duringAction(10_000, action, {
+      booking: { ...freeAdmission(new URL(url).origin), beforePress: () => checking },
+    });
+    expect(await window.paymentPost(url)).toBe('refused');
+    window.events.emit('framenavigated', window.page.mainFrame());
+    finish();
+    await expect(result).rejects.toMatchObject({ reason: 'not_actionable' });
+    expect(action).not.toHaveBeenCalled();
+    expect(window.listening()).toBe(0);
+  });
+
+  it.each(['navigation', 'handoff', 'deadline'])('cannot bind a delayed dialog read after %s', async (end) => {
+    const window = await windowFixture('tickets.example');
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const observed: boolean[] = [];
+    const result = window.guard.duringAction(10_000, async () => undefined, {
+      booking: {
+        ...freeAdmission('https://tickets.example'),
+        beforePress: async () => async (active) => {
+          observed.push(active());
+          await reading;
+          observed.push(active());
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(observed).toEqual([true]);
+    if (end === 'navigation') window.events.emit('framenavigated', window.page.mainFrame());
+    if (end === 'handoff') window.guard.setTakeoverScriptBlocking(true);
+    if (end === 'deadline') {
+      await vi.advanceTimersByTimeAsync(500);
+      await result;
+    }
+    finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await result;
+    await window.guard.actionsSettled();
+    expect(observed).toEqual([true, false]);
+  });
+
+  it('expires the free grant after one second even while its navigation is still pending', async () => {
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/api/bookings';
+    const navigation = { isNavigationRequest: () => true, frame: () => window.page.mainFrame() };
+    vi.useFakeTimers();
+    const press = window.guard.duringAction(
+      10_000,
+      async () => {
+        window.events.emit('request', navigation);
+      },
+      { booking: freeAdmission(new URL(url).origin) },
+    );
+    await vi.advanceTimersByTimeAsync(999);
+    expect(await window.paymentPost(url)).toBe('continued');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(window.listening()).toBeGreaterThan(0);
+    expect(await window.paymentPost(url)).toBe('refused');
+    expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    window.events.emit('requestfinished', navigation);
+    await vi.advanceTimersByTimeAsync(50);
+    await press;
+    await window.guard.actionsSettled();
+  });
+
+  it('revokes a free document admission even when the native press is still pending', async () => {
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/orders/1/place';
+    vi.useFakeTimers();
+    const scope = window.guard.pushPolicyScope({});
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = window.guard.duringAction(10_000, () => pending, { booking: freeAdmission(new URL(url).origin) });
+    expect(await window.paymentPost(url, 'Document')).toBe('continued');
+    window.events.emit('framenavigated', window.page.mainFrame());
+    expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    release();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await run;
+    scope.pop();
+    await window.guard.actionsSettled();
+  });
 
   it('returns an action that sends no requests at 250 ms, before its window closes, and keeps the window armed into the next action without a gap', async () => {
     const window = await windowFixture('settle.example');
@@ -803,19 +1052,19 @@ describe("an ordinary action's script-request window", () => {
     await vi.advanceTimersByTimeAsync(1);
     await first;
     expect(returned).toEqual(['first']);
-    expect(window.armed()).toEqual(['Fetch.enable']);
+    expect(await window.paymentPost()).toBe('refused');
     // A second action inside the first one's settle: the first window closes inside the second, with no gap.
     await vi.advanceTimersByTimeAsync(350);
     const second = window.guard.duringAction(10_000, async () => 'second').then((value) => returned.push(value));
     await vi.advanceTimersByTimeAsync(250);
     await second;
     await vi.advanceTimersByTimeAsync(749);
-    expect(window.armed()).toEqual(['Fetch.enable']);
+    expect(await window.paymentPost()).toBe('refused');
     // The second window closes a full settle after its own action.
     await vi.advanceTimersByTimeAsync(1);
     await window.guard.actionsSettled();
     expect(returned).toEqual(['first', 'second']);
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
     expect(window.listening()).toBe(0);
   });
 
@@ -856,7 +1105,7 @@ describe("an ordinary action's script-request window", () => {
     await streaming;
     expect(returned).toBe(true);
     await window.guard.actionsSettled();
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
     expect(window.listening()).toBe(0);
   });
 
@@ -875,12 +1124,12 @@ describe("an ordinary action's script-request window", () => {
     // A navigation that has not committed holds the caller, and keeps the window open past its settle.
     await vi.advanceTimersByTimeAsync(2_000);
     expect(returned).toBe(false);
-    expect(window.armed()).toEqual(['Fetch.enable']);
+    expect(await window.paymentPost()).toBe('refused');
     window.events.emit('framenavigated', frame);
     await vi.advanceTimersByTimeAsync(50);
     await pressed;
     await window.guard.actionsSettled();
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
     expect(window.listening()).toBe(0);
 
     // An action that throws closes its window before its error reaches the caller, with no settle.
@@ -889,7 +1138,7 @@ describe("an ordinary action's script-request window", () => {
         throw new Error('not actionable');
       }),
     ).rejects.toThrow('not actionable');
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable', 'Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
     expect(window.listening()).toBe(0);
 
     // A page that closes ends the window its action outlasted, well inside the settle.
@@ -903,7 +1152,6 @@ describe("an ordinary action's script-request window", () => {
     });
     await vi.advanceTimersByTimeAsync(50);
     expect(settled).toBe(true);
-    expect(window.armed()).toHaveLength(6);
     expect(window.listening()).toBe(0);
   });
 
@@ -931,7 +1179,7 @@ describe("an ordinary action's script-request window", () => {
     expect(returned).toBe(true);
     await vi.advanceTimersByTimeAsync(1_000);
     await window.guard.actionsSettled();
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
 
     // A second main-frame navigation started after replacement keeps the guard window open past settle.
     returned = false;
@@ -948,13 +1196,13 @@ describe("an ordinary action's script-request window", () => {
     window.events.emit('request', { isNavigationRequest: () => true, frame: () => main });
     await vi.advanceTimersByTimeAsync(2_000);
     expect(returned).toBe(false);
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable', 'Fetch.enable']);
+    expect(await window.paymentPost()).toBe('refused');
     window.events.emit('framenavigated', main);
     await vi.advanceTimersByTimeAsync(50);
     await second;
     expect(returned).toBe(true);
     await window.guard.actionsSettled();
-    expect(window.armed()).toEqual(['Fetch.enable', 'Fetch.disable', 'Fetch.enable', 'Fetch.disable']);
+    expect(await window.paymentPost()).toBe('continued');
     expect(window.listening()).toBe(0);
   });
 
@@ -967,97 +1215,227 @@ describe("an ordinary action's script-request window", () => {
     const ordinary = window.guard.duringAction(10_000, async () => undefined);
     await vi.advanceTimersByTimeAsync(250);
     await ordinary;
-    let armedAtCommit: string[] | undefined;
+    let listenersAtCommit: number | undefined;
     const press = vi.fn(async () => undefined);
     const approved = activateControl(window.page, element, press, {
       commitStarted: async () => {
-        armedAtCommit = window.armed();
+        listenersAtCommit = window.listening();
       },
     });
     await vi.advanceTimersByTimeAsync(749);
-    expect(armedAtCommit).toBeUndefined();
+    expect(listenersAtCommit).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1);
     expect(await approved).toEqual({ ordinaryPress: false });
     // The ordinary window closed before the commit marker, so the press's own payment requests go out.
-    expect(armedAtCommit).toEqual(['Fetch.enable', 'Fetch.disable']);
+    expect(listenersAtCommit).toBe(0);
     expect(press).toHaveBeenCalledTimes(1);
   });
 });
 
-it('refuses only non-GET script requests to payment processors or purchase, security, and speaking routes', () => {
-  for (const [method, url] of [
-    ['POST', 'https://api.stripe.com/v1/payment_intents/pi_1/confirm'],
-    ['POST', 'https://www.paypal.com/smart/api/order'],
-    ['PUT', 'https://checkoutshopper-live.adyen.com/checkoutshopper/v1/payments'],
-    ['POST', 'https://pay.shopify.com/session'],
-    ['POST', 'https://shop.example/api/checkout/submit'],
-    ['POST', 'https://shop.example/checkout?submit=1'],
-    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place?expand=ticket_buyer_settings'],
-    ['POST', 'https://www.eventbrite.com/api/v3/events/2005104025115/payin/'],
-    ['POST', 'https://shop.example/purchase-flow-webapp'],
-    ['POST', 'https://shop.example/purchase-flow-webapp/submit'],
-    ['POST', 'https://shop.example/purchase-flow-webapp/place'],
-    ['POST', 'https://shop.example/purchase-flow-webapp/orders/123/place-your-order-now'],
-    ['POST', 'https://shop.example/purchase-flow-webapp/complete-your-order-now'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/confirm'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/complete'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/submit'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/finalize'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/capture'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/authorize'],
-    ['POST', 'https://shop.example/api/v1/orders/12345?action=submit'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/submit-order'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/place'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/orders/789/submit'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=submit_order'],
-    ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=place'],
-    ['POST', 'https://shop.example/api/v1/checkout/sess_1/submit'],
-    ['POST', 'https://shop.example/purchase-flow-webapp/api/v1/orders/12345?action=place'],
-    ['POST', 'https://shop.example/purchase-flow-webapp%2Fapi%2Fv1%2Forders%2F12345%2Fplace'],
-    ['POST', 'https://bistro.example/api/reservations'],
-    ['POST', 'https://salon.example/api/bookings?time=19%3A00'],
-    ['POST', 'https://salon.example/api/appointments'],
-    ['POST', 'https://salon.example/api/slots/42/book'],
-    ['POST', 'https://bistro.example/api/availability/reserve'],
-    ['POST', 'https://salon.example/api/book-slot'],
-    ['POST', 'https://booking.example/book-now/cedar-studio-9x2k/all-offer'],
-    ['POST', 'https://shop.example/api%2Fv1%2Fcheckout%2Fsubmit'],
-    ['POST', 'https://shop.example/api/%E0%A4%A'],
-    ['POST', 'https://shop.example/api/charge?action=please-change-password-now'],
-    ['POST', 'https://shop.example/api/items?action=buy&q=50%'],
-    ['POST', 'https://shop.example/account/change-password'],
-    ['POST', 'https://shop.example/reviews/new?action=post-review'],
-  ])
-    expect(refusedScriptRequest({ method, url }), `${method} ${url}`).toBe(true);
-  for (const [method, url] of [
-    ['GET', 'https://api.stripe.com/v1/elements/sessions'],
-    ['GET', 'https://shop.example/account/change-password'],
-    ['POST', 'https://shop.example/api/cart/add'],
-    [
-      'POST',
-      'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create?expand=questions,survey,registration_form',
-    ],
-    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345'],
-    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/abandon'],
-    ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/email_preferences'],
-    ['POST', 'https://shop.example/api/checkout/shipping/confirm'],
-    ['POST', 'https://shop.example/checkout/complete'],
-    ['POST', 'https://shop.example/api/orders/12345/survey/submit'],
-    ['POST', 'https://shop.example/api/orders/12345/surveys/456/submit'],
-    ['POST', 'https://shop.example/api/orders/12345/survey?action=submit'],
-    ['POST', 'https://shop.example/api/orders/12345/surveys/456?action=submit'],
-    ['POST', 'https://shop.example/api/checkout/shipping/addresses/addr_1?action=confirm'],
-    ['POST', 'https://blog.example/guides/how-to-manage-your-orders/submit'],
-    ['POST', 'https://bistro.example/api/reservations/availability'],
-    ['POST', 'https://salon.example/api/bookings/search'],
-    ['POST', 'https://shop.example/api/search?q=50%'],
-    ['POST', 'https://notstripe.com/collect'],
-    ['POST', 'https://www.google.com/recaptcha/api2/reload'],
-  ])
-    expect(refusedScriptRequest({ method, url }), `${method} ${url}`).toBe(false);
-  expect(classifyNavigationUrl('https://shop.example/api/charge?action=please-change-password-now', 'submission')).toBe(
-    'purchase_control',
+it('admits the reviewed Resy booking API only for the free press’s script, never as a cross-origin document', async () => {
+  const fixture = guardedPageFixture('https://resy.com/reservation-details', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  vi.spyOn(resyReservationSignature, 'verifyPurchaseControl').mockResolvedValue({
+    kind: 'submission',
+    matches: (request) => request.body === 'book_token=verified',
+  });
+  const admission = await approvedPress(fixture.page, {} as ElementHandle, 'free', resyReservationSignature, undefined);
+  if (!admission) throw new Error('Missing reviewed free admission');
+  await guard.runWithPolicy({}, () =>
+    guard.duringAction(
+      300,
+      async () => {
+        for (const resourceType of ['Fetch', 'Document']) {
+          fixture.gateEvents.get('Fetch.requestPaused')?.({
+            requestId: resourceType,
+            frameId: 'fixture-page',
+            resourceType,
+            request: {
+              url: 'https://api.resy.com/3/book',
+              method: 'POST',
+              headers: {},
+              postData: 'book_token=verified',
+            },
+          });
+        }
+        await vi.waitFor(() => expect(fixture.answers.size).toBe(2));
+        expect(fixture.answers.get('Fetch')).toBe('continued');
+        expect(fixture.answers.get('Document')).toBe('refused');
+      },
+      { booking: admission },
+    ),
   );
+});
+
+it('limits a free checkout to merchant routes even for same-origin form POSTs and script requests', async () => {
+  const origin = 'https://shop.example';
+  const fixture = guardedPageFixture(origin, { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  await guard.runWithPolicy({}, () =>
+    guard.duringAction(
+      300,
+      async () => {
+        const expected = new Map<string, string>();
+        for (const resourceType of ['Fetch', 'Document']) {
+          for (const [path, answer] of [
+            ['/orders/1/place', 'continued'],
+            ['/api/bookings', 'continued'],
+            ['/api/bookings?action=change-password', 'refused'],
+            ['/api/charge?action=please-change-password-now', 'refused'],
+            ['/api/reservations?action=send-message', 'refused'],
+            ['/api/charge', 'refused'],
+            ['/events/42/payin/', 'refused'],
+            ['/checkout/pay', 'refused'],
+            ['/payment_methods', 'refused'],
+            ['/payment_intents/pi_fixture/confirm', 'refused'],
+            ['/payments/1/confirm', 'refused'],
+            ['/v1/payment_pages/cs_fixture/confirm', 'refused'],
+          ]) {
+            const requestId = resourceType + path;
+            fixture.gateEvents.get('Fetch.requestPaused')?.({
+              requestId,
+              frameId: 'fixture-page',
+              resourceType,
+              request: { url: origin + path, method: 'POST', headers: {} },
+            });
+            expected.set(requestId, answer);
+          }
+        }
+        await vi.waitFor(() => expect(fixture.answers).toEqual(expected));
+      },
+      { booking: freeAdmission(origin) },
+    ),
+  );
+});
+
+it('refuses commit routes and payment objects while letting verification, telemetry and unrelated posts through', async () => {
+  const fixture = guardedPageFixture('https://shop.example/', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  const expected = new Map<string, string>();
+  const check = (method: string, url: string, result: string): void => {
+    const requestId = method + ' ' + url;
+    expected.set(requestId, result);
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId,
+      frameId: 'fixture-page',
+      resourceType: 'Fetch',
+      request: { url, method, headers: {} },
+    });
+  };
+  await guard.duringAction(200, async () => {
+    for (const [method, url] of [
+      ['POST', 'https://api.stripe.com/v1/payment_intents/pi_1/confirm'],
+      ['POST', 'https://api.stripe.com/v1/setup_intents/seti_fixture/confirm'],
+      ['POST', 'https://api.stripe.com/v1/payment_methods'],
+      ['POST', braintreeMethods],
+      ['POST', `${braintreeMethods}/nonce`],
+      ['POST', `${braintreeLookup}/save`],
+      ['POST', `${braintreeLookup}?action=pay`],
+      ['POST', `${braintreeMethods}/a%2Fb/three_d_secure/lookup`],
+      ['PUT', braintreeLookup],
+      ['POST', braintreeLookup.replace('https:', 'http:')],
+      ['POST', braintreeLookup.replace('.com/', '.com.example/')],
+      ['POST', 'https://api.stripe.com/v1/tokens'],
+      ['POST', 'https://api.stripe.com/v1/charges'],
+      ['POST', 'https://api.stripe.com/v1/sources'],
+      ['POST', 'https://merchant.example/v1/payment_sources'],
+      ['POST', 'https://merchant.example/v1/confirmation_tokens'],
+      ['POST', 'https://merchant.example/v1/payments/id/confirm'],
+      ['POST', 'https://api.stripe.com/v1/payment_pages/cs_fixture/confirm'],
+      ['POST', 'https://api.stripe.com/v1/consumers/payment_details'],
+      ['POST', 'https://merchant.example/v1/payment_intents/pi_fixture/confirm'],
+      ['POST', 'https://merchant.example/v1/payment%5fmethods'],
+      ['POST', 'https://checkoutshopper-live.adyen.com/checkoutshopper/v1/sessions/abc/payments'],
+      ['PUT', 'https://checkoutshopper-live.adyen.com/checkoutshopper/v1/payments'],
+
+      ['POST', 'https://shop.example/api/checkout/submit'],
+      ['POST', 'https://shop.example/checkout?submit=1'],
+      [
+        'POST',
+        'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place?expand=ticket_buyer_settings',
+      ],
+      ['POST', 'https://www.eventbrite.com/api/v3/events/2005104025115/payin/'],
+      ['POST', 'https://shop.example/purchase-flow-webapp'],
+      ['POST', 'https://shop.example/purchase-flow-webapp/submit'],
+      ['POST', 'https://shop.example/purchase-flow-webapp/place'],
+      ['POST', 'https://shop.example/purchase-flow-webapp/orders/123/place-your-order-now'],
+      ['POST', 'https://shop.example/purchase-flow-webapp/complete-your-order-now'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/confirm'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/complete'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/submit'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/finalize'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/capture'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/authorize'],
+      ['POST', 'https://shop.example/api/v1/orders/12345?action=submit'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/submit-order'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/place'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/surveys/456/orders/789/submit'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=submit_order'],
+      ['POST', 'https://shop.example/api/v1/orders/12345/survey?action=place'],
+      ['POST', 'https://shop.example/api/v1/checkout/sess_1/submit'],
+      ['POST', 'https://shop.example/purchase-flow-webapp/api/v1/orders/12345?action=place'],
+      ['POST', 'https://shop.example/purchase-flow-webapp%2Fapi%2Fv1%2Forders%2F12345%2Fplace'],
+      ['POST', 'https://bistro.example/api/reservations'],
+      ['POST', 'https://salon.example/api/bookings?time=19%3A00'],
+      ['POST', 'https://salon.example/api/appointments'],
+      ['POST', 'https://salon.example/api/slots/42/book'],
+      ['POST', 'https://bistro.example/api/availability/reserve'],
+      ['POST', 'https://salon.example/api/book-slot'],
+      ['POST', 'https://booking.example/book-now/cedar-studio-9x2k/all-offer'],
+      ['POST', 'https://shop.example/api%2Fv1%2Fcheckout%2Fsubmit'],
+      ['POST', 'https://shop.example/api/%E0%A4%A'],
+      ['POST', 'https://shop.example/api/charge?action=please-change-password-now'],
+      ['POST', 'https://shop.example/api/items?action=buy&q=50%'],
+      ['POST', 'https://shop.example/account/change-password'],
+      ['POST', 'https://shop.example/reviews/new?action=post-review'],
+    ])
+      check(method, url, 'refused');
+    for (const [method, url] of [
+      ['GET', 'https://api.stripe.com/v1/elements/sessions'],
+      ['GET', 'https://api.stripe.com/v1/tokens'],
+      ['POST', 'https://www.paypal.com/smart/api/order'],
+      ['POST', 'https://pay.shopify.com/session'],
+      ['POST', 'https://m.stripe.com/6'],
+      ['POST', 'https://r.stripe.com/b'],
+      ['POST', 'https://errors.stripe.com/'],
+      ['POST', 'https://js.authorize.net/cdn-cgi/challenge-platform/h/b'],
+      ['POST', 'https://hcaptcha.com/checkcaptcha'],
+      ['POST', 'https://api.stripe.com/v1/3ds2/authenticate'],
+      ['POST', braintreeLookup],
+      ['POST', braintreeLookup.replace('api.', 'api.sandbox.')],
+      ['POST', 'https://example.org/oauth/token'],
+      ['POST', 'https://notstripe.com/v1/tokens'],
+      ['GET', 'https://shop.example/account/change-password'],
+      ['POST', 'https://shop.example/api/cart/add'],
+      [
+        'POST',
+        'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create?expand=questions,survey,registration_form',
+      ],
+      ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345'],
+      ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/abandon'],
+      ['POST', 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/email_preferences'],
+      ['POST', 'https://shop.example/api/checkout/shipping/confirm'],
+      ['POST', 'https://shop.example/checkout/complete'],
+      ['POST', 'https://shop.example/api/orders/12345/survey/submit'],
+      ['POST', 'https://shop.example/api/orders/12345/surveys/456/submit'],
+      ['POST', 'https://shop.example/api/orders/12345/survey?action=submit'],
+      ['POST', 'https://shop.example/api/orders/12345/surveys/456?action=submit'],
+      ['POST', 'https://shop.example/api/checkout/shipping/addresses/addr_1?action=confirm'],
+      ['POST', 'https://blog.example/guides/how-to-manage-your-orders/submit'],
+      ['POST', 'https://bistro.example/api/reservations/availability'],
+      ['POST', 'https://salon.example/api/bookings/search'],
+      ['POST', 'https://shop.example/api/search?q=50%'],
+      ['POST', 'https://notstripe.com/collect'],
+      ['POST', 'https://www.google.com/recaptcha/api2/reload'],
+    ])
+      check(method, url, 'continued');
+    await vi.waitFor(() => expect(fixture.answers).toEqual(expected));
+  });
+  expect(fixture.sends.some(({ method }) => method === 'Fetch.enable')).toBe(false);
+  expect(classifyNavigationUrl('https://shop.example/api/charge?action=please-change-password-now', 'submission')).toBe(
+    'account_security',
+  );
+  expect(classifyNavigationUrl('https://shop.example/api/charge', 'submission')).toBe('purchase_control');
   expect(
     classifyNavigationUrl('https://shop.example/purchase-flow-webapp/orders/123/place-your-order-now', 'submission'),
   ).toBe('purchase_control');
@@ -1422,328 +1800,92 @@ describe('submission hold (site confinement and secret-value exfiltration)', () 
   });
 });
 
-it('supports pushPolicyScope with same-URL challenge POST admission, straddling isAborted teardown, and browser-level takeover script blocking', async () => {
-  const fixture = guardedPageFixture('https://shop.example/buy/tickets', { frame: { id: 'fixture-page' } });
+it('applies the fixed takeover policy to documents and scripts, without carrying a stale decision to the next viewer', async () => {
+  const fixture = guardedPageFixture('https://shop.example/verify', { frame: { id: 'fixture-page' } });
   const guard = await ensureBrowserNavigationGuard(fixture.page);
-  let next = 0;
-  const pause = async (
-    url: string,
-    method = 'GET',
-    resourceType = 'Document',
-    frameId = 'fixture-page',
-  ): Promise<string | undefined> => {
-    const requestId = `takeover-${next++}`;
-    fixture.gateEvents.get('Fetch.requestPaused')?.({
-      requestId,
-      frameId,
-      resourceType,
-      request: { url, method, headers: {} },
-    });
-    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
-    return fixture.answers.get(requestId);
-  };
-
-  await guard.runWithPolicy({ leasedSite: 'shop.example' }, async () => undefined);
-
-  // Active takeover script blocking blocks payment/commit/security/speaking Fetch POSTs even outside duringAction,
-  // allows draft checkout-container endpoints, and notifies the refusal observer with the exact rule.
-  const scriptRefusals: Array<{ rule: string; method: string; url: string; resource: string }> = [];
-  guard.setTakeoverScriptBlocking(true, {
-    onRefused: (refusal) => {
-      scriptRefusals.push(refusal);
-    },
+  const refused = vi.fn();
+  let releaseLease!: () => void;
+  const lease = new Promise<'ordinary'>((resolve) => {
+    releaseLease = () => resolve('ordinary');
   });
-  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
-  expect(
-    await pause(
-      'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/create?expand=questions',
-      'POST',
-      'Fetch',
-    ),
-  ).toBe('continued');
-  expect(
-    await pause('https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place', 'POST', 'Fetch'),
-  ).toBe('refused');
-  expect(await pause('https://shop.example/account/change-password', 'POST', 'XHR')).toBe('refused');
-  expect(await pause('https://shop.example/reviews/new?action=post-review', 'POST', 'Fetch')).toBe('refused');
-  expect(await pause('https://hcaptcha.com/checkcaptcha', 'POST', 'Fetch')).toBe('continued');
-  expect(scriptRefusals).toEqual([
-    { rule: 'purchase_control', method: 'POST', url: 'https://api.stripe.com/v1/tokens', resource: 'fetch' },
-    {
-      rule: 'purchase_control',
-      method: 'POST',
-      url: 'https://www.eventbrite.com/purchase-flow-webapp/api/v1/orders/12345/place',
-      resource: 'fetch',
-    },
-    { rule: 'account_security', method: 'POST', url: 'https://shop.example/account/change-password', resource: 'xhr' },
-    {
-      rule: 'speaks_as_principal',
-      method: 'POST',
-      url: 'https://shop.example/reviews/new?action=post-review',
-      resource: 'fetch',
-    },
-  ]);
-
-  // Allowed takeover script endpoints admit only exact (origin, pathname, method) matches.
-  guard.setTakeoverScriptBlocking(true, {
-    allowedEndpoints: [{ origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' }],
-    onRefused: (refusal) => {
-      scriptRefusals.push(refusal);
-    },
-  });
-  expect(await pause('https://api.stripe.com/v1/tokens?expand=1', 'POST', 'Fetch')).toBe('continued');
-  expect(await pause('https://api.stripe.com/v1/tokens', 'DELETE', 'Fetch')).toBe('refused');
-  expect(await pause('https://api.stripe.com/v1/charges', 'POST', 'Fetch')).toBe('refused');
-
-  // Revocation while a script request is paused inside blocksManagedLogins invalidates the captured allowance,
-  // whereas monotonically adding another allowed endpoint preserves valid in-flight allowances.
-  let releaseManagedCheck: (() => void) | undefined;
-  const managedSpy = vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockImplementation(
-    () =>
-      new Promise<boolean>((resolve) => {
-        releaseManagedCheck = () => resolve(false);
-      }),
-  );
-  try {
-    // Adding a second endpoint while /v1/tokens is in flight preserves /v1/tokens' captured allowance.
-    const preservedPromise = pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch');
-    guard.setTakeoverScriptBlocking(true, {
-      allowedEndpoints: [
-        { origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' },
-        { origin: 'https://api.stripe.com', pathname: '/v1/charges', method: 'POST' },
-      ],
-    });
-    releaseManagedCheck?.();
-    expect(await preservedPromise).toBe('continued');
-
-    // Revoking protection while /v1/tokens is in flight invalidates its captured allowance before Fetch.continueRequest.
-    const revokedPromise = pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch');
-    guard.setTakeoverScriptBlocking(true, { allowedEndpoints: [] });
-    releaseManagedCheck?.();
-    expect(await revokedPromise).toBe('refused');
-  } finally {
-    managedSpy.mockRestore();
-  }
-
-  // Full Control script bypass (`allowAll: true`) immediately reverts to strict blocking when `isOverrideValid` turns false (e.g. takeover expiry).
-  let overrideValid = true;
-  guard.setTakeoverScriptBlocking(true, {
-    allowAll: true,
-    isOverrideValid: () => overrideValid,
-  });
-  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('continued');
-  overrideValid = false;
-  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
-  guard.setTakeoverScriptBlocking(true, {
-    allowedEndpoints: [{ origin: 'https://api.stripe.com', pathname: '/v1/tokens', method: 'POST' }],
-    isOverrideValid: () => overrideValid,
-  });
-  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('refused');
-  guard.setTakeoverScriptBlocking(true);
-
-  // Principal navigation overrides lift commit/security/speaking guards, recheck after beforeNavigate, and never lift blocked_address.
-  let fullControl = false;
-  let endpointStillAllowed = true;
-  let releaseOverrideBeforeNav: (() => void) | undefined;
-  const overrideScope = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    blockUnadmittedTopLevelPost: true,
-    allowPrincipalNavigation: () => fullControl,
-    isAllowedEndpoint: (url, method) =>
-      endpointStillAllowed &&
-      method === 'POST' &&
-      url.origin === 'https://shop.example' &&
-      url.pathname === '/api/reservations',
-    beforeNavigate: async (url) => {
-      if (url.searchParams.has('hold-nav')) {
-        await new Promise<void>((resolve) => {
-          releaseOverrideBeforeNav = resolve;
-        });
-      }
-      return 'ordinary';
-    },
-  });
-  expect(await pause('https://shop.example/api/reservations', 'POST')).toBe('continued');
-  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
-  // Evicting an endpoint while its navigation awaits beforeNavigate revokes admission before Fetch.continueRequest.
-  const evictedNav = pause('https://shop.example/api/reservations?hold-nav=1', 'POST');
-  await expect.poll(() => releaseOverrideBeforeNav).toBeDefined();
-  endpointStillAllowed = false;
-  releaseOverrideBeforeNav!();
-  expect(await evictedNav).toBe('refused');
-  fullControl = true;
-  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('continued');
-  expect(await pause('https://user:pass@shop.example/buy/confirm', 'POST')).toBe('refused');
-  overrideScope.pop();
-
   let aborted = false;
-  let releaseBeforeNav: (() => void) | undefined;
-  const refusedReasons: string[] = [];
   const scope = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    admitChallengePostOriginPath: 'https://shop.example/buy/tickets',
+    onRefused: refused,
     isAborted: () => aborted,
-    beforeNavigate: async (url) => {
-      if (url.hostname === 'straddle.example') {
-        await new Promise<void>((resolve) => {
-          releaseBeforeNav = resolve;
-        });
-      }
-      return 'ordinary';
-    },
-    onRefused: (reason) => {
-      refusedReasons.push(reason);
-    },
+    beforeNavigate: async (url) => (url.pathname === '/slow' ? lease : 'ordinary'),
   });
-
-  // Same-URL challenge verification POST on /buy/tickets succeeds once (and disarms), while
-  // unmarked checkout POSTs, child-frame POSTs, purchase-action queries, and cross-route POSTs stay refused.
-  expect(await pause('https://shop.example/buy/tickets', 'POST')).toBe('refused');
-  expect(await pause('https://shop.example/buy/tickets?action=place_order&__cf_chl_tk=abc', 'POST')).toBe('refused');
-  const subframeId = `takeover-${next++}`;
-  fixture.gateEvents.get('Fetch.requestPaused')?.({
-    requestId: subframeId,
-    frameId: 'child-iframe',
-    resourceType: 'Document',
-    request: { url: 'https://shop.example/buy/tickets?__cf_chl_tk=abc', method: 'POST', headers: {} },
-  });
-  await vi.waitFor(() => expect(fixture.answers.has(subframeId)).toBe(true));
-  expect(fixture.answers.get(subframeId)).toBe('refused');
-
-  expect(await pause('https://shop.example/buy/tickets?__cf_chl_tk=abc', 'POST')).toBe('continued');
-  // Single-use: a second POST even with a challenge query token is refused once disarmed.
-  expect(await pause('https://shop.example/buy/tickets?__cf_chl_tk=second', 'POST')).toBe('refused');
-  expect(await pause('https://shop.example/buy/confirm', 'POST')).toBe('refused');
-  expect(refusedReasons).toEqual(['purchase_control', 'purchase_control', 'purchase_control', 'purchase_control']);
-
-  // Explicit checkout/commit routes never downgrade even with a challenge query token.
-  const checkoutScope = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    admitChallengePostOriginPath: 'https://shop.example/checkout',
-  });
-  expect(await pause('https://shop.example/checkout?action=place_order&__cf_chl_tk=abc', 'POST')).toBe('refused');
-  checkoutScope.pop();
-
-  const payScope = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    admitChallengePostOriginPath: 'https://shop.example/pay',
-  });
-  expect(await pause('https://shop.example/pay', 'POST')).toBe('refused');
-  payScope.pop();
-
-  // Straddling Fetch.requestPaused navigation aborted atomically right before allow without mutating leasedSite.
-  const straddleId = `takeover-${next++}`;
-  fixture.gateEvents.get('Fetch.requestPaused')?.({
-    requestId: straddleId,
-    frameId: 'fixture-page',
-    resourceType: 'Document',
-    request: { url: 'https://straddle.example/next', method: 'GET', headers: {} },
-  });
-  await vi.waitFor(() => expect(releaseBeforeNav).toBeDefined());
+  guard.setTakeoverScriptBlocking(true);
+  const pause = (path: string, resourceType = 'Document') =>
+    fixture.gateEvents.get('Fetch.requestPaused')?.({
+      requestId: path,
+      frameId: 'fixture-page',
+      resourceType,
+      request: { url: new URL(path, 'https://shop.example/').href, method: 'POST', headers: {} },
+    });
+  pause('/slow');
+  pause('/issuer/verify');
+  pause('/verify?__cf_chl_tk=check');
+  pause('/book/confirmed');
+  pause('/orders/1/place?__cf_chl_tk=check');
+  pause('https://api.stripe.com/v1/payment_methods', 'XHR');
+  pause(braintreeLookup, 'XHR');
+  pause('https://m.stripe.com/6', 'Ping');
+  await vi.waitFor(() => expect(fixture.answers.size).toBe(7));
+  expect([...fixture.answers.entries()].sort()).toEqual([
+    ['/book/confirmed', 'refused'],
+    ['/issuer/verify', 'continued'],
+    ['/orders/1/place?__cf_chl_tk=check', 'refused'],
+    ['/verify?__cf_chl_tk=check', 'continued'],
+    [braintreeLookup, 'continued'],
+    ['https://api.stripe.com/v1/payment_methods', 'refused'],
+    ['https://m.stripe.com/6', 'continued'],
+  ]);
+  expect(refused.mock.calls.map(([reason]) => reason)).toEqual([
+    'purchase_control',
+    'purchase_control',
+    'purchase_control',
+  ]);
   aborted = true;
   scope.pop();
-  releaseBeforeNav!();
-  await vi.waitFor(() => expect(fixture.answers.has(straddleId)).toBe(true));
-  expect(fixture.answers.get(straddleId)).toBe('refused');
-
-  // leasedSite remained shop.example, NOT straddle.example.
-  expect(await pause('https://straddle.example/after', 'GET')).toBe('refused');
-  expect(await pause('https://shop.example/after', 'GET')).toBe('continued');
-
   guard.setTakeoverScriptBlocking(false);
-  expect(await pause('https://api.stripe.com/v1/tokens', 'POST', 'Fetch')).toBe('continued');
+  const next = guard.pushPolicyScope({});
+  releaseLease();
+  await vi.waitFor(() => expect(fixture.answers.get('/slow')).toBe('refused'));
+  expect(guard.reason()).toBeUndefined();
+  next.pop();
 });
 
-it('blocks plain top-level POSTs under blockUnadmittedTopLevelPost and consumes single-use challenge POST only after abort checks', async () => {
-  const fixture = guardedPageFixture('https://shop.example/challenge', {
-    frame: { id: 'fixture-page' },
-    childFrames: [{ frame: { id: 'child-iframe' } }],
-  });
+it('keeps a paused script under its original window across teardown, without charging the next generation with its refusal', async () => {
+  const fixture = guardedPageFixture('https://shop.example/', { frame: { id: 'fixture-page' } });
   const guard = await ensureBrowserNavigationGuard(fixture.page);
-  let next = 0;
-  const dispatchPause = (url: string, method = 'GET', frameId = 'fixture-page'): string => {
-    const requestId = `takeover-post-${next++}`;
-    fixture.gateEvents.get('Fetch.requestPaused')?.({
-      requestId,
-      frameId,
-      resourceType: 'Document',
-      request: { url, method, headers: {} },
-    });
-    return requestId;
-  };
-  const pause = async (url: string, method = 'GET', frameId = 'fixture-page'): Promise<string | undefined> => {
-    const requestId = dispatchPause(url, method, frameId);
-    await vi.waitFor(() => expect(fixture.answers.has(requestId)).toBe(true));
-    return fixture.answers.get(requestId);
-  };
-
-  let challengeOriginPath: string | undefined = 'https://shop.example/challenge';
-  let aborted = false;
-  let releasePending: (() => void) | undefined;
-  const scope1 = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    blockUnadmittedTopLevelPost: true,
-    get admitChallengePostOriginPath() {
-      return challengeOriginPath;
-    },
-    onChallengePostAdmitted: () => {
-      challengeOriginPath = undefined;
-    },
-    isAborted: () => aborted,
-    beforeNavigate: async () => {
-      await new Promise<void>((resolve) => {
-        releasePending = resolve;
-      });
-      return 'ordinary';
-    },
+  let resume!: () => void;
+  const delayed = new Promise<boolean>((resolve) => {
+    resume = () => resolve(false);
   });
-
-  // Plain top-level POST without commit vocabulary (e.g. POST /checkout) is refused before beforeNavigate.
-  expect(await pause('https://shop.example/checkout', 'POST')).toBe('refused');
-  // Subframe POST (e.g. OOPIF hCaptcha widget verification) is not blocked by top-level POST policy.
-  const iframePost = dispatchPause('https://hcaptcha.com/verify', 'POST', 'child-iframe');
-  await vi.waitFor(() => expect(releasePending).toBeDefined());
-  releasePending!();
-  releasePending = undefined;
-  await vi.waitFor(() => expect(fixture.answers.has(iframePost)).toBe(true));
-  expect(fixture.answers.get(iframePost)).toBe('continued');
-
-  // If a viewer is aborted during beforeNavigate for a challenge POST, the single-use allowance is preserved.
-  const abortedPost = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=first', 'POST');
-  await vi.waitFor(() => expect(releasePending).toBeDefined());
-  aborted = true;
-  scope1.pop();
-  releasePending!();
-  releasePending = undefined;
-  await vi.waitFor(() => expect(fixture.answers.has(abortedPost)).toBe(true));
-  expect(fixture.answers.get(abortedPost)).toBe('refused');
-  expect(challengeOriginPath).toBe('https://shop.example/challenge');
-
-  // Under a replacement viewer, two concurrent challenge POSTs admit at most one and disarm atomically.
-  const resolvers: Array<() => void> = [];
-  const scope2 = guard.pushPolicyScope({
-    leasedSite: 'shop.example',
-    blockUnadmittedTopLevelPost: true,
-    get admitChallengePostOriginPath() {
-      return challengeOriginPath;
-    },
-    onChallengePostAdmitted: () => {
-      challengeOriginPath = undefined;
-    },
-    beforeNavigate: async () => {
-      await new Promise<void>((resolve) => {
-        resolvers.push(resolve);
-      });
-      return 'ordinary';
-    },
+  let received!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    received = resolve;
   });
-  const firstRace = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=race1', 'POST');
-  const secondRace = dispatchPause('https://shop.example/challenge?__cf_chl_rt_tk=race2', 'POST');
-  await vi.waitFor(() => expect(resolvers).toHaveLength(2));
-  resolvers[0]();
-  resolvers[1]();
-  await vi.waitFor(() => expect(fixture.answers.has(firstRace) && fixture.answers.has(secondRace)).toBe(true));
-  expect([fixture.answers.get(firstRace), fixture.answers.get(secondRace)].sort()).toEqual(['continued', 'refused']);
-  expect(challengeOriginPath).toBeUndefined();
-  scope2.pop();
+  vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockImplementationOnce(() => {
+    received();
+    return delayed;
+  });
+  await guard.runWithPolicy({}, () =>
+    guard.duringAction(10, async () => {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'late',
+        frameId: 'fixture-page',
+        resourceType: 'Fetch',
+        request: { url: 'https://api.stripe.com/v1/tokens', method: 'POST', headers: {} },
+      });
+      await pending;
+      expect(fixture.answers.has('late')).toBe(false);
+    }),
+  );
+  await guard.runWithPolicy({}, async () => {
+    expect(fixture.answers.has('late')).toBe(false);
+    resume();
+    await vi.waitFor(() => expect(fixture.answers.get('late')).toBe('refused'));
+    expect(guard.reason()).toBeUndefined();
+  });
 });

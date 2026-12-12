@@ -179,12 +179,10 @@ function fixture(current = '') {
   const target: PinnedBrowserRef = { ref: 'e1', generation: 1, element: field, frame };
   const control = { ownerFrame: async () => frame, dispose: vi.fn(async () => undefined) } as unknown as ElementHandle;
   const listeners = new Map<string, Array<(...values: unknown[]) => void>>();
-  const cdpEvents = new Map<string, (event: unknown) => void>();
   const gateEvents = new Map<string, (event: unknown) => void>();
   const pending = new Map<string, (allowed: boolean) => void>();
   const network: Array<{ url: string; allowed: boolean; headers?: unknown }> = [];
   const redirects: string[] = [];
-  let pageFetch = false;
   const answer = (method: string, params?: Record<string, unknown>): void => {
     if (method !== 'Fetch.continueRequest' && method !== 'Fetch.failRequest') return;
     const requestId = String(params?.requestId);
@@ -192,18 +190,16 @@ function fixture(current = '') {
     network[Number(requestId)].headers = params?.headers;
     pending.get(requestId)?.(method === 'Fetch.continueRequest');
   };
-  // The page's own sessions: the guard pauses its other requests only while a sign-in scope strips Referer.
   const cdp = {
     once: () => undefined,
-    on: vi.fn((name: string, handler: (event: unknown) => void) => cdpEvents.set(name, handler)),
+    on: vi.fn(),
     detach: async () => undefined,
     send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
-      if (method === 'Fetch.enable' || method === 'Fetch.disable') pageFetch = method === 'Fetch.enable';
       answer(method, params);
       return { frameTree: { frame: { id: 'page-target', loaderId: loader } }, targetInfo: { targetId: 'page-target' } };
     }),
   };
-  // The browser-level document gate pauses every document.
+  // The browser-level gate pauses documents and subresources.
   const gate = {
     on: (name: string, handler: (event: unknown) => void) => gateEvents.set(name, handler),
     send: vi.fn(async (method: string, params?: Record<string, unknown>) => answer(method, params)),
@@ -211,16 +207,8 @@ function fixture(current = '') {
   const request = async (next: string, resourceType: string): Promise<void> => {
     const requestId = String(network.length);
     network.push({ url: next, allowed: false });
-    const handler =
-      resourceType === 'Document'
-        ? gateEvents.get('Fetch.requestPaused')
-        : pageFetch
-          ? cdpEvents.get('Fetch.requestPaused')
-          : undefined;
-    if (!handler) {
-      network[Number(requestId)].allowed = true;
-      return;
-    }
+    const handler = gateEvents.get('Fetch.requestPaused');
+    if (!handler) throw new Error('No browser gate');
     const completed = new Promise<boolean>((resolve) => pending.set(requestId, resolve));
     handler({
       requestId,

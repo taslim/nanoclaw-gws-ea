@@ -191,6 +191,8 @@ export const BROWSER_STOP_CAUSES = [
   'free_text_region',
   'speaking_control',
   // script-request guard refusals during an ordinary action
+  'pay_request',
+  'card_save_request',
   'script_request_blocked',
 ] as const;
 

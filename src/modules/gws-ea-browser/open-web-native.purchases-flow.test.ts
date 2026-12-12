@@ -36,6 +36,8 @@ import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { readBrowserJob } from './cancel.js';
 import { ensureBrowserNavigationGuard } from './commit-classifier.js';
+import * as authority from './authority.js';
+import * as clicks from './native-click.js';
 import { executeBrowserBatch } from './executor.js';
 import { currentFreeDialog, freePressInProgress } from './free-press.js';
 import {
@@ -161,7 +163,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       ).toMatchObject({
         status: 'stopped',
         reason: 'purchase_control',
-        cause: 'script_request_blocked',
+        cause: 'pay_request',
         continuation: { status: 'refused' },
       });
       expect(posts()).toEqual([]);
@@ -712,6 +714,135 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       ]);
     });
 
+    it('refuses a script order when a free control has no verified destination', async () => {
+      const review = 'https://tickets.example/passes';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          '<p>Festival pass × 1</p><button id="order">Place order</button>',
+          `document.getElementById('order').onclick = () => {
+            document.body.dataset.clicked = 'yes';
+            fetch('/orders/other/place', {method: 'POST'}).catch(() => {});
+          };`,
+        ),
+      );
+      await open(review);
+      const result = await run('unbound-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(await page.locator('body').getAttribute('data-clicked')).toBeNull();
+      expect(result).toMatchObject({ reason: 'purchase_control' });
+      expect(result.cause).toBeUndefined();
+      expect(posts()).toEqual([]);
+    });
+
+    it.each([
+      { form: '', button: '', mode: 'script', allowed: false },
+      { form: 'action=""', button: '', mode: 'script', allowed: false },
+      { form: 'action="#checkout"', button: '', mode: 'script', allowed: false },
+      { form: 'action="/orders/place"', button: 'formaction=""', mode: 'script', allowed: false },
+      { form: '', button: 'formaction="/orders/place"', mode: 'script', allowed: true },
+      { form: '', button: '', mode: 'native', allowed: true },
+    ])(
+      'checks the declared destination for a $mode order with form [$form] and button [$button]',
+      async ({ form, button, mode, allowed }) => {
+        const place = 'https://tickets.example/orders/place';
+        const html = htmlPage(
+          'Tickets',
+          `<form method="post" ${form}><p>Festival pass × 1</p>
+          <input type="hidden" name="cart" value="free"><button ${button}>Place order</button></form>`,
+          mode === 'script'
+            ? `document.querySelector('form').onsubmit = (event) => {
+          event.preventDefault();
+          fetch(location.href, {method: 'POST', body: new URLSearchParams({cart: 'free'})}).catch(() => {});
+        };`
+            : '',
+        );
+        fixture.serve(place, ({ method }) => (method === 'POST' ? { status: 204 } : { body: html }));
+        await open(place);
+        const result = await run('submit-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        expect(posts()).toEqual(allowed ? [place] : []);
+        expect(result).toMatchObject(
+          allowed ? { reason: 'pressed' } : { reason: 'purchase_control', cause: 'pay_request' },
+        );
+      },
+    );
+
+    it('admits a matching native free order document with its submit button and cart', async () => {
+      const review = 'https://tickets.example/review';
+      const place = 'https://tickets.example/orders/place';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          `<iframe name="receipt"></iframe><form method="post" action="/orders/place" target="receipt">
+          <p>Festival pass × 1</p><input type="hidden" name="cart" value="free">
+          <button name="confirm" value="yes">Place order</button></form>`,
+        ),
+      );
+      fixture.serve(place, () => ({ status: 204 }));
+      await open(review);
+      const result = await run('native-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(result).toMatchObject({ reason: 'pressed' });
+      await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+      expect(fixture.requests.filter(({ method }) => method === 'POST').map(({ url, body }) => [url, body])).toEqual([
+        [place, 'cart=free&confirm=yes'],
+      ]);
+    });
+
+    it('rejects a free image submitter before its click can spend a booking', async () => {
+      const review = 'https://tickets.example/review';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          `<form method="post" action="/orders/place"><p>Festival pass × 1</p>
+          <input type="hidden" name="cart" value="free">
+          <input type="image" name="confirm" alt="Place order" aria-label="Place order" width="140" height="50"></form>`,
+          `document.querySelector('input[type=image]').onclick = () => { document.body.dataset.clicked = 'yes' };`,
+        ),
+      );
+      await open(review);
+      const result = await run('image-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(await page.locator('body').getAttribute('data-clicked')).toBeNull();
+      expect(result).toMatchObject({ reason: 'purchase_control' });
+      expect(posts()).toEqual([]);
+    });
+
+    it('binds a free order to its form destination and cart, for scripts and documents', async () => {
+      const review = 'https://tickets.example/review';
+      const place = 'https://tickets.example/orders/place';
+      fixture.serve(
+        review,
+        htmlPage(
+          'Tickets',
+          `<form method="post" action="/orders/place"><p>Festival pass × 1</p>
+           <input type="hidden" name="cart" value="free"><button>Place order</button></form>`,
+          `document.querySelector('form').addEventListener('submit', async (event) => {
+            event.preventDefault();
+            const send = (url, cart) => fetch(url, {method: 'POST', body: new URLSearchParams({cart})}).catch(() => {});
+            await send('/orders/other/place', 'free');
+            await send('/orders/place', 'other');
+            await send('/orders/place', 'free');
+            const other = document.createElement('iframe');
+            other.name = 'other';
+            document.body.append(other);
+            event.target.target = 'other';
+            event.target.cart.value = 'other';
+            event.target.submit();
+          });`,
+        ),
+      );
+      fixture.serve(place, () => ({ status: 204 }));
+      await open(review);
+      const result = await run('free-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+      expect(result).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+      await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+      expect(fixture.requests.filter(({ method }) => method === 'POST').map(({ url, body }) => [url, body])).toEqual([
+        [place, 'cart=free'],
+      ]);
+    });
+
     describe('a guest booking that verifies the guest after Complete reservation', () => {
       const MOBILE = '+1 415 555 0134';
       const presses = async (): Promise<string | null> => page.locator('body').getAttribute('data-presses');
@@ -787,7 +918,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect((await readBrowserJob(session.thread_id!))?.unconfirmed).toBeUndefined();
       });
 
-      it('records no press and leaves a region watch unspent when a cover kept the free press from reaching the page', async () => {
+      async function armRegionWatch() {
         await open(GUEST_BOOKING.details);
         const at = new Date().toISOString();
         const bounds = {
@@ -814,11 +945,116 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           "INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available')",
           session.thread_id,
         );
-        const watch = () =>
+        return () =>
           Promise.all([
             getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'hale-tables'),
             getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id = ?', session.thread_id),
           ]);
+      }
+
+      it('rejects an unbindable free form before either entry point can click or claim the watch', async () => {
+        const watch = await armRegionWatch();
+        await page.evaluate(`const form = document.getElementById('details');
+          form.method = 'post';
+          form.enctype = 'multipart/form-data';`);
+        expect(await purchase('Complete reservation')).toMatchObject({ status: 'facts_incomplete', repeat_safe: true });
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'purchase_control' });
+        expect(await presses()).toBe('0');
+        expect(await watch()).toEqual([{ status: 'armed' }, { state: 'available' }]);
+        expect(posts()).toEqual([]);
+
+        await page.evaluate(`document.getElementById('details').enctype = 'application/x-www-form-urlencoded'`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(await presses()).toBe('1');
+        expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
+      });
+
+      it('rechecks the submission after a consent change before claiming a watch', async () => {
+        fixture.serve(
+          GUEST_BOOKING.details,
+          guestBookingPage({
+            inForm: `<label><input type="checkbox" name="marketing" checked
+              onchange="this.form.method='post'; this.form.enctype='multipart/form-data'"> Send me marketing emails and deals</label>`,
+          }),
+        );
+        const watch = await armRegionWatch();
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'purchase_control' });
+        expect(await page.locator('#details').getAttribute('enctype')).toBe('multipart/form-data');
+        expect(await presses()).toBe('0');
+        expect(await watch()).toEqual([{ status: 'armed' }, { state: 'available' }]);
+      });
+
+      it('does not fall back to a formless guest step when consent removes the original form', async () => {
+        fixture.serve(
+          GUEST_BOOKING.details,
+          guestBookingPage({
+            inForm: `<label><input type="checkbox" name="marketing" checked
+              onchange="this.form.replaceWith(...this.form.childNodes)"> Send me marketing emails and deals</label>`,
+          }),
+        );
+        await open(GUEST_BOOKING.details);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'purchase_control' });
+        expect(await page.locator('#details').count()).toBe(0);
+        expect(await presses()).toBe('0');
+      });
+
+      const removeForm = () =>
+        page.evaluate(`const form = document.getElementById('details');
+        form.replaceWith(...form.childNodes);`);
+
+      it('keeps a matching watch available when a formless booking has no binding', async () => {
+        const watch = await armRegionWatch();
+        await removeForm();
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'purchase_control' });
+        expect(await presses()).toBe('0');
+        expect(await watch()).toEqual([{ status: 'armed' }, { state: 'available' }]);
+      });
+
+      it('gives a formless guest step no permission to place a script order', async () => {
+        await open(GUEST_BOOKING.details);
+        await removeForm();
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          fetch('/orders/other/place', {method: 'POST'}).catch(() => {});
+        });`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(await presses()).toBe('1');
+        expect(posts()).toEqual([]);
+      });
+
+      it('allows an ordinary formless guest step and verification in the dialog it opens', async () => {
+        const guest = 'https://tablehop.example/api/guest';
+        fixture.serve(guest, () => ({ status: 204 }));
+        await open(GUEST_BOOKING.details);
+        await removeForm();
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          fetch('/api/guest', { method: 'POST' });
+        });`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        expect(inProgress()).toBe(true);
+        expect(await verify()).toMatchObject({ reason: 'navigated' });
+        expect(posts()).toEqual([guest, GUEST_BOOKING.verify, GUEST_BOOKING.book]);
+      });
+
+      it('retains the claim and prevents a repeat after an uncertain label dispatch', async () => {
+        const watch = await armRegionWatch();
+        const nativeClick = clicks.nativeClick;
+        vi.spyOn(clicks, 'nativeClick').mockImplementationOnce(async (target, options) => {
+          await nativeClick(target, options);
+          throw new clicks.NativeClickActionabilityError('actionability_timeout', undefined, 'dispatched');
+        });
+        expect(await click('Complete reservation')).toMatchObject({
+          reason: 'not_actionable',
+          cause: 'actionability_timeout',
+          repeat_safe: false,
+        });
+        expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'already_pressed' });
+        expect(await presses()).toBe('1');
+      });
+
+      it('records no press and leaves a region watch unspent when a cover kept the free press from reaching the page', async () => {
+        const watch = await armRegionWatch();
         await page.evaluate(
           `document.body.insertAdjacentHTML('beforeend', '<div id="cookie-cover" style="position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4)"></div>')`,
         );
@@ -861,6 +1097,112 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
       });
 
+      it('binds an empty code field that appears after the quiet period but within the original settle', async () => {
+        await open(GUEST_BOOKING.details);
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          const dialog = document.querySelector('[role="dialog"]');
+          dialog.remove();
+          setTimeout(() => document.getElementById('dialog').append(dialog), 500);
+        })`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(inProgress()).toBe(true);
+        expect(await verify()).toMatchObject({ reason: 'navigated' });
+        expect(posts()).toEqual([GUEST_BOOKING.verify, GUEST_BOOKING.book]);
+      });
+
+      it('ignores code fields disabled by an enclosing fieldset', async () => {
+        await open(GUEST_BOOKING.details);
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          const field = document.getElementById('code');
+          const group = document.createElement('fieldset');
+          group.disabled = true;
+          field.replaceWith(group);
+          group.append(field);
+        })`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(await page.locator('#code').isDisabled()).toBe(true);
+        expect(inProgress()).toBe(false);
+      });
+
+      it('does not keep a receipt-only dialog open as a pending verification', async () => {
+        await open(GUEST_BOOKING.details);
+        await page.evaluate(`document.getElementById('complete').addEventListener('click', () => {
+          document.querySelector('[role="dialog"]').textContent = 'Your table is booked';
+        })`);
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(inProgress()).toBe(false);
+      });
+
+      it('rejects an existing dialog that opened while the watch claim was pending', async () => {
+        await open(GUEST_BOOKING.details);
+        const scopeFor = authority.freePressScope;
+        vi.spyOn(authority, 'freePressScope').mockImplementation((context) => {
+          const scope = scopeFor(context);
+          return {
+            ...scope,
+            async pressStarting(checkout, at) {
+              const claim = await scope.pressStarting(checkout, at);
+              await page.evaluate(`{
+                const button = document.getElementById('complete');
+                button.click();
+                button.addEventListener('click', (event) => event.stopImmediatePropagation(), true);
+              }`);
+              return claim;
+            },
+          };
+        });
+        expect(await click('Complete reservation')).toMatchObject({ reason: 'pressed' });
+        expect(inProgress()).toBe(false);
+      });
+
+      it('does not lend a free booking to another control or a replacement verification dialog', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          const other = document.createElement('button');
+          other.textContent = 'Refresh details';
+          other.onclick = () => { void fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined); };
+          document.body.append(other);
+        }`);
+        expect(await click('Refresh details')).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+        await page.evaluate(`{
+          const original = document.querySelector('[role="dialog"]');
+          const replacement = original.cloneNode(true);
+          original.replaceWith(replacement);
+          replacement.querySelector('button#check').addEventListener('click', () => {
+            void fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined);
+          });
+        }`);
+        expect(await verify()).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+      });
+
+      it('does not let another button in the original dialog book, even beside a filled code', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          document.getElementById('code').value = '482913';
+          document.getElementById('send').onclick = () =>
+            fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined);
+        }`);
+        expect(await click('Send code')).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([GUEST_BOOKING.sendCode]);
+      });
+
+      it('limits verification to the booking, even when Verify also tries to place an order or change carts', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          const verify = document.getElementById('check');
+          verify.addEventListener('click', (event) => {
+            event.stopImmediatePropagation();
+            fetch('/orders/1/place', { method: 'POST' }).catch(() => undefined);
+            fetch('/api/confirmbooking', { method: 'POST', body: 'cart=other' }).catch(() => undefined);
+            fetch('/bookings/42/confirm', { method: 'POST' }).catch(() => undefined);
+          }, true);
+        }`);
+        expect(await verify()).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+      });
+
       it('ends a free-press dialog at a new main document or after its 15-minute window, refusing the booking route', async () => {
         const hold = 'https://tablehop.example/booking/hold';
         fixture.serve(
@@ -878,7 +1220,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await click('Hold my table')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([]);
 
@@ -894,7 +1236,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           expect(await verify()).toMatchObject({
             status: 'stopped',
             reason: 'purchase_control',
-            cause: 'script_request_blocked',
+            cause: 'pay_request',
           });
         } finally {
           vi.useRealTimers();
@@ -909,7 +1251,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await click('Send code')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([GUEST_BOOKING.sendCode]);
         expect(processorRequests()).toEqual([]);
@@ -958,7 +1300,7 @@ document.getElementById('hold-table').addEventListener('click', () => fetch('/ap
         expect(await click('Hold my table')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([]);
       });

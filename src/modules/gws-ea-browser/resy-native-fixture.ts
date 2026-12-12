@@ -8,6 +8,7 @@ import { createServer as httpsServer } from 'node:https';
 import { connect, type Socket } from 'node:net';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
+import { documentGate } from './document-gate.js';
 export interface ResyFixtureState {
   inventory: Record<string, unknown>;
   details: Record<string, unknown>;
@@ -171,6 +172,8 @@ export async function resyFixture(
     proxy: { server: `http://127.0.0.1:${proxyAddress.port}` },
     args: ['--ignore-certificate-errors'],
   });
+  // Match connection.ts. Chrome must intercept the very first checkout's script requests.
+  await documentGate(browser);
   const openPage = async (): Promise<Page> => {
     const nextPage = await browser.newPage();
     // Classification reads each control in an isolated world, through the handoff a job context registers.
