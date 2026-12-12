@@ -149,11 +149,14 @@ describe('durable WhatsApp inbound and trusted context', () => {
     expect(h.content()[0].text).toBe('A reply');
     expect(h.messages()[0].isMention).toBe(true);
   });
-  it('keeps the reply and reaction but drops private details from a replaced payment request', async () => {
+  it.each([
+    'Finish this step in Link\nOpen app.example\nhttps://app.example/action/private',
+    'Open Link\nhttps://app.example/action/private\nReact 👎 to cancel this payment.',
+  ])('keeps the reply and reaction but drops private details from a replaced payment request (%#)', async (text) => {
     const adapter = await h.start();
     const id = await adapter.deliver('team@g.us', null, {
       kind: 'chat',
-      content: { text: 'Finish this step in Link\nOpen app.example\nhttps://app.example/action/private' },
+      content: { text },
       deliveryId: 'verify',
     });
     await h.socket().emit('messages.upsert', {

@@ -31,6 +31,7 @@ function rawOptions(value: unknown): RawOption[] {
       label: item.label,
       ...(typeof item.value === 'string' ? { value: item.value } : {}),
       ...(typeof item.selectedLabel === 'string' ? { selectedLabel: item.selectedLabel } : {}),
+      ...(item.reaction === 'thumbs_down' ? { reaction: item.reaction } : {}),
     };
   });
 }
@@ -50,7 +51,7 @@ function words(content: Record<string, unknown>): string {
     if (content.requirePresentation === true)
       throw new Error('WhatsApp cannot present a request requiring a custom card');
     const options = normalizeOptions(rawOptions(content.options));
-    const how = answerInstructions(options);
+    const how = answerInstructions(options, content.fromAgent === true ? 'question' : 'approval');
     return [`**${content.title}**`, typeof content.question === 'string' ? content.question : '', how]
       .filter(Boolean)
       .join('\n\n');

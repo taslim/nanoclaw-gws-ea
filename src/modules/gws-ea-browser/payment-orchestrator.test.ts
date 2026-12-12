@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { root } = await vi.hoisted(async () => {
   const { tmpdir: td } = await import('node:os');
@@ -22,6 +22,8 @@ vi.mock('../../container-runner.js', () => ({
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 
+import { reactionAnswer } from '../../channels/answers.js';
+import { resolveQuestionRender } from '../../channels/question-render-registry.js';
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
@@ -378,7 +380,7 @@ describe('payment-orchestrator', () => {
     expect(cardPayload.question).not.toMatch(/Tap Cancel|as I read|Site:|Amount:/u);
     expect(cardPayload.question).toContain('https://app.link.com/approve/sr_123');
     expect(cardPayload.options).toHaveLength(1);
-    expect(cardPayload.options[0].value).toBe('reject');
+    expect(cardPayload.options[0]).toMatchObject({ value: 'reject', reaction: 'thumbs_down' });
 
     // Checkout hold and job view reflect awaiting_principal with non-secret open_payment details.
     expect(await new BrowserStore(getDb()).hasCheckoutPageHold(job.id)).toBe(true);
@@ -499,6 +501,7 @@ describe('payment-orchestrator', () => {
     expect(verification.title).toBe('shop.example · $24.99 USD');
     expect(verification.question).toContain('Confirm your bank card in Link');
     expect(verification.question).toContain('automatically');
+    expect(verification).toMatchObject({ options: [{ value: 'reject', reaction: 'thumbs_down' }] });
     expect(verification.question).not.toMatch(/Ceramic Coffee Mug|approve\/sr_|One-time purchase|Cancel payment/u);
     const previous = sentCards.find((c) => c.content.includes('"operation":"edit"'));
     expect(previous?.content).toContain('shop.example');
@@ -675,7 +678,7 @@ describe('payment-orchestrator', () => {
     expect(pollAuthorization).not.toHaveBeenCalled();
   });
 
-  it('principal Cancel button race beats late poller approval and revokes in provider', async () => {
+  it('a principal’s 👎 beats a late approval and revokes the request in Link', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
@@ -704,15 +707,22 @@ describe('payment-orchestrator', () => {
     const inFlightPoll = pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     await pollStartedPromise;
 
-    // Principal taps Cancel payment while poll is in flight -> revokes in provider and moves to aborted.
-    await handleApprovalsResponse({
+    // A thumb on the persisted card must revoke the request even while Link's poll is in flight.
+    const render = await resolveQuestionRender(approvalRow!.approval_id);
+    assert.isDefined(render);
+    expect(reactionAnswer('👍', render.options)).toBeUndefined();
+    const value = reactionAnswer('👎', render.options);
+    assert(value === 'reject');
+    const response = {
       questionId: approvalRow!.approval_id,
-      value: 'reject',
-      userId: 'users/principal',
+      value,
       channelType: 'gchat',
       platformId: 'spaces/dm-principal',
       threadId: null,
-    });
+    };
+    expect(await handleApprovalsResponse({ ...response, userId: 'users/other' })).toBe('refused');
+    expect(cancelAuthorization).not.toHaveBeenCalled();
+    expect(await handleApprovalsResponse({ ...response, userId: 'users/principal' })).toBe('accepted');
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
 
     // Release the late approved poll response -> promotion CAS must refuse and enqueue no commit.

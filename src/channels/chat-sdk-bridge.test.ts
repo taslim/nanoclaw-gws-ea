@@ -1938,19 +1938,21 @@ describe('createChatSdkBridge — reactions an adapter reads itself', () => {
     }
   });
 
-  it('removes a private verification prompt before clipping a reaction excerpt', async () => {
-    const source = await startReactionSource();
-    try {
-      const text =
-        'Open Link (app.example)\nhttps://app.example/private\n' + 'Order '.repeat(50) + 'From your browser task';
-      await source.react(
-        thumbsUp('fixture:spaces/AAAAjuno:dm', { userId: 'users/9', fullName: 'Morgan', isMe: true }, text),
-      );
-      expect(source.routed[0]?.message.content).toMatchObject({ reaction: { target: { excerpt: '' } } });
-    } finally {
-      await source.bridge.teardown();
-    }
-  });
+  it.each(['From your browser task', 'React 👎 to cancel this payment.'])(
+    'removes a private payment prompt ending in %s before clipping a reaction excerpt',
+    async (footer) => {
+      const source = await startReactionSource();
+      try {
+        const text = 'Open Link (app.example)\nhttps://app.example/private\n' + 'Order '.repeat(50) + footer;
+        await source.react(
+          thumbsUp('fixture:spaces/AAAAjuno:dm', { userId: 'users/9', fullName: 'Morgan', isMe: true }, text),
+        );
+        expect(source.routed[0]?.message.content).toMatchObject({ reaction: { target: { excerpt: '' } } });
+      } finally {
+        await source.bridge.teardown();
+      }
+    },
+  );
 
   it('carries an excerpt of a long message, cut to 200 characters', async () => {
     const source = await startReactionSource();
@@ -3275,10 +3277,11 @@ describe('createChatSdkBridge — requests as text', () => {
 
   it.each([
     [
-      'a single cancellation action',
-      [{ label: 'Cancel payment', value: 'reject' }],
-      'Quote this message with “Cancel payment”.',
+      'a pending external payment',
+      [{ label: 'Cancel payment', value: 'reject', reaction: 'thumbs_down' }],
+      'React 👎 to cancel this payment.',
     ],
+    ['a security check', [{ label: 'Cancel check', value: 'reject' }], 'Quote this message with “Cancel check”.'],
     [
       'an approval whose rejection takes a reason',
       APPROVAL_OPTIONS,

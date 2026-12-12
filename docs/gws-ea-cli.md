@@ -660,8 +660,10 @@ container stops, the host releases its pages after outstanding browser operation
 settle. A checkout awaiting approval or an authorized commit keeps its page until
 that work settles. If Link requests verification or approves a payment before
 issuing its card, the host keeps the same payment request open for up to five
-minutes. The principal receives any verification link and can cancel from the
-payment message. A shorter Link deadline takes precedence. New verification
+minutes. The principal receives any verification link and can cancel by reacting
+👎 to the latest payment message in Google Chat or WhatsApp, or by choosing
+**Cancel payment** on channels with buttons. Only Link can approve the payment.
+A shorter Link deadline takes precedence. New verification
 steps and retries never restart the timer. Once Link is ready, the host rechecks
 the merchant, checkout control and payment form before proceeding automatically.
 If Link requires a new spend request, the principal must approve it separately.

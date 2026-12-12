@@ -6,6 +6,7 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
+import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
@@ -405,7 +406,13 @@ async function postExternalStatusCard(
     expiresAt: intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
     originLine: ERRAND_ORIGIN_LINE,
     options: [
-      { label: 'Cancel payment', selectedLabel: 'Cancellation requested', value: REJECT_OPTION, style: 'danger' },
+      {
+        label: 'Cancel payment',
+        selectedLabel: 'Cancellation requested',
+        value: REJECT_OPTION,
+        style: 'danger',
+        reaction: 'thumbs_down',
+      },
     ],
     ...(options.picture === undefined ? {} : { pictures: [options.picture] }),
   });
@@ -456,6 +463,29 @@ async function notifyBrowserPaymentResult(
   void requestWake(session, 'browser-purchase-outcome').catch(() => undefined);
 }
 
+function paymentStatusIntentId(payload: string): string | undefined {
+  try {
+    const data: unknown = JSON.parse(payload);
+    return isRecord(data) && typeof data.intentId === 'string' ? data.intentId : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+/** A rejection is durable before its finalizer marks the intent cancelled. A verification
+ * card can replace the original in that interval, so check every rejected card for this intent. */
+async function hasPaymentRejection(db: DbDriver, intent: PaymentIntentRow): Promise<boolean> {
+  if (intent.approval_mode !== 'external') return false;
+  const rejected = await db.all<{ approval_id: string; payload: string }>(
+    "SELECT approval_id,payload FROM pending_approvals WHERE action = ? AND status = 'rejected'",
+    BROWSER_PAYMENT_STATUS_ACTION,
+  );
+  return rejected.some(
+    (row) => row.approval_id === intent.status_card_approval_id || paymentStatusIntentId(row.payload) === intent.id,
+  );
+}
+
 async function promoteExternalIntentToCommit(
   db: DbDriver,
   queue: BrowserQueue | undefined,
@@ -476,7 +506,8 @@ async function promoteExternalIntentToCommit(
       fresh.updated_at !== intent.updated_at ||
       (fresh.expires_at !== null && fresh.expires_at <= new Date().toISOString()) ||
       (fresh.state !== 'awaiting_approval' && fresh.state !== 'requires_action' && fresh.state !== 'approved_ready') ||
-      fresh.cancel_requested === 1
+      fresh.cancel_requested === 1 ||
+      (await hasPaymentRejection(db, fresh))
     ) {
       return undefined;
     }
@@ -1210,7 +1241,8 @@ export async function executeProviderPaymentCommit(
 
     const assertIssuingActive = async (): Promise<void> => {
       const current = await intentStore.get(issuing.id);
-      if (current?.state !== 'issuing' || current.cancel_requested === 1) throw new PurchaseAuthorityError('cancelled');
+      if (current?.state !== 'issuing' || current.cancel_requested === 1 || (await hasPaymentRejection(db, current)))
+        throw new PurchaseAuthorityError('cancelled');
       const now = new Date().toISOString();
       if (authority.expires_at <= now || (current.expires_at && current.expires_at <= now))
         throw new PurchaseAuthorityError('expired');
@@ -1339,7 +1371,10 @@ export async function executeProviderPaymentCommit(
 
     let claimed: RegionWatchClaim | undefined;
     await authorityStore.begin(context, authority.id, approvedFacts, async (txDb) => {
-      if (!(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id)))
+      if (
+        (await hasPaymentRejection(txDb, issuing)) ||
+        !(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id))
+      )
         throw new PurchaseAuthorityError('cancelled');
       // A paid purchase in a region watch's job on its site claims the watch's one booking, spent once its press may
       // have landed. A declared charge names no slot to hold against the watch's bounds, so none narrows the claim.
@@ -2078,14 +2113,7 @@ async function settlePaymentStatusCardOutcome(event: ApprovalResolvedEvent): Pro
   ) {
     return;
   }
-  let intentId: string | undefined;
-  try {
-    const payload = JSON.parse(event.approval.payload) as { intentId?: string };
-    intentId = typeof payload.intentId === 'string' ? payload.intentId : undefined;
-  } catch (error) {
-    if (error instanceof SyntaxError) return;
-    throw error;
-  }
+  const intentId = paymentStatusIntentId(event.approval.payload);
   if (!intentId) return;
   const db = getDb();
   const intentStore = new PaymentIntentStore(db);

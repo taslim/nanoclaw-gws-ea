@@ -1588,6 +1588,41 @@ describe('a picture on an approval request', () => {
     ]);
   });
 
+  it('takes 👎 on a payment message, leaving approval to Link', async () => {
+    const id = await requestApproval({
+      session,
+      agentName: 'browser',
+      action: 'browser_payment_status',
+      payload: { intentId: 'intent-1', jobId: 'job-1' },
+      title: 'shop.example · $24.99 USD',
+      question: 'Open Link\nhttps://app.example/private',
+      approverUserId: PRINCIPAL,
+      pictures: [PICTURE],
+      options: [{ label: 'Cancel payment', value: 'reject', reaction: 'thumbs_down' }],
+    });
+    const [card] = api.posted();
+    expect(card!.text).toContain('React 👎 to cancel this payment.');
+    expect(card!.text).not.toMatch(/Quote|👍/u);
+    for (const [key, emoji] of [
+      ['up', '👍'],
+      ['down', '👎🏽'],
+    ]) {
+      const name = `${card!.name}/reactions/${key}`;
+      reacted(name, 'users/2001', emoji);
+      await deliver!(reactionEvent(name));
+    }
+    expect(answered).toEqual([
+      [
+        id,
+        'reject',
+        'users/2001',
+        { instance: 'gchat', messageId: card!.name, platformId: `gchat:${DM}` },
+        { redeliverOnError: true },
+      ],
+    ]);
+    expect(JSON.stringify(routed)).not.toContain('app.example/private');
+  });
+
   it("shows the card's outcome on its own message, which keeps its picture", async () => {
     const id = await askToBuy();
     const [card] = api.posted();

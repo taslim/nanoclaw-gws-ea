@@ -54,6 +54,7 @@ const ONE_AGENT_CHANNEL = normalizeOptions([
 const SINGLE_CANCEL = normalizeOptions([
   { label: 'Cancel handoff', selectedLabel: '❌ Handoff canceled', value: 'reject', style: 'danger' },
 ]);
+const PAYMENT_CANCEL = normalizeOptions([{ label: 'Cancel payment', value: 'reject', reaction: 'thumbs_down' }]);
 
 function question(options = YES_NO, extra: Partial<QuestionRender> = {}): QuestionRender {
   return { title: 'Book the room', kind: 'question', options, ...extra };
@@ -226,13 +227,23 @@ describe('readAnswer — the words an answer may be', () => {
 });
 
 describe('reactionAnswer — 👍 and 👎', () => {
+  it('only takes a negative thumb for an opted-in cancellation', () => {
+    expect(reactionAnswer('thumbs_down', PAYMENT_CANCEL)).toBe('reject');
+    expect(reactionAnswer('👎🏾', PAYMENT_CANCEL)).toBe('reject');
+    expect(reactionAnswer('👍', PAYMENT_CANCEL)).toBeUndefined();
+    expect(reactionAnswer('👎', [...PAYMENT_CANCEL, ...TIMES])).toBeUndefined();
+    expect(reactionAnswer('👎', normalizeOptions([{ label: 'Cancel payment', value: 'reject' }]))).toBeUndefined();
+    expect(readAnswer('Cancel payment', PAYMENT_CANCEL, 'leading')).toEqual({ value: 'reject' });
+    expect(readAnswer('Cancel payment later', PAYMENT_CANCEL, 'leading')).toBeUndefined();
+  });
+
   it('approves with 👍 and rejects with 👎, with or without a skin tone', () => {
     expect(reactionAnswer('thumbs_up', APPROVAL)).toBe('approve');
     expect(reactionAnswer('👍🏽', APPROVAL)).toBe('approve');
     expect(reactionAnswer('thumbs_down', PLAIN_APPROVAL)).toBe('reject');
   });
 
-  it('answers nothing but an approve/reject request, and no other emoji', () => {
+  it('ignores unsupported option sets and unrelated emoji', () => {
     expect(reactionAnswer('thumbs_up', CHANNEL)).toBeUndefined();
     expect(reactionAnswer('thumbs_up', YES_NO)).toBeUndefined();
     expect(reactionAnswer('thumbs_up', SINGLE_CANCEL)).toBeUndefined();
@@ -412,7 +423,32 @@ describe('createAnswers — the rule', () => {
     expect(desk.answered.map((answer) => answer.value)).toEqual(['thu']);
   });
 
-  it('matches a single-option card only on exact quoted number or label, leaving trailing prose and reactions for the conversation', async () => {
+  it('only cancels the open payment the principal reacted to and consumes duplicate delivery once', async () => {
+    const desk = await startDesk();
+    const prior = await desk.post(DM, 'old', approval(PAYMENT_CANCEL, { resolved: true }), 0);
+    const expired = await desk.post(
+      DM,
+      'expired',
+      approval(PAYMENT_CANCEL, { expiresAt: new Date(0).toISOString() }),
+      1,
+    );
+    const current = await desk.post(DM, 'current', approval(PAYMENT_CANCEL), 2);
+    expect(await desk.write('Cancel payment', 15)).toBe(false);
+    const other = await desk.post(DM, 'other', question(PAYMENT_CANCEL), 16);
+    expect(await desk.react(prior, '👎')).toBe(false);
+    expect(await desk.react(expired, '👎')).toBe(false);
+    expect(await desk.react(other, '👎')).toBe(false);
+    expect(await desk.react(current, '👍')).toBe(false);
+    expect(await desk.react(current, '👎', { isMe: true })).toBe(false);
+    expect(await desk.react(current, '👎', { platformId: ROOM })).toBe(false);
+    expect(await desk.react(current, '👎', { id: 'cancel' })).toBe(true);
+    expect(await desk.react(current, '👎', { id: 'cancel' })).toBe(true);
+    expect(desk.answered).toEqual([
+      { questionId: 'current', value: 'reject', userId: JUNO, messageId: current, platformId: DM },
+    ]);
+  });
+
+  it('matches a handoff card only on exact quoted number or label, leaving trailing prose and reactions for the conversation', async () => {
     const desk = await startDesk();
     const request = await desk.post(DM, 'takeover-1', approval(SINGLE_CANCEL), 0);
 

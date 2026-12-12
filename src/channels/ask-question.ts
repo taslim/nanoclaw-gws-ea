@@ -16,15 +16,15 @@ export interface OptionInput {
   selectedLabel?: string;
   value?: string;
   style?: OptionStyle;
+  /** Opt in to cancellation by reaction on a host's reject-only payment card. */
+  reaction?: 'thumbs_down';
 }
 
 export type RawOption = string | OptionInput;
 
-export interface NormalizedOption {
-  label: string;
+export interface NormalizedOption extends OptionInput {
   selectedLabel: string;
   value: string;
-  style?: OptionStyle;
 }
 
 export function normalizeOption(raw: RawOption): NormalizedOption {
@@ -37,6 +37,7 @@ export function normalizeOption(raw: RawOption): NormalizedOption {
     selectedLabel: raw.selectedLabel ?? label,
     value: raw.value ?? label,
     style: raw.style === 'primary' || raw.style === 'danger' || raw.style === 'default' ? raw.style : undefined,
+    ...(raw.reaction === 'thumbs_down' && raw.value === REJECT_OPTION ? { reaction: raw.reaction } : {}),
   };
 }
 
@@ -64,8 +65,20 @@ export function approveRejectRequest(
   return { takesReason: values.has(REJECT_WITH_REASON_OPTION) };
 }
 
-/** Text channels require a quoted reply for approvals. A single option only accepts an exact answer. */
-export function answerInstructions(options: readonly NormalizedOption[]): string {
+const CANCEL_PAYMENT_HINT = 'React 👎 to cancel this payment.';
+
+export function paymentCancellation(options: readonly NormalizedOption[], kind: 'approval' | 'question'): boolean {
+  return (
+    kind === 'approval' &&
+    options.length === 1 &&
+    options[0].value === REJECT_OPTION &&
+    options[0].reaction === 'thumbs_down'
+  );
+}
+
+/** Text approvals accept a reaction or a quoted reply. A single option requires an exact text answer. */
+export function answerInstructions(options: readonly NormalizedOption[], kind: 'approval' | 'question'): string {
+  if (paymentCancellation(options, kind)) return CANCEL_PAYMENT_HINT;
   const approval = approveRejectRequest(options);
   if (approval) {
     const hint = 'React 👍 or 👎, or quote this message with yes or no.';
@@ -90,6 +103,7 @@ export function requestExcerpt(text: string): string {
     (text.includes(BROWSER_REQUEST_ORIGIN) ||
       text.includes("From a website errand I'm working on for you.") ||
       text.includes('Cancel payment') ||
+      text.includes(CANCEL_PAYMENT_HINT) ||
       text.includes('Cancel check') ||
       text.includes('Verification link ('))
   )

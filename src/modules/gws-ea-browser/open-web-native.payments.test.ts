@@ -53,6 +53,8 @@ import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, run
 import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { resumeRejectedApprovals } from '../approvals/finalize.js';
+import * as approvalLifecycle from '../approvals/lifecycle.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from '../gws-ea-connections/config.js';
 import { createLinkPaymentProvider } from '../gws-ea-connections/link-payment-provider.js';
@@ -1119,6 +1121,55 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(instructions[0].content).toContain('Add a funding card in Link');
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
   }
+
+  it.each(['issuance', 'card retirement'] as const)(
+    'honors a recorded cancellation during %s even if the finalizer has to retry',
+    async (phase) => {
+      await enableConnectedLink();
+      serveNestedProcessorCheckout();
+      const authority = await approveNestedCheckout('cancel-before-commit');
+      const intents = new PaymentIntentStore(getDb());
+      const intent = await intents.activeForJob(job.id);
+      const cancel = async (): Promise<void> => {
+        // The rejection is durable, but the finalizer fails before it can set cancel_requested.
+        vi.spyOn(PaymentIntentStore.prototype, 'requestIntentCancel').mockRejectedValueOnce(new Error('interrupted'));
+        expect(
+          await handleApprovalsResponse({
+            questionId: intent!.status_card_approval_id!,
+            value: 'reject',
+            userId: 'users/principal',
+            channelType: 'gchat',
+            platformId: 'spaces/dm-principal',
+            threadId: null,
+          }),
+        ).toBe('accepted');
+        expect(await intents.get(intent!.id)).toMatchObject({ state: 'issuing', cancel_requested: 0 });
+      };
+      if (phase === 'issuance') {
+        const link = getBrowserPaymentProvider('link')!;
+        const issue = link.issueCredential.bind(link);
+        vi.spyOn(link, 'issueCredential').mockImplementationOnce(async (...args) => {
+          const issued = await issue(...args);
+          await cancel();
+          return issued;
+        });
+      } else {
+        const detach = approvalLifecycle.detachApproval;
+        vi.spyOn(approvalLifecycle, 'detachApproval').mockImplementationOnce(async (id) => {
+          await cancel();
+          return detach(id);
+        });
+      }
+      const result = await executeAuthorizedPurchase(await makeContext('delayed-cancellation'), authority);
+      expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+      expect(result).toMatchObject({ status: 'withdrawn', reason: 'cancelled' });
+      expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 0 });
+      await resumeRejectedApprovals();
+      expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+      expect(await intents.activeForJob(job.id)).toBeUndefined();
+    },
+    45_000,
+  );
 
   it('keeps Cancel working during verification and rejects an approval arriving after cancellation', async () => {
     await enableConnectedLink();

@@ -671,9 +671,10 @@ function textRequest(
   title: string,
   question: string,
   options: readonly NormalizedOption[],
+  kind: 'approval' | 'question',
   missing: string | undefined,
 ): string {
-  return [`**${title}**`, question, missing, answerInstructions(options)].filter(Boolean).join('\n\n');
+  return [`**${title}**`, question, missing, answerInstructions(options, kind)].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -1802,8 +1803,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           const asked = typeof question === 'string' ? question : '';
           // Every word of it shown, the options' labels too; answers match the stored options.
           const shown = options.map((option) => ({ ...option, label: escape(option.label) }));
+          const kind = content.fromAgent === true ? 'question' : 'approval';
           const posted = await postWithPictures(tid, pictures, (missing) => ({
-            markdown: transformText(textRequest(escape(title), escape(asked), shown, missing)),
+            markdown: transformText(textRequest(escape(title), escape(asked), shown, kind, missing)),
           }));
           return rememberRequest(platformId, questionId, posted);
         }
