@@ -786,7 +786,10 @@ export async function executeAuthorizedPurchase(
   const page = await context.page();
   if (authority.payment_intent_id) {
     const intent = await new PaymentIntentStore(context.store.db).get(authority.payment_intent_id);
-    if (!intent) return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
+    if (intent?.state === 'requires_action')
+      return { status: 'requires_action', site: intent.site, repeat_safe: false };
+    if (intent?.state !== 'approved_ready')
+      return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
     const providerAnswer = await withBrowserJobNavigation(context, page, () =>
       executeProviderPaymentCommit(context, page, authority, intent, {
         verifyPlaced,
@@ -1261,6 +1264,8 @@ export const purchaseAction: BrowserQueuedAction = {
 /** Internal approval work has no polling MCP caller; every pre-commit answer resumes its job. */
 async function deliverPurchaseCommitAnswer(request: BrowserRequest, frame: ResponseFrame): Promise<void> {
   if (request.commit_started_at) return; // Marked outcomes already use the durable authority notification.
+  // A provider step-up is still the same pending payment. Only the principal needs its verification card.
+  if (frame.ok && isRecord(frame.data) && frame.data.status === 'requires_action') return;
   const payload = JSON.parse(request.payload_json) as Record<string, unknown>;
   const authority =
     typeof payload.authority_id === 'string' ? await new PurchaseAuthorityStore().get(payload.authority_id) : undefined;
@@ -1337,6 +1342,11 @@ export async function enqueuePurchaseCommit(queue: BrowserQueue, id: string): Pr
   );
   const authority = await new PurchaseAuthorityStore(queue.store.db).get(id);
   if (!pending || !authority || authority.state !== 'live') return;
+  if (authority.payment_intent_id) {
+    const intent = await new PaymentIntentStore(queue.store.db).get(authority.payment_intent_id);
+    if (intent?.state !== 'approved_ready' || (intent.expires_at && intent.expires_at <= new Date().toISOString()))
+      return;
+  }
   if (pending.queued_request_id) return;
   const requestId = stableId('purchase-commit', `${id}:${pending.generation}`);
   await queue.enqueueInternal(authority.job_id, 'browser_purchase_commit', { authority_id: id }, requestId);

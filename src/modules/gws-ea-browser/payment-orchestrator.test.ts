@@ -214,6 +214,7 @@ describe('payment-orchestrator', () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     clearProvider();
     vi.restoreAllMocks();
     await closeDb();
@@ -482,6 +483,129 @@ describe('payment-orchestrator', () => {
     expect(row?.state).toBe('aborted');
   });
 
+  it('limits verification at creation and keeps one prompt for repeated polls', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-12T17:00:00Z') });
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, createAuthorization, pollAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks, enqueueCommit } = makeHooks();
+    const nextAction = {
+      type: 'step_up',
+      displayMessage: 'Verify',
+      actionUrl: 'https://app.link.com/verify-now',
+      resolution: 'auto_resume',
+      expiresAt: null,
+    } as const;
+    const before = Date.now();
+    createAuthorization.mockResolvedValueOnce({
+      ok: true,
+      externalRequestId: 'sr_verify',
+      status: 'requires_action',
+      nextAction,
+      expiresAt: new Date(before + 600_000).toISOString(),
+    });
+    const outcome = await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    expect(outcome).toMatchObject({ status: 'requires_action', repeat_safe: false });
+    expect(JSON.stringify(outcome)).not.toContain('verify-now');
+    const intent = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(Date.parse(intent!.expires_at!)).toBeGreaterThanOrEqual(before + 300_000);
+    expect(Date.parse(intent!.expires_at!)).toBeLessThanOrEqual(Date.now() + 300_000);
+    pollAuthorization.mockResolvedValue({ ok: true, status: 'requires_action', nextAction });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(sentCards).toHaveLength(1);
+    expect(sentCards[0].content).toContain('verify-now');
+    expect(enqueueCommit).not.toHaveBeenCalled();
+
+    const earlier = new Date(before + 60_000).toISOString();
+    pollAuthorization.mockResolvedValue({ ok: true, status: 'requires_action', nextAction, expiresAt: earlier });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    const updated = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(updated?.status_card_approval_id).not.toBe(intent?.status_card_approval_id);
+    const pending = await getDb().all<{ expires_at: string; question: string }>(
+      "SELECT expires_at,question FROM pending_approvals WHERE action = ? AND status = 'pending'",
+      BROWSER_PAYMENT_STATUS_ACTION,
+    );
+    expect(pending).toEqual([{ expires_at: earlier, question: expect.stringContaining('verify-now') }]);
+    const delivered = sentCards.find((card) =>
+      card.content.includes(`"questionId":"${updated?.status_card_approval_id}"`),
+    );
+    expect(delivered?.content).toContain('by Dec 12, 2026, 9:01 AM Los Angeles time');
+    const count = sentCards.length;
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(sentCards).toHaveLength(count);
+    const shortest = new Date(before + 30_000).toISOString();
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'pending', expiresAt: shortest });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(
+      await getDb().all(
+        "SELECT expires_at,question FROM pending_approvals WHERE action = ? AND status = 'pending'",
+        BROWSER_PAYMENT_STATUS_ACTION,
+      ),
+    ).toEqual([{ expires_at: shortest, question: expect.stringContaining('verify-now') }]);
+  });
+
+  it('keeps the earliest verification deadline and ignores approval returned after expiry', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks, enqueueCommit } = makeHooks();
+    const store = new PaymentIntentStore(getDb());
+    const now = Date.now();
+    const deadline = new Date(now + 60_000).toISOString();
+    const nextAction = {
+      type: 'step_up',
+      displayMessage: 'Verify',
+      actionUrl: 'https://app.link.com/verify',
+      resolution: 'auto_resume',
+      expiresAt: deadline,
+    } as const;
+    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action', nextAction });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect((await store.activeForJob(job.id))?.expires_at).toBe(deadline);
+    pollAuthorization.mockResolvedValueOnce({
+      ok: true,
+      status: 'requires_action',
+      nextAction: { ...nextAction, expiresAt: null },
+      expiresAt: new Date(now + 600_000).toISOString(),
+    });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect((await store.activeForJob(job.id))?.expires_at).toBe(deadline);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      pollAuthorization.mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.parse(deadline));
+        return { ok: true, status: 'approved' };
+      });
+      await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+      expect(enqueueCommit).not.toHaveBeenCalled();
+      await sweepBrowserPaymentIntents(queue);
+      expect(cancelAuthorization).toHaveBeenCalledTimes(1);
+      expect(await store.activeForJob(job.id)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops when an approved poll shortens the provider expiry to the present', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks, enqueueCommit } = makeHooks();
+    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action' });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved', expiresAt: new Date().toISOString() });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(enqueueCommit).not.toHaveBeenCalled();
+    expect(cancelAuthorization).toHaveBeenCalledTimes(1);
+    expect(await new PaymentIntentStore(getDb()).activeForJob(job.id)).toBeUndefined();
+  });
+
   it('host_card provider delegates to PURCHASE_APPROVAL and is never polled externally', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
@@ -724,6 +848,71 @@ describe('payment-orchestrator', () => {
     expect(MAX_PAYMENT_CHANGED_INTENTS).toBe(3);
   });
 
+  const restartAction = {
+    type: 'funding_missing',
+    displayMessage: 'Add a funding card in Link before retrying',
+    actionUrl: 'https://app.link.com/add-card',
+    resolution: 'create_new_spend_request_after_completion',
+    expiresAt: null,
+  } as const;
+
+  it.each(['local', 'provider', 'action'] as const)('expires a restart response at the %s deadline', async (source) => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks, enqueueCommit } = makeHooks();
+    const notices = vi.spyOn(noticesModule, 'writeBrowserNotice').mockResolvedValue(undefined);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const store = new PaymentIntentStore(getDb());
+    const intent = await store.activeForJob(job.id);
+    pollAuthorization.mockImplementationOnce(async () => {
+      if (source === 'local') vi.setSystemTime(Date.parse(intent!.expires_at!));
+      const now = new Date().toISOString();
+      return {
+        ok: true,
+        status: 'requires_action',
+        nextAction: { ...restartAction, expiresAt: source === 'action' ? now : null },
+        expiresAt: source === 'provider' ? now : undefined,
+      };
+    });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(await store.get(intent!.id)).toMatchObject({ state: 'aborted', abort_reason: 'expired' });
+    expect(cancelAuthorization).toHaveBeenCalledTimes(1);
+    expect(enqueueCommit).not.toHaveBeenCalled();
+    expect(notices.mock.calls.map((call) => JSON.parse(call[2]) as unknown)).toEqual([
+      expect.objectContaining({ status: 'expired' }),
+    ]);
+    expect(sentCards.some((card) => card.content.includes(restartAction.actionUrl))).toBe(false);
+  });
+
+  it('delivers restart instructions once in the principal DM when editing a deleted card fails', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const delivered: typeof sentCards = [];
+    const adapter = setDeliveryAdapter({
+      deliver: vi.fn(async (_ch, platformId, _thread, _sender, content) => {
+        if (content.includes('"operation":"edit"')) throw new Error('message deleted');
+        delivered.push({ platformId, content });
+        return 'dm-1';
+      }),
+    });
+    const attempts = vi.spyOn(adapter, 'deliver');
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action', nextAction: restartAction });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(attempts.mock.calls[0][4]).toContain('"operation":"edit"');
+    expect(delivered).toEqual([
+      { platformId: 'spaces/dm-principal', content: expect.stringContaining(restartAction.actionUrl) },
+    ]);
+    expect(cancelAuthorization).toHaveBeenCalledTimes(1);
+  });
+
   it('non-resumable requires_action preserves verification instructions on withdrawn card and includes actionable browser notice context', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
@@ -731,10 +920,7 @@ describe('payment-orchestrator', () => {
     useProvider(provider);
     const { hooks } = makeHooks();
 
-    const withdrawnMessages: string[] = [];
-    vi.spyOn(approvalLifecycle, 'finishApprovalWithdrawal').mockImplementation(async (_approval, message) => {
-      withdrawnMessages.push(message);
-    });
+    const withdrawal = vi.spyOn(approvalLifecycle, 'finishApprovalWithdrawal');
     const writtenNotices: string[] = [];
     vi.spyOn(noticesModule, 'writeBrowserNotice').mockImplementation(async (_session, _id, eventJson) => {
       writtenNotices.push(eventJson);
@@ -744,25 +930,20 @@ describe('payment-orchestrator', () => {
     pollAuthorization.mockResolvedValueOnce({
       ok: true,
       status: 'requires_action',
-      nextAction: {
-        type: 'funding_missing',
-        displayMessage: 'Add a funding card in Link before retrying',
-        actionUrl: 'https://app.link.com/add-card',
-        resolution: 'create_new_spend_request_after_completion',
-        expiresAt: null,
-      },
+      nextAction: restartAction,
     });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
     expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
-    expect(withdrawnMessages).toHaveLength(1);
-    expect(withdrawnMessages[0]).toContain('Add a funding card in Link before retrying');
-    expect(withdrawnMessages[0]).toContain('https://app.link.com/add-card');
-    expect(withdrawnMessages[0]).not.toBe('Payment cancelled.');
+    expect(withdrawal).toHaveBeenCalledTimes(1);
+    expect(withdrawal.mock.calls[0][1]).toContain(restartAction.displayMessage);
+    expect(withdrawal.mock.calls[0][1]).toContain(restartAction.actionUrl);
+    expect(sentCards.filter((card) => card.content.includes(restartAction.actionUrl))).toHaveLength(1);
 
     const restartNotice = writtenNotices.find((c) => c.includes('requires_action_restart'));
     expect(restartNotice).toBeTruthy();
     expect(restartNotice).toContain('"provider":"Link"');
     expect(restartNotice).toContain('"resolution":"create_new_spend_request_after_completion"');
+    expect(restartNotice).toContain('complete a verification step');
     expect(restartNotice).not.toContain('https://app.link.com/add-card');
   });
 

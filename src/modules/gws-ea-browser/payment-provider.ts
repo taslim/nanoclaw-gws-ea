@@ -50,6 +50,13 @@ export interface PaymentNextAction {
   readonly expiresAt: string | null;
 }
 
+export function needsNewAuthorization(action: PaymentNextAction): boolean {
+  return (
+    action.resolution === 'create_new_spend_request' ||
+    action.resolution === 'create_new_spend_request_after_completion'
+  );
+}
+
 export type PaymentAuthorizationStatus =
   'pending' | 'requires_action' | 'approved' | 'declined' | 'expired' | 'cancelled';
 
@@ -170,7 +177,14 @@ export interface IssuedSteeringToken {
 export type IssuedPaymentCredential = IssuedCardCredential | IssuedSteeringToken;
 
 export type PaymentCredentialIssueResult =
-  { readonly ok: true; readonly credential: IssuedPaymentCredential } | PaymentProviderFailure;
+  | { readonly ok: true; readonly credential: IssuedPaymentCredential }
+  | {
+      readonly ok: false;
+      readonly cause: 'requires_action';
+      readonly nextAction?: PaymentNextAction;
+      readonly expiresAt?: string;
+    }
+  | (PaymentProviderFailure & { readonly expiresAt?: string });
 
 export type PaymentCancelResult =
   { readonly ok: true; readonly status: 'cancelled' | 'already_terminal' | 'not_found' } | PaymentProviderFailure;

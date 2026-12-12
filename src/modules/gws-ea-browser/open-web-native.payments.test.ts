@@ -84,19 +84,29 @@ import * as loginStoreModule from './login-store.js';
 import { prepareMerchantPage } from './merchant-read.js';
 import { observePage } from './observe.js';
 import { openWebFixture, refIn, type OpenWebFixture } from './open-web-native-fixture.js';
+import * as pagePrivacy from './page-privacy.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import {
   BROWSER_PAYMENT_STATUS_ACTION,
   pollExternalPaymentIntentsOnce,
+  recoverBrowserPaymentIntents,
   registerPaymentOrchestratorHandlers,
 } from './payment-orchestrator.js';
-import { registerBrowserPaymentProvider, type BrowserPaymentProvider } from './payment-provider.js';
+import {
+  getBrowserPaymentProvider,
+  registerBrowserPaymentProvider,
+  type BrowserPaymentProvider,
+} from './payment-provider.js';
+import * as paymentSubmit from './payment-submit.js';
 import { recordPurchaseOutcome } from './purchase-outcome.js';
 import { reconcilePurchaseAttempt } from './reconciliation.js';
 import {
+  enqueuePurchaseCommit,
   executeAuthorizedPurchase,
   executeBrowserPurchase,
   PURCHASE_APPROVAL,
+  recoverBrowserPurchases,
+  resumeBrowserPurchaseCommits,
   validatePurchaseRequest,
 } from './purchase.js';
 import type { BrowserQueue } from './queue.js';
@@ -469,9 +479,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await assertNoSecretInDb([pan, '4242 4242', cvc]);
   }, 30_000);
 
-  it('completes Stripe .AiAgentPaymentSteering link_pay_token checkout end-to-end without PANs', async () => {
+  async function approveSteeringCheckout(): Promise<string> {
     await enableConnectedLink();
-    const lpt = LINK_TEST_PAY_TOKEN;
 
     fixture.serve(
       'https://checkout.stripe.com/e2e/lpt',
@@ -494,7 +503,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
         let exchanged = false;
         document.getElementById('lpt-in').addEventListener('input', () => {
           const val = document.getElementById('lpt-in').value;
-          if (val && val.startsWith('lpt_')) {
+          if (val && val.startsWith('lpt_') && !document.body.hasAttribute('data-delay-exchange')) {
             exchanged = true;
             document.querySelector('.AiAgentPaymentSteering').remove();
             document.getElementById('saved-summary').innerHTML =
@@ -532,12 +541,118 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_q, authId) => {
       enqueuedAuthorityId = authId;
     });
-    expect(enqueuedAuthorityId).toBeTruthy();
+    if (!enqueuedAuthorityId) throw new Error('expected approved Stripe checkout');
+    return enqueuedAuthorityId;
+  }
 
-    const committed = await executeAuthorizedPurchase(await makeContext('req-lpt-commit-1'), enqueuedAuthorityId!);
+  it('completes Stripe .AiAgentPaymentSteering link_pay_token checkout end-to-end without PANs', async () => {
+    const authorityId = await approveSteeringCheckout();
+    const lpt = LINK_TEST_PAY_TOKEN;
+    const committed = await executeAuthorizedPurchase(await makeContext('req-lpt-commit-1'), authorityId);
     expect(committed).toMatchObject({ status: 'placed', order_number: 'STRIPE-LPT-902' });
     await assertNoSecretInDb([lpt]);
     expect(JSON.stringify(committed)).not.toContain(lpt);
+  }, 30_000);
+
+  it('stops before steering exchange and releases the hold if the deadline passes during token setup', async () => {
+    const authority = await approveSteeringCheckout();
+    const intents = new PaymentIntentStore(getDb());
+    const intent = await intents.activeForJob(job.id);
+    const guard = await ensureBrowserNavigationGuard(page);
+    const register = pagePrivacy.registerPagePaymentSecrets;
+    const exchange = vi.spyOn(paymentSubmit, 'injectSteeringToken');
+    vi.spyOn(pagePrivacy, 'registerPagePaymentSecrets').mockImplementationOnce(async (...args) => {
+      const secrets = await register(...args);
+      const current = await intents.get(intent!.id);
+      expect(current?.state).toBe('issuing');
+      await intents.shortenExpiry(current!, new Date().toISOString());
+      return secrets;
+    });
+    const outcome = await executeAuthorizedPurchase(await makeContext('late-token'), authority);
+    expect(outcome).toMatchObject({ status: 'expired', repeat_safe: false });
+    expect(exchange.mock.calls.length).toBe(0);
+    expect(guard.hasSubmissionHold()).toBe(false);
+    expect(await page.locator('#lpt-in').inputValue()).toBe('');
+    expect(await intents.get(intent!.id)).toMatchObject({ state: 'aborted', abort_reason: 'expired' });
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    await assertNoSecretInDb([LINK_TEST_PAY_TOKEN]);
+  }, 30_000);
+
+  it('keeps the same authorization and Cancel button when a steering retry needs verification', async () => {
+    const authority = await approveSteeringCheckout();
+    const link = getBrowserPaymentProvider('link')!;
+    const issue = link.issueCredential.bind(link);
+    const intents = new PaymentIntentStore(getDb());
+    const initial = await intents.activeForJob(job.id);
+    await page.evaluate("document.body.setAttribute('data-delay-exchange', '')");
+    vi.spyOn(link, 'issueCredential')
+      .mockImplementationOnce(issue)
+      .mockResolvedValueOnce({
+        ok: false,
+        cause: 'requires_action',
+        nextAction: {
+          type: 'three_d_secure',
+          displayMessage: 'Verify in Link',
+          actionUrl: 'https://app.link.com/verify-retry',
+          resolution: 'auto_resume',
+          expiresAt: null,
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        credential: { kind: 'steering_token', protocol: 'link_pay_token', token: LINK_TEST_PAY_TOKEN },
+      });
+    const waiting = await executeAuthorizedPurchase(await makeContext('req-lpt-delayed'), authority);
+    expect(waiting).toEqual({ status: 'requires_action', provider: 'Link', site: 'stripe.com', repeat_safe: false });
+    expect(await page.locator('#lpt-in').inputValue()).toBe('');
+    const held = await intents.activeForJob(job.id);
+    expect(held).toMatchObject({
+      state: 'requires_action',
+      authority_id: authority,
+      external_request_id: initial?.external_request_id,
+    });
+    const card = await getDb().get<{ question: string }>(
+      "SELECT question FROM pending_approvals WHERE approval_id = ? AND status = 'pending'",
+      held!.status_card_approval_id,
+    );
+    expect(card?.question).toContain('https://app.link.com/verify-retry');
+    expect(
+      sentCards.filter((c) => c.content.includes('verify-retry') && c.content.includes('Cancel payment')),
+    ).toHaveLength(1);
+    expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 0 });
+    await page.evaluate("document.body.removeAttribute('data-delay-exchange')");
+    vi.spyOn(link, 'pollAuthorization').mockResolvedValueOnce({ ok: true, status: 'approved' });
+    const queue = makeFakeQueue();
+    await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+    const ref = vi.mocked(queue.enqueueInternal).mock.calls[0][3];
+    expect(await executeAuthorizedPurchase(await makeContext(ref), authority)).toMatchObject({ status: 'placed' });
+    expect(readCliRecords().filter((r) => r.args[1] === 'create')).toHaveLength(1);
+    expect(readCliRecords().some((r) => r.args[1] === 'cancel')).toBe(false);
+    await assertNoSecretInDb([LINK_TEST_PAY_TOKEN]);
+  }, 45_000);
+
+  it('honors a principal cancellation during token exchange before retrieving a second token', async () => {
+    const authority = await approveSteeringCheckout();
+    const intents = new PaymentIntentStore(getDb());
+    const initial = await intents.activeForJob(job.id);
+    const issue = vi.spyOn(getBrowserPaymentProvider('link')!, 'issueCredential');
+    await page.evaluate("document.body.setAttribute('data-delay-exchange', '')");
+    const result = executeAuthorizedPurchase(await makeContext('cancel-exchange'), authority);
+    await page.waitForFunction("document.getElementById('lpt-in').value.length > 0");
+    await handleApprovalsResponse({
+      questionId: initial!.status_card_approval_id!,
+      value: 'reject',
+      userId: 'users/principal',
+      channelType: 'gchat',
+      platformId: 'spaces/dm-principal',
+      threadId: null,
+    });
+    expect(await result).toMatchObject({ status: 'withdrawn', reason: 'cancelled' });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(await page.locator('#lpt-in').inputValue()).toBe('');
+    expect(await intents.activeForJob(job.id)).toBeUndefined();
+    expect(readCliRecords().filter((r) => r.args[1] === 'create')).toHaveLength(1);
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
   }, 30_000);
 
   it('fills Authorize.net <select> expiry controls end-to-end and handles DM Cancel-vs-approve race cleanly', async () => {
@@ -797,6 +912,250 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     return authorityId;
   }
 
+  it.each(['without recovery', 'after recovery'] as const)(
+    'waits for the same Link card through verification, then fills and presses exactly once %s',
+    verifyDelayedCard,
+    45_000,
+  );
+
+  async function verifyDelayedCard(mode: 'without recovery' | 'after recovery'): Promise<void> {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('slow-card');
+    const queue = makeFakeQueue();
+    const intents = new PaymentIntentStore(getDb());
+    const initial = await intents.activeForJob(job.id);
+    const queued = vi.mocked(queue.enqueueInternal);
+    await enqueuePurchaseCommit(queue, authority);
+    const first = queued.mock.calls[0][3];
+    writeControl({ linkScenario: 'card-approved-without-card' });
+    const before = Date.now();
+    const waiting = await executeAuthorizedPurchase(await makeContext(first), authority);
+    expect(waiting).toMatchObject({ status: 'requires_action', repeat_safe: false });
+    const held = await intents.activeForJob(job.id);
+    expect(held).toMatchObject({
+      state: 'requires_action',
+      authority_id: authority,
+      external_request_id: initial?.external_request_id,
+    });
+    const deadline = Date.parse(held!.expires_at!);
+    expect((await new PurchaseAuthorityStore(getDb()).get(authority))?.expires_at).toBe(held?.expires_at);
+    expect(deadline).toBeGreaterThanOrEqual(before + 300_000);
+    expect(deadline).toBeLessThanOrEqual(Date.now() + 300_000);
+    expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(true);
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 0 });
+    expect(readCliRecords().some((r) => r.args[1] === 'cancel')).toBe(false);
+
+    // Restoring the queue must not immediately issue a card or try a new authorization.
+    if (mode === 'after recovery') {
+      await recoverBrowserPurchases(queue);
+      await recoverBrowserPaymentIntents(queue);
+      await resumeBrowserPurchaseCommits(queue);
+    }
+    expect(queued).toHaveBeenCalledTimes(1);
+    expect(await executeAuthorizedPurchase(await makeContext('duplicate-request'), authority)).toMatchObject({
+      status: 'requires_action',
+      repeat_safe: false,
+    });
+    expect((await intents.activeForJob(job.id))?.expires_at).toBe(held?.expires_at);
+
+    writeControl({ linkScenario: 'three-d-secure' });
+    await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+    expect(sentCards.some((c) => c.content.includes('finish_setup'))).toBe(true);
+    expect(JSON.stringify(waiting)).not.toContain('finish_setup');
+    expect((await intents.activeForJob(job.id))?.expires_at).toBe(held?.expires_at);
+    expect(queued).toHaveBeenCalledTimes(1);
+
+    const link = getBrowserPaymentProvider('link')!;
+    const poll = vi.spyOn(link, 'pollAuthorization').mockResolvedValue({ ok: true, status: 'approved' });
+    writeControl({ linkScenario: 'card-approved' });
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+    try {
+      vi.setSystemTime(before + 240_000);
+      await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+      await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+      expect(poll).toHaveBeenCalledWith(initial?.external_request_id);
+      expect(queued).toHaveBeenCalledTimes(2);
+      const resumed = queued.mock.calls[1][3];
+      expect(resumed).not.toBe(first);
+      expect(await executeAuthorizedPurchase(await makeContext(resumed), authority)).toMatchObject({
+        status: 'placed',
+      });
+      expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+      expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 1 });
+      expect(readCliRecords().filter((r) => r.args[1] === 'create')).toHaveLength(1);
+      expect(readCliRecords().filter((r) => r.args[1] === 'request-approval')).toHaveLength(1);
+      expect(readCliRecords().some((r) => r.args[1] === 'cancel')).toBe(false);
+      await assertNoSecretInDb([LINK_TEST_CARD.number, LINK_TEST_CARD.cvc]);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  it('expires an approved payment at five minutes without polling again or placing the order', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('expire-no-card');
+    const link = getBrowserPaymentProvider('link')!;
+    const poll = vi.spyOn(link, 'pollAuthorization');
+    vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
+      ok: false,
+      step: 'issue',
+      cause: 'card_not_issued',
+      retryable: true,
+    });
+    const queue = makeFakeQueue();
+    const intents = new PaymentIntentStore(getDb());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = Date.now();
+      await executeAuthorizedPurchase(await makeContext('waiting-at-cutoff'), authority);
+      const held = await intents.activeForJob(job.id);
+      expect(held?.expires_at).toBe(new Date(start + 300_000).toISOString());
+      vi.setSystemTime(start + 300_000);
+      await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+      expect(poll).not.toHaveBeenCalled();
+      expect(queue.enqueueInternal).not.toHaveBeenCalled();
+      expect(await intents.get(held!.id)).toMatchObject({ state: 'aborted', abort_reason: 'expired' });
+      expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+      expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(false);
+      expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 45_000);
+
+  it('caps the verification wait at the existing purchase authority deadline', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('short-authority');
+    const cutoff = new Date(Date.now() + 90_000).toISOString();
+    await getDb().run('UPDATE gws_ea_browser_authorities SET expires_at = ? WHERE id = ?', cutoff, authority);
+    writeControl({ linkScenario: 'card-approved-without-card' });
+    const result = await executeAuthorizedPurchase(await makeContext('short-authority-issue'), authority);
+    expect(result).toMatchObject({ status: 'requires_action' });
+    const waiting = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(waiting?.expires_at).toBe(cutoff);
+    expect((await new PurchaseAuthorityStore(getDb()).get(authority))?.expires_at).toBe(cutoff);
+    expect(
+      await getDb().get(
+        'SELECT expires_at FROM pending_approvals WHERE approval_id = ?',
+        waiting!.status_card_approval_id,
+      ),
+    ).toEqual({ expires_at: cutoff });
+  }, 30_000);
+
+  it('expires a restart response received after the initial credential request crossed its deadline', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('late-restart');
+    const intents = new PaymentIntentStore(getDb());
+    const link = getBrowserPaymentProvider('link')!;
+    vi.spyOn(link, 'issueCredential').mockImplementationOnce(async () => {
+      const current = await intents.activeForJob(job.id);
+      await intents.shortenExpiry(current!, new Date().toISOString());
+      return { ok: false, cause: 'requires_action', nextAction: fundingAction };
+    });
+    const result = await executeAuthorizedPurchase(await makeContext('late-restart-issue'), authority);
+    expect(result).toEqual({ status: 'expired', repeat_safe: false });
+    expect(sentCards.some((card) => card.content.includes(fundingAction.actionUrl))).toBe(false);
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+  }, 30_000);
+
+  const fundingAction = {
+    type: 'funding_missing',
+    displayMessage: 'Add a funding card in Link',
+    actionUrl: 'https://app.link.com/add-funding-card',
+    resolution: 'create_new_spend_request_after_completion',
+    expiresAt: null,
+  } as const;
+
+  it.each(['immediate', 'polled'] as const)(
+    'delivers restart instructions privately after %s approval',
+    verifyRestart,
+    45_000,
+  );
+  async function verifyRestart(approval: 'immediate' | 'polled'): Promise<void> {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    if (approval === 'polled') await approveNestedCheckout('restart-at-issue');
+    else {
+      await gotoGuarded('https://events.example/e2e/checkout', 'immediate-nav');
+      writeControl({ linkScenario: 'card-approved-at-create' });
+    }
+    const link = getBrowserPaymentProvider('link')!;
+    vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
+      ok: false,
+      cause: 'requires_action',
+      nextAction: fundingAction,
+    });
+    const ref = refIn(await observePage(page, async () => undefined), 'Pay');
+    const outcome = await purchase('issue-needs-restart', ref, {
+      total: '27.72',
+      currency: 'USD',
+      items: ['1 x General Admission'],
+    });
+    // The tool renders only message when present, hiding the status and next step.
+    expect(outcome).toEqual({
+      status: 'requires_action_restart',
+      provider: 'Link',
+      site: 'events.example',
+      resolution: 'create_new_spend_request_after_completion',
+      repeat_safe: true,
+    });
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    const instructions = sentCards.filter((c) => c.content.includes('https://app.link.com/add-funding-card'));
+    expect(instructions).toHaveLength(1);
+    expect(instructions[0].platformId).toBe('spaces/dm-principal');
+    expect(instructions[0].content).toContain('Add a funding card in Link');
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+  }
+
+  it('keeps Cancel working during verification and rejects an approval arriving after cancellation', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('cancel-during-verification');
+    const link = getBrowserPaymentProvider('link')!;
+    vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
+      ok: false,
+      cause: 'requires_action',
+      nextAction: {
+        type: 'three_d_secure',
+        displayMessage: 'Verify with your bank',
+        actionUrl: 'https://app.link.com/verify-on-issue',
+        resolution: 'auto_resume',
+        expiresAt: null,
+      },
+    });
+    const pending = await executeAuthorizedPurchase(await makeContext('request-card'), authority);
+    expect(pending).toMatchObject({ status: 'requires_action', repeat_safe: false });
+    expect(JSON.stringify(pending)).not.toContain('verify-on-issue');
+    expect(sentCards.filter((card) => card.content.includes('verify-on-issue'))).toHaveLength(1);
+    const queue = makeFakeQueue();
+    const intents = new PaymentIntentStore(getDb());
+    const held = await intents.activeForJob(job.id);
+    vi.spyOn(link, 'pollAuthorization').mockImplementationOnce(async () => {
+      await handleApprovalsResponse({
+        questionId: held!.status_card_approval_id!,
+        value: 'reject',
+        userId: 'users/principal',
+        channelType: 'gchat',
+        platformId: 'spaces/dm-principal',
+        threadId: null,
+      });
+      return { ok: true, status: 'approved' };
+    });
+    await pollExternalPaymentIntentsOnce(queue, enqueuePurchaseCommit);
+    expect(queue.enqueueInternal).not.toHaveBeenCalled();
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    expect(await intents.activeForJob(job.id)).toBeUndefined();
+    expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+    expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(false);
+  }, 45_000);
+
   it('pays a processor card form nested in the merchant checkout frame, with split names and a Pay that enables once filled', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
@@ -1000,18 +1359,31 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     await assertNoSecretInDb(secrets);
   }
 
-  it('presses nothing once the checkout leaves the approved merchant', async () => {
+  it('presses nothing if the checkout leaves the approved merchant during verification', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
     fixture.serve('https://elsewhere.example/e2e/checkout', '<!doctype html><body><h1>Elsewhere</h1></body>');
     const { number: pan, cvc } = LINK_TEST_CARD;
 
     const authorityId = await approveNestedCheckout('req-left');
+    const link = getBrowserPaymentProvider('link')!;
+    const issue = vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
+      ok: false,
+      cause: 'card_not_issued',
+      step: 'issue',
+      retryable: true,
+    });
+    expect(await executeAuthorizedPurchase(await makeContext('req-left-issue'), authorityId)).toMatchObject({
+      status: 'requires_action',
+    });
     await gotoGuarded('https://elsewhere.example/e2e/checkout', 'req-left-away');
+    vi.spyOn(link, 'pollAuthorization').mockResolvedValueOnce({ ok: true, status: 'approved' });
+    await pollExternalPaymentIntentsOnce(makeFakeQueue(), enqueuePurchaseCommit);
     expect(await executeAuthorizedPurchase(await makeContext('req-left-commit'), authorityId)).toEqual({
       status: 'checkout_lapsed',
       repeat_safe: true,
     });
+    expect(issue).toHaveBeenCalledTimes(1);
     await expectNothingPlaced([pan, cvc]);
   }, 45_000);
 

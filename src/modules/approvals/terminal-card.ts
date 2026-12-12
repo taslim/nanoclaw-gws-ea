@@ -3,14 +3,14 @@ import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
 import { recordRequestOutcome } from './request-context.js';
 
-/** Show a terminal request in its original conversation and on its bound card. */
+/** Return whether the channel accepted the edit, so callers can deliver essential instructions separately. */
 export async function editApprovalCard(
   adapter: ChannelDeliveryAdapter | null,
   row: PendingApproval,
   resolution: string,
   options: { threadId?: string | null; recordOutcome?: boolean } = {},
-): Promise<void> {
-  if (!adapter || !row.platform_message_id || !row.channel_type || !row.platform_id) return;
+): Promise<boolean> {
+  if (!adapter || !row.platform_message_id || !row.channel_type || !row.platform_id) return false;
   const threadId = options.threadId ?? null;
   if (options.recordOutcome !== false) {
     await recordRequestOutcome(
@@ -34,8 +34,10 @@ export async function editApprovalCard(
       undefined,
       row.instance ?? row.channel_type,
     );
+    return true;
     // eslint-disable-next-line no-catch-all/no-catch-all -- the durable resolution stands even if its card cannot be edited
   } catch (err) {
     log.error('Failed to edit terminal approval card', { approvalId: row.approval_id, err });
+    return false;
   }
 }

@@ -415,7 +415,13 @@ describe.skipIf(!linkInstall && !process.env.CI)(
 
       const issued = await provider().issueCredential(id, 'card');
 
-      expect(issued).toEqual({ ok: false, step: 'issue', cause: 'card_not_issued', retryable: true });
+      expect(issued).toEqual({
+        ok: false,
+        step: 'issue',
+        cause: 'card_not_issued',
+        retryable: true,
+        expiresAt: '2099-01-01T00:30:00.000Z',
+      });
       expect(observed).toHaveLength(1);
       expect(observed[0]?.call).toMatchObject({ exitCode: 0, cardFile: null });
       expect(parsedStdout(0)).toEqual([expect.not.objectContaining({ card_output_file: expect.anything() })]);
@@ -574,6 +580,29 @@ describe.skipIf(!linkInstall && !process.env.CI)(
       });
       expectTranscript('create-fails');
     });
+
+    it.each(['requires_action', 'approved'] as const)(
+      'returns verification details during a %s card retrieval',
+      async (status) => {
+        const id = 'lsrq_verify_at_issue';
+        stub.play({
+          retrieve_card: [
+            ok(
+              cardSpendRequest(id, status, {
+                status_details: { requires_action: { next_action: THREE_D_SECURE } },
+              }),
+            ),
+          ],
+        });
+        expect(await provider().issueCredential(id, 'card')).toMatchObject({
+          ok: false,
+          cause: 'requires_action',
+          nextAction: { actionUrl: THREE_D_SECURE.action_url, resolution: 'auto_resume' },
+          expiresAt: '2099-01-01T00:30:00.000Z',
+        });
+        expect(observed[0]?.call.cardFile).toBeNull();
+      },
+    );
 
     it('reads the next action of a request that needs 3-D Secure from its status details', async () => {
       const id = 'lsrq_three_d_secure';

@@ -18,15 +18,16 @@ export async function detachApproval(approvalId: string): Promise<PendingApprova
   });
 }
 
-/** The post-commit half of `detachApproval`; its caller runs it exactly once. */
+/** Finish a detached approval once, returning whether its original card was edited. */
 export async function finishApprovalWithdrawal(
   approval: PendingApproval,
   resolution: string,
   outcome: 'withdrawn' | 'expired' = 'withdrawn',
-): Promise<void> {
+): Promise<boolean> {
   const session = approval.session_id ? await getSession(approval.session_id) : undefined;
-  await editApprovalCard(getDeliveryAdapter(), approval, resolution, { recordOutcome: !session });
+  const edited = await editApprovalCard(getDeliveryAdapter(), approval, resolution, { recordOutcome: !session });
   if (session) await notifyApprovalResolved({ approval, session, outcome, userId: '', reason: resolution });
+  return edited;
 }
 
 /** Withdraw an open request when no surrounding transaction is needed. */

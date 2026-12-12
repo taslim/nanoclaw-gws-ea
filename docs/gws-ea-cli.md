@@ -658,7 +658,14 @@ limitation; operator evidence stays bounded and redacted.
 Chrome starts on demand for an errand or a due watch check. When a browser
 container stops, the host releases its pages after outstanding browser operations
 settle. A checkout awaiting approval or an authorized commit keeps its page until
-that work settles. Other running browser containers retain their own pages.
+that work settles. If Link requests verification or approves a payment before
+issuing its card, the host keeps the same payment request open for up to five
+minutes. The principal receives any verification link and can cancel from the
+payment message. A shorter Link deadline takes precedence. New verification
+steps and retries never restart the timer. Once Link is ready, the host rechecks
+the merchant, checkout control and payment form before proceeding automatically.
+If Link requires a new spend request, the principal must approve it separately.
+Other running browser containers retain their own pages.
 Watches keep their schedules in the database and open temporary pages for each
 check; waiting for the next check keeps no browser process alive. Chrome closes
 30 seconds after its last page and operation are released, preserving the profile

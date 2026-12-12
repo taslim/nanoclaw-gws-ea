@@ -199,17 +199,10 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     const pollable = await intentStore.listPollableExternalIntents();
     expect(pollable.map((row) => row.id)).toEqual(['pi-1']);
 
-    const stepped = await intentStore.updateRequiresAction(
-      'pi-1',
-      JSON.stringify({
-        type: 'partner_auth_challenge',
-        displayMessage: 'Verify',
-        actionUrl: 'https://verify.example/1',
-        resolution: 'auto_resume',
-        expiresAt: null,
-      }),
-    );
-    expect(stepped?.state).toBe('requires_action');
+    const stepped = await intentStore.applyVerificationStep(pending.intent, {
+      providerExpiry: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(stepped).toMatchObject({ kind: 'waiting', intent: { state: 'requires_action' } });
 
     const promoted = await intentStore.promoteApproved('pi-1', { authorityId: 'auth-1' });
     expect(promoted?.state).toBe('approved_ready');
@@ -331,6 +324,40 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     // Sweeper confirms revocation -> aborted.
     const aborted = await intentStore.completeRevocation('pi-race');
     expect(aborted?.state).toBe('aborted');
+  });
+
+  it('cannot re-open a verification wait after cancellation during issuance', async () => {
+    const jobId = await seedJob('cancel-issuing');
+    await intentStore.claimCreating(baseClaim(jobId, { id: 'pi-cancel-issuing' }));
+    await intentStore.finishCreate('pi-cancel-issuing', {
+      outcome: 'created',
+      externalRequestId: 'sr_issuing',
+      status: 'approved',
+    });
+    const issuing = await intentStore.claimIssuing('pi-cancel-issuing');
+    expect(issuing?.state).toBe('issuing');
+    await intentStore.requestIntentCancel(issuing!.id, 'principal_cancelled');
+    expect(await intentStore.applyVerificationStep(issuing!)).toBeUndefined();
+    expect(await intentStore.markCommittingInTx(issuing!.id)).toBe(false);
+  });
+
+  it('carries the original five-minute deadline across repeated missing cards and refuses a late commit', async () => {
+    const jobId = await seedJob('repeat-issuing');
+    const id = 'pi-repeat-issuing';
+    await intentStore.claimCreating(baseClaim(jobId, { id }));
+    await intentStore.finishCreate(id, { outcome: 'created', externalRequestId: 'sr_repeat', status: 'approved' });
+    const start = new Date();
+    const deadline = new Date(start.getTime() + 300_000);
+    const first = await intentStore.claimIssuing(id);
+    const waiting = await intentStore.applyVerificationStep(first!, { now: start });
+    expect(waiting).toMatchObject({ kind: 'waiting', intent: { expires_at: deadline.toISOString() } });
+    await intentStore.promoteApproved(id);
+    const second = await intentStore.claimIssuing(id);
+    const again = await intentStore.applyVerificationStep(second!, { now: new Date(start.getTime() + 240_000) });
+    expect(again).toMatchObject({ kind: 'waiting', intent: { expires_at: deadline.toISOString() } });
+    await intentStore.promoteApproved(id);
+    await intentStore.claimIssuing(id);
+    expect(await intentStore.markCommittingInTx(id, deadline)).toBe(false);
   });
 
   it('routes finishCreate to revoking when intent or job cancel arrived while createAuthorization was in flight', async () => {
