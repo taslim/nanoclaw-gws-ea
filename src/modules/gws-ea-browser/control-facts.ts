@@ -255,19 +255,22 @@ const HOSTED_CHECKOUTS = [
   'pay-api.amazon.com',
 ];
 
+function normalizedHost(host: string): string {
+  return host.toLowerCase().replace(/\.$/u, '');
+}
+
 function hostMatches(host: string, domains: readonly string[]): boolean {
-  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+  return domains.some((domain) => host === domain || host.endsWith('.' + domain));
 }
 
 export function hasProcessorHint(host: string): boolean {
-  const name = host.toLowerCase().replace(/\.$/u, '');
+  const name = normalizedHost(host);
   return PROCESSOR_HINTS.some((family) => hostMatches(name, family));
 }
 
 /** Hosted checkouts keep the merchant's purchase block even when their API names are ambiguous. */
 export function hostedCheckoutHost(host: string): boolean {
-  const name = host.toLowerCase();
-  return PROCESSOR_HINTS.some((family) => hostMatches(name, family)) || hostMatches(name, HOSTED_CHECKOUTS);
+  return hasProcessorHint(host) || hostMatches(normalizedHost(host), HOSTED_CHECKOUTS);
 }
 
 /**
@@ -286,7 +289,8 @@ export function paymentDestinationSitesForCardFrames(
   if (cardUrl.protocol !== 'https:' || cvcUrl.protocol !== 'https:') return undefined;
   const normalizedCheckout = checkoutSite.toLowerCase();
   const resolveFrameFamily = (url: URL): { readonly key: string; readonly sites: readonly string[] } | undefined => {
-    const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(url.hostname, domains));
+    const host = normalizedHost(url.hostname);
+    const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(host, domains));
     if (family) return { key: `processor:${family[0]}`, sites: family };
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     if (site && site === normalizedCheckout) return { key: `merchant:${site}`, sites: [site] };
@@ -1020,6 +1024,25 @@ const librarySource = String.raw`(sources) => {
     verifiedLabels.delete(eventName);
     return slots.delete(eventName);
   };
+  // A follow-up may use only the actual dialog the booking opened. Keep the code
+  // in this isolated world and return the dialog node, never any field contents.
+  const verificationDialog = (eventName) => {
+    const dialogs = elements(document).filter(openDialog);
+    if (dialogs.length > 1) throw new Error('Ambiguous dialog');
+    const dialog = dialogs[0];
+    if (!dialog || !eventName) return dialog || null;
+    const slot = slots.get(eventName);
+    const node = slot && slot.count === 1 && slot.node;
+    if (!node || !node.isConnected || !visible(node) || !ancestry(node).includes(dialog)) return null;
+    const members = elements(dialog);
+    if (members.some(cardEntryField) || container(dialog).transaction) return null;
+    const code = members.find((field) => field instanceof HTMLInputElement &&
+      oneTimeCodeField(field) && holdsText(field) && !credentialField(field) && !cardEntryField(field));
+    if (!code || formOf(code) !== formOf(node)) return null;
+    if (node === code) return dialog;
+    return pressable(node) && /^(?:verify|confirm|submit|check)(?: (?:my |your )?(?:code|otp|phone|phone number|mobile|sms|verification code))?$/iu.test(nameOf(node))
+      ? dialog : null;
+  };
   const received = (eventName) => (slots.has(eventName) ? slots.get(eventName).count : 0);
   const read = (eventName) => {
     const slot = slots.get(eventName);
@@ -1264,6 +1287,7 @@ const librarySource = String.raw`(sources) => {
     disarm,
     received,
     read,
+    verificationDialog,
     checkout,
     secretValue,
     suppressSubmit,
@@ -1727,6 +1751,38 @@ async function readHandedControl(
  */
 export async function readPageControlFacts(page: Page, element: ElementHandle): Promise<ControlFacts> {
   return (await readIsolated(page, element, false)).facts;
+}
+
+/**
+ * The sole visible dialog in the checkout document. With a control, require
+ * that exact node to submit a populated one-time code in the same dialog.
+ * A backend node ID survives a fresh isolated world but not a cloned dialog.
+ */
+export async function bookingDialogNode(page: Page, control?: ElementHandle): Promise<number | undefined> {
+  return withOpenSessions(page, async (sessions, frames) => {
+    const main = [...frames.values()].find((frame) => !frame.parentId);
+    if (!main) throw new ControlFactsUnavailableError();
+    const read = async (eventName?: string): Promise<number | undefined> => {
+      const answer = await bounded(
+        main.session.send('Runtime.evaluate', {
+          contextId: main.context,
+          expression: `globalThis.${LIBRARY}.verificationDialog(${JSON.stringify(eventName ?? '')})`,
+        }),
+      );
+      if (answer.exceptionDetails) throw new ControlFactsUnavailableError();
+      const objectId = answer.result.objectId;
+      if (!objectId) return undefined;
+      const { node } = await bounded(main.session.send('DOM.describeNode', { objectId }));
+      return node.backendNodeId;
+    };
+    if (!control) return read();
+    const selector = isolationSelector(page.context());
+    const frame = await control.ownerFrame();
+    if (!selector || frame !== page.mainFrame()) return undefined;
+    return withHandedIsolatedElement(control, frame, sessions, frames, await selector, ({ hosted, eventName }) =>
+      hosted === main ? read(eventName) : Promise.resolve(undefined),
+    );
+  });
 }
 
 /** Verified associated `<label>` target plus an isolated-world-verified padding-box click point. */

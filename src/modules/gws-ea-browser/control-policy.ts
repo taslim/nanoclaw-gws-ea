@@ -28,8 +28,8 @@ export function reviewedMerchantFlow(url: URL): ReviewedMerchantFlow | undefined
   return merchantSignatures.find((candidate) => candidate.matches(url));
 }
 
-/** Script requests and challenge handoffs lack the agent's form-control and fee checks. */
-export type NavigationUrlPurpose = 'document' | 'submission' | 'route_only';
+/** The same submission rule applies to forms, scripts and security-check handoffs. */
+export type NavigationUrlPurpose = 'document' | 'submission';
 
 // Vocabulary is data: widen or narrow it here, never by bypassing the classification order.
 const explicitCommitPurchase =
@@ -396,6 +396,50 @@ function terminalSegmentIsLookup(lastSegment: string | undefined): boolean {
   return Boolean(lastSegment && submissionLookup.test(lastSegment) && !terminalBookingVerb.test(lastSegment));
 }
 
+// A code can finish the booking, never a different merchant commit on the same origin.
+export function isBookingConfirmation(url: URL): boolean {
+  const segments = decodedPathSegments(url);
+  if (!segments || actionParameterWords(url)) return false;
+  const prefix = routeWords(pathnameWords(segments.slice(0, -1)), queryParamKeys(url));
+  if (
+    purchase.test(prefix) ||
+    purchaseRoute.test(prefix) ||
+    orderOrPaymentContextSegment.test(prefix) ||
+    checkoutOrCartContextSegment.test(prefix)
+  )
+    return false;
+  const last = segments.at(-1) ?? '';
+  return (
+    /^(?:book|reserve|bookings?|reservations?|appointments?|(?:confirm|complete) ?(?:booking|reservation|appointment))$/iu.test(
+      last,
+    ) ||
+    (submissionBooking.test(pathnameWords(segments)) && /^(?:confirm|complete)$/iu.test(last))
+  );
+}
+
+// A change with pending consent must not submit to an unrelated service. Only known
+// background endpoints may receive a POST. A payment or other restricted route still wins.
+const consentBackgroundPosts = new Set([
+  'https://m.stripe.com/6',
+  'https://r.stripe.com/b',
+  'https://errors.stripe.com/',
+  'https://api.stripe.com/v1/3ds2/authenticate',
+  'https://www.google.com/recaptcha/api2/reload',
+  'https://www.recaptcha.net/recaptcha/api2/reload',
+]);
+
+export function isConsentBackgroundPost(method: string, raw: string): boolean {
+  const url = httpsOrigin(raw);
+  if (method !== 'POST' || !url || url.port) return false;
+  if (consentBackgroundPosts.has(url.origin + url.pathname)) return true;
+  if (url.hostname === 'hcaptcha.com' || url.hostname === 'api.hcaptcha.com')
+    return /^\/checkcaptcha(?:\/[\w-]+)?$/u.test(url.pathname);
+  return (
+    (url.hostname === 'js.authorize.net' || url.hostname === 'challenges.cloudflare.com') &&
+    url.pathname.startsWith('/cdn-cgi/challenge-platform/')
+  );
+}
+
 export type NavigationRoute = ActionClass | 'pay_request' | 'card_save_request';
 
 const payObject = /^(?:payment intents|charges?|payin|pay)$/iu;
@@ -474,9 +518,8 @@ export function classifyNavigationRoute(raw: string, purpose: NavigationUrlPurpo
     return 'purchase_control';
   if (
     purpose !== 'document' &&
-    ((purpose === 'route_only' &&
-      ((submissionBooking.test(pathOnly) && !terminalSegmentIsLookup(routeSegments.at(-1))) ||
-        submissionBooking.test(actions))) ||
+    ((submissionBooking.test(pathOnly) && !terminalSegmentIsLookup(routeSegments.at(-1))) ||
+      submissionBooking.test(actions) ||
       hasTransactionalCommitSegment(normalizedSegments) ||
       actionParameterCommits(normalizedSegments, actions))
   )

@@ -861,6 +861,52 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await watch()).toEqual([{ status: 'outcome_unknown' }, { state: 'unknown' }]);
       });
 
+      it('does not lend a free booking to another control or a replacement verification dialog', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          const other = document.createElement('button');
+          other.textContent = 'Refresh details';
+          other.onclick = () => { void fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined); };
+          document.body.append(other);
+        }`);
+        expect(await click('Refresh details')).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+        await page.evaluate(`{
+          const original = document.querySelector('[role="dialog"]');
+          const replacement = original.cloneNode(true);
+          original.replaceWith(replacement);
+          replacement.querySelector('button#check').addEventListener('click', () => {
+            void fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined);
+          });
+        }`);
+        expect(await verify()).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+      });
+
+      it('does not let another button in the original dialog book, even beside a filled code', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          document.getElementById('code').value = '482913';
+          document.getElementById('send').onclick = () =>
+            fetch('/api/confirmbooking', { method: 'POST' }).catch(() => undefined);
+        }`);
+        expect(await click('Send code')).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([GUEST_BOOKING.sendCode]);
+      });
+
+      it('limits verification to the booking, even when Verify also tries to place an order', async () => {
+        await pressComplete();
+        await page.evaluate(`{
+          const verify = document.getElementById('check');
+          verify.addEventListener('click', (event) => {
+            event.stopImmediatePropagation();
+            fetch('/orders/1/place', { method: 'POST' }).catch(() => undefined);
+          }, true);
+        }`);
+        expect(await verify()).toMatchObject({ reason: 'purchase_control', cause: 'pay_request' });
+        expect(posts()).toEqual([]);
+      });
+
       it('ends a free-press dialog at a new main document or after its 15-minute window, refusing the booking route', async () => {
         const hold = 'https://tablehop.example/booking/hold';
         fixture.serve(

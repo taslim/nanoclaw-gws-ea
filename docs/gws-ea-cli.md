@@ -604,10 +604,19 @@ payment and card-saving requests by route. Fraud telemetry, bot checks and
 order or booking submission (`pay_request`) or card save (`card_save_request`)
 stops the agent’s action. The refusal alone says nothing about whether a
 merchant charged the principal.
-A free booking can submit its own checkout routes. Account-security changes
-and posting as the principal remain restricted. A blocked request cannot
-start a handoff. During a handoff the principal sees a warning and cannot
-override the restriction.
+
+A free booking can submit its own checkout during the press and for up to
+one second afterward. Another action, a main-frame navigation or a handoff
+ends that permission. If the press opens a verification dialog, the assistant
+has up to 15 minutes to submit the code in that same dialog. A different
+button or a replacement dialog cannot use the booking permission.
+
+Changing a field while consent is pending also blocks submissions to outside
+services, except recognized telemetry and verification requests. Account
+changes and posting as the principal remain restricted. A blocked request
+cannot start a handoff. During a handoff the principal sees a warning and
+cannot override the restriction. A challenge token on a payment route grants
+no permission to pay.
 
 ### Browser diagnosis and release acceptance
 

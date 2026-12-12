@@ -41,17 +41,22 @@ export async function consentBeforeSubmission(
  * An approved purchase's own press, or a free checkout's: the documents and script requests it may send while it
  * runs, beyond the open rule.
  */
-export interface PaymentAdmission {
-  readonly kind: 'free' | 'paid';
+export interface PaymentAdmission<Kind extends 'free' | 'paid' = 'free' | 'paid'> {
+  readonly kind: Kind;
   /** Matches the verified checkout and any bound processor sites. */
   matches(url: URL, resource: 'document' | 'script'): boolean;
   /** A reviewed flow admits only its known routes. A generic checkout uses the open rule's classification. */
   classify(url: URL, route: ActionClass): ActionClass | undefined;
 }
-const approvedPresses = new WeakMap<Page, PaymentAdmission>();
+// A free press belongs only to its action window. Only a paid press can span the page.
+const approvedPresses = new WeakMap<Page, PaymentAdmission<'paid'>>();
 
 /** The page's documents take `admission`'s reading only while `run` presses. */
-export async function withApprovedPress<T>(page: Page, admission: PaymentAdmission, run: () => Promise<T>): Promise<T> {
+export async function withApprovedPress<T>(
+  page: Page,
+  admission: PaymentAdmission<'paid'>,
+  run: () => Promise<T>,
+): Promise<T> {
   approvedPresses.set(page, admission);
   try {
     return await run();
@@ -60,7 +65,7 @@ export async function withApprovedPress<T>(page: Page, admission: PaymentAdmissi
   }
 }
 
-export function approvedPressOn(page: Page): PaymentAdmission | undefined {
+export function approvedPressOn(page: Page): PaymentAdmission<'paid'> | undefined {
   return approvedPresses.get(page);
 }
 
@@ -69,10 +74,10 @@ export function approvedPressOn(page: Page): PaymentAdmission | undefined {
  * checkout's control in its checkout origin. A reviewed flow's page never takes the generic verifier: that flow
  * fails closed.
  */
-export async function approvedPress(
+export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   page: Page,
   element: ElementHandle,
-  kind: PaymentAdmission['kind'],
+  kind: Kind,
   flow: ReviewedMerchantFlow | undefined,
   checkout:
     | {
@@ -80,7 +85,7 @@ export async function approvedPress(
         readonly allowedSites?: readonly string[];
       }
     | undefined,
-): Promise<PaymentAdmission | undefined> {
+): Promise<PaymentAdmission<Kind> | undefined> {
   if (flow) {
     if (!flow.verifyPurchaseControl || !(await flow.verifyPurchaseControl(page, element))) return undefined;
     const origin = new URL(page.url()).origin;

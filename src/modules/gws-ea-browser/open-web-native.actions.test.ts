@@ -614,6 +614,31 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(posts()).toEqual([telemetry, telemetry, telemetry]);
   });
 
+  it('keeps a pending consent change from submitting to a third-party form service', async () => {
+    const page = await open();
+    const url = 'https://shop.example/checkout/delivery';
+    const service = 'https://forms.example/preferences';
+    fixture.serve(service, () => ({ status: 204 }));
+    fixture.serve(
+      url,
+      htmlPage(
+        'Delivery',
+        `<form action="/preferences" method="post">
+        <label>Delivery speed<select><option>Standard</option><option>Express</option></select></label>
+        <label><input type="checkbox" checked>Send me offers</label>
+      </form>`,
+        `document.querySelector('select').onchange = () =>
+        fetch('${service}', {method:'POST', mode:'no-cors', body:'offers=1'}).catch(() => {});`,
+      ),
+    );
+    await go(page, url);
+    expect(
+      await batch(page, [{ kind: 'select', ...refIn(await observePage(page), 'Delivery speed'), value: 'Express' }]),
+    ).toMatchObject({ status: 'stopped', reason: 'consent_control' });
+    expect(await page.locator('select').inputValue()).toBe('Express');
+    expect(posts()).toEqual([]);
+  });
+
   it('refuses payment, save-card and checkout posts during ordinary clicks in the page and its payment frame', async () => {
     const page = await open();
     await go(page, OPEN_WEB.scripted);

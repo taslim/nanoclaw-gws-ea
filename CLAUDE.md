@@ -337,9 +337,12 @@ dialog), else ordinary. Control facts are read in isolated worlds. Ordinary
 actions run as native Playwright actions with the hit-target check. The browser
 gate checks non-GET requests by route during each action and security-check
 handoff. It refuses payment and card-saving requests while letting telemetry,
-bot checks and bank verification through. A free checkout and the dialog it
-opens can submit the checkout’s own booking routes. Account-security and
-speaking restrictions stay in force. Between operations, documents must be
+bot checks and bank verification through. A free press admits its checkout’s
+own submission through the brief action window. For up to 15 minutes, a
+code submitted in the original verification dialog can finish the booking.
+While consent is pending, changing a field blocks form submissions and allows
+only recognized third-party telemetry and verification POSTs. Account-security
+and speaking restrictions stay in force. Between operations, documents must be
 ordinary GETs on the job’s leased site.
 
 A commit-class click on a free checkout is pressed by the host after its consent

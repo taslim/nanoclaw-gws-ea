@@ -19,6 +19,7 @@ import {
   classifyControlFactsDetailed,
   defaultStopCause,
   classifyNavigationRoute,
+  isConsentBackgroundPost,
   navigationClass,
   type NavigationRoute,
   pressesControl,
@@ -33,6 +34,8 @@ import { formHasPendingConsent, type ConsentScope } from './consent.js';
 import {
   closeFreeDialog,
   currentFreeDialog,
+  verifyFreeDialog,
+  type FreeDialog,
   pressFreeCheckout,
   type FreePressAnswer,
   type FreePressScope,
@@ -247,7 +250,11 @@ export async function activateControl(
       },
     );
   } else {
-    await guard.duringAction(budget, operation);
+    const verification =
+      pressed && facts.region?.dialog && !facts.transaction && !facts.moneyTerms && !facts.feeTerms
+        ? await verifyFreeDialog(page, element)
+        : undefined;
+    await guard.duringAction(budget, operation, { booking: verification });
   }
   return { ordinaryPress: pressed };
 }
@@ -314,7 +321,8 @@ export interface BrowserNavigationGuard {
     action: () => Promise<T>,
     options?: {
       readonly waitForRequests?: boolean;
-      /** While changing a form with pending consent, also refuse non-GET scripts to that form's site. */
+      readonly booking?: PaymentAdmission<'free'> | FreeDialog;
+      /** Pending consent blocks submissions except recognized background POSTs outside these sites. */
       readonly consentSites?: ReadonlySet<string> | 'unknown';
     },
   ): Promise<T>;
@@ -354,11 +362,6 @@ export function registrableSite(raw: string): string | undefined {
   return getDomain(url.hostname, { allowPrivateDomains: true }) ?? undefined;
 }
 
-function documentPurpose(method: string | undefined, takeover: boolean): NavigationUrlPurpose {
-  if (method?.toUpperCase() === 'GET') return 'document';
-  return takeover ? 'route_only' : 'submission';
-}
-
 /**
  * A document no operation asked for: page script acting between operations. It loads only when it is a GET the
  * open rule calls ordinary, on the site the job's lease admitted the page to; a frame's document, or a window's,
@@ -379,8 +382,11 @@ interface NavigationDecision {
   readonly cause?: BrowserStopCause;
 }
 
-function paymentCause(route: NavigationRoute): BrowserStopCause {
-  return route === 'card_save_request' ? 'card_save_request' : 'pay_request';
+function paymentCause(route: NavigationRoute): BrowserStopCause | undefined {
+  if (route === 'card_save_request') return route;
+  if (route === 'pay_request' || route === 'purchase_control') return 'pay_request';
+  // A reviewed press can refuse an unknown route without evidence of a payment.
+  return undefined;
 }
 
 /**
@@ -479,8 +485,20 @@ const NAVIGATION_POLL_MS = 50;
 
 interface ActionWindow {
   readonly generation: number;
-  freePress?: PaymentAdmission;
+  grant:
+    | { readonly kind: 'none' }
+    | { readonly kind: 'active'; readonly booking: PaymentAdmission<'free'> | FreeDialog; until: number };
   readonly consentSites?: ReadonlySet<string> | 'unknown';
+}
+
+function bookingAdmission(
+  window: ActionWindow | undefined,
+  dialog: FreeDialog | undefined,
+): PaymentAdmission<'free'> | undefined {
+  const grant = window?.grant;
+  if (grant?.kind !== 'active' || Date.now() >= grant.until) return undefined;
+  if (grant.booking.kind === 'free') return grant.booking;
+  return grant.booking === dialog ? dialog.admission : undefined;
 }
 
 function scriptRefusal(
@@ -488,7 +506,7 @@ function scriptRefusal(
   admission: PaymentAdmission | undefined,
   windows: readonly ActionWindow[],
 ): { reason: NavigationRefusal; cause?: BrowserStopCause } | undefined {
-  const route = classifyNavigationRoute(request.url, 'route_only');
+  const route = classifyNavigationRoute(request.url, 'submission');
   switch (route) {
     case 'blocked_address':
       return { reason: route, cause: 'navigation_blocked' };
@@ -512,7 +530,11 @@ function scriptRefusal(
   }
   if (
     windows.some(
-      ({ consentSites }) => consentSites === 'unknown' || consentSites?.has(registrableSite(request.url) ?? ''),
+      ({ consentSites }) =>
+        consentSites === 'unknown' ||
+        (consentSites !== undefined &&
+          (consentSites.has(registrableSite(request.url) ?? '') ||
+            !isConsentBackgroundPost(request.method, request.url))),
     )
   )
     return { reason: 'consent_control' };
@@ -561,12 +583,16 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const isolatedCapture = isolatedDepth > 0;
       const scopes = [...policies];
       const holds = [...submissionHolds.values()];
-      // Inside an operation, a free press's dialog admits its checkout origin's routes as the press did.
       const takeover = takeoverScriptBlocking;
       const active = [...windows];
-      const dialog = !takeover && scopes.length ? currentFreeDialog(page)?.admission : undefined;
-      const approved = takeover ? undefined : (approvedPressOn(page) ?? dialog);
       const pausedIn = generation;
+      const currentWindow = active.every((window) => window.generation === pausedIn);
+      const paid = approvedPressOn(page);
+      const dialog = currentFreeDialog(page);
+      // Documents and scripts use the same permission captured at pause. A dialog
+      // alone never authorizes a request, even on the original document.
+      const free = !takeover && currentWindow ? bookingAdmission(active.at(-1), dialog) : undefined;
+      const approved = takeover ? undefined : (paid ?? free);
       // A document between operations is judged by the page as it stood when the document paused.
       const pageUrl = page.url();
       const leased = leasedSite;
@@ -575,8 +601,6 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           blocked = { reason: classification, ...(cause ? { cause } : {}) };
         }
       };
-      const currentWindow = active.every((window) => window.generation === pausedIn);
-      const scriptAdmission = !takeover && currentWindow ? (active.at(-1)?.freePress ?? dialog) : undefined;
       const hold: CapturedHold | undefined = holds.length
         ? (request) => {
             const verdict = evaluateSubmissionHolds(holds, request);
@@ -588,9 +612,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
           }
         : undefined;
       const scriptHold: CapturedHold | undefined =
-        takeover || active.length
+        takeover || active.length || (dialog && !paid)
           ? (request) => {
-              const refusal = scriptRefusal(request, scriptAdmission, takeover ? [] : active);
+              const refusal = scriptRefusal(request, free, takeover ? [] : active);
               if (!refusal) return undefined;
               return (resource) => {
                 const { reason, cause } = refusal;
@@ -633,7 +657,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
               document,
               scopes,
               approved,
-              documentPurpose(document.method, takeover),
+              document.method?.toUpperCase() === 'GET' ? 'document' : 'submission',
               () => decideIdleDocument(document.url, document, pageUrl, leased),
             );
             // eslint-disable-next-line no-catch-all/no-catch-all -- A decision that cannot complete refuses its request.
@@ -713,7 +737,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       takeoverScriptBlocking = enabled;
       if (enabled) {
         closeFreeDialog(page);
-        for (const window of windows) window.freePress = undefined;
+        for (const window of windows) window.grant = { kind: 'none' };
       }
     },
     async runWithPolicy(scope, operation) {
@@ -778,7 +802,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         if (requests.delete(request)) lastEnded = Date.now();
       };
       const committed = (frame: Frame): void => {
-        if (frame === page.mainFrame()) window.freePress = undefined;
+        if (frame === page.mainFrame()) window.grant = { kind: 'none' };
         let mainCommitted = false;
         for (const request of navigations) {
           let requestFrame: Frame | undefined;
@@ -805,11 +829,13 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       page.on('requestfailed', ended);
       page.on('requestfinished', ended);
       page.on('framenavigated', committed);
-      const press = approvedPressOn(page);
+      // A later action cannot inherit or revive a prior action's grace period.
+      for (const previous of windows) previous.grant = { kind: 'none' };
+      const booking = options?.booking;
       const window: ActionWindow = {
         generation,
         consentSites: options?.consentSites,
-        freePress: press?.kind === 'free' ? press : undefined,
+        grant: booking && !takeoverScriptBlocking ? { kind: 'active', booking, until: deadline } : { kind: 'none' },
       };
       windows.add(window);
       const close = (): void => {
@@ -827,6 +853,8 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         throw error;
       }
       const done = Date.now();
+      // Pending navigation can keep interception armed, never the booking grant.
+      if (window.grant.kind !== 'none') window.grant.until = Math.min(window.grant.until, done + ACTION_SETTLE_MS);
       // Credential cleanup waits for a handler's pending token requests, bounded by this action's deadline.
       const pending = (): boolean => options?.waitForRequests === true && !replaced && requests.size > 0;
       // The caller goes on once every navigation the action started has committed or ended, and the page's

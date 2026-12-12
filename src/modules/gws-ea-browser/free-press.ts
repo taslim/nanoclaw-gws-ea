@@ -4,11 +4,11 @@ import {
   BrowserActivationError,
   consentBeforeSubmission,
   DEFAULT_ACTION_BUDGET_MS,
-  withApprovedPress,
   type PaymentAdmission,
 } from './activation.js';
 import type { ActivationIntent, BrowserNavigationGuard } from './commit-classifier.js';
-import { reviewedMerchantFlow } from './control-policy.js';
+import { bookingDialogNode } from './control-facts.js';
+import { isBookingConfirmation, reviewedMerchantFlow } from './control-policy.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import { readFreeCheckout, type FreeCheckout } from './merchant-read.js';
 import { mainDocumentLoader, pageFieldHoldsHostSecret } from './page-privacy.js';
@@ -54,24 +54,31 @@ interface FreePress {
 const freePresses = new Map<string, readonly FreePress[]>();
 const latestFreePress = (jobId: string): FreePress | undefined => freePresses.get(jobId)?.at(-1);
 
-/**
- * The dialog a free press opened over its own document: until that document changes, the agent's steps in it load
- * the checkout origin's own purchase routes, as the press did, so a verification step can book. A site's hold on a
- * table lasts minutes, and a code relayed through main may take several.
- */
-interface FreeDialog {
-  readonly admission: PaymentAdmission;
+// A dialog is a candidate for a later verification action, never an ambient grant.
+export interface FreeDialog {
+  readonly kind: 'verification';
+  readonly admission: PaymentAdmission<'free'>;
   readonly document: string;
+  readonly node: number;
   readonly until: number;
 }
-const freeDialogs = new WeakMap<Page, FreeDialog>();
+const freeDialogs = new WeakMap<Page, FreeDialog | { readonly kind: 'opening' }>();
 const FREE_DIALOG_MS = 15 * 60_000;
 const watchedDocuments = new WeakSet<Page>();
 
 export function currentFreeDialog(page: Page): FreeDialog | undefined {
   const dialog = freeDialogs.get(page);
-  if (dialog && dialog.until <= Date.now()) freeDialogs.delete(page);
-  return freeDialogs.get(page);
+  if (dialog?.kind !== 'verification') return undefined;
+  if (dialog.until > Date.now()) return dialog;
+  freeDialogs.delete(page);
+  return undefined;
+}
+
+export async function verifyFreeDialog(page: Page, control: ElementHandle): Promise<FreeDialog | undefined> {
+  const dialog = currentFreeDialog(page);
+  if (!dialog || (await bookingDialogNode(page, control).catch(() => undefined)) !== dialog.node) return undefined;
+  const document = await mainDocumentLoader(page).catch(() => undefined);
+  return document === dialog.document && currentFreeDialog(page) === dialog ? dialog : undefined;
 }
 
 export function closeFreeDialog(page: Page): void {
@@ -84,12 +91,12 @@ function openFreeDialog(page: Page, dialog: FreeDialog): void {
   watchedDocuments.add(page);
   // A same-document navigation keeps the dialog; a new main document ends it.
   page.on('framenavigated', (frame) => {
-    if (frame !== page.mainFrame() || !freeDialogs.has(page)) return;
+    const active = currentFreeDialog(page);
+    if (frame !== page.mainFrame() || !active) return;
     void mainDocumentLoader(page)
-      .then((loader) => loader !== freeDialogs.get(page)?.document)
-      .catch(() => true)
-      .then((changed) => {
-        if (changed) freeDialogs.delete(page);
+      .catch(() => undefined)
+      .then((loader) => {
+        if (loader !== active.document && freeDialogs.get(page) === active) freeDialogs.delete(page);
       });
   });
 }
@@ -139,11 +146,19 @@ export async function pressFreeCheckout(
   );
   if (!admission) throw new BrowserActivationError('purchase_control');
   await intent.assertActive?.();
+  // Bind only a newly opened dialog. An unreadable page gets no later verification grant.
+  const canOpen =
+    checkout.books &&
+    (await element.ownerFrame()) === page.mainFrame() &&
+    (await bookingDialogNode(page)
+      .then((node) => node === undefined)
+      .catch(() => false));
   // The consent pass may have changed the form: the booking must still read as the same free one.
   const latest = await readFreeCheckout(page, element);
   if (!latest || latest.site !== checkout.site || JSON.stringify(latest.facts) !== facts)
     throw new BrowserActivationError('purchase_control');
   const document = await mainDocumentLoader(page).catch(() => undefined);
+  const opening = { kind: 'opening' } as const;
   const at = new Date().toISOString();
   const start = await scope.pressStarting(checkout, at);
   freePresses.set(scope.jobId, [
@@ -151,8 +166,10 @@ export async function pressFreeCheckout(
     { site: checkout.site, facts, at, pressedAt: start.pressedAt, page: new WeakRef(page) },
   ]);
   // Until the click runs, and again when it fails before dispatching, nothing reached the site.
+  const previous = currentFreeDialog(page);
   let reached = false;
   const press = async (): Promise<void> => {
+    freeDialogs.set(page, opening);
     reached = true;
     try {
       await operation();
@@ -162,24 +179,43 @@ export async function pressFreeCheckout(
     }
   };
   try {
-    await withApprovedPress(page, admission, () =>
-      guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press),
-    );
+    await guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press, { booking: admission });
   } finally {
     // A press that may have landed is never repeated, and an earlier dialog's admission never outlives it; one that
     // never ran leaves the job as it was.
     if (reached) {
-      freeDialogs.delete(page);
       await start.reached();
     } else {
+      if (freeDialogs.get(page) === opening) {
+        if (previous) freeDialogs.set(page, previous);
+        else freeDialogs.delete(page);
+      }
       if (earlier.length) freePresses.set(scope.jobId, earlier);
       else freePresses.delete(scope.jobId);
       await start.neverReached();
     }
   }
-  // A press that loaded a new document opened no dialog over the checkout: later steps are ordinary.
-  if (document && !page.isClosed() && (await mainDocumentLoader(page).catch(() => undefined)) === document)
-    openFreeDialog(page, { admission, document, until: Date.now() + FREE_DIALOG_MS });
+  // Teardown or another press can revoke the opening while any read is pending.
+  if (freeDialogs.get(page) === opening) {
+    const node =
+      canOpen && document && !page.isClosed() ? await bookingDialogNode(page).catch(() => undefined) : undefined;
+    const loader = node ? await mainDocumentLoader(page).catch(() => undefined) : undefined;
+    if (freeDialogs.get(page) === opening) {
+      if (node && document && document === loader) {
+        openFreeDialog(page, {
+          kind: 'verification',
+          document,
+          node,
+          until: Date.parse(at) + FREE_DIALOG_MS,
+          admission: {
+            kind: 'free',
+            matches: (url, resource) => admission.matches(url, resource) && isBookingConfirmation(url),
+            classify: admission.classify,
+          },
+        });
+      } else freeDialogs.delete(page);
+    }
+  }
   return {
     status: 'pressed',
     site: checkout.site,

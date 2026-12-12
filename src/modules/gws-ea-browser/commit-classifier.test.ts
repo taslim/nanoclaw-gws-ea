@@ -4,6 +4,7 @@ import {
   classifyCredentialControlFacts,
   classifyCredentialNavigation,
   classifyNavigationUrl,
+  isBookingConfirmation,
   pressesControl,
   type ActionClass,
 } from './control-policy.js';
@@ -14,7 +15,7 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { amazonRetailSignature, AMAZON_RETAIL } from './merchant-signatures.js';
 import * as isolatedFacts from './control-facts.js';
 import { resyReservationSignature } from './resy-signature.js';
-import { approvedPress, withApprovedPress } from './activation.js';
+import { approvedPress, withApprovedPress, type PaymentAdmission } from './activation.js';
 import * as consentEngine from './consent.js';
 import * as managementUrlPolicy from './management-url-policy.js';
 import {
@@ -484,6 +485,11 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
       for (const [requestId, endpoint] of [
         ['form-api', 'https://api.flights.example/preferences'],
         ['form-target', 'https://booking.example/preferences'],
+        ['other-service', 'https://forms.example/accept'],
+        ['spoofed-telemetry', 'https://m.stripe.com.other.example/6'],
+        ['other-path', 'https://m.stripe.com/preferences'],
+        ['challenge', 'https://hcaptcha.com/checkcaptcha'],
+        ['bank', 'https://api.stripe.com/v1/3ds2/authenticate'],
         ['telemetry', 'https://m.stripe.com/6'],
       ]) {
         fixture.gateEvents.get('Fetch.requestPaused')?.({
@@ -497,6 +503,11 @@ it('skips whole-form consent scans on clean in-form select changes while blockin
         expect(fixture.answers.get('form-api')).toBe('refused');
         expect(fixture.answers.get('form-target')).toBe('refused');
         expect(fixture.answers.get('telemetry')).toBe('continued');
+        expect(fixture.answers.get('challenge')).toBe('continued');
+        expect(fixture.answers.get('bank')).toBe('continued');
+        expect(fixture.answers.get('other-service')).toBe('refused');
+        expect(fixture.answers.get('spoofed-telemetry')).toBe('refused');
+        expect(fixture.answers.get('other-path')).toBe('refused');
         expect(fixture.answers.has('change-nav')).toBe(true);
         expect(fixture.answers.has('change-child-get')).toBe(true);
       });
@@ -746,6 +757,61 @@ it('decides a document under the purchase press that was approved when it paused
   await vi.waitFor(() => expect(fixture.answers.get('receipt')).toBe('continued'));
 });
 
+it('refuses an unknown reviewed checkout POST without labeling it a payment', async () => {
+  const fixture = guardedPageFixture(AMAZON_RETAIL.origin, { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  approveReviewedFixture();
+  const admission = await approvedPress(fixture.page, {} as ElementHandle, 'paid', amazonRetailSignature, undefined);
+  if (!admission) throw new Error('Missing reviewed admission');
+  await guard.runWithPolicy({}, () =>
+    withApprovedPress(fixture.page, admission, async () => {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: 'unknown',
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: AMAZON_RETAIL.origin + '/preferences/unrecognized', method: 'POST', headers: {} },
+      });
+      await vi.waitFor(() => expect(fixture.answers.get('unknown')).toBe('refused'));
+      expect(guard.reason()).toBe('purchase_control');
+      expect(guard.cause()).toBeUndefined();
+    }),
+  );
+});
+
+it('keeps verification on booking routes that do not carry another commit', () => {
+  const accepts = (path: string) => isBookingConfirmation(new URL(path, 'https://booking.example/'));
+  for (const path of ['/api/confirmbooking', '/3/book', '/bookings/42/confirm', '/api/reservations?party=2'])
+    expect(accepts(path), path).toBe(true);
+  for (const path of [
+    '/api/confirmbooking?place_order=1',
+    '/orders/1/place',
+    '/donate/book',
+    '/api/bookings?action=buy',
+    '/api/booking/search',
+  ])
+    expect(accepts(path), path).toBe(false);
+});
+
+it('requires admission for booking documents while permitting availability and slot searches', async () => {
+  const fixture = guardedPageFixture('https://tickets.example/', { frame: { id: 'fixture-page' } });
+  const guard = await ensureBrowserNavigationGuard(fixture.page);
+  await guard.runWithPolicy({}, async () => {
+    for (const path of ['/api/bookings', '/api/reservations/availability', '/api/bookings/slots/search']) {
+      fixture.gateEvents.get('Fetch.requestPaused')?.({
+        requestId: path,
+        frameId: 'fixture-page',
+        resourceType: 'Document',
+        request: { url: 'https://tickets.example' + path, method: 'POST', headers: {} },
+      });
+    }
+    await vi.waitFor(() => expect(fixture.answers.size).toBe(3));
+    expect(fixture.answers.get('/api/reservations/availability')).toBe('continued');
+    expect(fixture.answers.get('/api/bookings/slots/search')).toBe('continued');
+    expect(fixture.answers.get('/api/bookings')).toBe('refused');
+    expect(guard.cause()).toBe('pay_request');
+  });
+});
+
 it('lets a document no operation asked for load only as a GET on the leased site, judging a frame by its page', async () => {
   const fixture = guardedPageFixture('https://shop.example/deals', {
     frame: { id: 'fixture-page' },
@@ -778,6 +844,10 @@ it('lets a document no operation asked for load only as a GET on the leased site
   expect(await pause('https://widgets.example/vote', 'POST', 'widget-frame')).toBe('refused');
 });
 
+function freeAdmission(origin: string): PaymentAdmission<'free'> {
+  return { kind: 'free', matches: (target) => target.origin === origin, classify: (_url, route) => route };
+}
+
 describe("an ordinary action's script-request window", () => {
   afterEach(() => vi.useRealTimers());
 
@@ -798,12 +868,12 @@ describe("an ordinary action's script-request window", () => {
       ...fixture,
       guard,
       events,
-      async paymentPost(url = 'https://api.stripe.com/v1/charges') {
+      async paymentPost(url = 'https://api.stripe.com/v1/charges', resourceType = 'Fetch') {
         const requestId = String(fixture.answers.size);
         fixture.gateEvents.get('Fetch.requestPaused')?.({
           requestId,
           frameId: 'fixture-page',
-          resourceType: 'Fetch',
+          resourceType,
           request: { url, method: 'POST', headers: {} },
         });
         await vi.advanceTimersByTimeAsync(0);
@@ -823,15 +893,9 @@ describe("an ordinary action's script-request window", () => {
     const window = await windowFixture('tickets.example');
     const url = 'https://tickets.example/api/bookings';
     vi.useFakeTimers();
-    const press = withApprovedPress(
-      window.page,
-      {
-        kind: 'free',
-        matches: (target) => target.origin === new URL(url).origin,
-        classify: (_url, route) => route,
-      },
-      () => window.guard.duringAction(10_000, async () => undefined),
-    );
+    const press = window.guard.duringAction(10_000, async () => undefined, {
+      booking: freeAdmission(new URL(url).origin),
+    });
     await vi.advanceTimersByTimeAsync(700);
     await press;
     expect(await window.paymentPost(url)).toBe('continued');
@@ -839,6 +903,50 @@ describe("an ordinary action's script-request window", () => {
     window.events.emit('framenavigated', window.page.mainFrame());
     expect(await window.paymentPost(url)).toBe('refused');
     await vi.advanceTimersByTimeAsync(300);
+    await window.guard.actionsSettled();
+  });
+
+  it('expires the free grant after one second even while its navigation is still pending', async () => {
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/api/bookings';
+    const navigation = { isNavigationRequest: () => true, frame: () => window.page.mainFrame() };
+    vi.useFakeTimers();
+    const press = window.guard.duringAction(
+      10_000,
+      async () => {
+        window.events.emit('request', navigation);
+      },
+      { booking: freeAdmission(new URL(url).origin) },
+    );
+    await vi.advanceTimersByTimeAsync(999);
+    expect(await window.paymentPost(url)).toBe('continued');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(window.listening()).toBeGreaterThan(0);
+    expect(await window.paymentPost(url)).toBe('refused');
+    expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    window.events.emit('requestfinished', navigation);
+    await vi.advanceTimersByTimeAsync(50);
+    await press;
+    await window.guard.actionsSettled();
+  });
+
+  it('revokes a free document admission even when the native press is still pending', async () => {
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/orders/1/place';
+    vi.useFakeTimers();
+    const scope = window.guard.pushPolicyScope({});
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = window.guard.duringAction(10_000, () => pending, { booking: freeAdmission(new URL(url).origin) });
+    expect(await window.paymentPost(url, 'Document')).toBe('continued');
+    window.events.emit('framenavigated', window.page.mainFrame());
+    expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    release();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await run;
+    scope.pop();
     await window.guard.actionsSettled();
   });
 
@@ -1040,8 +1148,9 @@ it('admits the reviewed Resy booking API only for the free press’s script, nev
   const admission = await approvedPress(fixture.page, {} as ElementHandle, 'free', resyReservationSignature, undefined);
   if (!admission) throw new Error('Missing reviewed free admission');
   await guard.runWithPolicy({}, () =>
-    withApprovedPress(fixture.page, admission, () =>
-      guard.duringAction(300, async () => {
+    guard.duringAction(
+      300,
+      async () => {
         for (const resourceType of ['Fetch', 'Document']) {
           fixture.gateEvents.get('Fetch.requestPaused')?.({
             requestId: resourceType,
@@ -1053,7 +1162,8 @@ it('admits the reviewed Resy booking API only for the free press’s script, nev
         await vi.waitFor(() => expect(fixture.answers.size).toBe(2));
         expect(fixture.answers.get('Fetch')).toBe('continued');
         expect(fixture.answers.get('Document')).toBe('refused');
-      }),
+      },
+      { booking: admission },
     ),
   );
 });
@@ -1063,41 +1173,38 @@ it('limits a free checkout to merchant routes even for same-origin form POSTs an
   const fixture = guardedPageFixture(origin, { frame: { id: 'fixture-page' } });
   const guard = await ensureBrowserNavigationGuard(fixture.page);
   await guard.runWithPolicy({}, () =>
-    withApprovedPress(
-      fixture.page,
-      {
-        kind: 'free',
-        matches: (url) => url.origin === origin,
-        classify: (_url, route) => route,
-      },
-      () =>
-        guard.duringAction(300, async () => {
-          for (const resourceType of ['Fetch', 'Document']) {
-            for (const [path, answer] of [
-              ['/orders/1/place', 'continued'],
-              ['/api/bookings', 'continued'],
-              ['/api/bookings?action=change-password', 'refused'],
-              ['/api/charge?action=please-change-password-now', 'refused'],
-              ['/api/reservations?action=send-message', 'refused'],
-              ['/api/charge', 'refused'],
-              ['/events/42/payin/', 'refused'],
-              ['/checkout/pay', 'refused'],
-              ['/payment_methods', 'refused'],
-              ['/payment_intents/pi_fixture/confirm', 'refused'],
-              ['/payments/1/confirm', 'refused'],
-              ['/v1/payment_pages/cs_fixture/confirm', 'refused'],
-            ]) {
-              const requestId = resourceType + path;
-              fixture.gateEvents.get('Fetch.requestPaused')?.({
-                requestId,
-                frameId: 'fixture-page',
-                resourceType,
-                request: { url: origin + path, method: 'POST', headers: {} },
-              });
-              await vi.waitFor(() => expect(fixture.answers.get(requestId), requestId).toBe(answer));
-            }
+    guard.duringAction(
+      300,
+      async () => {
+        const expected = new Map<string, string>();
+        for (const resourceType of ['Fetch', 'Document']) {
+          for (const [path, answer] of [
+            ['/orders/1/place', 'continued'],
+            ['/api/bookings', 'continued'],
+            ['/api/bookings?action=change-password', 'refused'],
+            ['/api/charge?action=please-change-password-now', 'refused'],
+            ['/api/reservations?action=send-message', 'refused'],
+            ['/api/charge', 'refused'],
+            ['/events/42/payin/', 'refused'],
+            ['/checkout/pay', 'refused'],
+            ['/payment_methods', 'refused'],
+            ['/payment_intents/pi_fixture/confirm', 'refused'],
+            ['/payments/1/confirm', 'refused'],
+            ['/v1/payment_pages/cs_fixture/confirm', 'refused'],
+          ]) {
+            const requestId = resourceType + path;
+            fixture.gateEvents.get('Fetch.requestPaused')?.({
+              requestId,
+              frameId: 'fixture-page',
+              resourceType,
+              request: { url: origin + path, method: 'POST', headers: {} },
+            });
+            expected.set(requestId, answer);
           }
-        }),
+        }
+        await vi.waitFor(() => expect(fixture.answers).toEqual(expected));
+      },
+      { booking: freeAdmission(origin) },
     ),
   );
 });
@@ -1608,15 +1715,17 @@ it('applies the fixed takeover policy to documents and scripts, without carrying
     });
   pause('/slow');
   pause('/issuer/verify');
+  pause('/verify?__cf_chl_tk=check');
   pause('/book/confirmed');
   pause('/orders/1/place?__cf_chl_tk=check');
   pause('https://api.stripe.com/v1/payment_methods', 'XHR');
   pause('https://m.stripe.com/6', 'Ping');
-  await vi.waitFor(() => expect(fixture.answers.size).toBe(5));
+  await vi.waitFor(() => expect(fixture.answers.size).toBe(6));
   expect([...fixture.answers.entries()].sort()).toEqual([
     ['/book/confirmed', 'refused'],
     ['/issuer/verify', 'continued'],
     ['/orders/1/place?__cf_chl_tk=check', 'refused'],
+    ['/verify?__cf_chl_tk=check', 'continued'],
     ['https://api.stripe.com/v1/payment_methods', 'refused'],
     ['https://m.stripe.com/6', 'continued'],
   ]);
@@ -1642,7 +1751,14 @@ it('keeps a paused script under its original window across teardown, without cha
   const delayed = new Promise<boolean>((resolve) => {
     resume = () => resolve(false);
   });
-  vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockReturnValueOnce(delayed);
+  let received!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    received = resolve;
+  });
+  vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockImplementationOnce(() => {
+    received();
+    return delayed;
+  });
   await guard.runWithPolicy({}, () =>
     guard.duringAction(10, async () => {
       fixture.gateEvents.get('Fetch.requestPaused')?.({
@@ -1651,9 +1767,12 @@ it('keeps a paused script under its original window across teardown, without cha
         resourceType: 'Fetch',
         request: { url: 'https://api.stripe.com/v1/tokens', method: 'POST', headers: {} },
       });
+      await pending;
+      expect(fixture.answers.has('late')).toBe(false);
     }),
   );
   await guard.runWithPolicy({}, async () => {
+    expect(fixture.answers.has('late')).toBe(false);
     resume();
     await vi.waitFor(() => expect(fixture.answers.get('late')).toBe('refused'));
     expect(guard.reason()).toBeUndefined();
