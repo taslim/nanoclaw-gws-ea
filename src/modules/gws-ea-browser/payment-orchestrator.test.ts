@@ -515,6 +515,29 @@ describe('payment-orchestrator', () => {
     expect(sentCards).toHaveLength(1);
     expect(sentCards[0].content).toContain('verify-now');
     expect(enqueueCommit).not.toHaveBeenCalled();
+
+    const earlier = new Date(before + 60_000).toISOString();
+    pollAuthorization.mockResolvedValue({ ok: true, status: 'requires_action', nextAction, expiresAt: earlier });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    const updated = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(updated?.status_card_approval_id).not.toBe(intent?.status_card_approval_id);
+    const pending = await getDb().all<{ expires_at: string; question: string }>(
+      "SELECT expires_at,question FROM pending_approvals WHERE action = ? AND status = 'pending'",
+      BROWSER_PAYMENT_STATUS_ACTION,
+    );
+    expect(pending).toEqual([{ expires_at: earlier, question: expect.stringContaining('verify-now') }]);
+    const count = sentCards.length;
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(sentCards).toHaveLength(count);
+    const shortest = new Date(before + 30_000).toISOString();
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'pending', expiresAt: shortest });
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(
+      await getDb().all(
+        "SELECT expires_at,question FROM pending_approvals WHERE action = ? AND status = 'pending'",
+        BROWSER_PAYMENT_STATUS_ACTION,
+      ),
+    ).toEqual([{ expires_at: shortest, question: expect.stringContaining('verify-now') }]);
   });
 
   it('keeps the earliest verification deadline and ignores approval returned after expiry', async () => {

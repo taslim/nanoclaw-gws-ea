@@ -13,6 +13,7 @@ import type { PendingApproval } from '../../types.js';
 import { finishApprovalWithdrawal, detachApproval } from '../approvals/lifecycle.js';
 import { registerApprovalHandler, requestApproval, type RequestPicture } from '../approvals/index.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
+import { sendPrincipalNotice } from '../gws-ea-notices/index.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { BrowserActivationError } from './activation.js';
@@ -1169,6 +1170,20 @@ export async function executeProviderPaymentCommit(
       await intentStore.recordExternalRequestIdInIssuing(issuing.id, externalRequestId, created.expiresAt);
     }
 
+    const cancelled = () =>
+      abortPreCommit(['issuing'], 'cancelled', { status: 'withdrawn', reason: 'cancelled', repeat_safe: false });
+    const stopIfInactive = async (): Promise<Record<string, unknown> | undefined> => {
+      const current = await intentStore.get(issuing.id);
+      if (current?.state !== 'issuing' || current.cancel_requested === 1) return cancelled();
+      if (current.expires_at && current.expires_at <= new Date().toISOString()) {
+        return abortPreCommit(['issuing'], 'expired', { status: 'expired', repeat_safe: false });
+      }
+      return undefined;
+    };
+    const waitForCredential = async (step: VerificationStep, expiresAt?: string): Promise<Record<string, unknown>> => {
+      const outcome = await waitForProviderStep(db, orchestratorQueue?.(), issuing, provider, step, expiresAt);
+      return outcome ?? cancelled();
+    };
     const issued = await provider.issueCredential(externalRequestId, issuing.instrument_kind);
     if (!issued.ok) {
       if (
@@ -1176,20 +1191,10 @@ export async function executeProviderPaymentCommit(
         (issued.cause === 'requires_action' ||
           (issued.cause === 'card_not_issued' && issued.retryable && issuing.instrument_kind === 'card'))
       ) {
-        const outcome = await waitForProviderStep(
-          db,
-          orchestratorQueue?.(),
-          issuing,
-          provider,
+        return await waitForCredential(
           issued.cause === 'requires_action' ? (issued.nextAction ?? 'verification_pending') : 'card_pending',
           issued.expiresAt,
         );
-        if (outcome) return outcome;
-        return await abortPreCommit(['issuing'], 'cancelled', {
-          status: 'withdrawn',
-          reason: 'cancelled',
-          repeat_safe: false,
-        });
       }
       if (issued.cause === 'requires_action')
         return await abortPreCommit(['issuing'], 'not_approved', {
@@ -1207,32 +1212,23 @@ export async function executeProviderPaymentCommit(
       });
     }
 
-    // The principal can still cancel during verification or card retrieval. Retire the button
-    // before using the credential. The commit transaction also checks for an in-flight cancel.
-    const current = await intentStore.get(issuing.id);
-    if (current?.state !== 'issuing' || current.cancel_requested === 1) {
-      return await abortPreCommit(['issuing'], 'cancelled', {
-        status: 'withdrawn',
-        reason: 'cancelled',
-        repeat_safe: false,
-      });
-    }
-    if (current.expires_at && current.expires_at <= new Date().toISOString()) {
-      return await abortPreCommit(['issuing'], 'expired', { status: 'expired', repeat_safe: false });
-    }
-    if (current.approval_mode === 'external' && current.status_card_approval_id) {
-      await editOrWithdrawStatusCard(current, `Approved in ${provider.displayName}. Completing checkout…`);
-    }
+    const stopped = await stopIfInactive();
+    if (stopped) return stopped;
     const guard = await ensureBrowserNavigationGuard(page);
     let credential = issued.credential;
 
     // LPT branch: inject token BEFORE store.begin() (so exchange failure never creates a purchase_attempt).
     if (credential.kind === 'steering_token' && activeSurface.kind === 'steering_token') {
       let exchanged = false;
-      let cleanupFailed = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
+          // Only a completed cleanup reaches this retry. A challenge can still arrive here.
           const retry = await provider.issueCredential(externalRequestId, 'steering_token');
+          const afterRetry = await stopIfInactive();
+          if (afterRetry) return afterRetry;
+          if (!retry.ok && retry.cause === 'requires_action' && issuing.approval_mode === 'external') {
+            return await waitForCredential(retry.nextAction ?? 'verification_pending', retry.expiresAt);
+          }
           if (!retry.ok && retry.cause !== 'requires_action')
             logProviderFailure('Payment credential issue failed', issuing.id, provider.id, retry);
           if (!retry.ok || retry.credential.kind !== 'steering_token') break;
@@ -1249,16 +1245,13 @@ export async function executeProviderPaymentCommit(
         } finally {
           cleared = await clearActiveSecrets();
         }
-        if (!cleared) {
-          cleanupFailed = true;
-          exchanged = false;
-          break;
-        }
+        if (!cleared) return await abortPreCommit(['issuing'], 'lpt_cleanup_failed', lapsed());
+        const afterExchange = await stopIfInactive();
+        if (afterExchange) return afterExchange;
         if (exchanged) break;
       }
 
       if (!exchanged) {
-        if (cleanupFailed) return await abortPreCommit(['issuing'], 'lpt_cleanup_failed', lapsed());
         const moved = await intentStore.abortToRevokingOrAborted(issuing.id, ['issuing'], 'lpt_exchange_failed');
         await authorityStore.settleRequestedCancellationForJob(context.job.id);
         let revoked = true;
@@ -1294,6 +1287,11 @@ export async function executeProviderPaymentCommit(
       }
     }
 
+    // Keep the live Cancel button through token exchange and any retry that may need verification.
+    // The commit transaction rechecks cancellation and expiry after the card edit.
+    if (issuing.approval_mode === 'external' && issuing.status_card_approval_id) {
+      await editOrWithdrawStatusCard(issuing, `Approved in ${provider.displayName}. Completing checkout…`);
+    }
     const beforeConfirmations = await helpers.readConfirmationBaseline(page, approvedFacts);
 
     let claimed: RegionWatchClaim | undefined;
@@ -1581,7 +1579,13 @@ async function waitForProviderStep(
       `requires_action_${action.resolution}`,
     );
     if (!moved) return undefined;
-    await editOrWithdrawStatusCard(moved, renderNonResumableNextActionMessage(provider, action));
+    const instructions = renderNonResumableNextActionMessage(provider, action);
+    const card = await detachIntentStatusCard(moved);
+    if (card) await finishApprovalWithdrawal(card, instructions);
+    if (!card?.platform_message_id || !card.channel_type || !card.platform_id) {
+      // Immediate approval never posted a card. Keep the verification URL in the principal's DM.
+      await sendPrincipalNotice(instructions, 'payment-verification-restart');
+    }
     await store.clearStatusCard(moved.id);
     if (moved.state === 'revoking') {
       await revokeIntentInProvider(db, moved, { queue, skipStatusCardUpdate: true });
@@ -1599,22 +1603,34 @@ async function waitForProviderStep(
   }
   const waiting = await store.waitForVerification(intent, { providerExpiry, actionExpiry: action?.expiresAt });
   if (!waiting) return undefined;
-  // Keep a delivered verification link visible while the card is being issued. Repeated
-  // identical polls must not send a new DM or withdraw the principal's Cancel button.
-  if (
-    waiting.expires_at &&
-    waiting.expires_at > new Date().toISOString() &&
-    (!waiting.status_card_approval_id ||
-      !waiting.next_action_json ||
-      (action && JSON.stringify(step) !== waiting.next_action_json))
-  ) {
-    const job = await new BrowserStore(db).getJob(waiting.job_id);
-    const facts = JSON.parse(waiting.facts_json) as PurchaseFacts;
-    const terms = declaredPaymentTerms(facts);
-    if (job && terms)
-      await postExternalStatusCard(job.browser_session_id, waiting, provider, facts, terms, { nextAction: step }, db);
-  }
+  await refreshVerificationCard(db, waiting, provider, step);
   return { status: 'requires_action', provider: provider.displayName, site: waiting.site, repeat_safe: false };
+}
+
+async function refreshVerificationCard(
+  db: DbDriver,
+  waiting: PaymentIntentRow,
+  provider: BrowserPaymentProvider,
+  step: VerificationStep,
+): Promise<void> {
+  if (!waiting.expires_at || waiting.expires_at <= new Date().toISOString()) return;
+  const card = waiting.status_card_approval_id ? await getPendingApproval(waiting.status_card_approval_id) : undefined;
+  // A later card-pending response must not displace a verification link the principal still needs.
+  const nextAction =
+    typeof step === 'object' || !waiting.next_action_json
+      ? step
+      : (JSON.parse(waiting.next_action_json) as VerificationStep);
+  if (
+    card?.status === 'pending' &&
+    card.expires_at === waiting.expires_at &&
+    JSON.stringify(nextAction) === waiting.next_action_json
+  )
+    return;
+  const job = await new BrowserStore(db).getJob(waiting.job_id);
+  const facts = JSON.parse(waiting.facts_json) as PurchaseFacts;
+  const terms = declaredPaymentTerms(facts);
+  if (job && terms)
+    await postExternalStatusCard(job.browser_session_id, waiting, provider, facts, terms, { nextAction }, db);
 }
 
 export async function pollExternalPaymentIntentsOnce(
@@ -1701,7 +1717,7 @@ export async function pollExternalPaymentIntentsOnce(
       }
       failingPolls.delete(intent.id);
 
-      if (polled.status === 'pending' || polled.status === 'approved') {
+      if (polled.status === 'approved' || (polled.status === 'pending' && intent.state !== 'requires_action')) {
         await intentStore.shortenExpiry(intent, polled.expiresAt);
       }
       if (polled.status === 'approved') {
@@ -1711,7 +1727,7 @@ export async function pollExternalPaymentIntentsOnce(
         continue;
       }
 
-      if (polled.status === 'requires_action') {
+      if (polled.status === 'requires_action' || (polled.status === 'pending' && intent.state === 'requires_action')) {
         const outcome = await waitForProviderStep(
           db,
           queue,
