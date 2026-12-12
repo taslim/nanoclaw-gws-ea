@@ -506,6 +506,21 @@ export async function recordRegionCheck(
   });
 }
 
+/** A booking with incomplete facts may still be the watched table. Use the same test before spending or refusing. */
+export async function matchingRegionWatch(
+  db: DbDriver,
+  input: { jobId: string; site: string; booking?: GenericBookingFacts },
+): Promise<WatchRow | undefined> {
+  if (!(await db.hasTable('gws_ea_browser_watches'))) return undefined;
+  const live = await db.all<WatchRow>(
+    "SELECT * FROM gws_ea_browser_watches WHERE job_id = ? AND site = ? AND region_json IS NOT NULL AND status IN ('armed','checking','preparing') ORDER BY created_at,id",
+    input.jobId,
+    input.site,
+  );
+  const { booking } = input;
+  return booking ? live.find((candidate) => !regionBookingOutside(boundsOf(candidate), booking)) : live[0];
+}
+
 /**
  * A commit a region watch's errand makes on the watched site other than through the watch's own authority spends the
  * job's one booking claim as that authority would: the watch stops checking, and the commit's outcome ends it. A
@@ -525,14 +540,7 @@ export async function claimRegionWatchCommit(
     booking?: GenericBookingFacts;
   },
 ): Promise<RegionWatchClaim | undefined> {
-  if (!(await db.hasTable('gws_ea_browser_watches'))) return undefined;
-  const live = await db.all<WatchRow>(
-    "SELECT * FROM gws_ea_browser_watches WHERE job_id = ? AND site = ? AND region_json IS NOT NULL AND status IN ('armed','checking','preparing') ORDER BY created_at,id",
-    input.jobId,
-    input.site,
-  );
-  const { booking } = input;
-  const watch = booking ? live.find((candidate) => !regionBookingOutside(boundsOf(candidate), booking)) : live[0];
+  const watch = await matchingRegionWatch(db, input);
   if (!watch) return undefined;
   const claimed = await db.run(
     "UPDATE gws_ea_browser_watch_job_claims SET state = 'committing',watch_id = ?,attempt_id = ?,request_id = ?,commit_started_at = ? WHERE job_id = ? AND state = 'available'",

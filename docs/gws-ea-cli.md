@@ -611,7 +611,13 @@ destination and encoded form fields, including hidden cart IDs. A native form
 can submit to its own page by default. Without a declared destination, only a
 reviewed merchant integration can authorize a script to place an order.
 Another action, a main-frame navigation or a handoff ends the permission.
-If the press opens a dialog with a one-time code field during that interval,
+
+If the host cannot verify a form or order submission, it stops before clicking
+and leaves any matching watch’s booking available. A booking without a form
+can still open a verification dialog and make ordinary requests when no active
+region watch matches. That step cannot submit an order or spend a watch’s booking.
+
+If a free press opens a dialog with a one-time code field within that second,
 the assistant has up to 15 minutes to submit the code in that same dialog.
 A receipt, a different button or a replacement dialog cannot use that permission.
 

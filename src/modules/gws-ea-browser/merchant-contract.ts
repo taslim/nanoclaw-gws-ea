@@ -19,13 +19,16 @@ export interface CardNeeded {
   readonly total?: string;
 }
 
+/** A formless guest step can open a verification dialog, but grants no submission or watch authority. */
+export type FreeSubmission = CheckoutSubmission | { readonly destination: 'ordinary' };
+
 /**
  * `free` and `card_needed` come only from the generic signature; `facts_incomplete` names what could not be read,
  * as does a reviewed flow whose page no longer matches it.
  */
 export type MerchantCheckoutRead =
   | { status: 'ready'; facts: PurchaseFacts; element: ElementHandle; regions?: CheckoutRegions }
-  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle; submission?: CheckoutSubmission }
+  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle; submission: FreeSubmission }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: readonly string[] }
   | { status: 'terms_unavailable' | 'checkout_lapsed' };

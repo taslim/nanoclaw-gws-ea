@@ -43,6 +43,7 @@ import {
 import type {
   CardNeeded,
   CheckoutRegions,
+  FreeSubmission,
   MerchantCheckoutRead,
   MerchantPurchaseEvidence,
   MerchantSignature,
@@ -169,7 +170,7 @@ interface Line {
 }
 
 export type GenericDecision =
-  | { status: 'free'; facts: FreeCommitFacts }
+  | { status: 'free'; facts: FreeCommitFacts; submission: FreeSubmission }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: string[] }
   | { status: 'ready'; facts: PurchaseFacts; regions: CheckoutRegions };
@@ -641,8 +642,17 @@ export function decideGenericCheckout(
     // A free press needs a predictable submission before it can claim a watch.
     if (read.facts.tag === 'input' && read.facts.type === 'image')
       return { status: 'facts_incomplete', missing: ['a confirmation button without click coordinates'] };
+    // Only a genuinely formless booking can open a guest dialog without a submission.
+    // A failed form or link read must never become an ordinary step.
+    const { submission } = read.region;
+    if (
+      !submission &&
+      (read.region.kind === 'form' || read.facts.href !== null || !booking || !VOCABULARY.bookingControl.test(label))
+    )
+      return { status: 'facts_incomplete', missing: ['a verifiable checkout submission'] };
     return {
       status: 'free',
+      submission: submission ?? { destination: 'ordinary' },
       facts: {
         flowId: GENERIC_FLOW_ID,
         site: context.merchant,
@@ -953,7 +963,7 @@ async function readGenericPurchase(
     switch (decision.status) {
       case 'free':
         kept = true;
-        return { status: 'free', facts: decision.facts, element, submission: read.region.submission };
+        return { ...decision, element };
       case 'ready':
         kept = true;
         return { status: 'ready', facts: decision.facts, element, regions: decision.regions };

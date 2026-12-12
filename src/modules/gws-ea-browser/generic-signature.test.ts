@@ -17,6 +17,7 @@ import { decideGenericCheckout, pressRefusal, type GenericDecision } from './gen
 import { evidenceMatchesAttempt } from './reconciliation.js';
 
 const NOW = Date.parse('2026-10-17T12:00:00.000Z');
+const submission = { destination: 'declared', digest: 'a'.repeat(64) } as const;
 const locator = {
   role: 'button' as const,
   name: 'Place order',
@@ -72,6 +73,7 @@ function read(shown: Shown): CheckoutRead {
     },
     region: {
       kind: 'form',
+      submission,
       label: shown.label ?? 'Place order',
       controlBox: { x: 10, y: 400, width: 120, height: 30 },
       lines: shown.lines.map((text, index) => ({ text, box: { x: 10, y: 20 * index, width: 300, height: 18 } })),
@@ -302,6 +304,24 @@ describe('the free-commit test', () => {
     });
   });
 
+  it('distinguishes a formless booking from an unreadable form, link or order', () => {
+    const checkout = read(table);
+    const context = { merchant: 'table.example', locator, controlBox: checkout.region.controlBox };
+    const form = { ...checkout.region, submission: undefined };
+    const document = { ...form, kind: 'document' as const };
+    const link = { ...checkout.facts, tag: 'a', href: 'https://table.example/book' };
+    const missing = { status: 'facts_incomplete', missing: ['a verifiable checkout submission'] };
+    expect(decideGenericCheckout({ ...checkout, region: form }, context)).toEqual(missing);
+    expect(decideGenericCheckout({ ...checkout, region: document, facts: link }, context)).toEqual(missing);
+    expect(decideGenericCheckout({ ...checkout, region: { ...document, label: 'Place order' } }, context)).toEqual(
+      missing,
+    );
+    expect(decideGenericCheckout({ ...checkout, region: document }, context)).toMatchObject({
+      status: 'free',
+      submission: { destination: 'ordinary' },
+    });
+  });
+
   it('frees a booking that states no money and offers no way to pay, whatever the page says outside its form', () => {
     const decision = decide(
       {
@@ -318,6 +338,7 @@ describe('the free-commit test', () => {
     );
     expect(decision).toEqual({
       status: 'free',
+      submission,
       facts: {
         flowId: 'generic-checkout-v1',
         site: 'table.example',

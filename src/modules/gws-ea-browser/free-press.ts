@@ -17,8 +17,8 @@ import { mainDocumentLoader, pageFieldHoldsHostSecret } from './page-privacy.js'
 /** The job a free checkout's press belongs to, and what the press spends. */
 export interface FreePressScope {
   readonly jobId: string;
-  /** Runs once every check has passed, immediately before the press: claims what a booking spends in the job. */
-  pressStarting(checkout: FreeCheckout, at: string): Promise<FreePressStart>;
+  /** Claims what the booking spends, or refuses a formless step that would need a watch claim. */
+  pressStarting(checkout: FreeCheckout, at: string): Promise<FreePressStart | undefined>;
 }
 
 /** A free press about to run, and how what it claimed settles. */
@@ -180,7 +180,12 @@ export async function pressFreeCheckout(
   await intent.assertActive?.();
   // The consent pass may have changed the form: the booking must still read as the same free one.
   const latest = await readFreeCheckout(page, element);
-  if (!latest || latest.site !== checkout.site || JSON.stringify(latest.facts) !== facts)
+  if (
+    !latest ||
+    latest.site !== checkout.site ||
+    latest.submission.destination !== checkout.submission.destination ||
+    JSON.stringify(latest.facts) !== facts
+  )
     throw new BrowserActivationError('purchase_control');
   const flow = reviewedMerchantFlow(new URL(page.url()));
   const admission = await approvedPress(
@@ -188,7 +193,7 @@ export async function pressFreeCheckout(
     element,
     'free',
     flow,
-    latest.facts.flowId === genericCheckoutSignature.id ? latest : undefined,
+    latest.submission.destination === 'reviewed' ? undefined : { origin: latest.origin, submission: latest.submission },
   );
   if (!admission) throw new BrowserActivationError('purchase_control');
   const document =
@@ -197,7 +202,8 @@ export async function pressFreeCheckout(
       : undefined;
   const opening = { kind: 'opening' } as const;
   const at = new Date().toISOString();
-  const start = await scope.pressStarting(checkout, at);
+  const start = await scope.pressStarting(latest, at);
+  if (!start) throw new BrowserActivationError('purchase_control');
   freePresses.set(scope.jobId, [
     ...earlier,
     { site: checkout.site, facts, at, pressedAt: start.pressedAt, page: new WeakRef(page) },

@@ -3,7 +3,7 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
-import type { CheckoutSubmission } from './control-facts.js';
+import type { FreeSubmission } from './merchant-contract.js';
 import type { ActionClass, ReviewedMerchantFlow } from './control-policy.js';
 import type { HeldRequest } from './document-gate.js';
 import { genericCheckoutSignature } from './generic-signature.js';
@@ -87,7 +87,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   checkout:
     | {
         readonly origin: string;
-        readonly submission?: CheckoutSubmission;
+        readonly submission?: FreeSubmission;
         readonly allowedSites?: readonly string[];
       }
     | undefined,
@@ -113,6 +113,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   const frame = await element.ownerFrame();
   if (
     !checkout ||
+    (kind === 'free' && !checkout.submission) ||
     !frame ||
     !URL.canParse(frame.url()) ||
     new URL(frame.url()).origin !== checkout.origin ||
@@ -123,7 +124,13 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   const matches: PaymentAdmission['matches'] = (url, resource, request) => {
     if (kind === 'free') {
       const { submission } = checkout;
-      if (!submission || url.origin !== checkout.origin || request.body === undefined) return false;
+      if (
+        !submission ||
+        submission.destination === 'ordinary' ||
+        url.origin !== checkout.origin ||
+        request.body === undefined
+      )
+        return false;
       if (resource === 'script' && submission.destination !== 'declared') return false;
       if (request.method === 'POST' && request.body) {
         const type = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1];

@@ -771,7 +771,7 @@ describe('a region watch', () => {
     ]);
 
   /** A free press of a table at The Larder, from errand `job`'s request `request`. */
-  function larderPress(job: BrowserJob, request: string) {
+  async function larderPress(job: BrowserJob, request: string) {
     const context = {
       kind: 'request',
       request: { id: request },
@@ -781,10 +781,13 @@ describe('a region watch', () => {
     const checkout: FreeCheckout = {
       site: 'larder.example',
       origin: 'https://larder.example',
+      submission: { destination: 'reviewed' },
       facts: { site: 'larder.example', control: { label: 'Reserve' } } as unknown as FreeCheckout['facts'],
       books: true,
     };
-    return freePressScope(context).pressStarting(checkout, '2026-11-10T03:05:00.000Z');
+    const start = await freePressScope(context).pressStarting(checkout, '2026-11-10T03:05:00.000Z');
+    if (!start) throw new Error('Expected the reviewed booking to claim the watch');
+    return start;
   }
 
   it('ends the watch a free press claimed once it may have reached the site, leaving no attempt for main to record or wait on', async () => {
