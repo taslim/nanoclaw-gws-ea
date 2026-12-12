@@ -84,6 +84,7 @@ import * as loginStoreModule from './login-store.js';
 import { prepareMerchantPage } from './merchant-read.js';
 import { observePage } from './observe.js';
 import { openWebFixture, refIn, type OpenWebFixture } from './open-web-native-fixture.js';
+import * as pagePrivacy from './page-privacy.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
 import {
   BROWSER_PAYMENT_STATUS_ACTION,
@@ -96,6 +97,7 @@ import {
   registerBrowserPaymentProvider,
   type BrowserPaymentProvider,
 } from './payment-provider.js';
+import * as paymentSubmit from './payment-submit.js';
 import { recordPurchaseOutcome } from './purchase-outcome.js';
 import { reconcilePurchaseAttempt } from './reconciliation.js';
 import {
@@ -552,6 +554,30 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(JSON.stringify(committed)).not.toContain(lpt);
   }, 30_000);
 
+  it('stops before steering exchange and releases the hold if the deadline passes during token setup', async () => {
+    const authority = await approveSteeringCheckout();
+    const intents = new PaymentIntentStore(getDb());
+    const intent = await intents.activeForJob(job.id);
+    const guard = await ensureBrowserNavigationGuard(page);
+    const register = pagePrivacy.registerPagePaymentSecrets;
+    const exchange = vi.spyOn(paymentSubmit, 'injectSteeringToken');
+    vi.spyOn(pagePrivacy, 'registerPagePaymentSecrets').mockImplementationOnce(async (...args) => {
+      const secrets = await register(...args);
+      const current = await intents.get(intent!.id);
+      expect(current?.state).toBe('issuing');
+      await intents.shortenExpiry(current!, new Date().toISOString());
+      return secrets;
+    });
+    const outcome = await executeAuthorizedPurchase(await makeContext('late-token'), authority);
+    expect(outcome).toMatchObject({ status: 'expired', repeat_safe: false });
+    expect(exchange.mock.calls.length).toBe(0);
+    expect(guard.hasSubmissionHold()).toBe(false);
+    expect(await page.locator('#lpt-in').inputValue()).toBe('');
+    expect(await intents.get(intent!.id)).toMatchObject({ state: 'aborted', abort_reason: 'expired' });
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    await assertNoSecretInDb([LINK_TEST_PAY_TOKEN]);
+  }, 30_000);
+
   it('keeps the same authorization and Cancel button when a steering retry needs verification', async () => {
     const authority = await approveSteeringCheckout();
     const link = getBrowserPaymentProvider('link')!;
@@ -913,6 +939,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       external_request_id: initial?.external_request_id,
     });
     const deadline = Date.parse(held!.expires_at!);
+    expect((await new PurchaseAuthorityStore(getDb()).get(authority))?.expires_at).toBe(held?.expires_at);
     expect(deadline).toBeGreaterThanOrEqual(before + 300_000);
     expect(deadline).toBeLessThanOrEqual(Date.now() + 300_000);
     expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(true);
@@ -999,6 +1026,52 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     }
   }, 45_000);
 
+  it('caps the verification wait at the existing purchase authority deadline', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('short-authority');
+    const cutoff = new Date(Date.now() + 90_000).toISOString();
+    await getDb().run('UPDATE gws_ea_browser_authorities SET expires_at = ? WHERE id = ?', cutoff, authority);
+    writeControl({ linkScenario: 'card-approved-without-card' });
+    const result = await executeAuthorizedPurchase(await makeContext('short-authority-issue'), authority);
+    expect(result).toMatchObject({ status: 'requires_action' });
+    const waiting = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(waiting?.expires_at).toBe(cutoff);
+    expect((await new PurchaseAuthorityStore(getDb()).get(authority))?.expires_at).toBe(cutoff);
+    expect(
+      await getDb().get(
+        'SELECT expires_at FROM pending_approvals WHERE approval_id = ?',
+        waiting!.status_card_approval_id,
+      ),
+    ).toEqual({ expires_at: cutoff });
+  }, 30_000);
+
+  it('expires a restart response received after the initial credential request crossed its deadline', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    const authority = await approveNestedCheckout('late-restart');
+    const intents = new PaymentIntentStore(getDb());
+    const link = getBrowserPaymentProvider('link')!;
+    vi.spyOn(link, 'issueCredential').mockImplementationOnce(async () => {
+      const current = await intents.activeForJob(job.id);
+      await intents.shortenExpiry(current!, new Date().toISOString());
+      return { ok: false, cause: 'requires_action', nextAction: fundingAction };
+    });
+    const result = await executeAuthorizedPurchase(await makeContext('late-restart-issue'), authority);
+    expect(result).toEqual({ status: 'expired', repeat_safe: false });
+    expect(sentCards.some((card) => card.content.includes(fundingAction.actionUrl))).toBe(false);
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+  }, 30_000);
+
+  const fundingAction = {
+    type: 'funding_missing',
+    displayMessage: 'Add a funding card in Link',
+    actionUrl: 'https://app.link.com/add-funding-card',
+    resolution: 'create_new_spend_request_after_completion',
+    expiresAt: null,
+  } as const;
+
   it.each(['immediate', 'polled'] as const)(
     'delivers restart instructions privately after %s approval',
     verifyRestart,
@@ -1016,13 +1089,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
       ok: false,
       cause: 'requires_action',
-      nextAction: {
-        type: 'funding_missing',
-        displayMessage: 'Add a funding card in Link',
-        actionUrl: 'https://app.link.com/add-funding-card',
-        resolution: 'create_new_spend_request_after_completion',
-        expiresAt: null,
-      },
+      nextAction: fundingAction,
     });
     const ref = refIn(await observePage(page, async () => undefined), 'Pay');
     const outcome = await purchase('issue-needs-restart', ref, {

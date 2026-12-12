@@ -50,6 +50,13 @@ export interface PaymentNextAction {
   readonly expiresAt: string | null;
 }
 
+export function needsNewAuthorization(action: PaymentNextAction): boolean {
+  return (
+    action.resolution === 'create_new_spend_request' ||
+    action.resolution === 'create_new_spend_request_after_completion'
+  );
+}
+
 export type PaymentAuthorizationStatus =
   'pending' | 'requires_action' | 'approved' | 'declined' | 'expired' | 'cancelled';
 

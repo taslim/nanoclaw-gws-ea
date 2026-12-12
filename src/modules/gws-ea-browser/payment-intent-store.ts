@@ -4,26 +4,41 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import {
+  needsNewAuthorization,
   normalizePaymentIsoTimestamp,
   type PaymentApprovalMode,
   type PaymentAuthorizationStatus,
   type PaymentInstrumentKind,
+  type PaymentNextAction,
 } from './payment-provider.js';
 
 const TABLE = 'gws_ea_browser_payment_intents';
 
+interface VerificationResponse {
+  readonly providerExpiry?: string;
+  readonly action?: PaymentNextAction;
+  readonly now?: Date;
+}
+
+type VerificationTransition =
+  | { readonly kind: 'expired' }
+  | { readonly kind: 'waiting'; readonly intent: PaymentIntentRow }
+  | { readonly kind: 'restart'; readonly intent: PaymentIntentRow; readonly action: PaymentNextAction };
+
 /** A later poll, a replacement verification link or a restart can shorten this wait, never renew it. */
 export function verificationDeadline(
   intent: PaymentIntentRow,
-  providerExpiry?: string,
-  actionExpiry?: string | null,
-  now = Date.now(),
+  response: VerificationResponse,
+  authorityExpiry?: string,
 ): string {
-  const limit = new Date(now + 5 * 60_000).toISOString();
-  return [intent.expires_at, providerExpiry, actionExpiry].reduce<string>((end, raw) => {
-    const expiry = normalizePaymentIsoTimestamp(raw);
-    return expiry && expiry < end ? expiry : end;
-  }, limit);
+  const limit = new Date((response.now?.getTime() ?? Date.now()) + 5 * 60_000).toISOString();
+  return [intent.expires_at, response.providerExpiry, response.action?.expiresAt, authorityExpiry].reduce<string>(
+    (end, raw) => {
+      const expiry = normalizePaymentIsoTimestamp(raw);
+      return expiry && expiry < end ? expiry : end;
+    },
+    limit,
+  );
 }
 
 export type PaymentIntentState =
@@ -443,13 +458,11 @@ export class PaymentIntentStore {
     );
   }
 
-  /** Park only the observed step. The same authority and provider request survive a delayed credential. */
-  async waitForVerification(
+  /** Decide expiry, restart or parking under the same lock, before sending any verification instructions. */
+  async applyVerificationStep(
     observed: PaymentIntentRow,
-    options: { readonly providerExpiry?: string; readonly actionExpiry?: string | null; readonly now?: Date } = {},
-  ): Promise<PaymentIntentRow | undefined> {
-    const now = options.now ?? new Date();
-    const timestamp = now.toISOString();
+    response: VerificationResponse = {},
+  ): Promise<VerificationTransition | undefined> {
     return this.db.transaction(async () => {
       const current = await this.get(observed.id);
       if (
@@ -462,8 +475,42 @@ export class PaymentIntentStore {
       ) {
         return undefined;
       }
-      const deadline = verificationDeadline(current, options.providerExpiry, options.actionExpiry, now.getTime());
-      if (current.state === 'requires_action' && current.expires_at === deadline) return current;
+      const authority = current.authority_id
+        ? await this.db.get<{ expires_at: string }>(
+            `SELECT expires_at FROM gws_ea_browser_authorities WHERE id = ? AND payment_intent_id = ? AND state = 'live'`,
+            current.authority_id,
+            current.id,
+          )
+        : undefined;
+      if (current.authority_id && !authority) return undefined;
+      const now = response.now ?? new Date();
+      const timestamp = now.toISOString();
+      const deadline = verificationDeadline(current, { ...response, now }, authority?.expires_at);
+      if (deadline <= timestamp) {
+        // Issuance aborts immediately. A poll leaves the expired row for its end-of-pass sweep.
+        await this.shortenExpiry(current, deadline);
+        return { kind: 'expired' };
+      }
+      if (response.action && needsNewAuthorization(response.action)) {
+        const moved = await this.abortToRevokingOrAborted(
+          current.id,
+          [current.state],
+          `requires_action_${response.action.resolution}`,
+          { now },
+        );
+        return moved ? { kind: 'restart', intent: moved, action: response.action } : undefined;
+      }
+      if (authority && deadline < authority.expires_at) {
+        await this.db.run(
+          `UPDATE gws_ea_browser_authorities SET expires_at = ? WHERE id = ? AND state = 'live' AND expires_at > ?`,
+          deadline,
+          current.authority_id,
+          deadline,
+        );
+      }
+      if (current.state === 'requires_action' && current.expires_at === deadline) {
+        return { kind: 'waiting', intent: current };
+      }
       const result = await this.db.run(
         `UPDATE ${TABLE}
          SET state = 'requires_action', expires_at = ?, updated_at = ?
@@ -473,7 +520,8 @@ export class PaymentIntentStore {
         current.id,
         current.state,
       );
-      return result.changes ? this.get(current.id) : undefined;
+      const waiting = result.changes ? await this.get(current.id) : undefined;
+      return waiting ? { kind: 'waiting', intent: waiting } : undefined;
     });
   }
 

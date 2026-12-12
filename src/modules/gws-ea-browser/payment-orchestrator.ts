@@ -59,6 +59,7 @@ import {
 } from './payment-intent-store.js';
 import {
   getBrowserPaymentProvider,
+  needsNewAuthorization,
   onPaymentProviderDisconnected,
   resolveActivePaymentProvider,
   validatePublicHttpsUrl,
@@ -243,13 +244,6 @@ export function buildAuthorizationRequest(
 }
 
 type VerificationStep = PaymentNextAction | 'card_pending' | 'verification_pending';
-
-function needsNewAuthorization(action: PaymentNextAction): boolean {
-  return (
-    action.resolution === 'create_new_spend_request' ||
-    action.resolution === 'create_new_spend_request_after_completion'
-  );
-}
 
 export function renderExternalStatusCard(input: {
   readonly providerName: string;
@@ -769,7 +763,7 @@ export async function startPaymentIntent(
       nextActionJson: created.nextAction ? JSON.stringify(created.nextAction) : undefined,
       expiresAt:
         created.status === 'requires_action'
-          ? verificationDeadline(claimed.intent, created.expiresAt, created.nextAction?.expiresAt)
+          ? verificationDeadline(claimed.intent, { providerExpiry: created.expiresAt, action: created.nextAction })
           : created.expiresAt,
     });
     await authorityStore.settleRequestedCancellationForJob(context.job.id);
@@ -1170,21 +1164,21 @@ export async function executeProviderPaymentCommit(
       await intentStore.recordExternalRequestIdInIssuing(issuing.id, externalRequestId, created.expiresAt);
     }
 
-    const cancelled = () =>
-      abortPreCommit(['issuing'], 'cancelled', { status: 'withdrawn', reason: 'cancelled', repeat_safe: false });
-    const stopIfInactive = async (): Promise<Record<string, unknown> | undefined> => {
+    const assertIssuingActive = async (): Promise<void> => {
       const current = await intentStore.get(issuing.id);
-      if (current?.state !== 'issuing' || current.cancel_requested === 1) return cancelled();
-      if (current.expires_at && current.expires_at <= new Date().toISOString()) {
-        return abortPreCommit(['issuing'], 'expired', { status: 'expired', repeat_safe: false });
-      }
-      return undefined;
+      if (current?.state !== 'issuing' || current.cancel_requested === 1) throw new PurchaseAuthorityError('cancelled');
+      const now = new Date().toISOString();
+      if (authority.expires_at <= now || (current.expires_at && current.expires_at <= now))
+        throw new PurchaseAuthorityError('expired');
     };
     const waitForCredential = async (step: VerificationStep, expiresAt?: string): Promise<Record<string, unknown>> => {
       const outcome = await waitForProviderStep(db, orchestratorQueue?.(), issuing, provider, step, expiresAt);
-      return outcome ?? cancelled();
+      if (!outcome) throw new PurchaseAuthorityError('cancelled');
+      if (outcome.status === 'expired') throw new PurchaseAuthorityError('expired');
+      return outcome;
     };
     const issued = await provider.issueCredential(externalRequestId, issuing.instrument_kind);
+    await assertIssuingActive();
     if (!issued.ok) {
       if (
         issuing.approval_mode === 'external' &&
@@ -1212,8 +1206,6 @@ export async function executeProviderPaymentCommit(
       });
     }
 
-    const stopped = await stopIfInactive();
-    if (stopped) return stopped;
     const guard = await ensureBrowserNavigationGuard(page);
     let credential = issued.credential;
 
@@ -1224,8 +1216,7 @@ export async function executeProviderPaymentCommit(
         if (attempt > 0) {
           // Only a completed cleanup reaches this retry. A challenge can still arrive here.
           const retry = await provider.issueCredential(externalRequestId, 'steering_token');
-          const afterRetry = await stopIfInactive();
-          if (afterRetry) return afterRetry;
+          await assertIssuingActive();
           if (!retry.ok && retry.cause === 'requires_action' && issuing.approval_mode === 'external') {
             return await waitForCredential(retry.nextAction ?? 'verification_pending', retry.expiresAt);
           }
@@ -1238,7 +1229,13 @@ export async function executeProviderPaymentCommit(
         releaseHold = holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
         let cleared = false;
         try {
-          const injectRes = await injectSteeringToken(page, activeSurface, credential.token, context.assertActive);
+          // Guard setup and renderer lookups can each outlast the payment. The finally block
+          // always clears registered secrets and releases the destination hold before revocation.
+          await assertIssuingActive();
+          const injectRes = await injectSteeringToken(page, activeSurface, credential.token, async () => {
+            await context.assertActive();
+            await assertIssuingActive();
+          });
           if (injectRes.status === 'exchanged') {
             exchanged = true;
           }
@@ -1246,8 +1243,7 @@ export async function executeProviderPaymentCommit(
           cleared = await clearActiveSecrets();
         }
         if (!cleared) return await abortPreCommit(['issuing'], 'lpt_cleanup_failed', lapsed());
-        const afterExchange = await stopIfInactive();
-        if (afterExchange) return afterExchange;
+        await assertIssuingActive();
         if (exchanged) break;
       }
 
@@ -1501,6 +1497,19 @@ export async function executeProviderPaymentCommit(
         reason: error instanceof BrowserActivationError ? error.reason : 'pre_press_error',
       });
     }
+    if (!beginCommitted && externalRequestId && error instanceof PurchaseAuthorityError) {
+      if (error.reason === 'expired')
+        return await abortPreCommit(['issuing', 'approved_ready'], 'expired', {
+          status: 'expired',
+          repeat_safe: false,
+        });
+      if (error.reason === 'cancelled')
+        return await abortPreCommit(['issuing', 'approved_ready'], 'cancelled', {
+          status: 'withdrawn',
+          reason: 'cancelled',
+          repeat_safe: false,
+        });
+    }
     if (!settled) {
       let orphanId = externalRequestId ?? undefined;
       let forceRevoking = orphanId !== undefined;
@@ -1569,21 +1578,20 @@ async function waitForProviderStep(
   provider: BrowserPaymentProvider,
   step: VerificationStep,
   providerExpiry?: string,
-): Promise<VerificationOutcome | undefined> {
+): Promise<VerificationOutcome | { status: 'expired'; repeat_safe: false } | undefined> {
   const store = new PaymentIntentStore(db);
-  const action = typeof step === 'object' ? step : undefined;
-  if (action && needsNewAuthorization(action)) {
-    const moved = await store.abortToRevokingOrAborted(
-      intent.id,
-      [intent.state],
-      `requires_action_${action.resolution}`,
-    );
-    if (!moved) return undefined;
+  const transition = await store.applyVerificationStep(intent, {
+    providerExpiry,
+    action: typeof step === 'object' ? step : undefined,
+  });
+  if (!transition) return undefined;
+  if (transition.kind === 'expired') return { status: 'expired', repeat_safe: false };
+  if (transition.kind === 'restart') {
+    const { intent: moved, action } = transition;
     const instructions = renderNonResumableNextActionMessage(provider, action);
     const card = await detachIntentStatusCard(moved);
-    if (card) await finishApprovalWithdrawal(card, instructions);
-    if (!card?.platform_message_id || !card.channel_type || !card.platform_id) {
-      // Immediate approval never posted a card. Keep the verification URL in the principal's DM.
+    if (!card || !(await finishApprovalWithdrawal(card, instructions))) {
+      // Missing or deleted cards cannot carry the link. Keep it in the principal's DM.
       await sendPrincipalNotice(instructions, 'payment-verification-restart');
     }
     await store.clearStatusCard(moved.id);
@@ -1601,8 +1609,7 @@ async function waitForProviderStep(
       repeat_safe: true,
     };
   }
-  const waiting = await store.waitForVerification(intent, { providerExpiry, actionExpiry: action?.expiresAt });
-  if (!waiting) return undefined;
+  const waiting = transition.intent;
   await refreshVerificationCard(db, waiting, provider, step);
   return { status: 'requires_action', provider: provider.displayName, site: waiting.site, repeat_safe: false };
 }

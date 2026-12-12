@@ -1123,6 +1123,7 @@ export async function injectSteeringToken(
     );
     const baselineMatches = typeof baselineRes.result.value === 'string' ? baselineRes.result.value : '';
 
+    await assertActive?.();
     const injected = await bounded(
       target.session.send('Runtime.callFunctionOn', {
         objectId: resolvedObjectId,

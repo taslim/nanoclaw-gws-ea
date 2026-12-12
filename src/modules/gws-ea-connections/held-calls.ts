@@ -990,7 +990,7 @@ export async function resolveHeldCallFromWeb(
   }
   const threadId = await resolveCardThreadId(approval);
   const canEditCard = Boolean(approval.platform_message_id && approval.channel_type && approval.platform_id);
-  let cardEdit: Promise<void> | undefined;
+  let cardEdit: ReturnType<typeof editApprovalCard> | undefined;
   const handled = await handleApprovalsResponse({
     questionId: approval.approval_id,
     value: decision === 'approve' ? APPROVE_OPTION : REJECT_OPTION,

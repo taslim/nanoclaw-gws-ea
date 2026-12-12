@@ -199,10 +199,10 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     const pollable = await intentStore.listPollableExternalIntents();
     expect(pollable.map((row) => row.id)).toEqual(['pi-1']);
 
-    const stepped = await intentStore.waitForVerification(pending.intent, {
+    const stepped = await intentStore.applyVerificationStep(pending.intent, {
       providerExpiry: new Date(Date.now() + 60_000).toISOString(),
     });
-    expect(stepped?.state).toBe('requires_action');
+    expect(stepped).toMatchObject({ kind: 'waiting', intent: { state: 'requires_action' } });
 
     const promoted = await intentStore.promoteApproved('pi-1', { authorityId: 'auth-1' });
     expect(promoted?.state).toBe('approved_ready');
@@ -337,7 +337,7 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     const issuing = await intentStore.claimIssuing('pi-cancel-issuing');
     expect(issuing?.state).toBe('issuing');
     await intentStore.requestIntentCancel(issuing!.id, 'principal_cancelled');
-    expect(await intentStore.waitForVerification(issuing!)).toBeUndefined();
+    expect(await intentStore.applyVerificationStep(issuing!)).toBeUndefined();
     expect(await intentStore.markCommittingInTx(issuing!.id)).toBe(false);
   });
 
@@ -349,12 +349,12 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     const start = new Date();
     const deadline = new Date(start.getTime() + 300_000);
     const first = await intentStore.claimIssuing(id);
-    const waiting = await intentStore.waitForVerification(first!, { now: start });
-    expect(waiting?.expires_at).toBe(deadline.toISOString());
+    const waiting = await intentStore.applyVerificationStep(first!, { now: start });
+    expect(waiting).toMatchObject({ kind: 'waiting', intent: { expires_at: deadline.toISOString() } });
     await intentStore.promoteApproved(id);
     const second = await intentStore.claimIssuing(id);
-    const again = await intentStore.waitForVerification(second!, { now: new Date(start.getTime() + 240_000) });
-    expect(again?.expires_at).toBe(waiting?.expires_at);
+    const again = await intentStore.applyVerificationStep(second!, { now: new Date(start.getTime() + 240_000) });
+    expect(again).toMatchObject({ kind: 'waiting', intent: { expires_at: deadline.toISOString() } });
     await intentStore.promoteApproved(id);
     await intentStore.claimIssuing(id);
     expect(await intentStore.markCommittingInTx(id, deadline)).toBe(false);
