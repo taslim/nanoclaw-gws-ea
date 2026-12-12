@@ -1,17 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { catalogCard } from './catalog-card.js';
 import { catalogOutput } from './catalog-output.js';
-import { canonicalArgsHash } from './canonical.js';
+import { shopCheckout } from './shop-checkout.js';
 import type { RecentRelayResult } from './store.js';
 import { chowdeckExample, chowdeckArgs, structuredResult, linkMethodsExample } from './testing/catalog-examples.js';
 import pinnedLink from './testing/link-tools.json' with { type: 'json' };
 
 const now = Date.parse('2030-01-01T12:00:00Z');
-function row(toolName: string, result: unknown, args: Record<string, unknown> = {}): RecentRelayResult {
+function row(toolName: string, result: unknown): RecentRelayResult {
   return {
     id: 'call',
     toolName,
-    argsHash: canonicalArgsHash(args).hash,
     outcomeJson: JSON.stringify(result),
     updatedAt: new Date(now).toISOString(),
   };
@@ -35,7 +34,8 @@ describe('Chowdeck approval contract', () => {
         ],
       }),
     );
-    const card = confirm([quoteRow(chowdeckExample()), restaurants]);
+    const failedSearch = row('search_restaurants', structuredResult({ status: 'error' }));
+    const card = confirm([quoteRow(chowdeckExample()), failedSearch, restaurants]);
     expect(card).toMatchObject({
       kind: 'linked',
       title: 'Place this Chowdeck order for NGN 8,500?',
@@ -217,28 +217,21 @@ describe('other catalog approval contracts', () => {
         },
       ],
     };
-    const render = (value: unknown, store = 'books.myshopify.com') =>
-      catalogCard(
-        'shop',
-        'complete_checkout',
-        {
-          shop: 'books.myshopify.com',
-          id: 'checkout1',
-          checkout: { payment: { instruments: [{ ...instrument, selected: true }] } },
-        },
-        [row('get_checkout', { structuredContent: value }, { shop: store, id: 'checkout1' })],
-        now,
-      );
+    const selected = {
+      shop: 'books.myshopify.com',
+      id: 'checkout1',
+      checkout: { payment: { instruments: [{ ...instrument, selected: true }] } },
+    };
+    const render = (value: unknown) =>
+      catalogCard('shop', 'complete_checkout', selected, [], now, shopCheckout(selected, { structuredContent: value }));
     expect(render(checkout)).toMatchObject({
       kind: 'linked',
-      title: 'Place this order through Shop?',
-      lines: [
-        '"books.myshopify.com"',
-        JSON.stringify(summary),
-        'Review the payment method and store terms before approving.',
-      ],
+      title: 'Place this Shop order?',
+      lines: ['From "books.myshopify.com"', JSON.stringify(summary), 'I’ll ask again if the order changes.'],
     });
-    expect(render(checkout, 'another.myshopify.com').kind).toBe('fallback');
+    expect(
+      catalogCard('shop', 'complete_checkout', selected, [row('get_checkout', structuredResult(checkout))], now).kind,
+    ).toBe('fallback');
     for (const fields of [
       { id: 'checkout10' },
       { status: 'completed' },

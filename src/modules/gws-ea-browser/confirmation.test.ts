@@ -37,6 +37,18 @@ describe('the confirmation reader', () => {
   });
 
   it('keeps payment evidence separate from order evidence', () => {
+    const incomplete = lines('Payment successful', 'Confirmation number PAY123', 'Complete your shipping details');
+    expect(confirmationEvidence(PAGE, incomplete, [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, incomplete, [], 'charge')).toMatchObject({ reference: 'PAY123' });
+    expect(confirmationEvidence(PAGE, lines('Thank you!', 'Confirmation #PAY123'), [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, lines('Booking confirmed', 'Confirmation #BK555'), [], 'order')).toMatchObject({
+      reference: 'BK555',
+    });
+    expect(
+      confirmationEvidence(PAGE, lines('Thank you for your booking!', 'Booking reference: AS-204'), [], 'order'),
+    ).toMatchObject({
+      reference: 'AS-204',
+    });
     const text = lines('Payment successful', 'Transaction ID: PAY-123', 'Complete order');
     expect(confirmationEvidence(PAGE, text, [])).toMatchObject({ reference: 'PAY-123' });
     expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();

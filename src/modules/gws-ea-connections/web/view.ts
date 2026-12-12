@@ -34,6 +34,9 @@ import { escapeInvisibleChars, hasAnyInvisible } from '../held-card.js';
 import type { HeldAppCallPayload, PendingHeldCallItem } from '../held-calls.js';
 import type { ConnectionsListing } from '../operations.js';
 import { operatorServerHost } from '../operator.js';
+import { shopDisplay } from '../shop-checkout.js';
+import { readJson } from '../catalog-output.js';
+import { isRecord } from '../../../gws-ea/validation.js';
 import { CONNECTIONS_PAGE_SCRIPT } from './client.js';
 import {
   APP_ID_PATTERN,
@@ -1020,8 +1023,15 @@ function heldCallView(held: HeldCallViewData, assistant: string): string {
         : '<span class="resolved-mark"></span>';
     return `${BACK}<div class="held-main">${heading}${meta}</div><div class="held-resolved">${mark}<p>${escapeHtml(heldResolutionText(resolution, assistant))}</p><a class="resolved-link" href="/connections" data-navigation>Back to Connections</a></div>`;
   }
-  const args = shownValues(payload.canonicalArgs);
-  const context = payload.appContext ? shownValues(payload.appContext.text) : undefined;
+  const shopOrder =
+    payload.toolName === 'complete_checkout' && (payload.shopTermsHash !== undefined || entry?.id === 'shop');
+  const reviewValues = (text: string) => {
+    if (!shopOrder) return shownValues(text);
+    const value = readJson(text);
+    return shownValues(JSON.stringify(isRecord(value) ? shopDisplay(value) : {}));
+  };
+  const args = reviewValues(payload.canonicalArgs);
+  const context = payload.appContext ? reviewValues(payload.appContext.text) : undefined;
   const hiddenNotice =
     args.hidden || context?.hidden === true
       ? '<p class="notice"><span><strong>Hidden characters detected.</strong> Shown as [U+...] below.</span></p>'
@@ -1032,7 +1042,7 @@ function heldCallView(held: HeldCallViewData, assistant: string): string {
       : '';
   const custom = !entry;
   const source = `<p class="held-source"><code>${escapeHtml(payload.toolName)}</code>${custom ? `<span aria-hidden="true">·</span><span>${escapeHtml(payload.appHost)}</span>` : ''}</p>`;
-  const details = `<aside class="held-details" aria-labelledby="held-details-heading"><h2 class="section-title" id="held-details-heading">Details</h2>${hiddenNotice}${valuesBlock(args, 'Details', 'held-args-code')}${source}${fromApp}</aside>`;
+  const details = `<aside class="held-details" aria-labelledby="held-details-heading"><h2 class="section-title" id="held-details-heading">Details</h2>${hiddenNotice}${valuesBlock(args, 'Details', shopOrder ? undefined : 'held-args-code')}${source}${fromApp}</aside>`;
   const actions = renderActionBar(
     `${decisionForm(held.approvalId, 'approve')}${decisionForm(held.approvalId, 'reject')}`,
   );

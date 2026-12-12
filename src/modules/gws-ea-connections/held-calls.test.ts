@@ -102,7 +102,7 @@ let editedCards: Array<{ messageId: string; text: string }>;
 let nextMsgId: number;
 
 beforeAll(async () => {
-  endpoints = await startFakeEndpoints(['mcp.food.example.test', 'api.chowdeck.com']);
+  endpoints = await startFakeEndpoints(['mcp.food.example.test', 'api.chowdeck.com', 'mcp.shop.com']);
 });
 
 afterAll(async () => {
@@ -129,7 +129,11 @@ function readMainMessages(): Array<{ id: string; content: Record<string, unknown
   }
 }
 
-async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL, CONFIRM_TOOL], url = FOOD_URL) {
+async function setupFoodApp(
+  tools: readonly FakeToolDefinition[] = [PREPARE_TOOL, CONFIRM_TOOL],
+  url = FOOD_URL,
+  webHostname: () => Promise<string | undefined> = async () => HOSTNAME,
+) {
   const fake = new FakeMcpApp({
     appUrl: url,
     issuer: new URL(url).origin,
@@ -158,7 +162,7 @@ async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL
 
   const holdHandler = createHoldCallHandler({
     store,
-    webHostname: async () => HOSTNAME,
+    webHostname,
   });
   relay = startAppRelay({
     store,
@@ -197,6 +201,55 @@ async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL
   ]);
 
   return { app: connected.app, fake };
+}
+
+async function setupShop() {
+  const { app, fake } = await setupFoodApp(
+    ['get_checkout', 'complete_checkout', 'create_spend_request', 'get_spend_request'].map((name) => ({
+      name,
+      inputSchema: { type: 'object' },
+    })),
+    'https://mcp.shop.com/',
+  );
+  const tools = (await store.readAppTools(app.id))!.tools;
+  await store.applyToolLabels(
+    app.id,
+    tools.map(({ name, definitionHash }) => ({
+      name,
+      definitionHash,
+      label: name === 'get_checkout' ? 'just_do' : 'ask_first',
+      source: name === 'get_checkout' ? 'sorter' : 'floor',
+      reason: name === 'get_checkout' ? 'Read order' : 'Place order',
+    })),
+  );
+  const instrument = { id: 'saved-1', type: 'shop_pay', credential: { type: 'shop_token' } };
+  const order = {
+    id: 'checkout-secret',
+    status: 'ready_for_complete',
+    currency: 'CAD',
+    totals: [{ type: 'total', amount: 1200 }],
+    line_items: [{ item: { id: 'book' }, quantity: 1 }],
+    fulfillment: { destination: 'Example Road' },
+    payment: { instruments: [instrument] },
+    messages: [{ type: 'warning', code: 'checkout_summary', content: 'Pay CAD 12 for one book?' }],
+  };
+  const args = {
+    shop: 'books.myshopify.com',
+    id: order.id,
+    checkout: { payment: { instruments: [{ ...instrument, selected: true }] } },
+  };
+  fake.onToolCall = (call) =>
+    call.name === 'get_checkout' ? structuredResult(order) : structuredResult({ status: 'completed' });
+  const request = {
+    serverKey: app.serverKey,
+    session: mainSession,
+    toolName: 'complete_checkout',
+    args,
+    requestId: 'shop-order',
+  };
+  const submit = () => relay!.callTool(request);
+  const orders = () => fake.toolCalls.filter((call) => call.name === 'complete_checkout').map((call) => call.arguments);
+  return { app, fake, order, args, submit, orders };
 }
 
 async function respondToCard(approvalId: string, value: 'approve' | 'reject', reason?: string): Promise<void> {
@@ -247,7 +300,117 @@ afterEach(async () => {
 });
 
 describe('held ask-first calls', () => {
-  it.each(['recognized', 'changed', 'oversized'] as const)(
+  it.each(['total', 'item', 'destination', 'currency', 'disclosure'])(
+    'asks again when the Shop %s changes, even with the same summary',
+    async (field) => {
+      const { fake, order, args, submit, orders } = await setupShop();
+      expect(await submit()).toMatchObject({ status: 'held' });
+      expect(await submit()).toMatchObject({ status: 'held' });
+      const [card] = deliveredCards;
+      if (field === 'total') order.totals[0].amount++;
+      if (field === 'item') order.line_items[0].item.id = 'different-book';
+      if (field === 'destination') order.fulfillment.destination = 'Other Road';
+      if (field === 'currency') order.currency = 'USD';
+      if (field === 'disclosure') order.messages.push({ type: 'warning', code: 'terms', content: 'Final sale' });
+      await Promise.all([respondToCard(card.questionId, 'approve'), respondToCard(card.questionId, 'approve')]);
+      expect(orders()).toEqual([]);
+      expect(deliveredCards).toHaveLength(2);
+      expect(card.question).toContain('Pay CAD 12');
+      expect(card.question).not.toMatch(/checkout-secret|shop_token/);
+      expect(fake.toolCalls[0].arguments).toEqual({ shop: args.shop, id: args.id });
+      const replacement = deliveredCards[1];
+      expect(replacement.questionId).not.toBe(card.questionId);
+      expect(replacement.question).toContain('The order changed');
+      expect(replacement.question).not.toContain('Pay CAD 12');
+      expect(await submit()).toMatchObject({ status: 'held', approvalId: replacement.questionId });
+      expect(JSON.parse((await getPendingHeldCallApproval(replacement.questionId))!.payload.appContext!.text)).toEqual(
+        order,
+      );
+      await respondToCard(card.questionId, 'approve');
+      expect(orders()).toEqual([]);
+      await resolveHeldCallFromWeb(replacement.questionId, 'approve');
+      expect(orders()).toEqual([args]);
+      expect(await submit()).toMatchObject({ status: 'completed' });
+      expect(deliveredCards).toHaveLength(2);
+      expect(orders()).toEqual([args]);
+    },
+  );
+
+  it('resumes a changed Shop order after interruption and never reopens a rejected replacement', async () => {
+    const { app, order, submit, orders } = await setupShop();
+    await submit();
+    const approvalId = deliveredCards[0].questionId;
+    const { payload } = (await getPendingHeldCallApproval(approvalId))!;
+    await transitionPendingApprovalStatus(approvalId, 'pending', 'approved');
+    await store.claimApprovedCall({
+      approvalId,
+      invocationId: payload.invocationId,
+      appId: app.id,
+      grantGeneration: payload.grantGeneration,
+      toolName: payload.toolName,
+      definitionHash: payload.definitionHash,
+      argsHash: payload.argsHash,
+    });
+    await store.settleRelayCall(approvalId, {
+      state: 'unsent',
+      outcomeJson: JSON.stringify({ reason: 'shop_order_changed' }),
+      at: new Date().toISOString(),
+    });
+    order.totals[0].amount = 1750;
+    order.messages[0].content = 'Pay CAD 17.50 for one book?';
+    await resumeApprovedApprovals();
+    expect(deliveredCards).toHaveLength(2);
+    expect(deliveredCards[1].question).toContain('Pay CAD 17.50');
+    await respondToCard(deliveredCards[1].questionId, 'reject');
+    expect(await submit()).toMatchObject({ status: 'unsent', reason: 'rejected' });
+    expect(deliveredCards).toHaveLength(2);
+    expect(orders()).toEqual([]);
+  });
+
+  it('respects a Shop checkout read that the principal put behind approval', async () => {
+    const { app, submit, fake } = await setupShop();
+    const tool = (await store.getTool(app.id, 'get_checkout'))!;
+    await store.applyToolLabels(app.id, [
+      {
+        name: tool.name,
+        definitionHash: tool.definitionHash,
+        label: 'ask_first',
+        source: 'floor',
+        reason: 'Review first',
+      },
+    ]);
+    expect(await submit()).toMatchObject({ status: 'unsent', reason: 'shop_unavailable' });
+    expect(fake.toolCalls).toHaveLength(0);
+  });
+
+  it.each(['summary', 'fallback'])('keeps the original Shop approval for %s formatting drift', async (shape) => {
+    const { order, submit, orders, args, fake } = await setupShop();
+    if (shape === 'fallback') order.messages = [];
+    await submit();
+    if (shape === 'fallback') expect(deliveredCards[0].title).toBe('Allow this action once?');
+    order.messages = [{ type: 'warning', code: 'checkout_summary', content: '**CAD 12** for one book' }];
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(fake.toolCalls.map((call) => call.name)).toEqual(['get_checkout', 'get_checkout', 'complete_checkout']);
+    expect(orders()).toEqual([args]);
+    expect(deliveredCards).toHaveLength(1);
+  });
+
+  it.each(['failed', 'completed', 'wrong_id', 'removed_card'])(
+    'does not charge when the Shop recheck returns %s',
+    async (kind) => {
+      const { fake, order, submit, orders } = await setupShop();
+      await submit();
+      if (kind === 'failed') fake.onToolCall = () => ({ content: [], isError: true });
+      if (kind === 'completed') order.status = 'completed';
+      if (kind === 'wrong_id') order.id = 'different';
+      if (kind === 'removed_card') order.payment.instruments = [];
+      await respondToCard(deliveredCards[0].questionId, 'approve');
+      expect(orders()).toEqual([]);
+      expect(deliveredCards).toHaveLength(1);
+    },
+  );
+
+  it.each(['recognized', 'changed', 'oversized', 'offline'] as const)(
     'preserves approval and exact dispatch for a %s Chowdeck response',
     async (shape) => {
       const { app, fake } = await setupFoodApp(
@@ -267,6 +430,7 @@ describe('held ask-first calls', () => {
           },
         ],
         'https://api.chowdeck.com/mcp',
+        shape === 'offline' ? async () => undefined : undefined,
       );
       const quote = chowdeckExample(new Date(Date.now() + 300_000).toISOString());
       if (shape === 'oversized') {
@@ -318,17 +482,24 @@ describe('held ask-first calls', () => {
       const [card] = deliveredCards;
       expect(card.options.map((option) => option.value)).toEqual(['approve', 'reject', 'reject_with_reason']);
       expect(card.title.length + card.question.length).toBeLessThanOrEqual(MAX_CARD_QUESTION_LENGTH);
-      expect(card.question).toContain(`https://${HOSTNAME}/connections/held/`);
-      if (shape === 'recognized') {
+      if (shape === 'offline') {
+        expect(card.question).toContain(args.checkout_id);
+        expect(card.question).toContain(args.fingerprint);
+        expect(card.question).not.toContain('/connections/held/');
+      } else expect(card.question).toContain(`https://${HOSTNAME}/connections/held/`);
+      expect(card.question).not.toMatch(/850000|35000|700000|Unverified price/);
+      if (shape !== 'changed') {
         expect(card.title).toBe('Place this Chowdeck order for NGN 8,500?');
-        expect(card.question).toContain('2 × "Jollof rice"');
+        if (shape !== 'oversized') expect(card.question).toContain('2 × "Jollof rice"');
+        else expect(card.question).toContain('Review all items');
         expect(card.question).toContain('Chowdeck quote expires ');
-        expect(card.question).not.toMatch(
-          /Unverified|checkout_|fingerprint|Earlier result|provider summary|confirm_checkout/,
-        );
+        if (shape !== 'offline')
+          expect(card.question).not.toMatch(
+            /Unverified|checkout_|fingerprint|Earlier result|provider summary|confirm_checkout/,
+          );
       } else {
         expect(card.title).toBe('Allow this action once?');
-        expect(card.question).toContain('Tool: "confirm_checkout"');
+        expect(card.question).toContain('Check the order and total');
       }
       const pending = await getPendingHeldCallApproval(card.questionId);
       expect(JSON.parse(pending!.payload.canonicalArgs)).toEqual(args);

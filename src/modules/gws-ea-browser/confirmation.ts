@@ -40,9 +40,13 @@ export const TOTAL_WORD = String.raw`(?<!\bsub[\s-]?)\btotal\b`;
 function confirmationWords(purpose: 'order' | 'charge') {
   const payment = purpose === 'charge' ? '|payment' : '';
   const paymentReferences = purpose === 'charge' ? '|receipt|transaction' : '';
+  const confirmation =
+    purpose === 'charge'
+      ? String.raw`\bconfirmation\b`
+      : String.raw`\b(?:order|booking|reservation|registration|ticket|purchase)\s+confirmation\b|\bthank(?:s|\s+you)\s+for\s+(?:your\s+|the\s+)?(?:order|booking|reservation|registration|purchase)\b`;
   return {
     confirmed: new RegExp(
-      String.raw`\bthank(?:s|\s+you)\b|\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:all\s+set|booked|confirmed|registered)\b|\bconfirmation\b`,
+      String.raw`\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:all\s+set|booked|confirmed|registered)\b|${confirmation}`,
       'iu',
     ),
     /** A labelled number: the label, then a token of letters, digits and dashes that holds a digit. */
@@ -192,9 +196,12 @@ function referencesIn(
         .replace(/\b(?:payment|transaction|card)\s+(?:confirmation|reference|receipt)\b/giu, ' '),
     );
   const words = purpose === 'order' ? ORDER_WORDS : CHARGE_WORDS;
-  if (purpose === 'baseline' || lines.some((line) => words.confirmed.test(line))) {
+  const confirmed = purpose === 'baseline' || lines.some((line) => words.confirmed.test(line));
+  if (confirmed || lines.some((line) => /\bthank(?:s|\s+you)\b/iu.test(line))) {
     for (const line of lines) {
       for (const match of line.matchAll(words.reference)) {
+        // A bare "Thank you" and an unspecified confirmation can both come from the payment processor.
+        if (purpose === 'order' && !confirmed && /^(?:confirmation|reference)\b/iu.test(match[0])) continue;
         if (match[1]) references.push(match[1]);
       }
     }

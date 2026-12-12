@@ -1282,6 +1282,29 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(await waitForPaymentResult(limited, page, facts, baseline, noReceipt)).toEqual({ kind: 'unconfirmed' });
   }, 30_000);
 
+  it.each(['Payment successful', 'Still working'])(
+    'retains the observed status if the tab closes after “%s”',
+    async (text) => {
+      serveNestedProcessorCheckout();
+      await gotoGuarded('https://events.example/e2e/checkout', 'payment-tab-close');
+      await frameAt('checkout-modal')
+        .locator('#done')
+        .evaluate((node, value) => (node.textContent = value), text);
+      const context = await makeContext('tab-close');
+      const result = await waitForPaymentResult(
+        context,
+        page,
+        { site: 'events.example', origin: 'https://accept.authorize.net' },
+        { kind: 'quiet' },
+        async () => {
+          await page.close();
+          return undefined;
+        },
+      );
+      expect(result.kind).toBe(text === 'Payment successful' ? 'merchant_reported_paid' : 'unconfirmed');
+    },
+  );
+
   it('remembers a brief merchant payment success when the next page has no receipt', async () => {
     serveNestedProcessorCheckout();
     await gotoGuarded('https://events.example/e2e/checkout', 'brief-payment');

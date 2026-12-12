@@ -122,5 +122,5 @@ export async function waitForPaymentResult<T>(
     }
     await delay(Math.min(POLL_MS, remaining), undefined, { signal: context.signal });
   }
-  return { kind: 'unconfirmed' };
+  return { kind: seen === 'reported' ? 'merchant_reported_paid' : 'unconfirmed' };
 }

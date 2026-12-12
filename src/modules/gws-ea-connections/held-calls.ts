@@ -36,7 +36,9 @@ import { readWebPolicy } from '../gws-ea-web/policy.js';
 import type { WebReadiness } from '../gws-ea-web/runtime.js';
 import { canonicalArgsHash } from './canonical.js';
 import { catalogEntryFor } from './catalog.js';
-import { catalogCard, shopCheckoutContext, type CatalogCard } from './catalog-card.js';
+import { catalogCard, type CatalogCard } from './catalog-card.js';
+import { catalogOutput, readJson } from './catalog-output.js';
+import { shopDisplay, type ShopCheckout } from './shop-checkout.js';
 import {
   capUtf16,
   escapeInvisibleChars,
@@ -53,7 +55,7 @@ import {
   type HoldCallInput,
   type RelayCallOutcome,
 } from './relay.js';
-import type { ConnectionsStore, RecentRelayResult, RelayInvocationRecord } from './store.js';
+import type { ConnectionsStore, RecentRelayResult, RelayCallRecord, RelayInvocationRecord } from './store.js';
 
 export const HELD_APP_CALL_ACTION = 'app_tool_call';
 const APP_TOOL_ASK_ACTION_NAME = 'app_tool_ask';
@@ -74,6 +76,7 @@ export interface HeldAppCallContext {
 }
 
 export interface HeldAppCallPayload {
+  readonly shopTermsHash?: string;
   readonly viewId?: string;
   readonly invocationId: string;
   readonly appId: string;
@@ -314,18 +317,24 @@ async function buildHeldCallCard(input: HeldCardInput): Promise<BuiltHeldCallCar
   return { kind: 'card', title, question: trimmedParts.join('\n') };
 }
 
+function shopSummary(document: unknown): string | undefined {
+  const result = catalogOutput('shop', 'get_checkout', { structuredContent: document });
+  return result.kind === 'checkout' ? result.summary : undefined;
+}
+
 async function presentCall(
   input: HoldCallInput,
   recent: readonly RecentRelayResult[],
   needles: ReadonlySet<string>,
   options: Pick<HeldCardInput, 'viewId' | 'readHostname' | 'expiresAt' | 'timezone'>,
   now: number,
+  review?: ShopCheckout,
 ): Promise<{ card: BuiltHeldCallCard; appContext: HeldAppCallContext | null }> {
   const entry = catalogEntryFor(input.app);
   let preview: CatalogCard | undefined;
   if (entry) {
     try {
-      preview = catalogCard(entry.id, input.tool.name, input.args, recent, now);
+      preview = catalogCard(entry.id, input.tool.name, input.args, recent, now, review);
       // eslint-disable-next-line no-catch-all/no-catch-all -- provider data must never prevent the standard review
     } catch {
       preview = { kind: 'fallback', reason: 'arguments' };
@@ -340,39 +349,81 @@ async function presentCall(
   }
   let hostname: Promise<string | undefined> | undefined;
   const readHostname = () => (hostname ??= options.readHostname().catch(() => undefined));
+  const detailsUrl = (host: string) => `https://${host}/connections/held/${encodeURIComponent(options.viewId)}`;
+  const chowdeckOrder = entry?.id === 'chowdeck' && input.tool.name === 'confirm_checkout';
+  const changed =
+    input.shopReview?.kind === 'changed'
+      ? ['The order changed. Review the updated details in Shop before approving.']
+      : [];
+  // Shop may leave an old summary in place after the order changes. Only show new wording on a replacement.
+  if (review && input.shopReview?.kind === 'changed') {
+    const previous = parseHeldCallPayload(input.shopReview.previous.payload)?.appContext;
+    if (!previous || shopSummary(readJson(previous.text)) === shopSummary(review.document)) preview = undefined;
+  }
   if (preview && preview.kind !== 'fallback') {
     const source = preview.kind === 'linked' ? preview.source : null;
     const host = source ? await readHostname() : undefined;
-    if (!source || (host && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
+    // If there is no private page, a verified Chowdeck order can show the exact call below its naira breakdown.
+    const inline = chowdeckOrder && !host ? renderCompactArgs(input.args) : undefined;
+    if (!source || ((host || (inline && !inline.hasInvisible)) && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
       const deadline =
         preview.kind === 'linked' && preview.quoteExpiresAt && preview.quoteExpiresAt < options.expiresAt
           ? `Chowdeck quote expires ${formatLocalTimeWithZone(preview.quoteExpiresAt, await resolvePrincipalZoneAt(preview.quoteExpiresAt))}`
           : `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`;
       const question = [
+        ...changed,
         ...preview.lines,
-        ...(host ? [`Full details\nhttps://${host}/connections/held/${encodeURIComponent(options.viewId)}`] : []),
+        ...(inline ? [`Details to send\n${inline.text}`] : []),
+        ...(host ? [`Full details\n${detailsUrl(host)}`] : []),
         deadline,
       ].join('\n');
       if (preview.title.length + question.length <= CARD_SAFE_BUDGET) {
         return { card: { kind: 'card', title: preview.title, question }, appContext: source };
       }
+      if (chowdeckOrder && host) {
+        // Preserve the converted total even when the item list cannot fit. The full quote remains on the private page.
+        const compact = [
+          preview.lines[0],
+          'Review all items and delivery details before approving.',
+          detailsUrl(host),
+          deadline,
+        ].join('\n');
+        if (preview.title.length + compact.length <= CARD_SAFE_BUDGET)
+          return { card: { kind: 'card', title: preview.title, question: compact }, appContext: source };
+      }
     }
   }
-  let candidates = recent;
-  if (entry?.id === 'shop' && input.tool.name === 'complete_checkout') {
-    const matching = shopCheckoutContext(input.args, recent);
-    candidates = matching ? [matching] : [];
+  const appContext = review
+    ? { toolName: 'get_checkout', text: JSON.stringify(review.document) }
+    : matchNeedlesInRecent(needles, recent);
+  if (chowdeckOrder || review) {
+    // Raw results can contain kobo amounts or a Shop payment instrument. Keep them off the chat card.
+    const host = await readHostname();
+    if (host) {
+      const prompt = chowdeckOrder
+        ? 'Chowdeck · Check the order and total before approving.'
+        : 'Shop · Check the order, total and payment method before approving.';
+      const question = [
+        ...(changed.length ? changed : [prompt]),
+        detailsUrl(host),
+        `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`,
+      ].join('\n');
+      return { card: { kind: 'card', title: 'Allow this action once?', question }, appContext };
+    }
   }
-  const appContext = matchNeedlesInRecent(needles, candidates);
   const card = await buildHeldCallCard({
     ...options,
     readHostname,
     appName: input.app.name,
     appHost: input.app.host,
     toolName: input.tool.name,
-    args: input.args,
-    summary: input.summary,
-    appContext,
+    args: review ? shopDisplay(input.args) : input.args,
+    summary: chowdeckOrder
+      ? 'Chowdeck reports NGN amounts in kobo. 100 kobo equals 1 naira.'
+      : review
+        ? changed[0]
+        : input.summary,
+    appContext: review ? { toolName: 'get_checkout', text: JSON.stringify(shopDisplay(review.document)) } : appContext,
   });
   return { card, appContext };
 }
@@ -408,6 +459,7 @@ export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefine
       : null;
   return {
     ...(typeof parsed.viewId === 'string' && parsed.viewId ? { viewId: parsed.viewId } : {}),
+    ...(typeof parsed.shopTermsHash === 'string' ? { shopTermsHash: parsed.shopTermsHash } : {}),
     invocationId: parsed.invocationId,
     appId: parsed.appId,
     appName: parsed.appName,
@@ -435,6 +487,7 @@ function formatOutcomeNote(payload: HeldAppCallPayload, outcome: RelayCallOutcom
     case 'unknown':
       return `The principal approved ${callName}, and the outcome is unknown: ${outcome.text} Do not retry automatically; check before retrying.`;
     case 'held':
+      return 'The Shop order changed. I sent the principal an updated approval request. No order was placed. Wait for the result.';
     case 'unsorted':
       return `The principal approved ${callName}, but it could not run: ${outcome.text}`;
   }
@@ -456,6 +509,11 @@ async function findApprovalByInvocation(invocationId: string): Promise<PendingAp
   return undefined;
 }
 
+function replacementInvocationId(approvalId: string): string {
+  // Outside the session-id namespace used by agent requests. The old card is the stable key across restarts.
+  return 'shop-review:' + approvalId;
+}
+
 async function resolveExistingHeldState(
   store: ConnectionsStore,
   input: HoldCallInput,
@@ -464,6 +522,15 @@ async function resolveExistingHeldState(
   existingInvocation: RelayInvocationRecord | undefined,
   now: () => number,
 ): Promise<RelayCallOutcome | undefined> {
+  async function settled(approvalId: string, record: RelayCallRecord): Promise<RelayCallOutcome> {
+    const outcome = outcomeFromSettledRecord(record);
+    if (outcome.status !== 'unsent' || outcome.reason !== 'shop_order_changed') return outcome;
+    // Replays of the original request should report the current decision, including a later decline or purchase.
+    const id = replacementInvocationId(approvalId);
+    const [approval, invocation] = await Promise.all([findApprovalByInvocation(id), store.getRelayInvocation(id)]);
+    return (await resolveExistingHeldState(store, input, id, approval, invocation, now)) ?? outcome;
+  }
+
   if (existingInvocation) {
     if (
       existingInvocation.appId !== input.app.id ||
@@ -499,7 +566,7 @@ async function resolveExistingHeldState(
         return { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingApproval.approval_id };
       case 'approved': {
         const record = await store.getRelayCall(existingApproval.approval_id);
-        if (record && record.state !== 'executing') return outcomeFromSettledRecord(record);
+        if (record && record.state !== 'executing') return settled(existingApproval.approval_id, record);
         return { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingApproval.approval_id };
       }
       case 'awaiting_reason':
@@ -531,7 +598,7 @@ async function resolveExistingHeldState(
     if (record) {
       return record.state === 'executing'
         ? { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingInvocation.approvalId }
-        : outcomeFromSettledRecord(record);
+        : settled(existingInvocation.approvalId, record);
     }
   }
   switch (existingInvocation.state) {
@@ -622,7 +689,10 @@ export function createHoldCallHandler(dependencies: {
   }
 
   return async (input: HoldCallInput): Promise<RelayCallOutcome> => {
-    const invocationId = `${input.session.id}:${input.requestId}`;
+    const invocationId =
+      input.shopReview?.kind === 'changed'
+        ? replacementInvocationId(input.shopReview.previous.approval_id)
+        : `${input.session.id}:${input.requestId}`;
     return withInvocationLock(invocationId, async () => {
       const [existingApproval, existingInvocation] = await Promise.all([
         findApprovalByInvocation(invocationId),
@@ -688,12 +758,27 @@ export function createHoldCallHandler(dependencies: {
           };
         }
 
+        const review = await input.shopReview?.read();
+        if (catalogEntryFor(input.app)?.id === 'shop' && input.tool.name === 'complete_checkout' && !review) {
+          return {
+            status: 'unsent',
+            reason: 'shop_unavailable',
+            text: 'I couldn’t verify the current Shop order and payment method. Check the checkout in Shop before trying again.',
+          };
+        }
+        if (review && JSON.stringify(review.document).length > APP_CONTEXT_STORAGE_MAX) {
+          return {
+            status: 'unsent',
+            reason: 'details_unavailable',
+            text: 'The Shop order is too large to review in full. Please finish it in Shop.',
+          };
+        }
         const needles = new Set<string>();
         collectArgStrings(input.args, needles);
         const expiresAt = new Date(now() + HELD_CALL_TTL_MS).toISOString();
         const [recent, timezone] = await Promise.all([
-          needles.size > 0
-            ? dependencies.store.recentCompletedResults(input.app.id, input.grantGeneration, 20)
+          !review && needles.size > 0
+            ? dependencies.store.recentCompletedResults(input.app.id, input.grantGeneration)
             : Promise.resolve([]),
           resolvePrincipalZoneAt(expiresAt),
         ]);
@@ -705,6 +790,7 @@ export function createHoldCallHandler(dependencies: {
           needles,
           { viewId, expiresAt, timezone, readHostname },
           now(),
+          review,
         );
         if (card.kind === 'unreachable_details') {
           return {
@@ -715,6 +801,7 @@ export function createHoldCallHandler(dependencies: {
         }
 
         const payload: HeldAppCallPayload = {
+          ...(review ? { shopTermsHash: review.termsHash } : {}),
           viewId,
           invocationId,
           appId: input.app.id,
@@ -725,7 +812,10 @@ export function createHoldCallHandler(dependencies: {
           definitionHash: input.tool.definitionHash,
           canonicalArgs: input.canonicalArgs,
           argsHash: input.argsHash,
-          summary: input.summary ?? null,
+          summary:
+            review || (catalogEntryFor(input.app)?.id === 'chowdeck' && input.tool.name === 'confirm_checkout')
+              ? null
+              : (input.summary ?? null),
           appContext,
           expiresAt,
         };
@@ -859,6 +949,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
               toolName: payload.toolName,
               definitionHash: payload.definitionHash,
               args: parsedArgs,
+              ...(payload.shopTermsHash ? { shopTermsHash: payload.shopTermsHash } : {}),
             });
           }
         }

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { quoteForCard } from '../../card-text.js';
 import { isRecord } from '../../gws-ea/validation.js';
-import { canonicalArgsHash } from './canonical.js';
+import type { ShopCheckout } from './shop-checkout.js';
 import type { CatalogEntryId } from './catalog.js';
 import { catalogOutput, displayText, hasOnly, readJson } from './catalog-output.js';
 import type { RecentRelayResult } from './store.js';
@@ -166,6 +166,7 @@ function restaurant(recent: readonly RecentRelayResult[], vendorId: number): str
     const result = readJson(row.outcomeJson);
     if (!isRecord(result) || result.isError) continue;
     const output = catalogOutput('chowdeck', row.toolName, result);
+    if (output.kind === 'unused') continue;
     if (output.kind !== 'restaurants') return;
     const name = output.names.get(vendorId);
     if (name) return quoteForCard(name);
@@ -237,25 +238,7 @@ function link(args: Record<string, unknown>, recent: readonly RecentRelayResult[
   };
 }
 
-/** The relay binds the exact shop and checkout ID on a read. A later update supersedes that read. */
-export function shopCheckoutContext(
-  args: Record<string, unknown>,
-  recent: readonly RecentRelayResult[],
-): RecentRelayResult | undefined {
-  const { shop, id } = args;
-  if (!displayText(shop) || typeof id !== 'string' || !id) return;
-  const expected = canonicalArgsHash({ shop, id }).hash;
-  for (const row of recent) {
-    if (!['get_checkout', 'update_checkout', 'create_checkout'].includes(row.toolName)) continue;
-    const result = readJson(row.outcomeJson);
-    if (!isRecord(result) || !isRecord(result.structuredContent) || result.structuredContent.id !== id) continue;
-    if (row.toolName === 'get_checkout' && row.argsHash === expected) return row;
-    return;
-  }
-  return;
-}
-
-function shop(args: Record<string, unknown>, recent: readonly RecentRelayResult[]): CatalogCard {
+function shop(args: Record<string, unknown>, review: ShopCheckout | undefined): CatalogCard {
   const { shop, id, checkout } = args;
   if (
     !hasOnly(args, ['shop', 'id', 'checkout', 'meta']) ||
@@ -271,11 +254,8 @@ function shop(args: Record<string, unknown>, recent: readonly RecentRelayResult[
     return changed;
   const chosen: unknown = checkout.payment.instruments[0];
   if (!isRecord(chosen) || chosen.selected !== true) return changed;
-  const row = shopCheckoutContext(args, recent);
-  if (!row) return missing;
-  const result = readJson(row.outcomeJson);
-  if (!isRecord(result)) return missing;
-  const output = catalogOutput('shop', row.toolName, result);
+  if (!review) return missing;
+  const output = catalogOutput('shop', 'get_checkout', { structuredContent: review.document });
   if (
     output.kind !== 'checkout' ||
     !output.instruments.some(
@@ -286,13 +266,9 @@ function shop(args: Record<string, unknown>, recent: readonly RecentRelayResult[
   // Shop owns the wording of checkout_summary. Keep it intact and never print the instrument on the card.
   return {
     kind: 'linked',
-    title: 'Place this order through Shop?',
-    lines: [
-      quoteForCard(shop),
-      quoteForCard(output.summary),
-      'Review the payment method and store terms before approving.',
-    ],
-    source: { toolName: row.toolName, text: JSON.stringify(result.structuredContent) },
+    title: 'Place this Shop order?',
+    lines: [`From ${quoteForCard(shop)}`, quoteForCard(output.summary), 'I’ll ask again if the order changes.'],
+    source: { toolName: 'get_checkout', text: JSON.stringify(review.document) },
   };
 }
 
@@ -303,6 +279,7 @@ export function catalogCard(
   args: Record<string, unknown>,
   recent: readonly RecentRelayResult[],
   now: number,
+  review?: ShopCheckout,
 ): CatalogCard {
   switch (app) {
     case 'chowdeck':
@@ -311,7 +288,7 @@ export function catalogCard(
     case 'link':
       return tool === 'payment-methods_update' ? link(args, recent) : unsupported;
     case 'shop':
-      return tool === 'complete_checkout' ? shop(args, recent) : unsupported;
+      return tool === 'complete_checkout' ? shop(args, review) : unsupported;
     case 'todoist':
       if (tool === 'complete-tasks') return completeTasks(args, recent);
       return todoist(tool, args);

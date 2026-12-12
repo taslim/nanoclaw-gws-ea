@@ -134,7 +134,7 @@ The body names the app, host and exact tool, then says “This applies to future
 
 ### Approving a catalog action
 
-For a Chowdeck order, lead with the decision and total. Show the restaurant, quantities, charges, destination and payment method once. Leave checkout IDs, fingerprints and the full quote on the private details page. This example uses synthetic values.
+For a Chowdeck order, lead with the decision and total. Show the restaurant, quantities, charges, destination and payment method once. Leave checkout IDs, fingerprints and the full quote on the private details page. If the page is unavailable, show the exact arguments below the verified breakdown when both fit. This example uses synthetic values.
 
 ```text
 Place this Chowdeck order for NGN 8,500?
@@ -148,18 +148,22 @@ https://assistant.example/connections/held/example
 Chowdeck quote expires Jan 1, 2030, 1:05 PM Lagos time
 ```
 
-The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. The quote deadline comes from Chowdeck. Changing the wording never extends the quote or changes the approval.
+The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. The quote deadline comes from Chowdeck. For NGN, 850,005 kobo appears as NGN 8,500.05. If the item list is too long, keep the total and link to the full order. If the format changes, point to the details without guessing a price.
 
-| App      | What the short card covers                                                                                                                          |
-| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Chowdeck | Confirm an order or save an address.                                                                                                                |
-| Link     | Rename a card or change the default. Show the matching brand and last four digits. Link still handles its own payment approvals.                    |
-| Shop     | Quote the [checkout summary](https://shop.dev/docs/checkout) for the selected payment method. Link to the payment details and store terms.          |
-| Todoist  | Add tasks or projects, or complete tasks with names from the [task search](https://github.com/Doist/todoist-mcp/blob/main/src/tools/find-tasks.ts). |
-| Notion   | Create standalone pages with a title and optional text.                                                                                             |
-| Granola  | Create a folder with a title and optional description.                                                                                              |
+| App      | What the short card covers                                                                                                                            |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chowdeck | Confirm an order or save an address.                                                                                                                  |
+| Link     | Rename a card or change the default. Show the matching brand and last four digits. Link still handles its own payment approvals.                      |
+| Shop     | Show the live [checkout summary](https://shop.dev/docs/checkout). Recheck the order immediately before submitting it. Ask again if the order changed. |
+| Todoist  | Add tasks or projects, or complete tasks with names from the [task search](https://github.com/Doist/todoist-mcp/blob/main/src/tools/find-tasks.ts).   |
+| Notion   | Create standalone pages with a title and optional text.                                                                                               |
+| Granola  | Create a folder with a title and optional description.                                                                                                |
 
-Other calls, unfamiliar formats and oversized previews use the standard card. The same principal can answer in chat or in Connections. The original arguments, approval rules and dispatch checks stay the same.
+Other calls, unfamiliar formats and oversized previews use the standard card. The principal can answer in chat or in Connections. The formatter never changes the arguments sent to an app.
+
+Shop uses separate requests to read and place an order. The host reads the checkout for the card, then compares a fresh read with the approved order in the same app queue as the purchase. Changes to items, amounts, currency, delivery, payment or disclosures require a new decision. When Shop repeats a stale summary, the new card points to the updated details. Rewording the summary alone leaves the approval valid when the structured items and total are available.
+
+The host respects the permission on `get_checkout`. If the read needs separate approval, the checkout is no longer ready, or the selected payment method is gone, the host leaves the order unsubmitted. Shop can still change a price between the last read and the purchase. Only the merchant can lock those terms.
 
 #### Checking for changes
 

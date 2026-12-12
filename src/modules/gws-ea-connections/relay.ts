@@ -11,10 +11,10 @@ import {
 } from '@modelcontextprotocol/client';
 
 import { getDb } from '../../db/connection.js';
-import { getPendingApproval } from '../../db/sessions.js';
+import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log as hostLog } from '../../log.js';
-import type { Session } from '../../types.js';
+import type { PendingApproval, Session } from '../../types.js';
 import { EgressError, publicFetch, type EgressDependencies } from '../gws-ea-egress/fetch.js';
 import { resolveDestination } from '../gws-ea-egress/resolve.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
@@ -30,6 +30,7 @@ import {
   type RefusedArgument,
 } from './catalog.js';
 import { catalogOutput } from './catalog-output.js';
+import { shopCheckout, shopReadArgs, type ShopCheckout } from './shop-checkout.js';
 import {
   ASSISTANT_SUMMARY_FIELD,
   canonicalArgsHash,
@@ -97,7 +98,12 @@ export interface RelayedToolList {
   readonly toolsVersion?: string;
 }
 
+type ShopReview = { readonly kind: 'initial' } | { readonly kind: 'changed'; readonly previous: PendingApproval };
+
 export interface HoldCallInput {
+  readonly shopReview?: ShopReview & {
+    readonly read: () => Promise<ShopCheckout | undefined>;
+  };
   readonly app: ConnectionApp;
   readonly grantGeneration: number;
   readonly tool: PinnedAppTool;
@@ -121,6 +127,7 @@ export type RelayCallOutcome =
 export type HoldCallHandler = (input: HoldCallInput) => Promise<RelayCallOutcome>;
 
 export interface ExecuteApprovedCallInput {
+  readonly shopTermsHash?: string;
   readonly approvalId: string;
   readonly invocationId?: string;
   readonly appId: string;
@@ -289,6 +296,12 @@ type ManagedClient = {
     }
 );
 
+interface ShopRead {
+  readonly tool: PinnedAppTool;
+  readonly args: Record<string, unknown>;
+  readonly verifyBeforeCall: () => Promise<PreflightResult>;
+}
+
 type UpstreamCallResult =
   | { readonly status: 'completed'; readonly result: Record<string, unknown> }
   | { readonly status: 'too_large' }
@@ -418,7 +431,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     },
   );
 
-  const holdHandler: HoldCallHandler = dependencies.onHoldCall ?? defaultHoldRefusal;
+  const requestHold = dependencies.onHoldCall ?? defaultHoldRefusal;
   const onToolsNeedSort = dependencies.onToolsNeedSort;
 
   const clients = new Map<string, ManagedClient>();
@@ -887,17 +900,103 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     refreshing.set(appId, job);
   }
 
+  function shopRead(
+    app: ConnectionApp,
+    grant: LiveGrant,
+    tools: readonly PinnedAppTool[],
+    args: Record<string, unknown>,
+  ): ShopRead | undefined {
+    const tool = tools.find((entry) => entry.name === 'get_checkout');
+    const readArgs = shopReadArgs(args);
+    if (!readArgs || tool?.label !== 'just_do') return;
+    return {
+      tool,
+      args: readArgs,
+      verifyBeforeCall: () =>
+        verifySendPreflight({
+          appId: app.id,
+          expectedGeneration: grant.generation,
+          toolName: tool.name,
+          expectedDefinitionHash: tool.definitionHash,
+          requireJustDo: true,
+        }),
+    };
+  }
+
+  function holdHandler(input: HoldCallInput, review: ShopReview = { kind: 'initial' }): Promise<RelayCallOutcome> {
+    const { app, tool, args } = input;
+    if (catalogEntryFor(app)?.id !== 'shop' || tool.name !== 'complete_checkout') return requestHold(input);
+    // Read inside the reserved invocation. Duplicate requests never refresh an outstanding approval.
+    return requestHold({
+      ...input,
+      shopReview: {
+        ...review,
+        async read() {
+          const grant = await store.currentGrant(app.id);
+          if (!grant || grant.generation !== input.grantGeneration) return;
+          const pin = await pinConnectedApp(app, grant).catch(() => undefined);
+          if (!pin?.tools.some((entry) => entry.name === tool.name && entry.definitionHash === tool.definitionHash))
+            return;
+          const read = shopRead(app, grant, pin.tools, args);
+          if (!read) return;
+          const outcome = await invokeUpstreamTool(app, grant, read.tool, read.args, {
+            verifyBeforeCall: read.verifyBeforeCall,
+          });
+          return outcome.status === 'completed' ? shopCheckout(args, outcome.result) : undefined;
+        },
+      },
+    });
+  }
+
+  async function requestUpdatedShopApproval(input: ExecuteApprovedCallInput): Promise<RelayCallOutcome> {
+    const unsent = {
+      status: 'unsent',
+      reason: 'shop_review_unavailable',
+      text: 'The order changed. I couldn’t send an updated approval request. No order was placed.',
+    } as const;
+    const approval = await getPendingApproval(input.approvalId);
+    const session = approval?.session_id ? await getSession(approval.session_id) : undefined;
+    if (!session || !approval || approval.status !== 'approved') return unsent;
+    const app = await store.get(input.appId).catch(() => undefined);
+    if (!app || catalogEntryFor(app)?.id !== 'shop' || input.toolName !== 'complete_checkout') return unsent;
+    const tool = await store.getTool(app.id, input.toolName);
+    if (!tool || tool.definitionHash !== input.definitionHash) return unsent;
+    const { canonical, hash } = canonicalArgsHash(input.args);
+    return holdHandler(
+      {
+        app,
+        grantGeneration: input.grantGeneration,
+        tool,
+        args: input.args,
+        canonicalArgs: canonical,
+        argsHash: hash,
+        summary: undefined,
+        session,
+        requestId: 'shop-review-' + input.approvalId,
+      },
+      { kind: 'changed', previous: approval },
+    );
+  }
+
   async function invokeUpstreamTool(
     app: ConnectionApp,
     grant: LiveGrant,
     tool: PinnedAppTool,
     args: Record<string, unknown>,
-    options: { readonly verifyBeforeCall?: () => Promise<PreflightResult> } = {},
+    options: {
+      readonly verifyBeforeCall?: () => Promise<PreflightResult>;
+      readonly shop?: { read: ShopRead; termsHash: string };
+    } = {},
   ): Promise<UpstreamCallResult> {
     let authRefused = false;
     const outcome = await withRelayQueue(app.id, async (): Promise<UpstreamCallResult> => {
       if (closed) return { status: 'unsent' as const, reason: 'relay_stopping' };
-      const attempt = async (forceRenew: boolean) => {
+      const send = async (
+        forceRenew: boolean,
+        target: PinnedAppTool,
+        params: Record<string, unknown>,
+        verifyBeforeCall: (() => Promise<PreflightResult>) | undefined,
+      ) => {
         if (closed) return { status: 'unsent' as const, reason: 'relay_stopping' };
         let managed: ManagedClient;
         try {
@@ -914,8 +1013,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           await closeClient(managed);
           return { status: 'unsent' as const, reason: 'relay_stopping' };
         }
-        if (options.verifyBeforeCall) {
-          const check = await options.verifyBeforeCall();
+        if (verifyBeforeCall) {
+          const check = await verifyBeforeCall();
           if (!check.ok) {
             if (check.reason === 'grant_changed') await closeClient(managed);
             return { status: 'unsent' as const, reason: check.reason };
@@ -927,12 +1026,12 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         }
         const callTrace = newTrace();
         callTrace.verifyBeforeDial =
-          options.verifyBeforeCall ??
+          verifyBeforeCall ??
           (async () =>
             (await verifyLiveGrant(app.id, grant.generation)) ? { ok: true } : { ok: false, reason: 'grant_changed' });
         try {
           const result = await traceStore.run(callTrace, () =>
-            managed.client.callTool(upstreamCall(managed, tool, args), callOptions(managed, tool)),
+            managed.client.callTool(upstreamCall(managed, target, params), callOptions(managed, target)),
           );
           // A child's pipe is read far past the relay's cap, so the cap applies to the answer main would receive.
           if (managed.kind === 'host_process' && Buffer.byteLength(JSON.stringify(result)) > maxBodyBytes) {
@@ -967,6 +1066,17 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           await closeClient(managed);
           return { status: 'unknown' as const };
         }
+      };
+      // Keep the read and purchase in one per-app queue slot. A renewed connection must recheck too.
+      const attempt = async (forceRenew: boolean) => {
+        if (!options.shop) return send(forceRenew, tool, args, options.verifyBeforeCall);
+        const { read, termsHash } = options.shop;
+        const result = await send(forceRenew, read.tool, read.args, read.verifyBeforeCall);
+        if (result === 'retry_401') return result;
+        const current = result.status === 'completed' ? shopCheckout(args, result.result) : undefined;
+        if (!current) return { status: 'unsent', reason: 'shop_unavailable' } as const;
+        if (current.termsHash !== termsHash) return { status: 'unsent', reason: 'shop_order_changed' } as const;
+        return send(false, tool, args, options.verifyBeforeCall);
       };
       const first = await attempt(false);
       if (first === 'retry_401') {
@@ -1540,7 +1650,10 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           return { status: 'unknown', text: UNKNOWN_OUTCOME_MESSAGE };
         }
         if (claim.status === 'already_settled') {
-          return outcomeFromSettledRecord(claim.record);
+          const previous = outcomeFromSettledRecord(claim.record);
+          return previous.status === 'unsent' && previous.reason === 'shop_order_changed'
+            ? requestUpdatedShopApproval(input)
+            : previous;
         }
 
         const failUnsent = async (reason: string, text: string): Promise<RelayCallOutcome> => {
@@ -1604,7 +1717,16 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           );
         }
 
+        let shop: { read: ShopRead; termsHash: string } | undefined;
+        if (catalogEntryFor(app)?.id === 'shop' && freshTool.name === 'complete_checkout') {
+          const read = shopRead(app, grant, refreshed.tools, input.args);
+          if (!read || !input.shopTermsHash) {
+            return failUnsent('shop_unavailable', 'I couldn’t verify the approved Shop order. No order was placed.');
+          }
+          shop = { read, termsHash: input.shopTermsHash };
+        }
         const upstream = await invokeUpstreamTool(app, grant, freshTool, input.args, {
+          ...(shop ? { shop } : {}),
           verifyBeforeCall: () =>
             verifySendPreflight({
               appId: input.appId,
@@ -1614,6 +1736,21 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
               requireJustDo: false,
             }),
         });
+        if (shop && upstream.status === 'unsent') {
+          if (upstream.reason === 'shop_order_changed') {
+            // Settle the original before asking again. On restart the same replacement invocation is reused.
+            await failUnsent(
+              'shop_order_changed',
+              'The Shop order changed and needs fresh approval. No order was placed.',
+            );
+            return requestUpdatedShopApproval(input);
+          }
+          if (upstream.reason === 'shop_unavailable')
+            return failUnsent(
+              'shop_unavailable',
+              'I couldn’t recheck this Shop order. Check its status in Shop before trying again.',
+            );
+        }
         return settleUpstreamOutcome(input.approvalId, upstream, true);
       });
     },

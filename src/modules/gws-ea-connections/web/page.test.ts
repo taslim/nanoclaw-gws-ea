@@ -2687,6 +2687,49 @@ describe('tool approvals review and held-call details', () => {
     });
   });
 
+  it('keeps Shop credentials out of the approval details and raw view', async () => {
+    const payment = {
+      instruments: [{ id: 'method-secret', type: 'shop_pay', credential: { token: 'credential-secret' } }],
+    };
+    const payload: HeldAppCallPayload = {
+      viewId: 'held-shop',
+      invocationId: 'sess-1:shop',
+      appId: randomUUID(),
+      appName: 'Shop',
+      appHost: 'mcp.shop.com',
+      grantGeneration: 1,
+      toolName: 'complete_checkout',
+      definitionHash: 'defhash-1',
+      shopTermsHash: 'terms',
+      canonicalArgs: JSON.stringify({ checkout: { payment } }),
+      argsHash: 'args',
+      summary: null,
+      appContext: {
+        toolName: 'get_checkout',
+        text: JSON.stringify({ payment, currency: 'CAD', totals: [{ amount: 1750 }] }),
+      },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+    };
+    await createPendingApproval({
+      approval_id: 'appr-held-shop',
+      session_id: null,
+      request_id: 'shop',
+      action: HELD_APP_CALL_ACTION,
+      payload: JSON.stringify(payload),
+      title: 'Place this Shop order?',
+      question: 'Review the order',
+      options_json: JSON.stringify([{ value: 'approve', label: 'Approve' }]),
+      status: 'pending',
+      created_at: new Date().toISOString(),
+      expires_at: payload.expiresAt,
+    });
+    const view = await request('/connections/held/held-shop');
+    expect(view.status).toBe(200);
+    expect(view.body).toContain('Shop Pay');
+    expect(view.body).toContain('1750');
+    expect(view.body).not.toMatch(/method-secret|credential-secret|Copy arguments/);
+  });
+
   it('shows full untruncated arguments and app words on /connections/held/<id> only to the principal', async () => {
     const approvalId = 'appr-held-detail-test';
     const viewId = 'held-detail-view-1';

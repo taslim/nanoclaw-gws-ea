@@ -136,7 +136,6 @@ export type ReserveHeldInvocationResult =
 export interface RecentRelayResult {
   readonly id: string;
   readonly toolName: string;
-  readonly argsHash: string;
   readonly outcomeJson: string;
   readonly updatedAt: string;
 }
@@ -2484,7 +2483,7 @@ export class ConnectionsStore {
     return this.use((db) =>
       db
         .prepare<[string, number, number], RecentRelayResult>(
-          `SELECT id, tool_name AS toolName, args_hash AS argsHash, outcome_json AS outcomeJson, updated_at AS updatedAt
+          `SELECT id, tool_name AS toolName, outcome_json AS outcomeJson, updated_at AS updatedAt
             FROM relay_calls
             WHERE app_id = ? AND grant_generation = ? AND state = 'completed' AND outcome_json IS NOT NULL
             ORDER BY updated_at DESC
