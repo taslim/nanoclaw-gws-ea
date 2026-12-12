@@ -453,6 +453,7 @@ describe('link-payment-provider', () => {
       step: 'issue',
       cause: 'card_not_issued',
       retryable: true,
+      expiresAt: '2099-01-01T00:30:00.000Z',
     });
     expect(fs.readdirSync(path.join(workDir, 'tmp'))).toEqual([]);
   });

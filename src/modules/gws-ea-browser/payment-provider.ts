@@ -170,7 +170,14 @@ export interface IssuedSteeringToken {
 export type IssuedPaymentCredential = IssuedCardCredential | IssuedSteeringToken;
 
 export type PaymentCredentialIssueResult =
-  { readonly ok: true; readonly credential: IssuedPaymentCredential } | PaymentProviderFailure;
+  | { readonly ok: true; readonly credential: IssuedPaymentCredential }
+  | {
+      readonly ok: false;
+      readonly cause: 'requires_action';
+      readonly nextAction?: PaymentNextAction;
+      readonly expiresAt?: string;
+    }
+  | (PaymentProviderFailure & { readonly expiresAt?: string });
 
 export type PaymentCancelResult =
   { readonly ok: true; readonly status: 'cancelled' | 'already_terminal' | 'not_found' } | PaymentProviderFailure;

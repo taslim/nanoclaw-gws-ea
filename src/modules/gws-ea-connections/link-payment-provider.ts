@@ -263,6 +263,14 @@ function withoutCredential(status: PaymentAuthorizationStatus | undefined): Paym
   return status === 'expired' ? 'expired' : 'not_approved';
 }
 
+/** A verification step can accompany approval or first appear when retrieving the credential. */
+function authorizationDetails(item: Record<string, unknown>) {
+  const status = mapLinkStatus(item.status);
+  const nextAction = extractNextAction(item);
+  const expiresAt = normalizePaymentIsoTimestamp(item.expires_at);
+  return { status: status === 'approved' && nextAction ? 'requires_action' : status, nextAction, expiresAt } as const;
+}
+
 function trimmedString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
@@ -602,10 +610,9 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
         };
       }
 
-      const status = mapLinkStatus(created.item.status);
+      const { status, nextAction } = authorizationDetails(created.item);
       if (!status) return { ...paymentProviderFailure('approve', 'unexpected_answer'), externalRequestId };
       const approvalUrl = validateLinkApprovalUrl(created.item.approval_url);
-      const nextAction = extractNextAction(created.item);
       return {
         ok: true,
         externalRequestId,
@@ -622,11 +629,9 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
 
       const polled = await runStreamedLinkAction(launch, ['spend-request', 'retrieve', externalRequestId]);
       if (!polled.ok) return failed('approve', polled);
-      const status = mapLinkStatus(polled.item.status);
+      const { status, nextAction, expiresAt } = authorizationDetails(polled.item);
       if (!status) return paymentProviderFailure('approve', 'unexpected_answer');
       const approvalUrl = validateLinkApprovalUrl(polled.item.approval_url);
-      const nextAction = extractNextAction(polled.item);
-      const expiresAt = normalizePaymentIsoTimestamp(polled.item.expires_at);
       return {
         ok: true,
         status,
@@ -673,8 +678,10 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
           '--include=link_pay_token',
         ]);
         if (!retrieved.ok) return failed('issue', retrieved);
+        const { status, nextAction, expiresAt } = authorizationDetails(retrieved.item);
+        if (status === 'requires_action') return { ok: false, cause: 'requires_action', nextAction, expiresAt };
         const token = trimmedString(retrieved.item.link_pay_token);
-        if (!token) return paymentProviderFailure('issue', withoutCredential(mapLinkStatus(retrieved.item.status)));
+        if (!token) return paymentProviderFailure('issue', withoutCredential(status));
         return { ok: true, credential: { kind: 'steering_token', protocol: 'link_pay_token', token } };
       }
 
@@ -698,10 +705,13 @@ export function createLinkPaymentProvider(options: LinkPaymentProviderOptions = 
           `--output-file=${outputFile}`,
         ]);
         if (!retrieved.ok) return failed('issue', retrieved);
-        const status = mapLinkStatus(retrieved.item.status);
+        const { status, nextAction, expiresAt } = authorizationDetails(retrieved.item);
+        if (status === 'requires_action') return { ok: false, cause: 'requires_action', nextAction, expiresAt };
         if (status !== 'approved') return paymentProviderFailure('issue', withoutCredential(status));
         // link-cli writes the file and names it only once Link has issued the card, which can follow approval.
-        if (retrieved.item.card_output_file === undefined) return paymentProviderFailure('issue', 'card_not_issued');
+        if (retrieved.item.card_output_file === undefined) {
+          return { ...paymentProviderFailure('issue', 'card_not_issued'), expiresAt };
+        }
         const card = readIssuedCardFile(outputFile);
         return card.ok
           ? { ok: true, credential: card.credential }

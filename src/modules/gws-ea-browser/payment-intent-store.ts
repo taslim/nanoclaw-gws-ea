@@ -12,6 +12,20 @@ import {
 
 const TABLE = 'gws_ea_browser_payment_intents';
 
+/** A later poll, a replacement verification link or a restart can shorten this wait, never renew it. */
+export function verificationDeadline(
+  intent: PaymentIntentRow,
+  providerExpiry?: string,
+  actionExpiry?: string | null,
+  now = Date.now(),
+): string {
+  const limit = new Date(now + 5 * 60_000).toISOString();
+  return [intent.expires_at, providerExpiry, actionExpiry].reduce<string>((end, raw) => {
+    const expiry = normalizePaymentIsoTimestamp(raw);
+    return expiry && expiry < end ? expiry : end;
+  }, limit);
+}
+
 export type PaymentIntentState =
   | 'creating'
   | 'awaiting_approval'
@@ -381,20 +395,21 @@ export class PaymentIntentStore {
   async attachStatusCard(
     intentId: string,
     approvalId: string,
-    statusCardJson?: string,
-    now: Date = new Date(),
+    card: { readonly statusCardJson?: string; readonly nextActionJson?: string } = {},
   ): Promise<PaymentIntentRow | undefined> {
     const result = await this.db.run(
       `UPDATE ${TABLE}
        SET status_card_approval_id = ?,
            status_card_json = COALESCE(?, status_card_json),
+           next_action_json = COALESCE(?, next_action_json),
            updated_at = ?
        WHERE id = ?
          AND state IN ('awaiting_approval', 'requires_action')
          AND cancel_requested = 0`,
       approvalId,
-      statusCardJson ?? null,
-      now.toISOString(),
+      card.statusCardJson ?? null,
+      card.nextActionJson ?? null,
+      new Date().toISOString(),
       intentId,
     );
     return result.changes ? this.get(intentId) : undefined;
@@ -413,36 +428,52 @@ export class PaymentIntentStore {
     return result.changes ? this.get(intentId) : undefined;
   }
 
-  async updateRequiresAction(
-    intentId: string,
-    nextActionJson: string,
-    expiresAt?: string,
-    now: Date = new Date(),
+  /** An earlier provider expiry also binds a later approval. Never extend or re-open an intent. */
+  async shortenExpiry(observed: PaymentIntentRow, providerExpiry?: string): Promise<void> {
+    const expiry = normalizePaymentIsoTimestamp(providerExpiry);
+    if (!expiry || (observed.expires_at && observed.expires_at <= expiry)) return;
+    await this.db.run(
+      `UPDATE ${TABLE} SET expires_at = ?
+       WHERE id = ? AND state = ? AND cancel_requested = 0
+         AND (expires_at IS NULL OR expires_at > ?)`,
+      expiry,
+      observed.id,
+      observed.state,
+      expiry,
+    );
+  }
+
+  /** Park only the observed step. The same authority and provider request survive a delayed credential. */
+  async waitForVerification(
+    observed: PaymentIntentRow,
+    options: { readonly providerExpiry?: string; readonly actionExpiry?: string | null; readonly now?: Date } = {},
   ): Promise<PaymentIntentRow | undefined> {
+    const now = options.now ?? new Date();
     const timestamp = now.toISOString();
     return this.db.transaction(async () => {
-      const current = await this.get(intentId);
+      const current = await this.get(observed.id);
       if (
         !current ||
-        (current.state !== 'awaiting_approval' && current.state !== 'requires_action') ||
+        current.approval_mode !== 'external' ||
+        current.state !== observed.state ||
+        (current.state !== 'awaiting_approval' && current.state !== 'requires_action' && current.state !== 'issuing') ||
         current.cancel_requested === 1 ||
         !(await isJobLive(this.db, current.job_id))
       ) {
         return undefined;
       }
+      const deadline = verificationDeadline(current, options.providerExpiry, options.actionExpiry, now.getTime());
+      if (current.state === 'requires_action' && current.expires_at === deadline) return current;
       const result = await this.db.run(
         `UPDATE ${TABLE}
-         SET state = 'requires_action',
-             next_action_json = ?,
-             expires_at = COALESCE(?, expires_at),
-             updated_at = ?
-         WHERE id = ? AND state IN ('awaiting_approval','requires_action') AND cancel_requested = 0`,
-        nextActionJson,
-        normalizePaymentIsoTimestamp(expiresAt) ?? null,
+         SET state = 'requires_action', expires_at = ?, updated_at = ?
+         WHERE id = ? AND state = ? AND cancel_requested = 0`,
+        deadline,
         timestamp,
-        intentId,
+        current.id,
+        current.state,
       );
-      return result.changes ? this.get(intentId) : undefined;
+      return result.changes ? this.get(current.id) : undefined;
     });
   }
 
@@ -453,6 +484,7 @@ export class PaymentIntentStore {
       if (
         !current ||
         (current.state !== 'awaiting_approval' && current.state !== 'requires_action') ||
+        (current.expires_at !== null && current.expires_at <= timestamp) ||
         current.cancel_requested === 1 ||
         !(await isJobLive(this.db, current.job_id))
       ) {
@@ -519,6 +551,7 @@ export class PaymentIntentStore {
       if (
         !current ||
         current.state !== 'approved_ready' ||
+        (current.expires_at !== null && current.expires_at <= timestamp) ||
         current.cancel_requested === 1 ||
         !(await isJobLive(this.db, current.job_id))
       ) {
@@ -577,6 +610,7 @@ export class PaymentIntentStore {
     if (
       !current ||
       current.state !== 'issuing' ||
+      (current.expires_at !== null && current.expires_at <= now.toISOString()) ||
       current.cancel_requested === 1 ||
       !(await isJobLive(this.db, current.job_id))
     ) {
