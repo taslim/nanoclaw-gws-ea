@@ -55,8 +55,10 @@ export async function readMerchantPurchaseEvidence(
 export interface FreeCheckout {
   /** The merchant. */
   readonly site: string;
-  /** The checkout origin, whose own routes the press may load. */
+  /** The checkout origin. */
   readonly origin: string;
+  /** Ephemeral form binding, kept out of the repeat-press facts and job history. */
+  readonly submissionDigest?: string;
   readonly facts: FreeCommitFacts | PurchaseFacts;
   /** Whether it books rather than buys, which spends a region watch's one booking. */
   readonly books: boolean;
@@ -88,6 +90,7 @@ export async function freeCheckoutOf(
     return {
       site: read.facts.site,
       origin: read.facts.origin,
+      submissionDigest: read.submissionDigest,
       facts: read.facts,
       books: freeCommitBooks(read.facts),
       ...(read.facts.booking ? { booking: read.facts.booking } : {}),

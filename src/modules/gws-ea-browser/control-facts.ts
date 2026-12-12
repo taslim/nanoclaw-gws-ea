@@ -1026,19 +1026,22 @@ const librarySource = String.raw`(sources) => {
   };
   // A follow-up may use only the actual dialog the booking opened. Keep the code
   // in this isolated world and return the dialog node, never any field contents.
-  const verificationDialog = (eventName) => {
+  const verificationDialog = (mode, eventName) => {
     const dialogs = elements(document).filter(openDialog);
     if (dialogs.length > 1) throw new Error('Ambiguous dialog');
     const dialog = dialogs[0];
-    if (!dialog || !eventName) return dialog || null;
-    const slot = slots.get(eventName);
-    const node = slot && slot.count === 1 && slot.node;
-    if (!node || !node.isConnected || !visible(node) || !ancestry(node).includes(dialog)) return null;
+    if (!dialog || mode === 'any') return dialog || null;
     const members = elements(dialog);
     if (members.some(cardEntryField) || container(dialog).transaction) return null;
     const code = members.find((field) => field instanceof HTMLInputElement &&
-      oneTimeCodeField(field) && holdsText(field) && !credentialField(field) && !cardEntryField(field));
-    if (!code || formOf(code) !== formOf(node)) return null;
+      oneTimeCodeField(field) && visible(field) && !field.disabled && !field.readOnly &&
+      !credentialField(field) && !cardEntryField(field) && (mode === 'opening' || holdsText(field)));
+    if (!code) return null;
+    if (mode === 'opening') return dialog;
+    const slot = slots.get(eventName);
+    const node = slot && slot.count === 1 && slot.node;
+    if (!node || !node.isConnected || !visible(node) || !ancestry(node).includes(dialog) ||
+        formOf(code) !== formOf(node)) return null;
     if (node === code) return dialog;
     return pressable(node) && /^(?:verify|confirm|submit|check)(?: (?:my |your )?(?:code|otp|phone|phone number|mobile|sms|verification code))?$/iu.test(nameOf(node))
       ? dialog : null;
@@ -1165,9 +1168,49 @@ const librarySource = String.raw`(sources) => {
       checked: choice ? element.checked : null,
     };
   };
+  // Snapshot successful controls without constructing FormData, which would run the page's formdata handlers.
+  // Only the digest leaves this world. Unsupported submissions get no generic free-commit permission.
+  const submissionDigest = async (node, form) => {
+    if (!globalThis.crypto?.subtle) return;
+    let method = 'GET';
+    let body = '';
+    let target;
+    if (node instanceof HTMLAnchorElement && node.hasAttribute('href')) {
+      target = new URL(node.href);
+    } else if (form) {
+      const own = (name) => (node instanceof HTMLInputElement || node instanceof HTMLButtonElement) && node.hasAttribute(name);
+      target = new URL(own('formaction') ? node.formAction : formProperty(form, 'action'));
+      method = (own('formmethod') ? node.formMethod : formProperty(form, 'method')).toUpperCase();
+      const encoding = own('formenctype') ? node.formEnctype : formProperty(form, 'enctype');
+      if (method !== 'GET' && (method !== 'POST' || encoding !== 'application/x-www-form-urlencoded')) return;
+      const entries = new URLSearchParams();
+      const crlf = (value) => value.replace(/\r\n?|\n/gu, '\r\n');
+      for (const field of formFields(form)) {
+        const name = field.getAttribute('name');
+        if (!name || field.matches(':disabled') || field.closest('datalist')) continue;
+        if (field instanceof HTMLSelectElement) {
+          for (const option of field.selectedOptions)
+            if (!option.matches(':disabled')) entries.append(crlf(name), crlf(option.value));
+          continue;
+        }
+        if (field instanceof HTMLFieldSetElement || field instanceof HTMLOutputElement) continue;
+        if (!(field instanceof HTMLInputElement || field instanceof HTMLButtonElement || field instanceof HTMLTextAreaElement)) return;
+        if (field.type === 'reset' || field.type === 'button' || (field.type === 'submit' && field !== node)) continue;
+        if ((field.type === 'checkbox' || field.type === 'radio') && !field.checked) continue;
+        if (field.type === 'file' || field.type === 'password' || cardEntryField(field) || oneTimeCodeField(field)) return;
+        entries.append(crlf(name), crlf(field.value));
+      }
+      if (method === 'GET') target.search = entries.toString();
+      else body = entries.toString();
+    } else return;
+    target.hash = '';
+    const bytes = new TextEncoder().encode(JSON.stringify([method, target.href, body]));
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  };
   // The checkout around the handed control: its form, else the open dialog around it, else its document. Its
   // lines carry the box of the block each sits in, on this document's viewport.
-  const checkout = (eventName) => {
+  const checkout = async (eventName) => {
     const slot = slots.get(eventName);
     const node = slot && slot.count === 1 ? slot.node : null;
     if (!(node instanceof Element) || !node.isConnected) return null;
@@ -1185,6 +1228,7 @@ const librarySource = String.raw`(sources) => {
         .map(checkoutField),
       times: elements(root).filter((element) => element.tagName === 'TIME' && visible(element))
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
+      submissionDigest: await submissionDigest(node, form).catch(() => undefined),
     };
   };
   const submitGuards = (globalThis.__gwsEaSubmitGuards ||= new Map());
@@ -1337,6 +1381,8 @@ export interface CheckoutField {
 }
 /** The checkout around a control: its form, else the open dialog around it, else its document. */
 export interface CheckoutRegion {
+  /** Host-only binding of the effective method, destination and encoded form, including hidden cart IDs. */
+  readonly submissionDigest?: string;
   readonly kind: 'form' | 'dialog' | 'document';
   /** The control's own accessible name. */
   readonly label: string;
@@ -1547,6 +1593,7 @@ function parseRegion(value: unknown): CheckoutRegion | undefined {
     kind,
     label,
     controlBox,
+    ...(typeof region.submissionDigest === 'string' ? { submissionDigest: region.submissionDigest } : {}),
     lines: lines.filter((line) => line !== undefined),
     fields: fields.filter((field) => field !== undefined),
     times: times.filter((time) => time !== undefined),
@@ -1737,7 +1784,15 @@ async function readHandedControl(
     const facts = answer.exceptionDetails ? undefined : parseControl(answer.result.value);
     if (!facts) throw new ControlFactsUnavailableError();
     if (!checkout) return { hosted, facts };
-    const read = await call(hosted, `checkout(${JSON.stringify(eventName)})`, READ_TIMEOUT_MS);
+    const read = await bounded(
+      hosted.session.send('Runtime.evaluate', {
+        contextId: hosted.context,
+        expression: `globalThis.${LIBRARY}.checkout(${JSON.stringify(eventName)})`,
+        awaitPromise: true,
+        returnByValue: true,
+      }),
+      READ_TIMEOUT_MS,
+    );
     const region = read.exceptionDetails ? undefined : parseRegion(read.result.value);
     if (!region) throw new ControlFactsUnavailableError();
     return { hosted, facts, region };
@@ -1754,11 +1809,14 @@ export async function readPageControlFacts(page: Page, element: ElementHandle): 
 }
 
 /**
- * The sole visible dialog in the checkout document. With a control, require
- * that exact node to submit a populated one-time code in the same dialog.
+ * Before the press, any visible dialog disqualifies it. At opening a code field
+ * may be empty. At submission the exact control must submit a populated code.
  * A backend node ID survives a fresh isolated world but not a cloned dialog.
  */
-export async function bookingDialogNode(page: Page, control?: ElementHandle): Promise<number | undefined> {
+export async function bookingDialogNode(
+  page: Page,
+  probe: 'any' | 'opening' | ElementHandle,
+): Promise<number | undefined> {
   return withOpenSessions(page, async (sessions, frames) => {
     const main = [...frames.values()].find((frame) => !frame.parentId);
     if (!main) throw new ControlFactsUnavailableError();
@@ -1766,7 +1824,7 @@ export async function bookingDialogNode(page: Page, control?: ElementHandle): Pr
       const answer = await bounded(
         main.session.send('Runtime.evaluate', {
           contextId: main.context,
-          expression: `globalThis.${LIBRARY}.verificationDialog(${JSON.stringify(eventName ?? '')})`,
+          expression: `globalThis.${LIBRARY}.verificationDialog(${JSON.stringify(typeof probe === 'string' ? probe : 'submit')}, ${JSON.stringify(eventName ?? '')})`,
         }),
       );
       if (answer.exceptionDetails) throw new ControlFactsUnavailableError();
@@ -1775,11 +1833,11 @@ export async function bookingDialogNode(page: Page, control?: ElementHandle): Pr
       const { node } = await bounded(main.session.send('DOM.describeNode', { objectId }));
       return node.backendNodeId;
     };
-    if (!control) return read();
+    if (typeof probe === 'string') return read();
     const selector = isolationSelector(page.context());
-    const frame = await control.ownerFrame();
+    const frame = await probe.ownerFrame();
     if (!selector || frame !== page.mainFrame()) return undefined;
-    return withHandedIsolatedElement(control, frame, sessions, frames, await selector, ({ hosted, eventName }) =>
+    return withHandedIsolatedElement(probe, frame, sessions, frames, await selector, ({ hosted, eventName }) =>
       hosted === main ? read(eventName) : Promise.resolve(undefined),
     );
   });

@@ -780,6 +780,10 @@ it('refuses an unknown reviewed checkout POST without labeling it a payment', as
 
 it('keeps verification on booking routes that do not carry another commit', () => {
   const accepts = (path: string) => isBookingConfirmation(new URL(path, 'https://booking.example/'));
+  const session = (path: string) => isBookingConfirmation(new URL(path, 'https://booking.example/'), 'session');
+  expect(session('/api/v1/reservations/confirm')).toBe(true);
+  expect(session('/bookings/42/confirm')).toBe(false);
+  expect(session('/api/reservations?id=42')).toBe(false);
   for (const path of ['/api/confirmbooking', '/3/book', '/bookings/42/confirm', '/api/reservations?party=2'])
     expect(accepts(path), path).toBe(true);
   for (const path of [
@@ -904,6 +908,83 @@ describe("an ordinary action's script-request window", () => {
     expect(await window.paymentPost(url)).toBe('refused');
     await vi.advanceTimersByTimeAsync(300);
     await window.guard.actionsSettled();
+  });
+
+  it('keeps only the originating booking after its policy returns, until a new operation starts', async () => {
+    vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    const window = await windowFixture('tickets.example');
+    const url = 'https://tickets.example/api/bookings';
+    vi.useFakeTimers();
+    const press = window.guard.runWithPolicy({}, () =>
+      window.guard.duringAction(10_000, async () => undefined, { booking: freeAdmission(new URL(url).origin) }),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await press;
+    expect(await window.paymentPost(url)).toBe('continued');
+    expect(await window.paymentPost(url, 'Document')).toBe('continued');
+    expect(await window.paymentPost('https://tickets.example/payment_methods')).toBe('refused');
+    expect(window.guard.reason()).toBeUndefined();
+    await window.guard.runWithPolicy({}, async () => {
+      expect(await window.paymentPost(url)).toBe('refused');
+      expect(await window.paymentPost(url, 'Document')).toBe('refused');
+    });
+    expect(await window.paymentPost(url)).toBe('refused');
+    await vi.advanceTimersByTimeAsync(500);
+    await window.guard.actionsSettled();
+  });
+
+  it('holds back the grant until dispatch and cancels a pending press on navigation', async () => {
+    const window = await windowFixture('tickets.example');
+    vi.spyOn(managementUrlPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.useFakeTimers();
+    const url = 'https://tickets.example/api/bookings';
+    const action = vi.fn(async () => undefined);
+    let finish!: () => void;
+    const checking = new Promise<undefined>((resolve) => {
+      finish = () => resolve(undefined);
+    });
+    const result = window.guard.duringAction(10_000, action, {
+      booking: { ...freeAdmission(new URL(url).origin), beforePress: () => checking },
+    });
+    expect(await window.paymentPost(url)).toBe('refused');
+    window.events.emit('framenavigated', window.page.mainFrame());
+    finish();
+    await expect(result).rejects.toMatchObject({ reason: 'not_actionable' });
+    expect(action).not.toHaveBeenCalled();
+    expect(window.listening()).toBe(0);
+  });
+
+  it.each(['navigation', 'handoff', 'deadline'])('cannot bind a delayed dialog read after %s', async (end) => {
+    const window = await windowFixture('tickets.example');
+    vi.useFakeTimers();
+    let finish!: () => void;
+    const reading = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const observed: boolean[] = [];
+    const result = window.guard.duringAction(10_000, async () => undefined, {
+      booking: {
+        ...freeAdmission('https://tickets.example'),
+        beforePress: async () => async (active) => {
+          observed.push(active());
+          await reading;
+          observed.push(active());
+        },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(observed).toEqual([true]);
+    if (end === 'navigation') window.events.emit('framenavigated', window.page.mainFrame());
+    if (end === 'handoff') window.guard.setTakeoverScriptBlocking(true);
+    if (end === 'deadline') {
+      await vi.advanceTimersByTimeAsync(500);
+      await result;
+    }
+    finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await result;
+    await window.guard.actionsSettled();
+    expect(observed).toEqual([true, false]);
   });
 
   it('expires the free grant after one second even while its navigation is still pending', async () => {

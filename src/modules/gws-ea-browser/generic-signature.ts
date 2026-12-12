@@ -950,7 +950,7 @@ async function readGenericPurchase(
     switch (decision.status) {
       case 'free':
         kept = true;
-        return { status: 'free', facts: decision.facts, element };
+        return { status: 'free', facts: decision.facts, element, submissionDigest: read.region.submissionDigest };
       case 'ready':
         kept = true;
         return { status: 'ready', facts: decision.facts, element, regions: decision.regions };

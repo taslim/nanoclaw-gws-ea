@@ -605,11 +605,14 @@ order or booking submission (`pay_request`) or card save (`card_save_request`)
 stops the agent’s action. The refusal alone says nothing about whether a
 merchant charged the principal.
 
-A free booking can submit its own checkout during the press and for up to
-one second afterward. Another action, a main-frame navigation or a handoff
-ends that permission. If the press opens a verification dialog, the assistant
-has up to 15 minutes to submit the code in that same dialog. A different
-button or a replacement dialog cannot use the booking permission.
+A free checkout can submit during the press and for up to one second afterward.
+On sites without a reviewed integration, the host matches the request method,
+destination and encoded form fields, including hidden cart IDs. A script cannot
+use that permission to submit a different cart or an undeclared order.
+Another action, a main-frame navigation or a handoff ends the permission.
+If the press opens a dialog with a one-time code field during that interval,
+the assistant has up to 15 minutes to submit the code in that same dialog.
+A receipt, a different button or a replacement dialog cannot use that permission.
 
 Changing a field while consent is pending also blocks submissions to outside
 services, except recognized telemetry and verification requests. Account

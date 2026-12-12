@@ -111,6 +111,14 @@ export function defaultStopCause(
   return undefined;
 }
 
+/** A press that can submit its form natively, including implicit submission by Enter. */
+export function submitsForm(facts: ControlFacts, kind: ActivationKind): boolean {
+  return (
+    pressesControl(facts, kind) &&
+    (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image')
+  );
+}
+
 /**
  * The open rule with its closed-enum structural sub-cause for `blocked_address` and `speaks_as_principal`.
  * Every control is decided fresh, in this order: blocked address, account security, speaking,
@@ -125,8 +133,7 @@ export function classifyControlFactsDetailed(
   const pressed = pressesControl(facts, kind);
   const activatesControl = pressed || kind === 'submit' || kind === 'form_submit';
   const region = facts.region;
-  const submitsForm =
-    pressed && (kind === 'submit' || kind === 'form_submit' || facts.type === 'submit' || facts.type === 'image');
+  const submitting = submitsForm(facts, kind);
   const hrefRoute = facts.href
     ? classifyNavigationUrl(facts.href, facts.scripted ? 'submission' : 'document')
     : undefined;
@@ -134,14 +141,14 @@ export function classifyControlFactsDetailed(
     pressed && facts.formAction
       ? classifyNavigationUrl(
           facts.formAction,
-          submitsForm && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
+          submitting && facts.formMethod?.toLowerCase() !== 'get' ? 'submission' : 'document',
         )
       : undefined;
-  if (hrefRoute === 'blocked_address' || (submitsForm && formRoute === 'blocked_address'))
+  if (hrefRoute === 'blocked_address' || (submitting && formRoute === 'blocked_address'))
     return { classification: 'blocked_address', cause: 'control_address_blocked' };
   const routes: ActionClass[] = [
     ...(hrefRoute ? [hrefRoute] : []),
-    ...(formRoute && (submitsForm || formRoute !== 'blocked_address') ? [formRoute] : []),
+    ...(formRoute && (submitting || formRoute !== 'blocked_address') ? [formRoute] : []),
   ];
   if (
     security.test(evidence) ||
@@ -397,9 +404,17 @@ function terminalSegmentIsLookup(lastSegment: string | undefined): boolean {
 }
 
 // A code can finish the booking, never a different merchant commit on the same origin.
-export function isBookingConfirmation(url: URL): boolean {
+export function isBookingConfirmation(url: URL, binding: 'checkout' | 'session' = 'checkout'): boolean {
   const segments = decodedPathSegments(url);
   if (!segments || actionParameterWords(url)) return false;
+  // A session-only SMS dialog has no verified destination containing a booking ID.
+  // Only a bound checkout may select a record in the path or query.
+  if (
+    binding === 'session' &&
+    (url.search ||
+      segments.slice(0, -1).some((part) => !/^(?:api|v\d+|bookings?|reservations?|appointments?)$/iu.test(part)))
+  )
+    return false;
   const prefix = routeWords(pathnameWords(segments.slice(0, -1)), queryParamKeys(url));
   if (
     purchase.test(prefix) ||

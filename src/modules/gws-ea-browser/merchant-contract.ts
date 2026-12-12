@@ -25,7 +25,7 @@ export interface CardNeeded {
  */
 export type MerchantCheckoutRead =
   | { status: 'ready'; facts: PurchaseFacts; element: ElementHandle; regions?: CheckoutRegions }
-  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle }
+  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle; submissionDigest?: string }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: readonly string[] }
   | { status: 'terms_unavailable' | 'checkout_lapsed' };

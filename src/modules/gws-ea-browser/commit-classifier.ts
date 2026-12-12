@@ -3,7 +3,13 @@ import type { ElementHandle, Frame, Page, Request } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { SiteLeaseStore } from './leases.js';
 import { documentGate, type CapturedHold, type HeldRequest, type PausedDocument } from './document-gate.js';
-import { pageTargetId, ensurePageTargets, onUncoveredPageTarget, pageTargetsReady } from './page-targets.js';
+import {
+  pageTargetId,
+  ensurePageTargets,
+  onUncoveredPageTarget,
+  pageTargetsReady,
+  withinAllowance,
+} from './page-targets.js';
 import { browserOperationId, type BrowserOperationContext } from './actions.js';
 import {
   approvedPress,
@@ -24,6 +30,7 @@ import {
   type NavigationRoute,
   pressesControl,
   reviewedMerchantFlow,
+  submitsForm,
   type ActionClass,
   type ActivationKind,
   type NavigationUrlPurpose,
@@ -35,7 +42,9 @@ import {
   closeFreeDialog,
   currentFreeDialog,
   verifyFreeDialog,
+  type BookingObserver,
   type FreeDialog,
+  type FreePressAdmission,
   pressFreeCheckout,
   type FreePressAnswer,
   type FreePressScope,
@@ -254,7 +263,11 @@ export async function activateControl(
       pressed && facts.region?.dialog && !facts.transaction && !facts.moneyTerms && !facts.feeTerms
         ? await verifyFreeDialog(page, element)
         : undefined;
-    await guard.duringAction(budget, operation, { booking: verification });
+    await guard.duringAction(budget, operation, {
+      booking: verification,
+      // A form can validate locally before starting its POST. Don't advance the batch on the old document.
+      waitForForm: facts.formMethod?.toLowerCase() === 'post' && submitsForm(facts, intent.kind),
+    });
   }
   return { ordinaryPress: pressed };
 }
@@ -321,7 +334,9 @@ export interface BrowserNavigationGuard {
     action: () => Promise<T>,
     options?: {
       readonly waitForRequests?: boolean;
-      readonly booking?: PaymentAdmission<'free'> | FreeDialog;
+      /** Give a native form submission the full settle to start navigating. */
+      readonly waitForForm?: boolean;
+      readonly booking?: FreePressAdmission | FreeDialog;
       /** Pending consent blocks submissions except recognized background POSTs outside these sites. */
       readonly consentSites?: ReadonlySet<string> | 'unknown';
     },
@@ -395,7 +410,7 @@ function paymentCause(route: NavigationRoute): BrowserStopCause | undefined {
  */
 async function decideNavigation(
   url: string,
-  document: NavigationDocument,
+  document: PausedDocument,
   scopes: readonly BrowserNavigationPolicy[],
   approved: PaymentAdmission | undefined,
   purpose: NavigationUrlPurpose,
@@ -413,7 +428,7 @@ async function decideNavigation(
     classification !== 'account_security' &&
     classification !== 'speaks_as_principal' &&
     (approved.kind === 'paid' || (route !== 'pay_request' && route !== 'card_save_request')) &&
-    approved.matches(target, 'document')
+    approved.matches(target, 'document', document)
   ) {
     // During its approved press the flow's own purchase route is ordinary; a route it does not know is refused.
     const known = approved.classify(target, classification);
@@ -487,6 +502,7 @@ interface ActionWindow {
   readonly generation: number;
   grant:
     | { readonly kind: 'none' }
+    | { readonly kind: 'preparing' }
     | { readonly kind: 'active'; readonly booking: PaymentAdmission<'free'> | FreeDialog; until: number };
   readonly consentSites?: ReadonlySet<string> | 'unknown';
 }
@@ -519,7 +535,10 @@ function scriptRefusal(
       if (route !== 'purchase_control' && admission?.kind !== 'paid')
         return { reason: 'purchase_control', cause: route };
       const url = new URL(request.url);
-      if (admission?.matches(url, 'script') && admission.classify(url, 'purchase_control') === 'purchase_control')
+      if (
+        admission?.matches(url, 'script', request) &&
+        admission.classify(url, 'purchase_control') === 'purchase_control'
+      )
         break;
       return { reason: 'purchase_control', cause: paymentCause(route) };
     }
@@ -558,6 +577,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let takeoverScriptBlocking = false;
   const windows = new Set<ActionWindow>();
+  const revokeBookings = (): void => {
+    for (const window of windows) window.grant = { kind: 'none' };
+  };
   const settling = new Map<Promise<void>, number>();
   // Each outermost operation, and each span between them, is its own generation. A decision is
   // reported only to the generation its request paused in; a late one is still enforced, not reported.
@@ -591,7 +613,9 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const dialog = currentFreeDialog(page);
       // Documents and scripts use the same permission captured at pause. A dialog
       // alone never authorizes a request, even on the original document.
-      const free = !takeover && currentWindow ? bookingAdmission(active.at(-1), dialog) : undefined;
+      // Reporting follows the operation generation. The checkout itself can still
+      // submit after its caller returns, until revocation or the original deadline.
+      const free = takeover ? undefined : bookingAdmission(active.at(-1), dialog);
       const approved = takeover ? undefined : (paid ?? free);
       // A document between operations is judged by the page as it stood when the document paused.
       const pageUrl = page.url();
@@ -717,6 +741,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     pushPolicyScope(scope) {
       const outermost = !policies.length;
       if (outermost) {
+        revokeBookings();
         blocked = undefined;
         ++generation;
       }
@@ -737,7 +762,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       takeoverScriptBlocking = enabled;
       if (enabled) {
         closeFreeDialog(page);
-        for (const window of windows) window.grant = { kind: 'none' };
+        revokeBookings();
       }
     },
     async runWithPolicy(scope, operation) {
@@ -745,6 +770,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       const resetsGeneration = outermost && isolatedDepth === 0;
       if (resetsGeneration) {
         // A new operation starts clean, before readiness can report a frame it could not reach.
+        revokeBookings();
         blocked = undefined;
         ++generation;
       }
@@ -766,6 +792,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
     },
     async duringAction(budgetMs, action, options) {
       const deadline = Date.now() + budgetMs;
+      revokeBookings();
       // Drain settle windows left over from an earlier operation so a delayed script POST from
       // an older action cannot collide with this operation's active generation or admissions.
       const priorSettling = (): Promise<void>[] =>
@@ -829,13 +856,11 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       page.on('requestfailed', ended);
       page.on('requestfinished', ended);
       page.on('framenavigated', committed);
-      // A later action cannot inherit or revive a prior action's grace period.
-      for (const previous of windows) previous.grant = { kind: 'none' };
       const booking = options?.booking;
       const window: ActionWindow = {
         generation,
         consentSites: options?.consentSites,
-        grant: booking && !takeoverScriptBlocking ? { kind: 'active', booking, until: deadline } : { kind: 'none' },
+        grant: booking && !takeoverScriptBlocking ? { kind: 'preparing' } : { kind: 'none' },
       };
       windows.add(window);
       const close = (): void => {
@@ -846,7 +871,14 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         page.off('framenavigated', committed);
       };
       let result: Awaited<ReturnType<typeof action>>;
+      let observe: BookingObserver | undefined;
       try {
+        if (booking) {
+          if (booking.kind === 'free' && booking.beforePress) observe = await booking.beforePress();
+          if (window.grant.kind !== 'preparing' || page.isClosed() || Date.now() >= deadline)
+            throw new BrowserActivationError('not_actionable');
+          window.grant = { kind: 'active', booking, until: deadline };
+        }
         result = await action();
       } catch (error) {
         close();
@@ -854,7 +886,7 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
       }
       const done = Date.now();
       // Pending navigation can keep interception armed, never the booking grant.
-      if (window.grant.kind !== 'none') window.grant.until = Math.min(window.grant.until, done + ACTION_SETTLE_MS);
+      if (window.grant.kind === 'active') window.grant.until = Math.min(window.grant.until, done + ACTION_SETTLE_MS);
       // Credential cleanup waits for a handler's pending token requests, bounded by this action's deadline.
       const pending = (): boolean => options?.waitForRequests === true && !replaced && requests.size > 0;
       // The caller goes on once every navigation the action started has committed or ended, and the page's
@@ -863,8 +895,22 @@ async function installNavigationGuard(page: Page): Promise<BrowserNavigationGuar
         !replaced &&
         (pending() ||
           (Date.now() < done + ACTION_SETTLE_MS &&
-            (requests.size > 0 || Date.now() < Math.max(done, lastEnded) + NAVIGATION_START_MS)));
-      await waitWhile(() => navigations.size > 0 || busy(), deadline);
+            (options?.waitForForm ||
+              requests.size > 0 ||
+              Date.now() < Math.max(done, lastEnded) + NAVIGATION_START_MS)));
+      try {
+        const grant = window.grant;
+        if (observe && grant.kind === 'active' && done < grant.until) {
+          const observer = observe;
+          await withinAllowance(grant.until - done, undefined, (signal) =>
+            observer(() => !signal.aborted && window.grant === grant && !page.isClosed() && Date.now() < grant.until),
+          );
+        }
+        await waitWhile(() => navigations.size > 0 || busy(), deadline);
+      } catch (error) {
+        close();
+        throw error;
+      }
       // The window itself stays open through the settle and until each navigation it saw commits or ends; an
       // action that starts meanwhile keeps the requests paused without a gap.
       const rest: Promise<void> = waitWhile(

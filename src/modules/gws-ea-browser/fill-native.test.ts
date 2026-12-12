@@ -442,7 +442,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     }
   });
 
-  it('fills the username alone for the agent to press Continue, then fills and submits the password page', async () => {
+  it.each(['immediate', 'delayed'])('fills the password only after Continue (%s POST)', async (timing) => {
     const item = await saved('auth.example');
     await page.goto('https://login.auth.example/u/login/identifier');
     expect(
@@ -456,6 +456,13 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     const filled = JSON.stringify(await observePage(page));
     expect(filled).not.toContain('principal@example.test');
     expect(filled).toContain(`[the principal's saved username (${item.id})]`);
+    if (timing === 'delayed') {
+      // A site can validate the identifier before starting navigation, past the ordinary quiet period.
+      await page.evaluate(`document.querySelector('form').addEventListener('submit', (event) => {
+        event.preventDefault();
+        setTimeout(() => event.target.requestSubmit(), 450);
+      }, { once: true })`);
+    }
     // The account is no host secret: the agent's own press goes ahead.
     const { next } = await refsFor({ next: 'Continue' });
     expect(

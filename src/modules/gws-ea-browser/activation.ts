@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
 import type { ActionClass, ReviewedMerchantFlow } from './control-policy.js';
+import type { HeldRequest } from './document-gate.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
@@ -44,7 +46,7 @@ export async function consentBeforeSubmission(
 export interface PaymentAdmission<Kind extends 'free' | 'paid' = 'free' | 'paid'> {
   readonly kind: Kind;
   /** Matches the verified checkout and any bound processor sites. */
-  matches(url: URL, resource: 'document' | 'script'): boolean;
+  matches(url: URL, resource: 'document' | 'script', request: HeldRequest): boolean;
   /** A reviewed flow admits only its known routes. A generic checkout uses the open rule's classification. */
   classify(url: URL, route: ActionClass): ActionClass | undefined;
 }
@@ -71,8 +73,8 @@ export function approvedPressOn(page: Page): PaymentAdmission<'paid'> | undefine
 
 /**
  * The press an approval, or a free checkout, admits: a reviewed flow's exact control on its page, or a generic
- * checkout's control in its checkout origin. A reviewed flow's page never takes the generic verifier: that flow
- * fails closed.
+ * checkout's control in its checkout origin. A free press must also match the verified submission.
+ * A reviewed flow that fails verification cannot fall through to the generic verifier.
  */
 export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   page: Page,
@@ -82,6 +84,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   checkout:
     | {
         readonly origin: string;
+        readonly submissionDigest?: string;
         readonly allowedSites?: readonly string[];
       }
     | undefined,
@@ -105,7 +108,18 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   )
     return undefined;
   const extraSites = new Set((checkout.allowedSites ?? []).map((site) => site.toLowerCase()));
-  const matches = (url: URL): boolean => {
+  const matches: PaymentAdmission['matches'] = (url, _resource, request) => {
+    if (kind === 'free') {
+      if (!checkout.submissionDigest || url.origin !== checkout.origin || request.body === undefined) return false;
+      if (request.method === 'POST' && request.body) {
+        const type = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
+        if (type?.split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') return false;
+      }
+      const digest = createHash('sha256')
+        .update(JSON.stringify([request.method, url.href, request.body]))
+        .digest('hex');
+      return digest === checkout.submissionDigest;
+    }
     if (url.origin === checkout.origin) return true;
     if (!extraSites.size) return false;
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
