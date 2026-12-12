@@ -5,8 +5,8 @@
  *
  *   - an order, booking or confirmation number, with thank-you or confirmation wording beside it;
  *   - what the document says was charged: a total, a payment or a deposit with its amount;
- *   - schema.org Order or Reservation data. Only explicit fulfillment or a confirmed reservation
- *     can establish placement without visible wording.
+ *   - schema.org Order or Reservation data. Processing orders need visible order confirmation.
+ *     Fulfillment and confirmed reservations stand on their own.
  *
  * A charge is only ever what a document states: a waitlist number or a $0.00 registration charged nothing.
  */
@@ -145,6 +145,7 @@ function priceCharges(value: unknown, currency: unknown): ConfirmationCharge[] {
 function structuredEvidence(
   sources: readonly string[],
   purpose: 'charge' | 'order' | 'baseline',
+  lines: readonly string[],
 ): { references: string[]; charges: ConfirmationCharge[] } | undefined {
   let found: { references: string[]; charges: ConfirmationCharge[] } | undefined;
   for (const source of sources) {
@@ -167,7 +168,12 @@ function structuredEvidence(
         const placed = order
           ? /^(?:https?:\/\/schema\.org\/)?Order(?:Delivered|InTransit|PickupAvailable)$/u
           : /^(?:https?:\/\/schema\.org\/)?ReservationConfirmed$/u;
-        if (typeof status !== 'string' || !placed.test(status)) continue;
+        if (typeof status !== 'string') continue;
+        const acknowledged =
+          order &&
+          /^(?:https?:\/\/schema\.org\/)?OrderProcessing$/u.test(status) &&
+          lines.some((line) => ORDER_WORDS.confirmed.test(line));
+        if (!placed.test(status) && !acknowledged) continue;
       }
       found ??= { references: [], charges: [] };
       for (const value of [node.orderNumber, node.confirmationNumber, node.reservationNumber, node.reservationId]) {
@@ -186,13 +192,14 @@ function structuredEvidence(
 
 // A processor may show a transaction number and say “Payment successful” while the
 // merchant is still collecting details. Keep that evidence for charge detection,
-// but require independent order wording for visible references. Structured records must prove fulfillment.
+// but require independent order wording for visible references and processing orders.
 export function confirmationReferences(
   text: string,
   structuredSources: readonly string[],
   purpose: 'charge' | 'order' | 'baseline' = 'charge',
 ): string[] {
-  return referencesIn(toLines(text), structuredEvidence(structuredSources, purpose)?.references ?? [], purpose);
+  const lines = toLines(text);
+  return referencesIn(lines, structuredEvidence(structuredSources, purpose, lines)?.references ?? [], purpose);
 }
 
 function referencesIn(
@@ -236,7 +243,7 @@ export function confirmationEvidence(
   purpose: 'charge' | 'order' = 'charge',
 ): ConfirmationEvidence | undefined {
   const lines = toLines(text);
-  const structured = structuredEvidence(structuredSources, purpose);
+  const structured = structuredEvidence(structuredSources, purpose, lines);
   const reference = referencesIn(lines, structured?.references ?? [], purpose)[0];
   if (!reference || !URL.canParse(address)) return undefined;
   const url = new URL(address);

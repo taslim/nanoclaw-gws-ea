@@ -2687,7 +2687,7 @@ describe('tool approvals review and held-call details', () => {
     });
   });
 
-  it.each(['plain', 'json'])('keeps Shop credentials out of the approval and preserves %s context', async (shape) => {
+  it.each(['plain', 'json', 'array'])('masks Shop credentials in %s review details', async (shape) => {
     const payment = {
       instruments: [{ id: 'method-secret', type: 'shop_pay', credential: { token: 'credential-secret' } }],
     };
@@ -2709,7 +2709,9 @@ describe('tool approvals review and held-call details', () => {
         text:
           shape === 'plain'
             ? 'Order total CAD 17.50'
-            : JSON.stringify({ payment, currency: 'CAD', totals: [{ amount: 1750 }] }),
+            : shape === 'array'
+              ? JSON.stringify([{ payment, total: 1750 }])
+              : JSON.stringify({ payment, currency: 'CAD', totals: [{ amount: 1750 }] }),
       },
       expiresAt: new Date(Date.now() + 60000).toISOString(),
     };

@@ -13,7 +13,7 @@ interface Preview {
 export type CatalogCard =
   | ({ kind: 'full' } & Preview)
   | ({ kind: 'linked'; source: { toolName: string; text: string }; quoteExpiresAt?: string } & Preview)
-  | { kind: 'fallback'; reason: 'unsupported' | 'arguments' | 'context' };
+  | { kind: 'fallback'; reason: 'unsupported' | 'arguments' | 'context'; quoteExpiresAt?: string };
 
 const unsupported = { kind: 'fallback', reason: 'unsupported' } as const;
 const changed = { kind: 'fallback', reason: 'arguments' } as const;
@@ -187,7 +187,8 @@ function chowdeck(args: Record<string, unknown>, recent: readonly RecentRelayRes
     const quote = catalogOutput('chowdeck', row.toolName, result);
     if (quote.kind !== 'quote') return missing;
     if (quote.id !== args.checkout_id) continue;
-    if (quote.fingerprint !== args.fingerprint || Date.parse(quote.expiresAt) <= now) return missing;
+    if (quote.fingerprint !== args.fingerprint) return missing;
+    if (Date.parse(quote.expiresAt) <= now) return { ...missing, quoteExpiresAt: quote.expiresAt };
     const vendor = restaurant(recent, quote.vendorId);
     return {
       kind: 'linked',

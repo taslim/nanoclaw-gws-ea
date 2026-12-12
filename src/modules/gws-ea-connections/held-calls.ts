@@ -332,7 +332,7 @@ async function presentCall(
   options: Pick<HeldCardInput, 'viewId' | 'readHostname' | 'expiresAt' | 'timezone'>,
   now: number,
   review?: ShopCheckout,
-): Promise<{ card: BuiltHeldCallCard; appContext: HeldAppCallContext | null }> {
+): Promise<{ card: BuiltHeldCallCard; appContext: HeldAppCallContext | null; expiresAt: string }> {
   const entry = catalogEntryFor(input.app);
   let preview: CatalogCard | undefined;
   if (entry) {
@@ -350,6 +350,10 @@ async function presentCall(
       });
     }
   }
+  const quoteExpiry = preview?.kind === 'linked' || preview?.kind === 'fallback' ? preview.quoteExpiresAt : undefined;
+  const expiresAt = quoteExpiry && quoteExpiry < options.expiresAt ? quoteExpiry : options.expiresAt;
+  const timezone = expiresAt === options.expiresAt ? options.timezone : await resolvePrincipalZoneAt(expiresAt);
+  const deadline = `${expiresAt === quoteExpiry ? 'Chowdeck quote expires' : 'Respond by'} ${formatLocalTimeWithZone(expiresAt, timezone)}`;
   let hostname: Promise<string | undefined> | undefined;
   const readHostname = () => (hostname ??= options.readHostname().catch(() => undefined));
   const detailsUrl = (host: string) => `https://${host}/connections/held/${encodeURIComponent(options.viewId)}`;
@@ -362,10 +366,6 @@ async function presentCall(
     // If there is no private page, a verified Chowdeck order can show the exact call below its naira breakdown.
     const inline = chowdeckOrder && !host ? renderCompactArgs(input.args) : undefined;
     if (!source || ((host || (inline && !inline.hasInvisible)) && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
-      const deadline =
-        preview.kind === 'linked' && preview.quoteExpiresAt && preview.quoteExpiresAt < options.expiresAt
-          ? `Chowdeck quote expires ${formatLocalTimeWithZone(preview.quoteExpiresAt, await resolvePrincipalZoneAt(preview.quoteExpiresAt))}`
-          : `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`;
       const question = [
         ...changed,
         ...preview.lines,
@@ -374,7 +374,7 @@ async function presentCall(
         deadline,
       ].join('\n');
       if (preview.title.length + question.length <= CARD_SAFE_BUDGET) {
-        return { card: { kind: 'card', title: preview.title, question }, appContext: source };
+        return { card: { kind: 'card', title: preview.title, question }, appContext: source, expiresAt };
       }
       if (chowdeckOrder && host) {
         // Preserve the converted total even when the item list cannot fit. The full quote remains on the private page.
@@ -385,7 +385,7 @@ async function presentCall(
           deadline,
         ].join('\n');
         if (preview.title.length + compact.length <= CARD_SAFE_BUDGET)
-          return { card: { kind: 'card', title: preview.title, question: compact }, appContext: source };
+          return { card: { kind: 'card', title: preview.title, question: compact }, appContext: source, expiresAt };
       }
     }
   }
@@ -416,7 +416,7 @@ async function presentCall(
             : [prompt]),
         ...(review ? [`Pay with ${review.method}`] : []),
         detailsUrl(host),
-        `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`,
+        deadline,
       ].join('\n');
       return {
         card: {
@@ -426,11 +426,14 @@ async function presentCall(
           ...(privateReview ? { decision: 'private_review' as const } : {}),
         },
         appContext,
+        expiresAt,
       };
     }
   }
   const card = await buildHeldCallCard({
     ...options,
+    expiresAt,
+    timezone,
     readHostname,
     appName: input.app.name,
     appHost: input.app.host,
@@ -441,9 +444,9 @@ async function presentCall(
       : review
         ? [...changed, `Pay with ${review.method}`].join('\n')
         : input.summary,
-    appContext,
+    appContext: chowdeckOrder ? null : appContext,
   });
-  return { card, appContext };
+  return { card, appContext, expiresAt };
 }
 
 export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefined {
@@ -726,6 +729,7 @@ export function createHoldCallHandler(dependencies: {
 
       const reservation = await dependencies.store.reserveHeldInvocation({
         invocationId,
+        ...(input.shopReview?.kind === 'changed' ? { replacesApprovalId: input.shopReview.previous.approval_id } : {}),
         appId: input.app.id,
         grantGeneration: input.grantGeneration,
         toolName: input.tool.name,
@@ -734,6 +738,7 @@ export function createHoldCallHandler(dependencies: {
         at: new Date(now()).toISOString(),
       });
       if (reservation.status === 'conflict') return REQUEST_ID_CONFLICT_OUTCOME;
+      if (reservation.status === 'replacement_closed') return outcomeFromSettledRecord(reservation.record);
       if (reservation.status === 'app_not_found') {
         return {
           status: 'unsent',
@@ -778,7 +783,7 @@ export function createHoldCallHandler(dependencies: {
         const summaryHash = review && shopSummaryHash(review);
         if (review && summaryHash && input.shopReview?.kind === 'changed') {
           const previous = parseHeldCallPayload(input.shopReview.previous.payload);
-          if (!previous?.shopSummaryHash || previous.shopSummaryHash === summaryHash) {
+          if (previous?.shopSummaryHash === summaryHash) {
             review = withoutShopSummary(review);
             if (!review)
               return {
@@ -804,23 +809,30 @@ export function createHoldCallHandler(dependencies: {
         }
         const needles = new Set<string>();
         collectArgStrings(input.args, needles);
-        const expiresAt = new Date(now() + HELD_CALL_TTL_MS).toISOString();
+        const holdDeadline = new Date(now() + HELD_CALL_TTL_MS).toISOString();
         const [recent, timezone] = await Promise.all([
           !review && needles.size > 0
             ? dependencies.store.recentCompletedResults(input.app.id, input.grantGeneration)
             : Promise.resolve([]),
-          resolvePrincipalZoneAt(expiresAt),
+          resolvePrincipalZoneAt(holdDeadline),
         ]);
         const viewId = `held-${now()}-${randomBytes(4).toString('hex')}`;
 
-        const { card, appContext } = await presentCall(
+        const { card, appContext, expiresAt } = await presentCall(
           input,
           recent,
           needles,
-          { viewId, expiresAt, timezone, readHostname },
+          { viewId, expiresAt: holdDeadline, timezone, readHostname },
           now(),
           review,
         );
+        if (Date.parse(expiresAt) <= now()) {
+          return {
+            status: 'unsent',
+            reason: 'expired',
+            text: 'The quote expired. Get a new quote before asking for approval.',
+          };
+        }
         if (card.kind === 'unreachable_details') {
           return {
             status: 'unsent',
@@ -932,7 +944,7 @@ async function handleApprovalResolved(event: ApprovalResolvedEvent): Promise<voi
     id: `app-call-expired:${event.approval.approval_id}`,
     timestamp: new Date(now()).toISOString(),
     wake: false,
-    text: `The approval request for ${payload.appName}.${payload.toolName} expired after 24 hours without an answer. Nothing was sent.`,
+    text: `The approval request for ${payload.appName}.${payload.toolName} expired without an answer. Nothing was sent.`,
   });
 }
 
@@ -993,6 +1005,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
               toolName: payload.toolName,
               definitionHash: payload.definitionHash,
               args: parsedArgs,
+              approvalExpiresAt: payload.expiresAt,
               ...(payload.shopTermsHash
                 ? { shop: { termsHash: payload.shopTermsHash, argsHash: payload.argsHash } }
                 : {}),

@@ -148,7 +148,7 @@ https://assistant.example/connections/held/example
 Chowdeck quote expires Jan 1, 2030, 1:05 PM Lagos time
 ```
 
-The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. The quote deadline comes from Chowdeck. For NGN, 850,005 kobo appears as NGN 8,500.05. If the item list is too long, keep the total and link to the full order. If the format changes, point to the details without guessing a price.
+The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. Approval expires at the earlier of the quote deadline and the normal 24-hour limit. The host checks that deadline again before sending the order. For NGN, 850,005 kobo appears as NGN 8,500.05. If the item list is too long, keep the total and link to the full order. If the format changes, point to the details without guessing a price. When the private page is unavailable, ask the shopper to check the total in Chowdeck and keep raw amounts out of chat.
 
 | App      | What the short card covers                                                                                                                            |
 | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -163,7 +163,7 @@ Other calls, unfamiliar formats and oversized previews use the standard card. Th
 
 The Shop card shows the selected payment method and every checkout warning. If the warnings won’t fit, the principal can decline in chat or open the full review in Connections to approve. The approval record holds a masked label and a digest of the original request. The host retrieves the payment method again from Shop and checks the exact request against that digest before submitting. If two methods look the same, the principal chooses in Shop.
 
-Shop uses separate requests to read and place an order. The host reads the checkout for the card, then compares a fresh read with the approved order in the same app queue as the purchase. Changes to items, amounts, currency, delivery, payment or disclosures require a new decision. When Shop repeats a stale summary, the host removes it from chat and the full review. If the remaining details don’t establish the items and total, the host directs the shopper to Shop. Rewording the summary alone leaves the approval valid when the structured items and total are available.
+Shop uses separate requests to read and place an order. The host reads the checkout for the card, then compares a fresh read with the approved order in the same app queue as the purchase. Changes to items, amounts, currency, delivery, payment or disclosures require a new decision. This includes new wording such as “Final sale” in the summary. Changes to spacing or bold formatting alone keep the approval valid. When Shop repeats a stale summary, the host removes it from chat and the full review. Without a usable summary, the shopper needs independent item, currency and total details to approve. Otherwise, the host directs them to Shop.
 
 The host respects the permission on `get_checkout`. If the read needs separate approval, the checkout is no longer ready, or the selected payment method is gone, the host leaves the order unsubmitted. Shop can still change a price between the last read and the purchase. Only the merchant can lock those terms.
 

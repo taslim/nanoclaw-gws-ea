@@ -133,6 +133,7 @@ interface ApprovedShopOrder {
 
 export interface ExecuteApprovedCallInput {
   readonly shop?: ApprovedShopOrder;
+  readonly approvalExpiresAt?: string;
   readonly approvalId: string;
   readonly invocationId?: string;
   readonly appId: string;
@@ -956,6 +957,18 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
   }
 
   async function requestUpdatedShopApproval(input: ExecuteApprovedCallInput): Promise<RelayCallOutcome> {
+    const result = await tryUpdatedShopApproval(input);
+    if (result.status === 'unsent' && result.reason) {
+      await store.recordShopReviewFailure(
+        input.approvalId,
+        { reason: result.reason, text: result.text },
+        new Date(now()).toISOString(),
+      );
+    }
+    return result;
+  }
+
+  async function tryUpdatedShopApproval(input: ExecuteApprovedCallInput): Promise<RelayCallOutcome> {
     const unsent = {
       status: 'unsent',
       reason: 'shop_review_unavailable',
@@ -968,7 +981,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     if (!app || catalogEntryFor(app)?.id !== 'shop' || input.toolName !== 'complete_checkout') return unsent;
     const tool = await store.getTool(app.id, input.toolName);
     if (!tool || tool.definitionHash !== input.definitionHash) return unsent;
-    const result = await holdHandler(
+    return holdHandler(
       {
         app,
         grantGeneration: input.grantGeneration,
@@ -982,14 +995,6 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       },
       { kind: 'changed', previous: approval },
     );
-    if (result.status === 'unsent' && result.reason) {
-      await store.recordShopReviewFailure(
-        input.approvalId,
-        { reason: result.reason, text: result.text },
-        new Date(now()).toISOString(),
-      );
-    }
-    return result;
   }
 
   async function invokeUpstreamTool(
@@ -1742,15 +1747,29 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         }
         const upstream = await invokeUpstreamTool(app, grant, freshTool, input.args, {
           ...(shop ? { shop } : {}),
-          verifyBeforeCall: () =>
-            verifySendPreflight({
+          verifyBeforeCall: async () => {
+            const checked = await verifySendPreflight({
               appId: input.appId,
               expectedGeneration: input.grantGeneration,
               toolName: input.toolName,
               expectedDefinitionHash: input.definitionHash,
               requireJustDo: false,
-            }),
+            });
+            // The quote may have expired in the app queue or during recovery of an approved call.
+            if (
+              checked.ok &&
+              input.approvalExpiresAt &&
+              input.toolName === 'confirm_checkout' &&
+              catalogEntryFor(app)?.id === 'chowdeck' &&
+              !(now() < Date.parse(input.approvalExpiresAt))
+            )
+              return { ok: false, reason: 'expired' };
+            return checked;
+          },
         });
+        if (upstream.status === 'unsent' && upstream.reason === 'expired') {
+          return failUnsent('expired', 'The Chowdeck approval expired. Get a new quote before placing the order.');
+        }
         if (shop && upstream.status === 'unsent') {
           if (upstream.reason === 'shop_order_changed') {
             // Settle the original before asking again. On restart the same replacement invocation is reused.

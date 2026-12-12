@@ -35,8 +35,6 @@ import type { HeldAppCallPayload, PendingHeldCallItem } from '../held-calls.js';
 import type { ConnectionsListing } from '../operations.js';
 import { operatorServerHost } from '../operator.js';
 import { shopDisplay } from '../shop-checkout.js';
-import { readJson } from '../catalog-output.js';
-import { isRecord } from '../../../gws-ea/validation.js';
 import { CONNECTIONS_PAGE_SCRIPT } from './client.js';
 import {
   APP_ID_PATTERN,
@@ -1025,11 +1023,7 @@ function heldCallView(held: HeldCallViewData, assistant: string): string {
   }
   const shopOrder =
     payload.toolName === 'complete_checkout' && (payload.shopTermsHash !== undefined || entry?.id === 'shop');
-  const reviewValues = (text: string) => {
-    if (!shopOrder) return shownValues(text);
-    const value = readJson(text);
-    return isRecord(value) ? shownValues(JSON.stringify(shopDisplay(value))) : shownValues(text);
-  };
+  const reviewValues = (text: string) => shownValues(shopOrder ? shopDisplay(text) : text);
   const args = reviewValues(payload.canonicalArgs);
   const context = payload.appContext ? reviewValues(payload.appContext.text) : undefined;
   const hiddenNotice =

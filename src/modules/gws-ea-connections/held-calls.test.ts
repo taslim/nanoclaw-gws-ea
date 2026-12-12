@@ -346,6 +346,29 @@ describe('held ask-first calls', () => {
     expect(deliveredCards[0].question).toContain('Signature required');
   });
 
+  it('never offers approval for a Shop checkout without a summary or reviewable order details', async () => {
+    const { order, submit, orders } = await setupShop();
+    order.messages = [];
+    order.line_items = [];
+    order.totals = [];
+    expect(await submit()).toMatchObject({ status: 'unsent', text: expect.stringContaining('in Shop') });
+    expect(deliveredCards).toHaveLength(0);
+    expect(orders()).toEqual([]);
+  });
+
+  it.each(['new', 'existing'])('shows a restriction added to a %s Shop summary before asking again', async (shape) => {
+    const { order, submit, orders, args } = await setupShop();
+    const [summary] = order.messages;
+    if (shape === 'new') order.messages = [];
+    await submit();
+    order.messages = [{ ...summary, content: summary.content + ' Final sale.' }];
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(orders()).toEqual([]);
+    expect(deliveredCards[1].question).toContain('Final sale.');
+    await respondToCard(deliveredCards[1].questionId, 'approve');
+    expect(orders()).toEqual([args]);
+  });
+
   it('only accepts approval from the full review when Shop warnings cannot fit in chat', async () => {
     const { order, submit, orders, args } = await setupShop();
     const content = 'Final sale. '.repeat(200);
@@ -451,6 +474,45 @@ describe('held ask-first calls', () => {
     },
   );
 
+  it('persists an unavailable Shop tool on recovery before a replacement can be reserved', async () => {
+    const { app, submit, orders } = await setupShop();
+    await submit();
+    const approvalId = deliveredCards[0].questionId;
+    const { payload } = (await getPendingHeldCallApproval(approvalId))!;
+    await transitionPendingApprovalStatus(approvalId, 'pending', 'approved');
+    await store.claimApprovedCall({
+      approvalId,
+      invocationId: payload.invocationId,
+      appId: app.id,
+      grantGeneration: payload.grantGeneration,
+      toolName: payload.toolName,
+      definitionHash: payload.definitionHash,
+      argsHash: payload.argsHash,
+    });
+    await store.settleRelayCall(approvalId, {
+      state: 'unsent',
+      outcomeJson: JSON.stringify({ reason: 'shop_order_changed' }),
+      at: new Date().toISOString(),
+    });
+    const lookup = vi.spyOn(store, 'getTool').mockResolvedValueOnce(undefined);
+    await resumeApprovedApprovals();
+    lookup.mockRestore();
+    expect(await submit()).toMatchObject({ status: 'unsent', reason: 'shop_review_unavailable' });
+    // A second recovery can have read the prior outcome before the failed review was recorded.
+    expect(
+      await store.reserveHeldInvocation({
+        invocationId: 'shop-review:' + approvalId,
+        replacesApprovalId: approvalId,
+        appId: app.id,
+        grantGeneration: payload.grantGeneration,
+        toolName: payload.toolName,
+        argsHash: payload.argsHash,
+      }),
+    ).toMatchObject({ status: 'replacement_closed' });
+    expect(deliveredCards).toHaveLength(1);
+    expect(orders()).toEqual([]);
+  });
+
   it('resumes a changed Shop order after interruption and never reopens a rejected replacement', async () => {
     const { app, order, submit, orders } = await setupShop();
     await submit();
@@ -503,7 +565,9 @@ describe('held ask-first calls', () => {
     if (shape === 'fallback') order.messages = [];
     await submit();
     if (shape === 'fallback') expect(deliveredCards[0].title).toBe('Allow this action once?');
-    order.messages = [{ type: 'warning', code: 'checkout_summary', content: '**CAD 12** for one book' }];
+    // Keep the same disclosures. Newly supplied terms need their own approval.
+    if (shape === 'summary') order.messages[0].content = '**Pay CAD 12**   for one book?';
+    else Reflect.deleteProperty(order, 'messages');
     await respondToCard(deliveredCards[0].questionId, 'approve');
     expect(fake.toolCalls.map((call) => call.name)).toEqual(['get_checkout', 'get_checkout', 'complete_checkout']);
     expect(orders()).toEqual([args]);
@@ -539,8 +603,63 @@ describe('held ask-first calls', () => {
     await relay!.callTool({ ...common, toolName: 'prepare_checkout', args: { item: 'Rice' }, requestId: 'prepare' });
     await relay!.callTool({ ...common, toolName: 'confirm_checkout', args: chowdeckArgs(quote), requestId: 'submit' });
     expect(deliveredCards[0].question).toContain('Check the total in Chowdeck');
-    expect(deliveredCards[0].question).not.toMatch(/kobo|naira|NGN/i);
+    expect(deliveredCards[0].question).toContain(quote.data.checkout_id);
+    expect(deliveredCards[0].question).not.toMatch(/kobo|naira|NGN|7000/i);
   });
+
+  it('refuses a Chowdeck order approved before expiry but recovered after it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const { app, fake } = await setupFoodApp([PREPARE_TOOL, CONFIRM_TOOL], 'https://api.chowdeck.com/mcp');
+      const quote = chowdeckExample(new Date(Date.now() + 300_000).toISOString());
+      fake.onToolCall = () => structuredResult(quote);
+      const common = { serverKey: app.serverKey, session: mainSession };
+      await relay!.callTool({ ...common, toolName: 'prepare_checkout', args: { item: 'Rice' }, requestId: 'prepare' });
+      const request = { ...common, toolName: 'confirm_checkout', args: chowdeckArgs(quote), requestId: 'submit' };
+      await relay!.callTool(request);
+      await transitionPendingApprovalStatus(deliveredCards[0].questionId, 'pending', 'approved');
+      vi.setSystemTime(new Date(quote.data.expires_at));
+      await resumeApprovedApprovals();
+      expect(await relay!.callTool(request)).toMatchObject({ status: 'unsent', reason: 'expired' });
+      expect(fake.toolCalls.map((call) => call.name)).toEqual(['prepare_checkout']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['expired', 'short', 'long'] as const)(
+    'enforces the %s Chowdeck quote deadline before submission',
+    async (kind) => {
+      const { app, fake } = await setupFoodApp([PREPARE_TOOL, CONFIRM_TOOL], 'https://api.chowdeck.com/mcp');
+      const start = Date.now();
+      const quote = chowdeckExample(
+        new Date(start + (kind === 'expired' ? -1000 : kind === 'short' ? 300000 : 172800000)).toISOString(),
+      );
+      fake.onToolCall = () => structuredResult(quote);
+      const common = { serverKey: app.serverKey, session: mainSession };
+      await relay!.callTool({ ...common, toolName: 'prepare_checkout', args: { item: 'Rice' }, requestId: 'prepare' });
+      const outcome = await relay!.callTool({
+        ...common,
+        toolName: 'confirm_checkout',
+        args: chowdeckArgs(quote),
+        requestId: 'submit',
+      });
+      if (kind === 'expired') {
+        expect(outcome).toMatchObject({ status: 'unsent', reason: 'expired' });
+        expect(deliveredCards).toHaveLength(0);
+      } else {
+        const row = (await getPendingApprovalsByAction(HELD_APP_CALL_ACTION))[0];
+        if (kind === 'long') {
+          expect(Date.parse(row.expires_at!)).toBeGreaterThanOrEqual(start + 86_400_000);
+          expect(Date.parse(row.expires_at!)).toBeLessThanOrEqual(Date.now() + 86_400_000);
+        } else {
+          expect(await expireApproval(row.approval_id, quote.data.expires_at)).toBe(true);
+          await respondToCard(row.approval_id, 'approve');
+        }
+      }
+      expect(fake.toolCalls.map((call) => call.name)).toEqual(['prepare_checkout']);
+    },
+  );
 
   it.each(['recognized', 'changed', 'oversized', 'offline'] as const)(
     'preserves approval and exact dispatch for a %s Chowdeck response',
@@ -635,6 +754,10 @@ describe('held ask-first calls', () => {
       }
       const pending = await getPendingHeldCallApproval(card.questionId);
       expect(JSON.parse(pending!.payload.canonicalArgs)).toEqual(args);
+      if (shape !== 'changed') {
+        expect(pending!.payload.expiresAt).toBe(quote.data.expires_at);
+        expect((await getPendingApprovalsByAction(HELD_APP_CALL_ACTION))[0].expires_at).toBe(quote.data.expires_at);
+      }
       expect(pending?.payload.appContext?.toolName).toBe('prepare_checkout');
       expect(fake.toolCalls.map((call) => call.name)).toEqual(['prepare_checkout']);
       await Promise.all([respondToCard(card.questionId, 'approve'), respondToCard(card.questionId, 'approve')]);

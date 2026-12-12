@@ -7,6 +7,31 @@ const lines = (...text: string[]): string => text.join('\n');
 const order = (data: Record<string, unknown>): string => JSON.stringify({ '@context': 'https://schema.org', ...data });
 
 describe('the confirmation reader', () => {
+  it('pairs explicit order wording with a processing order reference that appears only in JSON-LD', () => {
+    const text = 'Thank you for your order!';
+    const sources = [
+      order({ '@type': 'Order', orderNumber: 'ORD123', orderStatus: 'https://schema.org/OrderProcessing' }),
+    ];
+    expect(confirmationReferences(text, sources, 'order')).toEqual(['ORD123']);
+    expect(confirmationEvidence(PAGE, text, sources, 'order')).toMatchObject({ reference: 'ORD123', structured: true });
+    expect(confirmationEvidence(PAGE, 'Payment successful', sources, 'order')).toBeUndefined();
+    for (const status of [
+      'OrderPaymentDue',
+      'OrderCancelled',
+      'OrderReturned',
+      'https://other.example/OrderProcessing',
+    ]) {
+      expect(
+        confirmationEvidence(
+          PAGE,
+          text,
+          [order({ '@type': 'Order', orderNumber: 'ORD123', orderStatus: status })],
+          'order',
+        ),
+      ).toBeUndefined();
+    }
+  });
+
   it.each(["You're all set", 'You’re confirmed', 'You are all set'])('does not turn "%s" into an order', (phrase) => {
     const text = lines('Payment successful', phrase, 'Confirmation #PAY123', 'Complete order');
     expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();

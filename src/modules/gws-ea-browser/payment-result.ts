@@ -120,7 +120,12 @@ export async function waitForPaymentResult<T>(
     if (remaining <= 0 || (reported && progress.kind === 'details')) {
       return { kind: seen === 'reported' ? 'merchant_reported_paid' : 'unconfirmed' };
     }
-    await delay(Math.min(POLL_MS, remaining), undefined, { signal: context.signal });
+    try {
+      await delay(Math.min(POLL_MS, remaining), undefined, { signal: context.signal });
+    } catch (error) {
+      if (context.signal.aborted && error instanceof Error && error.name === 'AbortError') break;
+      throw error;
+    }
   }
   return { kind: seen === 'reported' ? 'merchant_reported_paid' : 'unconfirmed' };
 }

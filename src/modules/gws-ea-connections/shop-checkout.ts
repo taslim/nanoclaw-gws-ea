@@ -28,15 +28,13 @@ function methodLabel(method: unknown): string | undefined {
 }
 
 /** Also sanitize details rendered from previously issued approval rows. */
-export function shopDisplay(document: Record<string, unknown>): Record<string, unknown> {
-  const shown = { ...document };
-  if (isRecord(document.checkout)) shown.checkout = shopDisplay(document.checkout);
-  if (isRecord(document.payment) && Array.isArray(document.payment.instruments)) {
-    shown.payment = document.payment.instruments.map(
-      (method: unknown) => methodLabel(method) ?? 'Payment method in Shop',
-    );
-  }
-  return shown;
+export function shopDisplay(text: string): string {
+  const value = readJson(text);
+  if (!isRecord(value) && !Array.isArray(value)) return text;
+  return JSON.stringify(value, (key: string, field: unknown): unknown => {
+    if (key !== 'payment' || !isRecord(field) || !Array.isArray(field.instruments)) return field;
+    return field.instruments.map((method: unknown) => methodLabel(method) ?? 'Payment method in Shop');
+  });
 }
 
 export function shopReadArgs(args: Record<string, unknown>): { shop: string; id: string } | undefined {
@@ -58,6 +56,7 @@ function hasOrderDetails(document: Record<string, unknown>): boolean {
   return (
     Array.isArray(line_items) &&
     line_items.length > 0 &&
+    line_items.every((line: unknown) => isRecord(line) && Object.keys(line).length > 0) &&
     typeof currency === 'string' &&
     currency.trim().length > 0 &&
     Array.isArray(totals) &&
@@ -69,10 +68,21 @@ function isSummary(message: unknown): message is Record<string, unknown> {
   return isRecord(message) && message.type === 'warning' && message.code === 'checkout_summary';
 }
 
+/** Only presentation changes are harmless. Preserve every word, link, amount and sign. */
+function summaryContent(message: Record<string, unknown>): unknown {
+  const text = message.content;
+  return typeof text === 'string'
+    ? text
+        .replace(/\*\*([^*\n]+)\*\*/gu, '$1')
+        .replace(/\s+/gu, ' ')
+        .trim()
+    : text;
+}
+
 export function shopSummaryHash(review: ShopCheckout): string | undefined {
   const { messages } = review.document;
   if (!Array.isArray(messages)) return;
-  const summaries = messages.filter(isSummary).map((message) => message.content);
+  const summaries = messages.filter(isSummary).map(summaryContent);
   return summaries.length ? sha256Hex(canonicalJson(summaries)) : undefined;
 }
 
@@ -87,12 +97,14 @@ export function withoutShopSummary(review: ShopCheckout): ShopCheckout | undefin
   };
 }
 
-/** Bind all disclosures except the display summary when independent items and totals are available. */
+/** A restriction such as "Final sale" may be present only in the summary. */
 function orderTerms(document: Record<string, unknown>): Record<string, unknown> {
   const { next: _next, signals: _signals, attribution: _attribution, ...terms } = document;
   const { messages } = terms;
-  if (hasOrderDetails(terms) && (messages === undefined || Array.isArray(messages))) {
-    terms.messages = (messages ?? []).filter((message: unknown) => !isSummary(message));
+  if (messages === undefined || Array.isArray(messages)) {
+    terms.messages = (messages ?? []).map((message: unknown) =>
+      isSummary(message) ? { ...message, content: summaryContent(message) } : message,
+    );
   }
   return terms;
 }
@@ -107,6 +119,9 @@ export function matchShopCheckout(
   const read = shopReadArgs(args);
   const document = checkoutDocument(result);
   if (!read || !isRecord(document) || document.id !== read.id || document.status !== 'ready_for_complete') return;
+  const summaries = Array.isArray(document.messages) ? document.messages.filter(isSummary) : [];
+  const summary = summaries.length === 1 ? summaryContent(summaries[0]) : undefined;
+  if (!(typeof summary === 'string' && summary) && !hasOrderDetails(document)) return;
   const { checkout } = args;
   if (!isRecord(checkout) || !isRecord(checkout.payment)) return;
   const { instruments: _removed, ...payment } = checkout.payment;

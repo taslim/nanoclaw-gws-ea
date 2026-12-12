@@ -1305,6 +1305,28 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     },
   );
 
+  it('retains merchant success when cancellation interrupts the receipt polling delay', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'cancel-after-paid');
+    await frameAt('checkout-modal')
+      .locator('#done')
+      .evaluate((node) => (node.textContent = 'Payment successful'));
+    const context = await makeContext('cancel-after-paid');
+    const controller = new AbortController();
+    const result = await waitForPaymentResult(
+      { ...context, signal: controller.signal },
+      page,
+      { site: 'events.example', origin: 'https://accept.authorize.net' },
+      { kind: 'quiet' },
+      async () => {
+        setTimeout(() => controller.abort(), 15);
+        return undefined;
+      },
+    );
+    expect(controller.signal.aborted).toBe(true);
+    expect(result).toEqual({ kind: 'merchant_reported_paid' });
+  }, 30000);
+
   it('remembers a brief merchant payment success when the next page has no receipt', async () => {
     serveNestedProcessorCheckout();
     await gotoGuarded('https://events.example/e2e/checkout', 'brief-payment');
