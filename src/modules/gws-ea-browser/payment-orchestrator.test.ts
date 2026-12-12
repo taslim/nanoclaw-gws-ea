@@ -858,6 +858,7 @@ describe('payment-orchestrator', () => {
     expect(restartNotice).toBeTruthy();
     expect(restartNotice).toContain('"provider":"Link"');
     expect(restartNotice).toContain('"resolution":"create_new_spend_request_after_completion"');
+    expect(restartNotice).toContain('complete a verification step');
     expect(restartNotice).not.toContain('https://app.link.com/add-card');
   });
 

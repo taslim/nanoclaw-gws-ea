@@ -910,6 +910,40 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     }
   }, 45_000);
 
+  it('returns the full restart status to the purchase tool when verification needs a new approval', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout();
+    await approveNestedCheckout('restart-at-issue');
+    const link = getBrowserPaymentProvider('link')!;
+    vi.spyOn(link, 'issueCredential').mockResolvedValueOnce({
+      ok: false,
+      cause: 'requires_action',
+      nextAction: {
+        type: 'funding_missing',
+        displayMessage: 'Add a funding card in Link',
+        actionUrl: 'https://app.link.com/add-funding-card',
+        resolution: 'create_new_spend_request_after_completion',
+        expiresAt: null,
+      },
+    });
+    const ref = refIn(await observePage(page, async () => undefined), 'Pay');
+    const outcome = await purchase('issue-needs-restart', ref, {
+      total: '27.72',
+      currency: 'USD',
+      items: ['1 x General Admission'],
+    });
+    // The tool renders only message when present, hiding the status and next step.
+    expect(outcome).toEqual({
+      status: 'requires_action_restart',
+      provider: 'Link',
+      site: 'events.example',
+      resolution: 'create_new_spend_request_after_completion',
+      repeat_safe: true,
+    });
+    expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+  }, 45_000);
+
   it('keeps Cancel working during verification and rejects an approval arriving after cancellation', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();

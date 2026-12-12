@@ -1559,7 +1559,6 @@ type VerificationOutcome = { readonly provider: string; readonly site: string } 
   | {
       readonly status: 'requires_action_restart';
       readonly resolution: PaymentNextAction['resolution'];
-      readonly message: string;
       readonly repeat_safe: true;
     }
 );
@@ -1595,7 +1594,6 @@ async function waitForProviderStep(
       provider: provider.displayName,
       site: moved.site,
       resolution: action.resolution,
-      message: `${provider.displayName} requires the principal to complete a verification step in the payment app before purchase can be retried.`,
       repeat_safe: true,
     };
   }
@@ -1722,7 +1720,17 @@ export async function pollExternalPaymentIntentsOnce(
           polled.nextAction ?? 'verification_pending',
           polled.expiresAt,
         );
-        if (outcome?.status === 'requires_action_restart') await notifyBrowserPaymentResult(db, intent, outcome);
+        if (outcome?.status === 'requires_action_restart') {
+          // Notices are read as JSON. A direct tool result with a message would hide the other fields.
+          await notifyBrowserPaymentResult(db, intent, {
+            status: outcome.status,
+            provider: outcome.provider,
+            site: outcome.site,
+            resolution: outcome.resolution,
+            message: `${outcome.provider} requires the principal to complete a verification step in the payment app before purchase can be retried.`,
+            repeat_safe: outcome.repeat_safe,
+          });
+        }
         continue;
       }
 
