@@ -22,6 +22,7 @@ vi.mock('../../request-wake.js', () => ({
 }));
 
 import { MAX_CARD_QUESTION_LENGTH } from '../../channels/ask-question.js';
+import { log } from '../../log.js';
 import {
   closeDb,
   createMessagingGroup,
@@ -64,6 +65,7 @@ import {
 import { ConnectionOperations } from './operations.js';
 import { startAppRelay, stopAppRelay, type AppRelay } from './relay.js';
 import type { ConnectionsStore } from './store.js';
+import { chowdeckArgs, chowdeckExample, structuredResult } from './testing/catalog-examples.js';
 import { FakeMcpApp, startFakeEndpoints, type FakeEndpoints, type FakeToolDefinition } from './testing/oauth-server.js';
 import { testConnectionsStore } from './testing/store.js';
 
@@ -100,7 +102,7 @@ let editedCards: Array<{ messageId: string; text: string }>;
 let nextMsgId: number;
 
 beforeAll(async () => {
-  endpoints = await startFakeEndpoints(['mcp.food.example.test']);
+  endpoints = await startFakeEndpoints(['mcp.food.example.test', 'api.chowdeck.com']);
 });
 
 afterAll(async () => {
@@ -127,10 +129,10 @@ function readMainMessages(): Array<{ id: string; content: Record<string, unknown
   }
 }
 
-async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL, CONFIRM_TOOL]) {
+async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL, CONFIRM_TOOL], url = FOOD_URL) {
   const fake = new FakeMcpApp({
-    appUrl: FOOD_URL,
-    issuer: 'https://mcp.food.example.test',
+    appUrl: url,
+    issuer: new URL(url).origin,
     tools: [...tools],
     onToolCall(call) {
       if (call.name === 'prepare_checkout') {
@@ -151,7 +153,7 @@ async function setupFoodApp(tools: readonly FakeToolDefinition[] = [PREPARE_TOOL
   fake.accessTokens.add('food-secret-token');
   endpoints.use(fake.handle);
 
-  const created = await store.create({ name: 'Bistro', url: FOOD_URL, auth: 'token' });
+  const created = await store.create({ name: 'Bistro', url, auth: 'token' });
   const connected = await store.connect(created.id, created.version, { kind: 'token', token: 'food-secret-token' });
 
   const holdHandler = createHoldCallHandler({
@@ -245,6 +247,100 @@ afterEach(async () => {
 });
 
 describe('held ask-first calls', () => {
+  it.each(['recognized', 'changed', 'oversized'] as const)(
+    'preserves approval and exact dispatch for a %s Chowdeck response',
+    async (shape) => {
+      const { app, fake } = await setupFoodApp(
+        [
+          PREPARE_TOOL,
+          {
+            ...CONFIRM_TOOL,
+            inputSchema: {
+              type: 'object',
+              properties: {
+                checkout_id: { type: 'string' },
+                fingerprint: { type: 'string' },
+                confirmed: { type: 'boolean' },
+              },
+              required: ['checkout_id', 'fingerprint', 'confirmed'],
+            },
+          },
+        ],
+        'https://api.chowdeck.com/mcp',
+      );
+      const quote = chowdeckExample(new Date(Date.now() + 300_000).toISOString());
+      if (shape === 'oversized') {
+        quote.data.quote.items = Array.from({ length: 20 }, () => ({
+          ...quote.data.quote.items[0],
+          quantity: 1,
+          price_per_quantity: 35000,
+          name: 'Long product name '.repeat(7),
+        }));
+      }
+      const args = chowdeckArgs(quote);
+      const result =
+        shape === 'changed'
+          ? { ...quote, data: { ...quote.data, quote: { ...quote.data.quote, amounts: { payable: 850000 } } } }
+          : quote;
+      fake.onToolCall = (call) =>
+        call.name === 'prepare_checkout'
+          ? structuredResult(result)
+          : { content: [{ type: 'text', text: 'Order received' }] };
+      const common = { serverKey: app.serverKey, session: mainSession };
+      vi.mocked(log.warn).mockClear();
+      expect(
+        await relay!.callTool({
+          ...common,
+          toolName: 'prepare_checkout',
+          args: { item: 'Rice' },
+          requestId: 'prepare',
+        }),
+      ).toMatchObject({ status: 'completed', result: { structuredContent: result } });
+      if (shape === 'changed') {
+        expect(log.warn).toHaveBeenCalledWith('Catalog approval card output changed', {
+          catalog: 'chowdeck',
+          tool: 'prepare_checkout',
+        });
+        expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toMatch(/checkout_|Jollof|Example Road|850000/);
+      } else {
+        expect(log.warn).not.toHaveBeenCalledWith('Catalog approval card output changed', expect.anything());
+      }
+      const request = {
+        ...common,
+        toolName: 'confirm_checkout',
+        args,
+        summary: 'Unverified price of NGN 5',
+        requestId: 'approve-order',
+      };
+      expect(await relay!.callTool(request)).toMatchObject({ status: 'held' });
+      expect(await relay!.callTool(request)).toMatchObject({ status: 'held' });
+      expect(deliveredCards).toHaveLength(1);
+      const [card] = deliveredCards;
+      expect(card.options.map((option) => option.value)).toEqual(['approve', 'reject', 'reject_with_reason']);
+      expect(card.title.length + card.question.length).toBeLessThanOrEqual(MAX_CARD_QUESTION_LENGTH);
+      expect(card.question).toContain(`https://${HOSTNAME}/connections/held/`);
+      if (shape === 'recognized') {
+        expect(card.title).toBe('Place this Chowdeck order for NGN 8,500?');
+        expect(card.question).toContain('2 × "Jollof rice"');
+        expect(card.question).toContain('Quote expires ');
+        expect(card.question).not.toMatch(
+          /Unverified|checkout_|fingerprint|Earlier result|provider summary|confirm_checkout/,
+        );
+      } else {
+        expect(card.title).toBe('Allow this action once?');
+        expect(card.question).toContain('Tool: "confirm_checkout"');
+      }
+      const pending = await getPendingHeldCallApproval(card.questionId);
+      expect(JSON.parse(pending!.payload.canonicalArgs)).toEqual(args);
+      expect(pending?.payload.appContext?.toolName).toBe('prepare_checkout');
+      expect(fake.toolCalls.map((call) => call.name)).toEqual(['prepare_checkout']);
+      await Promise.all([respondToCard(card.questionId, 'approve'), respondToCard(card.questionId, 'approve')]);
+      expect(fake.toolCalls.filter((call) => call.name === 'confirm_checkout').map((call) => call.arguments)).toEqual([
+        args,
+      ]);
+    },
+  );
+
   it('holds an ask-first call with one card showing app, tool, args, expiry, earlier app words and assistant summary, then runs once on approve', async () => {
     const { app, fake } = await setupFoodApp();
 

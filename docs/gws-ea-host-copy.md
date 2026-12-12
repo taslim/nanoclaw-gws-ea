@@ -130,7 +130,42 @@ A notification about a stranger has become an explicit question. After the sende
 
 **After** · “Let me use this tool without asking first?”
 
-The body names the app, host and exact tool, then says “This applies to future requests. You can change it in Connections.” The one-time version asks “Allow this action once?” The reader can tell the two apart without understanding how the app classifies tools.
+The body names the app, host and exact tool, then says “This applies to future requests. You can change it in Connections.” A one-time request names the action when the host recognizes it. Other requests ask “Allow this action once?”
+
+### Approving a catalog action
+
+For a Chowdeck order, lead with the decision and total. Show the restaurant, quantities, charges, destination and payment method once. Leave checkout IDs, fingerprints and the full quote on the private details page. This example uses synthetic values.
+
+```text
+Place this Chowdeck order for NGN 8,500?
+"Corner Kitchen"
+2 × "Jollof rice"
+Items 7,000 · Delivery 1,000 · Service 250 · Tip 500 · Promo −250
+Deliver to "1 Example Road, Lagos"
+Pay with Visa debit ••1234
+Full details
+https://assistant.example/connections/held/example
+Quote expires Jan 1, 2030, 1:05 PM WAT
+```
+
+The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. The quote deadline comes from Chowdeck. Changing the wording never extends the quote or changes the approval.
+
+| App      | What the short card covers                                                                                                                          |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Chowdeck | Confirm an order or save an address.                                                                                                                |
+| Link     | Rename a card or change the default. Show the matching brand and last four digits. Link still handles its own payment approvals.                    |
+| Shop     | Quote the [checkout summary](https://shop.dev/docs/checkout) for the selected payment method. Link to the payment details and store terms.          |
+| Todoist  | Add tasks or projects, or complete tasks with names from the [task search](https://github.com/Doist/todoist-mcp/blob/main/src/tools/find-tasks.ts). |
+| Notion   | Create standalone pages with a title and optional text.                                                                                             |
+| Granola  | Create a folder with a title and optional description.                                                                                              |
+
+Other calls, unfamiliar formats and oversized previews use the standard card. The same principal can answer in chat or in Connections. The original arguments, approval rules and dispatch checks stay the same.
+
+#### Checking for changes
+
+Run `pnpm exec vitest run src/modules/gws-ea-connections/{catalog-card,held-calls}.test.ts`. The tests use synthetic examples, including changed responses. They never place an order. The relay also checks the fields the cards use as real results arrive. Look for `Catalog approval card output changed` in the host log. It names the app and tool without recording their data. `Using standard catalog approval card` can also mean the relevant earlier result was missing or expired.
+
+When an output changes, reproduce the new shape with invented values, confirm the standard card still works, then update the reader and expected copy together. Never commit raw tool responses.
 
 ### Trusting an email address
 
@@ -175,7 +210,7 @@ Each row maps to a registered action in [the approval inventory](../src/modules/
 | `add_app`                       | Name the app, host, sign-in method and what connecting enables. Distinguish adding an app from signing in to it.                                                                                                                        |
 | `delete_app`                    | State that removing an app disconnects it and takes it off the Connections list.                                                                                                                                                        |
 | `app_tool_ask`                  | State whether future uses require permission. Point to Connections for changing that choice.                                                                                                                                            |
-| `app_tool_call`                 | Ask about one action. Keep the app, tool, arguments and any omitted-detail warning visible. Provide the private detail link when needed.                                                                                                |
+| `app_tool_call`                 | Ask about one action. Show the decision and its consequences. Keep the exact arguments available in the card or its private details.                                                                                                    |
 | `install_packages`              | Keep exact package names and the agent’s reason separate. Explain the rebuild and restart.                                                                                                                                              |
 | `add_mcp_server`                | Identify the server, command and arguments. Show the untrusted reason separately from the configuration.                                                                                                                                |
 | `create_agent`                  | Identify the proposed agent and configuration. Keep the supplied name and purpose distinct from the host’s request.                                                                                                                     |

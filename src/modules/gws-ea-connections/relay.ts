@@ -29,6 +29,7 @@ import {
   type CatalogEntry,
   type RefusedArgument,
 } from './catalog.js';
+import { catalogOutput } from './catalog-output.js';
 import {
   ASSISTANT_SUMMARY_FIELD,
   canonicalArgsHash,
@@ -981,6 +982,16 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         .catch((error: unknown) => {
           hostLog.warn('Could not end a refused host-run app sign-in', { appId: app.id, code: failureCode(error) });
         });
+    }
+    // Notice drift when the app first answers, even if no one requests an approval afterwards.
+    // Never log the result, arguments, account, or a provider's error text.
+    const entry = catalogEntryFor(app);
+    if (
+      entry &&
+      outcome.status === 'completed' &&
+      catalogOutput(entry.id, tool.name, outcome.result).kind === 'changed'
+    ) {
+      hostLog.warn('Catalog approval card output changed', { catalog: entry.id, tool: tool.name });
     }
     return outcome;
   }

@@ -35,6 +35,8 @@ import { webReadiness } from '../gws-ea-web/index.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import type { WebReadiness } from '../gws-ea-web/runtime.js';
 import { canonicalArgsHash } from './canonical.js';
+import { catalogEntryFor } from './catalog.js';
+import { catalogCard, type CatalogCard } from './catalog-card.js';
 import {
   capUtf16,
   escapeInvisibleChars,
@@ -201,7 +203,7 @@ function allocateBodyBudgets(
   return { argsBudget: argsShare, contextBudget: contextShare };
 }
 
-async function buildHeldCallCard(input: {
+interface HeldCardInput {
   readonly viewId: string;
   readonly appName: string;
   readonly appHost: string;
@@ -212,7 +214,9 @@ async function buildHeldCallCard(input: {
   readonly expiresAt: string;
   readonly timezone: string;
   readonly readHostname: () => Promise<string | undefined>;
-}): Promise<BuiltHeldCallCard> {
+}
+
+async function buildHeldCallCard(input: HeldCardInput): Promise<BuiltHeldCallCard> {
   const tool = escapeInvisibleChars(input.toolName);
   const displayToolName = capUtf16(tool.rendered, TOOL_CARD_MAX);
   const toolNameTruncated = displayToolName !== tool.rendered;
@@ -308,6 +312,64 @@ async function buildHeldCallCard(input: {
     expiryLine,
   ];
   return { kind: 'card', title, question: trimmedParts.join('\n') };
+}
+
+async function presentCall(
+  input: HoldCallInput,
+  recent: readonly RecentRelayResult[],
+  needles: ReadonlySet<string>,
+  options: Pick<HeldCardInput, 'viewId' | 'readHostname' | 'expiresAt' | 'timezone'>,
+  now: number,
+): Promise<{ card: BuiltHeldCallCard; appContext: HeldAppCallContext | null }> {
+  const entry = catalogEntryFor(input.app);
+  let preview: CatalogCard | undefined;
+  if (entry) {
+    try {
+      preview = catalogCard(entry.id, input.tool.name, input.args, recent, now);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- provider data must never prevent the standard review
+    } catch {
+      preview = { kind: 'fallback', reason: 'arguments' };
+    }
+    if (preview.kind === 'fallback' && preview.reason !== 'unsupported') {
+      log.warn('Using standard catalog approval card', {
+        catalog: entry.id,
+        tool: input.tool.name,
+        reason: preview.reason,
+      });
+    }
+  }
+  let hostname: Promise<string | undefined> | undefined;
+  const readHostname = () => (hostname ??= options.readHostname().catch(() => undefined));
+  if (preview && preview.kind !== 'fallback') {
+    const source = preview.kind === 'linked' ? preview.source : null;
+    const host = source ? await readHostname() : undefined;
+    if (!source || (host && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
+      const deadline =
+        preview.kind === 'linked' && preview.quoteExpiresAt && preview.quoteExpiresAt < options.expiresAt
+          ? `Quote expires ${formatLocalTimeWithZone(preview.quoteExpiresAt, await resolvePrincipalZoneAt(preview.quoteExpiresAt))}`
+          : `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`;
+      const question = [
+        ...preview.lines,
+        ...(host ? [`Full details\nhttps://${host}/connections/held/${encodeURIComponent(options.viewId)}`] : []),
+        deadline,
+      ].join('\n');
+      if (preview.title.length + question.length <= CARD_SAFE_BUDGET) {
+        return { card: { kind: 'card', title: preview.title, question }, appContext: source };
+      }
+    }
+  }
+  const appContext = matchNeedlesInRecent(needles, recent);
+  const card = await buildHeldCallCard({
+    ...options,
+    readHostname,
+    appName: input.app.name,
+    appHost: input.app.host,
+    toolName: input.tool.name,
+    args: input.args,
+    summary: input.summary,
+    appContext,
+  });
+  return { card, appContext };
 }
 
 export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefined {
@@ -630,21 +692,15 @@ export function createHoldCallHandler(dependencies: {
             : Promise.resolve([]),
           resolvePrincipalZoneAt(expiresAt),
         ]);
-        const appContext = matchNeedlesInRecent(needles, recent);
         const viewId = `held-${now()}-${randomBytes(4).toString('hex')}`;
 
-        const card = await buildHeldCallCard({
-          viewId,
-          appName: input.app.name,
-          appHost: input.app.host,
-          toolName: input.tool.name,
-          args: input.args,
-          summary: input.summary,
-          appContext,
-          expiresAt,
-          timezone,
-          readHostname,
-        });
+        const { card, appContext } = await presentCall(
+          input,
+          recent,
+          needles,
+          { viewId, expiresAt, timezone, readHostname },
+          now(),
+        );
         if (card.kind === 'unreachable_details') {
           return {
             status: 'unsent',
