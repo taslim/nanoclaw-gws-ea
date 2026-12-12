@@ -540,8 +540,8 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     expect(sent[0].platformId).toBe('spaces/principal');
     const [approval] = await approvals();
     expect(approval.question).toMatch(/Place your order/);
-    expect(approval.question).toMatch(/Due now: \$85.00/);
-    expect(approval.question).toMatch(/Due later: none/);
+    expect(approval.question).toMatch(/Total due now: \$85\.00 \(USD\)/u);
+    expect(approval.question).toMatch(/One-time purchase\. Nothing due later\./u);
     // The card names the errand in the principal's words, never its internal thread.
     expect(approval.question.endsWith(`\n\n${ERRAND_ORIGIN_LINE}`)).toBe(true);
     expect(approval.question).not.toContain(session.thread_id!);
@@ -597,7 +597,7 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     await buy();
     const [approval] = await approvals();
     expect(approval.question).toContain(
-      'Agreement: "I confirm I am 21 or older". Approving agrees to it, here and whenever this exact wording appears on amazon.com again, until you withdraw it.',
+      'Agreement: "I confirm I am 21 or older"\nIf you approve, I’ll agree each time I see these exact words on amazon.com until you ask me to stop.',
     );
     // Nothing is agreed before the principal decides.
     expect(await page.locator('input[name="age"]').isChecked()).toBe(false);
@@ -646,7 +646,7 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     const [first] = await approvals();
     expect(first.question).toContain('$85.00');
     expect(first.question).not.toContain('$99.00');
-    expect(first.question).not.toContain('Extra charge');
+    expect(first.question).not.toContain('Selected extra');
     expect(await page.locator('#round-up').isChecked()).toBe(false);
     // The merchant's order confirmation reflects the post-decline $85.00 total.
     total = '85.00';
@@ -661,7 +661,7 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     await navigate(`${AMAZON_RETAIL.origin}${AMAZON_RETAIL.reviewPath}`, 'back-for-kept');
     await buy('kept-roundup');
     const [second] = await approvals();
-    expect(second.question).toContain('Extra charge the site keeps selected: "Round up for charity ($0.58)"');
+    expect(second.question).toContain('Selected extra: "Round up for charity ($0.58)"');
     expect(await page.locator('#round-up').isChecked()).toBe(true);
     await click(second);
     await queue.idle();
@@ -949,7 +949,7 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     await buy('after-the-answer');
     expect(await request('after-the-answer')).toMatchObject({ status: 'awaiting_principal' });
     const [card] = await approvals();
-    expect(card.question).not.toMatch(/Possible duplicate|Earlier purchase/u);
+    expect(card.question).not.toMatch(/Possible duplicate|earlier purchase/iu);
     expect(submitted).toBe(1);
     expect(await readBrowserJob(session.thread_id!)).toMatchObject({
       state: 'awaiting_principal',
@@ -976,14 +976,12 @@ describe.skipIf(!chromePath)('reviewed merchant purchases through native host de
     await navigate(`${AMAZON_RETAIL.origin}${AMAZON_RETAIL.reviewPath}`, 'retry-cart');
     await buy('retry');
     const [retryCard] = await approvals();
-    expect(retryCard.question).toMatch(
-      /Earlier purchase here, tried .+ Los Angeles time: I recorded it as not placed, from what you told me\./u,
-    );
+    expect(retryCard.question).toMatch(/You told me the earlier purchase on .+ Los Angeles time didn’t go through\./u);
     expect(retryCard.question).not.toMatch(/attempt-|authority-|Possible duplicate/u);
     await click(retryCard, 'reject');
     await buy('retry-again');
     const [next] = await approvals();
-    expect(next.question).not.toContain('recorded it as not placed');
+    expect(next.question).not.toContain('earlier purchase on');
     expect(submitted).toBe(2);
   });
 });

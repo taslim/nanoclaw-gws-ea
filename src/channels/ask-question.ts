@@ -16,15 +16,15 @@ export interface OptionInput {
   selectedLabel?: string;
   value?: string;
   style?: OptionStyle;
+  /** Opt in to cancellation by reaction on a host's reject-only payment card. */
+  reaction?: 'thumbs_down';
 }
 
 export type RawOption = string | OptionInput;
 
-export interface NormalizedOption {
-  label: string;
+export interface NormalizedOption extends OptionInput {
   selectedLabel: string;
   value: string;
-  style?: OptionStyle;
 }
 
 export function normalizeOption(raw: RawOption): NormalizedOption {
@@ -37,6 +37,7 @@ export function normalizeOption(raw: RawOption): NormalizedOption {
     selectedLabel: raw.selectedLabel ?? label,
     value: raw.value ?? label,
     style: raw.style === 'primary' || raw.style === 'danger' || raw.style === 'default' ? raw.style : undefined,
+    ...(raw.reaction === 'thumbs_down' && raw.value === REJECT_OPTION ? { reaction: raw.reaction } : {}),
   };
 }
 
@@ -62,6 +63,83 @@ export function approveRejectRequest(
     if (value !== APPROVE_OPTION && value !== REJECT_OPTION && value !== REJECT_WITH_REASON_OPTION) return undefined;
   }
   return { takesReason: values.has(REJECT_WITH_REASON_OPTION) };
+}
+
+const CANCEL_PAYMENT_HINT = 'React 👎 to cancel this payment.';
+
+export function paymentCancellation(options: readonly NormalizedOption[], kind: 'approval' | 'question'): boolean {
+  return (
+    kind === 'approval' &&
+    options.length === 1 &&
+    options[0].value === REJECT_OPTION &&
+    options[0].reaction === 'thumbs_down'
+  );
+}
+
+/** Text approvals accept a reaction or a quoted reply. A single option requires an exact text answer. */
+export function answerInstructions(options: readonly NormalizedOption[], kind: 'approval' | 'question'): string {
+  if (paymentCancellation(options, kind)) return CANCEL_PAYMENT_HINT;
+  const approval = approveRejectRequest(options);
+  if (approval) {
+    const hint = 'React 👍 or 👎, or quote this message with yes or no.';
+    return approval.takesReason ? hint + ' You can add a reason after no.' : hint;
+  }
+  if (!options.length) return '';
+  if (options.length === 1 && options[0].value === REJECT_OPTION)
+    return `Quote this message with “${options[0].label}”.`;
+  const list = options.map((option, i) => `${i + 1}. ${option.label}`).join('\n');
+  return `${list}\n\nQuote this message with your choice’s number or name.`;
+}
+
+export const BROWSER_REQUEST_ORIGIN = 'From your browser task';
+export const PRIVATE_PAYMENT_STEP = 'Finish this step in';
+
+/** Text channels echo the original message on replies and reactions, even after its
+ * card was replaced. Inspect the whole snapshot before making any excerpt. */
+export function requestExcerpt(text: string): string {
+  if (text.includes(PRIVATE_PAYMENT_STEP) && text.includes('\n')) return '';
+  if (
+    text.includes('https://') &&
+    (text.includes(BROWSER_REQUEST_ORIGIN) ||
+      text.includes("From a website errand I'm working on for you.") ||
+      text.includes('Cancel payment') ||
+      text.includes(CANCEL_PAYMENT_HINT) ||
+      text.includes('Cancel check') ||
+      text.includes('Verification link ('))
+  )
+    return '';
+  return text;
+}
+
+/** Retire single-use requests without displaying obsolete instructions or private links.
+ * A binding decision still shows exactly what the person agreed to. */
+export function approvalHistory({
+  action,
+  title,
+  question,
+  payload,
+}: {
+  action: string;
+  title: string;
+  question: string;
+  payload?: string;
+}): {
+  title: string;
+  question: string;
+} {
+  switch (action) {
+    case 'browser_payment_status': {
+      // Keep the original decision available through verification, without replaying a private URL.
+      const details: unknown = payload ? JSON.parse(payload) : undefined;
+      if (typeof details === 'object' && details && 'summary' in details && typeof details.summary === 'string')
+        return { title, question: details.summary };
+      return { title: 'Payment', question: '' };
+    }
+    case 'browser_takeover':
+      return { title, question: '' };
+    default:
+      return { title, question };
+  }
 }
 
 export interface AskQuestionPayload {

@@ -99,7 +99,7 @@ it('keeps an unaddressed admin command silent in an active group', async () => {
 it('still denies an addressed non-admin command in an admitted group', async () => {
   await routeInbound(clear('context@g.us', true, true));
   expect(send).toHaveBeenCalledOnce();
-  expect(send.mock.calls[0]).toContain(JSON.stringify({ text: 'Permission denied: /clear requires admin access.' }));
+  expect(send.mock.calls[0]).toContain(JSON.stringify({ text: 'You need admin access to run /clear.' }));
   expect(requestWake).not.toHaveBeenCalled();
 });
 it('native manual Google Chat wiring keeps mention engagement and wakes on a mention', async () => {

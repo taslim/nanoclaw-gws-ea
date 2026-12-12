@@ -85,7 +85,6 @@ describe('buildGateQuestion', () => {
       'Approved',
       '```',
       'Attachments: "a\\u0060b.txt"',
-      "I'd like to pass this message between my agents.",
     ]);
   });
 });
@@ -95,7 +94,7 @@ describe('buildGateQuestion length', () => {
     const text = 'Use `foo` and `bar`.\n'.repeat(70);
     const question = buildGateQuestion('A', 'B', JSON.stringify({ text }));
 
-    expect(cardQuestionTooLong('Message approval', question)).toBeUndefined();
+    expect(cardQuestionTooLong('Send this message between agents?', question)).toBeUndefined();
     expect(question).toContain('… (truncated)');
     expect((question.match(/^```/gm) ?? []).length).toBe(2);
   });
@@ -113,7 +112,7 @@ describe('buildGateQuestion length', () => {
     const files = ['f'.repeat(170) + '.txt', 'g'.repeat(170) + '.txt'];
     const question = buildGateQuestion('A'.repeat(110), 'B'.repeat(110), JSON.stringify({ text, files }));
 
-    expect(cardQuestionTooLong('Message approval', question)).toBeUndefined();
+    expect(cardQuestionTooLong('Send this message between agents?', question)).toBeUndefined();
     expect(question).toContain('… (truncated)');
   });
 });

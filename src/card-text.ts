@@ -4,6 +4,13 @@
  * the chat-sdk bridge's `escapeCardText`).
  */
 
+/**
+ * A rough cap, counted after escaping: channels cap or clip titles (the
+ * tightest at 60), some after expanding emoji names. A longer title or action
+ * goes in full into the body under a fixed title.
+ */
+export const MAX_CARD_TITLE_CHARS = 60;
+
 const INVISIBLE_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}\u2028\u2029`]/gu;
 // An assigned emoji (plus an optional variation selector or skin tone) on each
 // side of a joiner; Extended_Pictographic alone also covers reserved code points.

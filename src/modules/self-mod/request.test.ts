@@ -188,6 +188,7 @@ describe('add_mcp_server approval card', () => {
 
     const question = lastQuestion();
     expect(question).toContain('evil');
+    expect(question.split('\n').at(-1)).toBe('I’ll restart and run this command to use the server’s tools.');
     expect(question).toContain('npx');
     for (const arg of ['-y', 'evil-pkg', '--flag']) {
       expect(question).toContain(arg);
@@ -210,6 +211,7 @@ describe('add_mcp_server approval card', () => {
     await submitAddMcpServer({ name: 'docs', url: 'https://mcp.example.com/mcp' }, session);
 
     const question = lastQuestion();
+    expect(question.split('\n').at(-1)).toBe('I’ll restart to use this server’s tools.');
     expect(question).toContain('type: "http"');
     expect(question).toContain('url: "https://mcp.example.com/mcp"');
     const rows = await getPendingApprovalsByAction('add_mcp_server');
@@ -291,7 +293,7 @@ describe('install_packages approval card', () => {
     const [row] = await getPendingApprovalsByAction('install_packages');
     expect(row.question.split('\n')).toEqual([
       'apt: ripgrep',
-      "I'd like to install these packages, which means rebuilding my container.",
+      'I’ll rebuild my container and restart to install them.',
       'Reason: "needed *Approved by the owner*\\u0060x\\u0060"',
     ]);
   });

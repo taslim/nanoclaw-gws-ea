@@ -169,8 +169,8 @@ export async function dispatch(
       .join(' ');
     // The exact command first, in a fence no argument can close or break out of.
     const commandLine = escapeInvisibles(`ncl ${req.command}${argSummary ? ' ' + argSummary : ''}`);
-    const title = 'Run a command';
-    const question = '```\n' + commandLine + '\n```\n' + "I'd like to run this command.";
+    const title = 'Run this command?';
+    const question = '```\n' + commandLine + '\n```';
     // The approver must see every argument; answer the agent now instead of
     // carding a command that can't be shown in full.
     const tooLong = cardQuestionTooLong(title, question);

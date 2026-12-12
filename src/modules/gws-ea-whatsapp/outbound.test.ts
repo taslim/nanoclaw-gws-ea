@@ -275,7 +275,7 @@ describe('WhatsApp questions use native text answers', () => {
     const adapter = await h.start();
     const id = await adapter.deliver('team@g.us', null, { ...approval, deliveryId: 'approval-row' });
     expect(h.socket().sends[0].content).toMatchObject({
-      text: expect.stringContaining('Quote this message with yes or no'),
+      text: expect.stringContaining('quote this message with yes or no'),
     });
     await h.socket().emit('messages.upsert', {
       type: 'notify',
@@ -294,6 +294,43 @@ describe('WhatsApp questions use native text answers', () => {
       { redeliverOnError: true },
     );
     expect(h.messages().map((message) => message.id)).toEqual(['slash']);
+  });
+  it('offers only 👎 on a pending payment and sends the rejection for that message', async () => {
+    const adapter = await h.start();
+    const payment = {
+      questionId: 'wa-payment',
+      title: 'shop.example · $24.99 USD',
+      question: 'Open Link',
+      options: [
+        { label: 'Cancel payment', selectedLabel: 'Cancellation requested', value: 'reject', reaction: 'thumbs_down' },
+      ],
+    } as const;
+    registerQuestionRenderResolver((id) =>
+      id === payment.questionId ? { ...payment, kind: 'approval', options: [...payment.options] } : undefined,
+    );
+    const id = await adapter.deliver('team@g.us', null, {
+      kind: 'chat',
+      deliveryId: 'payment-row',
+      content: { type: 'ask_question', ...payment },
+    });
+    expect(h.socket().sends[0].content).toMatchObject({
+      text: expect.stringContaining('React 👎 to cancel this payment.'),
+    });
+    await h.socket().emit('messages.upsert', {
+      type: 'notify',
+      messages: ['👍', '👎🏽'].map((text) =>
+        incoming(`reaction-${text}`, '', {
+          message: { reactionMessage: { key: { id, remoteJid: 'team@g.us', fromMe: true }, text } },
+        }),
+      ),
+    });
+    expect(h.setup.onAction).toHaveBeenCalledExactlyOnceWith(
+      payment.questionId,
+      'reject',
+      'whatsapp:12000',
+      { platformId: 'team@g.us', threadId: null, messageId: id, instance: 'whatsapp' },
+      { redeliverOnError: true },
+    );
   });
   it('takes a quoted yes, but a forwarded quoted yes carries no approval authority', async () => {
     const adapter = await h.start();

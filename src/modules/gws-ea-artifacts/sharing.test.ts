@@ -512,6 +512,31 @@ it.each(['approve', 'wrong-principal', 'wrong-scope', 'reject'] as const)(
   },
 );
 
+it('distinguishes permanent public access from the deadline for answering the card', async () => {
+  setDeliveryAdapter({ deliver: vi.fn(async () => 'public-card') });
+  await addPrivateValue({ kind: 'other', label: 'Private fact', value: 'orchid-secret-481' });
+  const source = prepareArtifactSource(Buffer.from('<p>orchid-secret-481</p>'));
+  await saveArtifact(
+    { agentGroupId: 'canonical', sessionId: main.id, isMain: true },
+    { requestId: 'sensitive', action: 'save', fingerprint: 'sensitive' },
+    { artifact_id: String(input.artifact_id), expected_revision: 1, title: 'Sensitive' },
+    source,
+  );
+  const { recipients: _recipients, ...publication } = input;
+  await send('public-held', {
+    ...publication,
+    operation: 'public_publish',
+    revision: 2,
+    expected_hash: source.source_hash,
+  });
+  const [card] = await getPendingApprovalsByAction(ARTIFACT_SHARE_APPROVAL);
+  expect(card.question).toContain('Anyone with the public link');
+  expect(card.question).toContain('Access has no expiry.');
+  expect(card.question).toContain('Respond by ');
+  expect(card.question).not.toContain('orchid-secret-481');
+  expect(card.expires_at).toBeTruthy();
+});
+
 it.each(['approve', 'reject', 'expiry'] as const)(
   'delivers a real native confirmation card and advances the native tool mailbox after %s',
   async (mode) => {
@@ -537,7 +562,11 @@ it.each(['approve', 'reject', 'expiry'] as const)(
     expect(approval.question).not.toContain(secret.id);
     expect(approval.question).not.toContain(source.source_hash);
     expect(JSON.parse(approval.payload)).toMatchObject({ input: { expected_hash: source.source_hash } });
-    expect(approval.question).toContain('juno@example.com');
+    expect(approval.question).toContain('"juno@example.com"');
+    expect(approval.question).toContain('Access ends ');
+    expect(approval.question).not.toContain('Anyone with the public link');
+    expect(approval.question).not.toContain('orchid-secret-481');
+    expect(approval.question).toContain('only this version and audience');
     if (mode === 'expiry') await expireApproval(approval.approval_id, new Date(Date.now() + 120000).toISOString());
     else
       await handleApprovalsResponse({

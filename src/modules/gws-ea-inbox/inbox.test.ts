@@ -113,7 +113,7 @@ import {
   withExistingMailboxSession,
   writeSessionMessage,
 } from '../../session-manager.js';
-import { formatLocalTime } from '../../timezone.js';
+import { formatLocalTime, formatLocalTimeWithZone } from '../../timezone.js';
 import type { Session } from '../../types.js';
 // As in production, each group's capability list is stored, so a group holds only what it was stamped with.
 import '../capabilities/index.js';
@@ -173,6 +173,7 @@ import {
   type Inbox,
 } from './index.js';
 import { MAX_ROUTING_ATTEMPTS } from './adapter.js';
+import { noticeSetAside } from './notices.js';
 import { createSignInClaim, getSignInClaim, recoverSignInClaims } from './claims.js';
 import { registerInboxObserver } from './observers.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from '../gws-ea-browser/sign-in-migration.js';
@@ -2726,10 +2727,8 @@ describe('placement before action', () => {
 
 /** main's note of unsigned mail in the principal's name. */
 const UNSIGNED = /^Gmail could not confirm that an email showing /u;
-const DKIM_FIX =
-  "If you sent it, your email provider needs to sign mail for principal.example (DKIM) so I can tell it's yours.";
-const SENDER_FIX =
-  'If you sent it, send it straight from that address rather than through a service that sends it for you.';
+const DKIM_FIX = 'If you sent it, ask your email provider to check DKIM signing for principal.example.';
+const SENDER_FIX = 'If you sent it, email me directly from that account.';
 
 async function unsignedRecords(): Promise<unknown[]> {
   return getDb().all('SELECT address, reason FROM gws_ea_inbox_unsigned_notices ORDER BY address, reason');
@@ -2738,8 +2737,8 @@ async function unsignedRecords(): Promise<unknown[]> {
 /** What the principal hears, by the receipt time Gmail gave. */
 function unsignedNotice(address: string, receivedAt: Date, fix: string): string {
   return (
-    `An email I received on ${formatLocalTime(receivedAt.toISOString(), 'America/New_York')} shows ${address} as the sender, ` +
-    `but Gmail couldn't confirm it's from you, so I'm treating it like mail from someone I don't know. ${fix}`
+    `Gmail couldn’t verify that you sent the email from ${address} on ${formatLocalTimeWithZone(receivedAt.toISOString(), 'America/New_York')}. ` +
+    `I won’t treat it as instructions from you. ${fix}`
   );
 }
 
@@ -2846,7 +2845,7 @@ describe("unsigned mail in the principal's name", () => {
 
     expect(await outsideMail()).toHaveLength(MESSAGES_PER_SENDER_PER_HOUR);
     expect(chatSends).toHaveLength(1);
-    expect(chatSends[0]).toContain('shows firstlast@gmail.com as the sender');
+    expect(chatSends[0]).toContain('email from firstlast@gmail.com');
     expect(await getDb().all('SELECT sender, count FROM gws_ea_inbox_sender_counts')).toEqual([
       { sender: 'firstlast@gmail.com', count: MESSAGES_PER_SENDER_PER_HOUR + 1 },
     ]);
@@ -2955,7 +2954,7 @@ describe("mail to the assistant's web alias, which routes like any mail to the a
     expect(email.sender).toBeUndefined();
     expect(await outcomeOf(id)).toBe('outside');
     expect(chatSends).toHaveLength(1);
-    expect(chatSends[0]).toMatch(/couldn't confirm it's from you/u);
+    expect(chatSends[0]).toMatch(/couldn’t verify that you sent/u);
     expect(await unsignedRecords()).toEqual([{ address: PRINCIPAL, reason: 'no-own-dkim' }]);
   });
 
@@ -3481,8 +3480,13 @@ describe('polling', () => {
     expect(
       await getDb().get('SELECT outcome FROM gws_ea_inbox_messages WHERE gmail_message_id = ?', bad),
     ).toMatchObject({ outcome: 'set-aside' });
-    expect(chatSends).toHaveLength(1);
+    expect(chatSends).toEqual(['I set aside an email I couldn’t process and kept going with the rest.']);
     expect(gmail.historyRequests.at(-1)?.startHistoryId).toBe(String(gmail.historyId));
+  });
+
+  it('counts a batch set aside together without quoting any of its contents', async () => {
+    await noticeSetAside([{ from: { address: 'sender@example.test' }, subject: 'Sensitive' }, undefined]);
+    expect(chatSends).toEqual(['I set aside 2 emails I couldn’t process and kept going with the rest.']);
   });
 
   it('sets aside a message that keeps failing, moves on, and tells the principal once', async () => {
@@ -3496,7 +3500,7 @@ describe('polling', () => {
     expect(routed[0].text).toContain('Good');
     // The principal can tell which email it was.
     expect(chatSends).toEqual([
-      'I couldn\'t process the email from Stranger about "Bad", so I set it aside and kept going with the rest.',
+      'I couldn’t process "Bad" from "Stranger". I set it aside and kept going with the rest.',
     ]);
     expect(gmail.historyRequests.at(-1)?.startHistoryId).toBe(String(gmail.historyId));
 
@@ -3532,7 +3536,7 @@ describe('health', () => {
     gmail.historyFailures = 5;
     for (let i = 0; i < 5; i += 1) await inbox.tick();
     expect(await getInboxHealth()).toMatchObject({ state: 'unhealthy' });
-    expect(chatSends).toHaveLength(1);
+    expect(chatSends).toEqual(['I can’t reach my inbox. I’ll check new email when I’m back online.']);
 
     await inbox.tick();
     expect(await getInboxHealth()).toMatchObject({ state: 'healthy' });

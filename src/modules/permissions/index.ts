@@ -39,6 +39,7 @@ import { guard } from '../../guard/index.js';
 import { channelsRegister, sendersAdmit } from './guard.js';
 import { canAccessAgentGroup } from './access.js';
 import { recordRequestOutcome, recordRequestPosted } from '../approvals/request-context.js';
+import { quoteForCard } from '../../card-text.js';
 import {
   AGENT_ACCESS_SCOPE_WARNING,
   buildAgentSelectionOptions,
@@ -545,8 +546,9 @@ async function sendAgentCard(
 
   const agentGroups = await getAllAgentGroups();
   const options = await buildAgentSelectionOptions(agentGroups, approverId);
-  const title = '📋 Choose an agent';
-  const question = `Which agent should handle this channel? ${AGENT_ACCESS_SCOPE_WARNING}`;
+  const title = 'Which agent should I connect?';
+  // This choice grants access. Keep the original sender, conversation and scope with the decision.
+  const question = row.question || AGENT_ACCESS_SCOPE_WARNING;
 
   // Sent before its options are stored, so a send that fails leaves the first card as it was.
   let cardId: string | undefined;
@@ -742,7 +744,7 @@ async function handleChannelApprovalResponse(payload: ResponsePayload): Promise<
         approverDm.platform_id,
         null,
         'chat-sdk',
-        JSON.stringify({ text: 'Reply with the name for your new agent:' }),
+        JSON.stringify({ text: 'Reply with a name to create and connect your new agent.' }),
         undefined,
         approverDm.instance,
       );
@@ -844,7 +846,7 @@ registerMessageInterceptor(async (event: InboundEvent): Promise<boolean> => {
         null,
         'chat-sdk',
         JSON.stringify({
-          text: `⚠️ Cannot create agent "${text}": ${created}. Nothing was created.${rearmed ? ' Reply with another name:' : ''}`,
+          text: `I couldn’t create the agent. ${created}.${rearmed ? ' Reply with another name.' : ''}`,
         }),
         undefined,
         event.instance,
@@ -883,8 +885,8 @@ registerMessageInterceptor(async (event: InboundEvent): Promise<boolean> => {
         JSON.stringify({
           text:
             wired.outcome === 'accepted'
-              ? `✅ Agent "${ag.name}" created and connected.`
-              : `⚠️ Agent "${ag.name}" was created but the channel couldn't be connected — check the host logs.`,
+              ? `I created and connected ${quoteForCard(ag.name)}.`
+              : `I created ${quoteForCard(ag.name)} but couldn’t connect it to the chat. Check the host logs.`,
         }),
         undefined,
         event.instance,

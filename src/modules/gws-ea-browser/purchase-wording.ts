@@ -157,9 +157,9 @@ export function purchaseCardTitle(): string {
 }
 /** to: principal */
 export function purchaseCardWithdrawal(): string {
-  return 'Withdrawn: the checkout changed. A fresh card contains the current facts.';
+  return 'The checkout changed. This request is closed.';
 }
 /** to: principal */
 export function purchaseApprovalExpired(): string {
-  return 'The previous approval expired.';
+  return 'This approval expired.';
 }

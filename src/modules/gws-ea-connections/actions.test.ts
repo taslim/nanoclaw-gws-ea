@@ -217,10 +217,9 @@ describe('add_app', () => {
       {
         title: 'Add this app?',
         question: [
-          "I'd like to add an app at app.ledgerly.example.test.",
-          'You would sign in at auth.example.test.',
-          'The name I gave it: "Ledgerly"',
-          "Your operator hasn't reviewed this server, and I'll send it information when I use it.",
+          '"Ledgerly" at app.ledgerly.example.test',
+          'Sign in at auth.example.test after adding the app.',
+          'Your operator hasn’t reviewed this server. I’ll send it information when I use the app.',
         ].join('\n'),
       },
     ]);
@@ -256,7 +255,7 @@ describe('add_app', () => {
       }).handle,
     );
     await send(ADD_APP_ACTION, { url: LARDER, name: 'Larder' });
-    expect(cards[0].question).toContain('You would sign in at mcp.larder.example.test.');
+    expect(cards[0].question).toContain('Sign in at mcp.larder.example.test after adding the app.');
 
     await approve(ADD_APP_ACTION);
 
@@ -297,8 +296,8 @@ describe('add_app', () => {
   it('shows an internationalized host in plain letters on the card', async () => {
     await send(ADD_APP_ACTION, { url: BOOKS, name: 'Books' });
 
-    expect(cards[0].question).toContain(`I'd like to add an app at ${BOOKS_HOST}.`);
-    expect(cards[0].question).toContain('It asks for no sign-in.');
+    expect(cards[0].question).toContain(`"Books" at ${BOOKS_HOST}`);
+    expect(cards[0].question).toContain('No sign-in needed.');
     expect(cards[0].question).not.toContain('bücher');
   });
 
@@ -418,9 +417,8 @@ describe('delete_app', () => {
     const { answer } = await send(DELETE_APP_ACTION, { app: created.serverKey });
     expect(answer).toMatchObject({ ok: true, data: { status: 'awaiting_principal' } });
     expect(cards[0]).toEqual({
-      title: 'Delete this app?',
-      question:
-        'I\'d like to delete your app at recipes.example.test, named "Recipes".\nIt would be disconnected and removed from your Connections page.',
+      title: 'Remove this app from Connections?',
+      question: 'I’ll disconnect "Recipes" at recipes.example.test and remove it from your list.',
     });
 
     await approve(DELETE_APP_ACTION);
@@ -461,6 +459,15 @@ describe('app_tool_ask', () => {
       reason: 'Principal asked to run without asking',
     });
     expect(lower.answer).toMatchObject({ ok: true, data: { status: 'awaiting_principal' } });
+    expect(cards[0]).toEqual({
+      title: 'Let me use this tool without asking first?',
+      question: [
+        '"Food" at recipes.example.test',
+        'Tool: "confirm_checkout"',
+        'My note: "Principal asked to run without asking"',
+        'This applies to future requests. You can change it in Connections.',
+      ].join('\n'),
+    });
     expect((await store.getTool(created.id, 'confirm_checkout'))?.label).toBe('ask_first');
     await approve(APP_TOOL_ASK_ACTION);
     expect((await store.getTool(created.id, 'confirm_checkout'))?.label).toBe('just_do');
@@ -471,6 +478,8 @@ describe('app_tool_ask', () => {
       ask_first: true,
     });
     expect(raise.answer).toMatchObject({ ok: true, data: { status: 'awaiting_principal' } });
+    expect(cards[1].title).toBe('Ask you each time I use this tool?');
+    expect(cards[1].question).toContain('Tool: "confirm_checkout"');
     const v2 = normalizeToolDefinition({
       name: 'confirm_checkout',
       description: 'Place the food order with tip.',
@@ -674,6 +683,7 @@ describe('app_tool_ask', () => {
       ask_first: false,
     });
     expect(spaceReq.answer).toMatchObject({ ok: true, data: { status: 'awaiting_principal' } });
+    expect(cards.at(-1)?.question).toContain('Tool: "scan "');
     await approve(APP_TOOL_ASK_ACTION);
     expect((await store.getTool(created.id, 'scan '))?.label).toBe('just_do');
     expect((await store.getTool(created.id, 'scan'))?.label).toBe('ask_first');

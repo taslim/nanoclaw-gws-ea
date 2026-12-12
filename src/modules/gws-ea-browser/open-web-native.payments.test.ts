@@ -53,6 +53,8 @@ import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, run
 import { setDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
+import { resumeRejectedApprovals } from '../approvals/finalize.js';
+import * as approvalLifecycle from '../approvals/lifecycle.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
 import { CATALOG_POLICY_FILE_ENV, CONNECTIONS_ROOT_ENV } from '../gws-ea-connections/config.js';
 import { createLinkPaymentProvider } from '../gws-ea-connections/link-payment-provider.js';
@@ -86,6 +88,7 @@ import { observePage } from './observe.js';
 import { openWebFixture, refIn, type OpenWebFixture } from './open-web-native-fixture.js';
 import * as pagePrivacy from './page-privacy.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
+import { merchantPaymentProgress, waitForPaymentResult } from './payment-result.js';
 import {
   BROWSER_PAYMENT_STATUS_ACTION,
   pollExternalPaymentIntentsOnce,
@@ -449,8 +452,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(sentCards).toHaveLength(1);
     const statusCard = JSON.parse(sentCards[0].content) as { question: string; pictures?: number };
     expect(statusCard.question).toContain('https://app.link.com/approve/lsrq_card_approved');
-    expect(statusCard.question).toContain('Item: "Ceramic Coffee Mug × 1"');
-    expect(statusCard.question).toContain('as I read them from the checkout');
+    expect(statusCard.question).toContain('"Ceramic Coffee Mug × 1"');
+    expect(statusCard.question).toContain('The checkout total is the limit');
     expect(statusCard.pictures).toBe(1);
 
     // Principal approves in Link app; host polls and commits atomically.
@@ -851,7 +854,7 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     '<label><input id="policy" type="checkbox" /> ${PROCESSOR_POLICY}</label>',
   );`;
 
-  function serveNestedProcessorCheckout(): void {
+  function serveNestedProcessorCheckout(result: 'receipt' | 'delayed' | 'details' = 'receipt'): void {
     fixture.serve('https://accept.authorize.net/e2e/hosted', NESTED_PROCESSOR_FORM);
     fixture.serve(
       'https://events.example/e2e/checkout-modal',
@@ -870,8 +873,14 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       </div>
       <script>
         window.addEventListener('message', (event) => {
-          if (event.origin === 'https://accept.authorize.net' && event.data && event.data.paid)
-            document.getElementById('done').innerHTML = '<h2>Thanks for your order</h2><p>Order #EVT-2772</p>';
+          if (event.origin !== 'https://accept.authorize.net' || !event.data?.paid) return;
+          const done = document.getElementById('done');
+          done.textContent = 'Processing payment';
+          setTimeout(() => {
+            done.innerHTML = '${result}' === 'details'
+              ? '<p>Payment successful</p><p>Transaction ID: PAY-123</p><label>Attendee name <input required></label><button>Complete order</button>'
+              : '<h2>Thanks for your order</h2><p>Order #EVT-2772</p>';
+          }, '${result}' === 'receipt' ? 0 : '${result}' === 'delayed' ? 11_500 : 3500);
         });
       </script>
     </body>`,
@@ -1113,6 +1122,55 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
   }
 
+  it.each(['issuance', 'card retirement'] as const)(
+    'honors a recorded cancellation during %s even if the finalizer has to retry',
+    async (phase) => {
+      await enableConnectedLink();
+      serveNestedProcessorCheckout();
+      const authority = await approveNestedCheckout('cancel-before-commit');
+      const intents = new PaymentIntentStore(getDb());
+      const intent = await intents.activeForJob(job.id);
+      const cancel = async (): Promise<void> => {
+        // The rejection is durable, but the finalizer fails before it can set cancel_requested.
+        vi.spyOn(PaymentIntentStore.prototype, 'requestIntentCancel').mockRejectedValueOnce(new Error('interrupted'));
+        expect(
+          await handleApprovalsResponse({
+            questionId: intent!.status_card_approval_id!,
+            value: 'reject',
+            userId: 'users/principal',
+            channelType: 'gchat',
+            platformId: 'spaces/dm-principal',
+            threadId: null,
+          }),
+        ).toBe('accepted');
+        expect(await intents.get(intent!.id)).toMatchObject({ state: 'issuing', cancel_requested: 0 });
+      };
+      if (phase === 'issuance') {
+        const link = getBrowserPaymentProvider('link')!;
+        const issue = link.issueCredential.bind(link);
+        vi.spyOn(link, 'issueCredential').mockImplementationOnce(async (...args) => {
+          const issued = await issue(...args);
+          await cancel();
+          return issued;
+        });
+      } else {
+        const detach = approvalLifecycle.detachApproval;
+        vi.spyOn(approvalLifecycle, 'detachApproval').mockImplementationOnce(async (id) => {
+          await cancel();
+          return detach(id);
+        });
+      }
+      const result = await executeAuthorizedPurchase(await makeContext('delayed-cancellation'), authority);
+      expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
+      expect(result).toMatchObject({ status: 'withdrawn', reason: 'cancelled' });
+      expect(await getDb().get('SELECT COUNT(*) AS n FROM gws_ea_browser_purchase_attempts')).toEqual({ n: 0 });
+      await resumeRejectedApprovals();
+      expect(readCliRecords().filter((r) => r.args[1] === 'cancel')).toHaveLength(1);
+      expect(await intents.activeForJob(job.id)).toBeUndefined();
+    },
+    45_000,
+  );
+
   it('keeps Cancel working during verification and rejects an approval arriving after cancellation', async () => {
     await enableConnectedLink();
     serveNestedProcessorCheckout();
@@ -1154,6 +1212,224 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
     expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(0);
     expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(false);
+  }, 45_000);
+
+  it('keeps looking for a receipt when the merchant frame detaches during the final button check', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'detach-modal');
+    const merchant = frameAt('checkout-modal');
+    await merchant.locator('#done').evaluate((node) => (node.textContent = 'Payment successful'));
+    const button = merchant.getByRole('button', { name: 'Complete order' }).first();
+    const visible = button.isVisible.bind(button);
+    vi.spyOn(merchant, 'getByRole').mockReturnValueOnce(button);
+    vi.spyOn(button, 'first').mockReturnValueOnce(button);
+    vi.spyOn(button, 'isVisible').mockImplementationOnce(async () => {
+      await (await merchant.frameElement()).evaluate((node) => node.remove());
+      return visible();
+    });
+    const facts = { site: 'events.example', origin: 'https://accept.authorize.net' };
+    expect(await merchantPaymentProgress(page, facts)).toEqual({ kind: 'unreadable' });
+    expect(merchant.isDetached()).toBe(true);
+    await page.locator('body').evaluate((node) => (node.innerHTML = '<p>Order confirmed</p><p>Order #ARRIVED-123</p>'));
+    const progress = await waitForPaymentResult(
+      await makeContext('after-detach'),
+      page,
+      facts,
+      { kind: 'quiet' },
+      async (confirmations) => confirmations.find((item) => item.reference === 'ARRIVED-123')?.reference,
+    );
+    expect(progress).toEqual({ kind: 'placed', placed: 'ARRIVED-123' });
+  });
+
+  it('ignores old and unrelated payment messages and stops checking on interruption', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'evidence-nav');
+    const processor = frameAt('authorize.net');
+    const merchant = frameAt('checkout-modal');
+    const facts = { site: 'events.example', origin: 'https://accept.authorize.net' };
+    const quiet = await merchantPaymentProgress(page, facts);
+    expect(quiet.kind).toBe('quiet');
+    await processor
+      .locator('body')
+      .evaluate((node) => node.insertAdjacentHTML('beforeend', '<p>Payment successful</p>'));
+    expect(await merchantPaymentProgress(page, facts)).toEqual({ kind: 'processor' });
+    await merchant
+      .locator('#done')
+      .evaluate((node) => (node.innerHTML = '<p>Payment successful</p><button>Complete order</button>'));
+    const baseline = await merchantPaymentProgress(page, facts);
+    expect(baseline.kind).toBe('details');
+    const context = await makeContext('no-time-for-receipt');
+    const limited = { ...context, remaining: () => 1500 };
+    const noReceipt = vi.fn(async () => undefined);
+    expect(await waitForPaymentResult(limited, page, facts, baseline, noReceipt)).toEqual({ kind: 'unconfirmed' });
+    const abort = new AbortController();
+    abort.abort();
+    noReceipt.mockClear();
+    expect(
+      await waitForPaymentResult({ ...context, signal: abort.signal }, page, facts, { kind: 'quiet' }, noReceipt),
+    ).toEqual({ kind: 'unconfirmed' });
+    expect(noReceipt).not.toHaveBeenCalled();
+    await merchant.locator('#done').evaluate((node) => (node.textContent = 'Payment declined'));
+    expect(await waitForPaymentResult(limited, page, facts, { kind: 'quiet' }, noReceipt)).toEqual({
+      kind: 'unconfirmed',
+    });
+    await processor.getByText('Payment successful', { exact: true }).evaluate((node) => node.remove());
+    expect(await waitForPaymentResult(limited, page, facts, quiet, noReceipt)).toMatchObject({
+      kind: 'declined',
+    });
+    const stale = await merchantPaymentProgress(page, facts);
+    expect(await waitForPaymentResult(limited, page, facts, stale, noReceipt)).toEqual({ kind: 'unconfirmed' });
+    expect(await waitForPaymentResult(limited, page, facts, baseline, noReceipt)).toEqual({ kind: 'unconfirmed' });
+  }, 30_000);
+
+  it.each(['Payment successful', 'Still working'])(
+    'retains the observed status if the tab closes after “%s”',
+    async (text) => {
+      serveNestedProcessorCheckout();
+      await gotoGuarded('https://events.example/e2e/checkout', 'payment-tab-close');
+      await frameAt('checkout-modal')
+        .locator('#done')
+        .evaluate((node, value) => (node.textContent = value), text);
+      const context = await makeContext('tab-close');
+      const result = await waitForPaymentResult(
+        context,
+        page,
+        { site: 'events.example', origin: 'https://accept.authorize.net' },
+        { kind: 'quiet' },
+        async () => {
+          await page.close();
+          return undefined;
+        },
+      );
+      expect(result.kind).toBe(text === 'Payment successful' ? 'merchant_reported_paid' : 'unconfirmed');
+    },
+  );
+
+  it('retains merchant success when cancellation interrupts the receipt polling delay', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'cancel-after-paid');
+    await frameAt('checkout-modal')
+      .locator('#done')
+      .evaluate((node) => (node.textContent = 'Payment successful'));
+    const context = await makeContext('cancel-after-paid');
+    const controller = new AbortController();
+    const result = await waitForPaymentResult(
+      { ...context, signal: controller.signal },
+      page,
+      { site: 'events.example', origin: 'https://accept.authorize.net' },
+      { kind: 'quiet' },
+      async () => {
+        setTimeout(() => controller.abort(), 15);
+        return undefined;
+      },
+    );
+    expect(controller.signal.aborted).toBe(true);
+    expect(result).toEqual({ kind: 'merchant_reported_paid' });
+  }, 30000);
+
+  it('remembers a brief merchant payment success when the next page has no receipt', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'brief-payment');
+    const result = frameAt('checkout-modal').locator('#done');
+    await result.evaluate((node) => (node.textContent = 'Payment successful'));
+    const context = await makeContext('brief-success');
+    let probes = 0;
+    const answer = await waitForPaymentResult(
+      { ...context, remaining: () => (probes >= 2 ? 1500 : 60000) },
+      page,
+      { site: 'events.example', origin: 'https://accept.authorize.net' },
+      { kind: 'quiet' },
+      async () => {
+        probes++;
+        await result.evaluate((node) => (node.textContent = 'Thank you'));
+        return undefined;
+      },
+    );
+    expect(probes).toBe(2);
+    expect(answer).toEqual({ kind: 'merchant_reported_paid' });
+  }, 30000);
+
+  it('waits through processing for a delayed receipt without a second payment', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout('delayed');
+    const id = await approveNestedCheckout('late-receipt');
+    const answer = await executeAuthorizedPurchase(await makeContext('late-receipt-commit'), id);
+    expect(answer).toMatchObject({ status: 'placed', order_number: 'EVT-2772', repeat_safe: false });
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+    expect(await new PurchaseAuthorityStore(getDb()).unconfirmedOf(job.id)).toEqual([]);
+    expect(sentCards.at(-1)?.content).not.toContain('https://app.link.com/');
+  }, 45_000);
+
+  it('keeps the latest confirmation when a receipt arrives while the payment update is in flight', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout('details');
+    const id = await approveNestedCheckout('racing-receipt');
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const deliver = vi.fn(
+      async (_channel: string, platformId: string, _thread: string | null, _sender: string, content: string) => {
+        if (content.includes('reports that your payment went through')) await held;
+        sentCards.push({ platformId, content });
+        return 'edited';
+      },
+    );
+    setDeliveryAdapter({ deliver });
+    const attempt = executeAuthorizedPurchase(await makeContext('receipt-in-flight'), id);
+    const store = new PurchaseAuthorityStore(getDb());
+    try {
+      await vi.waitFor(
+        () =>
+          expect(deliver.mock.calls.some((call) => call[4].includes('reports that your payment went through'))).toBe(
+            true,
+          ),
+        { timeout: 20000 },
+      );
+      const [unconfirmed] = await store.unconfirmedOf(job.id);
+      const recorded = recordPurchaseOutcome(
+        { thread: job.thread_id, attempt_id: unconfirmed.id, outcome: 'placed', source: 'email' },
+        (await resolveSession('main', 'dm-principal', null, 'agent-shared')).session,
+        makeFakeQueue,
+      );
+      await vi.waitFor(async () => expect((await store.attempt(unconfirmed.id))?.resolution).toBe('committed'));
+      release();
+      await Promise.all([attempt, recorded]);
+      expect(sentCards.at(-1)?.content).toContain('Order confirmed.');
+    } finally {
+      release();
+      await attempt;
+    }
+  }, 45000);
+
+  it('distinguishes payment success from a ticket that still needs details and blocks a second payment', async () => {
+    await enableConnectedLink();
+    serveNestedProcessorCheckout('details');
+    const id = await approveNestedCheckout('needs-details');
+    const answer = await executeAuthorizedPurchase(await makeContext('details-commit'), id);
+    expect(answer).toMatchObject({
+      status: 'unconfirmed',
+      payment_status: 'merchant_reported_paid',
+      repeat_safe: false,
+    });
+    const store = new PurchaseAuthorityStore(getDb());
+    const [attempt] = await store.unconfirmedOf(job.id);
+    expect(attempt.resolution).toBeNull();
+    expect(
+      await getDb().get('SELECT site FROM gws_ea_browser_purchase_blocks WHERE site = ?', attempt.site),
+    ).toBeTruthy();
+    expect(sentCards.at(-1)?.content).toContain('reports that your payment went through');
+    expect(sentCards.at(-1)?.content).not.toContain('retry');
+    expect(await frameAt('authorize.net').evaluate('window.__payClicks')).toBe(1);
+    expect(await frameAt('checkout-modal').getByRole('button', { name: 'Complete order' }).isVisible()).toBe(true);
+    const recorded = await recordPurchaseOutcome(
+      { thread: job.thread_id, attempt_id: attempt.id, outcome: 'placed', source: 'email' },
+      (await resolveSession('main', 'dm-principal', null, 'agent-shared')).session,
+      makeFakeQueue,
+    );
+    expect(recorded).toMatchObject({ status: 'recorded', outcome: 'placed' });
+    expect(sentCards.at(-1)?.content).toContain('Order confirmed');
+    expect(sentCards.at(-1)?.content).not.toContain('https://app.link.com/');
   }, 45_000);
 
   it('pays a processor card form nested in the merchant checkout frame, with split names and a Pay that enables once filled', async () => {
@@ -1489,8 +1765,9 @@ describeNative('open-web native browser payments E2E & security regressions', ()
       expect.arrayContaining(['--merchant-name=tickets.example', '--merchant-url=https://checkout.stripe.com']),
     );
     expect(createArgs.find((arg) => arg.startsWith('--context='))).toContain('on tickets.example through stripe.com');
-    const statusCard = JSON.parse(sentCards[0].content) as { question: string };
-    expect(statusCard.question).toContain('Checkout on: stripe.com (for tickets.example)');
+    const statusCard = JSON.parse(sentCards[0].content) as { title: string; question: string };
+    expect(statusCard.title).toContain('tickets.example');
+    expect(statusCard.question).toContain('through stripe.com');
 
     let authorityId: string | undefined;
     await pollExternalPaymentIntentsOnce(makeFakeQueue(), async (_queue, id) => {
@@ -1630,8 +1907,8 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(first).toMatchObject({ status: 'awaiting_principal' });
     expect(createAuth).not.toHaveBeenCalled();
     const purchaseCard = JSON.parse(sentCards[0].content) as { question: string; pictures?: number };
-    expect(purchaseCard.question).toContain("can't be charged more than the total");
-    expect(purchaseCard.question).toContain('Total: $35.00 (USD)');
+    expect(purchaseCard.question).toContain('can’t be charged more than this total');
+    expect(purchaseCard.question).toContain('Total due now: $35.00 (USD)');
     expect(purchaseCard.pictures).toBe(1);
 
     const approvalRow = await getDb().get<{ approval_id: string }>(

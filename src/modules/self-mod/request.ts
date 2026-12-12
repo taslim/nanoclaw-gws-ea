@@ -74,7 +74,7 @@ export async function requestInstallPackagesHold(content: Record<string, unknown
   const lines = [
     ...(apt.length > 0 ? [`apt: ${apt.join(', ')}`] : []),
     ...(npm.length > 0 ? [`npm: ${npm.join(', ')}`] : []),
-    "I'd like to install these packages, which means rebuilding my container.",
+    'I’ll rebuild my container and restart to install them.',
     ...(reason ? [`Reason: ${quoted(reason, REASON_LIMIT)}`] : []),
   ];
   await requestApproval({
@@ -82,7 +82,7 @@ export async function requestInstallPackagesHold(content: Record<string, unknown
     agentName: agentGroup.name,
     action: 'install_packages',
     payload: { apt, npm, reason },
-    title: 'Install packages',
+    title: 'Install these packages?',
     question: lines.join('\n'),
     details: {
       facts: { apt, npm },
@@ -246,7 +246,11 @@ export async function requestAddMcpServerHold(content: Record<string, unknown>, 
   // visible \n escapes), escape invisibles/backticks, and wrap the payload
   // in a code fence — no payload content can add lines to the card, spoof
   // another field, or break out of the fence.
-  const question = '```\n' + fields.join('\n') + '\n```\n' + "I'd like to add this MCP server to my tools.";
+  const effect =
+    serverConfig.type === 'http'
+      ? 'I’ll restart to use this server’s tools.'
+      : 'I’ll restart and run this command to use the server’s tools.';
+  const question = '```\n' + fields.join('\n') + '\n```\n' + effect;
   if (Buffer.byteLength(question, 'utf8') > MCP_APPROVAL_CARD_MAX_BYTES) {
     await notifyAgent(
       session,
@@ -259,7 +263,7 @@ export async function requestAddMcpServerHold(content: Record<string, unknown>, 
     agentName: agentGroup.name,
     action: 'add_mcp_server',
     payload: { name: serverName, ...serverConfig },
-    title: 'Add an MCP server',
+    title: 'Add this MCP server?',
     question,
     details: { facts: { server: serverName } },
   });

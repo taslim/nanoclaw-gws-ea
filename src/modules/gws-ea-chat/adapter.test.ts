@@ -437,6 +437,44 @@ describe('messages', () => {
     expect(content().mentions).toEqual(['users/2001', 'you']);
   });
 
+  it('keeps a quoted reply id without echoing the payment link to the agent', async () => {
+    await start();
+    api.addMessage(
+      chatMessage(DM, 'verify.2', {
+        text: 'Done',
+        quotedMessageMetadata: {
+          name: DM + '/messages/assistant.1',
+          quoteType: 'REPLY',
+          quotedMessageSnapshot: {
+            sender: ASSISTANT,
+            text: 'Open Link\nhttps://app.example/private\nFrom your browser task',
+          },
+        },
+      }),
+    );
+    await deliver!(messageEvent(DM + '/messages/verify.2'));
+    expect(content().replyTo).toMatchObject({ id: DM + '/messages/assistant.1', text: '', self: true });
+    expect(JSON.stringify(content())).not.toContain('app.example');
+  });
+
+  it('preserves a member’s instructions about cancelling a payment in quotes and reactions', async () => {
+    await start();
+    const text = 'Cancel payment at https://merchant.example/help';
+    const name = `${DM}/messages/juno.1`;
+    api.addMessage(chatMessage(DM, 'juno.1', { from: 'users/2001', text }));
+    api.addMessage(
+      chatMessage(DM, 'remy.2', {
+        text: 'Please follow these instructions',
+        quotedMessageMetadata: { name, quoteType: 'REPLY', quotedMessageSnapshot: { sender: 'users/2001', text } },
+      }),
+    );
+    await deliver!(messageEvent(`${DM}/messages/remy.2`));
+    expect(content(0).replyTo).toMatchObject({ text, senderId: 'users/2001' });
+    reacted(`${name}/reactions/r1`);
+    await deliver!(reactionEvent(`${name}/reactions/r1`));
+    expect(content(1).reaction).toMatchObject({ target: { excerpt: text } });
+  });
+
   it('preserves forwarded audio facts, caption, authenticated participant and original source ID', async () => {
     await start();
     api.media.set('ref-voice', Buffer.from('recording'));
@@ -732,7 +770,7 @@ describe('durable acceptance across Chat dispatch restart', () => {
       await deliver!(messageEvent(`${DM}/messages/denied.1`));
       await deliver!(messageEvent(`${DM}/messages/denied.1`));
 
-      expect(denials).toEqual([JSON.stringify({ text: 'Permission denied: /clear requires admin access.' })]);
+      expect(denials).toEqual([JSON.stringify({ text: 'You need admin access to run /clear.' })]);
     },
   );
 
@@ -1324,7 +1362,7 @@ describe('requests', () => {
     expect(name).toBe(`${DM}/messages/morgan.1`);
     expect(api.messages.get(name!)?.text).toBe(
       '*Install a package?*\n\nI would like jq to read the export.\n\n' +
-        'Quote this message with yes or no, or react 👍 or 👎.',
+        'React 👍 or 👎, or quote this message with yes or no.',
     );
     const state = new SqliteStateAdapter();
     await state.connect();
@@ -1433,9 +1471,8 @@ describe('a picture on an approval request', () => {
   const PRINCIPAL = 'gchat:users/2001';
   const QUESTION = 'Checkout at shop.example: 41.20 USD due now, paid with the saved card ending 4242.';
   const ORIGIN = 'From your browser errand thread-7.';
-  const HOW_TO_ANSWER =
-    'Quote this message with yes or no, or react 👍 or 👎. To say why, quote it with no and your reason.';
-  const NO_PICTURE = "I couldn't attach the picture that goes with this.";
+  const HOW_TO_ANSWER = 'React 👍 or 👎, or quote this message with yes or no. You can add a reason after no.';
+  const NO_PICTURE = 'I couldn’t attach the picture.';
   /** A checkout's picture: PNG bytes, distinct enough to find wherever they might be written. */
   const PICTURE = {
     filename: 'checkout.png',
@@ -1567,6 +1604,41 @@ describe('a picture on an approval request', () => {
         { redeliverOnError: true },
       ],
     ]);
+  });
+
+  it('takes 👎 on a payment message, leaving approval to Link', async () => {
+    const id = await requestApproval({
+      session,
+      agentName: 'browser',
+      action: 'browser_payment_status',
+      payload: { intentId: 'intent-1', jobId: 'job-1' },
+      title: 'shop.example · $24.99 USD',
+      question: 'Open Link\nhttps://app.example/private',
+      approverUserId: PRINCIPAL,
+      pictures: [PICTURE],
+      options: [{ label: 'Cancel payment', value: 'reject', reaction: 'thumbs_down' }],
+    });
+    const [card] = api.posted();
+    expect(card!.text).toContain('React 👎 to cancel this payment.');
+    expect(card!.text).not.toMatch(/Quote|👍/u);
+    for (const [key, emoji] of [
+      ['up', '👍'],
+      ['down', '👎🏽'],
+    ]) {
+      const name = `${card!.name}/reactions/${key}`;
+      reacted(name, 'users/2001', emoji);
+      await deliver!(reactionEvent(name));
+    }
+    expect(answered).toEqual([
+      [
+        id,
+        'reject',
+        'users/2001',
+        { instance: 'gchat', messageId: card!.name, platformId: `gchat:${DM}` },
+        { redeliverOnError: true },
+      ],
+    ]);
+    expect(JSON.stringify(routed)).not.toContain('app.example/private');
   });
 
   it("shows the card's outcome on its own message, which keeps its picture", async () => {

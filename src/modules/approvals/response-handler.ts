@@ -6,7 +6,7 @@
  *      some free-form `action` string and registered a handler via
  *      `registerApprovalHandler(action, handler)`. On approve, we look up the
  *      handler and call it; on plain reject we relay a decline to the agent; on
- *      "Reject with reason…" we hold the row and capture the admin's next DM as
+ *      "Decline with a reason" we hold the row and capture the admin's next DM as
  *      a one-line reason (see reason-capture.ts). Reject finalization is shared
  *      via finalizeReject.
  *
@@ -29,11 +29,19 @@ import { writeSessionMessage } from '../../session-manager.js';
 import type { PendingApproval } from '../../types.js';
 import { hasAdminPrivilege, isGlobalAdmin, isOwner } from '../permissions/db/user-roles.js';
 import { finalizeReject } from './finalize.js';
-import { getApprovalHandler, getRestartSafeApprovalActions, notifyApprovalResolved } from './primitive.js';
+import {
+  getApprovalHandler,
+  getRestartSafeApprovalActions,
+  notifyApprovalResolved,
+  requiresPrivateReview,
+} from './primitive.js';
 import { expireApproval } from './lifecycle.js';
 import { armReasonCapture, clampReason } from './reason-capture.js';
 
-export async function handleApprovalsResponse(payload: ResponsePayload): Promise<ResponseOutcome | false> {
+export async function handleApprovalsResponse(
+  payload: ResponsePayload,
+  source: 'chat' | 'private_review' = 'chat',
+): Promise<ResponseOutcome | false> {
   const approval = await getPendingApproval(payload.questionId);
   if (!approval) return false;
 
@@ -48,6 +56,8 @@ export async function handleApprovalsResponse(payload: ResponsePayload): Promise
   }
 
   if (await expireApproval(approval.approval_id)) return 'ignored';
+  // This is a host call-site decision. A reaction or channel payload cannot assert it came from a review.
+  if (source !== 'private_review' && payload.value === 'approve' && requiresPrivateReview(approval)) return 'refused';
   return handleRegisteredApproval(approval, payload, namespacedUserId(payload) ?? '');
 }
 
@@ -68,7 +78,7 @@ async function handleRegisteredApproval(
     return 'closed';
   }
 
-  // "Reject with reason…" — hold the row and capture the admin's next DM
+  // "Decline with a reason" — hold the row and capture the admin's next DM
   // instead of finalizing now. The agent is notified exactly once: after the
   // reason arrives, or after the sweep's timeout if the admin ghosts.
   if (selectedOption === REJECT_WITH_REASON_OPTION) {

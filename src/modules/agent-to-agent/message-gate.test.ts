@@ -193,6 +193,7 @@ describe('agent message policies', () => {
       SA,
     );
 
+    expect(vi.mocked(requestApproval).mock.calls[0][0].title).toBe('Send this message between agents?');
     expect(vi.mocked(requestApproval).mock.calls[0][0].question).toBe(
       [
         'From: "A"',
@@ -203,7 +204,6 @@ describe('agent message policies', () => {
         '[the plan](https://example.test)',
         '```',
         'Attachments: "notes.txt"',
-        "I'd like to pass this message between my agents.",
       ].join('\n'),
     );
   });

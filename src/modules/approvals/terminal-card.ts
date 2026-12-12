@@ -1,3 +1,4 @@
+import { approvalHistory } from '../../channels/ask-question.js';
 import type { ChannelDeliveryAdapter } from '../../delivery.js';
 import { log } from '../../log.js';
 import type { PendingApproval } from '../../types.js';
@@ -8,7 +9,7 @@ export async function editApprovalCard(
   adapter: ChannelDeliveryAdapter | null,
   row: PendingApproval,
   resolution: string,
-  options: { threadId?: string | null; recordOutcome?: boolean } = {},
+  options: { threadId?: string | null; recordOutcome?: boolean; privateDetails?: string } = {},
 ): Promise<boolean> {
   if (!adapter || !row.platform_message_id || !row.channel_type || !row.platform_id) return false;
   const threadId = options.threadId ?? null;
@@ -19,6 +20,9 @@ export async function editApprovalCard(
     );
   }
   try {
+    const history = approvalHistory(row);
+    const { title } = history;
+    const question = options.privateDetails ?? history.question;
     await adapter.deliver(
       row.channel_type,
       row.platform_id,
@@ -28,8 +32,8 @@ export async function editApprovalCard(
         questionId: row.approval_id,
         operation: 'edit',
         messageId: row.platform_message_id,
-        text: [row.title, row.question, resolution].filter(Boolean).join('\n\n'),
-        terminalCard: { title: row.title, question: row.question, resolution },
+        text: [title, question, resolution].filter(Boolean).join('\n\n'),
+        terminalCard: { title, question, resolution },
       }),
       undefined,
       row.instance ?? row.channel_type,

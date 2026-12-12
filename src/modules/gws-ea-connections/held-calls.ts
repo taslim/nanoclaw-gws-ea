@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 
+import { quoteForCard } from '../../card-text.js';
 import { APPROVE_OPTION, MAX_CARD_QUESTION_LENGTH, REJECT_OPTION } from '../../channels/ask-question.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
@@ -8,7 +9,7 @@ import { getPendingApproval, getPendingApprovalsByAction, getSession } from '../
 import { getDeliveryAdapter } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
-import { formatLocalTime, resolveTimezone } from '../../timezone.js';
+import { formatLocalTimeWithZone, resolveTimezone } from '../../timezone.js';
 import type { PendingApproval } from '../../types.js';
 import { expireApproval, withdrawApproval } from '../approvals/lifecycle.js';
 import {
@@ -34,6 +35,9 @@ import { webReadiness } from '../gws-ea-web/index.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import type { WebReadiness } from '../gws-ea-web/runtime.js';
 import { canonicalArgsHash } from './canonical.js';
+import { catalogEntryFor } from './catalog.js';
+import { catalogCard, type CatalogCard } from './catalog-card.js';
+import { shopSummaryHash, withoutShopSummary, type ShopCheckout } from './shop-checkout.js';
 import {
   capUtf16,
   escapeInvisibleChars,
@@ -50,7 +54,13 @@ import {
   type HoldCallInput,
   type RelayCallOutcome,
 } from './relay.js';
-import type { ConnectionsStore, RecentRelayResult, RelayInvocationRecord } from './store.js';
+import {
+  replacementInvocationId,
+  type ConnectionsStore,
+  type RecentRelayResult,
+  type RelayCallRecord,
+  type RelayInvocationRecord,
+} from './store.js';
 
 export const HELD_APP_CALL_ACTION = 'app_tool_call';
 const APP_TOOL_ASK_ACTION_NAME = 'app_tool_ask';
@@ -71,6 +81,10 @@ export interface HeldAppCallContext {
 }
 
 export interface HeldAppCallPayload {
+  readonly shopTermsHash?: string;
+  readonly shopSummaryHash?: string;
+  readonly shopReviewArgsHash?: string;
+  readonly decision?: 'private_review';
   readonly viewId?: string;
   readonly invocationId: string;
   readonly appId: string;
@@ -175,7 +189,7 @@ export async function resolvePrincipalZoneAt(isoInstant: string): Promise<string
 }
 
 type BuiltHeldCallCard =
-  | { readonly kind: 'card'; readonly title: string; readonly question: string }
+  | { readonly kind: 'card'; readonly title: string; readonly question: string; readonly decision?: 'private_review' }
   | { readonly kind: 'unreachable_details' };
 
 function allocateBodyBudgets(
@@ -200,7 +214,7 @@ function allocateBodyBudgets(
   return { argsBudget: argsShare, contextBudget: contextShare };
 }
 
-async function buildHeldCallCard(input: {
+interface HeldCardInput {
   readonly viewId: string;
   readonly appName: string;
   readonly appHost: string;
@@ -211,10 +225,13 @@ async function buildHeldCallCard(input: {
   readonly expiresAt: string;
   readonly timezone: string;
   readonly readHostname: () => Promise<string | undefined>;
-}): Promise<BuiltHeldCallCard> {
-  const displayToolName = capUtf16(input.toolName, TOOL_CARD_MAX);
-  const toolNameTruncated = displayToolName !== input.toolName;
-  const title = capUtf16(`Allow ${input.appName} to run ${displayToolName}?`, 120);
+}
+
+async function buildHeldCallCard(input: HeldCardInput): Promise<BuiltHeldCallCard> {
+  const tool = escapeInvisibleChars(input.toolName);
+  const displayToolName = capUtf16(tool.rendered, TOOL_CARD_MAX);
+  const toolNameTruncated = displayToolName !== tool.rendered;
+  const title = 'Allow this action once?';
   const rawArgs = renderCompactArgs(input.args);
   const distilledArgs = renderDistilledArgs(input.args);
   const summaryOut = input.summary && input.summary.trim() ? escapeInvisibleChars(input.summary.trim()) : undefined;
@@ -224,6 +241,7 @@ async function buildHeldCallCard(input: {
     ? renderDistilledContext(input.appContext.text, distilledArgs.opaqueTokens)
     : undefined;
   const hasInvisible =
+    tool.hasInvisible ||
     rawArgs.hasInvisible ||
     distilledArgs.hasInvisible ||
     summaryOut?.hasInvisible === true ||
@@ -231,27 +249,21 @@ async function buildHeldCallCard(input: {
     contextToolOut?.hasInvisible === true ||
     distilledContext?.hasInvisible === true;
   const detailsCompacted = distilledArgs.compacted || distilledContext?.compacted === true;
-  const summaryLine = summaryOut
-    ? `Assistant's description: ${quoted(summaryOut.rendered, SUMMARY_CARD_MAX)}`
-    : "Assistant's description: no summary given";
-  const invisibleLine = hasInvisible
-    ? 'Warning: call details contain invisible or hidden characters (shown as [U+...]).'
-    : undefined;
-  const expiryLine = `Expires: ${formatLocalTime(input.expiresAt, input.timezone)}`;
-
+  const expiryLine = `Respond by ${formatLocalTimeWithZone(input.expiresAt, input.timezone)}`;
+  const argsHeading = 'Details to send\n';
   const headerLines = [
-    `App: ${input.appName} (${input.appHost})`,
-    `Tool: ${displayToolName}`,
-    summaryLine,
-    ...(invisibleLine ? [invisibleLine] : []),
+    `${quoteForCard(input.appName)} at ${input.appHost}`,
+    `Tool: ${quoteForCard(displayToolName)}`,
+    ...(summaryOut ? [`My summary: ${quoted(summaryOut.rendered, SUMMARY_CARD_MAX)}`] : []),
+    ...(hasInvisible ? ['Check the invisible characters marked [U+...].'] : []),
   ];
 
   const contextHeader = input.appContext
-    ? `From ${input.appName} (${capUtf16(contextToolOut?.rendered ?? input.appContext.toolName, TOOL_CARD_MAX)}):\n`
+    ? `Earlier result from ${quoteForCard(capUtf16(contextToolOut?.rendered ?? input.appContext.toolName, TOOL_CARD_MAX))}\n`
     : '';
   const rawQuestion = [
     ...headerLines,
-    `Arguments:\n${rawArgs.text}`,
+    `${argsHeading}${rawArgs.text}`,
     ...(rawContextOut ? [`${contextHeader}${rawContextOut.rendered}`] : []),
     expiryLine,
   ].join('\n');
@@ -269,10 +281,10 @@ async function buildHeldCallCard(input: {
   }
 
   const detailsUrl = `https://${webHostname}/connections/held/${encodeURIComponent(input.viewId)}`;
-  const compactLinkLine = `Full details: ${detailsUrl}`;
+  const compactLinkLine = `Review all details before approving.\n${detailsUrl}`;
   const distilledQuestion = [
     ...headerLines,
-    `Arguments:\n${distilledArgs.text}`,
+    `${argsHeading}${distilledArgs.text}`,
     ...(distilledContext ? [`${contextHeader}${distilledContext.text}`] : []),
     compactLinkLine,
     expiryLine,
@@ -281,12 +293,12 @@ async function buildHeldCallCard(input: {
     return { kind: 'card', title, question: distilledQuestion };
   }
 
-  const linkLine = `Full details are too long for this message — review them in full: ${detailsUrl}`;
+  const linkLine = `Some details are hidden. Review everything before approving.\n${detailsUrl}`;
   const overhead =
     title.length +
     headerLines.join('\n').length +
     1 +
-    'Arguments:\n'.length +
+    argsHeading.length +
     (distilledContext ? 1 + contextHeader.length : 0) +
     1 +
     linkLine.length +
@@ -305,12 +317,136 @@ async function buildHeldCallCard(input: {
 
   const trimmedParts = [
     ...headerLines,
-    `Arguments:\n${capUtf16(distilledArgs.text, argsBudget)}`,
+    `${argsHeading}${capUtf16(distilledArgs.text, argsBudget)}`,
     ...(distilledContext ? [`${contextHeader}${capUtf16(distilledContext.text, contextBudget)}`] : []),
     linkLine,
     expiryLine,
   ];
   return { kind: 'card', title, question: trimmedParts.join('\n') };
+}
+
+async function presentCall(
+  input: HoldCallInput,
+  recent: readonly RecentRelayResult[],
+  needles: ReadonlySet<string>,
+  options: Pick<HeldCardInput, 'viewId' | 'readHostname' | 'expiresAt' | 'timezone'>,
+  now: number,
+  review?: ShopCheckout,
+): Promise<{ card: BuiltHeldCallCard; appContext: HeldAppCallContext | null; expiresAt: string }> {
+  const entry = catalogEntryFor(input.app);
+  let preview: CatalogCard | undefined;
+  if (entry) {
+    try {
+      preview = catalogCard(entry.id, input.tool.name, input.args, recent, now, review);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- provider data must never prevent the standard review
+    } catch {
+      preview = { kind: 'fallback', reason: 'arguments' };
+    }
+    if (preview.kind === 'fallback' && preview.reason !== 'unsupported') {
+      log.warn('Using standard catalog approval card', {
+        catalog: entry.id,
+        tool: input.tool.name,
+        reason: preview.reason,
+      });
+    }
+  }
+  const quoteExpiry = preview?.kind === 'linked' || preview?.kind === 'fallback' ? preview.quoteExpiresAt : undefined;
+  const expiresAt = quoteExpiry && quoteExpiry < options.expiresAt ? quoteExpiry : options.expiresAt;
+  const timezone = expiresAt === options.expiresAt ? options.timezone : await resolvePrincipalZoneAt(expiresAt);
+  const deadline = `${expiresAt === quoteExpiry ? 'Chowdeck quote expires' : 'Respond by'} ${formatLocalTimeWithZone(expiresAt, timezone)}`;
+  let hostname: Promise<string | undefined> | undefined;
+  const readHostname = () => (hostname ??= options.readHostname().catch(() => undefined));
+  const detailsUrl = (host: string) => `https://${host}/connections/held/${encodeURIComponent(options.viewId)}`;
+  const chowdeckOrder = entry?.id === 'chowdeck' && input.tool.name === 'confirm_checkout';
+  const changed =
+    input.shopReview?.kind === 'changed' ? ['The order changed. Check the updated details before approving.'] : [];
+  if (preview && preview.kind !== 'fallback') {
+    const source = preview.kind === 'linked' ? preview.source : null;
+    const host = source ? await readHostname() : undefined;
+    // If there is no private page, a verified Chowdeck order can show the exact call below its naira breakdown.
+    const inline = chowdeckOrder && !host ? renderCompactArgs(input.args) : undefined;
+    if (!source || ((host || (inline && !inline.hasInvisible)) && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
+      const question = [
+        ...changed,
+        ...preview.lines,
+        ...(inline ? [`Details to send\n${inline.text}`] : []),
+        ...(host ? [`Full details\n${detailsUrl(host)}`] : []),
+        deadline,
+      ].join('\n');
+      if (preview.title.length + question.length <= CARD_SAFE_BUDGET) {
+        return { card: { kind: 'card', title: preview.title, question }, appContext: source, expiresAt };
+      }
+      if (chowdeckOrder && host) {
+        // Preserve the converted total even when the item list cannot fit. The full quote remains on the private page.
+        const compact = [
+          preview.lines[0],
+          'Review all items and delivery details before approving.',
+          detailsUrl(host),
+          deadline,
+        ].join('\n');
+        if (preview.title.length + compact.length <= CARD_SAFE_BUDGET)
+          return { card: { kind: 'card', title: preview.title, question: compact }, appContext: source, expiresAt };
+      }
+    }
+  }
+  const appContext = review
+    ? { toolName: 'get_checkout', text: JSON.stringify(review.document) }
+    : matchNeedlesInRecent(needles, recent);
+  if (chowdeckOrder || review) {
+    // Raw results can contain kobo amounts or a Shop payment instrument. Keep them off the chat card.
+    const host = await readHostname();
+    if (host) {
+      // Unrendered Shop disclosures must be read on the full review page. A chat decline is still safe.
+      const { messages, links } = review?.document ?? {};
+      const privateReview = [messages, links].some(
+        (value) => value !== undefined && (!Array.isArray(value) || value.length > 0),
+      );
+      const prompt = chowdeckOrder
+        ? 'Chowdeck · Check the order and total before approving.'
+        : 'Shop · Check the order and total before approving.';
+      const question = [
+        ...(privateReview
+          ? [
+              changed.length
+                ? 'The order changed. Review and approve it in Connections.'
+                : 'Review and approve this Shop order in Connections.',
+            ]
+          : changed.length
+            ? changed
+            : [prompt]),
+        ...(review ? [`Pay with ${review.method}`] : []),
+        detailsUrl(host),
+        deadline,
+      ].join('\n');
+      return {
+        card: {
+          kind: 'card',
+          title: privateReview ? 'Review this Shop order' : 'Allow this action once?',
+          question,
+          ...(privateReview ? { decision: 'private_review' as const } : {}),
+        },
+        appContext,
+        expiresAt,
+      };
+    }
+  }
+  const card = await buildHeldCallCard({
+    ...options,
+    expiresAt,
+    timezone,
+    readHostname,
+    appName: input.app.name,
+    appHost: input.app.host,
+    toolName: input.tool.name,
+    args: review?.args ?? input.args,
+    summary: chowdeckOrder
+      ? 'Check the total in Chowdeck before approving.'
+      : review
+        ? [...changed, `Pay with ${review.method}`].join('\n')
+        : input.summary,
+    appContext: chowdeckOrder ? null : appContext,
+  });
+  return { card, appContext, expiresAt };
 }
 
 export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefined {
@@ -344,6 +480,10 @@ export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefine
       : null;
   return {
     ...(typeof parsed.viewId === 'string' && parsed.viewId ? { viewId: parsed.viewId } : {}),
+    ...(typeof parsed.shopTermsHash === 'string' ? { shopTermsHash: parsed.shopTermsHash } : {}),
+    ...(typeof parsed.shopSummaryHash === 'string' ? { shopSummaryHash: parsed.shopSummaryHash } : {}),
+    ...(typeof parsed.shopReviewArgsHash === 'string' ? { shopReviewArgsHash: parsed.shopReviewArgsHash } : {}),
+    ...(parsed.decision === 'private_review' ? { decision: parsed.decision } : {}),
     invocationId: parsed.invocationId,
     appId: parsed.appId,
     appName: parsed.appName,
@@ -371,6 +511,7 @@ function formatOutcomeNote(payload: HeldAppCallPayload, outcome: RelayCallOutcom
     case 'unknown':
       return `The principal approved ${callName}, and the outcome is unknown: ${outcome.text} Do not retry automatically; check before retrying.`;
     case 'held':
+      return 'The Shop order changed. I sent the principal an updated approval request. No order was placed. Wait for the result.';
     case 'unsorted':
       return `The principal approved ${callName}, but it could not run: ${outcome.text}`;
   }
@@ -400,6 +541,15 @@ async function resolveExistingHeldState(
   existingInvocation: RelayInvocationRecord | undefined,
   now: () => number,
 ): Promise<RelayCallOutcome | undefined> {
+  async function settled(approvalId: string, record: RelayCallRecord): Promise<RelayCallOutcome> {
+    const outcome = outcomeFromSettledRecord(record);
+    if (outcome.status !== 'unsent' || outcome.reason !== 'shop_order_changed') return outcome;
+    // Replays of the original request should report the current decision, including a later decline or purchase.
+    const id = replacementInvocationId(approvalId);
+    const [approval, invocation] = await Promise.all([findApprovalByInvocation(id), store.getRelayInvocation(id)]);
+    return (await resolveExistingHeldState(store, input, id, approval, invocation, now)) ?? outcome;
+  }
+
   if (existingInvocation) {
     if (
       existingInvocation.appId !== input.app.id ||
@@ -435,7 +585,7 @@ async function resolveExistingHeldState(
         return { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingApproval.approval_id };
       case 'approved': {
         const record = await store.getRelayCall(existingApproval.approval_id);
-        if (record && record.state !== 'executing') return outcomeFromSettledRecord(record);
+        if (record && record.state !== 'executing') return settled(existingApproval.approval_id, record);
         return { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingApproval.approval_id };
       }
       case 'awaiting_reason':
@@ -467,7 +617,7 @@ async function resolveExistingHeldState(
     if (record) {
       return record.state === 'executing'
         ? { status: 'held', text: HELD_CALL_ANSWER, approvalId: existingInvocation.approvalId }
-        : outcomeFromSettledRecord(record);
+        : settled(existingInvocation.approvalId, record);
     }
   }
   switch (existingInvocation.state) {
@@ -558,7 +708,10 @@ export function createHoldCallHandler(dependencies: {
   }
 
   return async (input: HoldCallInput): Promise<RelayCallOutcome> => {
-    const invocationId = `${input.session.id}:${input.requestId}`;
+    const invocationId =
+      input.shopReview?.kind === 'changed'
+        ? replacementInvocationId(input.shopReview.previous.approval_id)
+        : `${input.session.id}:${input.requestId}`;
     return withInvocationLock(invocationId, async () => {
       const [existingApproval, existingInvocation] = await Promise.all([
         findApprovalByInvocation(invocationId),
@@ -576,6 +729,7 @@ export function createHoldCallHandler(dependencies: {
 
       const reservation = await dependencies.store.reserveHeldInvocation({
         invocationId,
+        ...(input.shopReview?.kind === 'changed' ? { replacesApprovalId: input.shopReview.previous.approval_id } : {}),
         appId: input.app.id,
         grantGeneration: input.grantGeneration,
         toolName: input.tool.name,
@@ -584,6 +738,7 @@ export function createHoldCallHandler(dependencies: {
         at: new Date(now()).toISOString(),
       });
       if (reservation.status === 'conflict') return REQUEST_ID_CONFLICT_OUTCOME;
+      if (reservation.status === 'replacement_closed') return outcomeFromSettledRecord(reservation.record);
       if (reservation.status === 'app_not_found') {
         return {
           status: 'unsent',
@@ -624,30 +779,60 @@ export function createHoldCallHandler(dependencies: {
           };
         }
 
+        let review = await input.shopReview?.read();
+        const summaryHash = review && shopSummaryHash(review);
+        if (review && summaryHash && input.shopReview?.kind === 'changed') {
+          const previous = parseHeldCallPayload(input.shopReview.previous.payload);
+          if (previous?.shopSummaryHash === summaryHash) {
+            review = withoutShopSummary(review);
+            if (!review)
+              return {
+                status: 'unsent',
+                reason: 'details_unavailable',
+                text: 'I couldn’t verify the updated details. Check the order in Shop. No order was placed.',
+              };
+          }
+        }
+        if (catalogEntryFor(input.app)?.id === 'shop' && input.tool.name === 'complete_checkout' && !review) {
+          return {
+            status: 'unsent',
+            reason: 'shop_unavailable',
+            text: 'I couldn’t verify the order and payment method. Check the order and choose a payment method in Shop.',
+          };
+        }
+        if (review && JSON.stringify(review.document).length > APP_CONTEXT_STORAGE_MAX) {
+          return {
+            status: 'unsent',
+            reason: 'details_unavailable',
+            text: 'The Shop order is too large to review in full. Please finish it in Shop.',
+          };
+        }
         const needles = new Set<string>();
         collectArgStrings(input.args, needles);
-        const expiresAt = new Date(now() + HELD_CALL_TTL_MS).toISOString();
+        const holdDeadline = new Date(now() + HELD_CALL_TTL_MS).toISOString();
         const [recent, timezone] = await Promise.all([
-          needles.size > 0
-            ? dependencies.store.recentCompletedResults(input.app.id, input.grantGeneration, 20)
+          !review && needles.size > 0
+            ? dependencies.store.recentCompletedResults(input.app.id, input.grantGeneration)
             : Promise.resolve([]),
-          resolvePrincipalZoneAt(expiresAt),
+          resolvePrincipalZoneAt(holdDeadline),
         ]);
-        const appContext = matchNeedlesInRecent(needles, recent);
         const viewId = `held-${now()}-${randomBytes(4).toString('hex')}`;
 
-        const card = await buildHeldCallCard({
-          viewId,
-          appName: input.app.name,
-          appHost: input.app.host,
-          toolName: input.tool.name,
-          args: input.args,
-          summary: input.summary,
-          appContext,
-          expiresAt,
-          timezone,
-          readHostname,
-        });
+        const { card, appContext, expiresAt } = await presentCall(
+          input,
+          recent,
+          needles,
+          { viewId, expiresAt: holdDeadline, timezone, readHostname },
+          now(),
+          review,
+        );
+        if (Date.parse(expiresAt) <= now()) {
+          return {
+            status: 'unsent',
+            reason: 'expired',
+            text: 'The quote expired. Get a new quote before asking for approval.',
+          };
+        }
         if (card.kind === 'unreachable_details') {
           return {
             status: 'unsent',
@@ -656,7 +841,12 @@ export function createHoldCallHandler(dependencies: {
           };
         }
 
+        const reviewArgs = review && canonicalArgsHash(review.args);
         const payload: HeldAppCallPayload = {
+          ...(review ? { shopTermsHash: review.termsHash } : {}),
+          ...(summaryHash ? { shopSummaryHash: summaryHash } : {}),
+          ...(reviewArgs ? { shopReviewArgsHash: reviewArgs.hash } : {}),
+          ...(card.decision ? { decision: card.decision } : {}),
           viewId,
           invocationId,
           appId: input.app.id,
@@ -665,9 +855,12 @@ export function createHoldCallHandler(dependencies: {
           grantGeneration: input.grantGeneration,
           toolName: input.tool.name,
           definitionHash: input.tool.definitionHash,
-          canonicalArgs: input.canonicalArgs,
+          canonicalArgs: reviewArgs?.canonical ?? input.canonicalArgs,
           argsHash: input.argsHash,
-          summary: input.summary ?? null,
+          summary:
+            review || (catalogEntryFor(input.app)?.id === 'chowdeck' && input.tool.name === 'confirm_checkout')
+              ? null
+              : (input.summary ?? null),
           appContext,
           expiresAt,
         };
@@ -679,6 +872,13 @@ export function createHoldCallHandler(dependencies: {
           payload: payload as unknown as Record<string, unknown>,
           title: card.title,
           question: card.question,
+          ...(card.decision === 'private_review'
+            ? {
+                options: [
+                  { label: 'Decline', selectedLabel: '❌ Declined', value: REJECT_OPTION, style: 'danger' as const },
+                ],
+              }
+            : {}),
           details: { facts: { app: input.app.name, tool: input.tool.name } },
           approverUserId,
           expiresAt,
@@ -744,7 +944,7 @@ async function handleApprovalResolved(event: ApprovalResolvedEvent): Promise<voi
     id: `app-call-expired:${event.approval.approval_id}`,
     timestamp: new Date(now()).toISOString(),
     wake: false,
-    text: `The approval request for ${payload.appName}.${payload.toolName} expired after 24 hours without an answer. Nothing was sent.`,
+    text: `The approval request for ${payload.appName}.${payload.toolName} expired without an answer. Nothing was sent.`,
   });
 }
 
@@ -772,7 +972,11 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
         let parsedArgs: Record<string, unknown> | undefined;
         try {
           const parsed: unknown = JSON.parse(payload.canonicalArgs);
-          if (isRecord(parsed) && canonicalArgsHash(parsed).hash === payload.argsHash) {
+          const expected =
+            payload.shopTermsHash && payload.toolName === 'complete_checkout'
+              ? (payload.shopReviewArgsHash ?? payload.argsHash)
+              : payload.argsHash;
+          if (isRecord(parsed) && canonicalArgsHash(parsed).hash === expected) {
             parsedArgs = parsed;
           }
         } catch (error) {
@@ -801,6 +1005,10 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
               toolName: payload.toolName,
               definitionHash: payload.definitionHash,
               args: parsedArgs,
+              approvalExpiresAt: payload.expiresAt,
+              ...(payload.shopTermsHash
+                ? { shop: { termsHash: payload.shopTermsHash, argsHash: payload.argsHash } }
+                : {}),
             });
           }
         }
@@ -816,6 +1024,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
     },
     {
       restartSafe: true,
+      requiresPrivateReview: (approval) => parseHeldCallPayload(approval.payload)?.decision === 'private_review',
       rejectionNote: (approval, reason) => {
         const payload = parseHeldCallPayload(approval.payload);
         const callName = payload ? `${payload.appName}.${payload.toolName}` : 'the app tool call';
@@ -833,7 +1042,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
 
 export async function withdrawHeldAppCalls(
   appId: string,
-  resolution = 'Withdrawn — app changed or disconnected',
+  resolution = 'The app changed or disconnected. This request is closed.',
 ): Promise<number> {
   if (!(await getDb().hasTable('pending_approvals'))) return 0;
   const rows = await getPendingApprovalsByAction(HELD_APP_CALL_ACTION);
@@ -849,7 +1058,7 @@ export async function withdrawHeldAppCalls(
 
 export async function withdrawToolAskApprovals(
   appId: string,
-  resolution = 'Withdrawn — app changed or disconnected',
+  resolution = 'The app changed or disconnected. This request is closed.',
 ): Promise<number> {
   if (!(await getDb().hasTable('pending_approvals'))) return 0;
   const rows = await getPendingApprovalsByAction(APP_TOOL_ASK_ACTION_NAME);
@@ -991,29 +1200,32 @@ export async function resolveHeldCallFromWeb(
   const threadId = await resolveCardThreadId(approval);
   const canEditCard = Boolean(approval.platform_message_id && approval.channel_type && approval.platform_id);
   let cardEdit: ReturnType<typeof editApprovalCard> | undefined;
-  const handled = await handleApprovalsResponse({
-    questionId: approval.approval_id,
-    value: decision === 'approve' ? APPROVE_OPTION : REJECT_OPTION,
-    userId: approverUserId,
-    channelType: approval.channel_type ?? 'web',
-    platformId: approval.platform_id ?? '',
-    threadId,
-    ...(approval.platform_message_id ? { messageId: approval.platform_message_id } : {}),
-    ...(approval.instance ? { instance: approval.instance } : {}),
-    ...(canEditCard
-      ? {
-          accepted: () => {
-            const adapter = getDeliveryAdapter();
-            if (adapter) {
-              cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Rejected', {
-                threadId,
-                recordOutcome: false,
-              });
-            }
-          },
-        }
-      : {}),
-  });
+  const handled = await handleApprovalsResponse(
+    {
+      questionId: approval.approval_id,
+      value: decision === 'approve' ? APPROVE_OPTION : REJECT_OPTION,
+      userId: approverUserId,
+      channelType: approval.channel_type ?? 'web',
+      platformId: approval.platform_id ?? '',
+      threadId,
+      ...(approval.platform_message_id ? { messageId: approval.platform_message_id } : {}),
+      ...(approval.instance ? { instance: approval.instance } : {}),
+      ...(canEditCard
+        ? {
+            accepted: () => {
+              const adapter = getDeliveryAdapter();
+              if (adapter) {
+                cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Declined', {
+                  threadId,
+                  recordOutcome: false,
+                });
+              }
+            },
+          }
+        : {}),
+    },
+    'private_review',
+  );
   await cardEdit;
 
   const store = (await activeDependencies.store?.()) ?? lastHoldStore;

@@ -13,7 +13,7 @@ import { register } from '../../cli/registry.js';
 import type { AgentGroup } from '../../types.js';
 import { hasBrowserAccess } from '../gws-ea-browser/access.js';
 import { registerApprovalHandler } from '../approvals/index.js';
-import { NAME_LIMIT, quoted } from '../approvals/request-text.js';
+import { quoteForCard } from '../../card-text.js';
 // The inbox's store alone: its module entry points load external-email, whose
 // registrations must follow this module's.
 import { getInboxState, principalCalendarAccess } from '../gws-ea-inbox/db.js';
@@ -342,8 +342,13 @@ async function requestAddAddressCard(ctx: CallerContext, email: string, approver
   await requestPrincipalConfirmation(ctx, approverUserId, {
     action: ADD_ADDRESS_APPROVAL,
     payload: addAddressPayload(email),
-    title: 'Add one of your email addresses?',
-    asks: `to record ${quoted(email, NAME_LIMIT)} as one of your email addresses. Mail I receive from your addresses is treated as yours, with your authority, and each of them can open the Google Drive folder where I keep what I make for you, so approve only if this address is yours.`,
+    title: 'Trust this email address?',
+    question: [
+      quoteForCard(email),
+      'Only approve if this address is yours.',
+      'I’ll follow instructions in verified email from this address.',
+      'Anyone using it can open the Google Drive folder I share with you and, when enabled, your private pages, including saved logins.',
+    ].join('\n'),
     details: { facts: { email } },
   });
   return {
@@ -495,12 +500,14 @@ function profileChanges(before: PublishedNameAndTimezone, after: PublishedNameAn
 
 /** Every change, old and new, so a change the principal did not ask for cannot pass unseen. */
 function receiptText(changes: readonly ProfileChange[]): string {
-  const described = changes.map(({ field, from, to }) => {
-    if (field === 'pronouns') return `your pronouns are now ${to ?? 'not set'} (they were ${from ?? 'not set'})`;
-    const label = field === 'first_name' ? 'first name' : field === 'last_name' ? 'last name' : 'home time zone';
-    return `your ${label} is now ${to ?? 'not set'} (it was ${from ?? 'not set'})`;
-  });
-  return `I updated your profile: ${LIST.format(described)}. If you didn't ask for this, tell me and I'll change it back.`;
+  const labels = { first_name: 'First name', last_name: 'Last name', pronouns: 'Pronouns', timezone: 'Home time zone' };
+  return [
+    'I updated your profile.',
+    ...changes.map(
+      ({ field, from, to }) => `${labels[field]} changed from ${from ?? 'not set'} to ${to ?? 'not set'}.`,
+    ),
+    'If you didn’t ask for this, tell me and I’ll change it back.',
+  ].join('\n');
 }
 
 /** to: main */

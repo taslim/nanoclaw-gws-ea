@@ -433,10 +433,8 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         repeat_safe: false,
       });
       const [reviewCard] = await approvals();
-      expect(reviewCard.question).toContain("couldn't read every detail automatically");
-      expect(reviewCard.question).toContain(
-        'Could not verify automatically: the fee amount, the total, the payment terms.',
-      );
+      expect(reviewCard.question).toContain('Check the screenshot before approving.');
+      expect(reviewCard.question).toContain('I couldn’t verify the fee amount, the total, the payment terms.');
       expect(cards().at(-1)).toMatchObject({
         pictures: 1,
         files: [{ filename: 'checkout.png', mimeType: 'image/png' }],
@@ -462,10 +460,8 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         repeat_safe: false,
       });
       const [card] = await approvals();
-      expect(card.question).toContain(
-        'Financial commitment: conditional_fee; "No-show fee: $25.00 if you miss your appointment."',
-      );
-      expect(card.question).toContain('Amount due later/exposure: $25.00 total');
+      expect(card.question).toContain('No-show fee: "No-show fee: $25.00 if you miss your appointment."');
+      expect(card.question).toContain('Amount: $25.00 total');
       expect(card.question).toContain('Payment: "No card required — pay at the salon."');
       await page.locator('#pay-terms').evaluate((node) => {
         node.textContent = 'Card on file: Visa ending in 4242';
@@ -519,7 +515,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(hotelCard.question).toContain('Total: $86.13 (USD)');
       expect(hotelCard.question).toContain('Payment: "Pay with the property"');
       expect(hotelCard.question).not.toContain('the fee amount');
-      expect(hotelCard.question).not.toContain('Due now:');
+      expect(hotelCard.question).not.toMatch(/due now:/iu);
       expect(cards().at(-1)).toMatchObject({
         pictures: 1,
         files: [{ filename: 'checkout.png', mimeType: 'image/png' }],

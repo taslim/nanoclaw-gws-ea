@@ -350,10 +350,8 @@ describe('removing a private value', () => {
 
     const questions = sent.map((card) => (JSON.parse(card.content) as { question: string }).question);
     expect(questions).toEqual([
-      expect.stringMatching(
-        /^I'd like to stop protecting your private address "Home"\. Once it is removed, I may share it/u,
-      ),
-      expect.stringMatching(/^I'd like to stop protecting your private phone number "Mobile <users\/all> \*work\*"\./u),
+      'I’ll be able to share your address "Home" with other people.',
+      'I’ll be able to share your phone number "Mobile <users/all> *work*" with other people.',
     ]);
     for (const question of questions) expect(question).not.toMatch(/\bmain\b/);
   });

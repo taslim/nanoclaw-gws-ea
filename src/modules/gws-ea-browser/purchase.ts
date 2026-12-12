@@ -51,7 +51,12 @@ import {
   framesUnreadyStop,
   withBrowserJobNavigation,
 } from './commit-classifier.js';
-import { readConfirmationBaseline, readConfirmations, readPageLines } from './confirmation.js';
+import {
+  type ConfirmationEvidence,
+  readConfirmationBaseline,
+  readConfirmations,
+  readPageLines,
+} from './confirmation.js';
 import {
   connectorConsent,
   declaredPurchaseFacts,
@@ -82,6 +87,7 @@ import {
   genericCheckoutSignature,
   isGenericConfirmationOrigin,
   pressRefusal,
+  pressRefusalWording,
   readGenericPostPressEvidence,
 } from './generic-signature.js';
 import { stopForUnapprovedCommit, type IncidentKind, type UnapprovedCommit } from './incidents.js';
@@ -637,6 +643,7 @@ async function verifyPlaced(
   store: PurchaseAuthorityStore,
   facts: PurchaseFacts,
   beforeConfirmations: ReadonlySet<string> | undefined,
+  confirmations?: readonly ConfirmationEvidence[],
 ): Promise<
   { outcome: Record<string, unknown>; evidence: MerchantPurchaseEvidence; recordAccount: string | null } | undefined
 > {
@@ -644,7 +651,7 @@ async function verifyPlaced(
   if (!attempt) return undefined;
   if (facts.generic) {
     const matched = beforeConfirmations
-      ? await readGenericPostPressEvidence(page, facts, beforeConfirmations)
+      ? await readGenericPostPressEvidence(page, facts, beforeConfirmations, confirmations)
       : undefined;
     if (!matched) return undefined;
     if (matched.recordAccount !== null && !evidenceMatchesAttempt(matched.evidence, attempt)) return undefined;
@@ -720,12 +727,6 @@ async function nextCheckoutStep(
   return { kind: 'next', element: next.element, facts };
 }
 
-/** The decline the page shows, bounded, for the attempt's evidence. */
-function pressRefusalWording(lines: readonly string[]): string | undefined {
-  const line = lines.find((candidate) => pressRefusal([candidate]) === 'declined');
-  return line?.slice(0, 300);
-}
-
 /** What a commit's non-ready read answers: the checkout to rebuild, or what keeps it from a card. */
 function unreadyCommit(read: Exclude<MerchantCheckoutRead, { status: 'ready' }>): Record<string, unknown> {
   switch (read.status) {
@@ -797,11 +798,6 @@ export async function executeAuthorizedPurchase(
           f.generic
             ? readConfirmationBaseline(p, (url) => isGenericConfirmationOrigin(url, f.site, f.generic?.platform))
             : Promise.resolve(undefined),
-        checkDeclined: async (p) => {
-          const lines = await readPageLines(p);
-          const refusal = pressRefusal(lines);
-          return refusal === 'declined' ? { declined: true, wording: pressRefusalWording(lines) } : { declined: false };
-        },
         startReplacement: (ctx, nextFacts, nextBounds, nextSurface, options) =>
           startPaymentIntent(ctx, nextFacts, nextBounds, nextSurface, paymentIntentHooks(), options),
       }),

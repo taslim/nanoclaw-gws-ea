@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { quoteForCard } from '../../card-text.js';
 import {
   ActionRefusal,
   ANSWER_LATER,
@@ -14,6 +15,7 @@ import type { DeliveryGuardSpec } from '../../delivery-guard.js';
 import { guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { clearOutbox, withExistingMailboxSession } from '../../session-manager.js';
+import { formatLocalTimeWithZone } from '../../timezone.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { registerApprovalHandler, requestApproval, type ApprovalHandlerContext } from '../approvals/index.js';
 import { quoted } from '../approvals/request-text.js';
@@ -21,6 +23,7 @@ import { privateKindNoun } from '../gws-ea-privacy/outbound.js';
 import { registerApprovalResolvedHandler } from '../approvals/primitive.js';
 import { PRINCIPAL_MESSAGE_LIFETIME_MS } from '../gws-ea-profile/marks.js';
 import { isVerifiedPrincipalUser, listPrincipalAddresses } from '../gws-ea-profile/db.js';
+import { loadTimeline, zoneAt, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import {
   ARTIFACT_SHARE_APPROVAL,
   artifactShareAction,
@@ -504,6 +507,13 @@ export class ArtifactSharing {
     if (decision.effect === 'deny') throw forbidden(decision.reason);
     if (decision.effect === 'hold') {
       if (!(await this.approvals(session, requestId, held))) {
+        const expiresAt = new Date(
+          Math.min(
+            Date.parse(authority.principalMessage.timestamp) + PRINCIPAL_MESSAGE_LIFETIME_MS,
+            authority.expiresAt ? Date.parse(authority.expiresAt) : Infinity,
+          ),
+        ).toISOString();
+        const timeline = await loadTimeline();
         const id = await requestApproval({
           session,
           action: ARTIFACT_SHARE_APPROVAL,
@@ -511,13 +521,8 @@ export class ArtifactSharing {
           agentName: 'Assistant',
           approverUserId: decision.approverUserId,
           title: 'Share these private details?',
-          question: approvalQuestion(authority),
-          expiresAt: new Date(
-            Math.min(
-              Date.parse(authority.principalMessage.timestamp) + PRINCIPAL_MESSAGE_LIFETIME_MS,
-              authority.expiresAt ? Date.parse(authority.expiresAt) : Infinity,
-            ),
-          ).toISOString(),
+          question: approvalQuestion(authority, expiresAt, timeline),
+          expiresAt,
         });
         if (!id) throw forbidden('The principal confirmation could not be delivered. Nothing was published.');
       }
@@ -646,15 +651,21 @@ export class ArtifactSharing {
     if (pending.length < 32) this.pendingCursor = ['', ''];
   }
 }
-function approvalQuestion(authority: ArtifactShareAuthority): string {
+function approvalQuestion(authority: ArtifactShareAuthority, replyBy: string, timeline: Timeline): string {
+  const localTime = (at: string) => formatLocalTimeWithZone(at, zoneAt(timeline, Date.parse(at)) ?? 'UTC');
+  const { input, revision, expiresAt, privateValues } = authority;
+  if (!revision) throw forbidden('Only a saved version can be shared.');
   const recipients =
-    'recipients' in authority.input
-      ? authority.input.recipients
-          .map(({ email, name }) => (name ? `${email} (${quoted(name, 256)})` : email))
-          .join(', ')
-      : 'anyone with the public link';
-  const details = [...new Set(authority.privateValues.map(({ kind }) => `private ${privateKindNoun(kind)}`))].join(
-    ', ',
-  );
-  return `May I share ${quoted(authority.revision?.title ?? 'Artifact', 256)}, saved version ${authority.revision?.revision}, with ${recipients}? Access expires ${authority.expiresAt ?? 'never'}. It contains your ${details}. This confirms only this saved version and audience.`;
+    'recipients' in input
+      ? input.recipients.map(({ email, name }) => `${quoteForCard(email)}${name ? ` (${quoted(name, 256)})` : ''}`)
+      : ['Anyone with the public link'];
+  const details = [...new Set(privateValues.map(({ kind }) => `private ${privateKindNoun(kind)}`))];
+  return [
+    `${quoted(revision.title, 256)} · saved version ${revision.revision}`,
+    `Includes your ${new Intl.ListFormat('en').format(details)}.`,
+    ...recipients,
+    expiresAt ? `Access ends ${localTime(expiresAt)}.` : 'Access has no expiry.',
+    'Your approval covers only this version and audience.',
+    ...(replyBy !== expiresAt ? [`Respond by ${localTime(replyBy)}.`] : []),
+  ].join('\n');
 }

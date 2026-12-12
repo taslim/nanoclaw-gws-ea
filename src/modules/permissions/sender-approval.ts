@@ -117,8 +117,8 @@ export async function requestSenderApproval(input: RequestSenderApprovalInput): 
   const who = describeSender(senderIdentity, senderName, 'Someone');
   const where = originMg?.name ? quoted(originMg.name, NAME_LIMIT) : `a ${originChannelType} conversation`;
 
-  const title = '👤 New sender';
-  const question = `${who} wants to talk to me in ${where}. ${AGENT_ACCESS_SCOPE_WARNING} Allow them?`;
+  const title = 'Give this sender access?';
+  const question = `${who} sent a message in ${where}.\n${AGENT_ACCESS_SCOPE_WARNING}`;
   const options = normalizeOptions(APPROVAL_OPTIONS);
 
   await createPendingSenderApproval({
@@ -293,7 +293,9 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
   // a per-agent bot identity registered as its own adapter instance
   // answers as itself.
   const owner = await ownerDisplayName();
-  const declineText = input.declineText ?? `I'm ${owner ?? 'my owner'}'s personal agent — I can't help you directly.`;
+  const declineText =
+    input.declineText ??
+    `I’m ${owner ? `${owner}’s` : 'a'} personal assistant. I can only help people who have access.`;
   try {
     await adapter.deliver(
       event.channelType,
@@ -328,7 +330,7 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
   const who = describeSender(senderIdentity, senderName, "Someone I don't know");
   const fyiText =
     input.fyiText ??
-    `FYI: ${who} messaged me on ${event.channelType}, and I sent a polite decline. Allow them any time with \`ncl members add\`.`;
+    `${who} messaged me on ${event.channelType}. I didn’t act on their message. To give them access, use \`ncl members add\`.`;
   try {
     await adapter.deliver(
       target.messagingGroup.channel_type,
@@ -339,7 +341,7 @@ export async function declineAndNotify(input: DeclineAndNotifyInput): Promise<vo
       undefined,
       target.messagingGroup.instance,
     );
-    log.info('decline_notify handled — decline sent, owner notified', {
+    log.info('decline_notify handled — owner notified', {
       messagingGroupId,
       senderIdentity,
       notified: target.userId,

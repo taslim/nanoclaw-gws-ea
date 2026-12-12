@@ -123,7 +123,7 @@ let main: Session;
 const policy = (agentGroupIds?: readonly string[]): Promise<string> => configurePrincipalBrowser(root, agentGroupIds);
 
 const unconfirmedNotes = async (session: Session): Promise<string[]> =>
-  (await notes(session)).filter((text) => text.includes('so it is unconfirmed'));
+  (await notes(session)).filter((text) => text.includes('is unconfirmed (attempt '));
 
 /** An approved press of `job`'s checkout whose page proved nothing: its authority and its attempt, in progress. */
 async function press(job: BrowserJob, name: string, site = SITE, watchId?: string): Promise<string> {
@@ -296,8 +296,9 @@ describe('a purchase with no page proof', () => {
     await notifyPendingUnconfirmed();
     const told = await unconfirmedNotes(main);
     expect(told).toHaveLength(1);
+    expect(told[0]).toContain('Check for the merchant’s order email before asking the principal.');
     expect(told[0]).toMatch(
-      /^Browser job system:a2a:main-p:mugs: the purchase on pottery\.example for \$42\.00, pressed .+ Los Angeles time, has no page proving whether it went through, so it is unconfirmed \(attempt attempt-mugs\)\./u,
+      /^Browser job system:a2a:main-p:mugs: the purchase on pottery\.example for \$42\.00, pressed .+ Los Angeles time, is unconfirmed \(attempt attempt-mugs\)\./u,
     );
     expect(await authority(id)).toMatchObject({ state: 'unknown' });
     expect(JSON.parse((await authority(id))!.outcome_json!)).toEqual({

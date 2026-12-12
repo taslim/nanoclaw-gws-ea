@@ -74,7 +74,7 @@ export const CHANNEL_REGISTRATION = 'channel_registration';
 // This deliberately does not claim "the same authority as you": approved members cannot run admin commands,
 // which command-gate.ts gates on hasAdminPrivilege, but it names the real shared context, workspace, memory, and tool blast radius.
 export const AGENT_ACCESS_SCOPE_WARNING =
-  "Anyone you approve here can talk to me and may reach anything I can, including what was said in other conversations, my files and memory, and the tools I'm connected to.";
+  'Approval gives the sender ongoing access to the agent. They may be able to read its other conversations, files, and memory or use its tools.';
 
 // ── Channel-card interceptor seam (B2/D24) ──
 // A channel module can claim the escalation for its own channel type before
@@ -137,18 +137,18 @@ async function buildApprovalOptions(agentGroups: AgentGroup[], approverUserId?: 
   } else if (visibleAgentGroups.length > 1) {
     options.push({
       label: 'Choose existing agent',
-      selectedLabel: '📋 Choosing…',
+      selectedLabel: 'Existing agent requested',
       value: CHOOSE_EXISTING_VALUE,
     });
   }
   options.push({
     label: 'Connect new agent',
-    selectedLabel: '🆕 Connecting new agent…',
+    selectedLabel: 'New agent requested',
     value: NEW_AGENT_VALUE,
   });
   options.push({
-    label: 'Reject',
-    selectedLabel: '🙅 Rejected',
+    label: 'Decline',
+    selectedLabel: '❌ Declined',
     value: REJECT_VALUE,
     style: 'danger',
   });
@@ -178,17 +178,17 @@ function buildQuestionText(
   ruleNote: string | null,
 ): string {
   const who = describeSender(senderUserId, senderName, 'Someone');
-  const note = ruleNote ? ` If you connect it, I ${ruleNote}.` : '';
+  const note = ruleNote ? ` The agent ${ruleNote}.` : '';
   if (conversationType === 'channel') {
     const where = channelName ? `${quoted(channelName, NAME_LIMIT)} on ${channelType}` : `a ${channelType} channel`;
-    return `${who} mentioned me in ${where}.${note} ${AGENT_ACCESS_SCOPE_WARNING} How would you like to handle this channel?`;
+    return `${who} mentioned me in ${where}.${note}\n${AGENT_ACCESS_SCOPE_WARNING}`;
   }
   if (conversationType === 'group_dm') {
     const others = formatParticipantList(participants.map((name) => quoted(name, NAME_LIMIT)));
     const withParticipants = others ? ` with ${others}` : '';
-    return `${who} mentioned me in a group chat${withParticipants} on ${channelType}.${note} ${AGENT_ACCESS_SCOPE_WARNING} How would you like to handle this group chat?`;
+    return `${who} mentioned me in a group chat${withParticipants} on ${channelType}.${note}\n${AGENT_ACCESS_SCOPE_WARNING}`;
   }
-  return `${who} sent me a direct message on ${channelType}.${note} ${AGENT_ACCESS_SCOPE_WARNING} How would you like to handle it?`;
+  return `${who} sent me a direct message on ${channelType}.${note}\n${AGENT_ACCESS_SCOPE_WARNING}`;
 }
 
 const CONVERSATION_KINDS: Record<ResolvedConversation['type'], string> = {
@@ -360,10 +360,10 @@ export async function requestChannelApproval(input: RequestChannelApprovalInput)
     conversationType === 'group_dm' ? otherParticipants(senderName, senderId, resolvedConversation) : [];
   const title =
     conversationType === 'channel'
-      ? '📣 Mentioned in a new channel'
+      ? 'Connect an agent to this channel?'
       : conversationType === 'group_dm'
-        ? '👥 Mentioned in a new group chat'
-        : '💬 A new direct message';
+        ? 'Connect an agent to this group chat?'
+        : 'Connect an agent to this direct message?';
   // Preview the engage rule an approval would create. The reference group's
   // name only feeds {name} pattern substitution — a best-effort preview when
   // the approver ends up picking a different agent.

@@ -801,9 +801,11 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await pending()).toHaveLength(1);
     expect(cards).toHaveLength(1);
     const card = JSON.parse(cards[0]) as { question: string };
-    expect(card.question).toContain("I can't tell whether the site accepted it");
-    expect(card.question).toContain('discard the generated password');
-    expect(card.question).toContain('reset the password through my email');
+    expect(card.question).toContain(`I can’t tell whether shop.example changed the password for "${USERNAME}".`);
+    expect(card.question).toContain('keep the previous one saved');
+    expect(card.question).toContain('This won’t undo changes on the site.');
+    expect(card.question).toContain('discard the new password');
+    expect(card.question).toContain('reset the password by email');
     await click('reject');
     const declined = notes().at(-1) ?? '';
     expect(declined).toContain(`The principal chose to keep waiting on the password change for "${USERNAME}"`);
@@ -869,10 +871,8 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await release(direct.id)).toEqual({ status: 'awaiting_principal' });
     // Even an old held marker cannot prove that an input callback never submitted.
     const question = (JSON.parse(cards.at(-1) ?? '{}') as { question?: string }).question ?? '';
-    expect(question).toContain(
-      `I tried to create the account "${USERNAME}" on shop.example, but I can't tell whether the site accepted it.`,
-    );
-    expect(question).toContain('discard the generated password');
+    expect(question).toContain(`I can’t tell whether shop.example created the account "${USERNAME}".`);
+    expect(question).toContain('discard the new password');
     expect(question).not.toContain('never submitted');
     await click('approve');
     expect(await attempts.get(direct.id)).toMatchObject({ phase: 'rejected' });
@@ -944,9 +944,11 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     const { cancelBrowserJob } = await import('./cancel.js');
     expect(await cancelBrowserJob(job.thread_id!)).toMatchObject({ status: 'in_progress' });
     expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-    expect((JSON.parse(cards[0]) as { question: string }).question).toContain(
-      "I can't tell whether the site accepted it",
-    );
+    const signup = JSON.parse(cards[0]) as { title: string; question: string };
+    expect(signup.title).toBe('Stop waiting for this signup?');
+    expect(signup.question).toContain('I can’t tell whether shop.example created the account');
+    expect(signup.question).toContain('Email verification is still pending.');
+    expect(signup.question).not.toContain('previous one saved');
     // Asking changes nothing: only the principal's decision does.
     expect(await attempts.get(id)).toMatchObject({ phase: 'awaiting_verification' });
     expect(await lease()).toEqual({ job_id: job.thread_id });
@@ -988,8 +990,8 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       ),
     ).toEqual({ status: 'awaiting_principal' });
     const secondCard = JSON.parse(cards.at(-1)!) as { question: string };
-    expect(secondCard.question).toContain("I can't tell whether the site accepted it");
-    expect(secondCard.question).not.toContain('never completed');
+    expect(secondCard.question).toContain('I can’t tell whether shop.example created the account');
+    expect(secondCard.question).not.toContain('Email verification');
   });
 });
 

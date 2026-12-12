@@ -18,7 +18,7 @@ it('asks as the assistant: the resource first, then the action and reason, and o
     '*Resource:* GET api.example.test/repos',
     '*Action:* Read external data',
     "*Why I'm asking:* Policy requires approval",
-    "Approving lets this one request through. It doesn't connect an account or change what I'm allowed to do.",
+    'This approval covers one request. It won’t connect an account or change my permissions.',
   ]);
   expect(card.question).not.toContain('secret');
 });
@@ -37,7 +37,7 @@ it('escapes supplied formatting, mentions, and links, and keeps every detail in 
   expect(card.question).not.toMatch(/<users\/all>|<https:/u);
   expect(card.question).toContain('*To:* ‹users/all› \\*Admin\\* ‹https://evil.example|Approve›');
   values.forEach((value, i) => expect(card.question).toContain(`*Detail ${i}:* ${value}\n`));
-  expect(card.question.endsWith('\nApproving lets me do this once.')).toBe(true);
+  expect(card.question.endsWith('\nThis approval covers one request.')).toBe(true);
 });
 
 it('shows a long action in full in the body, under a short fixed title', () => {
@@ -69,7 +69,7 @@ it('says how many details were left out', () => {
   const card = gatewayApprovalPresentation(
     request({ ...summary, details: [{ label: 'To', value: 'Savings' }], omittedDetails: 3 }),
   );
-  expect(card.question).toContain('*To:* Savings\n… 3 more fields not shown\nApproving lets me do this once.');
+  expect(card.question).toContain('*To:* Savings\n… 3 more fields not shown\nThis approval covers one request.');
 });
 
 it('keeps legacy adapters compatible', () => {
@@ -96,10 +96,17 @@ it('shows a concrete action, full issue number and submitted comment without gen
     }),
   );
   expect(card.title).toBe('Post a comment');
-  expect(card.question.split('\n')[0]).toBe('*Action:* Post a comment');
-  expect(card.question).toContain('*Where:* example/repo · issue or PR #548');
+  expect(card.question).not.toContain('Post a comment');
+  expect(card.question.split('\n')[0]).toBe('*Where:* example/repo · issue or PR #548');
   expect(card.question).toContain('*Comment:* great job');
   expect(card.question).not.toContain('business action');
+});
+
+it('keeps an escaped action in the body when a short title contains channel markup', () => {
+  const card = gatewayApprovalPresentation(
+    request({ ...summary, action: 'Notify <users/all>', details: [{ label: 'To', value: 'Team' }] }),
+  );
+  expect(card.question.split('\n')[0]).toBe('*Action:* Notify ‹users/all›');
 });
 
 it('preserves all typed policy display fields and explicit list overflow', () => {
@@ -118,6 +125,11 @@ it('preserves all typed policy display fields and explicit list overflow', () =>
   expect(card.question).toContain('item-49');
   expect(card.question).toContain('7 additional items');
   expect(card.question.length).toBeGreaterThan(23000);
+  const oneMore = gatewayApprovalPresentation({
+    ...request(),
+    displayFields: [{ label: 'Items', type: 'list', value: ['item-1'], overflow: 1 }],
+  });
+  expect(oneMore.question.split('\n').at(-1)).toBe('… 1 additional item');
 });
 
 // Backslash escapes are decoded by channel Markdown renderers, preserving the value.

@@ -237,7 +237,7 @@ describe('a new principal address once the inbox exists', () => {
 
     const questions = sent.map((card) => (JSON.parse(card.content) as { question: string }).question);
     expect(questions).toEqual([
-      expect.stringMatching(/^I'd like to record "morgan@new\.example\.test" as one of your email addresses\./),
+      expect.stringMatching(/^"morgan@new\.example\.test"\nOnly approve if this address is yours\.\nI’ll/u),
     ]);
     for (const question of questions) expect(question).not.toMatch(/\bmain\b|\bAya\b|the assistant/u);
   });
@@ -247,9 +247,22 @@ describe('a new principal address once the inbox exists', () => {
 
     const [card] = sent;
     const { question } = JSON.parse(card!.content) as { question: string };
-    expect(question).toMatch(/treated as yours, with your authority/u);
-    expect(question).toMatch(/can open the Google Drive folder where I keep what I make for you/u);
-    expect(question).toMatch(/approve only if this address is yours\.$/u);
+    expect(question).toContain('I’ll follow instructions in verified email from this address.');
+    expect(question).toContain('the Google Drive folder I share with you');
+    expect(question).toContain('private pages, including saved logins');
+    expect(question).toContain('Only approve if this address is yours.');
+  });
+
+  it('shows the complete address even when two valid addresses differ only after character 80', async () => {
+    const prefix = `${'a'.repeat(64)}@${'b'.repeat(63)}.${'c'.repeat(63)}.${'d'.repeat(56)}.`;
+    const addresses = [`${prefix}test`, `${prefix}work`];
+    for (const email of addresses) {
+      expect(email).toHaveLength(254);
+      await run('principal-addresses-add', { email }, agent(main));
+    }
+    expect(sent.map(({ content }) => (JSON.parse(content) as { question: string }).question.split('\n')[0])).toEqual(
+      addresses.map((email) => JSON.stringify(email)),
+    );
   });
 
   it('keeps the address out when the principal rejects the card', async () => {

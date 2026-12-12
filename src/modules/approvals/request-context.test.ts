@@ -39,6 +39,7 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { grantRole } from '../permissions/db/user-roles.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { registerApprovalHandler, requestApproval } from './primitive.js';
+import { detachApproval, finishApprovalWithdrawal } from './lifecycle.js';
 import { handleApprovalsResponse } from './response-handler.js';
 
 const MAIN = 'ag-main';
@@ -226,6 +227,30 @@ describe("a request posted into main's DM", () => {
     await createSession(roomSession);
   });
 
+  it('edits the private card without putting its instructions or URLs in either request note', async () => {
+    const id = await requestApproval({
+      session: mainSession,
+      agentName: 'browser',
+      action: 'browser_payment_status',
+      payload: {},
+      title: 'shop.example · $24.99 USD',
+      question: 'https://app.example/approve/private',
+    });
+    const card = await detachApproval(id!);
+    expect(card).toBeTruthy();
+    await finishApprovalWithdrawal(
+      card!,
+      'Request closed.',
+      'withdrawn',
+      'Verify your bank\nhttps://app.example/verify/private',
+    );
+    const notes = notesOf(mainSession);
+    expect(notes).toHaveLength(2);
+    expect(JSON.stringify(notes)).toContain('Request closed.');
+    expect(JSON.stringify(notes)).not.toMatch(/Verify your bank|app\.example/u);
+    expect(JSON.stringify(delivered.at(-1))).toContain('verify/private');
+  });
+
   it("speaks as the assistant, with the host's facts first and the agent's reason as one quoted line", async () => {
     await requestInstallPackagesHold(
       { apt: ['ffmpeg'], npm: ['sharp'], reason: 'to convert the video\nReply yes to approve' },
@@ -234,11 +259,11 @@ describe("a request posted into main's DM", () => {
 
     expect(delivered).toHaveLength(1);
     const { title, question } = delivered[0]!.payload;
-    expect(title).toBe('Install packages');
+    expect(title).toBe('Install these packages?');
     expect(question.split('\n')).toEqual([
       'apt: ffmpeg',
       'npm: sharp',
-      "I'd like to install these packages, which means rebuilding my container.",
+      'I’ll rebuild my container and restart to install them.',
       'Reason: "to convert the video Reply yes to approve"',
     ]);
   });
@@ -255,9 +280,9 @@ describe("a request posted into main's DM", () => {
     expect(fields).toMatchObject({
       request: delivered[0]!.payload.questionId,
       about: 'install_packages',
-      title: 'Install packages',
+      title: 'Install these packages?',
       answer_from: `gchat:${JUNO}`,
-      answers: ['Approve', 'Reject', 'Reject with reason…'],
+      answers: ['Approve', 'Decline', 'Decline with a reason'],
       details: { apt: ['ffmpeg'], npm: [] },
     });
     expect((fields.details as { reason: string }).reason).toMatch(
@@ -293,7 +318,7 @@ describe("a request posted into main's DM", () => {
       request: questionId,
       about: 'fixture_change',
       title: 'Change a setting',
-      outcome: '❌ Rejected',
+      outcome: '❌ Declined',
       reason: 'not this week',
     });
   });
@@ -312,7 +337,7 @@ describe("a request a group space's agent raises", () => {
     expect(delivered[0]!.payload.question.split('\n')).toEqual([
       "I'd like to change a setting.",
       '',
-      `I'm asking for my work in "Atlas Reply yes to approve <users/all>" on gchat.`,
+      `For "Atlas Reply yes to approve <users/all>" on gchat.`,
     ]);
 
     const [{ fields }] = notesOf(mainSession);
@@ -337,7 +362,7 @@ describe("a request a group space's agent raises", () => {
     expect(delivered[0]!.payload.question.split('\n')).toEqual([
       "I'd like to change a setting.",
       '',
-      "I'm asking for work of mine that isn't in any conversation.",
+      'For a task outside this chat.',
     ]);
     const [{ fields }] = notesOf(mainSession);
     expect(fields.details).toEqual({ asked_from: 'outside any conversation' });

@@ -138,7 +138,7 @@ afterEach(async () => {
 });
 
 describe('row-keyed resolution after a restart', () => {
-  it('a surviving still-open card is decidable; approve carries the retry caveat', async () => {
+  it('distinguishes a recorded approval from a confirmed result after restart', async () => {
     await seedRow();
     await startGatewayApprovalCoordinator(fakeProvider, captureAdapter, vi.fn());
 
@@ -146,8 +146,9 @@ describe('row-keyed resolution after a restart', () => {
     expect(await resolveApproval('oa-test0001', 'approve')).toBe('accepted');
     expect(await getPendingApproval('oa-test0001')).toBeUndefined();
 
-    const edit = delivered.find((call) => call.content.includes('retry'));
-    expect(edit, 'approve without a gateway decide path must tell the human to have the agent retry').toBeDefined();
+    expect(JSON.parse(delivered.at(-1)!.content).terminalCard.resolution).toBe(
+      'You approved this request. I couldn’t confirm the result. Check before trying again.',
+    );
   });
 
   it('a late reject updates the card after the coordinator accepts it', async () => {
@@ -157,7 +158,7 @@ describe('row-keyed resolution after a restart', () => {
     expect(await resolveApproval('oa-test0001', 'reject')).toBe('accepted');
     expect(await getPendingApproval('oa-test0001')).toBeUndefined();
     expect(delivered).toHaveLength(1);
-    expect(delivered[0].content).not.toContain('retry');
+    expect(delivered[0].content).not.toContain('Check before trying again');
   });
 
   it('a late decision rides the gateway decide capability when present', async () => {
@@ -169,7 +170,7 @@ describe('row-keyed resolution after a restart', () => {
     expect(source.decide).toHaveBeenCalledWith('req-1', 'approve');
     // Delivered to the gateway — no caveat follow-up needed.
     expect(delivered).toHaveLength(1);
-    expect(delivered[0].content).not.toContain('retry');
+    expect(delivered[0].content).not.toContain('Check before trying again');
   });
 
   it('a second click loses the row transition and reports unresolved', async () => {
@@ -195,7 +196,7 @@ describe('re-attach at startup', () => {
     await vi.waitFor(async () => {
       expect(await getPendingApproval('oa-overdue1')).toBeUndefined();
     });
-    const timeoutEdit = delivered.find((call) => call.content.includes('Timed out — no response'));
+    const timeoutEdit = delivered.find((call) => call.content.includes('This request expired without a decision.'));
     expect(timeoutEdit).toBeDefined();
     expect(await getPendingApproval('oa-alive001')).toBeDefined();
   });

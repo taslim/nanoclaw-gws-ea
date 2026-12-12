@@ -308,7 +308,11 @@ describe('pure watch bounds, validation, and card wording', () => {
       'UTC',
       () => 'America/Los_Angeles',
     );
-    expect(trialCard).toContain('converts Nov 15, 2026, 12:00 AM Los Angeles time');
+    expect(trialCard).toContain('Trial ends: Nov 15, 2026, 12:00 AM Los Angeles time');
+    expect(trialCard).toContain('Maximum due now: $0.00');
+    expect(trialCard).toContain('Cancellation deadline: at arrival');
+    expect(trialCard).toContain('Repeats: "monthly"');
+    expect(trialCard).toContain('Cancellation terms: "Cancel before the trial ends"');
     expect(trialCard).not.toContain('2026-11-15T08:00:00');
 
     const regionCard = renderWatchCard(
@@ -317,9 +321,10 @@ describe('pure watch bounds, validation, and card wording', () => {
       () => 'America/Los_Angeles',
     );
     expect(regionCard).toContain('Venue: "The Larder"');
-    expect(regionCard).toContain('Maximum total exposure, all guests and fees: $50.00 (USD)');
+    expect(regionCard).toContain('Up to $50.00 (USD) for the whole group, including fees.');
     expect(regionCard).toContain('Arrival window: Oct 16, 2026, 7:00 PM through 9:00 PM Los Angeles time');
-    expect(regionCard).toContain('Any other booking, a recurring charge included, comes to you on its own card.');
+    expect(regionCard).toContain('I’ll ask first about changes, extras, trials, or subscriptions.');
+    expect(regionCard).toContain('I’ll make at most one reservation across all the places I’m watching for this task.');
     expect(regionCard).not.toContain('merchant identity');
   });
 });
@@ -1065,6 +1070,9 @@ describe('watch persistence, claims, and approval flows', () => {
       expect(armed).toMatchObject({ status: 'awaiting_principal' });
       expect(cards).toHaveLength(1);
       expect(cards[0]).toContain(NO_SHOW);
+      expect(cards[0]).toContain('Amount: $25.00 per person × 4');
+      expect(cards[0]).toContain('Cancellation deadline: 24 hours before arrival');
+      expect(cards[0]).not.toContain('conditional_fee');
       expect(cards[0]).not.toContain('about $25 a head');
     });
   });
@@ -1143,7 +1151,7 @@ describe('watch persistence, claims, and approval flows', () => {
       expect(cards[0]).toContain(
         'Arrival window: Nov 24, 2026, 7:00 PM through 9:00 PM Tokyo time (Nov 24, 2026, 2:00 AM through 4:00 AM Los Angeles time)',
       );
-      expect(cards[0]).toContain('Watch deadline: Nov 23, 2026, 4:00 PM Los Angeles time');
+      expect(cards[0]).toContain('I’ll check until Nov 23, 2026, 4:00 PM Los Angeles time');
       // A repeat of the request cannot change the rule, nor can the principal's approval.
       await createBrowserWatch(context, {
         ...request,
@@ -1399,7 +1407,7 @@ describe('watch persistence, claims, and approval flows', () => {
       expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id = ?', 'declined')).toEqual({
         status: 'cancelled',
       });
-      expect(cards.some((card) => card.includes('Withdrawn'))).toBe(false);
+      expect(cards.some((card) => card.includes('Reservation watch cancelled.'))).toBe(false);
     });
 
     it('sends a non-main errand back to its actual delegator when its watch is declined', async () => {

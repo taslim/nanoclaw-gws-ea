@@ -293,8 +293,7 @@ describe.skipIf(!chromePath)('purchases on unreviewed sites in native Chrome', {
       "Contact email: your assistant's email",
       'Item: "Celadon mug × 2"',
       'Item: "Ash glaze bowl × 1"',
-      'Total: $42.00 (USD)',
-      'Due now: $42.00',
+      'Total due now: $42.00 (USD)',
       'Payment: "Visa ending in 4242"',
       'Note: "Leave it with the porter"',
     ])
@@ -610,8 +609,8 @@ document.getElementById('updated').addEventListener('click', () => location.assi
       });
     expect(await purchase('Subscribe')).toMatchObject({ status: 'awaiting_principal' });
     const [reviewCard] = await approvals();
-    expect(reviewCard.question).toContain("couldn't read every detail automatically");
-    expect(reviewCard.question).toContain('Could not verify automatically: the recurring frequency.');
+    expect(reviewCard.question).toContain('Check the screenshot before approving.');
+    expect(reviewCard.question).toContain('I couldn’t verify the recurring frequency.');
     expect(cards().at(-1)).toMatchObject({ pictures: 1, files: [{ filename: 'checkout.png', mimeType: 'image/png' }] });
 
     // Restore readable terms in place: they reach the principal's card directly without a review warning.
@@ -625,11 +624,11 @@ document.getElementById('updated').addEventListener('click', () => location.assi
     expect(await purchase('Subscribe')).toMatchObject({ status: 'awaiting_principal' });
     const [approval] = await approvals();
     for (const line of [
-      'Financial commitment: subscription; "Membership: $12.00/month, renews automatically until you cancel."',
-      'Recurring frequency: "monthly"',
+      'Subscription: "Membership: $12.00/month, renews automatically until you cancel."',
+      'Repeats: "monthly"',
     ])
       expect(approval.question).toContain(line);
-    expect(approval.question).not.toContain('Could not verify automatically:');
+    expect(approval.question).not.toContain('I couldn’t verify');
   });
 
   it('presses Continue then Place order under one card, as one attempt', async () => {

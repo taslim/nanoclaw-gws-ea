@@ -1,3 +1,4 @@
+import { approvalHistory } from '../channels/ask-question.js';
 import type { PendingApproval, PendingQuestion, Session } from '../types.js';
 import { getDb, hasTable } from './connection.js';
 
@@ -323,7 +324,7 @@ export async function transitionPendingApprovalStatus(
 
 /**
  * Park an approval in the "rejected, awaiting reason" hold: the admin clicked
- * "Reject with reason…" and we're waiting for their one-line reply. `expiresAt`
+ * "Decline with a reason" and we're waiting for their one-line reply. `expiresAt`
  * is the deadline after which the host sweep finalizes a plain reject (so a
  * ghosted hold never strands the requesting agent). Reuses the otherwise-unused
  * `expires_at` column on module-initiated rows.
@@ -389,19 +390,19 @@ export async function getAskQuestionRender(id: string): Promise<
     title: string;
     question: string;
     options_json: string;
+    payload: string;
     action: string;
     status: PendingApproval['status'];
     expires_at: string | null;
     platform_id: string | null;
   }>(
-    'SELECT title, question, options_json, action, status, expires_at, platform_id FROM pending_approvals WHERE approval_id = ?',
+    'SELECT title, question, options_json, payload, action, status, expires_at, platform_id FROM pending_approvals WHERE approval_id = ?',
     id,
   );
   if (a?.title)
     return {
-      title: a.title,
+      ...approvalHistory(a),
       kind: 'approval',
-      question: a.question,
       options: JSON.parse(a.options_json),
       ...(a.action === 'gateway_request' ? { deferResolution: true } : {}),
       ...(a.status === 'pending' ? {} : { resolved: true }),

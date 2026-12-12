@@ -207,7 +207,7 @@ describe('unknown-sender decline_notify flow', () => {
     expect(dThread).toBeNull();
     expect(dKind).toBe('chat-sdk');
     const decline = JSON.parse(dContent as string);
-    expect(decline.text).toBe("I'm Alex's personal agent — I can't help you directly.");
+    expect(decline.text).toBe('I’m Alex’s personal assistant. I can only help people who have access.');
     expect(decline.options).toBeUndefined(); // plain text, no buttons
 
     // (b) One-line FYI to the owner's DM — informational, not a card.
@@ -218,7 +218,7 @@ describe('unknown-sender decline_notify flow', () => {
     const fyi = JSON.parse(fContent as string);
     expect(fyi.type).toBeUndefined(); // not ask_question
     expect(fyi.options).toBeUndefined();
-    expect(fyi.text).toContain('FYI');
+    expect(fyi.text).toContain('I didn’t act on their message.');
     expect(fyi.text).toContain('tg:stranger ("Stranger") messaged me');
     expect(fyi.text).toContain('ncl members add');
 
@@ -238,6 +238,17 @@ describe('unknown-sender decline_notify flow', () => {
     const channelRows = await getDb().get<{ c: number }>('SELECT COUNT(*) AS c FROM pending_channel_approvals');
     expect(channelRows).toBeDefined();
     expect(channelRows!.c).toBe(0);
+  });
+
+  it('reports the access decision without promising that the sender received a reply', async () => {
+    deliverMock.mockRejectedValueOnce(new Error('delivery failed'));
+    const { routeInbound } = await import('../../router.js');
+    await routeInbound(strangerDm('hello'));
+    await waitForDeliveries(2);
+    const notice = JSON.parse(deliverMock.mock.calls[1][4] as string);
+    expect(notice.text).toBe(
+      'tg:stranger ("Stranger") messaged me on telegram. I didn’t act on their message. To give them access, use `ncl members add`.',
+    );
   });
 
   it('dedupes: a second message within 24h sends no further decline or FYI', async () => {

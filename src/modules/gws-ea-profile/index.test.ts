@@ -999,7 +999,7 @@ describe("the principal's name and timezone", () => {
       data: { pronouns: 'he/him', changed: ['pronouns'] },
     });
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain('your pronouns are now he/him (they were not set)');
+    expect(sent[0]).toContain('Pronouns changed from not set to he/him.');
     expect((await getGwsEaProfile()).principal_pronouns).toBe('he/him');
 
     expect(
@@ -1016,7 +1016,7 @@ describe("the principal's name and timezone", () => {
       ok: true,
       data: { pronouns: null, changed: ['pronouns'] },
     });
-    expect(sent[1]).toContain('your pronouns are now not set (they were he/him)');
+    expect(sent[1]).toContain('Pronouns changed from he/him to not set.');
     expect((await getGwsEaProfile()).principal_pronouns).toBeNull();
   });
 
@@ -1055,8 +1055,9 @@ describe("the principal's name and timezone", () => {
     );
     expect(emailIdentity?.body).toContain('Your email signature:\n\nAya | EA to Juno Hale');
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain('first name is now Juno (it was Morgan)');
-    expect(sent[0]).toContain('last name is now Hale (it was Ellery)');
+    expect(sent[0]).toBe(
+      'I updated your profile.\nFirst name changed from Morgan to Juno.\nLast name changed from Ellery to Hale.\nIf you didn’t ask for this, tell me and I’ll change it back.',
+    );
     expect(await mainTimezone()).toBe('America/Los_Angeles');
   });
 
@@ -1086,8 +1087,8 @@ describe("the principal's name and timezone", () => {
     ).toMatchObject({ ok: true, data: { changed: ['first_name', 'last_name', 'timezone'] } });
     expect(sent).toHaveLength(1);
     for (const value of [
-      'first name is now Juno (it was Morgan)',
-      'last name is now Hale (it was Ellery)',
+      'First name changed from Morgan to Juno.',
+      'Last name changed from Ellery to Hale.',
       'America/Los_Angeles',
       'Africa/Lagos',
     ]) {
@@ -1125,8 +1126,8 @@ describe("the principal's name and timezone", () => {
       },
     });
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain('first name is now María (it was María del Carmen)');
-    expect(sent[0]).toContain('last name is now del Carmen Sol (it was Sol)');
+    expect(sent[0]).toContain('First name changed from María del Carmen to María.');
+    expect(sent[0]).toContain('Last name changed from Sol to del Carmen Sol.');
     expect(await getDb().get('SELECT principal_first_name, principal_last_name FROM gws_ea_profile')).toEqual({
       principal_first_name: 'María',
       principal_last_name: 'del Carmen Sol',
@@ -1142,7 +1143,7 @@ describe("the principal's name and timezone", () => {
       ok: true,
       data: { name: 'Noël', first_name: 'Noël', last_name: null, changed: ['last_name'] },
     });
-    expect(sent[1]).toContain('last name is now not set (it was Ellery)');
+    expect(sent[1]).toContain('Last name changed from Ellery to not set.');
     expect(
       await run('gws-ea-profile-reconcile', {
         ...published,

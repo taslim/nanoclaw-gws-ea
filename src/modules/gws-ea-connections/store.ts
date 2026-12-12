@@ -6,7 +6,7 @@ import type { SanitizedCommandOutcomeRunner } from '../../gws-ea/process.js';
 import { readInstanceMarkerFile } from '../../gws-ea/registry.js';
 import { instanceLayout } from '../../gws-ea/release-layout.js';
 import { GwsEaError } from '../../gws-ea/types.js';
-import { hasControlCharacters } from '../../gws-ea/validation.js';
+import { hasControlCharacters, isRecord } from '../../gws-ea/validation.js';
 import { withPrivateDatabase } from '../gws-ea-vault/file.js';
 import {
   SEALED_MIN_BYTES,
@@ -29,6 +29,11 @@ export type RelayInvocationMode = 'direct' | 'held';
 export type RelayInvocationState = 'active' | 'settled' | 'declined' | 'expired' | 'withdrawn';
 export type ToolSortStatus = 'pending' | 'completed' | 'failed' | 'timed_out';
 export type ConnectionsStoreAvailability = SealAvailability;
+
+/** Outside the session-id namespace. The original card is the stable key across restarts. */
+export function replacementInvocationId(approvalId: string): string {
+  return 'shop-review:' + approvalId;
+}
 
 export interface ToolSortRecord {
   readonly id: string;
@@ -129,6 +134,7 @@ export type ClaimDirectCallResult =
 
 export type ReserveHeldInvocationResult =
   | { readonly status: 'reserved' }
+  | { readonly status: 'replacement_closed'; readonly record: RelayCallRecord }
   | { readonly status: 'app_not_found' }
   | { readonly status: 'existing'; readonly invocation: RelayInvocationRecord }
   | { readonly status: 'conflict' };
@@ -2326,6 +2332,7 @@ export class ConnectionsStore {
   /** Atomically reserves an invocation for a held approval card, preventing duplicate cards or direct dispatch races. */
   async reserveHeldInvocation(input: {
     readonly invocationId: string;
+    readonly replacesApprovalId?: string;
     readonly appId: string;
     readonly grantGeneration: number;
     readonly toolName: string;
@@ -2354,6 +2361,25 @@ export class ConnectionsStore {
               return { status: 'reserved' };
             }
             return { status: 'existing', invocation: toRelayInvocation(existing) };
+          }
+          // A parallel recovery may have already recorded why it could not post this replacement.
+          // Check the parent inside the same write transaction as the child reservation.
+          if (input.replacesApprovalId) {
+            const parent = db
+              .prepare<[string], RelayCallRow>('SELECT * FROM relay_calls WHERE id = ?')
+              .get(input.replacesApprovalId);
+            if (
+              !parent ||
+              parent.app_id !== input.appId ||
+              parent.tool_name !== input.toolName ||
+              parent.args_hash !== input.argsHash ||
+              input.invocationId !== replacementInvocationId(input.replacesApprovalId)
+            )
+              return { status: 'conflict' };
+            const reason: unknown =
+              parent.outcome_json && parent.state === 'unsent' ? JSON.parse(parent.outcome_json) : undefined;
+            if (!isRecord(reason) || reason.reason !== 'shop_order_changed')
+              return { status: 'replacement_closed', record: toRelayCall(parent) };
           }
           const appExists = db.prepare<[string], { id: string }>('SELECT id FROM apps WHERE id = ?').get(input.appId);
           if (!appExists) return { status: 'app_not_found' };
@@ -2473,6 +2499,23 @@ export class ConnectionsStore {
         })
         .immediate(),
     );
+  }
+
+  /** A replacement that never reached the principal has no child record to follow on replay. */
+  async recordShopReviewFailure(
+    approvalId: string,
+    outcome: { reason: string; text: string },
+    at: string,
+  ): Promise<void> {
+    isoValid(at);
+    await this.use((db) => {
+      db.prepare(
+        `UPDATE relay_calls SET outcome_json = ?, updated_at = ?
+           WHERE id = ? AND state = 'unsent' AND tool_name = 'complete_checkout'
+             AND json_extract(outcome_json, '$.reason') = 'shop_order_changed'
+             AND NOT EXISTS (SELECT 1 FROM relay_invocations WHERE invocation_id = ?)`,
+      ).run(JSON.stringify(outcome), at, approvalId, replacementInvocationId(approvalId));
+    });
   }
 
   async recentCompletedResults(

@@ -1,4 +1,4 @@
-import { escapeInvisibles } from './card-text.js';
+import { escapeInvisibles, MAX_CARD_TITLE_CHARS } from './card-text.js';
 import type { GatewayApprovalRequest } from './gateway-providers/gateway-provider-registry.js';
 
 // Gateway values are Markdown text, not fenced JSON: keep ordinary whitespace
@@ -24,12 +24,7 @@ export function gatewayRequestResource(resource: string): string {
   return /^(?:[A-Z]+ |https?:)/.test(resource) ? (resource.split(/[?#]/, 1)[0] ?? resource) : resource;
 }
 
-/**
- * A rough cap, counted after escaping: channels cap or clip titles (the
- * tightest at 60), some after expanding emoji names. A longer title or action
- * goes in full into the body under a fixed title.
- */
-export const MAX_CARD_TITLE_CHARS = 60;
+export { MAX_CARD_TITLE_CHARS } from './card-text.js';
 
 /**
  * One renderer for every gateway; no inference of business intent from HTTP
@@ -54,7 +49,7 @@ export function gatewayApprovalPresentation(request: GatewayApprovalRequest): { 
         if (field.overflow !== undefined && (!Number.isSafeInteger(field.overflow) || field.overflow < 0))
           throw new Error('Invalid gateway display overflow');
         lines.push(`*${safe(field.label)}:*`, ...field.value.map((value) => `• ${safe(value)}`));
-        if (field.overflow) lines.push(`… ${field.overflow} additional items`);
+        if (field.overflow) lines.push(`… ${field.overflow} additional item${field.overflow === 1 ? '' : 's'}`);
       } else {
         if (
           !['text', 'long_text'].includes(field.type) ||
@@ -98,8 +93,12 @@ export function gatewayApprovalPresentation(request: GatewayApprovalRequest): { 
   const detailed = Boolean(summary.details?.length);
   const action = safe(summary.action);
   const resource = gatewayRequestResource(summary.resource);
+  const actionFits = action.length <= MAX_CARD_TITLE_CHARS;
+  // A short, plain action is already the title. Keep the escaped body copy when
+  // markup or hidden characters could change how a channel displays that title.
+  const titleSuffices = actionFits && action === summary.action;
   const lines = detailed
-    ? [`*Action:* ${action}`, `*Where:* ${safe(resource)}`]
+    ? [...(titleSuffices ? [] : [`*Action:* ${action}`]), `*Where:* ${safe(resource)}`]
     : [`*Resource:* ${safe(resource)}`, `*Action:* ${action}`, `*Why I'm asking:* ${safe(summary.reason)}`];
   for (const detail of summary.details ?? []) {
     if (
@@ -115,10 +114,10 @@ export function gatewayApprovalPresentation(request: GatewayApprovalRequest): { 
   }
   if (omitted) lines.push(`… ${omitted} more field${omitted === 1 ? '' : 's'} not shown`);
   const scope = detailed
-    ? 'Approving lets me do this once.'
-    : "Approving lets this one request through. It doesn't connect an account or change what I'm allowed to do.";
+    ? 'This approval covers one request.'
+    : 'This approval covers one request. It won’t connect an account or change my permissions.';
   let title = 'May I make this request?';
-  if (detailed) title = action.length <= MAX_CARD_TITLE_CHARS ? plainTitle(summary.action) : 'May I do this?';
+  if (detailed) title = actionFits ? plainTitle(summary.action) : 'May I do this?';
   // Never cut: the bridge posts long text in several blocks, and a channel
   // that caps a whole card refuses one too long, so the approval fails closed.
   return { title, question: [...lines, scope].join('\n') };

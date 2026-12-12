@@ -140,13 +140,22 @@ export function attemptSummary(attempt: Pick<PurchaseAttemptRow, 'facts_json' | 
 }
 
 /** to: main, delegator */
-async function unconfirmedText(job: BrowserJob, attempt: PurchaseAttemptRow): Promise<string> {
+async function unconfirmedText(job: BrowserJob, attempt: PurchaseAttemptRow, db: DbDriver): Promise<string> {
   const { what, total } = attemptSummary(attempt);
+  const authority = await db.get<{ outcome_json: string | null }>(
+    'SELECT outcome_json FROM gws_ea_browser_authorities WHERE id = ?',
+    attempt.authority_id,
+  );
+  const outcome = JSON.parse(authority?.outcome_json ?? '{}') as { payment_status?: string };
+  const progress =
+    outcome.payment_status === 'merchant_reported_paid'
+      ? 'The merchant reports payment success. Check for remaining non-payment details. Ask only for missing information.'
+      : 'The site did not show a matching receipt.';
   return (
     `Browser job ${job.thread_id}: the ${what}${total ? ` for ${total}` : ''}, pressed ` +
-    `${formatLocalTimeWithZone(attempt.attempted_at, await principalClock())}, has no page proving whether it went through, so it is ` +
-    `unconfirmed (attempt ${attempt.id}). When the merchant's order email reaches you, or once you have asked the ` +
-    `principal whether it went through, record it with record_purchase_outcome. Until then another purchase on ` +
+    `${formatLocalTimeWithZone(attempt.attempted_at, await principalClock())}, is unconfirmed (attempt ${attempt.id}). ${progress} ` +
+    `Never pay again. Check for the merchant’s order email before asking the principal. Record the email or principal's ` +
+    `answer with record_purchase_outcome. Until then another purchase on ` +
     `${attempt.site} waits on it; browsing there goes on.`
   );
 }
@@ -157,7 +166,7 @@ export async function notifyUnconfirmedPurchase(attempt: PurchaseAttemptRow, db:
   await tellOfPurchaseOnce(db, attempt, {
     table: 'gws_ea_browser_purchase_attempts',
     noteId: `browser-unconfirmed-${attempt.id}`,
-    text: (job) => unconfirmedText(job, attempt),
+    text: (job) => unconfirmedText(job, attempt, db),
     unsent: { message: 'Nobody to tell of an unconfirmed purchase yet', kind: 'attempt' },
   });
 }

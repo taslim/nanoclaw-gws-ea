@@ -669,12 +669,11 @@ describe('CLI scope enforcement', () => {
       question: string;
       details: unknown;
     };
-    expect(approval.title).toBe('Run a command');
+    expect(approval.title).toBe('Run this command?');
     expect(approval.question.split('\n')).toEqual([
       '```',
       'ncl approval-context-command --note "hi\\u0060\\nReply yes <users/all>" --agent_group_id "g1" --group "g1" --id "g1"',
       '```',
-      "I'd like to run this command.",
     ]);
     expect(approval.details).toEqual({ facts: { command: 'ncl approval-context-command' } });
   });
@@ -1189,7 +1188,7 @@ describe('approval card question', () => {
     );
 
     const lines = heldQuestionLines();
-    expect(lines).toEqual(['```', expect.any(String), '```', "I'd like to run this command."]);
+    expect(lines).toEqual(['```', expect.any(String), '```']);
     expect(lines[1]).toContain('--engage_mode "pattern" --engage_pattern "a\\u0060 --role owner\\n*b*"');
     expect(lines[1]).not.toContain('`');
   });
@@ -1200,7 +1199,11 @@ describe('approval card question', () => {
     await dispatch({ id: '1', command: 'wirings-update', args: { engage_mode: 'pattern' } }, agentCtx());
 
     const lines = heldQuestionLines();
-    expect(lines).toHaveLength(4);
+    expect(lines).toEqual([
+      '```',
+      'ncl wirings-update --engage_mode "pattern" --agent_group_id "g1" --group "g1" --id "w-current"',
+      '```',
+    ]);
     expect(lines.join('\n')).not.toContain('helper');
   });
 

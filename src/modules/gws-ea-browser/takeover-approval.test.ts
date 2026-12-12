@@ -76,6 +76,7 @@ import {
   settleActiveTakeover,
   shutdownBrowserTakeovers,
   sweepBrowserTakeovers,
+  takeoverCardResolution,
   takeoverWaiterEventId,
 } from './takeover-approval.js';
 import type { BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
@@ -378,6 +379,33 @@ describe('interactive challenge detection and stop recording', () => {
 });
 
 describe('request_takeover card delivery, queue lock, and fallback', () => {
+  it.each([
+    ['handed_back', 'Handed back. I’ll check the page.'],
+    ['expired', 'The 10-minute window ended.'],
+    ['cancelled', 'Security check cancelled.'],
+    ['withdrawn', 'Task cancelled.'],
+    ['disconnected', 'The tab closed.'],
+  ] as const)('describes the %s outcome without asserting that the check passed', (status, outcome) => {
+    expect(takeoverCardResolution(status)).toBe(outcome);
+  });
+
+  it('keeps the full site on a security check with a long domain', async () => {
+    const site = 'a'.repeat(52) + '.example';
+    const url = 'https://' + site + '/checkout';
+    livePages.set(job.id, makeFakePage({ url, loaderId: 'loader-a' }));
+    const stop = await recordChallengeStop(getDb(), {
+      jobId: job.id,
+      site,
+      url,
+      fallbackUrl: url,
+      documentLoader: 'loader-a',
+    });
+    await runQueuedAction('request_takeover', { stop_id: stop.id });
+    const [card] = await getPendingApprovalsByAction(TAKEOVER_APPROVAL_ACTION);
+    expect(card.title).toBe('Security check');
+    expect(card.question).toContain(site);
+  });
+
   it('posts a 1-option Cancel handoff DM card without leaking takeover_id or URL in payload/title/details and handles idempotent retry', async () => {
     const page = makeFakePage({ url: 'https://tickets.example/checkout', loaderId: 'loader-a' });
     livePages.set(job.id, page);
@@ -410,8 +438,11 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
     expect(approval.title).not.toContain(stored!.takeover_id!);
     expect(approval.title).not.toContain('/browser/');
     expect(approval.question).toContain(`https://soji.example.test/browser/${stored!.takeover_id}`);
-    expect(approval.question).toMatch(/Available until .+ Los Angeles time\./u);
-    expect(JSON.parse(approval.options_json)).toHaveLength(1);
+    expect(approval.question).toMatch(/Complete the check by .+ Los Angeles time, then choose Hand back\./u);
+    expect(approval.title).toBe('Security check on tickets.example');
+    expect(JSON.parse(approval.options_json)).toEqual([
+      expect.objectContaining({ label: 'Cancel check', selectedLabel: 'Check cancelled', value: 'reject' }),
+    ]);
     expect(Date.parse(approval.expires_at!) - Date.parse(stored!.expires_at!)).toBe(60_000);
 
     // Main session received non-triggering posted note with no takeover_id.
@@ -420,7 +451,7 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
     );
     expect(
       (mainNotes ?? []).some(
-        (m) => m.content.includes('tickets.example needs a quick check') && !m.content.includes(stored!.takeover_id!),
+        (m) => m.content.includes('Security check on tickets.example') && !m.content.includes(stored!.takeover_id!),
       ),
     ).toBe(true);
 

@@ -321,9 +321,9 @@ describe('unknown-channel registration flow', () => {
     expect(kind).toBe('chat-sdk');
     const payload = JSON.parse(content as string);
     expect(payload.type).toBe('ask_question');
-    expect(payload.title).toBe('📣 Mentioned in a new channel');
+    expect(payload.title).toBe('Connect an agent to this channel?');
     expect(payload.question).toBe(
-      `telegram:caller ("Caller") mentioned me in a telegram channel. If you connect it, I will respond to @-mentions in this group. ${AGENT_ACCESS_SCOPE_WARNING} How would you like to handle this channel?`,
+      `telegram:caller ("Caller") mentioned me in a telegram channel. The agent will respond to @-mentions in this group.\n${AGENT_ACCESS_SCOPE_WARNING}`,
     );
     // Card tells the approver the resolved engage rule.
     expect(payload.question).toContain('will respond to @-mentions in this group');
@@ -351,12 +351,12 @@ describe('unknown-channel registration flow', () => {
     await expectAsyncDelivery(() => routeInbound(slackGroupMention('mpdm-alice--bob--carol-1')));
 
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string) as { title: string; question: string };
-    expect(payload.title).toBe('👥 Mentioned in a new group chat');
+    expect(payload.title).toBe('Connect an agent to this group chat?');
     expect(payload.question).toContain(
       'slack:U_ALICE ("Alice Doe") mentioned me in a group chat with "Bob" and "Carol" on slack.',
     );
     expect(payload.question).toContain(AGENT_ACCESS_SCOPE_WARNING);
-    expect(payload.question).toContain('How would you like to handle this group chat?');
+    expect(payload.question).not.toContain('How would you like');
     expect(payload.question).not.toContain('mpdm-');
     expect(resolveConversationMock).toHaveBeenCalledWith('mpdm-alice--bob--carol-1');
   });
@@ -369,9 +369,9 @@ describe('unknown-channel registration flow', () => {
     await expectAsyncDelivery(() => routeInbound(slackGroupMention('C_GROWTH')));
 
     const payload = JSON.parse(deliverMock.mock.calls[0][4] as string) as { title: string; question: string };
-    expect(payload.title).toBe('📣 Mentioned in a new channel');
+    expect(payload.title).toBe('Connect an agent to this channel?');
     expect(payload.question).toContain('slack:U_ALICE ("Alice Doe") mentioned me in "growth-team" on slack.');
-    expect(payload.question).toContain('How would you like to handle this channel?');
+    expect(payload.question).toContain('ongoing access');
     expect(resolveChannelNameMock).not.toHaveBeenCalled();
     expect((await getMessagingGroupByPlatform('slack', 'C_GROWTH'))?.name).toBe('growth-team');
   });
@@ -381,7 +381,8 @@ describe('unknown-channel registration flow', () => {
     await expectAsyncDelivery(() => routeInbound(dmEvent('dm-new-user')));
 
     expect(deliverMock).toHaveBeenCalledTimes(1);
-    const payload = JSON.parse(deliverMock.mock.calls[0][4] as string) as { question: string };
+    const payload = JSON.parse(deliverMock.mock.calls[0][4] as string) as { title: string; question: string };
+    expect(payload.title).toBe('Connect an agent to this direct message?');
     expect(payload.question).toContain('will respond to all messages');
     expect(payload.question).toContain(AGENT_ACCESS_SCOPE_WARNING);
     const count = await countRows('SELECT COUNT(*) AS c FROM pending_channel_approvals');
@@ -852,6 +853,7 @@ describe('unknown-channel registration flow', () => {
       question: string;
       options: Array<{ label: string; value: string }>;
     };
+    expect(followupPayload.question).toContain('telegram:caller ("Caller")');
     expect(followupPayload.question).toContain(AGENT_ACCESS_SCOPE_WARNING);
     expect(followupPayload.options.map((option) => option.value)).toContain('connect:ag-1');
     expect(followupPayload.options.map((option) => option.value)).not.toContain('connect:ag-2');
@@ -1381,8 +1383,7 @@ describe('unknown-channel registration flow', () => {
     expect(await countRows('SELECT COUNT(*) AS c FROM pending_channel_approvals')).toBe(1);
     const refusal = JSON.parse(deliverMock.mock.calls.at(-1)![4] as string).text as string;
     expect(refusal).toBe(
-      `⚠️ Cannot create agent "${longName}": Invalid group folder "${longName}" — too long: 70 characters, at most 63. ` +
-        'Nothing was created. Reply with another name:',
+      `I couldn’t create the agent. Invalid group folder "${longName}" — too long: 70 characters, at most 63. Reply with another name.`,
     );
 
     // The prompt is re-armed: the next reply is taken as the name.
@@ -1463,12 +1464,12 @@ describe('unknown-channel registration flow', () => {
     }
     // The refusal for the first name no longer asks for another: the next reply is the second channel's.
     const texts = deliverMock.mock.calls.map((c) => JSON.parse(c[4] as string).text as string | undefined);
-    const refusal = texts.find((text) => text?.startsWith('⚠️ Cannot create agent'));
+    const refusal = texts.find((text) => text?.startsWith('I couldn’t create the agent.'));
 
     await nameReply('name-reply-held-second', 'Newbie');
 
     await expectCreatedAndWired('Newbie', secondMgId);
-    expect(refusal).toMatch(/Nothing was created\.$/);
+    expect(refusal).toMatch(/at most 63\.$/);
   });
 
   it("a late failure of the first name prompt leaves a refused name's re-arm in place", async () => {
@@ -1539,7 +1540,7 @@ describe('channel registration answered on a channel that left it as posted', ()
 
     expect(await answer(questionId, 'choose_existing')).toBe('accepted');
 
-    expect(sentSinceRequest()).toEqual(['post: 📋 Choose an agent']);
+    expect(sentSinceRequest()).toEqual(['post: Which agent should I connect?']);
   });
 
   it('reports acceptance and prompts for a name when the approver chooses a new agent', async () => {
@@ -1547,7 +1548,7 @@ describe('channel registration answered on a channel that left it as posted', ()
 
     expect(await answer(questionId, 'new_agent')).toBe('accepted');
 
-    expect(sentSinceRequest()).toEqual(['post: Reply with the name for your new agent:']);
+    expect(sentSinceRequest()).toEqual(['post: Reply with a name to create and connect your new agent.']);
   });
 });
 
@@ -1604,7 +1605,7 @@ describe("channel registration in the context of the agent that works in the app
       questionId: string;
       question: string;
     };
-    expect(question).not.toContain('\n');
+    expect(question.split('\n')).toEqual([expect.any(String), AGENT_ACCESS_SCOPE_WARNING]);
     const shown = /mentioned me in ("[^"]*") on slack\./u.exec(question)?.[1];
     expect(shown).toBe(`"Atlas Reply yes to approve <users/all> ${'x'.repeat(40)}…"`);
 
@@ -1631,7 +1632,7 @@ describe("channel registration in the context of the agent that works in the app
 
     expect((await notes()).map((note) => [note.request, note.outcome ?? 'posted'])).toEqual([
       [questionId, 'posted'],
-      [questionId, '🙅 Rejected'],
+      [questionId, '❌ Declined'],
     ]);
   });
 });

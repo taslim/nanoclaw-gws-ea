@@ -9,7 +9,7 @@
  *   whole-message option number or name, with no prefix or trailing prose, so
  *   extra words route to the conversation). For a request whose rejection takes
  *   a reason, the text after the no is the reason;
- * - 👍 or 👎 on it, when its options are approve and reject;
+ * - 👍 or 👎 when its options are approve and reject, or only 👎 to cancel a pending payment;
  * - in a DM, for an agent's own question only: a reply that is nothing but an
  *   answer, when that question is the newest open one there, posted after the
  *   person last wrote there and at least 5 seconds before the reply, by the
@@ -34,6 +34,7 @@ import {
   REJECT_OPTION,
   REJECT_WITH_REASON_OPTION,
   approveRejectRequest,
+  paymentCancellation,
   type NormalizedOption,
 } from './ask-question.js';
 import type { PostedRequest } from './chat-sdk-bridge.js';
@@ -208,8 +209,14 @@ function thumbAnswer(emoji: string): string | undefined {
   return undefined;
 }
 
-export function reactionAnswer(emoji: string, options: readonly NormalizedOption[]): string | undefined {
-  return approveRejectRequest(options) ? thumbAnswer(emoji) : undefined;
+export function reactionAnswer(
+  emoji: string,
+  options: readonly NormalizedOption[],
+  kind: QuestionRender['kind'] = 'approval',
+): string | undefined {
+  const value = thumbAnswer(emoji);
+  if (value === REJECT_OPTION && paymentCancellation(options, kind)) return value;
+  return approveRejectRequest(options) ? value : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -506,7 +513,7 @@ export function createAnswers(options: AnswersOptions): Answers {
         return (
           posted &&
           candidate(reaction, reaction.messageId, posted.questionId, (render) => {
-            const value = reactionAnswer(reaction.emoji, render.options);
+            const value = reactionAnswer(reaction.emoji, render.options, render.kind);
             return value === undefined ? undefined : { value };
           })
         );

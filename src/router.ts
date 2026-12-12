@@ -998,7 +998,7 @@ async function replyPermissionDenied(
       address.platformId,
       address.threadId,
       'chat',
-      JSON.stringify({ text: `Permission denied: ${command} requires admin access.` }),
+      JSON.stringify({ text: `You need admin access to run ${command}.` }),
       undefined,
       instance,
     );

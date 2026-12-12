@@ -45,11 +45,18 @@ export function credentialFormMessage(kind: keyof typeof credentialFormMessages)
 
 /** to: principal */
 export function releaseQuestion(attempt: CredentialAttempt): string {
-  const account = `${quoted(attempt.username, 256)} on ${attempt.site}`;
-  const action = attempt.kind === 'signup' ? `create the account ${account}` : `change the password of ${account}`;
-  const verification =
-    attempt.phase === 'awaiting_verification' ? ' The site asked to confirm it by email, which never completed.' : '';
-  return `I tried to ${action}, but I can't tell whether the site accepted it.${verification}\nIf you release it, I stop waiting and discard the generated password. If the site took it, I can reset the password through my email. The site is free for another errand.`;
+  const account = quoted(attempt.username, 256);
+  const signup = attempt.kind === 'signup';
+  return [
+    signup
+      ? `I can’t tell whether ${attempt.site} created the account ${account}.`
+      : `I can’t tell whether ${attempt.site} changed the password for ${account}.`,
+    ...(attempt.phase === 'awaiting_verification' ? ['Email verification is still pending.'] : []),
+    signup
+      ? 'If you approve, I’ll discard the new password.'
+      : 'If you approve, I’ll discard the new password and keep the previous one saved.',
+    'Then I can use the site for other tasks again. This won’t undo changes on the site. I can reset the password by email if needed.',
+  ].join('\n');
 }
 
 export function parsedEvidence(attempt: Pick<CredentialAttempt, 'evidence_json'>): unknown {
@@ -66,7 +73,7 @@ export function credentialReleased(current: CredentialAttempt): string {
 }
 /** to: principal */
 export function credentialReleaseTitle(kind: CredentialKind): string {
-  return kind === 'signup' ? 'Stop waiting on this account signup?' : 'Stop waiting on this password change?';
+  return kind === 'signup' ? 'Stop waiting for this signup?' : 'Stop waiting for this password change?';
 }
 /** to: main, delegator */
 export function credentialReleaseRejected(attempt: CredentialAttempt | undefined, reason: string | undefined): string {

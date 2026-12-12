@@ -1,11 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { errors, type ElementHandle, type Page } from 'playwright-core';
 
-import { REJECT_OPTION } from '../../channels/ask-question.js';
+import {
+  cardQuestionTooLong,
+  MAX_CARD_QUESTION_LENGTH,
+  PRIVATE_PAYMENT_STEP,
+  REJECT_OPTION,
+} from '../../channels/ask-question.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
+import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
@@ -13,6 +19,7 @@ import type { PendingApproval } from '../../types.js';
 import { finishApprovalWithdrawal, detachApproval } from '../approvals/lifecycle.js';
 import { registerApprovalHandler, requestApproval, type RequestPicture } from '../approvals/index.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
+import { quoted } from '../approvals/request-text.js';
 import { sendPrincipalNotice } from '../gws-ea-notices/index.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext } from './actions.js';
@@ -31,9 +38,11 @@ import {
   MAX_CHANGED_CARDS,
   PURCHASE_CARD_LIFE_MS,
   termLines,
+  siteCard,
 } from './cards.js';
 import { connectorCheckoutPicture } from './checkout-picture.js';
 import { activateControl, ensureBrowserNavigationGuard } from './commit-classifier.js';
+import type { ConfirmationEvidence } from './confirmation.js';
 import { connectorConsent, locateConnectorControl, rebindConnectorSurface } from './connector-checkout.js';
 import { consentStopsForAgent } from './consent.js';
 import { BrowserStore } from './db.js';
@@ -50,6 +59,7 @@ import { checkoutMerchant, genericCheckoutSignature } from './generic-signature.
 import { SiteLeaseStore } from './leases.js';
 import type { MerchantPurchaseEvidence } from './merchant-contract.js';
 import { writeBrowserNotice } from './notices.js';
+import { merchantPaymentProgress, waitForPaymentResult } from './payment-result.js';
 import { registerPagePaymentSecrets } from './page-privacy.js';
 import {
   isInFlightPaymentIntentState,
@@ -92,6 +102,10 @@ const PAYMENT_POLL_INTERVAL_MS = 3_000;
 /** How long a filled card form gets to enable its press: a processor checks the card before it lets the press go. */
 const PRESS_ENABLE_TIMEOUT_MS = 10_000;
 const PAYMENT_CARD_TEXT_LIMIT = 300;
+// The provider only returns its link and next step after authorization. Allow for
+// the quoted instruction, 512 characters of link and host, and a localized deadline.
+const PROVIDER_STEP_RESERVE = PAYMENT_CARD_TEXT_LIMIT + 512 + 160;
+const PAYMENT_CARD_LIMIT = MAX_CARD_QUESTION_LENGTH - ERRAND_ORIGIN_LINE.length - 2;
 const STRIPE_LPT_SITES: ReadonlySet<string> = new Set(['stripe.com', 'stripe.network']);
 
 let orchestratorQueue: (() => BrowserQueue) | undefined;
@@ -103,15 +117,6 @@ let disconnectUnsubscribe: (() => void) | undefined;
 
 function stablePaymentId(prefix: string, seed: string): string {
   return `${prefix}-${createHash('sha256').update(seed).digest('hex').slice(0, 24)}`;
-}
-
-function quotedText(value: string, max = PAYMENT_CARD_TEXT_LIMIT): string {
-  const clean = value
-    .replace(/[\r\n\t]+/gu, ' ')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  const clipped = clean.length > max ? `${clean.slice(0, max)}…` : clean;
-  return JSON.stringify(clipped);
 }
 
 /** Validates an HTTPS URL (no userinfo, whitespace, or control chars; rejects IP literals & private hosts). */
@@ -243,6 +248,41 @@ export function buildAuthorizationRequest(
   };
 }
 
+function paymentCard(site: string, terms: ResolvedPaymentAuthorizationTerms, question: string) {
+  const amount = `${formatMoney(terms.amountMinor, terms.currency)} ${terms.currency.toUpperCase()}`;
+  return siteCard(site, `${site} · ${amount}`, `Payment · ${amount}`, question);
+}
+
+function paymentSummary(
+  facts: PurchaseFacts,
+  terms: ResolvedPaymentAuthorizationTerms,
+  clock: PrincipalClock,
+  changeText?: string,
+): string {
+  const lines: string[] = [];
+  if (changeText) lines.push(changeText);
+  const items = facts.generic?.items ?? facts.items.map((item) => item.title);
+  const shown = items.slice(0, 5);
+  lines.push(...shown.map((item) => quoted(item, PAYMENT_CARD_TEXT_LIMIT)));
+  if (items.length > shown.length)
+    lines.push(`Plus ${items.length - shown.length} more (${items.length} items in all).`);
+  const via = facts.generic?.platform ? ` through ${facts.generic.platform}` : '';
+  lines.push(
+    terms.recurring
+      ? `Repeats ${recurringCadence(terms.recurring)}${via}. Each payment is capped at the checkout total.`
+      : `One-time payment${via}. The checkout total is the limit.`,
+  );
+  const money =
+    currencyExponent(facts.currency) === undefined
+      ? undefined
+      : (amount: number) => formatMoney(amount, facts.currency);
+  lines.push(
+    ...termLines(facts, facts.reservation?.partySize ?? facts.generic?.booking?.partySize, money, clock),
+    ...choiceLines(facts),
+  );
+  return lines.join('\n');
+}
+
 type VerificationStep = PaymentNextAction | 'card_pending' | 'verification_pending';
 
 export function renderExternalStatusCard(input: {
@@ -254,71 +294,42 @@ export function renderExternalStatusCard(input: {
   readonly expiresAt?: string | null;
   readonly changeText?: string;
   readonly clock?: PrincipalClock;
+  /** A verification request can also be the first card the principal sees. */
+  readonly followUp?: boolean;
 }): string {
-  const money = formatMoney(input.terms.amountMinor, input.terms.currency);
-  const items = (input.facts.generic?.items ?? input.facts.items.map((item) => item.title)).slice(0, 5);
-  const hasCurrency = currencyExponent(input.facts.currency) !== undefined;
-  const formatAmount = hasCurrency ? (amount: number): string => formatMoney(amount, input.facts.currency) : undefined;
+  const { providerName, facts, terms, nextAction, expiresAt } = input;
   const clock: PrincipalClock = input.clock ?? (() => 'UTC');
-  const commitmentDisclosures = termLines(
-    input.facts,
-    input.facts.reservation?.partySize ?? input.facts.generic?.booking?.partySize,
-    formatAmount,
-    clock,
-  );
-  const choiceDisclosures = choiceLines(input.facts);
-  const action = typeof input.nextAction === 'object' ? input.nextAction : undefined;
+  const action = typeof nextAction === 'object' ? nextAction : undefined;
+  const link = validatePublicHttpsUrl(action?.actionUrl) ?? validatePublicHttpsUrl(input.approvalUrl);
   const lines: string[] = [];
-  if (!input.nextAction) {
-    lines.push(`Approve this payment in ${input.providerName} to complete checkout.`);
-  } else if (action && needsNewAuthorization(action)) {
-    lines.push(`Please finish verification in ${input.providerName}. This payment will need a new approval.`);
-  } else {
-    const by = input.expiresAt ? ` by ${formatLocalTimeWithZone(input.expiresAt, clock(input.expiresAt))}` : '';
-    lines.push(
-      input.nextAction === 'card_pending'
-        ? `${input.providerName} approved the payment. I’m waiting for the card. Please finish any verification in ${input.providerName}.`
-        : `Please finish verification in ${input.providerName}.`,
-      `If ${input.providerName} is ready${by}, I’ll recheck the checkout and resume automatically.`,
-    );
+  if (nextAction) {
+    if (action) lines.push(quoted(action.displayMessage, PAYMENT_CARD_TEXT_LIMIT));
+    else if (nextAction === 'card_pending') lines.push(`I’m waiting for ${providerName} to issue the card.`);
+    else lines.push(`Finish verification in ${providerName}.`);
+    if (action && needsNewAuthorization(action)) lines.push('You’ll need to approve a new payment afterward.');
+    else {
+      const by = expiresAt ? ` by ${formatLocalTimeWithZone(expiresAt, clock(expiresAt))}` : '';
+      lines.push(
+        nextAction === 'card_pending'
+          ? `If it’s ready${by}, I’ll recheck the order and continue automatically.`
+          : `If you finish${by}, I’ll recheck the order and continue automatically.`,
+      );
+    }
   }
-  lines.push(
-    ...(input.changeText ? [input.changeText] : []),
-    `Site: ${input.facts.site}`,
-    ...(input.facts.generic?.platform
-      ? [`Checkout on: ${input.facts.generic.platform} (for ${input.facts.site})`]
-      : []),
-    ...items.map((item) => `Item: ${quotedText(item)}`),
-    `Amount: ${money} (${input.terms.currency.toUpperCase()})`,
-    ...(input.terms.recurring
-      ? [`Recurring: ${recurringCadence(input.terms.recurring)} (cap ${money}/period)`]
-      : ['Payment type: one-time purchase']),
-    ...commitmentDisclosures,
-    ...choiceDisclosures,
-    `These are the items and amount as I read them from the checkout. ${input.providerName} won't let the card be charged more than this amount${input.terms.recurring ? ' each time' : ''}.`,
-  );
-  if (action) lines.push(`Action required: ${quotedText(action.displayMessage)}`);
-  const verification = validatePublicHttpsUrl(action?.actionUrl);
-  if (verification) {
-    lines.push(`Verification link (${verification.host}): ${verification.url}`);
-  } else if (input.approvalUrl) {
-    const valid = validatePublicHttpsUrl(input.approvalUrl);
-    if (valid)
-      lines.push(`${input.nextAction ? 'Open' : 'Approve in'} ${input.providerName} (${valid.host}): ${valid.url}`);
-  }
-  lines.push('Tap Cancel payment below if you do not want to proceed.');
+  if (!nextAction || !input.followUp) lines.push(paymentSummary(facts, terms, clock, input.changeText));
+  if (link) lines.push(`${nextAction ? 'Open' : 'Approve in'} ${providerName} (${link.host})`, link.url);
+  else if (!nextAction) lines.push(`Approve in ${providerName}.`);
+  else if (action) lines.push(`Open ${providerName} to continue.`);
   return lines.join('\n');
 }
 
-function renderNonResumableNextActionMessage(provider: BrowserPaymentProvider, nextAction?: PaymentNextAction): string {
-  const lines = [`${provider.displayName} requires an extra step before this payment can be retried.`];
-  if (nextAction) {
-    lines.push(`Action required: ${quotedText(nextAction.displayMessage)}`);
-    const valid = validatePublicHttpsUrl(nextAction.actionUrl);
-    if (valid) lines.push(`Verification link (${valid.host}): ${valid.url}`);
-  }
-  lines.push('This payment request was cancelled; finish the step above and retry checkout.');
-  return lines.join('\n');
+function renderNonResumableNextActionMessage(provider: BrowserPaymentProvider, action: PaymentNextAction): string {
+  const link = validatePublicHttpsUrl(action.actionUrl);
+  return [
+    `${PRIVATE_PAYMENT_STEP} ${provider.displayName}`,
+    quoted(action.displayMessage, PAYMENT_CARD_TEXT_LIMIT),
+    ...(link ? [`Open ${link.host}`, link.url] : []),
+  ].join('\n');
 }
 
 export async function detachIntentStatusCard(intent: PaymentIntentRow): Promise<PendingApproval | undefined> {
@@ -334,9 +345,26 @@ export async function detachIntentStatusCard(intent: PaymentIntentRow): Promise<
   }
 }
 
-async function editOrWithdrawStatusCard(intent: PaymentIntentRow, message: string): Promise<void> {
-  const approval = await detachIntentStatusCard(intent);
-  if (approval) await finishApprovalWithdrawal(approval, message);
+// A receipt can arrive while the channel is editing the same message to say it is missing.
+const statusEdits = new Map<string, Promise<void>>();
+async function editOrWithdrawStatusCard(
+  intent: PaymentIntentRow,
+  message: string,
+  checkPending?: PaymentIntentStore,
+): Promise<void> {
+  const previous = statusEdits.get(intent.id) ?? Promise.resolve();
+  const edit = previous.then(async () => {
+    if (checkPending && (await checkPending.get(intent.id))?.state !== 'unconfirmed') return;
+    const approval = await detachIntentStatusCard(intent);
+    if (approval) await finishApprovalWithdrawal(approval, message);
+  });
+  const tail = edit.catch(() => undefined);
+  statusEdits.set(intent.id, tail);
+  try {
+    await edit;
+  } finally {
+    if (statusEdits.get(intent.id) === tail) statusEdits.delete(intent.id);
+  }
 }
 
 async function postExternalStatusCard(
@@ -356,32 +384,63 @@ async function postExternalStatusCard(
   const session = await getSession(sessionId);
   const approverUserId = await principalApproverUserId();
   if (!session || !approverUserId) return undefined;
-  const question = renderExternalStatusCard({
+  const clock = await loadPrincipalClock();
+  const changeText = options.changeText ?? intent.change_text ?? undefined;
+  const instructions = {
     providerName: provider.displayName,
     facts,
     terms,
     approvalUrl: options.approvalUrl ?? intent.approval_url ?? undefined,
     nextAction: options.nextAction,
+    followUp: Boolean(intent.status_card_approval_id),
     expiresAt: intent.expires_at,
-    changeText: options.changeText ?? intent.change_text ?? undefined,
-    clock: await loadPrincipalClock(),
-  });
+    changeText,
+    clock,
+  };
+  let card = paymentCard(facts.site, terms, renderExternalStatusCard(instructions));
+  // Keep the verification deadline, instructions and Cancel action together even if a signed URL is too long.
+  // Never shorten a provider URL or substitute the earlier authorization link.
+  let separateLink: string | undefined;
+  if (options.nextAction && cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) {
+    const action = typeof options.nextAction === 'object' ? options.nextAction : undefined;
+    separateLink = (validatePublicHttpsUrl(action?.actionUrl) ?? validatePublicHttpsUrl(instructions.approvalUrl))?.url;
+    card = paymentCard(
+      facts.site,
+      terms,
+      renderExternalStatusCard({
+        ...instructions,
+        approvalUrl: undefined,
+        nextAction: action ? { ...action, actionUrl: null } : options.nextAction,
+      }),
+    );
+  }
+  if (cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) return undefined;
   const approvalId = await requestApproval({
     session,
     agentName: 'browser',
     action: BROWSER_PAYMENT_STATUS_ACTION,
-    payload: { intentId: intent.id, jobId: intent.job_id },
-    title:
-      options.nextAction === 'card_pending'
-        ? `Waiting for ${provider.displayName}`
-        : options.nextAction
-          ? `${provider.displayName} verification needed`
-          : `Approve payment in ${provider.displayName}`,
-    question,
+    payload: {
+      intentId: intent.id,
+      jobId: intent.job_id,
+      summary: paymentCard(
+        facts.site,
+        terms,
+        intent.status_card_approval_id ? '' : paymentSummary(facts, terms, clock, changeText),
+      ).question,
+    },
+    ...card,
     approverUserId,
     expiresAt: intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
     originLine: ERRAND_ORIGIN_LINE,
-    options: [{ label: 'Cancel payment', selectedLabel: '❌ Cancelled', value: REJECT_OPTION, style: 'danger' }],
+    options: [
+      {
+        label: 'Cancel payment',
+        selectedLabel: 'Cancellation requested',
+        value: REJECT_OPTION,
+        style: 'danger',
+        reaction: 'thumbs_down',
+      },
+    ],
     ...(options.picture === undefined ? {} : { pictures: [options.picture] }),
   });
   if (approvalId) {
@@ -395,8 +454,14 @@ async function postExternalStatusCard(
       if (orphan) await finishApprovalWithdrawal(orphan, 'Payment request is no longer active.');
       return undefined;
     }
+    if (separateLink && attached.status_card_approval_id === approvalId && attached.state === 'requires_action') {
+      await sendPrincipalNotice(
+        `${PRIVATE_PAYMENT_STEP} ${provider.displayName}\n${separateLink}`,
+        'payment-verification-link',
+      );
+    }
     if (intent.status_card_approval_id && intent.status_card_approval_id !== approvalId) {
-      await editOrWithdrawStatusCard(intent, 'Updated with new payment verification step.');
+      await editOrWithdrawStatusCard(intent, 'See the latest verification request.');
     }
   }
   return approvalId ?? undefined;
@@ -431,6 +496,29 @@ async function notifyBrowserPaymentResult(
   void requestWake(session, 'browser-purchase-outcome').catch(() => undefined);
 }
 
+function paymentStatusIntentId(payload: string): string | undefined {
+  try {
+    const data: unknown = JSON.parse(payload);
+    return isRecord(data) && typeof data.intentId === 'string' ? data.intentId : undefined;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+/** A rejection is durable before its finalizer marks the intent cancelled. A verification
+ * card can replace the original in that interval, so check every rejected card for this intent. */
+async function hasPaymentRejection(db: DbDriver, intent: PaymentIntentRow): Promise<boolean> {
+  if (intent.approval_mode !== 'external') return false;
+  const rejected = await db.all<{ approval_id: string; payload: string }>(
+    "SELECT approval_id,payload FROM pending_approvals WHERE action = ? AND status = 'rejected'",
+    BROWSER_PAYMENT_STATUS_ACTION,
+  );
+  return rejected.some(
+    (row) => row.approval_id === intent.status_card_approval_id || paymentStatusIntentId(row.payload) === intent.id,
+  );
+}
+
 async function promoteExternalIntentToCommit(
   db: DbDriver,
   queue: BrowserQueue | undefined,
@@ -451,7 +539,8 @@ async function promoteExternalIntentToCommit(
       fresh.updated_at !== intent.updated_at ||
       (fresh.expires_at !== null && fresh.expires_at <= new Date().toISOString()) ||
       (fresh.state !== 'awaiting_approval' && fresh.state !== 'requires_action' && fresh.state !== 'approved_ready') ||
-      fresh.cancel_requested === 1
+      fresh.cancel_requested === 1 ||
+      (await hasPaymentRejection(db, fresh))
     ) {
       return undefined;
     }
@@ -666,6 +755,19 @@ export async function startPaymentIntent(
     return { status: 'card_needed', site: facts.site, repeat_safe: true };
   }
 
+  if (provider.approvalMode === 'external') {
+    const preview = paymentCard(
+      facts.site,
+      terms,
+      paymentSummary(facts, terms, await loadPrincipalClock(), options.changeText),
+    );
+    if (cardQuestionTooLong(preview.title, preview.question, PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE))
+      return {
+        status: 'facts_incomplete',
+        missing: ['Checkout terms are too long to show in full.'],
+        repeat_safe: false,
+      };
+  }
   await new SiteLeaseStore(db).holdForPurchase(context.job.id, facts.site);
 
   const intentStore = new PaymentIntentStore(db);
@@ -908,6 +1010,7 @@ export interface ExecuteProviderCommitHelpers {
     store: PurchaseAuthorityStore,
     facts: PurchaseFacts,
     beforeConfirmations: ReadonlySet<string> | undefined,
+    confirmations: readonly ConfirmationEvidence[],
   ) => Promise<
     | {
         readonly evidence: MerchantPurchaseEvidence;
@@ -917,7 +1020,6 @@ export interface ExecuteProviderCommitHelpers {
     | undefined
   >;
   readonly readConfirmationBaseline: (page: Page, facts: PurchaseFacts) => Promise<Set<string> | undefined>;
-  readonly checkDeclined: (page: Page) => Promise<{ readonly declined: boolean; readonly wording?: string }>;
   readonly startReplacement: (
     context: BrowserExecutionContext,
     facts: PurchaseFacts,
@@ -1074,17 +1176,17 @@ export async function executeProviderPaymentCommit(
   };
 
   /** A press that may have landed with no page proof either way: its outcome comes from the merchant's email. */
-  const settleUnconfirmed = async (): Promise<Record<string, unknown>> => {
-    const unconfirmed = await authorityStore.unconfirm(authority.attempt_id);
+  const settleUnconfirmed = async (status?: 'merchant_reported_paid'): Promise<Record<string, unknown>> => {
+    const unconfirmed = await authorityStore.unconfirm(authority.attempt_id, status);
     try {
-      const markedUnconfirmed = (await intentStore.get(intent.id)) ?? (await intentStore.markUnconfirmed(intent.id));
       await authorityStore.settleRequestedCancellationForJob(context.job.id);
-      if (markedUnconfirmed) {
-        await editOrWithdrawStatusCard(
-          markedUnconfirmed,
-          'Checkout submitted, but confirmation could not be verified on the page. Check your email before retrying.',
-        );
-      }
+      await editOrWithdrawStatusCard(
+        intent,
+        status === 'merchant_reported_paid'
+          ? `${approvedFacts.site} reports that your payment went through. I’m still checking the order. Don’t pay again.`
+          : 'I couldn’t confirm the order. I’ll check for a receipt. Don’t pay again.',
+        intentStore,
+      );
       await notifyPurchaseOutcome(authority.id, authorityStore);
       await context.wakeWaiters(
         await new SiteLeaseStore(db).release(context.job.id, approvedFacts.site),
@@ -1166,7 +1268,8 @@ export async function executeProviderPaymentCommit(
 
     const assertIssuingActive = async (): Promise<void> => {
       const current = await intentStore.get(issuing.id);
-      if (current?.state !== 'issuing' || current.cancel_requested === 1) throw new PurchaseAuthorityError('cancelled');
+      if (current?.state !== 'issuing' || current.cancel_requested === 1 || (await hasPaymentRejection(db, current)))
+        throw new PurchaseAuthorityError('cancelled');
       const now = new Date().toISOString();
       if (authority.expires_at <= now || (current.expires_at && current.expires_at <= now))
         throw new PurchaseAuthorityError('expired');
@@ -1270,7 +1373,7 @@ export async function executeProviderPaymentCommit(
               },
             };
             return await startReplacementSafely(fallbackFacts, fallbackSurface, {
-              changeText: `Instant ${provider.displayName} checkout did not complete on this site; the earlier request was cancelled. Approve this one-time card to finish, or tap Cancel.`,
+              changeText: `Instant checkout didn’t work. I cancelled the first request. This one uses a card from ${provider.displayName}.`,
               picture: await connectorCheckoutPicture(context, press),
             });
           }
@@ -1286,13 +1389,19 @@ export async function executeProviderPaymentCommit(
     // Keep the live Cancel button through token exchange and any retry that may need verification.
     // The commit transaction rechecks cancellation and expiry after the card edit.
     if (issuing.approval_mode === 'external' && issuing.status_card_approval_id) {
-      await editOrWithdrawStatusCard(issuing, `Approved in ${provider.displayName}. Completing checkout…`);
+      await editOrWithdrawStatusCard(issuing, `Approved in ${provider.displayName}. I’m checking out…`);
     }
-    const beforeConfirmations = await helpers.readConfirmationBaseline(page, approvedFacts);
+    const [beforeConfirmations, beforePayment] = await Promise.all([
+      helpers.readConfirmationBaseline(page, approvedFacts),
+      merchantPaymentProgress(page, approvedFacts),
+    ]);
 
     let claimed: RegionWatchClaim | undefined;
     await authorityStore.begin(context, authority.id, approvedFacts, async (txDb) => {
-      if (!(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id)))
+      if (
+        (await hasPaymentRejection(txDb, issuing)) ||
+        !(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id))
+      )
         throw new PurchaseAuthorityError('cancelled');
       // A paid purchase in a region watch's job on its site claims the watch's one booking, spent once its press may
       // have landed. A declared charge names no slot to hold against the watch's bounds, so none narrows the claim.
@@ -1422,8 +1531,17 @@ export async function executeProviderPaymentCommit(
 
     await clearActiveSecrets();
 
-    const placed = await helpers.verifyPlaced(page, authority, authorityStore, approvedFacts, beforeConfirmations);
-    if (placed) {
+    const result = await waitForPaymentResult(
+      context,
+      page,
+      approvedFacts,
+      // Reviewed merchants verify placement independently, without a generic reference baseline.
+      approvedFacts.generic && !beforeConfirmations ? { kind: 'unreadable' } : beforePayment,
+      (confirmations) =>
+        helpers.verifyPlaced(page, authority, authorityStore, approvedFacts, beforeConfirmations, confirmations),
+    );
+    if (result.kind === 'placed') {
+      const { placed } = result;
       const resolved = await authorityStore.resolve(authority.attempt_id, {
         placed: true,
         source: 'page',
@@ -1436,7 +1554,7 @@ export async function executeProviderPaymentCommit(
         try {
           const committed = await intentStore.markCommitted(intent.id);
           await authorityStore.settleRequestedCancellationForJob(context.job.id);
-          if (committed) await editOrWithdrawStatusCard(committed, 'Payment completed.');
+          if (committed) await editOrWithdrawStatusCard(committed, 'Order confirmed.');
           await notifyPurchaseOutcome(authority.id, authorityStore);
           await context.wakeWaiters(
             await new SiteLeaseStore(db).release(context.job.id, approvedFacts.site),
@@ -1454,8 +1572,7 @@ export async function executeProviderPaymentCommit(
       }
     }
 
-    const declined = await helpers.checkDeclined(page);
-    if (declined.declined) {
+    if (result.kind === 'declined') {
       const declineOutcome = {
         status: 'not_placed',
         reason: 'declined',
@@ -1465,7 +1582,7 @@ export async function executeProviderPaymentCommit(
       await authorityStore.resolve(authority.attempt_id, {
         placed: false,
         source: 'step',
-        evidence: { source: page.url(), declined: declined.wording },
+        evidence: { source: page.url(), declined: result.wording },
         outcome: declineOutcome,
       });
       settled = true;
@@ -1484,7 +1601,7 @@ export async function executeProviderPaymentCommit(
     }
 
     settled = true;
-    return await settleUnconfirmed();
+    return await settleUnconfirmed(result.kind === 'merchant_reported_paid' ? result.kind : undefined);
   } catch (error) {
     await clearActiveSecrets(true);
 
@@ -1557,7 +1674,7 @@ export async function reconcilePaymentIntentOutcome(
   if (reconciled.state === 'revoking') {
     await revokeIntentInProvider(db, reconciled, { queue: queue ?? orchestratorQueue?.() });
   } else if (reconciled.state === 'committed') {
-    await editOrWithdrawStatusCard(reconciled, 'Payment confirmed.');
+    await editOrWithdrawStatusCard(reconciled, 'Order confirmed.');
   }
 }
 
@@ -1590,9 +1707,13 @@ async function waitForProviderStep(
     const { intent: moved, action } = transition;
     const instructions = renderNonResumableNextActionMessage(provider, action);
     const card = await detachIntentStatusCard(moved);
-    if (!card || !(await finishApprovalWithdrawal(card, instructions))) {
+    const resolution = 'This request is closed. Once you’re ready, ask me to start a new payment.';
+    if (!card || !(await finishApprovalWithdrawal(card, resolution, 'withdrawn', instructions))) {
       // Missing or deleted cards cannot carry the link. Keep it in the principal's DM.
-      await sendPrincipalNotice(instructions, 'payment-verification-restart');
+      await sendPrincipalNotice(
+        [`${moved.site} · ${provider.displayName}`, instructions, resolution].join('\n'),
+        'payment-verification-restart',
+      );
     }
     await store.clearStatusCard(moved.id);
     if (moved.state === 'revoking') {
@@ -1976,7 +2097,7 @@ export function registerPaymentOrchestratorHandlers(queueGetter: () => BrowserQu
           if (!revoked) {
             await editOrWithdrawStatusCard(
               row,
-              'Payment connector was disconnected before cancellation could be confirmed — please check and cancel any pending request in the payment app.',
+              'I lost access to the payment app before I could confirm cancellation. Open the app and cancel any pending request.',
             );
             const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(row.job_id);
             if (queue && waiting.length) {
@@ -1984,7 +2105,7 @@ export function registerPaymentOrchestratorHandlers(queueGetter: () => BrowserQu
             }
           }
         } else if (row.state === 'aborted') {
-          await editOrWithdrawStatusCard(row, 'Payment cancelled because the payment connector was disconnected.');
+          await editOrWithdrawStatusCard(row, 'Payment cancelled. The payment app was disconnected.');
           const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(row.job_id);
           if (queue && waiting.length) {
             await queue.wakeWaiters(waiting, `payment-disconnected-${row.id}`);
@@ -2020,14 +2141,7 @@ async function settlePaymentStatusCardOutcome(event: ApprovalResolvedEvent): Pro
   ) {
     return;
   }
-  let intentId: string | undefined;
-  try {
-    const payload = JSON.parse(event.approval.payload) as { intentId?: string };
-    intentId = typeof payload.intentId === 'string' ? payload.intentId : undefined;
-  } catch (error) {
-    if (error instanceof SyntaxError) return;
-    throw error;
-  }
+  const intentId = paymentStatusIntentId(event.approval.payload);
   if (!intentId) return;
   const db = getDb();
   const intentStore = new PaymentIntentStore(db);

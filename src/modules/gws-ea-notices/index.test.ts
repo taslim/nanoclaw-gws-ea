@@ -1,7 +1,7 @@
 /**
  * Failure notices in main's own conversations: the
  * principal hears of a failure only when what failed was their own message,
- * one plain sentence in their direct message; anything else in main's
+ * a short notice in their direct message; anything else in main's
  * conversations (a note from the host, a look, the daily sync, another agent's
  * message) reaches main as a fact that wakes nothing. A failure in
  * external-email's conversations goes to main instead (external-email.test.ts).
@@ -76,9 +76,12 @@ import './index.js';
 
 const TEST_DIR = fixture.root;
 const ZONE = 'America/New_York';
-const NOTICE = "Something went wrong on my side and I couldn't finish that. Please send it again.";
-const OUTAGE =
-  "I can't do anything at the moment: something on my side needs fixing first, and it isn't anything you need to do. Please send this again later.";
+const LOST_REPLY = 'I couldn’t send my reply. Ask me for an update before repeating your request.';
+const LOST_MESSAGE =
+  'I couldn’t finish processing your message. Ask me to check what went through before trying again.';
+const TURN_FAILED = 'I was interrupted. Ask me to check what I finished before trying again.';
+const OUTAGE = 'I’m unavailable right now. There’s nothing you need to fix. Please check back later.';
+
 /** Morgan Ellery's direct message with main, as `seedMain` wires it. */
 const DM = { channelType: 'gchat', platformId: 'gchat:spaces/morgan' } as const;
 const DM_THREAD = 'spaces/morgan/threads/t7';
@@ -115,7 +118,7 @@ function now(): string {
 
 function isNotice(send: Sent): boolean {
   const { text } = JSON.parse(send.content) as { text?: unknown };
-  return text === NOTICE || text === OUTAGE;
+  return text === LOST_REPLY || text === LOST_MESSAGE || text === TURN_FAILED || text === OUTAGE;
 }
 
 function notices(): Sent[] {
@@ -123,7 +126,7 @@ function notices(): Sent[] {
 }
 
 /** The notice as Morgan's direct message receives it. */
-function noticeInDm(threadId: string | null, text: string = NOTICE): Sent {
+function noticeInDm(threadId: string | null, text: string): Sent {
   return { ...DM, threadId, kind: 'chat', content: JSON.stringify({ text }), instance: 'gchat' };
 }
 
@@ -404,7 +407,7 @@ describe('a reply that fails permanently', () => {
     reply('out-native-google', ['native-google']);
     channel((send) => !isNotice(send));
     await drain(main, 3);
-    expect(notices()).toEqual([noticeInDm(null)]);
+    expect(notices()).toEqual([noticeInDm(null, LOST_REPLY)]);
     expect(facts()).toEqual([]);
   });
 
@@ -424,7 +427,7 @@ describe('a reply that fails permanently', () => {
     expect(onlyFact().text).toBe("A message you wrote didn't go out, even after retrying.");
   });
 
-  it('answering Morgan, sends them one plain sentence in the thread of their conversation, and main nothing', async () => {
+  it('answering Morgan, sends them a short notice in the thread of their conversation, and main nothing', async () => {
     await fromMorgan('in-ask', DM_THREAD);
     reply('out-a', ['in-ask'], DM_THREAD);
     reply('out-b', ['in-ask'], DM_THREAD);
@@ -432,7 +435,7 @@ describe('a reply that fails permanently', () => {
 
     await drain(main, 4);
 
-    expect(notices()).toEqual([noticeInDm(DM_THREAD)]);
+    expect(notices()).toEqual([noticeInDm(DM_THREAD, LOST_REPLY)]);
     // Each failed reply was still tried exactly MAX_DELIVERY_ATTEMPTS times.
     expect(sent.filter((send) => !isNotice(send))).toHaveLength(6);
     expect(facts()).toEqual([]);
@@ -481,7 +484,7 @@ describe('a reply that fails permanently', () => {
     await forgetOutcome(main, 'out-both', 3);
     await drain(main, 1);
 
-    expect(notices()).toEqual([noticeInDm(null)]);
+    expect(notices()).toEqual([noticeInDm(null, LOST_REPLY)]);
     expect(onlyFact().text).toBe(
       `A message you wrote didn't go out, even after retrying. It was about event ${REVIEW.reference}.`,
     );
@@ -596,18 +599,18 @@ describe('a reply that fails permanently', () => {
 });
 
 describe('an inbound message given up after its last retry', () => {
-  it('of Morgan’s, produces the sentence in their direct message once', async () => {
+  it('of Morgan’s, produces the notice in their direct message once', async () => {
     seedClaimed(main, 'in-1', 2, MAX_TRIES);
 
     await reconcileSession(main.id);
     await reconcileSession(main.id);
 
     expect(inboundStatus(main, 'in-1')).toBe('failed');
-    expect(sent).toEqual([noticeInDm(null)]);
+    expect(sent).toEqual([noticeInDm(null, LOST_MESSAGE)]);
     expect(facts()).toEqual([]);
   });
 
-  it('produces one sentence when several messages fail in the same pass', async () => {
+  it('produces one notice when several messages fail in the same pass', async () => {
     seedClaimed(main, 'in-1', 2, MAX_TRIES);
     seedClaimed(main, 'in-2', 4, MAX_TRIES);
 
@@ -616,14 +619,14 @@ describe('an inbound message given up after its last retry', () => {
     expect(sent).toHaveLength(1);
   });
 
-  it('produces the sentence when a running container is killed on its last retry', async () => {
+  it('produces the notice when a running container is killed on its last retry', async () => {
     vi.mocked(isContainerRunning).mockReturnValue(true);
     seedClaimed(main, 'in-1', 2, MAX_TRIES, FROM_MORGAN, 2 * 60 * 1000);
 
     await reconcileSession(main.id);
 
     expect(killContainer).toHaveBeenCalledWith(main.id, 'claim-stuck');
-    expect(sent).toEqual([noticeInDm(null)]);
+    expect(sent).toEqual([noticeInDm(null, LOST_MESSAGE)]);
   });
 
   it('answers in the thread of main’s own conversation the message came from', async () => {
@@ -631,10 +634,10 @@ describe('an inbound message given up after its last retry', () => {
 
     await reconcileSession(main.id);
 
-    expect(sent).toEqual([noticeInDm(DM_THREAD)]);
+    expect(sent).toEqual([noticeInDm(DM_THREAD, LOST_MESSAGE)]);
   });
 
-  it('of Morgan’s email to the assistant, produces the sentence at the top of their direct message', async () => {
+  it('of Morgan’s email to the assistant, produces the notice at the top of their direct message', async () => {
     seedClaimed(main, 'in-mail', 2, MAX_TRIES, {
       kind: 'chat',
       channelType: 'email',
@@ -645,7 +648,7 @@ describe('an inbound message given up after its last retry', () => {
 
     await reconcileSession(main.id);
 
-    expect(sent).toEqual([noticeInDm(null)]);
+    expect(sent).toEqual([noticeInDm(null, LOST_MESSAGE)]);
   });
 
   it('sends nothing for an email external-email could not handle, and never writes to the counterpart', async () => {
@@ -706,9 +709,9 @@ describe('a failed turn the runner reports', () => {
   it.each([
     ['credentials', 'Not logged in · Please run /login', OUTAGE],
     ['billing', 'Credit balance is too low', OUTAGE],
-    ['an unrecognized cause', 'API Error: 529 overloaded', NOTICE],
+    ['an unrecognized cause', 'API Error: 529 overloaded', TURN_FAILED],
   ] as const)(
-    'answering Morgan, for %s, tells them what a resend can do, and keeps the provider error in the host log alone',
+    'answering Morgan, for %s, offers a safe next step, and keeps the provider error in the host log alone',
     async (failure, error, text) => {
       await fromMorgan('in-ask', DM_THREAD);
       const warned = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
@@ -756,7 +759,7 @@ describe('a failed turn the runner reports', () => {
     await forgetOutcome(main, reportId(main), 0);
     await drain(main, 1);
 
-    expect(sent).toEqual([noticeInDm(null)]);
+    expect(sent).toEqual([noticeInDm(null, TURN_FAILED)]);
   });
 
   it('in an external-email conversation sends nothing, to Morgan or the thread (main hears instead)', async () => {
@@ -909,7 +912,7 @@ describe('a failed turn the runner reports', () => {
     await forgetOutcome(main, reportId(main), 0);
     await drain(main, 1);
 
-    expect(sent).toEqual([noticeInDm(null)]);
+    expect(sent).toEqual([noticeInDm(null, TURN_FAILED)]);
     expect(onlyFact().text).toBe(
       `Your turn failed before it finished, so what it was handling may be left undone. It was about event ${REVIEW.reference}.`,
     );

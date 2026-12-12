@@ -224,7 +224,7 @@ export interface PendingApproval {
   platform_message_id: string | null;
   /**
    * For gateway approval rows, the provider request TTL. For a module
-   * approval held by "Reject with reason…", the deadline after which the
+   * approval held by "Decline with a reason", the deadline after which the
    * host sweep finalizes a plain reject (set by markApprovalAwaitingReason).
    */
   expires_at: string | null;

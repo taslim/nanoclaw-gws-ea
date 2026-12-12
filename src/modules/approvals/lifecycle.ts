@@ -23,9 +23,14 @@ export async function finishApprovalWithdrawal(
   approval: PendingApproval,
   resolution: string,
   outcome: 'withdrawn' | 'expired' = 'withdrawn',
+  // Principal-only instructions never enter the resolution or the requesting agent’s context.
+  privateDetails?: string,
 ): Promise<boolean> {
   const session = approval.session_id ? await getSession(approval.session_id) : undefined;
-  const edited = await editApprovalCard(getDeliveryAdapter(), approval, resolution, { recordOutcome: !session });
+  const edited = await editApprovalCard(getDeliveryAdapter(), approval, resolution, {
+    recordOutcome: !session,
+    privateDetails,
+  });
   if (session) await notifyApprovalResolved({ approval, session, outcome, userId: '', reason: resolution });
   return edited;
 }
@@ -47,7 +52,7 @@ export async function expireApproval(approvalId: string, now = new Date().toISOS
     return row;
   });
   if (!approval) return false;
-  await finishApprovalWithdrawal(approval, '⏱️ Timed out — no response', 'expired');
+  await finishApprovalWithdrawal(approval, 'This request expired.', 'expired');
   return true;
 }
 

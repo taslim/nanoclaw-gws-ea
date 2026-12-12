@@ -53,8 +53,8 @@ import { requestOrigin } from './request-text.js';
 import { detachApproval, finishApprovalWithdrawal } from './lifecycle.js';
 
 /**
- * Three-button approval UI. Plain Reject is the instant fast path; "Reject with
- * reason…" opts into the reason-capture flow, which holds the row and captures
+ * Three-button approval UI. “Decline” takes effect immediately. “Decline with
+ * a reason” opts into the reason-capture flow, which holds the row and captures
  * the approver's next DM as a one-line reason relayed to the requesting agent
  * (reason-capture.ts). Where requests are text, the reason follows the no
  * (answers.ts). Shared by every module approval. Gateway approvals use the
@@ -62,8 +62,8 @@ import { detachApproval, finishApprovalWithdrawal } from './lifecycle.js';
  */
 const APPROVAL_OPTIONS: RawOption[] = [
   { label: 'Approve', selectedLabel: '✅ Approved', value: APPROVE_OPTION, style: 'primary' },
-  { label: 'Reject', selectedLabel: '❌ Rejected', value: REJECT_OPTION, style: 'danger' },
-  { label: 'Reject with reason…', selectedLabel: '📝 Rejected (awaiting reason)', value: REJECT_WITH_REASON_OPTION },
+  { label: 'Decline', selectedLabel: '❌ Declined', value: REJECT_OPTION, style: 'danger' },
+  { label: 'Decline with a reason', selectedLabel: '❌ Declined', value: REJECT_WITH_REASON_OPTION },
 ];
 
 // ── Approval handler registry ──
@@ -99,6 +99,8 @@ export type ApprovalRejectionNote = (
 ) => string | null | Promise<string | null>;
 
 export interface ApprovalHandlerOptions {
+  /** Some actions must show the full disclosure on a principal-only page before approval. */
+  requiresPrivateReview?: (approval: PendingApproval) => boolean;
   /** The handler is idempotent and may resume an approved row after a host restart. */
   restartSafe?: boolean;
   /** Without it the agent reads the generic rejection note (finalize.ts). */
@@ -111,11 +113,9 @@ export interface ApprovalHandlerOptions {
   finalizeRejection?: ApprovalRejectionFinalizer;
 }
 
-interface ApprovalHandlerRegistration {
+interface ApprovalHandlerRegistration extends ApprovalHandlerOptions {
   handler: ApprovalHandler;
   restartSafe: boolean;
-  rejectionNote?: ApprovalRejectionNote;
-  finalizeRejection?: ApprovalRejectionFinalizer;
 }
 
 const approvalHandlers = new Map<string, ApprovalHandlerRegistration>();
@@ -129,15 +129,18 @@ export function registerApprovalHandler(
     log.warn('Approval handler re-registered (overwriting)', { action });
   }
   approvalHandlers.set(action, {
+    ...options,
     handler,
     restartSafe: options.restartSafe === true,
-    rejectionNote: options.rejectionNote,
-    finalizeRejection: options.finalizeRejection,
   });
 }
 
 export function getApprovalHandler(action: string): ApprovalHandler | undefined {
   return approvalHandlers.get(action)?.handler;
+}
+
+export function requiresPrivateReview(approval: PendingApproval): boolean {
+  return approvalHandlers.get(approval.action)?.requiresPrivateReview?.(approval) ?? false;
 }
 
 export function getApprovalRejectionNote(action: string): ApprovalRejectionNote | undefined {
@@ -484,7 +487,7 @@ export async function requestApproval(opts: RequestApprovalOptions): Promise<str
           if (!approval) return approvalId;
           await finishApprovalWithdrawal(
             { ...approval, platform_message_id: messageId },
-            '⚠️ Canceled — approval request could not be recorded',
+            'I couldn’t save this request, so I cancelled it.',
           );
           await notifyAgent(session, `${action} failed: could not record the delivered approval request.`);
           return null;

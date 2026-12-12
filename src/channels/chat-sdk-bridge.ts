@@ -39,7 +39,8 @@ import { SqliteStateAdapter } from '../state-sqlite.js';
 import { registerWebhookAdapter } from '../webhook-server.js';
 import { cardProblems, isCardPart, isRecord, type CardPart } from './card-parts.js';
 import {
-  approveRejectRequest,
+  answerInstructions,
+  requestExcerpt,
   CardTooLongError,
   cardQuestionTooLong,
   normalizeOptions,
@@ -666,24 +667,14 @@ export async function readPostedRequest(
   return (await state.get<PostedRequest>(postedRequestKey(adapterName, messageId))) ?? undefined;
 }
 
-function howToAnswer(options: readonly NormalizedOption[]): string {
-  const approval = approveRejectRequest(options);
-  if (approval) {
-    const yesOrNo = 'Quote this message with yes or no, or react 👍 or 👎.';
-    return approval.takesReason ? `${yesOrNo} To say why, quote it with no and your reason.` : yesOrNo;
-  }
-  if (options.length === 0) return '';
-  const list = options.map((option, index) => `${index + 1}. ${option.label}`).join('\n');
-  return `${list}\n\nQuote this message with the number or name of your choice.`;
-}
-
 function textRequest(
   title: string,
   question: string,
   options: readonly NormalizedOption[],
+  kind: 'approval' | 'question',
   missing: string | undefined,
 ): string {
-  return [`**${title}**`, question, missing, howToAnswer(options)].filter(Boolean).join('\n\n');
+  return [`**${title}**`, question, missing, answerInstructions(options, kind)].filter(Boolean).join('\n\n');
 }
 
 /**
@@ -711,9 +702,7 @@ function requestPictures(
 }
 
 function picturesMissing(named: number): string {
-  return named === 1
-    ? "I couldn't attach the picture that goes with this."
-    : "I couldn't attach the pictures that go with this.";
+  return named === 1 ? 'I couldn’t attach the picture.' : 'I couldn’t attach the pictures.';
 }
 
 function textOutcome({ title, question, resolution }: TerminalApprovalCard): string {
@@ -1363,7 +1352,11 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
     // Extract reply context via platform-specific hook
     if (config.extractReplyContext && message.raw) {
       const replyTo = config.extractReplyContext(message.raw as Record<string, unknown>);
-      if (replyTo) serialized.replyTo = replyTo;
+      if (replyTo) {
+        // Unknown authors can include old host snapshots. Only a named member bypasses redaction.
+        serialized.replyTo =
+          replyTo.senderId && !replyTo.self ? replyTo : { ...replyTo, text: requestExcerpt(replyTo.text) };
+      }
     }
     if (config.extractMentions && message.raw) {
       const mentions = config.extractMentions(message.raw as Record<string, unknown>);
@@ -1418,7 +1411,7 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
             self,
             sender: target.fullName || target.userName || target.userId,
             senderId: target.userId,
-            excerpt: excerpt(reaction.message.text),
+            excerpt: excerpt(self ? requestExcerpt(reaction.message.text) : reaction.message.text),
           },
         },
       },
@@ -1814,8 +1807,9 @@ export function createChatSdkBridge(config: ChatSdkBridgeConfig): ChannelAdapter
           const asked = typeof question === 'string' ? question : '';
           // Every word of it shown, the options' labels too; answers match the stored options.
           const shown = options.map((option) => ({ ...option, label: escape(option.label) }));
+          const kind = content.fromAgent === true ? 'question' : 'approval';
           const posted = await postWithPictures(tid, pictures, (missing) => ({
-            markdown: transformText(textRequest(escape(title), escape(asked), shown, missing)),
+            markdown: transformText(textRequest(escape(title), escape(asked), shown, kind, missing)),
           }));
           return rememberRequest(platformId, questionId, posted);
         }

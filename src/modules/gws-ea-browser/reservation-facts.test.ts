@@ -63,10 +63,10 @@ it('shows the exact reservation and explicit no-commitment terms on its approval
   expect(card).toContain('Party size: 2');
   expect(card).toContain('Reservation time: Oct 20, 2026, 7:00 PM through 8:30 PM UTC\n');
   expect(card).toContain(free.noCommitmentTerms);
-  expect(card).not.toContain('One-time retail purchase');
+  expect(card).not.toContain('One-time purchase');
   // The principal reads the button the host will press and the item as the site names it, never internal ids.
   expect(card).toContain('Button I\'ll press: "Reserve"');
-  expect(card).toContain('Item: "Dinner for two"; quantity 1\n');
+  expect(card).toContain('Item: "Dinner for two" × 1\n');
   expect(card).toContain('Venue: "Bistro"\n');
   expect(card).not.toMatch(/Commit control|merchant id|venue-1/u);
 });
@@ -132,7 +132,7 @@ it('shows a needed-by deadline and a trial conversion on the principal’s clock
     () => 'America/Los_Angeles',
   );
   expect(card).toContain('Needed by: Oct 20, 2026, 11:59 PM Los Angeles time');
-  expect(card).toContain('Trial conversion: Nov 15, 2026, 12:00 AM Los Angeles time');
+  expect(card).toContain('Trial ends: Nov 15, 2026, 12:00 AM Los Angeles time');
 });
 
 it('renders each card moment on its own clock across a trip and return', async () => {
@@ -166,10 +166,10 @@ it('renders each card moment on its own clock across a trip and return', async (
     },
     clock,
   );
-  expect(card).toContain('Earlier purchase here, tried Nov 9, 2026, 12:00 PM Los Angeles time');
+  expect(card).toContain('You told me the earlier purchase on Nov 9, 2026, 12:00 PM Los Angeles time');
   expect(card).toContain('Needed by: Nov 12, 2026, 10:00 AM Brussels time');
   expect(card).toContain('Cancellation deadline: Nov 12, 2026, 9:00 AM Brussels time');
-  expect(card).toContain('Trial conversion: Nov 16, 2026, 12:00 AM Los Angeles time');
+  expect(card).toContain('Trial ends: Nov 16, 2026, 12:00 AM Los Angeles time');
 });
 
 /** An unreviewed venue's own booking with a no-show fee, as the generic signature reads it. */
@@ -222,6 +222,37 @@ const booking: PurchaseFacts = {
   },
 };
 
+it('states a repeated policy and matching total once, but keeps a distinct deposit and cancellation terms', async () => {
+  const { renderPurchaseCard, NO_EARLIER_PURCHASES } = await import('./cards.js');
+  const render = (facts: PurchaseFacts) => renderPurchaseCard(facts, {}, NO_EARLIER_PURCHASES, () => 'UTC');
+  const terms = 'No-show fee of $25 per person';
+  const fee = { ...booking.commitments[0], terms, trigger: terms, cancellationTerms: terms };
+  const matching = render({ ...booking, commitments: [fee] });
+  expect(matching.match(/\$0\.00/gu)).toHaveLength(1);
+  expect(matching.split(terms)).toHaveLength(2);
+  expect(matching).toContain('No-show fee: "No-show fee of $25 per person"');
+  expect(matching).not.toContain('conditional_fee');
+  const deposit = render({
+    ...booking,
+    totalMinor: 8200,
+    dueNowMinor: 2500,
+    commitments: [
+      {
+        kind: 'deposit',
+        terms: 'Due when you book',
+        amountMinor: 2500,
+        trigger: 'Booking this table',
+        cancellationTerms: 'Cancel a day ahead',
+      },
+    ],
+  });
+  expect(deposit).toContain('Total: $82.00 (USD)\nDue now: $25.00');
+  expect(deposit).toContain('Deposit: "Due when you book"');
+  expect(deposit).toContain('Amount: $25.00 total');
+  expect(deposit).toContain('Applies when: "Booking this table"');
+  expect(deposit).toContain('Cancellation terms: "Cancel a day ahead"');
+});
+
 it("shows an unreviewed booking's account, quoted items, note and time, naming the assistant's address and no internal id", async () => {
   const { renderPurchaseCard, NO_EARLIER_PURCHASES } = await import('./cards.js');
   const card = renderPurchaseCard(
@@ -239,15 +270,14 @@ it("shows an unreviewed booking's account, quoted items, note and time, naming t
     'Account: guest checkout',
     "Contact email: your assistant's email",
     'Item: "Party size 2"',
-    'Total: $0.00 (USD)',
-    'Due now: $0.00',
+    'Total due now: $0.00 (USD)',
     'Payment: "Card on file: Visa ending in 4242"',
     'Note: "One guest is allergic to peanuts"',
     'Venue: "Trattoria Remy"',
     'Party size: 2',
     'Time: Oct 24, 2026, 7:00 PM GMT-7 (Oct 24, 2026, 10:00 PM New York time)',
-    'Amount due later/exposure: $25.00 per person × 2',
-    'Possible duplicate: An earlier purchase on this site has no recorded outcome.',
+    'Amount: $25.00 per person × 2',
+    'Possible duplicate. An earlier purchase here is still unconfirmed.',
   ])
     expect(card).toContain(line);
   expect(card).not.toMatch(/attempt-|authority-/u);
@@ -286,14 +316,14 @@ it("names earlier purchases on a reviewed card by count and time, never by id, a
     () => 'America/Los_Angeles',
   );
   for (const line of [
-    'Earlier purchase here, tried Oct 17, 2026, 3:04 PM Los Angeles time: I recorded it as not placed, from what you told me.',
-    "Earlier purchase here, tried Oct 16, 2026, 10:30 AM Los Angeles time: I recorded it as not placed, from the merchant's email.",
-    'Possible duplicate: 2 earlier purchases on this site have no recorded outcome. Approving permits exactly one new attempt and may buy the same thing twice.',
+    'You told me the earlier purchase on Oct 17, 2026, 3:04 PM Los Angeles time didn’t go through.',
+    'The merchant emailed to say the earlier purchase on Oct 16, 2026, 10:30 AM Los Angeles time didn’t go through.',
+    'Possible duplicate. 2 purchases here are still unconfirmed. Approving lets me try once more. You could pay twice.',
   ])
     expect(card).toContain(line);
   expect(card).not.toMatch(/attempt-|authority-/u);
   expect(renderPurchaseCard(free, {}, NO_EARLIER_PURCHASES, () => 'UTC')).not.toMatch(
-    /Earlier purchase|Possible duplicate/u,
+    /earlier purchase|Possible duplicate/iu,
   );
   const own = renderPurchaseCard(
     { ...free, account: 'Aya.Web@example.test' },
@@ -358,13 +388,14 @@ it('renders screenshot-reviewed generic cards honestly, omitting unread amounts 
     },
   };
   const card = renderPurchaseCard(reviewed, {}, NO_EARLIER_PURCHASES, () => 'America/Los_Angeles');
-  expect(card).toContain("couldn't read every detail automatically. Check the attached screenshot before approving.");
+  expect(card).toContain('Check the screenshot before approving.');
   expect(card).toContain('Button I\'ll press: "Reserve now"');
   expect(card).toContain('Total: $86.13 (USD)');
   expect(card).toContain('Payment: "Pay with the property"');
-  expect(card).toContain('Could not verify automatically: the items, the amount due now, the contact email.');
+  expect(card).toContain('I couldn’t verify the items, the amount due now, the contact email.');
   expect(card).not.toContain('Due now:');
-  expect(card).not.toContain('Due later: none shown');
+  expect(card).not.toContain('No hold, deposit, fee, trial, or subscription shown.');
+  expect(card).not.toContain('Total due now:');
   expect(card).not.toContain('Contact email:');
 
   // Even when currency/total are completely unread, rendering never throws.
@@ -383,7 +414,7 @@ it('renders screenshot-reviewed generic cards honestly, omitting unread amounts 
     NO_EARLIER_PURCHASES,
     () => 'UTC',
   );
-  expect(withoutTotal).toContain('Could not verify automatically: the total, the payment terms.');
-  expect(withoutTotal).not.toContain('Total:');
+  expect(withoutTotal).toContain('I couldn’t verify the total, the payment terms.');
+  expect(withoutTotal).not.toMatch(/Total(?: due now)?:/u);
   expect(withoutTotal).not.toContain('Payment:');
 });

@@ -236,7 +236,8 @@ describe('asking the principal for consent', () => {
     expect(sent).toHaveLength(1);
     expect(sent[0].platformId).toBe('spaces/principal');
     expect(approval.title).toBe('Agree to this on join.example?');
-    expect(approval.question).toContain(`join.example asks me to agree to this:\n"${WORDING}"`);
+    expect(approval.question.startsWith(`"${WORDING}"\n`)).toBe(true);
+    expect(approval.question).toContain('If the wording changes, I’ll ask again.');
     expect(approval.question).toContain('until you ask me to stop');
     // The card names the errand in the principal's words, never its internal thread.
     expect(approval.question.endsWith(`\n\n${ERRAND_ORIGIN_LINE}`)).toBe(true);
@@ -548,6 +549,15 @@ describe('asking the principal for consent', () => {
     expect(await stop(WORDING, laterJob.id)).not.toBe(first);
   });
 
+  it('shows the full site even when it will not fit in a consent heading', async () => {
+    const site = 'a'.repeat(52) + '.example';
+    const id = await stop(WORDING, job.id, site, 'https://' + site);
+    await ask(id, 'long-site');
+    const [card] = await approvals();
+    expect(card.title).toBe('Agree to these terms?');
+    expect(card.question).toContain(site);
+  });
+
   it('approves a wording the principal already agreed to on that site and frame origin without a card, and asks again anywhere else', async () => {
     const first = await stop();
     await ask(first, 'consent-1');
@@ -567,7 +577,7 @@ describe('asking the principal for consent', () => {
       cards.find((approval) => (JSON.parse(approval.payload) as { stopId?: unknown }).stopId === stopId);
     expect(cards).toHaveLength(2);
     expect(card(elsewhere)?.title).toBe('Agree to this on other.example?');
-    expect(card(widget)?.question).toContain('It is in a form from "https://widgets.example".');
+    expect(card(widget)?.question).toContain('Form from "https://widgets.example"');
     expect(sent).toHaveLength(3);
   });
 

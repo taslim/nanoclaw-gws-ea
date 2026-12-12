@@ -5,7 +5,8 @@
  *
  *   - an order, booking or confirmation number, with thank-you or confirmation wording beside it;
  *   - what the document says was charged: a total, a payment or a deposit with its amount;
- *   - schema.org Order or Reservation data, whose reference needs no wording beside it.
+ *   - schema.org Order or Reservation data. Processing orders need visible order confirmation.
+ *     Fulfillment and confirmed reservations stand on their own.
  *
  * A charge is only ever what a document states: a waitlist number or a $0.00 registration charged nothing.
  */
@@ -37,14 +38,29 @@ const LABEL_WORDS = 4;
 export const TOTAL_WORD = String.raw`(?<!\bsub[\s-]?)\btotal\b`;
 
 /** Vocabulary is data: widen or narrow it here. */
-const CONFIRMATION_VOCABULARY = {
-  confirmed:
-    /\bthank(?:s|\s+you)\b|\b(?:order|booking|reservation|appointment|registration|purchase|payment|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:all\s+set|booked|confirmed|registered)\b|\bconfirmation\b/iu,
-  /** A labelled number: the label, then a token of letters, digits and dashes that holds a digit. */
-  reference:
-    /\b(?:order|confirmation|booking|reservation|reference|receipt|transaction|ticket|registration)\s*(?:number|no\.?|num|#|id|code)?\s*[:#]?\s*#?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,39})\b/iu,
-  charge: new RegExp(String.raw`${TOTAL_WORD}|\b(?:paid|charged|payment|deposit)\b`, 'iu'),
-} as const satisfies Record<string, RegExp>;
+function confirmationWords(purpose: 'order' | 'charge') {
+  const payment = purpose === 'charge' ? '|payment' : '';
+  const paymentReferences = purpose === 'charge' ? '|receipt|transaction' : '';
+  const completion = purpose === 'charge' ? 'all\\s+set|booked|confirmed|registered' : 'booked|registered';
+  const confirmation =
+    purpose === 'charge'
+      ? String.raw`\bconfirmation\b`
+      : String.raw`\b(?:order|booking|reservation|registration|ticket|purchase)\s+confirmation\b|\bthank(?:s|\s+you)\s+for\s+(?:your\s+|the\s+)?(?:order|booking|reservation|registration|purchase)\b`;
+  return {
+    confirmed: new RegExp(
+      String.raw`\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:${completion})\b|${confirmation}`,
+      'iu',
+    ),
+    /** A labelled number: the label, then a token of letters, digits and dashes that holds a digit. */
+    reference: new RegExp(
+      String.raw`\b(?:order|confirmation|booking|reservation|reference${paymentReferences}|ticket|registration)\s*(?:number|no\.?|num|#|id|code)?\s*[:#]?\s*#?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,39})\b`,
+      'giu',
+    ),
+  };
+}
+const ORDER_WORDS = confirmationWords('order');
+const CHARGE_WORDS = confirmationWords('charge');
+const CHARGE_LABEL = new RegExp(String.raw`${TOTAL_WORD}|\b(?:paid|charged|payment|deposit)\b`, 'iu');
 
 const SYMBOLS: Readonly<Record<string, string>> = { $: 'USD', '€': 'EUR', '£': 'GBP', '¥': 'JPY', '₹': 'INR' };
 const CODES = 'USD|EUR|GBP|CAD|AUD|NZD|JPY|CHF|INR|MXN|SGD|HKD';
@@ -85,7 +101,7 @@ function toLines(text: string): string[] {
 function textCharges(lines: readonly string[]): ConfirmationCharge[] {
   const found: ConfirmationCharge[] = [];
   lines.forEach((line, index) => {
-    if (!CONFIRMATION_VOCABULARY.charge.test(line)) return;
+    if (!CHARGE_LABEL.test(line)) return;
     const own = statedAmounts(line);
     if (own.length) {
       found.push(...own);
@@ -128,6 +144,8 @@ function priceCharges(value: unknown, currency: unknown): ConfirmationCharge[] {
 /** The references and charges of a document's schema.org Order or Reservation data; undefined when it has none. */
 function structuredEvidence(
   sources: readonly string[],
+  purpose: 'charge' | 'order' | 'baseline',
+  lines: readonly string[],
 ): { references: string[]; charges: ConfirmationCharge[] } | undefined {
   let found: { references: string[]; charges: ConfirmationCharge[] } | undefined;
   for (const source of sources) {
@@ -143,6 +161,20 @@ function structuredEvidence(
         (type): type is string => typeof type === 'string',
       );
       if (!types.some((type) => STRUCTURED_TYPE.test(type))) continue;
+      if (purpose === 'order') {
+        // Fulfillment is evidence that an order exists. Processing alone can still precede payment.
+        const order = types.some((type) => /^(?:https?:\/\/schema\.org\/)?Order$/u.test(type));
+        const status = order ? node.orderStatus : node.reservationStatus;
+        const placed = order
+          ? /^(?:https?:\/\/schema\.org\/)?Order(?:Delivered|InTransit|PickupAvailable)$/u
+          : /^(?:https?:\/\/schema\.org\/)?ReservationConfirmed$/u;
+        if (typeof status !== 'string') continue;
+        const acknowledged =
+          order &&
+          /^(?:https?:\/\/schema\.org\/)?OrderProcessing$/u.test(status) &&
+          lines.some((line) => ORDER_WORDS.confirmed.test(line));
+        if (!placed.test(status) && !acknowledged) continue;
+      }
       found ??= { references: [], charges: [] };
       for (const value of [node.orderNumber, node.confirmationNumber, node.reservationNumber, node.reservationId]) {
         if (typeof value === 'string' && REFERENCE_SHAPE.test(value.trim())) found.references.push(value.trim());
@@ -158,16 +190,37 @@ function structuredEvidence(
   return found;
 }
 
-const ALL_REFERENCES = new RegExp(CONFIRMATION_VOCABULARY.reference.source, 'giu');
-
-/** Every confirmation reference in a document (structured data and, when confirmed-worded, all labelled text references). */
-export function confirmationReferences(text: string, structuredSources: readonly string[]): string[] {
+// A processor may show a transaction number and say “Payment successful” while the
+// merchant is still collecting details. Keep that evidence for charge detection,
+// but require independent order wording for visible references and processing orders.
+export function confirmationReferences(
+  text: string,
+  structuredSources: readonly string[],
+  purpose: 'charge' | 'order' | 'baseline' = 'charge',
+): string[] {
   const lines = toLines(text);
-  const structured = structuredEvidence(structuredSources);
-  const references = [...(structured?.references ?? [])];
-  if (lines.some((line) => CONFIRMATION_VOCABULARY.confirmed.test(line))) {
+  return referencesIn(lines, structuredEvidence(structuredSources, purpose, lines)?.references ?? [], purpose);
+}
+
+function referencesIn(
+  lines: string[],
+  structured: readonly string[],
+  purpose: 'charge' | 'order' | 'baseline',
+): string[] {
+  const references = [...structured];
+  if (purpose === 'order')
+    lines = lines.map((line) =>
+      line
+        .replace(/\bthank(?:s|\s+you)\s+for\s+(?:your\s+|the\s+)?(?:payment|paying)\b/giu, ' ')
+        .replace(/\b(?:payment|transaction|card)\s+(?:confirmation|reference|receipt)\b/giu, ' '),
+    );
+  const words = purpose === 'order' ? ORDER_WORDS : CHARGE_WORDS;
+  const confirmed = purpose === 'baseline' || lines.some((line) => words.confirmed.test(line));
+  if (confirmed || lines.some((line) => /\bthank(?:s|\s+you)\b/iu.test(line))) {
     for (const line of lines) {
-      for (const match of line.matchAll(ALL_REFERENCES)) {
+      for (const match of line.matchAll(words.reference)) {
+        // A bare "Thank you" and an unspecified confirmation can both come from the payment processor.
+        if (purpose === 'order' && !confirmed && /^(?:confirmation|reference)\b/iu.test(match[0])) continue;
         if (match[1]) references.push(match[1]);
       }
     }
@@ -187,10 +240,11 @@ export function confirmationEvidence(
   address: string,
   text: string,
   structuredSources: readonly string[],
+  purpose: 'charge' | 'order' = 'charge',
 ): ConfirmationEvidence | undefined {
   const lines = toLines(text);
-  const structured = structuredEvidence(structuredSources);
-  const reference = confirmationReferences(text, structuredSources)[0];
+  const structured = structuredEvidence(structuredSources, purpose, lines);
+  const reference = referencesIn(lines, structured?.references ?? [], purpose)[0];
   if (!reference || !URL.canParse(address)) return undefined;
   const url = new URL(address);
   const charged = largest([...(structured?.charges ?? []), ...textCharges(lines)]);
@@ -203,14 +257,18 @@ export function confirmationEvidence(
 }
 
 /** A document that went away, navigated or never answered within its bound has none. */
-async function readFrame(frame: Frame): Promise<ConfirmationEvidence | undefined> {
+export async function readConfirmationDocument(
+  frame: Frame,
+): Promise<{ address: string; text: string; structured: string[] } | undefined> {
   /* eslint-disable no-catch-all/no-catch-all -- what was pressed already ran: a document that cannot be read confirms nothing */
   try {
+    const address = frame.url();
     const [text, structured] = await Promise.all([
       frame.locator('body').innerText({ timeout: READ_TIMEOUT_MS }),
       frame.locator('script[type="application/ld+json" i]').allTextContents(),
     ]);
-    return confirmationEvidence(frame.url(), text, structured);
+    if (frame.isDetached() || frame.url() !== address) return undefined;
+    return { address, text, structured };
   } catch (_error) {
     return undefined;
   }
@@ -236,10 +294,14 @@ export function showsCharge(evidence: ConfirmationEvidence): boolean {
 }
 
 /** The main document's evidence first; a document that confirms nothing is left out. */
-export async function readConfirmations(page: Page): Promise<ConfirmationEvidence[]> {
-  return (await Promise.all(page.frames().map(readFrame))).filter(
-    (evidence): evidence is ConfirmationEvidence => evidence !== undefined,
-  );
+export async function readConfirmations(
+  page: Page,
+  purpose: 'charge' | 'order' = 'charge',
+): Promise<ConfirmationEvidence[]> {
+  const documents = await Promise.all(page.frames().map(readConfirmationDocument));
+  return documents
+    .map((doc) => doc && confirmationEvidence(doc.address, doc.text, doc.structured, purpose))
+    .filter((evidence): evidence is ConfirmationEvidence => evidence !== undefined);
 }
 
 /**
@@ -263,8 +325,9 @@ export async function readConfirmationBaseline(
           frame.locator('body').innerText({ timeout: READ_TIMEOUT_MS }),
           frame.locator('script[type="application/ld+json" i]').allTextContents(),
         ]);
+        if (frame.url() !== address && (eligible(address) || eligible(frame.url()))) complete = false;
         if (URL.canParse(frame.url())) {
-          for (const reference of confirmationReferences(text, structured)) references.add(reference);
+          for (const reference of confirmationReferences(text, structured, 'baseline')) references.add(reference);
         }
       } catch (_error) {
         if (!frame.isDetached() && eligible(address)) complete = false;

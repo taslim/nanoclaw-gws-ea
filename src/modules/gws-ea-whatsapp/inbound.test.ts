@@ -149,28 +149,60 @@ describe('durable WhatsApp inbound and trusted context', () => {
     expect(h.content()[0].text).toBe('A reply');
     expect(h.messages()[0].isMention).toBe(true);
   });
-  it('names a quoted member by their name, with their key', async () => {
-    await h.start();
-    await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', 'Friday works')] });
+  it.each([
+    'Finish this step in Link\nOpen app.example\nhttps://app.example/action/private',
+    'Open Link\nhttps://app.example/action/private\nReact 👎 to cancel this payment.',
+  ])('keeps the reply and reaction but drops private details from a replaced payment request (%#)', async (text) => {
+    const adapter = await h.start();
+    const id = await adapter.deliver('team@g.us', null, {
+      kind: 'chat',
+      content: { text },
+      deliveryId: 'verify',
+    });
     await h.socket().emit('messages.upsert', {
       type: 'notify',
       messages: [
-        incoming('answer', '', {
-          key: { id: 'answer', remoteJid: 'team@g.us', participant: '14000@lid' },
-          pushName: 'Maya',
-          message: {
-            extendedTextMessage: { text: 'Agreed', contextInfo: { stanzaId: 'original', participant: '12000@lid' } },
-          },
+        incoming('reply', '', { message: { extendedTextMessage: { text: 'All set', contextInfo: { stanzaId: id } } } }),
+        incoming('reaction', '', {
+          message: { reactionMessage: { key: { remoteJid: 'team@g.us', id, fromMe: true }, text: '👍' } },
         }),
       ],
     });
-    expect(h.content()[1].replyTo).toEqual({
-      id: 'original',
-      text: 'Friday works',
-      sender: 'Pat',
-      senderId: 'whatsapp:12000',
-    });
+    expect(h.content()).toContainEqual(
+      expect.objectContaining({ text: 'All set', replyTo: expect.objectContaining({ id, text: '' }) }),
+    );
+    expect(h.content()).toContainEqual(
+      expect.objectContaining({
+        reaction: expect.objectContaining({ target: expect.objectContaining({ excerpt: '' }) }),
+      }),
+    );
+    expect(JSON.stringify(h.content())).not.toContain('app.example');
   });
+  it.each(['Friday works', 'Cancel payment at https://merchant.example/help'])(
+    'preserves a member’s own words, name and key for “%s”',
+    async (text) => {
+      await h.start();
+      await h.socket().emit('messages.upsert', { type: 'notify', messages: [incoming('original', text)] });
+      await h.socket().emit('messages.upsert', {
+        type: 'notify',
+        messages: [
+          incoming('answer', '', {
+            key: { id: 'answer', remoteJid: 'team@g.us', participant: '14000@lid' },
+            pushName: 'Maya',
+            message: {
+              extendedTextMessage: { text: 'Agreed', contextInfo: { stanzaId: 'original', participant: '12000@lid' } },
+            },
+          }),
+        ],
+      });
+      expect(h.content()[1].replyTo).toEqual({
+        id: 'original',
+        text,
+        sender: 'Pat',
+        senderId: 'whatsapp:12000',
+      });
+    },
+  );
   it('never repeats an unknown quote’s claimed sender or text', async () => {
     await h.start();
     await h.socket().emit('messages.upsert', {
