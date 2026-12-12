@@ -145,7 +145,7 @@ Deliver to "1 Example Road, Lagos"
 Pay with Visa debit ••1234
 Full details
 https://assistant.example/connections/held/example
-Quote expires Jan 1, 2030, 1:05 PM WAT
+Chowdeck quote expires Jan 1, 2030, 1:05 PM Lagos time
 ```
 
 The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-tools) by checkout ID and fingerprint. The quote deadline comes from Chowdeck. Changing the wording never extends the quote or changes the approval.

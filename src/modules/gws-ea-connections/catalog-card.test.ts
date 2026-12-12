@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { catalogCard } from './catalog-card.js';
 import { catalogOutput } from './catalog-output.js';
+import { canonicalArgsHash } from './canonical.js';
 import type { RecentRelayResult } from './store.js';
 import { chowdeckExample, chowdeckArgs, structuredResult, linkMethodsExample } from './testing/catalog-examples.js';
 import pinnedLink from './testing/link-tools.json' with { type: 'json' };
 
 const now = Date.parse('2030-01-01T12:00:00Z');
-function row(toolName: string, result: unknown): RecentRelayResult {
-  return { id: 'call', toolName, outcomeJson: JSON.stringify(result), updatedAt: new Date(now).toISOString() };
+function row(toolName: string, result: unknown, args: Record<string, unknown> = {}): RecentRelayResult {
+  return {
+    id: 'call',
+    toolName,
+    argsHash: canonicalArgsHash(args).hash,
+    outcomeJson: JSON.stringify(result),
+    updatedAt: new Date(now).toISOString(),
+  };
 }
 function quoteRow(body: ReturnType<typeof chowdeckExample>) {
   return row('prepare_checkout', structuredResult(body));
@@ -40,6 +47,18 @@ describe('Chowdeck approval contract', () => {
         'Pay with Visa debit ••1234',
       ],
       quoteExpiresAt: '2030-01-01T12:05:00.000Z',
+    });
+  });
+
+  it('shows the canonical street even when it happens to appear inside a different house number', () => {
+    const body = chowdeckExample();
+    body.data.quote.destination.pretty_name = '11 Example Road, Lagos';
+    expect(confirm([quoteRow(body)])).toMatchObject({
+      lines: expect.arrayContaining(['Deliver to "1 Example Road, Lagos"', 'Address label · "11 Example Road, Lagos"']),
+    });
+    body.data.quote.destination.pretty_name = 'Home, 1 Example Road, Lagos';
+    expect(confirm([quoteRow(body)])).toMatchObject({
+      lines: expect.arrayContaining(['Deliver to "1 Example Road, Lagos"', 'Address label · "Home"']),
     });
   });
 
@@ -198,7 +217,7 @@ describe('other catalog approval contracts', () => {
         },
       ],
     };
-    const render = (value: unknown) =>
+    const render = (value: unknown, store = 'books.myshopify.com') =>
       catalogCard(
         'shop',
         'complete_checkout',
@@ -207,7 +226,7 @@ describe('other catalog approval contracts', () => {
           id: 'checkout1',
           checkout: { payment: { instruments: [{ ...instrument, selected: true }] } },
         },
-        [row('get_checkout', { structuredContent: value })],
+        [row('get_checkout', { structuredContent: value }, { shop: store, id: 'checkout1' })],
         now,
       );
     expect(render(checkout)).toMatchObject({
@@ -219,6 +238,7 @@ describe('other catalog approval contracts', () => {
         'Review the payment method and store terms before approving.',
       ],
     });
+    expect(render(checkout, 'another.myshopify.com').kind).toBe('fallback');
     for (const fields of [
       { id: 'checkout10' },
       { status: 'completed' },
@@ -238,7 +258,20 @@ describe('other catalog approval contracts', () => {
         [],
         now,
       ),
-    ).toEqual({ kind: 'full', title: 'Create this page in Notion?', lines: ['"Weekly plan"', '"Draft"'] });
+    ).toEqual({
+      kind: 'full',
+      title: 'Create this page in Notion?',
+      lines: ['Title · "Weekly plan"', 'Content · "Draft"'],
+    });
+    expect(
+      catalogCard(
+        'notion',
+        'notion-create-pages',
+        { pages: [{ properties: { title: 'Agenda' }, content: 'Notes' }, { properties: { title: 'Decisions' } }] },
+        [],
+        now,
+      ),
+    ).toMatchObject({ lines: ['Page 1 · "Agenda"', 'Content · "Notes"', 'Page 2 · "Decisions"'] });
     expect(
       catalogCard('granola', 'create_folder', { title: 'Research', description: 'Team interviews' }, [], now),
     ).toEqual({

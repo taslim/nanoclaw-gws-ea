@@ -152,11 +152,13 @@ function chowdeckQuote(body: unknown): ChowdeckQuote | undefined {
   }
   if (total !== amounts.total) return;
   if (breakdown.length > 1) lines.push(breakdown.join(' · '));
-  let address = destination.pretty_name;
-  for (const part of [destination.street, destination.city]) {
-    if (!address.includes(part)) address += `, ${part}`;
-  }
+  const address = `${destination.street}, ${destination.city}`;
   lines.push(`Deliver to ${quoteForCard(address)}`);
+  const suffix = `, ${address}`;
+  const label = destination.pretty_name.endsWith(suffix)
+    ? destination.pretty_name.slice(0, -suffix.length)
+    : destination.pretty_name;
+  if (label && label !== address && label !== destination.street) lines.push(`Address label · ${quoteForCard(label)}`);
   const masked = /^(Visa|Mastercard|Verve) (debit|credit) card ending (?:in|with) (\d{4})$/iu.exec(payment.label);
   const method = masked ? `${masked[1]} ${masked[2]} ••${masked[3]}` : quoteForCard(payment.label);
   lines.push(`Pay with ${payment.split_payment_with_wallet ? 'your wallet and ' : ''}${method}`);

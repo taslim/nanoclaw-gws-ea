@@ -39,7 +39,7 @@ export const TOTAL_WORD = String.raw`(?<!\bsub[\s-]?)\btotal\b`;
 /** Vocabulary is data: widen or narrow it here. */
 function confirmationWords(purpose: 'order' | 'charge') {
   const payment = purpose === 'charge' ? '|payment' : '';
-  const transaction = purpose === 'charge' ? '|transaction' : '';
+  const paymentReferences = purpose === 'charge' ? '|receipt|transaction' : '';
   return {
     confirmed: new RegExp(
       String.raw`\bthank(?:s|\s+you)\b|\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:all\s+set|booked|confirmed|registered)\b|\bconfirmation\b`,
@@ -47,7 +47,7 @@ function confirmationWords(purpose: 'order' | 'charge') {
     ),
     /** A labelled number: the label, then a token of letters, digits and dashes that holds a digit. */
     reference: new RegExp(
-      String.raw`\b(?:order|confirmation|booking|reservation|reference|receipt${transaction}|ticket|registration)\s*(?:number|no\.?|num|#|id|code)?\s*[:#]?\s*#?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,39})\b`,
+      String.raw`\b(?:order|confirmation|booking|reservation|reference${paymentReferences}|ticket|registration)\s*(?:number|no\.?|num|#|id|code)?\s*[:#]?\s*#?\s*((?=[A-Z0-9-]*\d)[A-Z0-9][A-Z0-9-]{2,39})\b`,
       'giu',
     ),
   };

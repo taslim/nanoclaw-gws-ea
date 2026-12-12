@@ -36,7 +36,7 @@ import { readWebPolicy } from '../gws-ea-web/policy.js';
 import type { WebReadiness } from '../gws-ea-web/runtime.js';
 import { canonicalArgsHash } from './canonical.js';
 import { catalogEntryFor } from './catalog.js';
-import { catalogCard, type CatalogCard } from './catalog-card.js';
+import { catalogCard, shopCheckoutContext, type CatalogCard } from './catalog-card.js';
 import {
   capUtf16,
   escapeInvisibleChars,
@@ -346,7 +346,7 @@ async function presentCall(
     if (!source || (host && source.text.length <= APP_CONTEXT_STORAGE_MAX)) {
       const deadline =
         preview.kind === 'linked' && preview.quoteExpiresAt && preview.quoteExpiresAt < options.expiresAt
-          ? `Quote expires ${formatLocalTimeWithZone(preview.quoteExpiresAt, await resolvePrincipalZoneAt(preview.quoteExpiresAt))}`
+          ? `Chowdeck quote expires ${formatLocalTimeWithZone(preview.quoteExpiresAt, await resolvePrincipalZoneAt(preview.quoteExpiresAt))}`
           : `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`;
       const question = [
         ...preview.lines,
@@ -358,7 +358,12 @@ async function presentCall(
       }
     }
   }
-  const appContext = matchNeedlesInRecent(needles, recent);
+  let candidates = recent;
+  if (entry?.id === 'shop' && input.tool.name === 'complete_checkout') {
+    const matching = shopCheckoutContext(input.args, recent);
+    candidates = matching ? [matching] : [];
+  }
+  const appContext = matchNeedlesInRecent(needles, candidates);
   const card = await buildHeldCallCard({
     ...options,
     readHostname,

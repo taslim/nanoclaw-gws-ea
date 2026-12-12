@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { quoteForCard } from '../../card-text.js';
 import { isRecord } from '../../gws-ea/validation.js';
+import { canonicalArgsHash } from './canonical.js';
 import type { CatalogEntryId } from './catalog.js';
 import { catalogOutput, displayText, hasOnly, readJson } from './catalog-output.js';
 import type { RecentRelayResult } from './store.js';
@@ -95,7 +96,7 @@ function notion(tool: string, args: Record<string, unknown>): CatalogCard {
   const { pages } = args;
   if (!hasOnly(args, ['pages']) || !Array.isArray(pages) || !pages.length) return changed;
   const lines: string[] = [];
-  for (const page of pages) {
+  for (const [index, page] of pages.entries()) {
     if (
       !isRecord(page) ||
       !hasOnly(page, ['properties', 'content']) ||
@@ -104,10 +105,10 @@ function notion(tool: string, args: Record<string, unknown>): CatalogCard {
       !displayText(page.properties.title)
     )
       return changed;
-    lines.push(quoteForCard(page.properties.title));
+    lines.push(`${pages.length === 1 ? 'Title' : `Page ${index + 1}`} · ${quoteForCard(page.properties.title)}`);
     if (page.content !== undefined) {
       if (!displayText(page.content)) return changed;
-      lines.push(quoteForCard(page.content));
+      lines.push(`Content · ${quoteForCard(page.content)}`);
     }
   }
   return {
@@ -236,6 +237,24 @@ function link(args: Record<string, unknown>, recent: readonly RecentRelayResult[
   };
 }
 
+/** The relay binds the exact shop and checkout ID on a read. A later update supersedes that read. */
+export function shopCheckoutContext(
+  args: Record<string, unknown>,
+  recent: readonly RecentRelayResult[],
+): RecentRelayResult | undefined {
+  const { shop, id } = args;
+  if (!displayText(shop) || typeof id !== 'string' || !id) return;
+  const expected = canonicalArgsHash({ shop, id }).hash;
+  for (const row of recent) {
+    if (!['get_checkout', 'update_checkout', 'create_checkout'].includes(row.toolName)) continue;
+    const result = readJson(row.outcomeJson);
+    if (!isRecord(result) || !isRecord(result.structuredContent) || result.structuredContent.id !== id) continue;
+    if (row.toolName === 'get_checkout' && row.argsHash === expected) return row;
+    return;
+  }
+  return;
+}
+
 function shop(args: Record<string, unknown>, recent: readonly RecentRelayResult[]): CatalogCard {
   const { shop, id, checkout } = args;
   if (
@@ -252,31 +271,29 @@ function shop(args: Record<string, unknown>, recent: readonly RecentRelayResult[
     return changed;
   const chosen: unknown = checkout.payment.instruments[0];
   if (!isRecord(chosen) || chosen.selected !== true) return changed;
-  for (const row of recent) {
-    if (!['get_checkout', 'update_checkout', 'create_checkout'].includes(row.toolName)) continue;
-    const result = readJson(row.outcomeJson);
-    if (!isRecord(result) || !isRecord(result.structuredContent) || result.structuredContent.id !== id) continue;
-    const output = catalogOutput('shop', row.toolName, result);
-    if (
-      output.kind !== 'checkout' ||
-      !output.instruments.some(
-        (instrument) => isRecord(instrument) && isDeepStrictEqual({ ...instrument, selected: true }, chosen),
-      )
+  const row = shopCheckoutContext(args, recent);
+  if (!row) return missing;
+  const result = readJson(row.outcomeJson);
+  if (!isRecord(result)) return missing;
+  const output = catalogOutput('shop', row.toolName, result);
+  if (
+    output.kind !== 'checkout' ||
+    !output.instruments.some(
+      (instrument) => isRecord(instrument) && isDeepStrictEqual({ ...instrument, selected: true }, chosen),
     )
-      return missing;
-    // Shop owns the wording of checkout_summary. Keep it intact and never print the instrument on the card.
-    return {
-      kind: 'linked',
-      title: 'Place this order through Shop?',
-      lines: [
-        quoteForCard(shop),
-        quoteForCard(output.summary),
-        'Review the payment method and store terms before approving.',
-      ],
-      source: { toolName: row.toolName, text: JSON.stringify(result.structuredContent) },
-    };
-  }
-  return missing;
+  )
+    return missing;
+  // Shop owns the wording of checkout_summary. Keep it intact and never print the instrument on the card.
+  return {
+    kind: 'linked',
+    title: 'Place this order through Shop?',
+    lines: [
+      quoteForCard(shop),
+      quoteForCard(output.summary),
+      'Review the payment method and store terms before approving.',
+    ],
+    source: { toolName: row.toolName, text: JSON.stringify(result.structuredContent) },
+  };
 }
 
 /** Catalog identity comes from the host. Neither a principal's app label nor an assistant's summary picks the copy. */

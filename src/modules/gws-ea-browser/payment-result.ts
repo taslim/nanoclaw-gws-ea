@@ -33,7 +33,11 @@ async function observeFrame(frame: Frame, checkout: Checkout): Promise<FrameObse
     return { progress: { kind: 'quiet' } };
   const document = await readConfirmationDocument(frame);
   if (!document || document.address !== url) return { progress: { kind: 'unreadable' } };
-  const progress = await readProgress(frame, merchant, document.text);
+  const progress = await readProgress(frame, merchant, document.text).catch((error: unknown) => {
+    // Playwright can reject isVisible when the checkout frame disappears between the two reads.
+    if (frame.isDetached() || frame.url() !== url) return { kind: 'unreadable' } as const;
+    throw error;
+  });
   if (frame.url() !== url || frame.isDetached()) return { progress: { kind: 'unreadable' } };
   return { progress, confirmation: confirmationEvidence(url, document.text, document.structured, 'order') };
 }

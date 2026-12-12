@@ -7,6 +7,15 @@ const lines = (...text: string[]): string => text.join('\n');
 const order = (data: Record<string, unknown>): string => JSON.stringify({ '@context': 'https://schema.org', ...data });
 
 describe('the confirmation reader', () => {
+  it('distinguishes a processor receipt from a confirmed order on the same page', () => {
+    const text = lines('Thank you!', 'Receipt #PAY-123', 'Complete order');
+    expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, text, [], 'charge')).toMatchObject({ reference: 'PAY-123' });
+    expect(
+      confirmationEvidence(PAGE, lines('Thank you for your order!', 'Receipt #PAY-123', 'Order #A-1234'), [], 'order'),
+    ).toMatchObject({ reference: 'A-1234' });
+  });
+
   it('reads a thank-you page with an order number and a charged total, leaving out the address query', () => {
     const evidence = confirmationEvidence(
       PAGE,

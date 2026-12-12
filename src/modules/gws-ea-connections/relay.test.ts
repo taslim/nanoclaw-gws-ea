@@ -23,7 +23,7 @@ import type { Session } from '../../types.js';
 import { EgressError } from '../gws-ea-egress/fetch.js';
 import { mainSession, seedMain } from '../gws-ea-matters/testing/main-conversation.js';
 import '../gws-ea-profile/index.js';
-import { canonicalJson, normalizeToolDefinition, toolDefinitionHash } from './canonical.js';
+import { canonicalArgsHash, canonicalJson, normalizeToolDefinition, toolDefinitionHash } from './canonical.js';
 import { ConnectionOperations } from './operations.js';
 import { createConnectionsRefresher } from './refresher.js';
 import { APP_RELAY_ACTION, registerRelayAction } from './relay-actions.js';
@@ -250,7 +250,9 @@ describe('host relay core', () => {
     });
     expect(fake.toolCalls).toEqual([{ name: 'search_menu', arguments: { query: 'pasta' }, bearer: SENTINEL_ACCESS }]);
     expect(endpoints.requests.filter((r) => r.method === 'GET' && r.path === '/mcp')).toEqual([]);
-    expect(await store.recentCompletedResults(app.id, 1)).toHaveLength(1);
+    expect(await store.recentCompletedResults(app.id, 1)).toMatchObject([
+      { toolName: 'search_menu', argsHash: canonicalArgsHash({ query: 'pasta' }).hash },
+    ]);
   });
 
   it('sends a call only under the approved definition, so a changed header mirroring is refused, not resent', async () => {

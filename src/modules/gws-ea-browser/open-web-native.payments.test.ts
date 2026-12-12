@@ -1214,6 +1214,33 @@ describeNative('open-web native browser payments E2E & security regressions', ()
     expect(await queue.store.hasCheckoutPageHold(job.id)).toBe(false);
   }, 45_000);
 
+  it('keeps looking for a receipt when the merchant frame detaches during the final button check', async () => {
+    serveNestedProcessorCheckout();
+    await gotoGuarded('https://events.example/e2e/checkout', 'detach-modal');
+    const merchant = frameAt('checkout-modal');
+    await merchant.locator('#done').evaluate((node) => (node.textContent = 'Payment successful'));
+    const button = merchant.getByRole('button', { name: 'Complete order' }).first();
+    const visible = button.isVisible.bind(button);
+    vi.spyOn(merchant, 'getByRole').mockReturnValueOnce(button);
+    vi.spyOn(button, 'first').mockReturnValueOnce(button);
+    vi.spyOn(button, 'isVisible').mockImplementationOnce(async () => {
+      await (await merchant.frameElement()).evaluate((node) => node.remove());
+      return visible();
+    });
+    const facts = { site: 'events.example', origin: 'https://accept.authorize.net' };
+    expect(await merchantPaymentProgress(page, facts)).toEqual({ kind: 'unreadable' });
+    expect(merchant.isDetached()).toBe(true);
+    await page.locator('body').evaluate((node) => (node.innerHTML = '<p>Order confirmed</p><p>Order #ARRIVED-123</p>'));
+    const progress = await waitForPaymentResult(
+      await makeContext('after-detach'),
+      page,
+      facts,
+      { kind: 'quiet' },
+      async (confirmations) => confirmations.find((item) => item.reference === 'ARRIVED-123')?.reference,
+    );
+    expect(progress).toEqual({ kind: 'placed', placed: 'ARRIVED-123' });
+  });
+
   it('ignores old and unrelated payment messages and stops checking on interruption', async () => {
     serveNestedProcessorCheckout();
     await gotoGuarded('https://events.example/e2e/checkout', 'evidence-nav');

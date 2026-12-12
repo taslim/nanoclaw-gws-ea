@@ -322,7 +322,7 @@ describe('held ask-first calls', () => {
       if (shape === 'recognized') {
         expect(card.title).toBe('Place this Chowdeck order for NGN 8,500?');
         expect(card.question).toContain('2 × "Jollof rice"');
-        expect(card.question).toContain('Quote expires ');
+        expect(card.question).toContain('Chowdeck quote expires ');
         expect(card.question).not.toMatch(
           /Unverified|checkout_|fingerprint|Earlier result|provider summary|confirm_checkout/,
         );
