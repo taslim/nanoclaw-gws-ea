@@ -730,6 +730,39 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       expect(posts()).toEqual([]);
     });
 
+    it.each([
+      { form: '', button: '', mode: 'script', allowed: false },
+      { form: 'action=""', button: '', mode: 'script', allowed: false },
+      { form: 'action="#checkout"', button: '', mode: 'script', allowed: false },
+      { form: 'action="/orders/place"', button: 'formaction=""', mode: 'script', allowed: false },
+      { form: '', button: 'formaction="/orders/place"', mode: 'script', allowed: true },
+      { form: '', button: '', mode: 'native', allowed: true },
+    ])(
+      'checks the declared destination for a $mode order with form [$form] and button [$button]',
+      async ({ form, button, mode, allowed }) => {
+        const place = 'https://tickets.example/orders/place';
+        const html = htmlPage(
+          'Tickets',
+          `<form method="post" ${form}><p>Festival pass × 1</p>
+          <input type="hidden" name="cart" value="free"><button ${button}>Place order</button></form>`,
+          mode === 'script'
+            ? `document.querySelector('form').onsubmit = (event) => {
+          event.preventDefault();
+          fetch(location.href, {method: 'POST', body: new URLSearchParams({cart: 'free'})}).catch(() => {});
+        };`
+            : '',
+        );
+        fixture.serve(place, ({ method }) => (method === 'POST' ? { status: 204 } : { body: html }));
+        await open(place);
+        const result = await run('submit-order', [{ kind: 'click', ...refIn(await observePage(page), 'Place order') }]);
+        await (await ensureBrowserNavigationGuard(page)).actionsSettled();
+        expect(posts()).toEqual(allowed ? [place] : []);
+        expect(result).toMatchObject(
+          allowed ? { reason: 'pressed' } : { reason: 'purchase_control', cause: 'pay_request' },
+        );
+      },
+    );
+
     it('admits a matching native free order document with its submit button and cart', async () => {
       const review = 'https://tickets.example/review';
       const place = 'https://tickets.example/orders/place';

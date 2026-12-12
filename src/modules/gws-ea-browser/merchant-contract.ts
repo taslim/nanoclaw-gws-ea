@@ -1,6 +1,6 @@
 import type { ElementHandle, Page } from 'playwright-core';
 import type { ReviewedMerchantFlow } from './control-policy.js';
-import type { CheckoutBox } from './control-facts.js';
+import type { CheckoutBox, CheckoutSubmission } from './control-facts.js';
 import type { FinancialCommitment, FreeCommitFacts, PurchaseFacts, ReservationFacts } from './fingerprint.js';
 
 /**
@@ -25,7 +25,7 @@ export interface CardNeeded {
  */
 export type MerchantCheckoutRead =
   | { status: 'ready'; facts: PurchaseFacts; element: ElementHandle; regions?: CheckoutRegions }
-  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle; submissionDigest?: string }
+  | { status: 'free'; facts: FreeCommitFacts; element: ElementHandle; submission?: CheckoutSubmission }
   | { status: 'card_needed'; needed: CardNeeded }
   | { status: 'facts_incomplete'; missing: readonly string[] }
   | { status: 'terms_unavailable' | 'checkout_lapsed' };

@@ -1,5 +1,5 @@
 import type { ElementHandle, Page } from 'playwright-core';
-import { ControlFactsUnavailableError, readCheckoutRegion } from './control-facts.js';
+import { ControlFactsUnavailableError, readCheckoutRegion, type CheckoutSubmission } from './control-facts.js';
 import {
   freeCommitBooks,
   isFreeReservation,
@@ -58,7 +58,7 @@ export interface FreeCheckout {
   /** The checkout origin. */
   readonly origin: string;
   /** Ephemeral form binding, kept out of the repeat-press facts and job history. */
-  readonly submissionDigest?: string;
+  readonly submission?: CheckoutSubmission;
   readonly facts: FreeCommitFacts | PurchaseFacts;
   /** Whether it books rather than buys, which spends a region watch's one booking. */
   readonly books: boolean;
@@ -90,7 +90,7 @@ export async function freeCheckoutOf(
     return {
       site: read.facts.site,
       origin: read.facts.origin,
-      submissionDigest: read.submissionDigest,
+      submission: read.submission,
       facts: read.facts,
       books: freeCommitBooks(read.facts),
       ...(read.facts.booking ? { booking: read.facts.booking } : {}),

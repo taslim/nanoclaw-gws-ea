@@ -3,6 +3,7 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
+import type { CheckoutSubmission } from './control-facts.js';
 import type { ActionClass, ReviewedMerchantFlow } from './control-policy.js';
 import type { HeldRequest } from './document-gate.js';
 import { genericCheckoutSignature } from './generic-signature.js';
@@ -86,7 +87,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   checkout:
     | {
         readonly origin: string;
-        readonly submissionDigest?: string;
+        readonly submission?: CheckoutSubmission;
         readonly allowedSites?: readonly string[];
       }
     | undefined,
@@ -119,9 +120,11 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
   )
     return undefined;
   const extraSites = new Set((checkout.allowedSites ?? []).map((site) => site.toLowerCase()));
-  const matches: PaymentAdmission['matches'] = (url, _resource, request) => {
+  const matches: PaymentAdmission['matches'] = (url, resource, request) => {
     if (kind === 'free') {
-      if (!checkout.submissionDigest || url.origin !== checkout.origin || request.body === undefined) return false;
+      const { submission } = checkout;
+      if (!submission || url.origin !== checkout.origin || request.body === undefined) return false;
+      if (resource === 'script' && submission.destination !== 'declared') return false;
       if (request.method === 'POST' && request.body) {
         const type = Object.entries(request.headers ?? {}).find(([key]) => key.toLowerCase() === 'content-type')?.[1];
         if (type?.split(';')[0].trim().toLowerCase() !== 'application/x-www-form-urlencoded') return false;
@@ -129,7 +132,7 @@ export async function approvedPress<Kind extends PaymentAdmission['kind']>(
       const digest = createHash('sha256')
         .update(JSON.stringify([request.method, url.href, request.body]))
         .digest('hex');
-      return digest === checkout.submissionDigest;
+      return digest === submission.digest;
     }
     if (url.origin === checkout.origin) return true;
     if (!extraSites.size) return false;

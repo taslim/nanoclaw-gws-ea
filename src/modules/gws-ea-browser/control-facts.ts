@@ -1169,19 +1169,25 @@ const librarySource = String.raw`(sources) => {
     };
   };
   // Snapshot successful controls without constructing FormData, which would run the page's formdata handlers.
-  // Only the digest leaves this world. Unsupported submissions get no generic free-commit permission.
-  const submissionDigest = async (node, form) => {
+  // Keep field values here. Only the digest and how the destination was chosen leave this world.
+  const checkoutSubmission = async (node, form) => {
     // Image inputs are missing from form.elements and their x/y values are chosen at dispatch.
     if (node instanceof HTMLInputElement && node.type === 'image') return;
     if (!globalThis.crypto?.subtle) return;
     let method = 'GET';
     let body = '';
     let target;
+    let destination = 'declared';
     if (node instanceof HTMLAnchorElement && node.hasAttribute('href')) {
       target = new URL(node.href);
     } else if (form) {
       const own = (name) => (node instanceof HTMLInputElement || node instanceof HTMLButtonElement) && node.hasAttribute(name);
-      target = new URL(own('formaction') ? node.formAction : formProperty(form, 'action'));
+      // The reflected action defaults to this document even when no destination was declared.
+      // An empty submitter override takes precedence over the form's own action.
+      const override = own('formaction');
+      const action = override ? node.getAttribute('formaction') : Element.prototype.getAttribute.call(form, 'action');
+      if (!action?.trim() || action.trimStart().startsWith('#')) destination = 'implicit';
+      target = new URL(override ? node.formAction : formProperty(form, 'action'));
       method = (own('formmethod') ? node.formMethod : formProperty(form, 'method')).toUpperCase();
       const encoding = own('formenctype') ? node.formEnctype : formProperty(form, 'enctype');
       if (method !== 'GET' && (method !== 'POST' || encoding !== 'application/x-www-form-urlencoded')) return;
@@ -1207,8 +1213,9 @@ const librarySource = String.raw`(sources) => {
     } else return;
     target.hash = '';
     const bytes = new TextEncoder().encode(JSON.stringify([method, target.href, body]));
-    const digest = await crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    return { destination, digest };
   };
   // The checkout around the handed control: its form, else the open dialog around it, else its document. Its
   // lines carry the box of the block each sits in, on this document's viewport.
@@ -1230,7 +1237,7 @@ const librarySource = String.raw`(sources) => {
         .map(checkoutField),
       times: elements(root).filter((element) => element.tagName === 'TIME' && visible(element))
         .map((element) => ({ datetime: element.getAttribute('datetime') || '', text: squash(element.textContent) })),
-      submissionDigest: await submissionDigest(node, form).catch(() => undefined),
+      submission: await checkoutSubmission(node, form).catch(() => undefined),
     };
   };
   const submitGuards = (globalThis.__gwsEaSubmitGuards ||= new Map());
@@ -1381,10 +1388,15 @@ export interface CheckoutField {
   /** A box's or a radio option's state; null for any other field. */
   readonly checked: boolean | null;
 }
+export interface CheckoutSubmission {
+  /** Only native document submissions may use the browser's implicit destination. */
+  readonly destination: 'declared' | 'implicit';
+  /** Host-only binding of the effective method, destination and encoded form, including hidden cart IDs. */
+  readonly digest: string;
+}
 /** The checkout around a control: its form, else the open dialog around it, else its document. */
 export interface CheckoutRegion {
-  /** Host-only binding of the effective method, destination and encoded form, including hidden cart IDs. */
-  readonly submissionDigest?: string;
+  readonly submission?: CheckoutSubmission;
   readonly kind: 'form' | 'dialog' | 'document';
   /** The control's own accessible name. */
   readonly label: string;
@@ -1591,11 +1603,20 @@ function parseRegion(value: unknown): CheckoutRegion | undefined {
     return datetime !== undefined && words !== undefined ? { datetime, text: words } : undefined;
   });
   if (lines.some((line) => !line) || fields.some((field) => !field) || times.some((time) => !time)) return undefined;
+  let submission: CheckoutSubmission | undefined;
+  if (region.submission !== undefined) {
+    const binding = record(region.submission);
+    const destination = binding?.destination;
+    const digest = text(binding?.digest);
+    if ((destination !== 'declared' && destination !== 'implicit') || !digest || !/^[a-f0-9]{64}$/u.test(digest))
+      return undefined;
+    submission = { destination, digest };
+  }
   return {
     kind,
     label,
     controlBox,
-    ...(typeof region.submissionDigest === 'string' ? { submissionDigest: region.submissionDigest } : {}),
+    ...(submission ? { submission } : {}),
     lines: lines.filter((line) => line !== undefined),
     fields: fields.filter((field) => field !== undefined),
     times: times.filter((time) => time !== undefined),

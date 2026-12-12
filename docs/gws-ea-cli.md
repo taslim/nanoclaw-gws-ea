@@ -607,8 +607,9 @@ merchant charged the principal.
 
 A free checkout can submit during the press and for up to one second afterward.
 On sites without a reviewed integration, the host matches the request method,
-destination and encoded form fields, including hidden cart IDs. A script cannot
-use that permission to submit a different cart or an undeclared order.
+destination and encoded form fields, including hidden cart IDs. A native form
+can submit to its own page by default. Without a declared destination, only a
+reviewed merchant integration can authorize a script to place an order.
 Another action, a main-frame navigation or a handoff ends the permission.
 If the press opens a dialog with a one-time code field during that interval,
 the assistant has up to 15 minutes to submit the code in that same dialog.
