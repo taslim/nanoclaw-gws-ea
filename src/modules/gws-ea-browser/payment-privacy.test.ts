@@ -79,6 +79,16 @@ describe('payment frame & destination site classification', () => {
     );
     expect(adyen).toEqual(new Set(['adyen.com', 'adyenpayments.com']));
 
+    expect(
+      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://www.paypal.com', 'merchant.example'),
+    ).toEqual(new Set(['paypal.com']));
+    expect(
+      paymentDestinationSitesForCardFrames('https://shop.app', 'https://pay.shopify.com', 'merchant.example'),
+    ).toEqual(new Set(['shop.app', 'shopify.com']));
+    expect(
+      paymentDestinationSitesForCardFrames('https://www.paypal.com', 'https://shop.app', 'merchant.example'),
+    ).toBeUndefined();
+
     const firstParty = paymentDestinationSitesForCardFrames(
       'https://shop.merchant.example',
       'https://shop.merchant.example',

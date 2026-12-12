@@ -371,8 +371,8 @@ describe.skipIf(!chromePath)(
     <button id="continue-scripted" type="button">Continue</button>
     <script>
       document.getElementById('continue-scripted').addEventListener('click', () => {
-        fetch('/api/checkout/submit', { method: 'POST', body: 'step=1' })
-          .then((res) => { document.getElementById('scripted-status').textContent = res.ok ? 'order-posted' : 'http-error'; })
+        fetch('/account/change-password', { method: 'POST', body: 'step=1' })
+          .then((res) => { document.getElementById('scripted-status').textContent = res.ok ? 'change-posted' : 'http-error'; })
           .catch(() => { document.getElementById('scripted-status').textContent = 'refused'; });
       });
     </script>
@@ -382,7 +382,7 @@ describe.skipIf(!chromePath)(
         }
         if (
           target?.hostname === 'shop.example' &&
-          target.pathname === '/api/checkout/submit' &&
+          target.pathname === '/account/change-password' &&
           request.method === 'POST'
         ) {
           response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -793,7 +793,7 @@ describe.skipIf(!chromePath)(
       ).toBe(true);
     });
 
-    it('escalates script_request_blocked through takeover.stop_id and lets the principal allow the blocked endpoint live before handing back', async () => {
+    it('reports an account-security script refusal without offering or recording a takeover', async () => {
       if (!queue || !windows) throw new Error('Expected queue and windows');
 
       const navData = expectOkData(
@@ -805,83 +805,19 @@ describe.skipIf(!chromePath)(
       const btnMatch = /button "Continue" \[ref=(e\d+)\]/u.exec(navData.observation?.snapshot ?? '');
       expect(btnMatch).not.toBeNull();
 
-      // Agent click triggers a blocked script POST -> returns stopped + script_request_blocked + takeover.stop_id.
       const clickData = expectOkData(
         await sendBrowserAction('browser', {
           actions: [{ kind: 'click', ref: btnMatch![1], generation: navData.observation!.generation }],
         }),
-      ) as {
-        status: string;
-        reason?: string;
-        cause?: string;
-        takeover?: { stop_id: string; site: string; url: string };
-      };
+      );
       expect(clickData).toMatchObject({
         status: 'stopped',
-        reason: 'purchase_control',
+        reason: 'account_security',
         cause: 'script_request_blocked',
-        takeover: { site: 'shop.example', url: 'http://shop.example/scripted-checkout' },
       });
-      const stopId = clickData.takeover!.stop_id;
-      expect((await getChallengeStop(getDb(), stopId))?.stop_kind).toBe('blocked_action');
-
-      // Agent calls request_takeover({ stop_id }) -> principal DM card uses blocked_action wording.
-      const reqData = expectOkData(await sendBrowserAction('request_takeover', { stop_id: stopId }));
-      expect(reqData).toMatchObject({ status: 'awaiting_principal', stop_id: stopId, site: 'shop.example' });
-      expect(JSON.stringify(reqData)).not.toContain('/browser/');
-      const cardMsg = sentMessages.find((m) => m.content.includes('/browser/'));
-      expect(cardMsg?.content).toContain('shop.example needs you to step in');
-      const takeoverId = /\/browser\/([0-9a-f]{48})/u.exec(cardMsg!.content)![1];
-
-      // Principal connects, retries the button while guarded -> sees actionable blocked event, allows endpoint, succeeds.
-      const viewer = await openAuthenticatedWs(webPort, takeoverId);
-      await viewer.waitForBinaryCount(1);
-      const livePage = windows.existingPageForJob(job.id)!;
-      await livePage.locator('#continue-scripted').click();
-      await expect
-        .poll(
-          () =>
-            viewer.jsonMessages.find(
-              (m) => m.type === 'blocked' && m.kind === 'script' && m.path === '/api/checkout/submit',
-            ),
-          { timeout: 5_000 },
-        )
-        .toMatchObject({
-          type: 'blocked',
-          kind: 'script',
-          rule: 'purchase_control',
-          method: 'POST',
-          host: 'shop.example',
-          path: '/api/checkout/submit',
-          allowEligible: true,
-        });
-      const blockedMsg = viewer.jsonMessages.find(
-        (m) => m.type === 'blocked' && m.kind === 'script' && m.path === '/api/checkout/submit',
-      )!;
-      viewer.ws.send(JSON.stringify({ type: 'allow_blocked', id: blockedMsg.id }));
-      await expect
-        .poll(() => viewer.jsonMessages.some((m) => m.type === 'state' && m.allowedEndpointCount === 1), {
-          timeout: 5_000,
-        })
-        .toBe(true);
-
-      await livePage.locator('#continue-scripted').click();
-      await expect
-        .poll(() => livePage.locator('#scripted-status').textContent(), { timeout: 5_000 })
-        .toBe('order-posted');
-
-      // Principal hands back -> agent observes the completed state.
-      const handBackRes = await httpPostJson(webPort, `/browser/${takeoverId}/hand-back`, {
-        'cf-access-jwt-assertion': PRINCIPAL_EMAIL,
-      });
-      expect(handBackRes.status).toBe(200);
-      expect((await viewer.closed).code).toBe(4410);
-      const afterObs = expectOkData(await sendBrowserAction('browser', { actions: [{ kind: 'observe' }] })) as {
-        status: string;
-        observation?: { snapshot: string };
-      };
-      expect(afterObs.status).toBe('completed');
-      expect(afterObs.observation?.snapshot).toContain('order-posted');
+      expect(clickData).not.toHaveProperty('takeover');
+      expect(clickData).not.toHaveProperty('challenge');
+      expect(await getDb().all('SELECT id FROM gws_ea_browser_challenge_stops WHERE job_id = ?', job.id)).toEqual([]);
     });
   },
 );

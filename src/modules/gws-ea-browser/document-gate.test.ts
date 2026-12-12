@@ -465,7 +465,7 @@ it('holds script submissions in newly created frames and windows from their firs
   (await documentGate(browser)).register('main', {
     capture: () => {
       const refusing = held;
-      return { ...guarded.page.capture(), hold: { refuses: () => refusing, refused: () => undefined } };
+      return { ...guarded.page.capture(), hold: () => (refusing ? () => undefined : undefined) };
     },
   });
   for (const [frame, resource] of [
@@ -494,7 +494,10 @@ it("asks only the placed page's hold about each script request, with its body, a
   );
   const guarded = guardedPage();
   (await documentGate(browser)).register('main', {
-    capture: () => ({ ...guarded.page.capture(), hold: { refuses, refused } }),
+    capture: () => ({
+      ...guarded.page.capture(),
+      hold: (request) => (refuses(request) ? (resource) => refused(request, resource) : undefined),
+    }),
   });
   const before = lookups.length;
   expect(await pause('newFrame', 'Fetch', {}, 'GET', 'https://cdn.example/app.js')).toBe('continued');
@@ -521,10 +524,11 @@ it("asks only the placed page's hold about each script request, with its body, a
   expect(await pause('other', 'XHR', {}, 'POST', beacon, { hasPostData: true, postData: 'held-value' })).toBe(
     'continued',
   );
+  expect(refuses).toHaveBeenCalledTimes(6);
   expect(refused).toHaveBeenCalledTimes(3);
 });
 
-it('enforces takeoverScriptHold on XHR/Fetch/Ping across main, child frames, and workers without touching sibling pages or non-script resources', async () => {
+it('enforces scriptHold on XHR/Fetch/Ping across main, child frames, and workers without touching sibling pages or non-script resources', async () => {
   const { browser, pause } = fixture(
     {
       main: { type: 'page' },
@@ -542,10 +546,7 @@ it('enforces takeoverScriptHold on XHR/Fetch/Ping across main, child frames, and
       ...guarded.page.capture(),
       ...(blocking
         ? {
-            takeoverScriptHold: {
-              refuses: (req) => req.method !== 'GET' && req.url.includes('api.stripe.com'),
-              refused,
-            },
+            scriptHold: (req) => (req.url.includes('api.stripe.com') ? refused : undefined),
           }
         : {}),
     }),

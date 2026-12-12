@@ -5,7 +5,7 @@ import {
   consentBeforeSubmission,
   DEFAULT_ACTION_BUDGET_MS,
   withApprovedPress,
-  type ApprovedPress,
+  type PaymentAdmission,
 } from './activation.js';
 import type { ActivationIntent, BrowserNavigationGuard } from './commit-classifier.js';
 import { reviewedMerchantFlow } from './control-policy.js';
@@ -60,7 +60,7 @@ const latestFreePress = (jobId: string): FreePress | undefined => freePresses.ge
  * table lasts minutes, and a code relayed through main may take several.
  */
 interface FreeDialog {
-  readonly admission: ApprovedPress;
+  readonly admission: PaymentAdmission;
   readonly document: string;
   readonly until: number;
 }
@@ -109,7 +109,7 @@ export function freePressInProgress(jobId: string): boolean {
 /**
  * A free checkout's press, as the host presses an approved one: the consent pass, a fresh read immediately before
  * that finds it still free and unchanged, and the press under the checkout origin's admission. Its script requests
- * to payment processors stay refused. A repeat of any of the job's free presses with the same facts presses nothing.
+ * to payment objects stay refused. A repeat of any of the job's free presses with the same facts presses nothing.
  */
 export async function pressFreeCheckout(
   page: Page,
@@ -133,6 +133,7 @@ export async function pressFreeCheckout(
   const admission = await approvedPress(
     page,
     element,
+    'free',
     reviewedMerchantFlow(new URL(page.url())),
     checkout.facts.flowId === genericCheckoutSignature.id ? { origin: checkout.origin } : undefined,
   );
@@ -162,9 +163,7 @@ export async function pressFreeCheckout(
   };
   try {
     await withApprovedPress(page, admission, () =>
-      guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press, {
-        purchaseAdmission: admission,
-      }),
+      guard.duringAction(intent.remaining?.() ?? DEFAULT_ACTION_BUDGET_MS, press),
     );
   } finally {
     // A press that may have landed is never repeated, and an earlier dialog's admission never outlives it; one that

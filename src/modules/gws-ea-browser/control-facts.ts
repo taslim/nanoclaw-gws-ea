@@ -225,26 +225,49 @@ export function isStripePaymentFrameUrl(rawUrl: string): boolean {
   return STRIPE_PAYMENT_FRAME.test(`${parsed.host}${parsed.pathname}`);
 }
 
-const PAYMENT_PROCESSOR_FAMILIES: readonly (readonly string[])[] = [
+const PROCESSOR_HINTS: readonly (readonly string[])[] = [
   ['stripe.com', 'stripe.network'],
   ['adyen.com', 'adyenpayments.com'],
   ['braintreegateway.com', 'braintree-api.com'],
   ['authorize.net'],
   ['squareup.com', 'squareupsandbox.com'],
-  ['paypal.com'],
   ['checkout.com'],
   ['worldpay.com'],
   ['cybersource.com'],
   ['mollie.com'],
   ['razorpay.com'],
-  ['shop.app', 'shopify.com'],
 ];
 
-function processorFamilyForHost(host: string): readonly string[] | undefined {
-  const lower = host.toLowerCase();
-  return PAYMENT_PROCESSOR_FAMILIES.find((family) =>
-    family.some((domain) => lower === domain || lower.endsWith(`.${domain}`)),
-  );
+const CARD_FRAME_FAMILIES = [...PROCESSOR_HINTS, ['paypal.com'], ['shop.app', 'shopify.com']];
+const HOSTED_CHECKOUTS = [
+  'paypal.com',
+  'shop.app',
+  'pay.shopify.com',
+  'klarna.com',
+  'klarnaservices.com',
+  'affirm.com',
+  'afterpay.com',
+  'clearpay.co.uk',
+  'pay.google.com',
+  'payments.google.com',
+  'pay.amazon.com',
+  'payments.amazon.com',
+  'pay-api.amazon.com',
+];
+
+function hostMatches(host: string, domains: readonly string[]): boolean {
+  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+export function hasProcessorHint(host: string): boolean {
+  const name = host.toLowerCase().replace(/\.$/u, '');
+  return PROCESSOR_HINTS.some((family) => hostMatches(name, family));
+}
+
+/** Hosted checkouts keep the merchant's purchase block even when their API names are ambiguous. */
+export function hostedCheckoutHost(host: string): boolean {
+  const name = host.toLowerCase();
+  return PROCESSOR_HINTS.some((family) => hostMatches(name, family)) || hostMatches(name, HOSTED_CHECKOUTS);
 }
 
 /**
@@ -263,7 +286,7 @@ export function paymentDestinationSitesForCardFrames(
   if (cardUrl.protocol !== 'https:' || cvcUrl.protocol !== 'https:') return undefined;
   const normalizedCheckout = checkoutSite.toLowerCase();
   const resolveFrameFamily = (url: URL): { readonly key: string; readonly sites: readonly string[] } | undefined => {
-    const family = processorFamilyForHost(url.hostname);
+    const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(url.hostname, domains));
     if (family) return { key: `processor:${family[0]}`, sites: family };
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     if (site && site === normalizedCheckout) return { key: `merchant:${site}`, sites: [site] };
@@ -273,44 +296,6 @@ export function paymentDestinationSitesForCardFrames(
   const cvcFamily = resolveFrameFamily(cvcUrl);
   if (!cardFamily || !cvcFamily || cardFamily.key !== cvcFamily.key) return undefined;
   return new Set(cardFamily.sites);
-}
-/**
- * Payment processors, by registrable domain or host: their APIs take a payment from page script, a payment
- * frame's included, and their own pages take a merchant's payment. Vocabulary is data: widen or narrow it here.
- */
-const PAYMENT_PROCESSORS: readonly string[] = [
-  'stripe.com',
-  'stripe.network',
-  'adyen.com',
-  'adyenpayments.com',
-  'braintreegateway.com',
-  'braintree-api.com',
-  'paypal.com',
-  'squareup.com',
-  'squareupsandbox.com',
-  'checkout.com',
-  'klarna.com',
-  'klarnaservices.com',
-  'affirm.com',
-  'afterpay.com',
-  'clearpay.co.uk',
-  'authorize.net',
-  'worldpay.com',
-  'cybersource.com',
-  'mollie.com',
-  'razorpay.com',
-  'shop.app',
-  'pay.shopify.com',
-  'pay.google.com',
-  'payments.google.com',
-  'pay.amazon.com',
-  'payments.amazon.com',
-  'pay-api.amazon.com',
-];
-
-export function paymentProcessorHost(host: string): boolean {
-  const name = host.toLowerCase();
-  return PAYMENT_PROCESSORS.some((processor) => name === processor || name.endsWith(`.${processor}`));
 }
 
 /** Chat-widget providers, recognized for a child frame only. */

@@ -788,9 +788,19 @@ it('forwards queued navigation budget to site metadata observers and recovers cl
           }),
         waitForLoadState: async () => undefined,
         goto: async (url: string) => {
+          const request = {
+            isNavigationRequest: () => true,
+            frame: () => mainFrame,
+            url: () => url,
+            method: () => 'GET',
+            resourceType: () => 'document',
+            redirectedFrom: () => null,
+          };
+          events.emit('request', request);
           currentUrl = url;
           loaderCount++;
           events.emit('framenavigated', mainFrame);
+          events.emit('requestfinished', request);
         },
         frames: () => [mainFrame],
         mainFrame: () => mainFrame,

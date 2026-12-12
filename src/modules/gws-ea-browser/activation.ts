@@ -2,12 +2,7 @@ import type { ElementHandle, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import type { ActivationIntent } from './commit-classifier.js';
 import { BrowserConsentStop, runConsentPass } from './consent.js';
-import {
-  classifyNavigationUrl,
-  isPurchaseSubmissionUrl,
-  type ActionClass,
-  type ReviewedMerchantFlow,
-} from './control-policy.js';
+import type { ActionClass, ReviewedMerchantFlow } from './control-policy.js';
 import { genericCheckoutSignature } from './generic-signature.js';
 import type { BrowserStopCause } from './operational-codes.js';
 
@@ -46,19 +41,17 @@ export async function consentBeforeSubmission(
  * An approved purchase's own press, or a free checkout's: the documents and script requests it may send while it
  * runs, beyond the open rule.
  */
-export interface ApprovedPress {
-  /** The origin of the document the approved control commits from. */
-  readonly origin: string;
-  matches(url: URL): boolean;
-  /** Optional document-navigation matcher when a generic checkout explicitly allows cross-origin sites/origins. */
-  matchesDocument?(url: URL): boolean;
-  /** The flow's reading of its own route; undefined for a route it does not know, which stays refused. */
-  classify(url: URL): ActionClass | undefined;
+export interface PaymentAdmission {
+  readonly kind: 'free' | 'paid';
+  /** Matches the verified checkout and any bound processor sites. */
+  matches(url: URL, resource: 'document' | 'script'): boolean;
+  /** A reviewed flow admits only its known routes. A generic checkout uses the open rule's classification. */
+  classify(url: URL, route: ActionClass): ActionClass | undefined;
 }
-const approvedPresses = new WeakMap<Page, ApprovedPress>();
+const approvedPresses = new WeakMap<Page, PaymentAdmission>();
 
 /** The page's documents take `admission`'s reading only while `run` presses. */
-export async function withApprovedPress<T>(page: Page, admission: ApprovedPress, run: () => Promise<T>): Promise<T> {
+export async function withApprovedPress<T>(page: Page, admission: PaymentAdmission, run: () => Promise<T>): Promise<T> {
   approvedPresses.set(page, admission);
   try {
     return await run();
@@ -67,7 +60,7 @@ export async function withApprovedPress<T>(page: Page, admission: ApprovedPress,
   }
 }
 
-export function approvedPressOn(page: Page): ApprovedPress | undefined {
+export function approvedPressOn(page: Page): PaymentAdmission | undefined {
   return approvedPresses.get(page);
 }
 
@@ -79,20 +72,21 @@ export function approvedPressOn(page: Page): ApprovedPress | undefined {
 export async function approvedPress(
   page: Page,
   element: ElementHandle,
+  kind: PaymentAdmission['kind'],
   flow: ReviewedMerchantFlow | undefined,
   checkout:
     | {
         readonly origin: string;
-        readonly allowedOrigins?: readonly string[];
         readonly allowedSites?: readonly string[];
       }
     | undefined,
-): Promise<ApprovedPress | undefined> {
+): Promise<PaymentAdmission | undefined> {
   if (flow) {
     if (!flow.verifyPurchaseControl || !(await flow.verifyPurchaseControl(page, element))) return undefined;
+    const origin = new URL(page.url()).origin;
     return {
-      origin: new URL(page.url()).origin,
-      matches: (url) => flow.matches(url),
+      kind,
+      matches: (url, resource) => (resource === 'script' || url.origin === origin) && flow.matches(url),
       classify: (url) => flow.classifyNavigation(url),
     };
   }
@@ -105,23 +99,14 @@ export async function approvedPress(
     !(await genericCheckoutSignature.verifyPurchaseControl?.(page, element))
   )
     return undefined;
-  const extraOrigins = new Set(checkout.allowedOrigins ?? []);
   const extraSites = new Set((checkout.allowedSites ?? []).map((site) => site.toLowerCase()));
   const matches = (url: URL): boolean => {
-    if (url.origin === checkout.origin || extraOrigins.has(url.origin)) return true;
+    if (url.origin === checkout.origin) return true;
     if (!extraSites.size) return false;
     const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
     return site !== undefined && extraSites.has(site);
   };
-  return {
-    origin: checkout.origin,
-    matches,
-    ...(extraOrigins.size > 0 || extraSites.size > 0 ? { matchesDocument: matches } : {}),
-    classify: (url) => {
-      const nav = classifyNavigationUrl(url.href, 'submission');
-      return nav === 'ordinary' && isPurchaseSubmissionUrl(url.href) ? 'purchase_control' : nav;
-    },
-  };
+  return { kind, matches, classify: (_url, route) => route };
 }
 
 export const DEFAULT_ACTION_BUDGET_MS = 10_000;

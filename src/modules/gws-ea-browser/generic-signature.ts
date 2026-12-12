@@ -21,7 +21,7 @@ import {
 import {
   ControlFactsUnavailableError,
   PAYMENT_VOCABULARY,
-  paymentProcessorHost,
+  hostedCheckoutHost,
   readCheckoutRegion,
   readPageControlFacts,
   type CheckoutBox,
@@ -856,7 +856,7 @@ async function prepareGenericPage(page: Page): Promise<void> {
       (root.method() !== 'GET' || VOCABULARY.checkoutPath.test(new URL(root.url()).pathname))
     )
       merchant = rootSite === previous ? from : rootSite;
-    else if (previous && request && (request.method() !== 'GET' || paymentProcessorHost(new URL(frame.url()).hostname)))
+    else if (previous && request && (request.method() !== 'GET' || hostedCheckoutHost(new URL(frame.url()).hostname)))
       merchant = from;
     entry.merchant = merchant === site ? undefined : merchant;
   });

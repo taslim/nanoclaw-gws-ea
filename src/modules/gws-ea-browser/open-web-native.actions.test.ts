@@ -1,3 +1,5 @@
+import { checkoutMerchant } from './generic-signature.js';
+import { prepareMerchantPage } from './merchant-read.js';
 import fs from 'node:fs';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -541,7 +543,78 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     expect(page.url()).toBe(OPEN_WEB.timers);
   });
 
-  it('refuses script posts to a payment processor or a checkout route during an ordinary click, from the page and its payment frame', async () => {
+  it('keeps the original merchant on a direct wallet checkout hop', async () => {
+    const page = await open();
+    await prepareMerchantPage(page);
+    const cart = 'https://tickets.example/seat-cart';
+    const checkout = 'https://www.paypal.com/checkout/session';
+    fixture.serve(cart, htmlPage('Tickets', '<p>Two seats</p>'));
+    fixture.serve(checkout, htmlPage('Wallet', '<p>Review order</p>'));
+    await go(page, cart);
+    await go(page, checkout);
+    expect(page.url()).toBe(checkout);
+    expect(checkoutMerchant(page)).toBe('tickets.example');
+  });
+
+  it('checks payment requests made by page startup scripts during navigation', async () => {
+    const page = await open();
+    const url = 'https://shop.example/delivery';
+    const telemetry = 'https://m.stripe.com/6';
+    fixture.serve(telemetry, () => ({ status: 204 }));
+    fixture.serve(
+      url,
+      htmlPage(
+        'Delivery',
+        '<h1>Delivery</h1>',
+        `for (const url of ['${telemetry}', '${PROCESSOR.confirm}']) fetch(url, { method: 'POST', mode: 'no-cors', body: 'event' }).catch(() => {});`,
+      ),
+    );
+    await go(page, url);
+    await vi.waitFor(() => expect(posts()).toEqual([telemetry]));
+    await page.waitForLoadState('networkidle');
+    expect(posts()).toEqual([telemetry]);
+  });
+
+  it('lets telemetry through during a click and a select with pending consent, and refuses a payment in the same window', async () => {
+    const page = await open();
+    const url = 'https://shop.example/checkout/preferences';
+    const telemetry = 'https://m.stripe.com/6';
+    fixture.serve(telemetry, () => ({ status: 204 }));
+    fixture.serve(
+      url,
+      htmlPage(
+        'Delivery',
+        `
+      <form action="/preferences" method="post">
+        <label>Delivery speed<select><option>Standard</option><option>Express</option></select></label>
+        <label><input type="checkbox" checked>Send me offers</label>
+      </form>
+      <button type="button" id="estimate">Show estimate</button>
+      <button type="button" id="details">Show details</button>
+    `,
+        `
+      const send = url => fetch(url, {method:'POST', mode:'no-cors', body:'event'}).catch(()=>{});
+      const track = () => send('${telemetry}');
+      document.querySelector('select').onchange = track;
+      document.getElementById('estimate').onclick = track;
+      document.getElementById('details').onclick = async () => { await track(); await send('${PROCESSOR.confirm}'); };
+    `,
+      ),
+    );
+    await go(page, url);
+    expect(await click(page, 'Show estimate')).toMatchObject({ status: 'completed' });
+    expect(
+      await batch(page, [{ kind: 'select', ...refIn(await observePage(page), 'Delivery speed'), value: 'Express' }]),
+    ).toMatchObject({ status: 'completed' });
+    expect(await click(page, 'Show details')).toMatchObject({
+      status: 'stopped',
+      reason: 'purchase_control',
+      cause: 'pay_request',
+    });
+    expect(posts()).toEqual([telemetry, telemetry, telemetry]);
+  });
+
+  it('refuses payment, save-card and checkout posts during ordinary clicks in the page and its payment frame', async () => {
     const page = await open();
     await go(page, OPEN_WEB.scripted);
     const frame = page.frames().find((candidate) => candidate.url() === PROCESSOR.frame);
@@ -553,7 +626,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       expect(clicked).toMatchObject({
         status: 'stopped',
         reason: 'purchase_control',
-        cause: 'script_request_blocked',
+        cause: name === 'Show wallet options' ? 'card_save_request' : 'pay_request',
       });
     }
     expect(posts()).toEqual([]);
@@ -638,7 +711,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     let seen = await observePage(page);
     const beforeType = await countRefusals();
     expect(await batch(page, [{ kind: 'type', ...refIn(seen, 'Gift message'), text: 'Happy birthday' }])).toMatchObject(
-      { status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' },
+      { status: 'stopped', reason: 'purchase_control', cause: 'pay_request' },
     );
     await expect.poll(countRefusals).toBeGreaterThan(beforeType);
 
@@ -648,7 +721,7 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
       await batch(page, [
         { kind: 'form_input', fields: [{ ...refIn(seen, 'Delivery notes'), value: 'Leave it with the porter' }] },
       ]),
-    ).toMatchObject({ status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' });
+    ).toMatchObject({ status: 'stopped', reason: 'purchase_control', cause: 'pay_request' });
     await expect.poll(countRefusals).toBeGreaterThan(beforeForm);
 
     // A key that edits the field is typing too.
@@ -662,11 +735,8 @@ describe.skipIf(!chromePath)('ordinary actions in native Chrome', { timeout: 60_
     ).toMatchObject({
       status: 'stopped',
       reason: 'purchase_control',
-      cause: 'script_request_blocked',
-      actions: [
-        { status: 'completed' },
-        { status: 'stopped', reason: 'purchase_control', cause: 'script_request_blocked' },
-      ],
+      cause: 'pay_request',
+      actions: [{ status: 'completed' }, { status: 'stopped', reason: 'purchase_control', cause: 'pay_request' }],
     });
     await expect.poll(countRefusals).toBeGreaterThan(beforeKey);
 

@@ -33,19 +33,15 @@ export interface HeldRequest {
   /** Request headers as Chrome paused the request. */
   readonly headers?: Readonly<Record<string, string>>;
 }
-/** A page's credential holds as they stood when one request paused. */
-export interface CapturedHold {
-  /** Whether the holds refuse this request; it reports nothing, so the gate can ask before placing the request. */
-  refuses(request: HeldRequest): boolean;
-  /** Reports a refusal to the holds that refused this request, once the gate placed it on their page. */
-  refused(request: HeldRequest, resource: string): void;
-}
+// Decide once. Only the owning page reports a refusal, after placement.
+export type CapturedHold = (request: HeldRequest) => ((resource: string) => void) | undefined;
 /** A page's policy as it stood when one request paused. */
 export interface CapturedPolicy {
   /** A credential fill holds submissions across every target from before its input callbacks run. */
   readonly hold?: CapturedHold;
-  /** An active principal takeover refuses non-GET payment and purchase script requests across all frames and workers. */
-  readonly takeoverScriptHold?: CapturedHold;
+  /** An ordinary action or security check covers script requests in every frame, including new targets. */
+  readonly scriptHold?: CapturedHold;
+  readonly stripReferrer?: boolean;
   decide(document: PausedDocument): Promise<DocumentDecision>;
   /** The gate refused this request because it could not tell whether the document was the page's. */
   refuse(): void;
@@ -103,7 +99,7 @@ export function documentGate(browser: Browser): Promise<DocumentGate> {
 }
 
 /** A paused request's body as Chrome handed it over, or undefined when part of it was left out. */
-export function extractHeldRequestBody(request: {
+function extractHeldRequestBody(request: {
   postData?: string;
   hasPostData?: boolean;
   postDataEntries?: Array<{ bytes?: string }>;
@@ -113,6 +109,19 @@ export function extractHeldRequestBody(request: {
   if (entries.length && entries.every((entry) => entry.bytes !== undefined))
     return entries.map((entry) => Buffer.from(entry.bytes ?? '', 'base64').toString('utf8')).join('');
   return request.hasPostData ? undefined : '';
+}
+
+/**
+ * The request's headers with an empty Referer. Chrome keeps a request's referrer apart from its
+ * headers and restores the Referer when an override merely leaves it out; only an empty one clears it.
+ */
+function withoutReferrer(headers: Record<string, string>): Array<{ name: string; value: string }> {
+  return [
+    ...Object.entries(headers)
+      .filter(([name]) => !/^(?:referer|referrer)$/iu.test(name))
+      .map(([name, value]) => ({ name, value: String(value) })),
+    { name: 'Referer', value: '' },
+  ];
 }
 
 function serviceWorkerScript(headers: Record<string, string>): boolean {
@@ -237,10 +246,21 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
   };
   session.on('Fetch.requestPaused', (event) => {
     // Every guard's policy is taken as it stood at the pause, before placement can await.
-    const captured = new Map<GuardedPage, CapturedPolicy>();
-    for (const page of guarded()) captured.set(page, page.capture());
     // A page's target id is its main frame's id: only a document there is the page's own top-level document.
     const topOf = pages.get(event.frameId);
+    const known = topOf ?? frames.get(event.frameId);
+    const captured = new Map<GuardedPage, CapturedPolicy>();
+    const script =
+      (event.resourceType === 'XHR' || event.resourceType === 'Fetch' || event.resourceType === 'Ping') &&
+      event.request.method.toUpperCase() !== 'GET';
+    let strip = false;
+    let held = false;
+    for (const page of known ? [known] : guarded()) {
+      const policy = page.capture();
+      captured.set(page, policy);
+      strip ||= policy.stripReferrer === true;
+      held ||= Boolean(policy.hold || (script && policy.scriptHold));
+    }
     const decide = async (): Promise<DocumentDecision> => {
       // This browser-wide exclusion precedes every page, worker and subresource allowance.
       if (await blocksManagedLogins(event.request.url)) return { allow: false };
@@ -248,16 +268,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         if (serviceWorkerScript(event.request.headers)) return { allow: false };
         // Workers cannot own secret-bearing traffic, and a new frame or popup must not outrun a page-target
         // session. Decide HTTP requests here, on the browser session, using the holds captured at request time.
-        const isScriptResource =
-          event.resourceType === 'XHR' || event.resourceType === 'Fetch' || event.resourceType === 'Ping';
-        const holdsFor = (policy: CapturedPolicy | undefined): CapturedHold[] => {
-          const list: CapturedHold[] = [];
-          if (policy?.hold) list.push(policy.hold);
-          if (isScriptResource && policy?.takeoverScriptHold) list.push(policy.takeoverScriptHold);
-          return list;
-        };
-        const holds = [...captured.values()].flatMap(holdsFor);
-        if (!holds.length) return { allow: true };
+        if (!held && !strip) return { allow: true };
         // Only a hold that reads a request to another site needs its body, so it is decoded once, on first read.
         let body: { readonly value: string | undefined } | undefined;
         const request: HeldRequest = {
@@ -269,18 +280,28 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
             return body.value;
           },
         };
-        if (!holds.some((hold) => hold.refuses(request))) return { allow: true };
-        if (!event.frameId) return { allow: false };
-        const owner = await ownerOf(event.frameId);
+        const refusals = new Map<GuardedPage, (resource: string) => void>();
+        for (const [page, policy] of captured) {
+          const refuse = policy.hold?.(request) ?? (script ? policy.scriptHold?.(request) : undefined);
+          if (refuse) refusals.set(page, refuse);
+        }
+        // A worker can have no frame. If no policy refuses, stripping an uncertain referrer is safe.
+        if (!refusals.size && !strip) return { allow: true };
+        const owner = known ? { page: known } : event.frameId ? await ownerOf(event.frameId) : undefined;
         if (owner === 'unguarded') return { allow: true };
-        if ('refuse' in owner) return { allow: false };
-        const ownerHolds = holdsFor(captured.get(owner.page));
-        const refusing = ownerHolds.filter((hold) => hold.refuses(request));
-        if (!refusing.length) return { allow: true };
-        for (const hold of refusing) hold.refused(request, event.resourceType.toLowerCase());
-        return { allow: false };
+        if (!owner || 'refuse' in owner) {
+          return refusals.size ? { allow: false } : { allow: true, headers: withoutReferrer(event.request.headers) };
+        }
+        const refused = refusals.get(owner.page);
+        if (refused) {
+          refused(event.resourceType.toLowerCase());
+          return { allow: false };
+        }
+        return captured.get(owner.page)?.stripReferrer
+          ? { allow: true, headers: withoutReferrer(event.request.headers) }
+          : { allow: true };
       }
-      const owner = await ownerOf(event.frameId);
+      const owner = known ? { page: known } : await ownerOf(event.frameId);
       if (owner === 'unguarded') return { allow: true };
       if ('refuse' in owner) {
         for (const page of owner.refuse) captured.get(page)?.refuse();
@@ -298,7 +319,12 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         topLevel: topOf === owner.page,
       };
       // A page whose guard registered after this request paused had none when it paused.
-      return captured.get(owner.page)?.decide(document) ?? { allow: true };
+      const policy = captured.get(owner.page);
+      if (!policy) return { allow: true };
+      const decision = await policy.decide(document);
+      return decision.allow && policy.stripReferrer
+        ? { allow: true, headers: withoutReferrer(document.headers) }
+        : decision;
     };
     // A paused request is always answered: a decision that fails or never comes refuses it.
     void withinTime(decide(), DECISION_TIMEOUT_MS).then(

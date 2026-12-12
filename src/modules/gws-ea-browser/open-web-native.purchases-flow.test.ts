@@ -161,7 +161,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
       ).toMatchObject({
         status: 'stopped',
         reason: 'purchase_control',
-        cause: 'script_request_blocked',
+        cause: 'pay_request',
         continuation: { status: 'refused' },
       });
       expect(posts()).toEqual([]);
@@ -878,7 +878,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await click('Hold my table')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([]);
 
@@ -894,7 +894,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
           expect(await verify()).toMatchObject({
             status: 'stopped',
             reason: 'purchase_control',
-            cause: 'script_request_blocked',
+            cause: 'pay_request',
           });
         } finally {
           vi.useRealTimers();
@@ -909,7 +909,7 @@ document.getElementById('continue-step').addEventListener('click', () => { locat
         expect(await click('Send code')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([GUEST_BOOKING.sendCode]);
         expect(processorRequests()).toEqual([]);
@@ -958,7 +958,7 @@ document.getElementById('hold-table').addEventListener('click', () => fetch('/ap
         expect(await click('Hold my table')).toMatchObject({
           status: 'stopped',
           reason: 'purchase_control',
-          cause: 'script_request_blocked',
+          cause: 'pay_request',
         });
         expect(posts()).toEqual([]);
       });

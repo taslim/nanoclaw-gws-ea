@@ -598,6 +598,17 @@ and tap Hand back without leaving the errand's tab. Static access-denied pages a
 the web surface is unavailable fall back to reporting the safe redacted URL to main. Completing a
 challenge in another browser does not sign this browser in.
 
+During ordinary actions and live security checks, the browser gate recognizes
+payment and card-saving requests by route. Fraud telemetry, bot checks and
+3-D Secure verification can run on the same processor. A blocked payment,
+order or booking submission (`pay_request`) or card save (`card_save_request`)
+stops the agent’s action. The refusal alone says nothing about whether a
+merchant charged the principal.
+A free booking can submit its own checkout routes. Account-security changes
+and posting as the principal remain restricted. A blocked request cannot
+start a handoff. During a handoff the principal sees a warning and cannot
+override the restriction.
+
 ### Browser diagnosis and release acceptance
 
 `gws-ea status --id <full-id> --details` checks the selected managed
