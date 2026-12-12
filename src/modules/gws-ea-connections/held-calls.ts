@@ -37,8 +37,7 @@ import type { WebReadiness } from '../gws-ea-web/runtime.js';
 import { canonicalArgsHash } from './canonical.js';
 import { catalogEntryFor } from './catalog.js';
 import { catalogCard, type CatalogCard } from './catalog-card.js';
-import { catalogOutput, readJson } from './catalog-output.js';
-import { shopDisplay, type ShopCheckout } from './shop-checkout.js';
+import { shopSummaryHash, withoutShopSummary, type ShopCheckout } from './shop-checkout.js';
 import {
   capUtf16,
   escapeInvisibleChars,
@@ -55,7 +54,13 @@ import {
   type HoldCallInput,
   type RelayCallOutcome,
 } from './relay.js';
-import type { ConnectionsStore, RecentRelayResult, RelayCallRecord, RelayInvocationRecord } from './store.js';
+import {
+  replacementInvocationId,
+  type ConnectionsStore,
+  type RecentRelayResult,
+  type RelayCallRecord,
+  type RelayInvocationRecord,
+} from './store.js';
 
 export const HELD_APP_CALL_ACTION = 'app_tool_call';
 const APP_TOOL_ASK_ACTION_NAME = 'app_tool_ask';
@@ -77,6 +82,9 @@ export interface HeldAppCallContext {
 
 export interface HeldAppCallPayload {
   readonly shopTermsHash?: string;
+  readonly shopSummaryHash?: string;
+  readonly shopReviewArgsHash?: string;
+  readonly decision?: 'private_review';
   readonly viewId?: string;
   readonly invocationId: string;
   readonly appId: string;
@@ -181,7 +189,7 @@ export async function resolvePrincipalZoneAt(isoInstant: string): Promise<string
 }
 
 type BuiltHeldCallCard =
-  | { readonly kind: 'card'; readonly title: string; readonly question: string }
+  | { readonly kind: 'card'; readonly title: string; readonly question: string; readonly decision?: 'private_review' }
   | { readonly kind: 'unreachable_details' };
 
 function allocateBodyBudgets(
@@ -317,11 +325,6 @@ async function buildHeldCallCard(input: HeldCardInput): Promise<BuiltHeldCallCar
   return { kind: 'card', title, question: trimmedParts.join('\n') };
 }
 
-function shopSummary(document: unknown): string | undefined {
-  const result = catalogOutput('shop', 'get_checkout', { structuredContent: document });
-  return result.kind === 'checkout' ? result.summary : undefined;
-}
-
 async function presentCall(
   input: HoldCallInput,
   recent: readonly RecentRelayResult[],
@@ -352,14 +355,7 @@ async function presentCall(
   const detailsUrl = (host: string) => `https://${host}/connections/held/${encodeURIComponent(options.viewId)}`;
   const chowdeckOrder = entry?.id === 'chowdeck' && input.tool.name === 'confirm_checkout';
   const changed =
-    input.shopReview?.kind === 'changed'
-      ? ['The order changed. Review the updated details in Shop before approving.']
-      : [];
-  // Shop may leave an old summary in place after the order changes. Only show new wording on a replacement.
-  if (review && input.shopReview?.kind === 'changed') {
-    const previous = parseHeldCallPayload(input.shopReview.previous.payload)?.appContext;
-    if (!previous || shopSummary(readJson(previous.text)) === shopSummary(review.document)) preview = undefined;
-  }
+    input.shopReview?.kind === 'changed' ? ['The order changed. Check the updated details before approving.'] : [];
   if (preview && preview.kind !== 'fallback') {
     const source = preview.kind === 'linked' ? preview.source : null;
     const host = source ? await readHostname() : undefined;
@@ -400,15 +396,37 @@ async function presentCall(
     // Raw results can contain kobo amounts or a Shop payment instrument. Keep them off the chat card.
     const host = await readHostname();
     if (host) {
+      // Unrendered Shop disclosures must be read on the full review page. A chat decline is still safe.
+      const { messages, links } = review?.document ?? {};
+      const privateReview = [messages, links].some(
+        (value) => value !== undefined && (!Array.isArray(value) || value.length > 0),
+      );
       const prompt = chowdeckOrder
         ? 'Chowdeck · Check the order and total before approving.'
-        : 'Shop · Check the order, total and payment method before approving.';
+        : 'Shop · Check the order and total before approving.';
       const question = [
-        ...(changed.length ? changed : [prompt]),
+        ...(privateReview
+          ? [
+              changed.length
+                ? 'The order changed. Review and approve it in Connections.'
+                : 'Review and approve this Shop order in Connections.',
+            ]
+          : changed.length
+            ? changed
+            : [prompt]),
+        ...(review ? [`Pay with ${review.method}`] : []),
         detailsUrl(host),
         `Respond by ${formatLocalTimeWithZone(options.expiresAt, options.timezone)}`,
       ].join('\n');
-      return { card: { kind: 'card', title: 'Allow this action once?', question }, appContext };
+      return {
+        card: {
+          kind: 'card',
+          title: privateReview ? 'Review this Shop order' : 'Allow this action once?',
+          question,
+          ...(privateReview ? { decision: 'private_review' as const } : {}),
+        },
+        appContext,
+      };
     }
   }
   const card = await buildHeldCallCard({
@@ -417,13 +435,13 @@ async function presentCall(
     appName: input.app.name,
     appHost: input.app.host,
     toolName: input.tool.name,
-    args: review ? shopDisplay(input.args) : input.args,
+    args: review?.args ?? input.args,
     summary: chowdeckOrder
-      ? 'Chowdeck reports NGN amounts in kobo. 100 kobo equals 1 naira.'
+      ? 'Check the total in Chowdeck before approving.'
       : review
-        ? changed[0]
+        ? [...changed, `Pay with ${review.method}`].join('\n')
         : input.summary,
-    appContext: review ? { toolName: 'get_checkout', text: JSON.stringify(shopDisplay(review.document)) } : appContext,
+    appContext,
   });
   return { card, appContext };
 }
@@ -460,6 +478,9 @@ export function parseHeldCallPayload(raw: string): HeldAppCallPayload | undefine
   return {
     ...(typeof parsed.viewId === 'string' && parsed.viewId ? { viewId: parsed.viewId } : {}),
     ...(typeof parsed.shopTermsHash === 'string' ? { shopTermsHash: parsed.shopTermsHash } : {}),
+    ...(typeof parsed.shopSummaryHash === 'string' ? { shopSummaryHash: parsed.shopSummaryHash } : {}),
+    ...(typeof parsed.shopReviewArgsHash === 'string' ? { shopReviewArgsHash: parsed.shopReviewArgsHash } : {}),
+    ...(parsed.decision === 'private_review' ? { decision: parsed.decision } : {}),
     invocationId: parsed.invocationId,
     appId: parsed.appId,
     appName: parsed.appName,
@@ -507,11 +528,6 @@ async function findApprovalByInvocation(invocationId: string): Promise<PendingAp
     if (payload?.invocationId === invocationId) return row;
   }
   return undefined;
-}
-
-function replacementInvocationId(approvalId: string): string {
-  // Outside the session-id namespace used by agent requests. The old card is the stable key across restarts.
-  return 'shop-review:' + approvalId;
 }
 
 async function resolveExistingHeldState(
@@ -758,12 +774,25 @@ export function createHoldCallHandler(dependencies: {
           };
         }
 
-        const review = await input.shopReview?.read();
+        let review = await input.shopReview?.read();
+        const summaryHash = review && shopSummaryHash(review);
+        if (review && summaryHash && input.shopReview?.kind === 'changed') {
+          const previous = parseHeldCallPayload(input.shopReview.previous.payload);
+          if (!previous?.shopSummaryHash || previous.shopSummaryHash === summaryHash) {
+            review = withoutShopSummary(review);
+            if (!review)
+              return {
+                status: 'unsent',
+                reason: 'details_unavailable',
+                text: 'I couldn’t verify the updated details. Check the order in Shop. No order was placed.',
+              };
+          }
+        }
         if (catalogEntryFor(input.app)?.id === 'shop' && input.tool.name === 'complete_checkout' && !review) {
           return {
             status: 'unsent',
             reason: 'shop_unavailable',
-            text: 'I couldn’t verify the current Shop order and payment method. Check the checkout in Shop before trying again.',
+            text: 'I couldn’t verify the order and payment method. Check the order and choose a payment method in Shop.',
           };
         }
         if (review && JSON.stringify(review.document).length > APP_CONTEXT_STORAGE_MAX) {
@@ -800,8 +829,12 @@ export function createHoldCallHandler(dependencies: {
           };
         }
 
+        const reviewArgs = review && canonicalArgsHash(review.args);
         const payload: HeldAppCallPayload = {
           ...(review ? { shopTermsHash: review.termsHash } : {}),
+          ...(summaryHash ? { shopSummaryHash: summaryHash } : {}),
+          ...(reviewArgs ? { shopReviewArgsHash: reviewArgs.hash } : {}),
+          ...(card.decision ? { decision: card.decision } : {}),
           viewId,
           invocationId,
           appId: input.app.id,
@@ -810,7 +843,7 @@ export function createHoldCallHandler(dependencies: {
           grantGeneration: input.grantGeneration,
           toolName: input.tool.name,
           definitionHash: input.tool.definitionHash,
-          canonicalArgs: input.canonicalArgs,
+          canonicalArgs: reviewArgs?.canonical ?? input.canonicalArgs,
           argsHash: input.argsHash,
           summary:
             review || (catalogEntryFor(input.app)?.id === 'chowdeck' && input.tool.name === 'confirm_checkout')
@@ -827,6 +860,13 @@ export function createHoldCallHandler(dependencies: {
           payload: payload as unknown as Record<string, unknown>,
           title: card.title,
           question: card.question,
+          ...(card.decision === 'private_review'
+            ? {
+                options: [
+                  { label: 'Decline', selectedLabel: '❌ Declined', value: REJECT_OPTION, style: 'danger' as const },
+                ],
+              }
+            : {}),
           details: { facts: { app: input.app.name, tool: input.tool.name } },
           approverUserId,
           expiresAt,
@@ -920,7 +960,11 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
         let parsedArgs: Record<string, unknown> | undefined;
         try {
           const parsed: unknown = JSON.parse(payload.canonicalArgs);
-          if (isRecord(parsed) && canonicalArgsHash(parsed).hash === payload.argsHash) {
+          const expected =
+            payload.shopTermsHash && payload.toolName === 'complete_checkout'
+              ? (payload.shopReviewArgsHash ?? payload.argsHash)
+              : payload.argsHash;
+          if (isRecord(parsed) && canonicalArgsHash(parsed).hash === expected) {
             parsedArgs = parsed;
           }
         } catch (error) {
@@ -949,7 +993,9 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
               toolName: payload.toolName,
               definitionHash: payload.definitionHash,
               args: parsedArgs,
-              ...(payload.shopTermsHash ? { shopTermsHash: payload.shopTermsHash } : {}),
+              ...(payload.shopTermsHash
+                ? { shop: { termsHash: payload.shopTermsHash, argsHash: payload.argsHash } }
+                : {}),
             });
           }
         }
@@ -965,6 +1011,7 @@ export function registerHeldAppCallHandlers(dependencies: HeldCallsDependencies 
     },
     {
       restartSafe: true,
+      requiresPrivateReview: (approval) => parseHeldCallPayload(approval.payload)?.decision === 'private_review',
       rejectionNote: (approval, reason) => {
         const payload = parseHeldCallPayload(approval.payload);
         const callName = payload ? `${payload.appName}.${payload.toolName}` : 'the app tool call';
@@ -1140,29 +1187,32 @@ export async function resolveHeldCallFromWeb(
   const threadId = await resolveCardThreadId(approval);
   const canEditCard = Boolean(approval.platform_message_id && approval.channel_type && approval.platform_id);
   let cardEdit: ReturnType<typeof editApprovalCard> | undefined;
-  const handled = await handleApprovalsResponse({
-    questionId: approval.approval_id,
-    value: decision === 'approve' ? APPROVE_OPTION : REJECT_OPTION,
-    userId: approverUserId,
-    channelType: approval.channel_type ?? 'web',
-    platformId: approval.platform_id ?? '',
-    threadId,
-    ...(approval.platform_message_id ? { messageId: approval.platform_message_id } : {}),
-    ...(approval.instance ? { instance: approval.instance } : {}),
-    ...(canEditCard
-      ? {
-          accepted: () => {
-            const adapter = getDeliveryAdapter();
-            if (adapter) {
-              cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Declined', {
-                threadId,
-                recordOutcome: false,
-              });
-            }
-          },
-        }
-      : {}),
-  });
+  const handled = await handleApprovalsResponse(
+    {
+      questionId: approval.approval_id,
+      value: decision === 'approve' ? APPROVE_OPTION : REJECT_OPTION,
+      userId: approverUserId,
+      channelType: approval.channel_type ?? 'web',
+      platformId: approval.platform_id ?? '',
+      threadId,
+      ...(approval.platform_message_id ? { messageId: approval.platform_message_id } : {}),
+      ...(approval.instance ? { instance: approval.instance } : {}),
+      ...(canEditCard
+        ? {
+            accepted: () => {
+              const adapter = getDeliveryAdapter();
+              if (adapter) {
+                cardEdit = editApprovalCard(adapter, approval, decision === 'approve' ? '✅ Approved' : '❌ Declined', {
+                  threadId,
+                  recordOutcome: false,
+                });
+              }
+            },
+          }
+        : {}),
+    },
+    'private_review',
+  );
   await cardEdit;
 
   const store = (await activeDependencies.store?.()) ?? lastHoldStore;

@@ -30,6 +30,11 @@ export type RelayInvocationState = 'active' | 'settled' | 'declined' | 'expired'
 export type ToolSortStatus = 'pending' | 'completed' | 'failed' | 'timed_out';
 export type ConnectionsStoreAvailability = SealAvailability;
 
+/** Outside the session-id namespace. The original card is the stable key across restarts. */
+export function replacementInvocationId(approvalId: string): string {
+  return 'shop-review:' + approvalId;
+}
+
 export interface ToolSortRecord {
   readonly id: string;
   readonly appId: string;
@@ -2473,6 +2478,23 @@ export class ConnectionsStore {
         })
         .immediate(),
     );
+  }
+
+  /** A replacement that never reached the principal has no child record to follow on replay. */
+  async recordShopReviewFailure(
+    approvalId: string,
+    outcome: { reason: string; text: string },
+    at: string,
+  ): Promise<void> {
+    isoValid(at);
+    await this.use((db) => {
+      db.prepare(
+        `UPDATE relay_calls SET outcome_json = ?, updated_at = ?
+           WHERE id = ? AND state = 'unsent' AND tool_name = 'complete_checkout'
+             AND json_extract(outcome_json, '$.reason') = 'shop_order_changed'
+             AND NOT EXISTS (SELECT 1 FROM relay_invocations WHERE invocation_id = ?)`,
+      ).run(JSON.stringify(outcome), at, approvalId, replacementInvocationId(approvalId));
+    });
   }
 
   async recentCompletedResults(

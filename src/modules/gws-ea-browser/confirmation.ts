@@ -5,7 +5,8 @@
  *
  *   - an order, booking or confirmation number, with thank-you or confirmation wording beside it;
  *   - what the document says was charged: a total, a payment or a deposit with its amount;
- *   - schema.org Order or Reservation data, whose reference needs no wording beside it.
+ *   - schema.org Order or Reservation data. Only explicit fulfillment or a confirmed reservation
+ *     can establish placement without visible wording.
  *
  * A charge is only ever what a document states: a waitlist number or a $0.00 registration charged nothing.
  */
@@ -40,13 +41,14 @@ export const TOTAL_WORD = String.raw`(?<!\bsub[\s-]?)\btotal\b`;
 function confirmationWords(purpose: 'order' | 'charge') {
   const payment = purpose === 'charge' ? '|payment' : '';
   const paymentReferences = purpose === 'charge' ? '|receipt|transaction' : '';
+  const completion = purpose === 'charge' ? 'all\\s+set|booked|confirmed|registered' : 'booked|registered';
   const confirmation =
     purpose === 'charge'
       ? String.raw`\bconfirmation\b`
       : String.raw`\b(?:order|booking|reservation|registration|ticket|purchase)\s+confirmation\b|\bthank(?:s|\s+you)\s+for\s+(?:your\s+|the\s+)?(?:order|booking|reservation|registration|purchase)\b`;
   return {
     confirmed: new RegExp(
-      String.raw`\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:all\s+set|booked|confirmed|registered)\b|${confirmation}`,
+      String.raw`\b(?:order|booking|reservation|appointment|registration|purchase${payment}|subscription)\s+(?:(?:is|has\s+been|was)\s+)?(?:confirmed|placed|received|completed?|successful)\b|\byou(?:'re|’re|\s+are)\s+(?:${completion})\b|${confirmation}`,
       'iu',
     ),
     /** A labelled number: the label, then a token of letters, digits and dashes that holds a digit. */
@@ -142,6 +144,7 @@ function priceCharges(value: unknown, currency: unknown): ConfirmationCharge[] {
 /** The references and charges of a document's schema.org Order or Reservation data; undefined when it has none. */
 function structuredEvidence(
   sources: readonly string[],
+  purpose: 'charge' | 'order' | 'baseline',
 ): { references: string[]; charges: ConfirmationCharge[] } | undefined {
   let found: { references: string[]; charges: ConfirmationCharge[] } | undefined;
   for (const source of sources) {
@@ -157,6 +160,15 @@ function structuredEvidence(
         (type): type is string => typeof type === 'string',
       );
       if (!types.some((type) => STRUCTURED_TYPE.test(type))) continue;
+      if (purpose === 'order') {
+        // Fulfillment is evidence that an order exists. Processing alone can still precede payment.
+        const order = types.some((type) => /^(?:https?:\/\/schema\.org\/)?Order$/u.test(type));
+        const status = order ? node.orderStatus : node.reservationStatus;
+        const placed = order
+          ? /^(?:https?:\/\/schema\.org\/)?Order(?:Delivered|InTransit|PickupAvailable)$/u
+          : /^(?:https?:\/\/schema\.org\/)?ReservationConfirmed$/u;
+        if (typeof status !== 'string' || !placed.test(status)) continue;
+      }
       found ??= { references: [], charges: [] };
       for (const value of [node.orderNumber, node.confirmationNumber, node.reservationNumber, node.reservationId]) {
         if (typeof value === 'string' && REFERENCE_SHAPE.test(value.trim())) found.references.push(value.trim());
@@ -174,13 +186,13 @@ function structuredEvidence(
 
 // A processor may show a transaction number and say “Payment successful” while the
 // merchant is still collecting details. Keep that evidence for charge detection,
-// but only let an order reference and independent confirmation wording prove placement.
+// but require independent order wording for visible references. Structured records must prove fulfillment.
 export function confirmationReferences(
   text: string,
   structuredSources: readonly string[],
   purpose: 'charge' | 'order' | 'baseline' = 'charge',
 ): string[] {
-  return referencesIn(toLines(text), structuredEvidence(structuredSources)?.references ?? [], purpose);
+  return referencesIn(toLines(text), structuredEvidence(structuredSources, purpose)?.references ?? [], purpose);
 }
 
 function referencesIn(
@@ -224,7 +236,7 @@ export function confirmationEvidence(
   purpose: 'charge' | 'order' = 'charge',
 ): ConfirmationEvidence | undefined {
   const lines = toLines(text);
-  const structured = structuredEvidence(structuredSources);
+  const structured = structuredEvidence(structuredSources, purpose);
   const reference = referencesIn(lines, structured?.references ?? [], purpose)[0];
   if (!reference || !URL.canParse(address)) return undefined;
   const url = new URL(address);

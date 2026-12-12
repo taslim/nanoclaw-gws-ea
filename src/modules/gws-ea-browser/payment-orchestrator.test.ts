@@ -491,6 +491,37 @@ describe('payment-orchestrator', () => {
     expect(sentCards).toHaveLength(0);
   });
 
+  it('keeps a cancellable verification card and sends an oversized verification link privately once', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+    await startPaymentIntent(makeContext(), sampleFacts(), {}, sampleSurface(), hooks);
+    const actionUrl = 'https://app.link.com/stepup/' + 'z'.repeat(2200);
+    const nextAction = {
+      type: 'step_up',
+      actionUrl,
+      displayMessage: 'Confirm your card in Link',
+      resolution: 'auto_resume' as const,
+      expiresAt: null,
+    };
+    for (let index = 0; index < 2; index++) {
+      pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'requires_action', nextAction });
+      await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    }
+    const cards = sentCards.filter((card) => card.content.includes('"type":"ask_question"'));
+    expect(cards).toHaveLength(2);
+    const latest = JSON.parse(cards[1].content) as { question: string };
+    expect(latest).toMatchObject({ options: [{ value: 'reject', reaction: 'thumbs_down' }] });
+    expect(latest.question).toContain(nextAction.displayMessage);
+    expect(latest.question).not.toContain('https:');
+    expect(sentCards.filter((card) => card.content.includes(actionUrl))).toEqual([
+      { platformId: 'spaces/dm-principal', content: expect.stringContaining('Finish this step in Link') },
+    ]);
+    expect(cancelAuthorization).not.toHaveBeenCalled();
+  });
+
   it('requires_action updates DM card for auto_resume and revokes non-resumable actions', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);

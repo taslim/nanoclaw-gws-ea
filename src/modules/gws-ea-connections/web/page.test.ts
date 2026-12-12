@@ -2687,7 +2687,7 @@ describe('tool approvals review and held-call details', () => {
     });
   });
 
-  it('keeps Shop credentials out of the approval details and raw view', async () => {
+  it.each(['plain', 'json'])('keeps Shop credentials out of the approval and preserves %s context', async (shape) => {
     const payment = {
       instruments: [{ id: 'method-secret', type: 'shop_pay', credential: { token: 'credential-secret' } }],
     };
@@ -2706,7 +2706,10 @@ describe('tool approvals review and held-call details', () => {
       summary: null,
       appContext: {
         toolName: 'get_checkout',
-        text: JSON.stringify({ payment, currency: 'CAD', totals: [{ amount: 1750 }] }),
+        text:
+          shape === 'plain'
+            ? 'Order total CAD 17.50'
+            : JSON.stringify({ payment, currency: 'CAD', totals: [{ amount: 1750 }] }),
       },
       expiresAt: new Date(Date.now() + 60000).toISOString(),
     };
@@ -2726,7 +2729,7 @@ describe('tool approvals review and held-call details', () => {
     const view = await request('/connections/held/held-shop');
     expect(view.status).toBe(200);
     expect(view.body).toContain('Shop Pay');
-    expect(view.body).toContain('1750');
+    expect(view.body).toContain(shape === 'plain' ? 'Order total CAD 17.50' : '1750');
     expect(view.body).not.toMatch(/method-secret|credential-secret|Copy arguments/);
   });
 

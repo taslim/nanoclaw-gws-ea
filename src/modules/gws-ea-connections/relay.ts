@@ -30,7 +30,7 @@ import {
   type RefusedArgument,
 } from './catalog.js';
 import { catalogOutput } from './catalog-output.js';
-import { shopCheckout, shopReadArgs, type ShopCheckout } from './shop-checkout.js';
+import { matchShopCheckout, shopReadArgs, type ShopCheckout } from './shop-checkout.js';
 import {
   ASSISTANT_SUMMARY_FIELD,
   canonicalArgsHash,
@@ -126,8 +126,13 @@ export type RelayCallOutcome =
 
 export type HoldCallHandler = (input: HoldCallInput) => Promise<RelayCallOutcome>;
 
+interface ApprovedShopOrder {
+  readonly termsHash: string;
+  readonly argsHash: string;
+}
+
 export interface ExecuteApprovedCallInput {
-  readonly shopTermsHash?: string;
+  readonly shop?: ApprovedShopOrder;
   readonly approvalId: string;
   readonly invocationId?: string;
   readonly appId: string;
@@ -942,7 +947,9 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           const outcome = await invokeUpstreamTool(app, grant, read.tool, read.args, {
             verifyBeforeCall: read.verifyBeforeCall,
           });
-          return outcome.status === 'completed' ? shopCheckout(args, outcome.result) : undefined;
+          return outcome.status === 'completed'
+            ? matchShopCheckout(args, outcome.result, input.argsHash)?.review
+            : undefined;
         },
       },
     });
@@ -956,26 +963,33 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     } as const;
     const approval = await getPendingApproval(input.approvalId);
     const session = approval?.session_id ? await getSession(approval.session_id) : undefined;
-    if (!session || !approval || approval.status !== 'approved') return unsent;
+    if (!session || !approval || approval.status !== 'approved' || !input.shop) return unsent;
     const app = await store.get(input.appId).catch(() => undefined);
     if (!app || catalogEntryFor(app)?.id !== 'shop' || input.toolName !== 'complete_checkout') return unsent;
     const tool = await store.getTool(app.id, input.toolName);
     if (!tool || tool.definitionHash !== input.definitionHash) return unsent;
-    const { canonical, hash } = canonicalArgsHash(input.args);
-    return holdHandler(
+    const result = await holdHandler(
       {
         app,
         grantGeneration: input.grantGeneration,
         tool,
         args: input.args,
-        canonicalArgs: canonical,
-        argsHash: hash,
+        canonicalArgs: canonicalJson(input.args),
+        argsHash: input.shop.argsHash,
         summary: undefined,
         session,
         requestId: 'shop-review-' + input.approvalId,
       },
       { kind: 'changed', previous: approval },
     );
+    if (result.status === 'unsent' && result.reason) {
+      await store.recordShopReviewFailure(
+        input.approvalId,
+        { reason: result.reason, text: result.text },
+        new Date(now()).toISOString(),
+      );
+    }
+    return result;
   }
 
   async function invokeUpstreamTool(
@@ -985,7 +999,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     args: Record<string, unknown>,
     options: {
       readonly verifyBeforeCall?: () => Promise<PreflightResult>;
-      readonly shop?: { read: ShopRead; termsHash: string };
+      readonly shop?: ApprovedShopOrder & { read: ShopRead };
     } = {},
   ): Promise<UpstreamCallResult> {
     let authRefused = false;
@@ -1070,13 +1084,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       // Keep the read and purchase in one per-app queue slot. A renewed connection must recheck too.
       const attempt = async (forceRenew: boolean) => {
         if (!options.shop) return send(forceRenew, tool, args, options.verifyBeforeCall);
-        const { read, termsHash } = options.shop;
+        const { read, termsHash, argsHash } = options.shop;
         const result = await send(forceRenew, read.tool, read.args, read.verifyBeforeCall);
         if (result === 'retry_401') return result;
-        const current = result.status === 'completed' ? shopCheckout(args, result.result) : undefined;
+        const current = result.status === 'completed' ? matchShopCheckout(args, result.result, argsHash) : undefined;
         if (!current) return { status: 'unsent', reason: 'shop_unavailable' } as const;
-        if (current.termsHash !== termsHash) return { status: 'unsent', reason: 'shop_order_changed' } as const;
-        return send(false, tool, args, options.verifyBeforeCall);
+        if (current.review.termsHash !== termsHash) return { status: 'unsent', reason: 'shop_order_changed' } as const;
+        return send(false, tool, current.dispatch, options.verifyBeforeCall);
       };
       const first = await attempt(false);
       if (first === 'retry_401') {
@@ -1618,7 +1632,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         };
       }
       return trackOp(async () => {
-        const { hash: argsHash } = canonicalArgsHash(input.args);
+        const argsHash = input.shop?.argsHash ?? canonicalArgsHash(input.args).hash;
         const at = new Date(now()).toISOString();
         const claim = await store.claimApprovedCall({
           approvalId: input.approvalId,
@@ -1717,13 +1731,14 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           );
         }
 
-        let shop: { read: ShopRead; termsHash: string } | undefined;
-        if (catalogEntryFor(app)?.id === 'shop' && freshTool.name === 'complete_checkout') {
+        let shop: (ApprovedShopOrder & { read: ShopRead }) | undefined;
+        const isShopOrder = catalogEntryFor(app)?.id === 'shop' && freshTool.name === 'complete_checkout';
+        if (isShopOrder || input.shop) {
           const read = shopRead(app, grant, refreshed.tools, input.args);
-          if (!read || !input.shopTermsHash) {
+          if (!isShopOrder || !read || !input.shop) {
             return failUnsent('shop_unavailable', 'I couldn’t verify the approved Shop order. No order was placed.');
           }
-          shop = { read, termsHash: input.shopTermsHash };
+          shop = { read, ...input.shop };
         }
         const upstream = await invokeUpstreamTool(app, grant, freshTool, input.args, {
           ...(shop ? { shop } : {}),

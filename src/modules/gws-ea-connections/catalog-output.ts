@@ -211,7 +211,7 @@ interface ShopCheckout {
   readonly kind: 'checkout';
   readonly id: string;
   readonly summary: string;
-  readonly instruments: readonly unknown[];
+  readonly warnings: readonly string[];
 }
 
 function shopCheckout(body: unknown): ShopCheckout | undefined {
@@ -234,7 +234,14 @@ function shopCheckout(body: unknown): ShopCheckout | undefined {
     !body.payment.instruments.every((item: unknown) => isRecord(item) && displayText(item.id))
   )
     return;
-  return { kind: 'checkout', id: body.id, summary: summaries[0].content, instruments: body.payment.instruments };
+  const warnings: string[] = [];
+  for (const message of body.messages) {
+    if (!isRecord(message) || typeof message.type !== 'string') return;
+    if (message.type !== 'warning' || message === summaries[0]) continue;
+    if (typeof message.content !== 'string' || !message.content.trim()) return;
+    warnings.push(message.content);
+  }
+  return { kind: 'checkout', id: body.id, summary: summaries[0].content, warnings };
 }
 
 type CatalogOutput =

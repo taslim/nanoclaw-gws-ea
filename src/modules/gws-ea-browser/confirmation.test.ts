@@ -1,12 +1,44 @@
 import { describe, expect, it } from 'vitest';
 
-import { confirmationEvidence, showsCharge } from './confirmation.js';
+import { confirmationEvidence, confirmationReferences, showsCharge } from './confirmation.js';
 
 const PAGE = 'https://shop.example/orders/thanks?token=secret#top';
 const lines = (...text: string[]): string => text.join('\n');
 const order = (data: Record<string, unknown>): string => JSON.stringify({ '@context': 'https://schema.org', ...data });
 
 describe('the confirmation reader', () => {
+  it.each(["You're all set", 'You’re confirmed', 'You are all set'])('does not turn "%s" into an order', (phrase) => {
+    const text = lines('Payment successful', phrase, 'Confirmation #PAY123', 'Complete order');
+    expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, text, [], 'charge')?.reference).toBe('PAY123');
+  });
+
+  it.each([
+    undefined,
+    'OrderPaymentDue',
+    'OrderCancelled',
+    'OrderReturned',
+    'OrderProcessing',
+    'https://other.example/OrderDelivered',
+  ])('keeps a structured order with status %s in the baseline but out of placement', (orderStatus) => {
+    const sources = [order({ '@type': 'Order', orderNumber: 'PAY123', orderStatus })];
+    expect(confirmationReferences('', sources, 'baseline')).toEqual(['PAY123']);
+    expect(confirmationEvidence(PAGE, 'Payment successful', sources, 'order')).toBeUndefined();
+    expect(confirmationEvidence(PAGE, 'Payment successful', sources, 'charge')?.reference).toBe('PAY123');
+  });
+
+  it('accepts explicit fulfillment and confirmed reservations without inferring placement from a pending record', () => {
+    const pending = order({ '@type': 'Order', orderNumber: 'DUE123', orderStatus: 'OrderPaymentDue' });
+    const reservation = (reservationStatus: string) =>
+      order({ '@type': 'HotelReservation', reservationStatus, reservationId: 'RES123' });
+    expect(confirmationEvidence(PAGE, '', [reservation('ReservationPending')], 'order')).toBeUndefined();
+    expect(confirmationReferences('', [reservation('ReservationConfirmed')], 'order')).toEqual(['RES123']);
+    for (const orderStatus of ['OrderDelivered', 'https://schema.org/OrderInTransit', 'OrderPickupAvailable']) {
+      const placed = order({ '@type': 'Order', orderNumber: 'ORD123', orderStatus });
+      expect(confirmationReferences('', [pending, placed], 'order')).toEqual(['ORD123']);
+    }
+  });
+
   it('distinguishes a processor receipt from a confirmed order on the same page', () => {
     const text = lines('Thank you!', 'Receipt #PAY-123', 'Complete order');
     expect(confirmationEvidence(PAGE, text, [], 'order')).toBeUndefined();

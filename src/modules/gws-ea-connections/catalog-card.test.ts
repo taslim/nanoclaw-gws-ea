@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { catalogCard } from './catalog-card.js';
 import { catalogOutput } from './catalog-output.js';
-import { shopCheckout } from './shop-checkout.js';
+import { matchShopCheckout } from './shop-checkout.js';
+import { canonicalArgsHash } from './canonical.js';
 import type { RecentRelayResult } from './store.js';
 import { chowdeckExample, chowdeckArgs, structuredResult, linkMethodsExample } from './testing/catalog-examples.js';
 import pinnedLink from './testing/link-tools.json' with { type: 'json' };
@@ -223,11 +224,23 @@ describe('other catalog approval contracts', () => {
       checkout: { payment: { instruments: [{ ...instrument, selected: true }] } },
     };
     const render = (value: unknown) =>
-      catalogCard('shop', 'complete_checkout', selected, [], now, shopCheckout(selected, { structuredContent: value }));
+      catalogCard(
+        'shop',
+        'complete_checkout',
+        selected,
+        [],
+        now,
+        matchShopCheckout(selected, { structuredContent: value }, canonicalArgsHash(selected).hash)?.review,
+      );
     expect(render(checkout)).toMatchObject({
       kind: 'linked',
       title: 'Place this Shop order?',
-      lines: ['From "books.myshopify.com"', JSON.stringify(summary), 'I’ll ask again if the order changes.'],
+      lines: [
+        'From "books.myshopify.com"',
+        JSON.stringify(summary),
+        'Pay with Shop Pay',
+        'I’ll ask again if the order changes.',
+      ],
     });
     expect(
       catalogCard('shop', 'complete_checkout', selected, [row('get_checkout', structuredResult(checkout))], now).kind,

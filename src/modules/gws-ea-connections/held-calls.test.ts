@@ -203,13 +203,14 @@ async function setupFoodApp(
   return { app: connected.app, fake };
 }
 
-async function setupShop() {
+async function setupShop(options: { offline?: boolean; masked?: boolean } = {}) {
   const { app, fake } = await setupFoodApp(
     ['get_checkout', 'complete_checkout', 'create_spend_request', 'get_spend_request'].map((name) => ({
       name,
       inputSchema: { type: 'object' },
     })),
     'https://mcp.shop.com/',
+    options.offline ? async () => undefined : undefined,
   );
   const tools = (await store.readAppTools(app.id))!.tools;
   await store.applyToolLabels(
@@ -222,7 +223,12 @@ async function setupShop() {
       reason: name === 'get_checkout' ? 'Read order' : 'Place order',
     })),
   );
-  const instrument = { id: 'saved-1', type: 'shop_pay', credential: { type: 'shop_token' } };
+  const instrument = {
+    id: 'saved-1',
+    type: 'shop_pay',
+    credential: { type: 'shop_token', token: 'never-persist-this' },
+    ...(options.masked ? { display: { brand: 'Visa', last_digits: '4242' } } : {}),
+  };
   const order = {
     id: 'checkout-secret',
     status: 'ready_for_complete',
@@ -300,6 +306,110 @@ afterEach(async () => {
 });
 
 describe('held ask-first calls', () => {
+  it.each(['full', 'fallback'])(
+    'keeps Shop credentials out of the %s approval and submits the original method',
+    async (shape) => {
+      const { order, submit, args, orders } = await setupShop({ masked: true });
+      if (shape === 'fallback') order.messages = [];
+      order.payment.instruments.push({
+        ...order.payment.instruments[0],
+        id: 'second',
+        display: { brand: 'Visa', last_digits: '9876' },
+        credential: { type: 'shop_token', token: 'other-card-secret' },
+      });
+      await submit();
+      const [approval] = await getPendingApprovalsByAction(HELD_APP_CALL_ACTION);
+      expect(approval.payload).not.toMatch(/shop_token|never-persist-this|other-card-secret|saved-1/);
+      expect(approval.payload).toContain('Visa ••4242');
+      expect(deliveredCards[0].question).toContain('Visa ••4242');
+      await respondToCard(approval.approval_id, 'approve');
+      expect(orders()).toEqual([args]);
+    },
+  );
+
+  it('asks the shopper to choose in Shop when two payment methods look identical', async () => {
+    const { order, submit, orders } = await setupShop();
+    order.payment.instruments.push({ ...order.payment.instruments[0], id: 'second' });
+    expect(await submit()).toMatchObject({ status: 'unsent', text: expect.stringMatching(/choose.*in Shop/i) });
+    expect(deliveredCards).toHaveLength(0);
+    expect(orders()).toEqual([]);
+  });
+
+  it('shows every Shop disclosure beside the summary', async () => {
+    const { order, submit } = await setupShop();
+    order.messages.push(
+      { type: 'warning', code: 'returns', content: 'Final sale' },
+      { type: 'warning', code: 'delivery', content: 'Signature required' },
+    );
+    await submit();
+    expect(deliveredCards[0].question).toContain('Final sale');
+    expect(deliveredCards[0].question).toContain('Signature required');
+  });
+
+  it('only accepts approval from the full review when Shop warnings cannot fit in chat', async () => {
+    const { order, submit, orders, args } = await setupShop();
+    const content = 'Final sale. '.repeat(200);
+    order.messages.push({ type: 'warning', code: 'returns', content });
+    await submit();
+    const [card] = deliveredCards;
+    expect(card.options.map((option) => option.value)).not.toContain('approve');
+    expect(card.question).toContain('/connections/held/');
+    await respondToCard(card.questionId, 'approve');
+    expect(orders()).toEqual([]);
+    const review = await getPendingHeldCallApproval(card.questionId);
+    expect(review?.payload.appContext?.text).toContain(content);
+    await resolveHeldCallFromWeb(card.questionId, 'approve');
+    expect(orders()).toEqual([args]);
+  });
+
+  it('keeps a stale Shop summary out of inline replacement details', async () => {
+    const { order, submit } = await setupShop({ offline: true });
+    await submit();
+    order.totals[0].amount = 1800;
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(deliveredCards[1].question).toContain('1800');
+    expect(deliveredCards[1].question).not.toMatch(/Pay CAD 12|shop_token|never-persist-this/);
+  });
+
+  it('reports an undelivered Shop replacement on the original request replay', async () => {
+    const { order, submit, orders } = await setupShop();
+    await submit();
+    order.totals[0].amount = 1800;
+    setDeliveryAdapter({
+      deliver: async () => {
+        throw new Error('no chat');
+      },
+    });
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(await submit()).toMatchObject({ status: 'unsent', reason: 'delivery_failed' });
+    expect(orders()).toEqual([]);
+    expect(await listPendingHeldCallApprovals()).toHaveLength(0);
+  });
+
+  it('directs the shopper back to Shop if removing the stale summary leaves no reliable total', async () => {
+    const { order, submit, orders } = await setupShop();
+    await submit();
+    order.totals = [];
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(await submit()).toMatchObject({
+      status: 'unsent',
+      reason: 'details_unavailable',
+      text: expect.stringContaining('Check the order in Shop'),
+    });
+    expect(deliveredCards).toHaveLength(1);
+    expect(orders()).toEqual([]);
+  });
+
+  it('never uses the same masked card label as proof of an unchanged Shop credential', async () => {
+    const { order, submit, orders } = await setupShop({ masked: true });
+    await submit();
+    expect(deliveredCards[0].question).toContain('Visa ••4242');
+    order.payment.instruments[0].credential = { type: 'shop_token', token: 'different-credential' };
+    await respondToCard(deliveredCards[0].questionId, 'approve');
+    expect(await submit()).toMatchObject({ status: 'unsent', reason: 'shop_unavailable' });
+    expect(orders()).toEqual([]);
+  });
+
   it.each(['total', 'item', 'destination', 'currency', 'disclosure'])(
     'asks again when the Shop %s changes, even with the same summary',
     async (field) => {
@@ -323,9 +433,14 @@ describe('held ask-first calls', () => {
       expect(replacement.question).toContain('The order changed');
       expect(replacement.question).not.toContain('Pay CAD 12');
       expect(await submit()).toMatchObject({ status: 'held', approvalId: replacement.questionId });
-      expect(JSON.parse((await getPendingHeldCallApproval(replacement.questionId))!.payload.appContext!.text)).toEqual(
-        order,
-      );
+      const details = (await getPendingHeldCallApproval(replacement.questionId))!.payload.appContext!.text;
+      expect(details).not.toMatch(/Pay CAD 12|shop_token|never-persist-this/);
+      expect(JSON.parse(details)).toMatchObject({
+        totals: order.totals,
+        currency: order.currency,
+        line_items: order.line_items,
+      });
+      if (field === 'disclosure') expect(details).toContain('Final sale');
       await respondToCard(card.questionId, 'approve');
       expect(orders()).toEqual([]);
       await resolveHeldCallFromWeb(replacement.questionId, 'approve');
@@ -409,6 +524,23 @@ describe('held ask-first calls', () => {
       expect(deliveredCards).toHaveLength(1);
     },
   );
+
+  it('never guesses kobo on an unrecognized Chowdeck quote without a details page', async () => {
+    const { app, fake } = await setupFoodApp(
+      [PREPARE_TOOL, CONFIRM_TOOL],
+      'https://api.chowdeck.com/mcp',
+      async () => undefined,
+    );
+    const quote = chowdeckExample();
+    quote.data.quote.currency = 'XOF';
+    fake.onToolCall = () =>
+      structuredResult({ data: { checkout_id: quote.data.checkout_id, currency: 'XOF', cost: 7000 } });
+    const common = { serverKey: app.serverKey, session: mainSession };
+    await relay!.callTool({ ...common, toolName: 'prepare_checkout', args: { item: 'Rice' }, requestId: 'prepare' });
+    await relay!.callTool({ ...common, toolName: 'confirm_checkout', args: chowdeckArgs(quote), requestId: 'submit' });
+    expect(deliveredCards[0].question).toContain('Check the total in Chowdeck');
+    expect(deliveredCards[0].question).not.toMatch(/kobo|naira|NGN/i);
+  });
 
   it.each(['recognized', 'changed', 'oversized', 'offline'] as const)(
     'preserves approval and exact dispatch for a %s Chowdeck response',

@@ -99,7 +99,7 @@ In Google Chat and WhatsApp, reacting 👎 to the current payment message reques
 
 During a card-issuance wait, the host says it is waiting for the card. A new authorization is described explicitly when the old one cannot resume. A provider’s shorter deadline wins, and another poll cannot give the same request five more minutes.
 
-If the merchant name and amount cannot share a 60-character heading, the heading keeps the amount and currency and the full site moves into the body. A large cart shows five item descriptions and counts the remainder. The host preserves the spending limit, recurrence, disclosed fees, add-ons, agreements and applicable deadlines. Before requesting approval, it reserves room for the provider’s instructions, link and deadline. If the terms cannot fit, it stops. If the provider returns an unusually long link that makes the initial card too large, the host revokes the request.
+If the merchant name and amount cannot share a 60-character heading, the heading keeps the amount and currency and the full site moves into the body. A large cart shows five item descriptions and counts the remainder. The host preserves the spending limit, recurrence, disclosed fees, add-ons, agreements and applicable deadlines. Before requesting approval, it reserves room for the provider’s instructions, link and deadline. If the terms cannot fit, it stops. If an approval link makes the initial card too large, the host revokes the request. When a verification link is too long, the host keeps the instructions, deadline and cancellation action on the card and sends the complete link in a separate private message.
 
 ### Tell the truth about the order
 
@@ -161,7 +161,9 @@ The host matches the [Chowdeck quote](https://chowdeck-api.readme.io/docs/mcp-to
 
 Other calls, unfamiliar formats and oversized previews use the standard card. The principal can answer in chat or in Connections. The formatter never changes the arguments sent to an app.
 
-Shop uses separate requests to read and place an order. The host reads the checkout for the card, then compares a fresh read with the approved order in the same app queue as the purchase. Changes to items, amounts, currency, delivery, payment or disclosures require a new decision. When Shop repeats a stale summary, the new card points to the updated details. Rewording the summary alone leaves the approval valid when the structured items and total are available.
+The Shop card shows the selected payment method and every checkout warning. If the warnings won’t fit, the principal can decline in chat or open the full review in Connections to approve. The approval record holds a masked label and a digest of the original request. The host retrieves the payment method again from Shop and checks the exact request against that digest before submitting. If two methods look the same, the principal chooses in Shop.
+
+Shop uses separate requests to read and place an order. The host reads the checkout for the card, then compares a fresh read with the approved order in the same app queue as the purchase. Changes to items, amounts, currency, delivery, payment or disclosures require a new decision. When Shop repeats a stale summary, the host removes it from chat and the full review. If the remaining details don’t establish the items and total, the host directs the shopper to Shop. Rewording the summary alone leaves the approval valid when the structured items and total are available.
 
 The host respects the permission on `get_checkout`. If the read needs separate approval, the checkout is no longer ready, or the selected payment method is gone, the host leaves the order unsubmitted. Shop can still change a price between the last read and the purchase. Only the merchant can lock those terms.
 

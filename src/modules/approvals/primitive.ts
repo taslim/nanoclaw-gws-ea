@@ -99,6 +99,8 @@ export type ApprovalRejectionNote = (
 ) => string | null | Promise<string | null>;
 
 export interface ApprovalHandlerOptions {
+  /** Some actions must show the full disclosure on a principal-only page before approval. */
+  requiresPrivateReview?: (approval: PendingApproval) => boolean;
   /** The handler is idempotent and may resume an approved row after a host restart. */
   restartSafe?: boolean;
   /** Without it the agent reads the generic rejection note (finalize.ts). */
@@ -111,11 +113,9 @@ export interface ApprovalHandlerOptions {
   finalizeRejection?: ApprovalRejectionFinalizer;
 }
 
-interface ApprovalHandlerRegistration {
+interface ApprovalHandlerRegistration extends ApprovalHandlerOptions {
   handler: ApprovalHandler;
   restartSafe: boolean;
-  rejectionNote?: ApprovalRejectionNote;
-  finalizeRejection?: ApprovalRejectionFinalizer;
 }
 
 const approvalHandlers = new Map<string, ApprovalHandlerRegistration>();
@@ -129,15 +129,18 @@ export function registerApprovalHandler(
     log.warn('Approval handler re-registered (overwriting)', { action });
   }
   approvalHandlers.set(action, {
+    ...options,
     handler,
     restartSafe: options.restartSafe === true,
-    rejectionNote: options.rejectionNote,
-    finalizeRejection: options.finalizeRejection,
   });
 }
 
 export function getApprovalHandler(action: string): ApprovalHandler | undefined {
   return approvalHandlers.get(action)?.handler;
+}
+
+export function requiresPrivateReview(approval: PendingApproval): boolean {
+  return approvalHandlers.get(approval.action)?.requiresPrivateReview?.(approval) ?? false;
 }
 
 export function getApprovalRejectionNote(action: string): ApprovalRejectionNote | undefined {

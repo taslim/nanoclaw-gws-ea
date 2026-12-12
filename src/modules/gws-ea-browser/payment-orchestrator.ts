@@ -386,7 +386,7 @@ async function postExternalStatusCard(
   if (!session || !approverUserId) return undefined;
   const clock = await loadPrincipalClock();
   const changeText = options.changeText ?? intent.change_text ?? undefined;
-  const question = renderExternalStatusCard({
+  const instructions = {
     providerName: provider.displayName,
     facts,
     terms,
@@ -396,8 +396,24 @@ async function postExternalStatusCard(
     expiresAt: intent.expires_at,
     changeText,
     clock,
-  });
-  const card = paymentCard(facts.site, terms, question);
+  };
+  let card = paymentCard(facts.site, terms, renderExternalStatusCard(instructions));
+  // Keep the verification deadline, instructions and Cancel action together even if a signed URL is too long.
+  // Never shorten a provider URL or substitute the earlier authorization link.
+  let separateLink: string | undefined;
+  if (options.nextAction && cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) {
+    const action = typeof options.nextAction === 'object' ? options.nextAction : undefined;
+    separateLink = (validatePublicHttpsUrl(action?.actionUrl) ?? validatePublicHttpsUrl(instructions.approvalUrl))?.url;
+    card = paymentCard(
+      facts.site,
+      terms,
+      renderExternalStatusCard({
+        ...instructions,
+        approvalUrl: undefined,
+        nextAction: action ? { ...action, actionUrl: null } : options.nextAction,
+      }),
+    );
+  }
   if (cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) return undefined;
   const approvalId = await requestApproval({
     session,
@@ -437,6 +453,12 @@ async function postExternalStatusCard(
       const orphan = (await detachApproval(approvalId)) ?? approval;
       if (orphan) await finishApprovalWithdrawal(orphan, 'Payment request is no longer active.');
       return undefined;
+    }
+    if (separateLink && attached.status_card_approval_id === approvalId && attached.state === 'requires_action') {
+      await sendPrincipalNotice(
+        `${PRIVATE_PAYMENT_STEP} ${provider.displayName}\n${separateLink}`,
+        'payment-verification-link',
+      );
     }
     if (intent.status_card_approval_id && intent.status_card_approval_id !== approvalId) {
       await editOrWithdrawStatusCard(intent, 'See the latest verification request.');

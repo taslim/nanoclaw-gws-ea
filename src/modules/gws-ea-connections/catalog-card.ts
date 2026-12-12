@@ -1,5 +1,3 @@
-import { isDeepStrictEqual } from 'node:util';
-
 import { quoteForCard } from '../../card-text.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { ShopCheckout } from './shop-checkout.js';
@@ -247,27 +245,23 @@ function shop(args: Record<string, unknown>, review: ShopCheckout | undefined): 
     !isRecord(checkout) ||
     !hasOnly(checkout, ['payment']) ||
     !isRecord(checkout.payment) ||
-    !hasOnly(checkout.payment, ['instruments']) ||
-    !Array.isArray(checkout.payment.instruments) ||
-    checkout.payment.instruments.length !== 1
+    !hasOnly(checkout.payment, ['instruments'])
   )
     return changed;
-  const chosen: unknown = checkout.payment.instruments[0];
-  if (!isRecord(chosen) || chosen.selected !== true) return changed;
-  if (!review) return missing;
-  const output = catalogOutput('shop', 'get_checkout', { structuredContent: review.document });
-  if (
-    output.kind !== 'checkout' ||
-    !output.instruments.some(
-      (instrument) => isRecord(instrument) && isDeepStrictEqual({ ...instrument, selected: true }, chosen),
-    )
-  )
-    return missing;
-  // Shop owns the wording of checkout_summary. Keep it intact and never print the instrument on the card.
+  // The host matched the original call digest before redacting the selected instrument.
+  if (!review?.preview || !review.preview.warnings.every(displayText)) return missing;
+  const { links } = review.document;
+  if (links !== undefined && !(Array.isArray(links) && links.length === 0)) return missing;
   return {
     kind: 'linked',
     title: 'Place this Shop order?',
-    lines: [`From ${quoteForCard(shop)}`, quoteForCard(output.summary), 'I’ll ask again if the order changes.'],
+    lines: [
+      `From ${quoteForCard(shop)}`,
+      quoteForCard(review.preview.summary),
+      ...review.preview.warnings.map((warning) => quoteForCard(warning)),
+      `Pay with ${review.method}`,
+      'I’ll ask again if the order changes.',
+    ],
     source: { toolName: 'get_checkout', text: JSON.stringify(review.document) },
   };
 }

@@ -29,11 +29,19 @@ import { writeSessionMessage } from '../../session-manager.js';
 import type { PendingApproval } from '../../types.js';
 import { hasAdminPrivilege, isGlobalAdmin, isOwner } from '../permissions/db/user-roles.js';
 import { finalizeReject } from './finalize.js';
-import { getApprovalHandler, getRestartSafeApprovalActions, notifyApprovalResolved } from './primitive.js';
+import {
+  getApprovalHandler,
+  getRestartSafeApprovalActions,
+  notifyApprovalResolved,
+  requiresPrivateReview,
+} from './primitive.js';
 import { expireApproval } from './lifecycle.js';
 import { armReasonCapture, clampReason } from './reason-capture.js';
 
-export async function handleApprovalsResponse(payload: ResponsePayload): Promise<ResponseOutcome | false> {
+export async function handleApprovalsResponse(
+  payload: ResponsePayload,
+  source: 'chat' | 'private_review' = 'chat',
+): Promise<ResponseOutcome | false> {
   const approval = await getPendingApproval(payload.questionId);
   if (!approval) return false;
 
@@ -48,6 +56,8 @@ export async function handleApprovalsResponse(payload: ResponsePayload): Promise
   }
 
   if (await expireApproval(approval.approval_id)) return 'ignored';
+  // This is a host call-site decision. A reaction or channel payload cannot assert it came from a review.
+  if (source !== 'private_review' && payload.value === 'approve' && requiresPrivateReview(approval)) return 'refused';
   return handleRegisteredApproval(approval, payload, namespacedUserId(payload) ?? '');
 }
 

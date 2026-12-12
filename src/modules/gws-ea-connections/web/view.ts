@@ -1028,7 +1028,7 @@ function heldCallView(held: HeldCallViewData, assistant: string): string {
   const reviewValues = (text: string) => {
     if (!shopOrder) return shownValues(text);
     const value = readJson(text);
-    return shownValues(JSON.stringify(isRecord(value) ? shopDisplay(value) : {}));
+    return isRecord(value) ? shownValues(JSON.stringify(shopDisplay(value))) : shownValues(text);
   };
   const args = reviewValues(payload.canonicalArgs);
   const context = payload.appContext ? reviewValues(payload.appContext.text) : undefined;
@@ -1046,6 +1046,7 @@ function heldCallView(held: HeldCallViewData, assistant: string): string {
   const actions = renderActionBar(
     `${decisionForm(held.approvalId, 'approve')}${decisionForm(held.approvalId, 'reject')}`,
   );
+  if (shopOrder) return `${BACK}<div class="held-main">${heading}${summary}${meta}${details}${actions}</div>`;
   return `${BACK}<div class="held"><div class="held-main">${heading}${summary}${meta}${actions}</div>${details}</div>`;
 }
 
@@ -1216,6 +1217,7 @@ const STYLE = `
 .held-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 16px; color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
 .held-meta .app-icon { margin-right: 2px; }
 .held-main .action-bar { margin-top: 32px; }
+.held-main .held-details { margin-top: 32px; }
 .held-details .section-title { margin-bottom: 16px; }
 .held-details .notice { margin: 0 0 16px; }
 .held-details .disclosure { margin-top: 12px; }
