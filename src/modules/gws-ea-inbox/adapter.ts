@@ -82,6 +82,8 @@ const RESYNC_LIMIT = 100;
 /** How long a settled message is remembered, and so how far back a resync reaches. */
 const SETTLED_RETENTION_MS = 30 * 24 * 3_600_000;
 const SENDER_COUNT_RETENTION_MS = 24 * 3_600_000;
+/** Gmail reports per-user and per-project quota limits as HTTP 403 and documents them as retryable. */
+const RETRYABLE_GMAIL_403_REASONS: ReadonlySet<string> = new Set(['rateLimitExceeded', 'userRateLimitExceeded']);
 
 /**
  * Every conversation is an email thread; no one mentions the assistant; and
@@ -206,7 +208,13 @@ export function createInbox(deps: InboxDeps): Inbox {
           try {
             return await deps.gmail.getAttachment(messageId, attachmentId);
           } catch (error) {
-            if (error instanceof GoogleApiError && !error.retryable) return undefined;
+            if (
+              error instanceof GoogleApiError &&
+              !error.retryable &&
+              !(error.status === 403 && error.reason !== undefined && RETRYABLE_GMAIL_403_REASONS.has(error.reason))
+            ) {
+              return undefined;
+            }
             throw error;
           }
         });

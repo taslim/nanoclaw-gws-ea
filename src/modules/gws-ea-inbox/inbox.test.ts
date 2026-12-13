@@ -4901,5 +4901,48 @@ describe('outbound email bounce routing', () => {
     await recordFailedAttempt(overCapRetryId, new Date().toISOString());
     await inbox.tick();
     expect(await outcomeOf(overCapRetryId)).toBe('rate-limited');
+
+    // 5. Gmail 403 userRateLimitExceeded on a DSN header attachment retries the poll instead of dropping the match,
+    // and a structured delivery report with no status part reports unknown status rather than permanent failure.
+    await seedOutboundThread({
+      threadKey: 'mail-quota-403',
+      gmailThreadId: 'g-quota-403',
+      rfcMessageId: '<gws-ea.quota-403@assistant.example>',
+    });
+    gmail.files.set('att-quota-403', Buffer.from('Message-ID: <gws-ea.quota-403@assistant.example>\r\n', 'utf8'));
+    let quota403Once = true;
+    vi.spyOn(gmail, 'getAttachment').mockImplementation(async (messageId, attachmentId) => {
+      if (attachmentId === 'att-quota-403' && quota403Once) {
+        quota403Once = false;
+        throw new GoogleApiError(403, 'rate limit exceeded', { reason: 'userRateLimitExceeded' });
+      }
+      return originalGetAttachment(messageId, attachmentId);
+    });
+    const noStatusReportId = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-no-status-report',
+      subject: 'Delivery Status Notification',
+      payloadMimeType: 'multipart/report',
+      extra: [
+        { name: 'Auto-Submitted', value: 'auto-replied' },
+        { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="ns"' },
+      ],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('Notice without a delivery-status part.') } },
+        { mimeType: 'text/rfc822-headers', body: { attachmentId: 'att-quota-403', size: 54 } },
+      ],
+    });
+    // First tick hits 403 userRateLimitExceeded and aborts the poll without settling the report.
+    await inbox.tick();
+    expect(await outcomeOf(noStatusReportId)).toBeUndefined();
+
+    // Second tick succeeds, matches the outbound thread, and reports unknown status without claiming delivery failed.
+    await inbox.tick();
+    expect(await outcomeOf(noStatusReportId)).toBe('bounce-note');
+    const noStatusNote = notes().find((entry) => entry.text.includes('Notice without a delivery-status part.'));
+    expect(noStatusNote).toBeDefined();
+    expect(hostText(noStatusNote!.text)).toContain('without a structured status');
+    expect(hostText(noStatusNote!.text)).not.toContain('says delivery failed');
   });
 });

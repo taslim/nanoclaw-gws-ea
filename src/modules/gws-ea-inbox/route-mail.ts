@@ -270,12 +270,15 @@ function bounceMail(mail: ParsedMail, verdict: Sender, threadKey: string): Bounc
     otherRecipients.length === 0 &&
     (delayedRecipients.length > 0 || mail.dsn?.action === 'delayed');
   const unknownStatus =
-    mail.dsn?.statusUnreadable === true &&
+    mail.dsn?.structured === true &&
+    mail.dsn.action === undefined &&
     failedRecipients.length === 0 &&
     delayedRecipients.length === 0 &&
     otherRecipients.length === 0;
   const headline = unknownStatus
-    ? `Delivery status notice for thread ${threadKey}: a delivery report arrived, but its structured status could not be read — check the untrusted text below to see whether delivery failed, was delayed, or succeeded.`
+    ? mail.dsn?.statusUnreadable === true
+      ? `Delivery status notice for thread ${threadKey}: a delivery report arrived, but its structured status could not be read — check the untrusted text below to see whether delivery failed, was delayed, or succeeded.`
+      : `Delivery status notice for thread ${threadKey}: a delivery report arrived without a structured status — check the untrusted text below to see whether delivery failed, was delayed, or succeeded.`
     : mixed
       ? `Delivery failure and delay notice for thread ${threadKey}: some recipients failed while others are delayed.`
       : delayedOnly
