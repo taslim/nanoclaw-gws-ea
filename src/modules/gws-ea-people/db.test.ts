@@ -42,8 +42,13 @@ const MAIN = { id: 'ag-main', name: 'main', folder: 'ag-main', agent_provider: n
 const hookCalls: Array<readonly [hook: string, person: ForgottenPerson]> = [];
 /** Set to make the sessions hook fail its next call, as a module whose store is down would. */
 let sessionsHookFailure: Error | undefined;
+/** Set to change the store while the next forget's hooks run. */
+let meetingsHookAction: (() => Promise<void>) | undefined;
 registerPersonForgetHook('test-meetings:purge', async (person) => {
   hookCalls.push(['meetings', person]);
+  const action = meetingsHookAction;
+  meetingsHookAction = undefined;
+  await action?.();
 });
 registerPersonForgetHook('test-sessions:purge', async (person) => {
   hookCalls.push(['sessions', person]);
@@ -111,6 +116,7 @@ beforeEach(async () => {
   vi.stubEnv(GOOGLE_GRANT_FILE_ENV, path.join(secretsDir, 'google-grant.json'));
   hookCalls.length = 0;
   reviewCalls.length = 0;
+  meetingsHookAction = undefined;
   await runMigrations(await initTestDb());
   await setUpInstance();
 });
@@ -693,6 +699,24 @@ describe('forgetting a person', () => {
     expect(await getPersonLevel('gchat:users/pat')).toBe('close');
     expect(await getDb().all('SELECT id FROM users')).toContainEqual({ id: 'gchat:users/pat' });
     expect(hookCalls).toEqual([]);
+  });
+
+  it('refuses, keeping the record, when an identity holding access is added while the hooks run', async () => {
+    const { id } = await addPerson(pat());
+    await createUser('whatsapp:pat');
+    await getDb().run(
+      `INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, NULL, ?)`,
+      'whatsapp:pat',
+      MAIN.id,
+      NOW,
+    );
+    meetingsHookAction = async () => {
+      await updatePerson({ id, source: 'principal', addIdentity: 'whatsapp:pat' });
+    };
+
+    await expect(forgetPerson({ id })).rejects.toThrow('Pat Doe has access to the assistant as their WhatsApp account');
+    expect(await getPersonLevel('email:pat@example.test')).toBe('close');
+    expect(await rowCount('gws_ea_people_fingerprints')).toBe(0);
   });
 
   it('refuses to forget someone who gave another person a NanoClaw role, naming the operator, changing nothing', async () => {

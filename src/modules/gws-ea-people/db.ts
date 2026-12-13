@@ -753,6 +753,8 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
       id,
     );
     const forgotten = [...new Set([...handles, ...current.map((row) => row.handle)])];
+    // An identity added while the hooks ran was not checked above.
+    await assertNoGrantedAccess(record.name, forgotten);
     const now = new Date().toISOString();
     for (const handle of forgotten) {
       await db.run(
