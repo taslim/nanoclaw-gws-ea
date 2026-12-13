@@ -752,7 +752,18 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
       'SELECT handle FROM gws_ea_people_identities WHERE person_id = ?',
       id,
     );
-    const forgotten = [...new Set([...handles, ...current.map((row) => row.handle)])];
+    // A handle that moved to someone else while the hooks ran is theirs now.
+    const heldByOthers = new Set(
+      (
+        await db.all<{ readonly handle: string }>(
+          'SELECT handle FROM gws_ea_people_identities WHERE person_id <> ?',
+          id,
+        )
+      ).map((row) => row.handle),
+    );
+    const forgotten = [...new Set([...handles, ...current.map((row) => row.handle)])].filter(
+      (handle) => !heldByOthers.has(handle),
+    );
     // An identity added while the hooks ran was not checked above.
     await assertNoGrantedAccess(record.name, forgotten);
     const now = new Date().toISOString();
