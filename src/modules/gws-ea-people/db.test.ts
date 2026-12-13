@@ -570,10 +570,19 @@ describe('forgetting a person', () => {
         agent_group_id: null,
       });
     }
+    await recordDroppedMessage({
+      channel_type: 'gchat',
+      platform_id: 'spaces/pat-dm',
+      user_id: 'gchat:users/pat',
+      sender_name: null,
+      reason: 'no_agent_wired',
+      messaging_group_id: null,
+      agent_group_id: null,
+    });
     return id;
   }
 
-  it('deletes the record and its identities, purges its email users and dropped messages, calls every hook, keeps only keyed fingerprints, and answers with the name and identities to clear from memory and what else to rewrite', async () => {
+  it('deletes the record and its identities, purges the users and dropped messages of every identity, email and chat alike, calls every hook, keeps only keyed fingerprints, and answers with the name and identities to clear from memory and what else to rewrite', async () => {
     const id = await seedPat();
 
     expect(await forgetPerson({ id })).toEqual({
@@ -592,7 +601,6 @@ describe('forgetting a person', () => {
       'email:morgan.fixture@gmail.com',
       'email:morgan@example.test',
       'email:other@example.test',
-      'gchat:users/pat',
       'gchat:users/principal',
     ]);
     expect((await getMembers(MAIN.id)).map((member) => member.user_id).sort()).toEqual([
@@ -666,6 +674,25 @@ describe('forgetting a person', () => {
     expect(await getPersonLevel('email:pat@example.test')).toBe('close');
     expect(hookCalls).toEqual([]);
     expect(reviewCalls).toEqual([]);
+  });
+
+  it('refuses to forget someone whose chat identity holds a membership, naming the app, changing nothing', async () => {
+    const { id } = await addPerson(pat({ identity: 'gchat:users/pat' }));
+    await createUser('gchat:users/pat');
+    await getDb().run(
+      `INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, NULL, ?)`,
+      'gchat:users/pat',
+      MAIN.id,
+      NOW,
+    );
+
+    await expect(forgetPerson({ id })).rejects.toThrow(
+      "Pat Doe has access to the assistant as their Google Chat account, which only the principal's operator can remove: " +
+        'tell the principal their operator must remove that access before you can forget them.',
+    );
+    expect(await getPersonLevel('gchat:users/pat')).toBe('close');
+    expect(await getDb().all('SELECT id FROM users')).toContainEqual({ id: 'gchat:users/pat' });
+    expect(hookCalls).toEqual([]);
   });
 
   it('refuses to forget someone who gave another person a NanoClaw role, naming the operator, changing nothing', async () => {

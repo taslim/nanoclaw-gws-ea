@@ -683,9 +683,19 @@ export async function setPersonLevel(input: SetPersonLevelInput): Promise<Person
   return requirePerson(id);
 }
 
+const CHAT_CHANNEL_NAMES: Readonly<Record<string, string>> = { gchat: 'Google Chat', whatsapp: 'WhatsApp' };
+
+/** How the principal recognizes an identity: an email address as itself, a chat handle by its app. */
+function accessIdentity(userId: string): string {
+  const colon = userId.indexOf(':');
+  const channel = userId.slice(0, colon);
+  if (channel === 'email') return userId.slice(colon + 1);
+  return `their ${CHAT_CHANNEL_NAMES[channel] ?? channel} account`;
+}
+
 /**
- * An `email:` user who holds or gave a role or a membership is the operator's
- * to change; forgetting never removes one on its own.
+ * A user who holds or gave a role or a membership is the operator's to
+ * change; forgetting never removes one on its own.
  */
 async function assertNoGrantedAccess(name: string, userIds: readonly string[]): Promise<void> {
   const db = getDb();
@@ -704,9 +714,8 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
     );
     if (holds || granted) {
       // main relays this to the principal, whose operator alone changes who may use the assistant.
-      const address = userId.slice('email:'.length);
       throw new Error(
-        `${name} ${holds ? 'has' : 'gave someone'} access to the assistant as ${address}, which only the principal's operator can remove: ` +
+        `${name} ${holds ? 'has' : 'gave someone'} access to the assistant as ${accessIdentity(userId)}, which only the principal's operator can remove: ` +
           'tell the principal their operator must remove that access before you can forget them.',
       );
     }
@@ -716,7 +725,7 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
 /**
  * Every review runs, then every hook, then one transaction deletes the record
  * and its identities with the core `users`, `user_dms` and dropped-message
- * rows of its `email:` identities. Only a keyed fingerprint of each identity
+ * rows of every identity. Only a keyed fingerprint of each identity
  * is kept, so learning cannot bring the person back. What `main` knows of
  * them is in its memory, which the host never reads: the answer names them
  * and their identities so `main` can clear it, with what else it wrote that
@@ -727,10 +736,7 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
   await loadFingerprintKey();
   const person = await requirePerson(id);
   const handles = person.identities.map((identity) => identity.handle);
-  await assertNoGrantedAccess(
-    person.name,
-    handles.filter((handle) => handle.startsWith('email:')),
-  );
+  await assertNoGrantedAccess(person.name, handles);
   const key = await forgetKey();
 
   const rewrite = new Set<string>();
@@ -758,7 +764,7 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
     }
     await db.run('DELETE FROM gws_ea_people_identities WHERE person_id = ?', id);
     await db.run('DELETE FROM gws_ea_people WHERE id = ?', id);
-    for (const userId of forgotten.filter((handle) => handle.startsWith('email:'))) {
+    for (const userId of forgotten) {
       await db.run('DELETE FROM user_dms WHERE user_id = ?', userId);
       await db.run('DELETE FROM unregistered_senders WHERE user_id = ?', userId);
       await db.run('DELETE FROM users WHERE id = ?', userId);
