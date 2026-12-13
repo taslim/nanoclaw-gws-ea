@@ -109,6 +109,7 @@ export async function isReservedSignInMail(gmailMessageId: string): Promise<bool
 export type RouteOutcome =
   | 'own'
   | 'browser-sign-in'
+  | 'private-receipt'
   | 'calendar-unreadable'
   | 'calendar-not-principal'
   | 'calendar-own-change'

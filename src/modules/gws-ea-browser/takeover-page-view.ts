@@ -51,11 +51,23 @@ export interface WatchIndexRow {
   readonly href: string;
 }
 
+export interface UnmatchedReceiptIndexRow {
+  readonly id: string;
+  readonly subject: string;
+  readonly senderAddress: string;
+  readonly senderDomain: string;
+  readonly receivedLabel: string;
+  readonly forwardHref: string;
+  readonly forwarded: boolean;
+}
+
 export interface ErrandIndexSections {
   readonly needsYou: readonly ErrandIndexRow[];
   readonly active: readonly ErrandIndexRow[];
   readonly watches: readonly WatchIndexRow[];
   readonly recentCompleted: readonly ErrandIndexRow[];
+  readonly unmatchedReceipts?: readonly UnmatchedReceiptIndexRow[];
+  readonly principalEmails?: readonly string[];
 }
 
 export interface OpenDecisionViewData {
@@ -1108,6 +1120,34 @@ function renderWatchRows(rows: readonly WatchIndexRow[]): string {
   return `<h2 class="cockpit-section-title">Watches</h2><div class="takeover-list">${renderStack(items, 'Availability watches')}</div>`;
 }
 
+function renderUnmatchedReceiptRows(
+  rows: readonly UnmatchedReceiptIndexRow[],
+  principalEmails: readonly string[] = [],
+): string {
+  if (rows.length === 0) return '';
+  const items = rows.map((row) => {
+    const subParts = [displaySite(row.senderDomain), row.receivedLabel, row.forwarded ? 'Forwarded' : ''].filter(
+      Boolean,
+    );
+    let forwardForm: string;
+    if (principalEmails.length > 1) {
+      const opts = principalEmails
+        .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
+        .join('');
+      forwardForm = `<form method="post" action="${escapeHtml(row.forwardHref)}" data-send class="cockpit-decision-custom"><label class="sr-only" for="unmatched-fwd-${escapeHtml(row.id)}">Forward to email</label><select id="unmatched-fwd-${escapeHtml(row.id)}" name="to">${opts}</select><button class="button button-secondary" type="submit">Forward</button></form>`;
+    } else {
+      forwardForm = `<form method="post" action="${escapeHtml(row.forwardHref)}" data-send><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
+    }
+    return renderRow({
+      title: row.subject,
+      sub: subParts.join(' · '),
+      lead: renderAppIcon({ name: displaySite(row.senderDomain) || row.subject, size: 40 }),
+      trailing: `<span class="row-trailing">${forwardForm}</span>`,
+    });
+  });
+  return `<h2 class="cockpit-section-title">Recovered automated mail (30 days)</h2><div class="takeover-list">${renderStack(items, 'Unmatched automated mail recovery')}</div>`;
+}
+
 function renderList(
   active: readonly ActiveTakeoverRow[],
   assistant: AssistantCopy,
@@ -1119,7 +1159,8 @@ function renderList(
     (sections.needsYou.length > 0 ||
       sections.active.length > 0 ||
       sections.watches.length > 0 ||
-      sections.recentCompleted.length > 0);
+      sections.recentCompleted.length > 0 ||
+      (sections.unmatchedReceipts?.length ?? 0) > 0);
 
   if (active.length === 0 && !hasErrands) {
     return `${heading}${renderEmptyState('No checks right now', 'globe')}`;
@@ -1160,6 +1201,7 @@ function renderList(
   }
   if (sections) {
     body += renderErrandRows(sections.recentCompleted, 'Recent completed');
+    body += renderUnmatchedReceiptRows(sections.unmatchedReceipts ?? [], sections.principalEmails ?? []);
   }
   return body;
 }

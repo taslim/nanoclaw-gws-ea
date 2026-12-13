@@ -640,3 +640,74 @@ it('handles TCP reset mid-async principal verification without crashing or calli
     await closeWss();
   }
 });
+
+it('enforces opaque-origin sandbox CSP on principal mounts declaring authoredContent', async () => {
+  const routes: WebRoute[] = [
+    {
+      mount: mount({
+        name: 'browser',
+        audience: 'principal',
+        path: '/browser',
+        authoredContent: (pathname) => pathname.endsWith('/preview'),
+      }),
+      listener: (request, response) => {
+        if (request.url === '/browser/e1/receipts/r1/preview') {
+          response.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy':
+              "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'",
+          });
+          response.end('<p>ok</p>');
+          return;
+        }
+        if (request.url === '/browser/e1/receipts/bad/preview') {
+          response.writeHead(200, {
+            'content-type': 'text/html; charset=utf-8',
+            'content-security-policy': "default-src 'none'",
+          });
+          response.end('<p>unsandboxed</p>');
+          return;
+        }
+        response.writeHead(200, { 'content-type': 'text/plain' });
+        response.end('page');
+      },
+    },
+  ];
+  const policy = JSON.parse(fs.readFileSync(path.join(root, 'policy.json'), 'utf8')) as WebPolicyFile;
+  const identity = createWebIdentity(policy, async (token) =>
+    token === 'principal' ? 'morgan@example.com' : undefined,
+  );
+  server = createServer(createWebHandler(HOST, routes, principalGate(identity)));
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as { port: number };
+
+  const call = (routePath: string): Promise<{ status: number; body: string } | { reset: true }> =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: '127.0.0.1',
+          port: address.port,
+          path: routePath,
+          headers: { host: HOST, 'cf-access-jwt-assertion': 'principal' },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk: Buffer) => {
+            body += chunk.toString();
+          });
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+          res.on('error', (error: NodeJS.ErrnoException) =>
+            error.code === 'ECONNRESET' ? resolve({ reset: true }) : reject(error),
+          );
+        },
+      );
+      req.on('error', (error: NodeJS.ErrnoException) =>
+        error.code === 'ECONNRESET' ? resolve({ reset: true }) : reject(error),
+      );
+      req.end();
+    });
+
+  expect(await call('/browser/e1')).toEqual({ status: 200, body: 'page' });
+  expect(await call('/browser/e1/receipts/r1/preview')).toEqual({ status: 200, body: '<p>ok</p>' });
+  expect(await call('/browser/e1/receipts/bad/preview')).toEqual({ reset: true });
+});

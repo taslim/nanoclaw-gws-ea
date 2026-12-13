@@ -150,6 +150,26 @@ export const emailToPrincipal = requestTool({
   prepare: stageFiles,
 });
 
+export const forwardToPrincipal = requestTool({
+  ...common,
+  name: 'forward_to_principal',
+  description:
+    'Forward a privately captured merchant receipt or ticket email verbatim (preserving inline QR codes, HTML links, and allowlisted attachments) to one of the principal’s verified email addresses by its opaque receipt_id handle. Leave out "to" when the principal has one verified address; specify "to" when they have more than one.',
+  properties: {
+    receipt_id: {
+      type: 'string',
+      description: 'The opaque receipt handle (rcpt-…) from the host receipt note.',
+    },
+    to: {
+      type: 'string',
+      description: 'Optional verified principal email address when the principal has more than one.',
+    },
+  },
+  required: ['receipt_id'],
+  additionalProperties: false,
+  repeatable: true,
+});
+
 // ---------------------------------------------------------------------------
 // external-email's tools
 // ---------------------------------------------------------------------------
@@ -323,7 +343,7 @@ export const sortTools = requestTool({
   repeatable: false,
 });
 
-registerTools([emailHandoff, emailToPrincipal], MAIN_CAPABILITY);
+registerTools([emailHandoff, emailToPrincipal, forwardToPrincipal], MAIN_CAPABILITY);
 registerTools(
   [signInReply, sortTools, emailSend, tellMain, freeTime, book, changeBooking, cancelBooking],
   EXTERNAL_CAPABILITY,

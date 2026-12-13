@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rmdir, unlink } from 'node:fs/promises';
-import type { IncomingMessage, RequestListener } from 'node:http';
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import path from 'node:path';
 
 import { isSafeAttachmentName } from '../../attachment-safety.js';
@@ -10,6 +10,8 @@ import { getDb } from '../../db/connection.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { formatLocalTime } from '../../timezone.js';
 import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
+import type { GmailApi } from '../gws-ea-inbox/gmail-api.js';
+import { forwardPrivateReceiptToPrincipal } from '../gws-ea-inbox/receipt-forward.js';
 import type { WebIdentity } from '../gws-ea-web/access.js';
 import {
   handle,
@@ -31,6 +33,13 @@ import { retainBrowserUpload } from './files.js';
 import { registrableSite } from './navigation-guard.js';
 import { ensurePrivateDirectory, profileBrowserPaths } from './paths.js';
 import {
+  listUnmatchedReceipts,
+  readReceiptAttachmentFile,
+  readReceiptPreviewHtml,
+  RECEIPT_FILE_CSP,
+  RECEIPT_PREVIEW_CSP,
+} from './receipts.js';
+import {
   abortErrandTakeoverClaim,
   answerErrandDecision,
   beginErrandTakeoverClaim,
@@ -51,6 +60,7 @@ import {
   type OpenDecisionViewData,
   type ReceiptSummaryViewData,
   type TakeoverPageState,
+  type UnmatchedReceiptIndexRow,
   type WatchIndexRow,
 } from './takeover-page-view.js';
 import {
@@ -78,6 +88,30 @@ const ERRAND_ACTION_ROUTE = new RegExp(
   'u',
 );
 const FILECHOOSER_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/filechooser$`, 'u');
+const RECEIPT_PREVIEW_ROUTE = new RegExp(
+  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/preview$`,
+  'u',
+);
+const RECEIPT_FILE_ROUTE = new RegExp(
+  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/files\\/(${ERRAND_ID_SOURCE})$`,
+  'u',
+);
+const RECEIPT_FORWARD_ROUTE = new RegExp(
+  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/forward$`,
+  'u',
+);
+
+function refuseSandboxed(response: ServerResponse): void {
+  response.shouldKeepAlive = false;
+  response.writeHead(404, {
+    'cache-control': 'no-store, no-transform',
+    'content-type': 'text/plain; charset=utf-8',
+    'content-security-policy': RECEIPT_FILE_CSP,
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+  });
+  response.end();
+}
 
 export const MAX_FILECHOOSER_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
@@ -90,6 +124,8 @@ export interface TakeoverPageHandlerOptions {
   readonly settle?: (stopId: string, targetStatus: ActiveTakeoverTerminalStatus) => Promise<SettleTakeoverResult>;
   readonly readShell?: () => Promise<Shell>;
   readonly stagingDir?: string;
+  readonly receiptsRootDir?: string;
+  readonly forwardGmail?: GmailApi;
 }
 
 async function safePrincipalClock(): Promise<PrincipalClock> {
@@ -359,7 +395,22 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
     }
   }
 
-  return { needsYou, active, watches, recentCompleted };
+  const unmatchedRows = await listUnmatchedReceipts();
+  const unmatchedClock = unmatchedRows.length > 0 ? await safePrincipalClock() : undefined;
+  const unmatchedReceipts: UnmatchedReceiptIndexRow[] = unmatchedRows.map((row) => ({
+    id: row.id,
+    subject: stripUnsafeChars(row.subject) || 'Automated message',
+    senderAddress: stripUnsafeChars(row.senderAddress),
+    senderDomain: stripUnsafeChars(row.merchantDomain),
+    receivedLabel: unmatchedClock ? formatPrincipalInstantWith(unmatchedClock, row.receivedAt) : '',
+    forwardHref: `/browser/unmatched/receipts/${encodeURIComponent(row.id)}/forward`,
+    forwarded: row.forwardedAt !== null,
+  }));
+  const principalEmails = (await db.hasTable('gws_ea_principal_addresses'))
+    ? (await listPrincipalAddresses(db)).map((row) => row.email)
+    : [];
+
+  return { needsYou, active, watches, recentCompleted, unmatchedReceipts, principalEmails };
 }
 
 function parseDecisionView(
@@ -511,6 +562,105 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
     const serve = async (): Promise<void> => {
       const route = (request.url ?? '').split('?', 1)[0];
       const method = request.method ?? '';
+
+      // 0a. Opaque-origin sandboxed HTML preview for privately captured receipts.
+      const receiptPreviewMatch = RECEIPT_PREVIEW_ROUTE.exec(route);
+      if (receiptPreviewMatch) {
+        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
+        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
+          return refuseSandboxed(response);
+        }
+        const [, scope, receiptId] = receiptPreviewMatch;
+        const html = await readReceiptPreviewHtml(scope, receiptId, options.receiptsRootDir);
+        if (html === undefined) return refuseSandboxed(response);
+        const body = Buffer.from(html, 'utf8');
+        response.writeHead(200, {
+          'cache-control': 'no-store, no-transform',
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'content-security-policy': RECEIPT_PREVIEW_CSP,
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+          'x-dns-prefetch-control': 'off',
+        });
+        response.end(method === 'HEAD' ? undefined : body);
+        return;
+      }
+
+      // 0b. Authenticated opaque-ID allowlisted receipt attachment download (.pdf, .pkpass, .ics).
+      const receiptFileMatch = RECEIPT_FILE_ROUTE.exec(route);
+      if (receiptFileMatch) {
+        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
+        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
+          return refuseSandboxed(response);
+        }
+        const [, scope, receiptId, attachmentId] = receiptFileMatch;
+        const file = await readReceiptAttachmentFile(scope, receiptId, attachmentId, options.receiptsRootDir);
+        if (!file) return refuseSandboxed(response);
+        const safeDispositionName = file.filename.replace(/["\\\r\n]/gu, '_');
+        response.writeHead(200, {
+          'cache-control': 'no-store, no-transform',
+          'content-type': file.mimeType,
+          'content-disposition': `attachment; filename="${safeDispositionName}"`,
+          'content-length': String(file.bytes.byteLength),
+          'content-security-policy': RECEIPT_FILE_CSP,
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+        });
+        response.end(method === 'HEAD' ? undefined : file.bytes);
+        return;
+      }
+
+      // 0c. Authenticated same-origin receipt forward action (`POST /browser/<scope>/receipts/<receiptId>/forward`).
+      const receiptForwardMatch = RECEIPT_FORWARD_ROUTE.exec(route);
+      if (receiptForwardMatch) {
+        if (method !== 'POST') return refuse(response);
+        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
+        if (!sameOriginJson(request, options.hostname)) return refuse(response);
+        const [, scope, receiptId] = receiptForwardMatch;
+        const db = getDb();
+        if (!(await db.hasTable('gws_ea_browser_receipts'))) return refuse(response);
+        const receiptRow =
+          scope === 'unmatched'
+            ? await db.get<{ id: string }>(
+                "SELECT id FROM gws_ea_browser_receipts WHERE id = ? AND matched_status = 'unmatched'",
+                receiptId,
+              )
+            : await db.get<{ id: string }>(
+                'SELECT id FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?',
+                receiptId,
+                scope,
+              );
+        if (!receiptRow) return refuse(response);
+
+        const data = await readSubmission(request);
+        const to = typeof data.to === 'string' && data.to.trim() !== '' ? data.to.trim() : undefined;
+        const forwarded = await forwardPrivateReceiptToPrincipal({
+          receiptId,
+          ...(to ? { to } : {}),
+          ...(options.forwardGmail ? { gmail: options.forwardGmail } : {}),
+          ...(options.receiptsRootDir ? { browserRootDir: options.receiptsRootDir } : {}),
+        });
+        if (!forwarded.ok) {
+          const status = forwarded.code === 'unverified_recipient' ? 403 : 400;
+          sendJson(response, status, {
+            ok: false,
+            code: forwarded.code,
+            error: forwarded.message,
+            ...(forwarded.principalEmails ? { principalEmails: forwarded.principalEmails } : {}),
+          });
+          return;
+        }
+        sendJson(response, 200, {
+          ok: true,
+          receiptId: forwarded.receiptId,
+          to: forwarded.to,
+          alreadyForwarded: forwarded.alreadyForwarded,
+          forwardedAt: forwarded.forwardedAt,
+          omittedAttachments: forwarded.omittedAttachments,
+        });
+        return;
+      }
 
       // 1. Authenticated same-origin multipart filechooser upload endpoint.
       const fileChooserMatch = FILECHOOSER_ROUTE.exec(route);
@@ -1000,6 +1150,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               status: 200,
               nonce,
               location: `/browser/${id}`,
+              frameSrcSelf: receipts.length > 0,
               body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
             });
             return;
@@ -1040,6 +1191,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             nonce,
             location: `/browser/${id}`,
             connectWebsocketHost: options.hostname,
+            frameSrcSelf: receipts.length > 0,
             body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
           });
           return;

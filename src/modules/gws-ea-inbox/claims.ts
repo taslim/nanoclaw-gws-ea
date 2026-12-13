@@ -75,10 +75,26 @@ function addressedTo(claim: SignInClaim, mail: ParsedMail): boolean {
   return [...mail.to, ...mail.cc].some((mailbox) => mailbox.address.toLowerCase() === account);
 }
 
+/** Prevents an active sign-in claim from swallowing a simultaneously arriving order/ticket receipt email. */
+function looksLikeReceiptWithoutSignIn(mail: ParsedMail): boolean {
+  const hasReceiptAttachment = mail.attachments.some((att) => /\.(?:pkpass|pdf|ics)$/iu.test(att.filename));
+  const combined = `${mail.subject}\n${mail.text}`;
+  const hasSignInCue =
+    /\b(?:otp|one[- ]time|verification\s+code|verify\s+your\s+email|sign[- ]?in|log[- ]?in\s+code|passcode|security\s+code|magic\s+link|confirm\s+your\s+email)\b/iu.test(
+      combined,
+    );
+  if (hasSignInCue) return false;
+  if (hasReceiptAttachment) return true;
+  return /\b(?:order\s+confirmed|booking\s+confirmed|your\s+tickets?|e-?ticket|receipt|invoice|itinerary|view\s+ticket|boarding\s+pass)\b/iu.test(
+    combined,
+  );
+}
+
 /** The inbox reserves the first verified fresh message, atomically. Replays return the same claim. */
 export async function claimSignInMail(mail: ParsedMail, at = new Date()): Promise<SignInClaim | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_sign_in_claims')) || !mail.receivedAt) return undefined;
+  if (looksLikeReceiptWithoutSignIn(mail)) return undefined;
   return db.transaction(async () => {
     const claims = await db.all<SignInClaim>(
       'SELECT * FROM gws_ea_browser_sign_in_claims WHERE expires_at > ? ORDER BY since_at,id',

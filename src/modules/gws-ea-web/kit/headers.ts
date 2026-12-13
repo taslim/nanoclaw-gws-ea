@@ -13,6 +13,7 @@ export function pageNonce(): string {
 
 export interface PageHeaderOptions {
   readonly connectWebsocketHost?: string;
+  readonly frameSrcSelf?: boolean;
 }
 
 /** Without a nonce the response may run no script or style at all. */
@@ -24,11 +25,12 @@ export function pageHeaders(nonce?: string, options: PageHeaderOptions = {}): Re
     }
     connectSrc = `'self' wss://${options.connectWebsocketHost}`;
   }
+  const frameSrc = options.frameSrcSelf === true ? "; frame-src 'self'" : '';
   return {
     // no-transform keeps Cloudflare's Email Address Obfuscation out: it swaps addresses for a decoder script this CSP blocks.
     'cache-control': 'no-store, no-transform',
     'content-type': nonce ? 'text/html; charset=utf-8' : 'text/plain; charset=utf-8',
-    'content-security-policy': `default-src 'none'; script-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; style-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; font-src data:; connect-src ${connectSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
+    'content-security-policy': `default-src 'none'; script-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; style-src ${nonce ? `'nonce-${nonce}'` : "'none'"}; font-src data:; connect-src ${connectSrc}${frameSrc}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
     'x-dns-prefetch-control': 'off',
@@ -77,14 +79,16 @@ export interface PageResponse {
   readonly location?: string;
   readonly saved?: boolean;
   readonly connectWebsocketHost?: string;
+  readonly frameSrcSelf?: boolean;
 }
 
 export function sendPage(response: ServerResponse, page: PageResponse): void {
+  const headerOptions: PageHeaderOptions = {
+    ...(page.connectWebsocketHost !== undefined ? { connectWebsocketHost: page.connectWebsocketHost } : {}),
+    ...(page.frameSrcSelf === true ? { frameSrcSelf: true } : {}),
+  };
   response.writeHead(page.status, {
-    ...pageHeaders(
-      page.nonce,
-      page.connectWebsocketHost !== undefined ? { connectWebsocketHost: page.connectWebsocketHost } : {},
-    ),
+    ...pageHeaders(page.nonce, headerOptions),
     ...(page.location ? { [PAGE_LOCATION_HEADER]: page.location } : {}),
     ...(page.saved ? { [PAGE_SAVED_HEADER]: 'true' } : {}),
   });

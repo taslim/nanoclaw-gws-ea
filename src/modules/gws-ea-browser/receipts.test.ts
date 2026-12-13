@@ -1,0 +1,983 @@
+import fs from 'node:fs';
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const testFixture = vi.hoisted(() => ({
+  dataDir: `/tmp/gws-ea-receipts-data-${process.pid}-${Math.random().toString(36).slice(2)}`,
+}));
+
+vi.mock('../../config.js', async () => {
+  const actual = await vi.importActual<typeof import('../../config.js')>('../../config.js');
+  return {
+    ...actual,
+    DATA_DIR: testFixture.dataDir,
+    GROUPS_DIR: `${testFixture.dataDir}/groups`,
+  };
+});
+
+vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn().mockResolvedValue(true) }));
+
+import { guard } from '../../guard/index.js';
+import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { createAgentGroup } from '../../db/agent-groups.js';
+import { createMessagingGroup, createMessagingGroupAgent } from '../../db/messaging-groups.js';
+import { getSessionsByAgentGroup } from '../../db/sessions.js';
+import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { FORWARD_TO_PRINCIPAL_GUARD, forwardToPrincipalHandler } from '../gws-ea-inbox/outbound.js';
+import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
+import { createGmailApi, GoogleApiError, type GmailApi, type GmailMessage } from '../gws-ea-inbox/gmail-api.js';
+import { claimSignInMail, createSignInClaim } from '../gws-ea-inbox/claims.js';
+import { authenticateSender } from '../gws-ea-inbox/authentication.js';
+import { parseGmailMessage, type MailHeader } from '../gws-ea-inbox/mime.js';
+import {
+  composeForwardedReceiptMime,
+  forwardPrivateReceiptToPrincipal,
+  type BrowserReceiptDbRow,
+} from '../gws-ea-inbox/receipt-forward.js';
+import { loadRoutingContext, routeMail } from '../gws-ea-inbox/route-mail.js';
+import './index.js';
+import '../gws-ea-inbox/index.js';
+import { addPrincipalAddress, principalRecognizer } from '../gws-ea-profile/db.js';
+import { createWebIdentity } from '../gws-ea-web/access.js';
+import type { WebPolicyFile } from '../gws-ea-web/policy.js';
+import { createWebHandler, principalGate } from '../gws-ea-web/server.js';
+import { browserTakeoverWebMount } from './takeover-mount.js';
+import { createTakeoverPageHandler } from './takeover-page.js';
+import { ErrandControlCoordinator } from './errands.js';
+import {
+  extractReceiptLinks,
+  interceptBrowserReceiptMail,
+  listUnmatchedReceipts,
+  RECEIPT_FILE_CSP,
+  RECEIPT_PREVIEW_CSP,
+  sanitizeReceiptHtml,
+  scrubReceiptTextForMain,
+} from './receipts.js';
+
+const HOST = 'aya.example.com';
+
+// Valid 1x1 PNG bytes (magic header + IHDR/IDAT/IEND) for inline CID QR fixtures.
+const VALID_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
+
+function buildRawReceiptMime(options: {
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly html: string;
+  readonly text: string;
+  readonly cidPng?: { readonly cid: string; readonly bytes: Buffer };
+  readonly attachments?: readonly {
+    readonly filename: string;
+    readonly contentType: string;
+    readonly bytes: Buffer;
+  }[];
+  readonly extraHeaders?: readonly string[];
+}): Buffer {
+  const mixedBoundary = 'mixed_boundary_test_1';
+  const relatedBoundary = 'related_boundary_test_1';
+  const altBoundary = 'alt_boundary_test_1';
+
+  const parts: string[] = [];
+  const altPart = [
+    `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+    '',
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    options.text,
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    options.html,
+    `--${altBoundary}--`,
+  ].join('\r\n');
+
+  if (options.cidPng) {
+    parts.push(
+      [
+        `Content-Type: multipart/related; boundary="${relatedBoundary}"`,
+        '',
+        `--${relatedBoundary}`,
+        altPart,
+        `--${relatedBoundary}`,
+        'Content-Type: image/png; name="qr.png"',
+        'Content-Transfer-Encoding: base64',
+        `Content-ID: <${options.cidPng.cid}>`,
+        'Content-Disposition: inline; filename="qr.png"',
+        '',
+        options.cidPng.bytes.toString('base64'),
+        `--${relatedBoundary}--`,
+      ].join('\r\n'),
+    );
+  } else {
+    parts.push(altPart);
+  }
+
+  for (const att of options.attachments ?? []) {
+    parts.push(
+      [
+        `Content-Type: ${att.contentType}; name="${att.filename}"`,
+        'Content-Transfer-Encoding: base64',
+        `Content-Disposition: attachment; filename="${att.filename}"`,
+        '',
+        att.bytes.toString('base64'),
+      ].join('\r\n'),
+    );
+  }
+
+  const headers = [
+    `From: ${options.from}`,
+    `To: ${options.to}`,
+    `Subject: ${options.subject}`,
+    'Date: Sun, 13 Dec 2026 15:00:00 +0000',
+    'Message-ID: <orig-tix-1@tix.example>',
+    ...(options.extraHeaders ?? []),
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+  ];
+
+  return Buffer.from(
+    [...headers, '', ...parts.flatMap((part) => [`--${mixedBoundary}`, part]), `--${mixedBoundary}--`, ''].join('\r\n'),
+    'utf8',
+  );
+}
+
+function buildParsedGmailMessage(options: {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly text: string;
+  readonly html: string;
+  readonly authHeader: string;
+  readonly extraHeaders?: readonly MailHeader[];
+  readonly attachments?: readonly {
+    readonly filename: string;
+    readonly mimeType: string;
+    readonly bytes: Buffer;
+    readonly contentId?: string;
+  }[];
+  readonly internalDateMs?: number;
+}): GmailMessage {
+  return {
+    id: options.id,
+    threadId: `thr-${options.id}`,
+    labelIds: ['INBOX'],
+    internalDate: String(options.internalDateMs ?? Date.parse('2026-12-13T15:00:00.000Z')),
+    payload: {
+      mimeType: 'multipart/mixed',
+      headers: [
+        { name: 'Authentication-Results', value: options.authHeader },
+        { name: 'From', value: options.from },
+        { name: 'To', value: options.to },
+        { name: 'Subject', value: options.subject },
+        { name: 'Message-ID', value: `<${options.id}@tix.example>` },
+        ...(options.extraHeaders ?? []),
+      ],
+      parts: [
+        {
+          mimeType: 'text/plain',
+          body: { data: Buffer.from(options.text, 'utf8').toString('base64url'), size: options.text.length },
+        },
+        {
+          mimeType: 'text/html',
+          body: { data: Buffer.from(options.html, 'utf8').toString('base64url'), size: options.html.length },
+        },
+        ...(options.attachments ?? []).map((att) => ({
+          filename: att.filename,
+          mimeType: att.mimeType,
+          headers: att.contentId ? [{ name: 'Content-ID', value: `<${att.contentId}>` }] : [],
+          body: { data: att.bytes.toString('base64url'), size: att.bytes.byteLength },
+        })),
+      ],
+    },
+  };
+}
+
+function makeFakeGmail(
+  rawById: Map<string, Buffer>,
+  options: {
+    readonly onSendRawMedia?: (mime: Buffer) => Promise<{ id: string; threadId: string }>;
+    readonly sentIndex?: Array<{ id: string; threadId: string; rfcMessageId: string }>;
+  } = {},
+): {
+  readonly gmail: GmailApi;
+  readonly sentMedia: Buffer[];
+  readonly sentJson: string[];
+} {
+  const sentMedia: Buffer[] = [];
+  const sentJson: string[] = [];
+  const sentIndex = options.sentIndex ?? [];
+  let seq = 0;
+
+  const gmail: GmailApi = {
+    getProfile: async () => ({ emailAddress: 'soji@assistant.example', historyId: '100' }),
+    listHistory: async () => ({ history: [], historyId: '100' }),
+    listMessages: async ({ q, labelIds }) => {
+      if (q && q.startsWith('rfc822msgid:')) {
+        const bare = q.slice('rfc822msgid:'.length);
+        return sentIndex
+          .filter((entry) => entry.rfcMessageId === `<${bare}>`)
+          .map((entry) => ({ id: entry.id, threadId: entry.threadId }));
+      }
+      if (labelIds?.includes('SENT')) {
+        return sentIndex.map((entry) => ({ id: entry.id, threadId: entry.threadId }));
+      }
+      return [];
+    },
+    getMessage: async (id, format) => {
+      if (format === 'raw') {
+        const raw = rawById.get(id);
+        return raw ? { id, threadId: `thr-${id}`, raw: raw.toString('base64url') } : undefined;
+      }
+      if (format === 'metadata') {
+        const sent = sentIndex.find((entry) => entry.id === id);
+        if (!sent) return undefined;
+        return {
+          id: sent.id,
+          threadId: sent.threadId,
+          payload: { headers: [{ name: 'Message-ID', value: sent.rfcMessageId }] },
+        };
+      }
+      return undefined;
+    },
+    getThread: async () => undefined,
+    getAttachment: async () => undefined,
+    send: async ({ raw }) => {
+      sentJson.push(raw);
+      seq += 1;
+      return { id: `sent-json-${seq}`, threadId: `thr-sent-${seq}` };
+    },
+    sendRawMedia: async ({ mime }) => {
+      const buf = Buffer.from(mime);
+      sentMedia.push(buf);
+      if (options.onSendRawMedia) {
+        return options.onSendRawMedia(buf);
+      }
+      seq += 1;
+      const msgIdMatch = /Message-ID:\s*(<[^>\r\n]+>)/iu.exec(buf.toString('latin1'));
+      const entry = {
+        id: `sent-media-${seq}`,
+        threadId: `thr-media-${seq}`,
+        rfcMessageId: msgIdMatch?.[1] ?? `<sent-${seq}@assistant.example>`,
+      };
+      sentIndex.push(entry);
+      return { id: entry.id, threadId: entry.threadId };
+    },
+  };
+
+  return { gmail, sentMedia, sentJson };
+}
+
+describe('private receipt capture, opaque preview, and verbatim raw-MIME forwarding', () => {
+  let tmpRoot: string;
+  let server: Server | undefined;
+
+  beforeEach(async () => {
+    tmpRoot = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'gws-ea-receipts-'));
+    vi.stubEnv('GWS_EA_BROWSER_ROOT', tmpRoot);
+    await initTestDb();
+    await runMigrations(getDb());
+
+    const db = getDb();
+    const nowIso = '2026-12-13T14:00:00.000Z';
+    await createAgentGroup({
+      id: 'ag-main',
+      name: 'Main',
+      folder: 'main',
+      agent_provider: 'claude',
+      created_at: nowIso,
+    });
+    await createMessagingGroup({
+      id: 'mg-dm',
+      channel_type: 'slack',
+      platform_id: 'D123',
+      instance: 'slack',
+      name: 'Principal DM',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: nowIso,
+    });
+    await createMessagingGroupAgent({
+      id: 'mga-1',
+      messaging_group_id: 'mg-dm',
+      agent_group_id: 'ag-main',
+      session_mode: 'agent-shared',
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'accumulate',
+      priority: 0,
+      created_at: nowIso,
+    });
+    await db.run(
+      `UPDATE gws_ea_profile
+       SET assistant_first_name = 'Soji',
+           principal_first_name = 'Taslim',
+           assistant_workspace_email = 'soji@assistant.example',
+           assistant_alias = 'soji.web@assistant.example',
+           main_agent_group_id = 'ag-main',
+           updated_at = ?
+       WHERE singleton = 1`,
+      nowIso,
+    );
+    await db.run(
+      `INSERT INTO users (id, kind, display_name, created_at) VALUES ('slack:U123', 'human', 'Taslim', ?)`,
+      nowIso,
+    );
+    await db.run(`INSERT INTO gws_ea_principal_users (user_id, verified_at) VALUES ('slack:U123', ?)`, nowIso);
+    await db.run(
+      `INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES ('slack:U123', 'slack', 'mg-dm', ?)`,
+      nowIso,
+    );
+    await addPrincipalAddress('taslim@principal.example');
+  });
+
+  afterEach(async () => {
+    setActiveInbox(undefined);
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+    server = undefined;
+    await closeDb();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(testFixture.dataDir, { recursive: true, force: true });
+  });
+
+  it('captures bulk confirmation email with HTML link, inline CID QR, bank transfer details, and .pkpass privately without auto-forwarding or leaking to external-email, and serves opaque preview + verbatim forward', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-tix-1',
+      threadId: 'thr-tix-1',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Concert tickets',
+      goal: 'Get transfer instructions for concert tickets on Tix',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error(created.message);
+    expect(created.errand.id).toBe('errand-tix-1');
+    await coordinator.updateErrandLocation('errand-tix-1', {
+      currentUrl: 'https://tix.example/checkout/order-99',
+    });
+    await db.run("UPDATE gws_ea_browser_errands SET effect_state = 'unknown' WHERE id = ?", 'errand-tix-1');
+
+    const pkpassBytes = Buffer.from('PK\x03\x04fake-apple-wallet-pass-bytes', 'binary');
+    const html = [
+      '<html><body>',
+      '<h1>Order Confirmed</h1>',
+      '<p>Transfer ₦50,860 to Account 0123456789 before 18:00 WAT.</p>',
+      '<a href="https://tickets.example/claim?tok=xyz">View ticket</a>',
+      '<a href="javascript:alert(1)">Evil JS link</a>',
+      `<a href="https://${HOST}/logins/reveal">Own host phishing link</a>`,
+      '<img src="cid:qr@tix.example" alt="Ticket QR" width="200" height="200">',
+      '<img src="https://tracker.example/px.gif" width="1" height="1">',
+      '<script>window.pwned = true;</script>',
+      '<svg onload="alert(2)"><rect/></svg>',
+      '<form action="/logins/reveal"><input name="x"></form>',
+      '</body></html>',
+    ].join('');
+    const plainText = [
+      'Order confirmed! Your tickets are ready.',
+      'Bank transfer reference: TIX-88412 (Account 0123456789, deadline 18:00 WAT).',
+      'View ticket: https://tickets.example/claim?tok=xyz',
+    ].join('\n');
+
+    const rawMime = buildRawReceiptMime({
+      from: 'Tix Africa <tickets@tix.example>',
+      to: 'soji.web@assistant.example',
+      subject: 'Order confirmed — Your tickets',
+      html,
+      text: plainText,
+      cidPng: { cid: 'qr@tix.example', bytes: VALID_PNG },
+      attachments: [
+        { filename: 'ticket.pkpass', contentType: 'application/octet-stream', bytes: pkpassBytes },
+        { filename: 'evil.svg', contentType: 'image/svg+xml', bytes: Buffer.from('<svg onload=alert(1)/>') },
+        { filename: 'evil.html', contentType: 'text/html', bytes: Buffer.from('<script>alert(1)</script>') },
+      ],
+      extraHeaders: ['Precedence: bulk', 'Auto-Submitted: auto-generated'],
+    });
+
+    const rawMap = new Map<string, Buffer>([['gm-tix-1', rawMime]]);
+    const { gmail, sentMedia, sentJson } = makeFakeGmail(rawMap);
+
+    const parsed = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-tix-1',
+        from: 'Tix Africa <tickets@tix.example>',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — Your tickets',
+        text: plainText,
+        html,
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        extraHeaders: [
+          { name: 'Precedence', value: 'bulk' },
+          { name: 'Auto-Submitted', value: 'auto-generated' },
+        ],
+        attachments: [
+          { filename: 'ticket.pkpass', mimeType: 'application/octet-stream', bytes: pkpassBytes },
+          { filename: 'evil.svg', mimeType: 'image/svg+xml', bytes: Buffer.from('<svg onload=alert(1)/>') },
+        ],
+      }),
+    );
+
+    const at = new Date('2026-12-13T15:05:00.000Z');
+    const runtime: InboxRuntime = {
+      gmail,
+      setup: () => undefined,
+      gmailAddress: async () => 'soji@assistant.example',
+      knownGmailAddress: () => 'soji@assistant.example',
+      now: () => at,
+      sleep: async () => undefined,
+      wakeSignIn: () => undefined,
+    };
+    const context = await loadRoutingContext(new Set(['soji@assistant.example', 'soji.web@assistant.example']), at);
+
+    // Stub web policy so assistant hostname is excluded from extracted/sanitized receipt links.
+    const webPolicyFile = path.join(tmpRoot, 'web-policy.json');
+    const policy: WebPolicyFile = {
+      schemaVersion: 1,
+      enabled: true,
+      hostname: HOST,
+      listenPort: 8443,
+      accessIssuer: 'https://team.cloudflareaccess.com',
+      accessAud: 'aud',
+      cloudflare: { accountId: 'acc', applicationId: 'app', operatorConfigFile: path.join(tmpRoot, 'cf.json') },
+    };
+    fs.writeFileSync(webPolicyFile, JSON.stringify(policy), { mode: 0o600 });
+    vi.stubEnv('GWS_EA_WEB_POLICY_FILE', webPolicyFile);
+
+    const routed = await routeMail(parsed, runtime, context, { limited: true });
+    expect(routed).toEqual({ kind: 'settled', outcome: 'private-receipt' });
+
+    // Zero blind auto-forwarding & zero outbound HTTP requests during capture.
+    expect(sentMedia).toHaveLength(0);
+    expect(sentJson).toHaveLength(0);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Positive confirmation on exact committed merchant domain resolves `unknown` -> `confirmed`.
+    const updatedErrand = await coordinator.getErrand('errand-tix-1');
+    expect(updatedErrand?.effect_state).toBe('confirmed');
+
+    // Stored privately in DB with allowlisted attachment only (no .svg / .html) and public https link only.
+    const row = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+      'gm-tix-1',
+    );
+    expect(row).toBeDefined();
+    expect(row!.errand_id).toBe('errand-tix-1');
+    expect(row!.matched_status).toBe('matched');
+    expect(row!.scrubbed_text).toContain('TIX-88412');
+    expect(row!.scrubbed_text).toContain('0123456789');
+    expect(row!.scrubbed_text).not.toContain('tok=xyz');
+
+    const storedLinks = JSON.parse(row!.links_json) as Array<{ label: string; href: string; domain: string }>;
+    expect(storedLinks).toEqual([
+      { label: 'View ticket', href: 'https://tickets.example/claim?tok=xyz', domain: 'tickets.example' },
+    ]);
+    const storedAtts = JSON.parse(row!.attachments_json) as Array<{ id: string; name: string; mimeType: string }>;
+    expect(storedAtts).toHaveLength(1);
+    expect(storedAtts[0]).toMatchObject({ name: 'ticket.pkpass', mimeType: 'application/vnd.apple.pkpass' });
+
+    // Main received a waking note with scrubbed bank-transfer details + opaque receipt_id, and zero bearer token.
+    const mainSessions = await getSessionsByAgentGroup('ag-main');
+    expect(mainSessions.length).toBeGreaterThan(0);
+    const inDb = new Database(inboundDbPath('ag-main', mainSessions[0]!.id), { readonly: true });
+    const messages = inDb.prepare('SELECT id, content FROM messages_in').all() as Array<{
+      id: string;
+      content: string;
+    }>;
+    inDb.close();
+    const note = messages.find((msg) => msg.id === `browser-receipt-${row!.id}`);
+    expect(note).toBeDefined();
+    expect(note!.content).toContain(row!.id);
+    expect(note!.content).toContain('TIX-88412');
+    expect(note!.content).not.toContain('tok=xyz');
+
+    // Guarded forward_to_principal delivery action admits main only and rejects non-main groups.
+    const allowedMain = await guard(FORWARD_TO_PRINCIPAL_GUARD.guardAction, {
+      actor: { kind: 'agent', agentGroupId: 'ag-main', sessionId: mainSessions[0]!.id },
+      payload: { receipt_id: row!.id },
+    });
+    expect(allowedMain.effect).toBe('allow');
+    const deniedOther = await guard(FORWARD_TO_PRINCIPAL_GUARD.guardAction, {
+      actor: { kind: 'agent', agentGroupId: 'ag-external', sessionId: 'sess-other' },
+      payload: { receipt_id: row!.id },
+    });
+    expect(deniedOther.effect).toBe('deny');
+    expect(typeof forwardToPrincipalHandler).toBe('function');
+
+    // Serve through the real gws-ea-web server (`requireSandbox` enforced on authoredContent paths!).
+    const identity = createWebIdentity(policy, async (token) =>
+      token === 'principal' ? 'taslim@principal.example' : token === 'other' ? 'other@example.com' : undefined,
+    );
+    const handler = createTakeoverPageHandler({
+      hostname: HOST,
+      identity,
+      receiptsRootDir: tmpRoot,
+      forwardGmail: gmail,
+      readShell: async () => ({
+        assistantFirstName: 'Soji',
+        principalFirstName: 'Taslim',
+        pages: [{ path: '/browser', title: 'Browser' }],
+      }),
+    });
+    server = createServer(
+      createWebHandler(HOST, [{ mount: browserTakeoverWebMount, listener: handler }], principalGate(identity)),
+    );
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+
+    const req = (
+      routePath: string,
+      opts: { method?: string; as?: string; body?: string; headers?: Record<string, string> } = {},
+    ): Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }> =>
+      new Promise((resolve, reject) => {
+        const r = httpRequest(
+          {
+            hostname: '127.0.0.1',
+            port,
+            method: opts.method ?? 'GET',
+            path: routePath,
+            headers: {
+              host: HOST,
+              ...(opts.as ? { 'cf-access-jwt-assertion': opts.as } : {}),
+              ...(opts.headers ?? {}),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () =>
+              resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks) }),
+            );
+          },
+        );
+        r.on('error', reject);
+        if (opts.body) r.write(opts.body);
+        r.end();
+      });
+
+    // Parent /browser/<errandId> allows frame-src 'self' while keeping parent default-src 'none' (img-src 'none').
+    const pageRes = await req('/browser/errand-tix-1', { as: 'principal' });
+    expect(pageRes.status).toBe(200);
+    const pageCsp = String(pageRes.headers['content-security-policy'] ?? '');
+    expect(pageCsp).toContain("default-src 'none'");
+    expect(pageCsp).toContain("frame-src 'self'");
+    expect(pageCsp).not.toContain('img-src data:');
+    expect(pageRes.body.toString('utf8')).toContain(`src="/browser/errand-tix-1/receipts/${row!.id}/preview"`);
+
+    // Opaque-origin sandboxed preview renders inline CID QR data URI and strips script/svg/form/tracker/own-host link.
+    const previewRes = await req(`/browser/errand-tix-1/receipts/${row!.id}/preview`, { as: 'principal' });
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers['content-security-policy']).toBe(RECEIPT_PREVIEW_CSP);
+    const previewHtml = previewRes.body.toString('utf8');
+    expect(previewHtml).toContain(`data:image/png;base64,${VALID_PNG.toString('base64')}`);
+    expect(previewHtml).toContain('href="https://tickets.example/claim?tok=xyz"');
+    expect(previewHtml).not.toContain('<script');
+    expect(previewHtml).not.toContain('<svg');
+    expect(previewHtml).not.toContain('<form');
+    expect(previewHtml).not.toContain('tracker.example');
+    expect(previewHtml).not.toContain('javascript:');
+    expect(previewHtml).not.toContain(`href="https://${HOST}`);
+
+    // Authenticated principal downloads .pkpass by opaque attachmentId with attachment/nosniff/sandbox headers.
+    const filePath = `/browser/errand-tix-1/receipts/${row!.id}/files/${storedAtts[0]!.id}`;
+    const fileRes = await req(filePath, { as: 'principal' });
+    expect(fileRes.status).toBe(200);
+    expect(fileRes.headers['content-type']).toBe('application/vnd.apple.pkpass');
+    expect(fileRes.headers['content-disposition']).toBe('attachment; filename="ticket.pkpass"');
+    expect(fileRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(fileRes.headers['content-security-policy']).toBe(RECEIPT_FILE_CSP);
+    expect(fileRes.body.equals(pkpassBytes)).toBe(true);
+
+    // Unauthenticated & non-principal callers receive uniform 404.
+    expect((await req(filePath)).status).toBe(404);
+    expect((await req(filePath, { as: 'other' })).status).toBe(404);
+    expect((await req(`/browser/errand-tix-1/receipts/${row!.id}/preview`, { as: 'other' })).status).toBe(404);
+
+    // Forwarding via POST /browser/<errandId>/receipts/<receiptId>/forward sends verbatim raw MIME via media upload.
+    const fwdRes = await req(`/browser/errand-tix-1/receipts/${row!.id}/forward`, {
+      method: 'POST',
+      as: 'principal',
+      body: JSON.stringify({}),
+      headers: {
+        'content-type': 'application/json',
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+      },
+    });
+    expect(fwdRes.status).toBe(200);
+    expect(JSON.parse(fwdRes.body.toString('utf8'))).toMatchObject({
+      ok: true,
+      receiptId: row!.id,
+      to: 'taslim@principal.example',
+      alreadyForwarded: false,
+    });
+    expect(sentMedia).toHaveLength(1);
+    const sentText = sentMedia[0]!.toString('utf8');
+    expect(sentText).toContain('To: taslim@principal.example');
+    expect(sentText).toContain('verified domain: tix.example');
+    expect(sentText).toContain('Content-ID: <qr@tix.example>');
+    expect(sentText).toContain('https://tickets.example/claim?tok=xyz');
+    expect(sentText).toContain('Content-Type: application/vnd.apple.pkpass');
+    expect(sentText).not.toContain('evil.svg');
+    expect(sentText).not.toContain('evil.html');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces verified principal_emails disambiguation and refuses non-principal recipients, even when gws-ea-web is unavailable', async () => {
+    const db = getDb();
+    await addPrincipalAddress('work@principal.example');
+    vi.stubEnv('GWS_EA_WEB_POLICY_FILE', path.join(tmpRoot, 'missing-policy.json'));
+
+    const rawMime = buildRawReceiptMime({
+      from: 'orders@shop.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your receipt',
+      html: '<p>Paid</p><a href="https://shop.example/r/1">Receipt</a>',
+      text: 'Paid',
+    });
+    const receiptDir = path.join(tmpRoot, 'receipts', 'rcpt-multi-1');
+    fs.mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+    const rawPath = path.join(receiptDir, 'raw.eml');
+    fs.writeFileSync(rawPath, rawMime, { mode: 0o600 });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, raw_mime_path, raw_mime_bytes, scrubbed_text, created_at
+       ) VALUES ('rcpt-multi-1', NULL, 'unmatched', 'gm-multi-1', 'shop.example', 'orders@shop.example',
+         'soji.web@assistant.example', 'Your receipt', '2026-12-13T15:00:00.000Z', ?, ?, 'Paid', '2026-12-13T15:00:00.000Z')`,
+      rawPath,
+      rawMime.byteLength,
+    );
+
+    const { gmail, sentMedia } = makeFakeGmail(new Map([['gm-multi-1', rawMime]]));
+
+    // Ambiguous without `to` when multiple principal emails exist.
+    const ambiguous = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-multi-1',
+      gmail,
+      browserRootDir: tmpRoot,
+    });
+    expect(ambiguous).toMatchObject({
+      ok: false,
+      code: 'ambiguous_recipient',
+      principalEmails: ['taslim@principal.example', 'work@principal.example'],
+    });
+    expect(sentMedia).toHaveLength(0);
+
+    // Arbitrary external recipient refused.
+    const unverified = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-multi-1',
+      to: 'attacker@evil.example',
+      gmail,
+      browserRootDir: tmpRoot,
+    });
+    expect(unverified).toMatchObject({ ok: false, code: 'unverified_recipient' });
+    expect(sentMedia).toHaveLength(0);
+
+    // Verified principal email succeeds even while gws-ea-web is unavailable.
+    const ok = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-multi-1',
+      to: 'work@principal.example',
+      gmail,
+      browserRootDir: tmpRoot,
+    });
+    expect(ok).toMatchObject({ ok: true, to: 'work@principal.example', alreadyForwarded: false });
+    expect(sentMedia).toHaveLength(1);
+    expect(sentMedia[0]!.toString('utf8')).toContain('To: work@principal.example');
+  });
+
+  it('reconciles a crashed forward retry via rfc822msgid without sending duplicates', async () => {
+    const db = getDb();
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your ticket',
+      html: '<p>Here is your ticket</p>',
+      text: 'Here is your ticket',
+    });
+    const sentIndex: Array<{ id: string; threadId: string; rfcMessageId: string }> = [];
+    let sendCalls = 0;
+
+    const { gmail } = makeFakeGmail(new Map([['gm-retry-1', rawMime]]), {
+      sentIndex,
+      onSendRawMedia: async (mime) => {
+        sendCalls += 1;
+        const msgId = /Message-ID:\s*(<[^>\r\n]+>)/iu.exec(mime.toString('latin1'))?.[1] ?? '';
+        // Simulate Gmail accepting the message but dropping the HTTP response before returning.
+        sentIndex.push({ id: 'gmail-delivered-1', threadId: 'thr-1', rfcMessageId: msgId });
+        throw new GoogleApiError(503, 'transient');
+      },
+    });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, created_at
+       ) VALUES ('rcpt-retry-1', NULL, 'unmatched', 'gm-retry-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Your ticket', '2026-12-13T15:00:00.000Z', '', '2026-12-13T15:00:00.000Z')`,
+    );
+
+    const first = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-retry-1',
+      gmail,
+      browserRootDir: tmpRoot,
+      sleep: async () => undefined,
+    });
+    expect(first).toMatchObject({ ok: true, gmailMessageId: 'gmail-delivered-1', alreadyForwarded: false });
+    expect(sendCalls).toBe(1);
+
+    // Second call returns idempotently without hitting Gmail send again.
+    const second = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-retry-1',
+      gmail,
+      browserRootDir: tmpRoot,
+      sleep: async () => undefined,
+    });
+    expect(second).toMatchObject({ ok: true, gmailMessageId: 'gmail-delivered-1', alreadyForwarded: true });
+    expect(sendCalls).toBe(1);
+  });
+
+  it('keeps simultaneous OTP and ticket emails separated between sign-in claims and receipt capture', async () => {
+    const at = new Date('2026-12-13T15:00:00.000Z');
+    await createSignInClaim({
+      id: 'claim-tix-1',
+      jobId: 'errand-tix-2',
+      origin: 'https://tix.example',
+      binding: { step: 'login' },
+      at,
+    });
+
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+    const ticketMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-simultaneous-ticket',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — Your tickets',
+        text: 'Order confirmed! View ticket attached.',
+        html: '<a href="https://tix.example/ticket/1">View ticket</a>',
+        authHeader: auth,
+        attachments: [{ filename: 'ticket.pkpass', mimeType: 'application/vnd.apple.pkpass', bytes: Buffer.from('x') }],
+        internalDateMs: at.getTime() + 5_000,
+      }),
+    );
+    const otpMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-simultaneous-otp',
+        from: 'auth@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Your verification code',
+        text: 'Your sign-in verification code is 642981.',
+        html: '<p>Your sign-in verification code is <b>642981</b>.</p>',
+        authHeader: auth,
+        internalDateMs: at.getTime() + 6_000,
+      }),
+    );
+
+    expect(await claimSignInMail(ticketMail, new Date(at.getTime() + 10_000))).toBeUndefined();
+    const claimed = await claimSignInMail(otpMail, new Date(at.getTime() + 10_000));
+    expect(claimed?.id).toBe('claim-tix-1');
+    expect(claimed?.gmail_message_id).toBe('gm-simultaneous-otp');
+  });
+
+  it('drops unsolicited DKIM bulk phishing & rate-limited mail, while indexing delayed cross-domain automated receipts for 30-day principal recovery', async () => {
+    const at = new Date('2026-12-13T16:00:00.000Z');
+    const { gmail, sentMedia } = makeFakeGmail(new Map());
+
+    const phishMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-phish-1',
+        from: 'promo@evil-phish.example',
+        to: 'soji@assistant.example',
+        subject: 'Claim your urgent prize',
+        text: 'Click here now',
+        html: '<a href="https://evil-phish.example/steal">Claim</a>',
+        authHeader: 'mx.google.com; dkim=pass header.d=evil-phish.example; dmarc=pass header.from=evil-phish.example',
+        extraHeaders: [{ name: 'Precedence', value: 'bulk' }],
+      }),
+    );
+    const phishVerdict = authenticateSender(phishMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const phishOutcome = await interceptBrowserReceiptMail({
+      mail: phishMail,
+      verdict: phishVerdict,
+      gmail,
+      at,
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(phishOutcome).toEqual({ kind: 'ignored' });
+    expect(await listUnmatchedReceipts(at)).toHaveLength(0);
+
+    // Delayed cross-domain ticket sent to the assistant web alias -> recorded header-only for 30-day recovery.
+    const crossDomainMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-cross-1',
+        from: 'receipts@paystack-processor.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Payment receipt #4412',
+        text: 'Receipt for your payment',
+        html: '<p>Receipt</p>',
+        authHeader:
+          'mx.google.com; dkim=pass header.d=paystack-processor.example; dmarc=pass header.from=paystack-processor.example',
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const crossVerdict = authenticateSender(crossDomainMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const crossOutcome = await interceptBrowserReceiptMail({
+      mail: crossDomainMail,
+      verdict: crossVerdict,
+      gmail,
+      at,
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(crossOutcome.kind).toBe('unmatched-recorded');
+    const unmatched = await listUnmatchedReceipts(at);
+    expect(unmatched).toHaveLength(1);
+    expect(unmatched[0]?.merchantDomain).toBe('paystack-processor.example');
+    expect(sentMedia).toHaveLength(0);
+
+    // Over-rate-limit sender is rejected immediately without storing.
+    const rateLimitedMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-rate-1',
+        from: 'receipts@paystack-processor.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Another receipt',
+        text: 'Receipt',
+        html: '<p>Receipt</p>',
+        authHeader:
+          'mx.google.com; dkim=pass header.d=paystack-processor.example; dmarc=pass header.from=paystack-processor.example',
+        extraHeaders: [{ name: 'Precedence', value: 'bulk' }],
+      }),
+    );
+    const rateOutcome = await interceptBrowserReceiptMail({
+      mail: rateLimitedMail,
+      verdict: crossVerdict,
+      gmail,
+      at,
+      isAutomatedMail: true,
+      checkRateLimit: async () => true,
+      browserRootDir: tmpRoot,
+    });
+    expect(rateOutcome).toEqual({ kind: 'rate-limited' });
+  });
+
+  it('omits >18 MB PDF attachments from forwarded MIME with a browser drawer link while keeping Gmail media payload under 25 MB', () => {
+    const bigPdf = Buffer.alloc(22 * 1024 * 1024, 0x41);
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Large brochure ticket',
+      html: '<p>Download your ticket</p>',
+      text: 'Download your ticket',
+      attachments: [{ filename: 'large-ticket.pdf', contentType: 'application/pdf', bytes: bigPdf }],
+    });
+    const row: BrowserReceiptDbRow = {
+      id: 'rcpt-big-1',
+      errand_id: 'errand-big-1',
+      matched_status: 'matched',
+      gmail_message_id: 'gm-big-1',
+      rfc822_message_id: '<big@tix.example>',
+      merchant_domain: 'tix.example',
+      sender_address: 'tickets@tix.example',
+      recipient_address: 'soji.web@assistant.example',
+      subject: 'Large brochure ticket',
+      received_at: '2026-12-13T15:00:00.000Z',
+      raw_mime_path: null,
+      raw_mime_bytes: rawMime.byteLength,
+      sanitized_html_path: null,
+      scrubbed_text: 'Download your ticket',
+      links_json: '[]',
+      attachments_json: '[]',
+      forward_target_email: null,
+      forward_rfc822_message_id: null,
+      forward_message_id: null,
+      forwarded_at: null,
+      created_at: '2026-12-13T15:00:00.000Z',
+      expires_at: null,
+    };
+
+    const composed = composeForwardedReceiptMime({
+      row,
+      rawMime,
+      fromAddress: 'soji@assistant.example',
+      fromDisplayName: 'Soji',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-big@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+      browserLink: `https://${HOST}/browser/errand-big-1`,
+    });
+
+    expect(composed.omittedAttachments).toEqual(['large-ticket.pdf']);
+    expect(composed.mime.byteLength).toBeLessThan(25 * 1024 * 1024);
+    expect(composed.mime.toString('utf8')).toContain(`https://${HOST}/browser/errand-big-1`);
+  });
+
+  it('sends raw message/rfc822 via Gmail uploadType=media endpoint and scrubs bearer URLs cleanly', async () => {
+    const requests: Array<{ url: string; contentType: string | null; bodyBytes: number }> = [];
+    const client = createGmailApi({
+      token: async () => 'tok-test',
+      fetch: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        const bodyBuf =
+          init?.body instanceof Uint8Array ? Buffer.from(init.body) : Buffer.from(String(init?.body ?? ''));
+        requests.push({ url, contentType: headers.get('content-type'), bodyBytes: bodyBuf.byteLength });
+        return new Response(JSON.stringify({ id: 'sent-media-ok', threadId: 'thr-ok' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    const mime = Buffer.from('From: a@b.example\r\nTo: c@d.example\r\nSubject: Hi\r\n\r\nHello', 'utf8');
+    const result = await client.sendRawMedia!({ mime });
+    expect(result).toEqual({ id: 'sent-media-ok', threadId: 'thr-ok' });
+    expect(requests).toEqual([
+      {
+        url: 'https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media',
+        contentType: 'message/rfc822',
+        bodyBytes: mime.byteLength,
+      },
+    ]);
+
+    expect(
+      scrubReceiptTextForMain('Transfer to 0123456789 before 18:00. Ticket: https://tix.example/view?secret=abc123.'),
+    ).toBe('Transfer to 0123456789 before 18:00. Ticket: [link saved on browser page — tix.example].');
+    expect(
+      extractReceiptLinks(
+        '<a href="https://aya.example.com/logins/reveal">x</a><a href="http://insecure.example/1">y</a>',
+        HOST,
+      ),
+    ).toEqual([]);
+    const sanitized = sanitizeReceiptHtml(
+      '<img src="data:image/svg+xml,<svg onload=1>"><p onclick="x()">Safe</p>',
+      new Map(),
+    );
+    expect(sanitized).toContain('<p>Safe</p>');
+    expect(sanitized).not.toContain('onclick');
+    expect(sanitized).not.toContain('image/svg+xml');
+  });
+});
