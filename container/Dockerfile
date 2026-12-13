@@ -17,7 +17,7 @@
 # never require an image rebuild.
 
 # Pinned by digest so a rebuild cannot reuse a cached older base; bump tag and digest together.
-FROM node:22.23.5-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+FROM node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 
 # ---- Build-time arguments ----------------------------------------------------
 # CJK fonts add ~200MB. Opt in only if you render Chinese/Japanese/Korean text.
@@ -109,7 +109,7 @@ ENV PATH="$PNPM_HOME:$PATH"
 ARG PNPM_VERSION=10.34.9
 RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
 
-# The npm in node:22-slim (10.x) bundles libraries that lag their security
+# The npm in node:24-slim (11.19) bundles libraries that lag their security
 # releases; npm 11.21.2 bundles the patched ones. Drop this pin once the
 # base image's npm has caught up.
 ARG NPM_VERSION=11.21.2
