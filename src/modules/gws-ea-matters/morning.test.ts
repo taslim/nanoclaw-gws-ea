@@ -26,6 +26,13 @@ import { setSchedulingPreference } from '../gws-ea-preferences/db.js';
 import { writeNoteForMain, noteCarriesNewFact, type NoteKind } from '../gws-ea-profile/main-note.js';
 import { addStay } from '../gws-ea-whereabouts/db.js';
 import './index.js';
+import {
+  claimCloseReport,
+  clearCloseReports,
+  completeCloseRun,
+  recordCloseLedger,
+  type CloseReportDisposition,
+} from './close-runs.js';
 import { keepMorning, morningVerdict } from './morning.js';
 import type { Matter, Placed } from './db.js';
 import { getMatter } from './db.js';
@@ -34,6 +41,7 @@ import {
   liveTaskRows,
   mainSession,
   MAIN,
+  openClose,
   printed,
   runnerReads,
   seedMain,
@@ -229,5 +237,70 @@ describe('R41 durable morning gate', () => {
           .filter((item) => item.kind === 'task' && item.id.startsWith('look-')),
       ),
     ).toEqual([]);
+  });
+
+  async function completeTestClose(id: string, report: string, disposition: CloseReportDisposition) {
+    await openClose(id, `close-session-${id}`);
+    await recordCloseLedger(id, `close-session-${id}`, { through: new Date().toISOString(), writes: [], inbound: {} });
+    await claimCloseReport(id, `close-session-${id}`, report, disposition);
+    await completeCloseRun(id, `close-session-${id}`);
+  }
+
+  it('keeps morning quiet for a quiet or already-notified close, even when no unread notes wait', async () => {
+    const main = await mainSession();
+    vi.setSystemTime(new Date('2032-10-12T04:00:00Z'));
+    await completeTestClose('quiet-close', 'Nothing needs Morgan.', 'quiet');
+    await completeTestClose('notify-close', 'Already woke main tonight.', 'notify');
+    vi.setSystemTime(new Date('2032-10-12T14:00:00Z'));
+    await keepMorning(main);
+    expect(await mornings()).toEqual([]);
+    expect(await morningVerdict('2032-10-12')).toEqual({ wakeAgent: false, data: [] });
+  });
+
+  it('opens morning and surfaces a for-morning close report once even when main drained its mailbox overnight', async () => {
+    const main = await mainSession();
+    vi.setSystemTime(new Date('2032-10-12T04:00:00Z'));
+    await completeTestClose('morning-close', 'Send Acme the revised dates after 9am.', 'for-morning');
+    // No pending notes exist in main's mailbox (as if an unrelated late-night turn drained them).
+    expect(
+      await withExistingMailboxSession(MAIN, main.id, (mailbox) => mailbox.getInboundRecords({ status: 'pending' })),
+    ).toEqual([]);
+
+    vi.setSystemTime(new Date('2032-10-12T14:00:00Z'));
+    await keepMorning(main);
+    expect(await mornings()).toHaveLength(1);
+    const verdict = await morningVerdict('2032-10-12');
+    expect(verdict).toEqual({
+      wakeAgent: true,
+      data: [
+        'Morning 2032-10-12 in America/Los_Angeles.',
+        'Evening close report (Oct 11, 2032, 9:00 PM): Send Acme the revised dates after 9am.',
+      ],
+    });
+
+    // Next morning stays quiet and does not re-surface the already-surfaced close report.
+    vi.setSystemTime(new Date('2032-10-13T14:00:00Z'));
+    await keepMorning(main);
+    expect(await mornings()).toHaveLength(1);
+    expect(await morningVerdict('2032-10-13')).toEqual({ wakeAgent: false, data: [] });
+  });
+
+  it('bounds long for-morning close reports and omits cleared reports after a person forget', async () => {
+    const main = await mainSession();
+    vi.setSystemTime(new Date('2032-10-12T04:00:00Z'));
+    await completeTestClose('long-close', 'x'.repeat(4_500), 'for-morning');
+    vi.setSystemTime(new Date('2032-10-12T14:00:00Z'));
+    await keepMorning(main);
+    const verdict = await morningVerdict('2032-10-12');
+    const reportLine = verdict.data?.find((line) => line.startsWith('Evening close report'));
+    expect(reportLine).toBeDefined();
+    expect(reportLine!.endsWith('…')).toBe(true);
+    expect(reportLine!.length).toBeLessThan(4_100);
+
+    await clearCloseReports();
+    expect(await morningVerdict('2032-10-12')).toEqual({
+      wakeAgent: true,
+      data: ['Morning 2032-10-12 in America/Los_Angeles.'],
+    });
   });
 });

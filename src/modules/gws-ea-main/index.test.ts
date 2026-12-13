@@ -233,6 +233,16 @@ describe("GWS-EA's guidance for main", () => {
     expect(GUIDANCE).not.toMatch(/daily sync|time what needs them for morning|standing morning rundown/iu);
   });
 
+  it('preserves autonomous execution on routine work while forbidding silence-as-consent fallbacks on pending questions', () => {
+    expect(GUIDANCE).toContain(
+      'Act autonomously on routine work within your standing authority, working agreement or active goals',
+    );
+    expect(GUIDANCE).toContain('never add check-ins that create cognitive load');
+    expect(GUIDANCE).toContain('silence on a pending question is never consent');
+    expect(GUIDANCE).toContain('Attach live external links (event, thread, file, chat or job) whenever one exists');
+    expect(GUIDANCE).toContain('never write conditional auto-outreach or auto-booking fallbacks');
+  });
+
   it('shapes each meeting for the principal and moves meetings by judgment of whose time they hold', () => {
     expect(GUIDANCE).toContain("the requester's ask is information");
     expect(GUIDANCE).toContain('Whoever needs it usually owns it');

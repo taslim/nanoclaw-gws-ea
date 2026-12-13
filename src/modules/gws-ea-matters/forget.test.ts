@@ -71,11 +71,12 @@ import '../gws-ea-people/index.js';
 import { addPrincipalAddress } from '../gws-ea-profile/db.js';
 import '../gws-ea-profile/index.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
+import { claimCloseReport, completeCloseRun, lastCompletedClose, recordCloseLedger } from './close-runs.js';
 import { getMatter, setLinkHandler, type Matter, type Placed } from './db.js';
 import { forgetFromMatters } from './forget.js';
 import './index.js';
 import type { ScriptVerdict } from './looks.js';
-import { liveTaskRows, MAIN, mainSession, seedMain } from './testing/main-conversation.js';
+import { liveTaskRows, MAIN, mainSession, openClose, seedMain } from './testing/main-conversation.js';
 
 const DATA_DIR = '/tmp/nanoclaw-test-gws-ea-matters-forget';
 const ZONE = 'America/New_York';
@@ -261,9 +262,19 @@ describe('forgetting a person across matters', () => {
     const snapshot = path.join(DATA_DIR, 'groups', MAIN, 'sunday-memory-latest');
     fs.mkdirSync(snapshot, { recursive: true });
     fs.writeFileSync(path.join(snapshot, 'juno.md'), 'Juno facts');
+    await openClose('close-with-juno', 'close-session-juno');
+    await recordCloseLedger('close-with-juno', 'close-session-juno', { through: NOW, writes: [], inbound: {} });
+    await claimCloseReport('close-with-juno', 'close-session-juno', 'Juno Hale still awaits reply.', 'for-morning');
+    await completeCloseRun('close-with-juno', 'close-session-juno');
     const answer = await forget(juno);
 
     expect(fs.existsSync(snapshot)).toBe(false);
+    expect(await lastCompletedClose()).toMatchObject({
+      id: 'close-with-juno',
+      state: 'completed',
+      ledger_through_at: NOW,
+      report_text: null,
+    });
     expect(await getMatter(birthday.id)).toBeUndefined();
     expect(await getMatter(callBack.id)).toBeUndefined();
     expect(await liveLooks()).toEqual([acme.look_task_id]);

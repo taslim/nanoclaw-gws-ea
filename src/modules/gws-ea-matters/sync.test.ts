@@ -40,7 +40,14 @@ import type { CallerContext, ResponseFrame } from '../../cli/frame.js';
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { getSession } from '../../db/sessions.js';
 import { requestWake } from '../../request-wake.js';
-import { recordCloseLedger, getOpenCloseRun, lastCompletedClose } from './close-runs.js';
+import {
+  claimCloseReport,
+  recordCloseLedger,
+  getCloseRun,
+  getOpenCloseRun,
+  lastCompletedClose,
+  pendingMorningCloseRuns,
+} from './close-runs.js';
 import { cancelDailySync, keepClose, closeVerdict, finishClose, forgetSundaySnapshot } from './sync.js';
 import { addStay, setEventTravel } from '../gws-ea-whereabouts/db.js';
 import { sessionDir, withExistingMailboxSession, writeSessionMessage } from '../../session-manager.js';
@@ -292,10 +299,10 @@ describe('the evening close', () => {
     expect(await getOpenCloseRun(session.id)).toMatchObject({ id: row.id });
     const wake = vi.mocked(requestWake);
     wake.mockClear();
-    expect(await finishClose(session.id, row.id, 'Morgan needs to choose the departure.', true)).toMatchObject({
+    expect(await finishClose(session.id, row.id, 'Morgan needs to choose the departure.', 'notify')).toMatchObject({
       state: 'completed',
     });
-    expect(await finishClose(session.id, row.id, 'A changed retry must not send again.', true)).toMatchObject({
+    expect(await finishClose(session.id, row.id, 'A changed retry must not send again.', 'notify')).toMatchObject({
       state: 'completed',
     });
     const reports = await withExistingMailboxSession(MAIN, (await mainSession()).id, (mailbox) =>
@@ -323,12 +330,98 @@ describe('the evening close', () => {
       noteKind: 'host-receipt',
     });
     vi.mocked(requestWake).mockClear();
-    expect(await finishClose(session.id, row.id, 'A changed retry.', true)).toMatchObject({ state: 'completed' });
+    expect(await finishClose(session.id, row.id, 'A changed retry.', 'for-morning')).toMatchObject({
+      state: 'completed',
+    });
     expect(requestWake).not.toHaveBeenCalled();
     const reports = await withExistingMailboxSession(MAIN, (await mainSession()).id, (mailbox) =>
       mailbox.getInboundRecords().filter((item) => item.id === `close-report-${row.id}`),
     );
     expect(reports?.map((item) => (JSON.parse(item.content) as { text: string }).text)).toEqual(['Quiet close.']);
+    expect(await pendingMorningCloseRuns()).toEqual([]);
+  });
+
+  it('persists a --for-morning report without waking main or marking it a host receipt, and rejects --for-morning with --notify', async () => {
+    await keepMattersOnTime();
+    const session = await closeSession();
+    const row = await closeRow();
+    vi.setSystemTime(new Date(row.process_after));
+    await closeVerdict(session.id, row.id);
+    await capture(row.id, session.id);
+    const closeCaller: CallerContext = { ...MAIN_CALLER, sessionId: session.id };
+
+    const conflict = await dispatch(
+      {
+        id: 'evening-conflict',
+        command: 'matters-evening',
+        args: { done: row.id, report: 'Hold for morning.', for_morning: true, notify: true },
+      },
+      closeCaller,
+    );
+    expect(conflict).toMatchObject({
+      ok: false,
+      error: { message: 'Use either --for-morning or --notify, not both.' },
+    });
+
+    vi.mocked(requestWake).mockClear();
+    const done = await dispatch(
+      {
+        id: 'evening-for-morning',
+        command: 'matters-evening',
+        args: { done: row.id, report: 'Follow up with Acme in the morning.', for_morning: true },
+      },
+      closeCaller,
+    );
+    expect(done).toMatchObject({
+      ok: true,
+      data: {
+        id: row.id,
+        state: 'completed',
+        report_disposition: 'for-morning',
+        report_text: 'Follow up with Acme in the morning.',
+      },
+    });
+    expect(requestWake).not.toHaveBeenCalled();
+    const [report] =
+      (await withExistingMailboxSession(MAIN, (await mainSession()).id, (mailbox) =>
+        mailbox.getInboundRecords().filter((item) => item.id === `close-report-${row.id}`),
+      )) ?? [];
+    expect(report).toMatchObject({ trigger: false });
+    const parsed = JSON.parse(report.content) as { text: string; noteKind?: string };
+    expect(parsed.text).toBe('Follow up with Acme in the morning.');
+    expect(parsed.noteKind).toBeUndefined();
+    expect((await pendingMorningCloseRuns()).map((item) => item.id)).toEqual([row.id]);
+  });
+
+  it('keeps the first claimed for-morning report when a retry runs after a crash before completion', async () => {
+    await keepMattersOnTime();
+    const session = await closeSession();
+    const row = await closeRow();
+    vi.setSystemTime(new Date(row.process_after));
+    await closeVerdict(session.id, row.id);
+    await capture(row.id, session.id);
+
+    await claimCloseReport(row.id, session.id, 'First morning brief.', 'for-morning');
+    await writeNoteForMain({
+      id: `close-report-${row.id}`,
+      timestamp: new Date().toISOString(),
+      text: 'First morning brief.',
+      wake: false,
+    });
+    vi.mocked(requestWake).mockClear();
+
+    const completed = await finishClose(session.id, row.id, 'Changed retry text.', 'notify');
+    expect(completed).toMatchObject({
+      state: 'completed',
+      report_text: 'First morning brief.',
+      report_disposition: 'for-morning',
+    });
+    expect(requestWake).not.toHaveBeenCalled();
+    expect(await getCloseRun(row.id, session.id)).toMatchObject({
+      report_text: 'First morning brief.',
+      report_disposition: 'for-morning',
+    });
+    expect((await pendingMorningCloseRuns()).map((item) => item.id)).toEqual([row.id]);
   });
 
   it('fails an acked close only after its container exits, and keeps the ledger window', async () => {

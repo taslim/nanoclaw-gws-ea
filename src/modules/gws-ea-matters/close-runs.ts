@@ -22,6 +22,20 @@ export const closeRunsMigration: ModuleMigration = {
     )`);
   },
 };
+export type CloseReportDisposition = 'quiet' | 'for-morning' | 'notify';
+
+export const closeReportDurabilityMigration: ModuleMigration = {
+  version: 1,
+  name: 'module:gws-ea-close:report-durability',
+  async up(db) {
+    await db.exec(`
+      ALTER TABLE gws_ea_close_runs ADD COLUMN report_text TEXT;
+      ALTER TABLE gws_ea_close_runs ADD COLUMN report_disposition TEXT CHECK (report_disposition IS NULL OR report_disposition IN ('quiet','for-morning','notify'));
+      ALTER TABLE gws_ea_close_runs ADD COLUMN completed_at TEXT;
+      ALTER TABLE gws_ea_close_runs ADD COLUMN morning_surfaced_day TEXT;
+    `);
+  },
+};
 export interface CloseRun {
   readonly id: string;
   readonly session_id: string;
@@ -34,6 +48,10 @@ export interface CloseRun {
   readonly ledger_through_at: string | null;
   readonly ledger_writes_json: string | null;
   readonly ledger_inbound_json: string | null;
+  readonly report_text: string | null;
+  readonly report_disposition: CloseReportDisposition | null;
+  readonly completed_at: string | null;
+  readonly morning_surfaced_day: string | null;
 }
 export interface ConsumedCalendarWrite {
   readonly requestId: string;
@@ -87,6 +105,51 @@ export async function recordCloseLedger(
   );
   if (!result.changes) throw new Error('Only the open close run in this session may capture its ledger.');
 }
+export interface ClaimedCloseReport {
+  readonly reportText: string;
+  readonly disposition: CloseReportDisposition;
+  /** True when a prior attempt already claimed the report for this open run. */
+  readonly alreadyClaimed: boolean;
+}
+
+/**
+ * Claims the report text and disposition on an open close run before the note
+ * crosses into main's mailbox. A retry keeps the first claimed report.
+ */
+export async function claimCloseReport(
+  runId: string,
+  sessionId: string,
+  reportText: string,
+  disposition: CloseReportDisposition,
+): Promise<ClaimedCloseReport> {
+  return getDb().transaction(async () => {
+    const run = await getOpenCloseRun(sessionId);
+    if (!run || run.id !== runId) throw new Error('Only the open close run in this session may be marked done.');
+    if (run.ledger_through_at === null || run.ledger_writes_json === null)
+      throw new Error('Read the day ledger before marking this close done.');
+    if (run.report_text !== null && run.report_disposition !== null) {
+      return { reportText: run.report_text, disposition: run.report_disposition, alreadyClaimed: true };
+    }
+    await getDb().run(
+      "UPDATE gws_ea_close_runs SET report_text=?,report_disposition=? WHERE id=? AND session_id=? AND state='open'",
+      reportText,
+      disposition,
+      runId,
+      sessionId,
+    );
+    return { reportText, disposition, alreadyClaimed: false };
+  });
+}
+
+/** Clears a newly claimed report when a pre-existing mailbox note already stood for this run. */
+export async function clearUnwrittenCloseReport(runId: string, sessionId: string): Promise<void> {
+  await getDb().run(
+    "UPDATE gws_ea_close_runs SET report_text=NULL,report_disposition='quiet' WHERE id=? AND session_id=? AND state='open'",
+    runId,
+    sessionId,
+  );
+}
+
 export async function completeCloseRun(runId: string, sessionId: string): Promise<CloseRun> {
   return getDb().transaction(async () => {
     const run = await getOpenCloseRun(sessionId);
@@ -94,15 +157,51 @@ export async function completeCloseRun(runId: string, sessionId: string): Promis
     if (run.ledger_through_at === null || run.ledger_writes_json === null)
       throw new Error('Read the day ledger before marking this close done.');
     const writes = JSON.parse(run.ledger_writes_json) as ConsumedCalendarWrite[];
-    await getDb().run("UPDATE gws_ea_close_runs SET state='completed' WHERE id=? AND state='open'", runId);
+    const completedAt = new Date().toISOString();
+    await getDb().run(
+      "UPDATE gws_ea_close_runs SET state='completed',completed_at=? WHERE id=? AND state='open'",
+      completedAt,
+      runId,
+    );
     for (const write of writes)
       await getDb().run(
         "DELETE FROM gws_ea_calendar_write_log WHERE request_id=? AND updated_at=? AND state='applied'",
         write.requestId,
         write.updatedAt,
       );
-    return { ...run, state: 'completed' };
+    return { ...run, state: 'completed', completed_at: completedAt };
   });
+}
+
+/** Completed close runs marked for morning that have not yet been claimed by a morning decision. */
+export async function pendingMorningCloseRuns(): Promise<CloseRun[]> {
+  return getDb().all<CloseRun>(
+    `SELECT * FROM gws_ea_close_runs
+      WHERE state='completed'
+        AND report_disposition='for-morning'
+        AND report_text IS NOT NULL
+        AND morning_surfaced_day IS NULL
+      ORDER BY COALESCE(completed_at, ledger_through_at) ASC, id ASC`,
+  );
+}
+
+/** Close runs claimed for a specific local morning date. */
+export async function surfacedMorningCloseRuns(day: string): Promise<CloseRun[]> {
+  return getDb().all<CloseRun>(
+    `SELECT * FROM gws_ea_close_runs
+      WHERE state='completed'
+        AND report_disposition='for-morning'
+        AND report_text IS NOT NULL
+        AND morning_surfaced_day=?
+      ORDER BY COALESCE(completed_at, ledger_through_at) ASC, id ASC`,
+    day,
+  );
+}
+
+/** Forget hook: clears stored close-report prose while keeping ledger coverage intact. */
+export async function clearCloseReports(): Promise<void> {
+  if (!(await getDb().hasTable('gws_ea_close_runs'))) return;
+  await getDb().run('UPDATE gws_ea_close_runs SET report_text=NULL WHERE report_text IS NOT NULL');
 }
 /**
  * `startedAt` is when a close that never opened counts as having run: one

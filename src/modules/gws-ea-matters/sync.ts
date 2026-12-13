@@ -19,10 +19,13 @@ import { createScheduledTask, prepareScheduledTask } from '../scheduling/create.
 import { loadTimeline, zoneAt, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import {
   beginCloseRun,
+  claimCloseReport,
+  clearUnwrittenCloseReport,
   completeCloseRun,
   failCloseRun,
   getCloseRun,
   lastCompletedClose,
+  type CloseReportDisposition,
   type CloseRun,
 } from './close-runs.js';
 import {
@@ -41,9 +44,9 @@ import { nextLocalMoment, sundayOnOrBefore, type LocalMoment } from './moments.j
 const HALF_DAY = 12 * 60 * 60 * 1000;
 export const CLOSE_PROMPT = `The evening close. Run ncl matters evening for this run's facts. Use days and check for the live calendar; an unavailable ambient week view does not replace those tools.
 Start look-back as a background Agent call; when it returns, start look-ahead as a background Agent call. Include this close-run id and its ledger/date scope in each delegation, and require the same header in the result. Look-back reads ncl day in this session, which records the day this close covers; --done needs that read. Retain the returned agentId for each role: their exact files are /workspace/agent/planning-runs/<agentId>-look-back.md and /workspace/agent/planning-runs/<agentId>-look-ahead.md. Read only those exact files once both agents return; ignore stale files and mismatched close-run/scope headers. Wait for both before acting. Record the close step and both returned ids so compaction can resume it.
-Look back catches still-open promises without matters; create the matters they need. Look ahead checks slipped check-ins and proposes tomorrow's moments: set any that matter as ordinary looks. Act on proposals yourself; planning agents make no external writes.
+Update durable state before completing the close: create or update matters for still-open promises and findings (attaching live event, thread, file, chat or job links whenever one exists), and set tomorrow's or timed moments as ordinary looks (--look morning for what belongs at the morning gate). Act on proposals within standing authority yourself without unnecessary principal check-ins; planning agents make no external writes. Never write self-authored fallback triggers ("if the principal doesn't reply by X, email/book anyway") into matters, looks or reports — silence on a question awaiting the principal's decision is never permission to act externally.
 When the verdict says weekly pass, look at the week and month ahead, refresh or close stale open matters after reading their links fresh, and consolidate memory. Before launching look-back for that consolidation, replace /workspace/agent/sunday-memory-latest with a copy of /workspace/agent/memory; keep only this latest snapshot.
-Judge the verdict's lateness: what still belongs tonight, and what waits for morning. Keep a quiet close quiet. Main talks with the principal; this session reaches main through its report. After acting on both results, use ncl matters evening --done <run> --report '<your report>': the report reaches main as a note, which waits for main's next wake unless you add --notify, which wakes main now. --done records one report per run; a repeat keeps the first. Only --done completes the close; a task acknowledgment does not.`;
+Judge the verdict's lateness: what still belongs tonight, and what waits for morning. Keep a quiet close quiet. Main talks with the principal; this session reaches main through its report. After updating matters and acting on both results, use ncl matters evening --done <run> --report '<your report>': omit delivery flags for a quiet close (receipt only, wakes nothing), add --for-morning when actionable findings should wake main at the morning gate, or add --notify only for what cannot wait until morning. --done records one report per run; a repeat keeps the first. Only --done completes the close; a task acknowledgment does not.`;
 
 export function nextClosePlacement(timeline: Timeline, notBefore: number, previous: number | null = null): LocalMoment {
   return nextLocalMoment(
@@ -254,7 +257,12 @@ export function closeVerdict(sessionId: string, runId?: string): Promise<ScriptV
 }
 
 /** The note's id makes the report one per run: a retry after it was written adds nothing, and its first text stands. */
-export function finishClose(sessionId: string, runId: string, report?: string, notify = false): Promise<CloseRun> {
+export function finishClose(
+  sessionId: string,
+  runId: string,
+  report?: string,
+  disposition: CloseReportDisposition = 'quiet',
+): Promise<CloseRun> {
   return oneAtATime(async () => {
     const run = await getCloseRun(runId, sessionId);
     if (run?.state === 'completed') return run;
@@ -266,15 +274,19 @@ export function finishClose(sessionId: string, runId: string, report?: string, n
       throw new Error(
         '--report is required: leave main the result of your close, including your decision to stay quiet.',
       );
+    const claimed = await claimCloseReport(runId, sessionId, report, disposition);
     const written = await writeNoteForMain({
       id: `close-report-${runId}`,
       timestamp: new Date().toISOString(),
-      text: report,
-      wake: notify,
-      ...(notify ? {} : { noteKind: 'host-receipt' as const }),
+      text: claimed.reportText,
+      wake: claimed.disposition === 'notify',
+      ...(claimed.disposition === 'quiet' ? { noteKind: 'host-receipt' as const } : {}),
     });
     if (written !== 'written' && written !== 'already-written')
       throw new Error('The close report has no main conversation yet.');
+    if (written === 'already-written' && !claimed.alreadyClaimed) {
+      await clearUnwrittenCloseReport(runId, sessionId);
+    }
     return completeCloseRun(runId, sessionId);
   });
 }

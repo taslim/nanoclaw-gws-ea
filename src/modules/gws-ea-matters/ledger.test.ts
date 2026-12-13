@@ -40,7 +40,7 @@ import {
   gwsEaMatterPlanningMigration,
   gwsEaTimeAnchorsMigration,
 } from './migration.js';
-import { closeRunsMigration, completeCloseRun, failCloseRun } from './close-runs.js';
+import { closeReportDurabilityMigration, closeRunsMigration, completeCloseRun, failCloseRun } from './close-runs.js';
 import { seedMain, mainSession, openClose } from './testing/main-conversation.js';
 import { readDayLedger, type DayLedger } from './ledger.js';
 import '../../mailbox/compose.js';
@@ -60,6 +60,7 @@ beforeEach(async () => {
     calendarWriteLogMigration,
     pendingCalendarChangesMigration,
     closeRunsMigration,
+    closeReportDurabilityMigration,
   ]);
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
