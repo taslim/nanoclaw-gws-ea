@@ -3082,3 +3082,19 @@ describe('recorded divergence: post-sync security and ordering guards stay intac
     expect(result.output).toContain('1 pass');
   });
 });
+
+describe('recorded divergence: no workflow runs on pull_request_target', () => {
+  // GitHub blocks the trigger on public repositories by default, so such a workflow fails to start on every PR event.
+  it('triggers no workflow on pull_request_target', async () => {
+    const { parse } = await import('yaml');
+    const dir = path.join(originalCwd, '.github/workflows');
+    const files = (await readdir(dir)).filter((name) => /\.ya?ml$/.test(name));
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const workflow = parse(await readFile(path.join(dir, file), 'utf8')) as { on?: unknown };
+      const on = workflow.on;
+      const events = typeof on === 'string' ? [on] : Array.isArray(on) ? on : Object.keys(on ?? {});
+      expect(events, file).not.toContain('pull_request_target');
+    }
+  });
+});
