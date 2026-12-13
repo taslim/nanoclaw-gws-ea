@@ -16,7 +16,7 @@ export const WEEK_VIEW_HOOK_COMMAND = 'bun /app/src/week-view/hook.ts';
 const PROJECT_DOCUMENT = '/workspace/agent/CLAUDE.md';
 /** Claude Code skips a larger project document, so it then holds no Manual at all. */
 const PROJECT_DOCUMENT_MAX_BYTES = 4 * 1_048_576;
-const STALE_AFTER_MS = 26 * 60 * 60_000;
+const STALE_AFTER_MS = 2 * 60 * 60_000;
 const DIFF_CHARACTERS = 4_000;
 const MANUAL_CHARACTERS = 8_000;
 
@@ -65,7 +65,7 @@ function manualChanges(sections: readonly string[], held: readonly string[] | un
 
 function write(text: string): void {
   const bytes = Buffer.from(`${text}\n`);
-  for (let offset = 0; offset < bytes.length; ) offset += fs.writeSync(1, bytes, offset);
+  for (let offset = 0; offset < bytes.length;) offset += fs.writeSync(1, bytes, offset);
 }
 
 function run(): void {
@@ -75,6 +75,7 @@ function run(): void {
   const asOf = typeof value?.asOf === 'string' ? value.asOf : 'unknown';
   const clock = parseClockTimeline(value?.timeline);
   const now = Date.now();
+  const parsedAsOf = Date.parse(asOf);
   if (
     !value ||
     value.schema !== 1 ||
@@ -85,12 +86,11 @@ function run(): void {
     value.manual.join('\n\n').length > MANUAL_CHARACTERS ||
     !validDays(value.days) ||
     !clock ||
-    !Number.isFinite(Date.parse(asOf)) ||
-    now - Date.parse(asOf) > STALE_AFTER_MS
+    !Number.isFinite(parsedAsOf)
   ) {
     write(
       `view as of ${
-        Number.isFinite(Date.parse(asOf))
+        Number.isFinite(parsedAsOf)
           ? DateTime.fromISO(asOf)
               .setZone(process.env.TZ ?? 'UTC')
               .toFormat('yyyy-MM-dd HH:mm ZZZZ')
@@ -102,6 +102,25 @@ function run(): void {
   const id = typeof raw.session_id === 'string' && raw.session_id ? raw.session_id : undefined;
   const stateDir = process.argv[3];
   const previous = id ? readDelivered(id, stateDir) : undefined;
+  const start = raw.hook_event_name === 'SessionStart';
+  // Startup, clear and compaction leave the session only its project document; a resume keeps its transcript.
+  const fresh = start && raw.source !== 'resume';
+  const zone = timelineZoneAt(clock, now) ?? process.env.TZ ?? 'UTC';
+  const local = DateTime.fromMillis(now, { zone });
+  const night = local.hour >= 22 || local.hour < 7;
+  const nowText = `Now: ${local.toFormat('yyyy-MM-dd HH:mm')} (${zone}; ${night ? 'night' : 'day'}; default night 22:00–07:00)`;
+  const manual = manualChanges(value.manual, fresh ? undefined : previous?.manual, process.argv[4] ?? PROJECT_DOCUMENT);
+  if (now - parsedAsOf > STALE_AFTER_MS) {
+    const unavailable = `view as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm ZZZZ')} unavailable; use days`;
+    write([nowText, [unavailable, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
+    if (id)
+      recordDelivered(
+        id,
+        { fingerprint: '', days: fresh ? [] : (previous?.days ?? []), manual: value.manual },
+        stateDir,
+      );
+    return;
+  }
   const snapshot: DeliveredView = {
     fingerprint: fingerprint([
       value.days.map((day) => [day.date, day.version, day.entries.map((entry) => [entry.id, entry.version])]),
@@ -111,18 +130,11 @@ function run(): void {
     days: value.days,
     manual: value.manual,
   };
-  const start = raw.hook_event_name === 'SessionStart';
   if (start && raw.source === 'resume' && snapshot.fingerprint === previous?.fingerprint) return;
-  // Startup, clear and compaction leave the session only its project document; a resume keeps its transcript.
-  const fresh = start && raw.source !== 'resume';
-  const zone = timelineZoneAt(clock, now) ?? process.env.TZ ?? 'UTC';
-  const local = DateTime.fromMillis(now, { zone });
-  const night = local.hour >= 22 || local.hour < 7;
-  const nowText = `Now: ${local.toFormat('yyyy-MM-dd HH:mm')} (${zone}; ${night ? 'night' : 'day'}; default night 22:00–07:00)`;
-  const days = start
-    ? `Coming days (as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm')})\n${value.text}`
-    : dayChanges(previous, value.days);
-  const manual = manualChanges(value.manual, fresh ? undefined : previous?.manual, process.argv[4] ?? PROJECT_DOCUMENT);
+  const days =
+    start || !previous?.days.length
+      ? `Coming days (as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm')})\n${value.text}`
+      : dayChanges(previous, value.days);
   write([nowText, [days, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
   if (id) recordDelivered(id, snapshot, stateDir);
 }

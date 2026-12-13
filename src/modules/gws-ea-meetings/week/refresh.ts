@@ -30,6 +30,7 @@ const INTERVAL = 5_000;
 /** After a failed cycle, as long as the booking sweep waits between its runs. */
 const RETRY_INTERVAL = 60_000;
 const BUSY_REFRESH = 15 * 60_000;
+const QUIET_REFRESH = 45 * 60_000;
 function dayAfter(day: string, count: number): string {
   let date = parseDate(day);
   for (let i = 0; i < count; i++) date = nextDate(date);
@@ -234,6 +235,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
           ...(busy[calendar.id] ?? []).map((block): EventCopy => ({
             calendarId: calendar.id,
             owner: 'principal',
+            freeBusyOnly: true,
             event: {
               id: `busy-${digest(block)}`,
               summary: 'Busy (details unavailable)',
@@ -270,6 +272,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       forceFull ||
       copies === undefined ||
       fullDay !== today ||
+      at.getTime() - lastFullAt >= QUIET_REFRESH ||
       (calendars.some((calendar) => calendar.accessRole === 'freeBusyReader') &&
         at.getTime() - lastFullAt >= BUSY_REFRESH);
     if ((placementChanged || renderChanged) && copies && lastReadAt) await publish(copies, timeline, at, lastReadAt);

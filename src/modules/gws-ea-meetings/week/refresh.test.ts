@@ -201,6 +201,79 @@ describe('the independent week refresher', () => {
     expect(readView().days[0].date).toBe('2026-10-06');
     expect(details.mock.calls.length).toBe(original + 2);
   });
+  it('runs a full refresh every forty-five minutes on quiet readable calendars, even after a partial read', async () => {
+    vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValue('written');
+    let at = Date.parse(stamp);
+    refresher = createWeekRefresher({ calendar: () => calendar, now: () => new Date(at) });
+    const listCalendars = vi.spyOn(calendar, 'listCalendars');
+    const details = vi.spyOn(calendar, 'listEventDetails');
+    await refresher.refresh();
+    expect(listCalendars).toHaveBeenCalledTimes(1);
+    expect(readView().asOf).toBe(new Date(at).toISOString());
+
+    // Partial single-day read at 20m updates asOf, but must not reset the 45m full-refresh clock.
+    at += 20 * 60_000;
+    calendar.put({
+      calendarId: principal,
+      id: 'partial-event',
+      summary: 'Partial event',
+      start: { dateTime: '2026-10-07T16:00Z' },
+      end: { dateTime: '2026-10-07T17:00Z' },
+    });
+    await recordPendingCalendarChange(
+      'partial-notice',
+      { calendarId: principal, eventId: 'partial-event', change: 'created' },
+      new Date(at - 120_000),
+    );
+    await refresher.refresh();
+    expect(listCalendars).toHaveBeenCalledTimes(1);
+    expect(readView().asOf).toBe(new Date(at).toISOString());
+
+    // Quiet at 44m since last full read: skips full refresh.
+    at = Date.parse(stamp) + 44 * 60_000;
+    const readsBefore44 = details.mock.calls.length;
+    await refresher.refresh();
+    expect(listCalendars).toHaveBeenCalledTimes(1);
+    expect(details.mock.calls.length).toBe(readsBefore44);
+
+    // At 45m since last full read: runs a full refresh and updates asOf.
+    at = Date.parse(stamp) + 45 * 60_000;
+    calendar.put({
+      calendarId: principal,
+      id: 'silent-change',
+      summary: 'Silently added event',
+      start: { dateTime: '2026-10-08T16:00Z' },
+      end: { dateTime: '2026-10-08T17:00Z' },
+    });
+    await refresher.refresh();
+    expect(listCalendars).toHaveBeenCalledTimes(2);
+    expect(readView().asOf).toBe(new Date(at).toISOString());
+    expect(readView().text).toContain('Silently added event');
+  });
+  it('marks freeBusyReader blocks so readable events take display priority over them', async () => {
+    calendar.calendars.set('busy@ellery.example', {
+      id: 'busy@ellery.example',
+      dataOwner: principal,
+      accessRole: 'freeBusyReader',
+    });
+    vi.spyOn(calendar, 'freeBusy').mockResolvedValue({
+      'busy@ellery.example': Array.from({ length: 40 }, (_, index) => ({
+        start: new Date(Date.parse('2026-10-05T15:00:00Z') + index * 10 * 60_000).toISOString(),
+        end: new Date(Date.parse('2026-10-05T15:05:00Z') + index * 10 * 60_000).toISOString(),
+      })),
+    });
+    calendar.put({
+      calendarId: principal,
+      id: 'evening-readable',
+      summary: 'Evening readable dinner',
+      start: { dateTime: '2026-10-06T03:00:00Z' },
+      end: { dateTime: '2026-10-06T04:00:00Z' },
+    });
+    await refresher.refresh();
+    const view = readView();
+    expect(view.text.length).toBeLessThanOrEqual(8_000);
+    expect(view.text).toContain('Evening readable dinner');
+  });
   it('lets the matters clock advance while its independent Google request is pending', async () => {
     vi.useFakeTimers();
     const nativeRead = calendar.listEventDetails.bind(calendar);
