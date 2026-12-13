@@ -238,9 +238,9 @@ describe("GWS-EA's guidance for main", () => {
       'Act autonomously on routine work within your standing authority, working agreement or active goals',
     );
     expect(GUIDANCE).toContain('never add check-ins that create cognitive load');
-    expect(GUIDANCE).toContain('silence on a pending question is never consent');
-    expect(GUIDANCE).toContain('Attach live external links (event, thread, file, chat or job) whenever one exists');
-    expect(GUIDANCE).toContain('never write conditional auto-outreach or auto-booking fallbacks');
+    expect(GUIDANCE).toContain('silence is never consent for a self-authored fallback');
+    expect(GUIDANCE).toContain('attach live links (event, thread, file, chat or job) whenever one exists');
+    expect(GUIDANCE).toContain('never auto-outreach or auto-booking fallbacks');
   });
 
   it('shapes each meeting for the principal and moves meetings by judgment of whose time they hold', () => {
