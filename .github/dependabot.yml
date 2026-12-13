@@ -42,6 +42,13 @@ updates:
       - dependency-name: "undici"
       - dependency-name: "@types/mdast"
       - dependency-name: "ajv"
+    ignore:
+      # Baileys hands our undici Agent to Node's built-in fetch, which drives it
+      # with the undici bundled in Node (7.x on Node 24). undici 8 removed the
+      # handler callbacks that fetch uses, so WhatsApp media downloads hang.
+      # Take undici 8 once the host's Node bundles it.
+      - dependency-name: "undici"
+        update-types: ["version-update:semver-major"]
     groups:
       dev-minor-patch:
         dependency-type: development
