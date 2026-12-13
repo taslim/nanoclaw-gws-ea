@@ -1665,14 +1665,14 @@ describe('gws-ea release sources', () => {
     ]);
   });
 
-  it("installs prod from the public repository's main branch without asking for a remote", async () => {
+  it("installs prod from the public repository's main branch when no --track is given", async () => {
     const paths = await testPaths();
     const resolved: CreateTargetRequest[] = [];
     const contexts: unknown[] = [];
     const io = lines();
 
     expect(
-      await runCli(['create', '--track', 'prod'], {
+      await runCli(['create'], {
         paths,
         ...io.runtime,
         ...createRuntime(),

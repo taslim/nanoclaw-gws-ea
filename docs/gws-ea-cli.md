@@ -332,13 +332,14 @@ or `--clear-last-name`. Omitted components stay unchanged. A change sends the
 principal a receipt, including a boundary change whose display text is the same.
 
 ```sh
-gws-ea create --track prod
+gws-ea create
 # After a reserved creation pauses:
 gws-ea resume --id 01234567-89ab-4def-8123-456789abcdef --chat-configured
 ```
 
-`create` deploys this tool's clean committed release. `prod` (`main`) and
-`dogfood` (`dogfood`) are known tracks; another track requires `--source-remote`. The identities have
+`create` deploys this tool's clean committed release on `prod` (`main`) unless
+`--track` names another: `--track dogfood` (`dogfood`) for the integration line,
+or any other track with `--source-remote`. The identities have
 different purposes:
 
 - `--google-account`: the operator managing Google Cloud resources.

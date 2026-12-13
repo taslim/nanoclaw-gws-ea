@@ -22,7 +22,7 @@ import path from 'node:path';
 
 import { formatLocalTime } from '../timezone.js';
 import { errorCode } from '../community-portal/errors.js';
-import { READ_ONLY_COMMANDS, requireOption, targetInstance, type CommandEnd } from './cli-read-only.js';
+import { READ_ONLY_COMMANDS, targetInstance, type CommandEnd } from './cli-read-only.js';
 import type { AttemptCommand as Command } from './command-definitions.js';
 import { completionScript, helpLines, schemaDocument, toolVersion } from './command-discovery.js';
 import {
@@ -96,7 +96,7 @@ import {
   type ReleaseTarget,
   type ToolProviderSetup,
 } from './release-target.js';
-import { resolveReleaseSource, type ReleaseSource } from './release-tracks.js';
+import { DEFAULT_CREATE_TRACK, resolveReleaseSource, type ReleaseSource } from './release-tracks.js';
 import {
   ABANDONABLE_RESOURCES,
   describeRemoval,
@@ -508,7 +508,7 @@ class Cli {
     const { options, repeated, commandArgs: args } = invocation;
     switch (command) {
       case 'create': {
-        const track = requireOption(options, 'track');
+        const track = options.track ?? DEFAULT_CREATE_TRACK;
         const source = resolveReleaseSource(track, options['source-remote']);
         const principalEmails = parsePrincipalEmailFlags(repeated[PRINCIPAL_EMAIL_FLAG] ?? []);
         return () =>
@@ -669,7 +669,7 @@ class Cli {
       case 'create':
       case 'resume': {
         if (state.reserved && state.instanceId) return join(`gws-ea resume --id ${state.instanceId}`, extra, common);
-        const track = plan.options.track ?? '';
+        const track = plan.meta?.track ?? '';
         return `gws-ea create --track ${/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(track) ? track : '<track>'} (with the same options)`;
       }
     }

@@ -212,7 +212,7 @@ describe('local CLI discovery and grammar', () => {
           path: ['create'],
           scope: 'new-assistant',
           options: expect.arrayContaining([
-            expect.objectContaining({ name: 'track', type: 'string', required: true, repeatable: false }),
+            expect.objectContaining({ name: 'track', type: 'string', required: false, repeatable: false }),
             expect.objectContaining({ name: 'principal-email', type: 'string', repeatable: true }),
           ]),
           output_modes: ['human', 'json'],

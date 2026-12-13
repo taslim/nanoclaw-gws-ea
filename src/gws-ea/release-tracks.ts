@@ -9,6 +9,9 @@ export const RELEASE_TRACK_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 const PRODUCT_TRACKS: Readonly<Record<string, string | null>> = productTracks;
 
+/** The track `create` installs when `--track` is omitted; any other track is chosen explicitly. */
+export const DEFAULT_CREATE_TRACK = 'prod';
+
 export interface ReleaseSource {
   readonly remote: string;
   readonly ref: string;
