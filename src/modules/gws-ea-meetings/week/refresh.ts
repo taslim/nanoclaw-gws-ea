@@ -18,9 +18,9 @@ import { syncDerivedStays, type DerivationWindow } from '../../gws-ea-whereabout
 import { deriveLegs } from '../../gws-ea-whereabouts/derive.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../../gws-ea-whereabouts/timeline.js';
 import type { CalendarEntry, MeetingsCalendarApi } from '../calendar-api.js';
-import { boundedCalendarMessage, loadCalendarWeek, renderDays } from '../days.js';
+import { boundedCalendarMessage, loadCalendarWeek, readCalendarCopies, renderDays } from '../days.js';
 import { checkWeek, presentFinding } from './checker.js';
-import { digest, inWindow, spanOf, type EventCopy, type Week } from './model.js';
+import { inWindow, spanOf, type EventCopy, type Week } from './model.js';
 import { settleCalendarChanges, settledCalendarChanges, type PendingCalendarChange } from './pending-changes.js';
 import { appliedCalendarWrites, calendarWriteVersion } from './write-log.js';
 import { renderWeekView, writeWeekView } from './view.js';
@@ -30,6 +30,7 @@ const INTERVAL = 5_000;
 /** After a failed cycle, as long as the booking sweep waits between its runs. */
 const RETRY_INTERVAL = 60_000;
 const BUSY_REFRESH = 15 * 60_000;
+const QUIET_REFRESH = 45 * 60_000;
 function dayAfter(day: string, count: number): string {
   let date = parseDate(day);
   for (let i = 0; i < count; i++) date = nextDate(date);
@@ -217,32 +218,11 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
 
   async function readWindow(window: DerivationWindow): Promise<EventCopy[]> {
     const values: EventCopy[] = [];
+    const start = new Date(window.start).toISOString();
+    const end = new Date(window.end).toISOString();
     for (const calendar of calendars) {
-      const start = new Date(window.start).toISOString();
-      const end = new Date(window.end).toISOString();
-      if (isReadable(calendar)) {
-        values.push(
-          ...(await deps.calendar().listEventDetails(calendar.id, start, end)).map((event): EventCopy => ({
-            calendarId: calendar.id,
-            owner: 'principal',
-            event,
-          })),
-        );
-      } else if (calendar.accessRole === 'freeBusyReader') {
-        const busy = await deps.calendar().freeBusy([calendar.id], start, end);
-        values.push(
-          ...(busy[calendar.id] ?? []).map((block): EventCopy => ({
-            calendarId: calendar.id,
-            owner: 'principal',
-            event: {
-              id: `busy-${digest(block)}`,
-              summary: 'Busy (details unavailable)',
-              start: { dateTime: block.start },
-              end: { dateTime: block.end },
-            },
-          })),
-        );
-      }
+      const entries = await readCalendarCopies(deps.calendar(), calendar, 'principal', start, end);
+      if (entries !== undefined) values.push(...entries);
     }
     return values;
   }
@@ -270,6 +250,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       forceFull ||
       copies === undefined ||
       fullDay !== today ||
+      at.getTime() - lastFullAt >= QUIET_REFRESH ||
       (calendars.some((calendar) => calendar.accessRole === 'freeBusyReader') &&
         at.getTime() - lastFullAt >= BUSY_REFRESH);
     if ((placementChanged || renderChanged) && copies && lastReadAt) await publish(copies, timeline, at, lastReadAt);
@@ -362,7 +343,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       timeline = await loadTimeline();
     }
     const currentDay = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
-    const asOf = reads.length ? at.toISOString() : (lastReadAt ?? at.toISOString());
+    const asOf = full ? at.toISOString() : (lastReadAt ?? at.toISOString());
     const week = await publish(updated, timeline, at, asOf);
     copies = updated;
     lastReadAt = asOf;

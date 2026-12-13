@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { answerResult, requestTool } from './action-request.js';
+import { getUndeliveredMessages } from './db/messages-out.js';
+import { closeSessionDb, getInboundDb, initTestSessionDb } from './mailbox/sqlite/connection.js';
 
 const IMAGE = { mime_type: 'image/png', data: 'c2NyZWVuc2hvdA==' };
 
@@ -51,11 +53,12 @@ describe('a request tool schema', () => {
     timeoutMs: 1_000,
   } as const;
 
-  it('is open, with no alternatives, unless the spec says otherwise', () => {
+  it('closes its fields by default, with no alternatives unless declared', () => {
     expect(requestTool(base).tool.inputSchema).toEqual({
       type: 'object',
       properties: { kind: { type: 'string' } },
       required: ['kind'],
+      additionalProperties: false,
     });
   });
 
@@ -71,5 +74,97 @@ describe('a request tool schema', () => {
       additionalProperties: false,
       oneOf,
     });
+  });
+});
+
+describe('a request tool argument guard', () => {
+  beforeEach(() => initTestSessionDb());
+  afterEach(() => closeSessionDb());
+
+  function text(result: { readonly content: readonly unknown[] }): string {
+    return (result.content[0] as { readonly text: string }).text;
+  }
+
+  async function answerNext(): Promise<Record<string, unknown>> {
+    while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
+    const [row] = getUndeliveredMessages();
+    const request = JSON.parse(row.content) as Record<string, unknown>;
+    const requestId = String(request.requestId);
+    getInboundDb()
+      .prepare('INSERT INTO messages_in (id, kind, timestamp, content, trigger) VALUES (?, ?, ?, ?, 0)')
+      .run(
+        `action-resp-${requestId}`,
+        'system',
+        new Date().toISOString(),
+        JSON.stringify({
+          type: 'action_response',
+          requestId,
+          frame: { id: requestId, ok: true, data: { message: 'ok' } },
+        }),
+      );
+    return request;
+  }
+
+  it('rejects unknown argument keys before prepare or sending anything', async () => {
+    let prepareCalled = false;
+    const tool = requestTool({
+      name: 'fixture',
+      description: 'A fixture request.',
+      properties: { start: { type: 'string' }, end: { type: 'string' } },
+      required: [],
+      repeatable: true,
+      timeoutMs: 1_000,
+      prepare(fields) {
+        prepareCalled = true;
+        return fields;
+      },
+    });
+
+    const result = await tool.handler(
+      { from: '2026-12-14', to: null, toString: 'bad', ignored: undefined },
+      { signal: AbortSignal.timeout(100) },
+    );
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('from');
+    expect(text(result)).toContain('to');
+    expect(text(result)).toContain('toString');
+    expect(text(result)).not.toContain('ignored');
+    expect(text(result)).toContain('start, end');
+    expect(prepareCalled).toBe(false);
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+
+  it('explains when a no-argument tool receives unexpected keys', async () => {
+    const tool = requestTool({
+      name: 'list_fixture',
+      description: 'Takes no arguments.',
+      properties: {},
+      required: [],
+      repeatable: true,
+      timeoutMs: 1_000,
+    });
+
+    const result = await tool.handler({ filter: 'all' }, { signal: AbortSignal.timeout(100) });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('filter');
+    expect(text(result)).toContain('no parameters');
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+
+  it('accepts declared fields including optional fields set to undefined', async () => {
+    const tool = requestTool({
+      name: 'fixture',
+      description: 'A fixture request.',
+      properties: { start: { type: 'string' }, end: { type: 'string' } },
+      required: ['start'],
+      repeatable: true,
+      timeoutMs: 1_000,
+    });
+
+    const [result, request] = await Promise.all([tool.handler({ start: '2026-12-14', end: undefined }), answerNext()]);
+    expect(result.isError).toBeUndefined();
+    expect(text(result)).toBe('ok');
+    expect(request).toMatchObject({ action: 'fixture', start: '2026-12-14' });
+    expect(Object.prototype.hasOwnProperty.call(request, 'end')).toBe(false);
   });
 });

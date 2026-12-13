@@ -14,6 +14,7 @@
  * (`forget.ts`).
  */
 import { registerResource, type ColumnDef } from '../../cli/crud.js';
+import { localizeIsoTimestamps } from '../../cli/format.js';
 import type { CallerContext } from '../../cli/frame.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { optionalString } from '../../gws-ea/validation.js';
@@ -29,6 +30,7 @@ import {
   placeInMatter,
   placeNowhere,
   type LinkRef,
+  type Matter,
 } from './db.js';
 import { forgetFromMatters, mattersToRewrite } from './forget.js';
 import { closeMatterAndLook, lookVerdict, openMatterWithLook, updateMatterAndLook } from './looks.js';
@@ -43,7 +45,7 @@ import {
   gwsEaMatterOpenLoopChangedMigration,
 } from './migration.js';
 import { parseNextLook, type NextLook } from './next-look.js';
-import { renderMatter } from './render.js';
+import { hasLiveLinks, renderMatter } from './render.js';
 import { TIMEZONE } from '../../config.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import { onWhereaboutsChange, registerPendingClockReader } from '../gws-ea-whereabouts/changes.js';
@@ -85,6 +87,25 @@ registerPersonForgetHook('gws-ea-matters:sunday-snapshot', forgetSundaySnapshot)
 // ---------------------------------------------------------------------------
 // `ncl matters …` — main's read and write path.
 // ---------------------------------------------------------------------------
+
+const NO_LIVE_LINKS_NUDGE =
+  'Note: this matter has no live links (event, thread, file, chat, or job) — link one with `ncl matters place` when one exists so looks read live state.';
+
+function matterOf(value: unknown): Matter | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  if ('matter' in value) return matterOf(value.matter);
+  if ('open' in value && typeof value.open === 'boolean' && 'links' in value && Array.isArray(value.links)) {
+    return value as Matter;
+  }
+  return undefined;
+}
+
+function formatMatterWrite(result: unknown): string {
+  const json = JSON.stringify(localizeIsoTimestamps(result), null, 2);
+  const matter = matterOf(result);
+  if (matter === undefined || !matter.open || hasLiveLinks(matter.links)) return json;
+  return `${json}\n${NO_LIVE_LINKS_NUDGE}`;
+}
 
 /** The guard admits any agent whose CLI scope reaches this resource; matters are the canonical main's alone. */
 async function asMain<T>(ctx: CallerContext, work: () => Promise<T>): Promise<T> {
@@ -299,6 +320,7 @@ registerResource({
         'ncl matters open --title "Acme renewal" --open-loop "Wants it signed by Friday. Waiting on their redlines." --look 2026-10-14T09:00 --thread mail-0a1b2c3d --person p-1a2b3c4d5e6f',
         'ncl matters open --title "Juno\'s birthday" --open-loop "Gift and a card every year." --look-cron "0 9 7 3 *" --person p-1a2b3c4d5e6f',
       ],
+      formatHuman: formatMatterWrite,
       handler: async (args, ctx) =>
         asMain(ctx, async () => {
           const timeline = await loadTimeline();
@@ -375,6 +397,7 @@ registerResource({
         'ncl matters update m-1a2b3c4d5e6f --open-loop "Redlines are back. They sign Thursday." --look 2026-10-16T10:00',
         'ncl matters update m-1a2b3c4d5e6f --unlink person:p-1a2b3c4d5e6f',
       ],
+      formatHuman: formatMatterWrite,
       handler: async (args, ctx) =>
         asMain(ctx, async () => {
           const timeline = await loadTimeline();

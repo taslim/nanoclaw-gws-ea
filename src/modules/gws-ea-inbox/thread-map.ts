@@ -135,6 +135,100 @@ export async function findThreadFor(message: MessageThreading): Promise<Thread |
   return threadKey === undefined ? undefined : getThread(threadKey);
 }
 
+export interface BounceThreading {
+  readonly originalMessageIds: readonly string[];
+  readonly inReplyTo: readonly string[];
+  readonly references: readonly string[];
+  readonly gmailThreadId: string;
+}
+
+export interface OutboundBounceMatch {
+  readonly threadKey: string;
+  readonly side: ThreadSide;
+}
+
+function normalizeMessageId(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (trimmed === '') return undefined;
+  if (/^<[^<>\s]+>$/u.test(trimmed)) return trimmed;
+  if (/^[^<>\s]+$/u.test(trimmed)) return `<${trimmed}>`;
+  return undefined;
+}
+
+async function findOutboundByMessageIds(ids: readonly string[]): Promise<OutboundBounceMatch | undefined> {
+  const normalized = [
+    ...new Set(ids.map((id) => normalizeMessageId(id)).filter((id): id is string => id !== undefined)),
+  ].slice(0, MAX_ANSWERED_IDS);
+  if (normalized.length === 0) return undefined;
+  const db = getDb();
+  const list = normalized.map(() => '?').join(', ');
+
+  const sentRows = await db.all<{ rfc_message_id: string; thread_key: string; side: ThreadSide }>(
+    `SELECT rfc_message_id, thread_key, side FROM gws_ea_thread_messages
+      WHERE origin = 'sent' AND rfc_message_id IN (${list})
+      ORDER BY recorded_at DESC, position DESC`,
+    ...normalized,
+  );
+  const owners = new Map<string, OutboundBounceMatch>();
+  for (const row of sentRows) {
+    if (!owners.has(row.rfc_message_id)) {
+      owners.set(row.rfc_message_id, { threadKey: row.thread_key, side: row.side });
+    }
+  }
+  const firstId = normalized[0];
+  if (firstId !== undefined && owners.has(firstId)) return owners.get(firstId);
+
+  const sendRows = await db.all<{ rfc_message_id: string; thread_key: string; side: ThreadSide }>(
+    `SELECT rfc_message_id, thread_key, side FROM gws_ea_thread_sends
+      WHERE rfc_message_id IN (${list})
+      ORDER BY created_at DESC, id DESC`,
+    ...normalized,
+  );
+  for (const row of sendRows) {
+    if (!owners.has(row.rfc_message_id)) {
+      owners.set(row.rfc_message_id, { threadKey: row.thread_key, side: row.side });
+    }
+  }
+  return normalized.map((id) => owners.get(id)).find((match) => match !== undefined);
+}
+
+/**
+ * Matches a delivery-status bounce to a tracked outbound thread in strict anchor
+ * order: (1) DSN original Message-IDs, (2) outer In-Reply-To / References,
+ * (3) same Gmail thread only when that thread has a recorded outbound send.
+ */
+export async function findOutboundThreadForBounce(message: BounceThreading): Promise<OutboundBounceMatch | undefined> {
+  const byOriginal = await findOutboundByMessageIds(message.originalMessageIds);
+  if (byOriginal !== undefined) return byOriginal;
+
+  const byReplyHeaders = await findOutboundByMessageIds([...message.inReplyTo, ...[...message.references].reverse()]);
+  if (byReplyHeaders !== undefined) return byReplyHeaders;
+
+  if (message.gmailThreadId === '') return undefined;
+  const db = getDb();
+  const thread = await db.get<{ thread_key: string }>(
+    'SELECT thread_key FROM gws_ea_threads WHERE gmail_thread_id = ?',
+    message.gmailThreadId,
+  );
+  if (!thread) return undefined;
+
+  const sentMessage = await db.get<{ side: ThreadSide }>(
+    `SELECT side FROM gws_ea_thread_messages
+      WHERE thread_key = ? AND origin = 'sent'
+      ORDER BY recorded_at DESC, position DESC LIMIT 1`,
+    thread.thread_key,
+  );
+  if (sentMessage) return { threadKey: thread.thread_key, side: sentMessage.side };
+
+  const sentRecord = await db.get<{ side: ThreadSide }>(
+    `SELECT side FROM gws_ea_thread_sends
+      WHERE thread_key = ?
+      ORDER BY created_at DESC, id DESC LIMIT 1`,
+    thread.thread_key,
+  );
+  return sentRecord ? { threadKey: thread.thread_key, side: sentRecord.side } : undefined;
+}
+
 export interface ThreadMessage {
   readonly threadKey: string;
   readonly side: ThreadSide;

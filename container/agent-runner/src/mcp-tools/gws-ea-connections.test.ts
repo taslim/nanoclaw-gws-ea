@@ -38,9 +38,16 @@ it('asks the host to add one app by address and name, and sends no other field',
     { url: 'https://app.ledgerly.example.test/mcp', name: 'Ledgerly', client_secret: 'secret' },
   ])
     expect(validate(fields)).toBe(false);
+  const rejected = await addApp.handler({
+    url: 'https://app.ledgerly.example.test/mcp',
+    name: 'Ledgerly',
+    token: 'secret',
+  });
+  expect(rejected.isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
   const { request, id } = await call(
     addApp,
-    { url: 'https://app.ledgerly.example.test/mcp', name: 'Ledgerly', token: 'secret' },
+    { url: 'https://app.ledgerly.example.test/mcp', name: 'Ledgerly' },
     { status: 'awaiting_principal' },
   );
   expect(request).toEqual({
@@ -73,9 +80,9 @@ it('keeps credentials out of chat and sends the Connections link only when a sig
 it('asks the host to change a tool approval label by app key, tool name, and ask_first flag', async () => {
   const validate = new Ajv().compile(appToolAsk.tool.inputSchema);
   expect(validate({ app: 'app_0a1b2c3d4e5f', tool: 'confirm_checkout', ask_first: false })).toBe(true);
-  expect(validate({ app: 'app_0a1b2c3d4e5f', tool: 'search_menu', ask_first: true, reason: 'User prefers review' })).toBe(
-    true,
-  );
+  expect(
+    validate({ app: 'app_0a1b2c3d4e5f', tool: 'search_menu', ask_first: true, reason: 'User prefers review' }),
+  ).toBe(true);
   for (const fields of [
     {},
     { app: 'app_0a1b2c3d4e5f', tool: 'confirm_checkout' },

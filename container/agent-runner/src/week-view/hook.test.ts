@@ -172,11 +172,82 @@ describe('the native week hooks', () => {
     expect(run('UserPromptSubmit').stdout).not.toContain('New priorities:');
     expect(run('SessionStart', 'resume').stdout).toBe('');
   });
-  it.each(['missing', 'corrupt', 'stale'])('fails open in one line for a %s view', (kind) => {
+  it.each(['missing', 'corrupt'])('fails open in one line for a %s view', (kind) => {
     if (kind === 'corrupt') fs.writeFileSync(file, '{');
-    if (kind === 'stale') fs.writeFileSync(file, JSON.stringify({ ...view(), asOf: '2026-10-01T00:00:00Z' }));
     const answer = run('UserPromptSubmit');
     expect(answer.status).toBe(0);
     expect(answer.stdout).toMatch(/^view as of .+ unavailable; use days\n$/u);
+  });
+  it('treats a view older than 2 hours as unavailable while preserving Now and one-shot Manual updates', () => {
+    const edited = 'Priorities (Oct 5)\nUpdated while calendar refresh stalled';
+    const staleAt = new Date(now - (2 * 60 + 1) * 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ ...view('stale', undefined, [PROFILE, edited]), asOf: staleAt }));
+
+    const startup = run('SessionStart', 'startup');
+    expect(startup.status).toBe(0);
+    expect(startup.stdout).toContain('Now: 2026-10-05 23:30 (Europe/Brussels; night; default night 22:00–07:00)');
+    expect(startup.stdout).toMatch(/view as of .+ unavailable; use days/u);
+    expect(startup.stdout).toContain(`Principal Manual sections changed (current text)\n${edited}`);
+    expect(startup.stdout).not.toContain('Eight coming days');
+
+    // Next stale UserPromptSubmit repeats Now + stale warning, but does not repeat the already-delivered Manual edit.
+    const nextPrompt = run('UserPromptSubmit');
+    expect(nextPrompt.status).toBe(0);
+    expect(nextPrompt.stdout).toContain('Now: 2026-10-05 23:30 (Europe/Brussels; night; default night 22:00–07:00)');
+    expect(nextPrompt.stdout).toMatch(/view as of .+ unavailable; use days/u);
+    expect(nextPrompt.stdout).not.toContain('Principal Manual');
+
+    // SessionStart(resume) must not suppress the stale warning.
+    const resume = run('SessionStart', 'resume');
+    expect(resume.status).toBe(0);
+    expect(resume.stdout).toContain('Now: 2026-10-05 23:30 (Europe/Brussels; night; default night 22:00–07:00)');
+    expect(resume.stdout).toMatch(/view as of .+ unavailable; use days/u);
+
+    // When a fresh view later arrives after a stale startup (previous.days empty), UserPromptSubmit emits the full view.
+    const freshAt = new Date(now - 60_000).toISOString();
+    const freshView = {
+      ...view('fresh', [entry('e', 'Remy Vance at 09:00')], [PROFILE, edited]),
+      asOf: freshAt,
+      text: 'Full eight-day recovery view',
+    };
+    fs.writeFileSync(file, JSON.stringify(freshView));
+    const recovered = run('UserPromptSubmit');
+    expect(recovered.status).toBe(0);
+    expect(recovered.stdout).toContain('Coming days (as of ');
+    expect(recovered.stdout).toContain('Full eight-day recovery view');
+    expect(recovered.stdout).not.toContain('unavailable; use days');
+  });
+  it('warns on SessionStart(resume) when a previously fresh delivered view becomes stale', () => {
+    const freshAt = new Date(now - 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ ...view('first'), asOf: freshAt }));
+    expect(run('SessionStart', 'startup').stdout).toContain('Eight coming days');
+    expect(run('SessionStart', 'resume').stdout).toBe('');
+
+    // Advance the view's asOf past 2 hours (simulating 2h+1m elapsed with the same snapshot content).
+    const staleAt = new Date(now - (2 * 60 + 1) * 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ ...view('first'), asOf: staleAt }));
+    const resumeStale = run('SessionStart', 'resume');
+    expect(resumeStale.status).toBe(0);
+    expect(resumeStale.stdout).toContain('Now: 2026-10-05 23:30 (Europe/Brussels; night; default night 22:00–07:00)');
+    expect(resumeStale.stdout).toMatch(/view as of .+ unavailable; use days/u);
+
+    const recoveredAt = new Date(now - 30_000).toISOString();
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...view('second', [entry('e', '10:00 Changed call')]), asOf: recoveredAt }),
+    );
+    const promptAfterRecovery = run('UserPromptSubmit');
+    expect(promptAfterRecovery.status).toBe(0);
+    expect(promptAfterRecovery.stdout).toContain('10:00 Changed call');
+    expect(promptAfterRecovery.stdout).not.toContain('Coming days (as of ');
+  });
+  it('renders normally when asOf is 1 hour 59 minutes old', () => {
+    const almostStale = new Date(now - (2 * 60 - 1) * 60_000).toISOString();
+    fs.writeFileSync(file, JSON.stringify({ ...view('ok'), asOf: almostStale }));
+    const startup = run('SessionStart', 'startup');
+    expect(startup.status).toBe(0);
+    expect(startup.stdout).toContain('Coming days (as of ');
+    expect(startup.stdout).toContain('Eight coming days');
+    expect(startup.stdout).not.toContain('unavailable; use days');
   });
 });

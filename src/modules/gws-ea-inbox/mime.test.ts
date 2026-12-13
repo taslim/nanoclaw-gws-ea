@@ -8,6 +8,7 @@ import {
   decodeEncodedWords,
   htmlLinks,
   htmlToText,
+  hydrateDeliveryReportParts,
   parseAddressList,
   parseGmailMessage,
   splitQuoted,
@@ -258,6 +259,415 @@ describe('a Gmail message', () => {
       },
     });
     expect(mail.text).toBe('Hi\nthere & you');
+  });
+
+  it('extracts RFC 3464/6533 delivery-status metadata from named and unnamed direct children of multipart/report', () => {
+    const dsnReport = [
+      'Reporting-MTA: dns; googlemail.com',
+      'Original-Message-ID: <orig-from-dsn@assistant.example>',
+      '',
+      'Final-Recipient: rfc822; bob@bad.example',
+      'Action: failed',
+      'Status: 5.1.1',
+      'Diagnostic-Code: smtp; 550-5.1.1 The email account that you tried to reach',
+      ' 550-5.1.1 does not exist.',
+    ].join('\r\n');
+    const rfcHeaders = [
+      'From: juno@assistant.example',
+      'To: bob@bad.example',
+      'Message-ID: <s1@mail.gmail.com>',
+      'X-Google-Original-Message-ID: <gws-ea.abc@assistant.example>',
+    ].join('\r\n');
+
+    const mail = parseGmailMessage({
+      id: 'm-dsn-1',
+      threadId: 't-dsn-1',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>' },
+          { name: 'Subject', value: 'Delivery Status Notification (Failure)' },
+          {
+            name: 'Content-Type',
+            value: 'multipart/report; report-type=delivery-status; boundary="b1"',
+          },
+          { name: 'X-Failed-Recipients', value: 'bob@bad.example, carol@bad.example' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Address not found for bob@bad.example.') } },
+          {
+            mimeType: 'message/delivery-status',
+            filename: 'delivery-status.txt',
+            body: { data: data(dsnReport), size: dsnReport.length },
+          },
+          {
+            mimeType: 'text/rfc822-headers',
+            filename: 'original-headers.txt',
+            body: { data: data(rfcHeaders), size: rfcHeaders.length },
+          },
+        ],
+      },
+    });
+
+    expect(mail.text).toBe('Address not found for bob@bad.example.');
+    expect(mail.dsn).toEqual({
+      action: 'failed',
+      status: '5.1.1',
+      diagnostic: 'smtp; 550-5.1.1 The email account that you tried to reach 550-5.1.1 does not exist.',
+      finalRecipients: ['bob@bad.example', 'carol@bad.example'],
+      recipients: [
+        { address: 'bob@bad.example', action: 'failed' },
+        { address: 'carol@bad.example', action: 'failed' },
+      ],
+      originalMessageIds: [
+        '<orig-from-dsn@assistant.example>',
+        '<s1@mail.gmail.com>',
+        '<gws-ea.abc@assistant.example>',
+      ],
+      structured: true,
+    });
+  });
+
+  it('extracts message/global-delivery-status and nested message/rfc822 headers without bleeding inner body into outer text', () => {
+    const globalDsn = [
+      'Reporting-MTA: dns; mx.remote.example',
+      '',
+      'Final-Recipient: utf-8; alice@remote.example',
+      'Action: delivered',
+      'Status: 2.0.0',
+      '',
+      'Final-Recipient: utf-8; bob@remote.example',
+      'Action: delayed',
+      'Status: 4.4.1',
+      'Diagnostic-Code: smtp; 451 Temporary local problem',
+    ].join('\r\n');
+
+    const mail = parseGmailMessage({
+      id: 'm-dsn-2',
+      threadId: 't-dsn-2',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'postmaster@remote.example' },
+          { name: 'Content-Type', value: 'multipart/report; boundary="b2"; report-type="delivery-status"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Delivery temporarily delayed.') } },
+          {
+            mimeType: 'message/global-delivery-status',
+            body: { data: data(globalDsn) },
+          },
+          {
+            mimeType: 'message/rfc822',
+            filename: 'original.eml',
+            parts: [
+              {
+                mimeType: 'text/plain',
+                headers: [
+                  { name: 'Message-ID', value: '<sent-nested@mail.gmail.com>' },
+                  { name: 'X-Google-Original-Message-ID', value: '<gws-ea.orig@assistant.example>' },
+                ],
+                body: { data: data('Original secret body should never leak into outer text.') },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(mail.text).toBe('Delivery temporarily delayed.');
+    expect(mail.dsn).toEqual({
+      action: 'delayed',
+      status: '4.4.1',
+      diagnostic: 'smtp; 451 Temporary local problem',
+      finalRecipients: ['bob@remote.example'],
+      recipients: [{ address: 'bob@remote.example', action: 'delayed' }],
+      originalMessageIds: ['<sent-nested@mail.gmail.com>', '<gws-ea.orig@assistant.example>'],
+      structured: true,
+    });
+  });
+
+  it('extracts headers from inline raw message/rfc822 without reading body Message-ID lines or bleeding body text', () => {
+    const rawEmbedded = [
+      'From: juno@assistant.example',
+      'To: bob@remote.example',
+      'Message-ID: <real-header-id@assistant.example>',
+      '',
+      'Body text that must not bleed.',
+      'Message-ID: <spoofed-body-id@evil.example>',
+    ].join('\r\n');
+
+    const mail = parseGmailMessage({
+      id: 'm-dsn-raw',
+      threadId: 't-dsn-raw',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@remote.example' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="b3"' },
+        ],
+        parts: [{ mimeType: 'message/rfc822', body: { data: data(rawEmbedded) } }],
+      },
+    });
+
+    expect(mail.text).toBe('');
+    expect(mail.dsn?.originalMessageIds).toEqual(['<real-header-id@assistant.example>']);
+  });
+
+  it('ignores message/rfc822 and X-Failed-Recipients on ordinary non-bounce emails and excludes forwarded .eml subtrees from outer body', () => {
+    const ordinaryForward = parseGmailMessage({
+      id: 'm-fwd',
+      threadId: 't-fwd',
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: [
+          { name: 'From', value: 'Sam <sam@acme.example>' },
+          { name: 'Subject', value: 'Fwd: Invoice' },
+          { name: 'X-Failed-Recipients', value: 'spoofed@victim.example' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('See attached email.') } },
+          {
+            mimeType: 'message/rfc822',
+            filename: 'invoice.eml',
+            parts: [
+              {
+                mimeType: 'text/plain',
+                headers: [{ name: 'Message-ID', value: '<forwarded@acme.example>' }],
+                body: { data: data('Inner forwarded body.') },
+              },
+              {
+                mimeType: 'text/html',
+                body: { data: data('<p>Inner forwarded HTML.</p>') },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(ordinaryForward.dsn).toBeUndefined();
+    expect(ordinaryForward.text).toBe('See attached email.');
+    expect(ordinaryForward.html).toBeUndefined();
+
+    const returnPathBounce = parseGmailMessage({
+      id: 'm-rp-bounce',
+      threadId: 't-rp-bounce',
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'Return-Path', value: '<>' },
+          { name: 'From', value: 'notify@mta.example' },
+          { name: 'X-Failed-Recipients', value: 'Fail@Remote.Example' },
+        ],
+        body: { data: data('Could not deliver.') },
+      },
+    });
+
+    expect(returnPathBounce.dsn).toEqual({
+      finalRecipients: ['fail@remote.example'],
+      recipients: [{ address: 'fail@remote.example', action: 'failed' }],
+      originalMessageIds: [],
+    });
+  });
+
+  it('ignores nested multipart/report delivery-status parts inside multipart/mixed and supports RFC 6533 message/global without body bleed', () => {
+    const nestedBounceInHumanMail = parseGmailMessage({
+      id: 'm-nested-dsn',
+      threadId: 't-nested-dsn',
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: [
+          { name: 'From', value: 'Alice <alice@acme.example>' },
+          { name: 'Subject', value: 'FYI bounce I saw' },
+          { name: 'Content-Type', value: 'multipart/mixed; boundary="outer"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Forwarding this bounce to you.') } },
+          {
+            mimeType: 'multipart/report',
+            headers: [
+              { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="inner"' },
+            ],
+            parts: [
+              {
+                mimeType: 'message/delivery-status',
+                body: { data: data('Final-Recipient: rfc822; bob@bad.example\r\nAction: failed\r\nStatus: 5.1.1\r\n') },
+              },
+              {
+                mimeType: 'text/rfc822-headers',
+                body: { data: data('Message-ID: <gws-ea.tracked@assistant.example>\r\n') },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(nestedBounceInHumanMail.dsn).toBeUndefined();
+    expect(nestedBounceInHumanMail.text).toBe('Forwarding this bounce to you.');
+
+    const signedReport = parseGmailMessage({
+      id: 'm-signed-dsn',
+      threadId: 't-signed-dsn',
+      payload: {
+        mimeType: 'multipart/signed',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mta.example' },
+          { name: 'Content-Type', value: 'multipart/signed; protocol="application/pkcs7-signature"; boundary="s"' },
+        ],
+        parts: [
+          {
+            mimeType: 'multipart/report',
+            headers: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="r"' }],
+            parts: [
+              { mimeType: 'text/plain', body: { data: data('Signed delivery failure.') } },
+              {
+                mimeType: 'message/global-delivery-status',
+                body: {
+                  data: data('Final-Recipient: utf-8; user@utf8.example\r\nAction: failed\r\nStatus: 5.1.1\r\n'),
+                },
+              },
+              {
+                mimeType: 'message/global',
+                parts: [
+                  {
+                    mimeType: 'text/plain',
+                    headers: [{ name: 'Message-ID', value: '<gws-ea.utf8@assistant.example>' }],
+                    body: { data: data('Secret original body that must not bleed.') },
+                  },
+                ],
+              },
+            ],
+          },
+          { mimeType: 'application/pkcs7-signature', filename: 'smime.p7s', body: { size: 16, attachmentId: 'sig1' } },
+        ],
+      },
+    });
+    expect(signedReport.dsn).toEqual({
+      action: 'failed',
+      status: '5.1.1',
+      finalRecipients: ['user@utf8.example'],
+      recipients: [{ address: 'user@utf8.example', action: 'failed' }],
+      originalMessageIds: ['<gws-ea.utf8@assistant.example>'],
+      structured: true,
+    });
+    expect(signedReport.text).toBe('Signed delivery failure.');
+    expect(signedReport.text).not.toContain('Secret original body');
+  });
+
+  it('preserves per-recipient delivery actions on mixed failed/delayed reports and hydrates attachment-backed DSN header parts', async () => {
+    const mixedDsn = [
+      'Reporting-MTA: dns; mx.example',
+      '',
+      'Final-Recipient: rfc822; alice@remote.example',
+      'Action: failed',
+      'Status: 5.1.1',
+      '',
+      'Final-Recipient: rfc822; bob@remote.example',
+      'Action: delayed',
+      'Status: 4.4.1',
+      '',
+      'Final-Recipient: rfc822; carol@remote.example',
+      'Action: delivered',
+      'Status: 2.0.0',
+    ].join('\r\n');
+
+    const attachmentBackedMessage = {
+      id: 'm-att-dsn',
+      threadId: 't-att-dsn',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@googlemail.com' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="att"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Partial failure.') } },
+          { mimeType: 'message/delivery-status', body: { attachmentId: 'att-status', size: mixedDsn.length } },
+          {
+            mimeType: 'text/rfc822-headers',
+            filename: 'headers.txt',
+            body: { attachmentId: 'att-headers', size: 64 },
+          },
+          { mimeType: 'application/pdf', filename: 'ignore.pdf', body: { attachmentId: 'att-pdf', size: 100 } },
+        ],
+      },
+    };
+
+    const fetched: string[] = [];
+    const hydrated = await hydrateDeliveryReportParts(attachmentBackedMessage, async (_msgId, attId) => {
+      fetched.push(attId);
+      if (attId === 'att-status') return data(mixedDsn);
+      if (attId === 'att-headers') return data('Message-ID: <gws-ea.att-match@assistant.example>\r\n');
+      return undefined;
+    });
+    expect(fetched).toEqual(['att-status', 'att-headers']);
+
+    const parsed = parseGmailMessage(hydrated);
+    expect(parsed.dsn).toEqual({
+      action: 'failed',
+      status: '5.1.1',
+      finalRecipients: ['alice@remote.example', 'bob@remote.example'],
+      recipients: [
+        { address: 'alice@remote.example', action: 'failed' },
+        { address: 'bob@remote.example', action: 'delayed' },
+      ],
+      originalMessageIds: ['<gws-ea.att-match@assistant.example>'],
+      structured: true,
+    });
+  });
+
+  it('decodes RFC 6533 utf-8 escaped recipients and marks missing delivery-status parts as statusUnreadable', () => {
+    const escapedDsn = [
+      'Reporting-MTA: dns; mx.example',
+      '',
+      'Final-Recipient: utf-8; jos\\x{E9}@example.test',
+      'Action: failed',
+      'Status: 5.1.1',
+      '',
+      'Final-Recipient: utf-8; bad\\x{0A}@example.test',
+      'Action: failed',
+      'Status: 5.1.1',
+    ].join('\r\n');
+
+    const escaped = parseGmailMessage({
+      id: 'm-rfc6533',
+      threadId: 't-rfc6533',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mx.example' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="e"' },
+        ],
+        parts: [{ mimeType: 'message/delivery-status', body: { data: data(escapedDsn) } }],
+      },
+    });
+    expect(escaped.dsn?.finalRecipients).toEqual(['josé@example.test']);
+    expect(escaped.dsn?.recipients).toEqual([{ address: 'josé@example.test', action: 'failed' }]);
+
+    const unreadable = parseGmailMessage({
+      id: 'm-unreadable-status',
+      threadId: 't-unreadable-status',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mx.example' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="u"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Delivery status report.') } },
+          { mimeType: 'message/delivery-status', body: { attachmentId: 'missing-att', size: 100 } },
+          { mimeType: 'text/rfc822-headers', body: { data: data('Message-ID: <gws-ea.unr@assistant.example>\r\n') } },
+        ],
+      },
+    });
+    expect(unreadable.dsn).toEqual({
+      finalRecipients: [],
+      recipients: [],
+      originalMessageIds: ['<gws-ea.unr@assistant.example>'],
+      structured: true,
+      statusUnreadable: true,
+    });
   });
 });
 

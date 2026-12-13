@@ -55,11 +55,21 @@ async function answer(data: Record<string, unknown>, ok = true) {
   return JSON.parse(row.content) as Record<string, unknown>;
 }
 it('stages bounded source through file reads without shell and sends only the declared staged filename', async () => {
+  expect(
+    (
+      await artifactSave.handler({
+        create_key: 'report',
+        title: 'Report',
+        file: 'draft.html',
+        author_group_id: 'forged',
+      })
+    ).isError,
+  ).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
   const waiting = artifactSave.handler({
     create_key: 'report',
     title: 'Report',
     file: 'draft.html',
-    author_group_id: 'forged',
   });
   const sent = await answer({ artifact_id: 'saved' });
   expect(sent).toEqual({

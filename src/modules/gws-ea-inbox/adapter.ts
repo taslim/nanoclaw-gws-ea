@@ -30,6 +30,7 @@ import type { DriveApi } from '../gws-ea-workspace/drive-api.js';
 import { writeWorkspaceNote, type WorkspaceNotice } from '../gws-ea-workspace/notices.js';
 import { syncCalendarList, type CalendarListApi, type CalendarNotice } from './calendar-notifications.js';
 import {
+  assignBounceBatchKeys,
   getInboxState,
   isSettled,
   isReservedSignInMail,
@@ -38,6 +39,8 @@ import {
   recordFailedAttempt,
   reservedSignInMailIds,
   settleMessage,
+  settleMessages,
+  unsettledBounceBatchMembers,
   unsettledMessages,
   updateInboxState,
   type RouteOutcome,
@@ -45,16 +48,19 @@ import {
 import { GoogleApiError, type GmailApi, type GmailHistoryRecord } from './gmail-api.js';
 import { recordPollFailure, recordPollSuccess } from './health.js';
 import { hasPendingSignInMail, unmatchedSignInClaims } from './claims.js';
-import { parseGmailMessage, type ParsedMail } from './mime.js';
+import { hydrateDeliveryReportParts, parseGmailMessage, type ParsedMail } from './mime.js';
 import { noticeSetAside } from './notices.js';
 import { sendToOutside } from './outbound.js';
 import { sendToPrincipal } from './principal-reply.js';
 import {
+  batchKey,
   loadRoutingContext,
   routeMail,
   routeSignInMail,
+  writeBounceNote,
   writeCalendarNote,
   writeHeldNote,
+  type BounceMail,
   type HeldMail,
   type RoutingContext,
 } from './route-mail.js';
@@ -76,6 +82,8 @@ const RESYNC_LIMIT = 100;
 /** How long a settled message is remembered, and so how far back a resync reaches. */
 const SETTLED_RETENTION_MS = 30 * 24 * 3_600_000;
 const SENDER_COUNT_RETENTION_MS = 24 * 3_600_000;
+/** Gmail reports per-user and per-project quota limits as HTTP 403 and documents them as retryable. */
+const RETRYABLE_GMAIL_403_REASONS: ReadonlySet<string> = new Set(['rateLimitExceeded', 'userRateLimitExceeded']);
 
 /**
  * Every conversation is an email thread; no one mentions the assistant; and
@@ -161,6 +169,7 @@ export function createInbox(deps: InboxDeps): Inbox {
     const at = context.at.toISOString();
     const reserved = signInMode ? undefined : new Set(await reservedSignInMailIds());
     const held: { gmailMessageId: string; held: HeldMail }[] = [];
+    const bounces: { gmailMessageId: string; bounce: BounceMail }[] = [];
     const calendar: { gmailMessageId: string; notice: CalendarNotice }[] = [];
     const workspace: { gmailMessageId: string; notice: WorkspaceNotice }[] = [];
     let complete = true;
@@ -195,7 +204,21 @@ export function createInbox(deps: InboxDeps): Inbox {
       let mail: ParsedMail | undefined;
       try {
         // Parsing is part of routing: a message the parser cannot read is retried, then set aside.
-        mail = parseGmailMessage(message);
+        const hydrated = await hydrateDeliveryReportParts(message, async (messageId, attachmentId) => {
+          try {
+            return await deps.gmail.getAttachment(messageId, attachmentId);
+          } catch (error) {
+            if (
+              error instanceof GoogleApiError &&
+              !error.retryable &&
+              !(error.status === 403 && error.reason !== undefined && RETRYABLE_GMAIL_403_REASONS.has(error.reason))
+            ) {
+              return undefined;
+            }
+            throw error;
+          }
+        });
+        mail = parseGmailMessage(hydrated);
         if (!signInMode && !mail.labelIds.includes('INBOX')) {
           const claimed = await routeSignInMail(mail, context.at);
           await settleMessage(id, claimed ? 'browser-sign-in' : 'not-in-inbox', at);
@@ -209,10 +232,27 @@ export function createInbox(deps: InboxDeps): Inbox {
           continue;
         }
         const routed = await routeMail(mail, runtime, context, { limited });
-        if (routed.kind === 'held') held.push({ gmailMessageId: id, held: routed.held });
-        else if (routed.kind === 'calendar') calendar.push({ gmailMessageId: id, notice: routed.notice });
-        else if (routed.kind === 'workspace') workspace.push({ gmailMessageId: id, notice: routed.notice });
-        else await settleMessage(id, routed.outcome, at);
+        switch (routed.kind) {
+          case 'held':
+            held.push({ gmailMessageId: id, held: routed.held });
+            break;
+          case 'bounce':
+            bounces.push({ gmailMessageId: id, bounce: routed.bounce });
+            break;
+          case 'calendar':
+            calendar.push({ gmailMessageId: id, notice: routed.notice });
+            break;
+          case 'workspace':
+            workspace.push({ gmailMessageId: id, notice: routed.notice });
+            break;
+          case 'settled':
+            await settleMessage(id, routed.outcome, at);
+            break;
+          default: {
+            const unreachable: never = routed;
+            throw new Error(`Unknown routing result: ${JSON.stringify(unreachable)}`);
+          }
+        }
       } catch (error) {
         if (error instanceof GoogleApiError) throw error;
         if ((await failed(id, error, mail)) === 'retry') {
@@ -232,7 +272,11 @@ export function createInbox(deps: InboxDeps): Inbox {
       /* eslint-disable no-catch-all/no-catch-all -- any failure to write the note is each notification's failed attempt */
       try {
         await write();
-        for (const entry of entries) await settleMessage(entry.gmailMessageId, outcome, at);
+        await settleMessages(
+          entries.map((entry) => entry.gmailMessageId),
+          outcome,
+          at,
+        );
       } catch (error) {
         for (const entry of entries) {
           if ((await failed(entry.gmailMessageId, error)) === 'retry') complete = false;
@@ -241,6 +285,30 @@ export function createInbox(deps: InboxDeps): Inbox {
       /* eslint-enable no-catch-all/no-catch-all */
     };
     await writeBatch(held, () => writeHeldNote(held, context.at), 'outside');
+    if (bounces.length > 0) {
+      const bounceKeys = await assignBounceBatchKeys(
+        bounces.map((entry) => entry.gmailMessageId),
+        batchKey,
+        at,
+      );
+      const bounceGroups = new Map<string, { gmailMessageId: string; bounce: BounceMail }[]>();
+      for (const entry of bounces) {
+        const key = bounceKeys.get(entry.gmailMessageId) ?? batchKey([entry.gmailMessageId]);
+        const group = bounceGroups.get(key);
+        if (group) group.push(entry);
+        else bounceGroups.set(key, [entry]);
+      }
+      for (const [key, group] of bounceGroups) {
+        const expected = await unsettledBounceBatchMembers(key);
+        const present = new Set(group.map((entry) => entry.gmailMessageId));
+        if (expected.some((id) => !present.has(id))) {
+          // Another member of this frozen batch has not routed yet; wait so we never write a partial note under `key`.
+          complete = false;
+          continue;
+        }
+        await writeBatch(group, () => writeBounceNote(group, context.at, key), 'bounce-note');
+      }
+    }
     await writeBatch(calendar, () => writeCalendarNote(calendar, context.at), 'calendar-note');
     await writeBatch(workspace, () => writeWorkspaceNote(workspace, deps.drive, context.at), 'workspace-note');
     if (setAside.length > 0) await noticeSetAside(setAside);

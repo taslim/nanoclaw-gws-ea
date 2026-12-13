@@ -38,6 +38,7 @@ import { ensureContainerConfig, updateContainerConfigScalars } from '../../db/co
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import type { AgentGroup } from '../../types.js';
 import '../gws-ea-profile/index.js';
+import { addPrincipalAddress } from '../gws-ea-profile/db.js';
 import '../gws-ea-privacy/index.js';
 import '../gws-ea-whereabouts/index.js';
 import '../gws-ea-people/index.js';
@@ -89,8 +90,15 @@ function refused(message: RegExp) {
 let remy: string;
 
 beforeEach(async () => {
+  const calendar = new FakeCalendar();
+  calendar.calendars.set('morgan@example.test', {
+    id: 'morgan@example.test',
+    accessRole: 'writer',
+    dataOwner: 'morgan@example.test',
+    primary: true,
+  });
   google.gmail = new FakeGmailThreads();
-  google.calendar = new FakeCalendar();
+  google.calendar = calendar;
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(NOW));
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
@@ -98,6 +106,7 @@ beforeEach(async () => {
   await runMigrations(await initTestDb());
   // The canonical main, as the profile module's reconcile records it, with the conversation its looks come back to.
   await seedMain('Africa/Lagos');
+  await addPrincipalAddress('morgan@example.test');
   await createAgentGroup(other);
   await ensureContainerConfig(other.id);
   await updateContainerConfigScalars(other.id, { cli_scope: 'global' });
@@ -414,7 +423,7 @@ describe('GWS-EA matters ncl resource', () => {
       [
         `Matter ${id}, open: Acme renewal`,
         'Links read Oct 10, 2026, 1:00 PM.',
-        'Open loop:',
+        'Open loop (updated Oct 10, 2026, 1:00 PM):',
         'Wants it signed by Friday.',
         'Next look: Oct 14, 2026, 9:00 AM.',
         'Links:',
@@ -480,6 +489,51 @@ describe('GWS-EA matters ncl resource', () => {
     }
     expect(await getMatter(id)).toEqual(acme.matter);
     expect((await listOpenMatters()).map((matter) => matter.id)).toEqual([id]);
+  });
+
+  it('appends a non-blocking zero-live-links nudge in human output for open and update without altering bare data', async () => {
+    const unlinkedOpen = await run('matters-open', {
+      title: 'Aaron lunch',
+      'open-loop': 'Check with Aaron about tomorrow.',
+      look: '2026-10-14T09:00',
+      person: remy,
+    });
+    expect(unlinkedOpen.ok).toBe(true);
+    if (!unlinkedOpen.ok) throw new Error('expected ok');
+    expect(JSON.stringify(unlinkedOpen.data)).not.toContain('no live links');
+    expect(unlinkedOpen.human).toContain('no live links');
+    expect(unlinkedOpen.human).toContain('ncl matters place');
+
+    const linkedOpen = await run('matters-open', {
+      title: 'Acme renewal',
+      'open-loop': 'Track redlines.',
+      look: '2026-10-14T09:00',
+      thread: THREAD_A,
+    });
+    expect(linkedOpen.ok).toBe(true);
+    if (!linkedOpen.ok) throw new Error('expected ok');
+    expect(linkedOpen.human).not.toContain('no live links');
+    const linkedId = (linkedOpen.data as Placed).matter.id;
+
+    // Updating while still holding a live link omits the nudge.
+    const stillLinked = await run('matters-update', { id: linkedId, title: 'Acme Q4 renewal' });
+    expect(stillLinked.ok).toBe(true);
+    if (!stillLinked.ok) throw new Error('expected ok');
+    expect(stillLinked.human).not.toContain('no live links');
+
+    // Unlinking the last live link triggers the non-blocking nudge in human output while keeping data bare.
+    const becameUnlinked = await run('matters-update', { id: linkedId, unlink: `thread:${THREAD_A}` });
+    expect(becameUnlinked.ok).toBe(true);
+    if (!becameUnlinked.ok) throw new Error('expected ok');
+    expect(JSON.stringify(becameUnlinked.data)).not.toContain('no live links');
+    expect(becameUnlinked.human).toContain('no live links');
+
+    // Closing and updating a closed unlinked matter omits the open-matter nudge.
+    await data(run('matters-close', { id: linkedId, outcome: 'Done.' }));
+    const closedUpdate = await run('matters-update', { id: linkedId, outcome: 'Signed.' });
+    expect(closedUpdate.ok).toBe(true);
+    if (!closedUpdate.ok) throw new Error('expected ok');
+    expect(closedUpdate.human).not.toContain('no live links');
   });
 
   it('lets the operator use the same verbs as the host caller', async () => {

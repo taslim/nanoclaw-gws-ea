@@ -26,12 +26,14 @@
  * neither name nor address. What someone else wrote, another agent's account
  * included, reaches `main` framed as untrusted.
  */
+import { getChannelAdapterExact } from '../../channels/channel-registry.js';
 import { TIMEZONE } from '../../config.js';
 import { zoneAt, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import { log } from '../../log.js';
 import { formatLocalTime } from '../../timezone.js';
 import { GOOGLE_CONNECTION_DOWN_TEXT, isGoogleConnectionDown } from '../gws-ea-google/agent-boundary.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
+import { isReadable, ownerOf } from '../gws-ea-inbox/calendar-notifications.js';
 import { createGmailApi, GoogleApiError, type GmailApi } from '../gws-ea-inbox/gmail-api.js';
 import {
   decodeEncodedWords,
@@ -48,12 +50,15 @@ import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { readBrowserJob } from '../gws-ea-browser/cancel.js';
 import {
   createMeetingsCalendarApi,
+  type CalendarEntry,
+  type DetailedEvent,
   type EventAttendee,
   type EventTime,
   type MeetingsCalendarApi,
 } from '../gws-ea-meetings/calendar-api.js';
 import { findPeople, getPerson, loadForgottenMatcher } from '../gws-ea-people/db.js';
 import { getGwsEaProfile, principalRecognizer, type PrincipalRecognizer } from '../gws-ea-profile/db.js';
+import { readWhatsAppLink, whatsappDirectory } from '../gws-ea-whatsapp/paths.js';
 import {
   createDriveApi,
   FOLDER_MIME_TYPE,
@@ -79,15 +84,38 @@ const GUESTS_NAMED = 8;
 const COMMENTS_SHOWN = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export type WhatsAppTransportState = 'connected' | 'disconnected' | 'linking' | 'needs relink';
+
 export interface LiveSources {
   readonly gmail: Pick<GmailApi, 'getThread'>;
-  readonly calendar: Pick<MeetingsCalendarApi, 'getEvent'>;
+  readonly calendar: Pick<MeetingsCalendarApi, 'getCalendar' | 'getEvent' | 'getEventDetail'>;
   readonly drive: Pick<DriveApi, 'getFile' | 'listComments' | 'listPermissions'>;
   /**
    * The account the agent working a thread last left on it, or undefined
    * while it has left none. Without this reader, no account is shown.
    */
   readonly threadAccount?: (threadKey: string) => Promise<ThreadAccount | undefined>;
+  /** Live WhatsApp transport state when WhatsApp is configured on the host; undefined when unconfigured. */
+  readonly whatsappTransport?: () => Promise<WhatsAppTransportState | undefined>;
+}
+
+async function hostWhatsAppTransport(): Promise<WhatsAppTransportState | undefined> {
+  const directory = whatsappDirectory();
+  if (directory === undefined) return undefined;
+  const link = await readWhatsAppLink(directory);
+  if (link === undefined) return undefined;
+  switch (link.state) {
+    case 'linking':
+      return 'linking';
+    case 'needs-relink':
+      return 'needs relink';
+    case 'connected':
+      return getChannelAdapterExact('whatsapp')?.isConnected() === true ? 'connected' : 'disconnected';
+    default: {
+      const unreachable: never = link.state;
+      throw new Error(`Unknown WhatsApp link state: ${String(unreachable)}`);
+    }
+  }
 }
 
 let host: LiveSources | undefined;
@@ -98,6 +126,7 @@ export function hostSources(): LiveSources {
     calendar: createMeetingsCalendarApi({ token: () => hostGoogleAccessToken('calendar-host') }),
     drive: createDriveApi({ token: () => hostGoogleAccessToken('drive-host') }),
     threadAccount,
+    whatsappTransport: hostWhatsAppTransport,
   };
   return host;
 }
@@ -151,10 +180,10 @@ function unread(error: unknown): string {
 type Read<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
 
 /** Never rejects: a read that fails or misses the deadline answers `ok: false`. */
-async function within<T>(what: string, read: () => Promise<T>): Promise<Read<T>> {
+async function within<T>(what: string, read: () => Promise<T>, deadlineMs = READ_DEADLINE_MS): Promise<Read<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_answer, fail) => {
-    timer = setTimeout(() => fail(new Error(`No answer within ${READ_DEADLINE_MS} ms`)), READ_DEADLINE_MS);
+    timer = setTimeout(() => fail(new Error(`No answer within ${deadlineMs} ms`)), deadlineMs);
   });
   /* eslint-disable no-catch-all/no-catch-all -- a source that fails or is late costs its own link's line, never the render */
   try {
@@ -273,16 +302,51 @@ async function answers(attendees: readonly EventAttendee[], lens: Lens): Promise
   });
 }
 
+function hasForgottenEventPerson(event: DetailedEvent, lens: Lens): boolean {
+  const emails = [
+    event.organizer?.email,
+    event.creator?.email,
+    ...(event.attendees ?? []).map((attendee) => attendee.email),
+  ];
+  return emails.some((email) => {
+    if (email === undefined) return false;
+    const address = normalizeAddress(email) ?? email.trim().toLowerCase();
+    return address !== '' && lens.isForgotten(`email:${address}`);
+  });
+}
+
+function eventFramed(event: DetailedEvent, lens: Lens): { readonly framed?: string } {
+  if (event.attendeesOmitted === true || hasForgottenEventPerson(event, lens)) return {};
+  const title = event.summary === undefined ? '' : oneLine(event.summary);
+  const place = event.location === undefined ? '' : oneLine(event.location);
+  const said = [...(title === '' ? [] : [`Title: ${title}`]), ...(place === '' ? [] : [`Place: ${place}`])];
+  return said.length === 0 ? {} : { framed: untrusted(said.join('\n'), FRAME_LIMIT, 'google_calendar') };
+}
+
 async function eventState(reference: string, calendar: LiveSources['calendar'], lens: Lens): Promise<LinkState> {
   const slash = reference.indexOf('/');
-  const event = await calendar.getEvent(reference.slice(0, slash), reference.slice(slash + 1));
+  const calendarId = reference.slice(0, slash);
+  const eventId = reference.slice(slash + 1);
+  const entry = await calendar.getCalendar(calendarId);
+  const owner = entry === undefined ? undefined : ownerOf(entry, lens.principal, lens.assistant);
+  if (entry === undefined || owner === undefined) return { line: 'not on a principal or assistant calendar' };
+  if (!isReadable(entry)) {
+    return {
+      line:
+        entry.accessRole === 'freeBusyReader'
+          ? 'calendar is free/busy only; event details unavailable'
+          : 'calendar access is not readable',
+    };
+  }
+  const event = await calendar.getEventDetail(calendarId, eventId);
   if (event === undefined) return { line: 'not on the calendar' };
   const time = eventTime(event.start, event.end, lens);
   const parts = time === undefined ? [] : [time];
-  if (event.status === 'cancelled') return { line: [...parts, 'cancelled'].join('; ') };
+  const framed = eventFramed(event, lens);
+  if (event.status === 'cancelled') return { line: [...parts, 'cancelled'].join('; '), ...framed };
   if (event.status === 'confirmed' || event.status === 'tentative') parts.push(event.status);
   parts.push(...(await answers(event.attendees ?? [], lens)));
-  return { line: parts.join('; ') };
+  return { line: parts.join('; '), ...framed };
 }
 
 // ---------------------------------------------------------------------------
@@ -372,15 +436,24 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
     return state.ok ? state.value : { line: unread(state.error) };
   };
   switch (link.kind) {
-    case 'chat':
-      return settled(async () => {
-        const chat = await readChatLink(link.reference);
-        if (chat === undefined) return { line: 'no such chat' };
-        return {
-          line: `${chat.state}; ${chat.member_count} member${chat.member_count === 1 ? '' : 's'}; served by ${chat.serving_agent_group_id}`,
-          ...(chat.name === null ? {} : { framed: untrusted(`Name: ${chat.name}`, FRAME_LIMIT, 'chat') }),
-        };
-      });
+    case 'chat': {
+      const started = Date.now();
+      const chatRead = await within(what, () => readChatLink(link.reference));
+      if (!chatRead.ok) return { line: unread(chatRead.error) };
+      const chat = chatRead.value;
+      if (chat === undefined) return { line: 'no such chat' };
+      let transportSuffix = '';
+      if (chat.channel_type === 'whatsapp' && sources.whatsappTransport !== undefined) {
+        const remaining = Math.max(0, READ_DEADLINE_MS - (Date.now() - started));
+        const transport = await within('whatsapp transport', sources.whatsappTransport, remaining);
+        if (!transport.ok) transportSuffix = `; WhatsApp ${UNREAD}`;
+        else if (transport.value !== undefined) transportSuffix = `; WhatsApp ${transport.value}`;
+      }
+      return {
+        line: `${chat.state}; ${chat.member_count} member${chat.member_count === 1 ? '' : 's'}; served by ${chat.serving_agent_group_id}${transportSuffix}`,
+        ...(chat.name === null ? {} : { framed: untrusted(`Name: ${chat.name}`, FRAME_LIMIT, 'chat') }),
+      };
+    }
     case 'job':
       return settled(async () => {
         const view = await readBrowserJob(link.reference);
@@ -451,9 +524,37 @@ async function handlerLines(link: MatterLink, sources: LiveSources, lens: Lens):
 }
 
 export async function readLinks(links: readonly MatterLink[], sources: LiveSources, lens: Lens): Promise<string[]> {
+  const calendarCache = new Map<string, Promise<CalendarEntry | undefined>>();
+  const readTransport = sources.whatsappTransport;
+  let transportPromise: Promise<WhatsAppTransportState | undefined> | undefined;
+  const cachedSources: LiveSources = {
+    ...sources,
+    calendar: {
+      getCalendar: (calendarId: string) => {
+        const cached = calendarCache.get(calendarId);
+        if (cached !== undefined) return cached;
+        const pending = sources.calendar.getCalendar(calendarId);
+        calendarCache.set(calendarId, pending);
+        return pending;
+      },
+      getEvent: (calendarId, eventId) => sources.calendar.getEvent(calendarId, eventId),
+      getEventDetail: (calendarId, eventId) => sources.calendar.getEventDetail(calendarId, eventId),
+    },
+    ...(readTransport === undefined
+      ? {}
+      : {
+          whatsappTransport: () => {
+            transportPromise ??= readTransport();
+            return transportPromise;
+          },
+        }),
+  };
   return Promise.all(
     links.map(async (link) => {
-      const [state, handled] = await Promise.all([linkState(link, sources, lens), handlerLines(link, sources, lens)]);
+      const [state, handled] = await Promise.all([
+        linkState(link, cachedSources, lens),
+        handlerLines(link, cachedSources, lens),
+      ]);
       return [
         `- ${link.kind} ${link.reference}${state.line === '' ? '' : `: ${state.line}`}`,
         ...(state.framed === undefined ? [] : [state.framed]),

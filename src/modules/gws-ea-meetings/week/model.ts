@@ -34,6 +34,7 @@ export interface EventCopy {
   readonly calendarId: string;
   readonly event: DetailedEvent;
   readonly owner: 'principal' | 'assistant';
+  readonly freeBusyOnly?: boolean;
 }
 export interface MatterInput {
   readonly matter: Matter;
@@ -92,6 +93,8 @@ export interface WeekEvent extends Span {
   readonly principalRole: 'organizer' | 'guest' | 'neither';
   readonly ownerOrganizes: boolean;
   readonly involvement: Involvement;
+  readonly freeBusyOnly?: boolean;
+  readonly linkedToOpenMatter?: boolean;
 }
 export interface WeekMatter {
   readonly id: string;
@@ -241,10 +244,15 @@ function comparable(copy: EventCopy): string {
     (e.attendees ?? []).map((a) => a.email).sort(),
   ]);
 }
-function eventFrom(copies: readonly EventCopy[], input: WeekInput): WeekEvent | undefined {
+function eventFrom(
+  copies: readonly EventCopy[],
+  input: WeekInput,
+  openMatterEventRefs: ReadonlySet<string>,
+): WeekEvent | undefined {
   const copy = [...copies].sort(
     (a, b) =>
       Number(b.owner === 'principal') - Number(a.owner === 'principal') ||
+      Number(Boolean(a.freeBusyOnly)) - Number(Boolean(b.freeBusyOnly)) ||
       a.calendarId.localeCompare(b.calendarId) ||
       (a.event.id ?? '').localeCompare(b.event.id ?? ''),
   )[0];
@@ -300,6 +308,12 @@ function eventFrom(copies: readonly EventCopy[], input: WeekInput): WeekEvent | 
         ? principalOrganizes
         : event.organizer?.self === true || event.organizer?.email === copy.calendarId,
     involvement: involvement(event, input),
+    freeBusyOnly: copies.every((c) => c.freeBusyOnly === true),
+    linkedToOpenMatter: copies.some(
+      (c) =>
+        Boolean(c.event.tags?.[WEEK_TAGS.matter]) ||
+        (c.event.id !== undefined && openMatterEventRefs.has(`${c.calendarId.toLowerCase()}/${c.event.id}`)),
+    ),
   };
 }
 function linked(block: WeekEvent, parent: WeekEvent): boolean {
@@ -400,8 +414,18 @@ export function buildWeek(input: WeekInput): Week {
   });
   const firstDate = dates[0];
   const lastDate = dates[dates.length - 1];
+  const openMatterEventRefs = new Set(
+    input.matters
+      .filter((m) => m.matter.open)
+      .flatMap((m) => m.matter.links)
+      .filter((l) => l.kind === 'event')
+      .map((l) => {
+        const slash = l.reference.indexOf('/');
+        return slash > 0 ? `${l.reference.slice(0, slash).toLowerCase()}${l.reference.slice(slash)}` : l.reference;
+      }),
+  );
   const events = [...groups.values()]
-    .flatMap((c) => eventFrom(c, input) ?? [])
+    .flatMap((c) => eventFrom(c, input, openMatterEventRefs) ?? [])
     .filter((e) =>
       e.allDay ? e.day <= lastDate && e.lastDay >= firstDate : windows.some((window) => inWindow(e, window)),
     )

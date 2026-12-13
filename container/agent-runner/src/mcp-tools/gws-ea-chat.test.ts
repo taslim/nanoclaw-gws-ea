@@ -97,7 +97,10 @@ it.each<[McpToolDefinition, Record<string, unknown>, string]>([
 ])(
   'carries %s through its own host action without an agent or cross-chat routing field',
   async (tool, args, action) => {
-    const waiting = tool.handler({ ...args, agent: 'forged', target_chat: 'another' });
+    const rejected = await tool.handler({ ...args, agent: 'forged', target_chat: 'another' });
+    expect(rejected.isError).toBe(true);
+    expect(getUndeliveredMessages()).toHaveLength(0);
+    const waiting = tool.handler(args);
     while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
     const row = getUndeliveredMessages()[0];
     expect(JSON.parse(row.content)).toEqual({ ...args, action, requestId: row.id });

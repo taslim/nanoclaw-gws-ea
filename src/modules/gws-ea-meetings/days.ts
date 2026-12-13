@@ -9,11 +9,11 @@ import { listPrivateValues } from '../gws-ea-privacy/db.js';
 import { getSchedulingPreferenceValues } from '../gws-ea-preferences/db.js';
 import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
 import { assistantAddresses } from '../gws-ea-inbox/runtime.js';
-import { isPrincipalCalendar } from '../gws-ea-inbox/calendar-notifications.js';
+import { isPrincipalCalendar, isReadable } from '../gws-ea-inbox/calendar-notifications.js';
 import { normalizeAddress } from '../gws-ea-inbox/mime.js';
 import { boundary, dateString, isDate, nextDate, parseDate, wallClock, zonedIso } from '../gws-ea-whereabouts/clock.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../gws-ea-whereabouts/timeline.js';
-import type { DetailedEvent, MeetingsCalendarApi } from './calendar-api.js';
+import type { CalendarEntry, DetailedEvent, MeetingsCalendarApi } from './calendar-api.js';
 import { createCalendarFactTools, MAX_PEOPLE_ASKED } from './calendar-facts.js';
 import { addressesOf, flagOf, instantOf, lineOf } from './fields.js';
 import { ownerOf } from './principal-events.js';
@@ -21,6 +21,7 @@ import { checkWeek, presentFinding } from './week/checker.js';
 import {
   buildWeek,
   calendarText,
+  digest,
   presentWeek,
   type EventCopy,
   type InvolvedPerson,
@@ -264,6 +265,36 @@ function dayBoundary(value: unknown, label: string, timeline: Timeline, end: boo
   }
   return instantOf(value, label);
 }
+export async function readCalendarCopies(
+  calendar: MeetingsCalendarApi,
+  entry: CalendarEntry,
+  owner: EventCopy['owner'],
+  startIso: string,
+  endIso: string,
+): Promise<EventCopy[] | undefined> {
+  if (isReadable(entry)) {
+    return (await calendar.listEventDetails(entry.id, startIso, endIso)).map((event): EventCopy => ({
+      calendarId: entry.id,
+      owner,
+      event,
+    }));
+  }
+  if (entry.accessRole === 'freeBusyReader') {
+    const busy = await calendar.freeBusy([entry.id], startIso, endIso);
+    return (busy[entry.id] ?? []).map((block): EventCopy => ({
+      calendarId: entry.id,
+      owner,
+      freeBusyOnly: true,
+      event: {
+        id: `busy-${digest(block)}`,
+        summary: 'Busy (details unavailable)',
+        start: { dateTime: block.start },
+        end: { dateTime: block.end },
+      },
+    }));
+  }
+  return undefined;
+}
 export function createDaysTools(deps: { readonly calendar: () => MeetingsCalendarApi }) {
   const days: ActionAnswer = async (content, session, requestId) => {
     const timeline = await loadTimeline();
@@ -312,7 +343,34 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
         }),
       };
     }
-    const week = await loadCalendarWeek(deps.calendar(), { start, end, timeline });
+    const calendarId = lineOf(content.calendar, 'calendar', 254);
+    let eventSnapshot: readonly EventCopy[] | undefined;
+    if (calendarId) {
+      const [entry, profile, assistant] = await Promise.all([
+        deps.calendar().getCalendar(calendarId),
+        getGwsEaProfile(),
+        assistantAddresses(),
+      ]);
+      const owner = entry && ownerOf(entry, principalRecognizer(profile.principal_emails), assistant);
+      if (!entry || !owner) throw forbidden('Read days on a principal calendar or your own calendar.');
+      const copies = await readCalendarCopies(
+        deps.calendar(),
+        entry,
+        owner,
+        new Date(start - DAY).toISOString(),
+        new Date(end + DAY).toISOString(),
+      );
+      if (copies === undefined) {
+        throw forbidden('Read days on a readable calendar or one with busy-window access.');
+      }
+      eventSnapshot = copies;
+    }
+    const week = await loadCalendarWeek(deps.calendar(), {
+      start,
+      end,
+      timeline,
+      ...(eventSnapshot ? { eventSnapshot } : {}),
+    });
     const filter = lineOf(content.filter, 'filter', 200);
     if (flagOf(content.export, 'export')) {
       const selected = filterEvents(week.events, filter);

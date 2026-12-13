@@ -43,6 +43,7 @@ import {
   EVENT_ID,
   hidesPrivateEvents,
   isPrincipalCalendar,
+  ownerOf,
   recordOwnCalendarChange,
 } from '../gws-ea-inbox/calendar-notifications.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
@@ -355,15 +356,7 @@ function guestChange(
   };
 }
 
-/** The assistant's when one of its own addresses names it, which can never be one of the principal's. */
-export function ownerOf(
-  entry: CalendarEntry,
-  principal: PrincipalRecognizer,
-  assistant: ReadonlySet<string>,
-): CalendarOwner | undefined {
-  if (assistant.has(entry.id.toLowerCase())) return 'assistant';
-  return isPrincipalCalendar(entry, principal) ? 'principal' : undefined;
-}
+export { ownerOf };
 
 /**
  * A write on a principal calendar is recorded so Google's notification of it

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { log } from '../../../log.js';
 import { affectedPeople } from '../days.js';
 import { checkWeek } from './checker.js';
-import { buildWeek, presentWeek } from './model.js';
+import { buildWeek, presentWeek, WEEK_TAGS } from './model.js';
+import type { Matter } from '../../gws-ea-matters/db.js';
 import { event, input, timeline } from './testing/fixture.js';
 
 describe('the coming days', () => {
@@ -358,4 +359,66 @@ it('matches a unique first name as information, while leaving an ambiguous first
       }),
     ).events[0].involvement.named,
   ).toEqual([]);
+});
+
+it('propagates freeBusyOnly and marks linkedToOpenMatter across folded copies and undated open matters', () => {
+  const matter = (id: string, open: boolean, reference: string): { matter: Matter; checkInAt: null } => ({
+    matter: {
+      id,
+      title: `Matter ${id}`,
+      open_loop: 'Track',
+      parent_id: null,
+      open,
+      outcome: open ? null : 'Done',
+      look_task_id: null,
+      due_at: null,
+      needs_minutes: null,
+      place: null,
+      deferrals: 0,
+      open_loop_changed_at: '2026-10-01T00:00:00.000Z',
+      links: [{ kind: 'event', reference, handler: null, linked_at: '2026-10-01T00:00:00.000Z' }],
+      strands: [],
+      created_at: '2026-10-01T00:00:00.000Z',
+      updated_at: '2026-10-01T00:00:00.000Z',
+      closed_at: open ? null : '2026-10-02T00:00:00.000Z',
+    },
+    checkInAt: null,
+  });
+
+  const busyBlock = {
+    ...event('busy-1', '2026-10-05T16:00:00Z', '2026-10-05T17:00:00Z', { summary: 'Busy (details unavailable)' }),
+    freeBusyOnly: true,
+  };
+  const literalBusyTitle = event('readable-busy', '2026-10-05T17:00:00Z', '2026-10-05T18:00:00Z', {
+    summary: 'Busy (details unavailable)',
+  });
+  const tagged = event('tagged', '2026-10-05T18:00:00Z', '2026-10-05T19:00:00Z', {
+    tags: { [WEEK_TAGS.matter]: 'm-tagged' },
+  });
+  const primaryCopy = event('primary-id', '2026-10-05T19:00:00Z', '2026-10-05T20:00:00Z', { iCalUID: 'folded-uid' });
+  const secondaryCopy = {
+    ...event('secondary-id', '2026-10-05T19:00:00Z', '2026-10-05T20:00:00Z', { iCalUID: 'folded-uid' }),
+    calendarId: 'Work@Ellery.Example',
+  };
+  const closedLinked = event('closed-linked', '2026-10-05T20:00:00Z', '2026-10-05T21:00:00Z');
+
+  const week = buildWeek(
+    input([busyBlock, literalBusyTitle, tagged, primaryCopy, secondaryCopy, closedLinked], {
+      matters: [
+        matter('m-open-undated', true, 'work@ellery.example/secondary-id'),
+        matter('m-closed', false, 'morgan@ellery.example/closed-linked'),
+      ],
+    }),
+  );
+
+  // Undated open matter is filtered out of 8-day week.matters, yet its linked event is still marked.
+  expect(week.matters).toEqual([]);
+  const byId = new Map(week.events.map((e) => [e.id, e]));
+  expect(byId.get('busy-1')?.freeBusyOnly).toBe(true);
+  expect(byId.get('busy-1')?.linkedToOpenMatter).toBe(false);
+  expect(byId.get('readable-busy')?.freeBusyOnly).toBe(false);
+  expect(byId.get('readable-busy')?.linkedToOpenMatter).toBe(false);
+  expect(byId.get('tagged')?.linkedToOpenMatter).toBe(true);
+  expect(byId.get('primary-id')?.linkedToOpenMatter).toBe(true);
+  expect(byId.get('closed-linked')?.linkedToOpenMatter).toBe(false);
 });

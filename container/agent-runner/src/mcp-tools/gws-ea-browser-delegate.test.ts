@@ -51,11 +51,9 @@ async function call(tool: McpToolDefinition, args: Record<string, unknown>, data
 }
 
 it('passes an exact thread to host cancellation and never models cancellation as an agent message', async () => {
-  const { kind, request, id } = await call(
-    cancelJob,
-    { thread: 'system:a2a:main:1', code: 'unrelated' },
-    { status: 'cancelled' },
-  );
+  expect((await cancelJob.handler({ thread: 'system:a2a:main:1', code: 'unrelated' })).isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
+  const { kind, request, id } = await call(cancelJob, { thread: 'system:a2a:main:1' }, { status: 'cancelled' });
   expect(kind).toBe('system');
   expect(request).toEqual({ action: 'cancel_job', requestId: id, thread: 'system:a2a:main:1' });
 });
@@ -98,9 +96,20 @@ it('records delegated reservation bounds through the native host request with no
 });
 
 it('sends only the explicit guarantee proposal fields through the native request and reports its principal hold', async () => {
+  expect(
+    (
+      await reservationGuarantee.handler({
+        operation: 'propose',
+        currency: 'USD',
+        max_total: '100.00',
+        principal_approved: true,
+      })
+    ).isError,
+  ).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
   const { request, id } = await call(
     reservationGuarantee,
-    { operation: 'propose', currency: 'USD', max_total: '100.00', principal_approved: true },
+    { operation: 'propose', currency: 'USD', max_total: '100.00' },
     { status: 'awaiting_principal' },
   );
   expect(request).toEqual({
@@ -130,11 +139,9 @@ it('records signup or password-change authority through the native host request,
     { thread: fields.thread, operation: 'signup', site: fields.site },
   ])
     expect(validate(changed)).toBe(false);
-  const { request, id } = await call(
-    credentialAuthority,
-    { ...fields, password: 'chosen-by-main' },
-    { status: 'not_owned' },
-  );
+  expect((await credentialAuthority.handler({ ...fields, password: 'chosen-by-main' })).isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
+  const { request, id } = await call(credentialAuthority, fields, { status: 'not_owned' });
   expect(request).toEqual({ action: 'credential_authority', requestId: id, ...fields });
   for (const outcome of ['recorded', 'authority', 'not_owned', 'busy', 'vault_unavailable'])
     expect(credentialAuthority.tool.description).toContain(outcome);
@@ -164,11 +171,9 @@ it("asks for the principal's release of an unresolved credential attempt by its 
     expect(validate(changed)).toBe(false);
   expect((await credentialAuthority.handler({ thread: fields.thread, operation: 'release' })).isError).toBe(true);
   expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(
-    credentialAuthority,
-    { ...fields, approved: true },
-    { status: 'awaiting_principal' },
-  );
+  expect((await credentialAuthority.handler({ ...fields, approved: true })).isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
+  const { request, id } = await call(credentialAuthority, fields, { status: 'awaiting_principal' });
   expect(request).toEqual({ action: 'credential_authority', requestId: id, ...fields });
   for (const outcome of ['release', 'awaiting_principal', 'not_releasable'])
     expect(credentialAuthority.tool.description).toContain(outcome);
@@ -193,9 +198,13 @@ it("lists or withdraws the principal's standing consent grants by id alone", asy
     expect(validate(fields)).toBe(false);
   expect((await consentGrants.handler({ operation: 'withdraw' })).isError).toBe(true);
   expect(getUndeliveredMessages()).toHaveLength(0);
+  expect((await consentGrants.handler({ operation: 'withdraw', grant_id: 'consent-1', approved: true })).isError).toBe(
+    true,
+  );
+  expect(getUndeliveredMessages()).toHaveLength(0);
   const { request, id } = await call(
     consentGrants,
-    { operation: 'withdraw', grant_id: 'consent-1', approved: true },
+    { operation: 'withdraw', grant_id: 'consent-1' },
     { status: 'withdrawn', grant_id: 'consent-1' },
   );
   expect(request).toEqual({ action: 'consent_grants', requestId: id, operation: 'withdraw', grant_id: 'consent-1' });
@@ -217,11 +226,14 @@ it("records a disclosure of one stored value to one site for a job, by the value
     expect(validate(changed)).toBe(false);
   expect((await recordDisclosure.handler({ thread: fields.thread, site: fields.site })).isError).toBe(true);
   expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(
-    recordDisclosure,
-    { ...fields, value: '+1 415 555 0134' },
-    { status: 'recorded', site: 'osteria.example', value_id: fields.value_id, kind: 'phone' },
-  );
+  expect((await recordDisclosure.handler({ ...fields, value: '+1 415 555 0134' })).isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
+  const { request, id } = await call(recordDisclosure, fields, {
+    status: 'recorded',
+    site: 'osteria.example',
+    value_id: fields.value_id,
+    kind: 'phone',
+  });
   expect(request).toEqual({ action: 'record_disclosure', requestId: id, ...fields });
   for (const word of ['recorded', 'personal_data', 'value_id'])
     expect(recordDisclosure.tool.description).toContain(word);

@@ -123,7 +123,11 @@ export type RouteOutcome =
   | 'not-in-inbox'
   | 'calendar-note'
   | 'workspace-note'
+  | 'bounce-note'
   | 'set-aside';
+
+const BOUNCE_ADMITTED_OUTCOME = 'bounce-admitted';
+const BOUNCE_BATCH_PREFIX = 'bounce-batch:';
 
 /** Its routing attempts end here. */
 export async function settleMessage(gmailMessageId: string, outcome: RouteOutcome, at: string): Promise<void> {
@@ -137,6 +141,83 @@ export async function settleMessage(gmailMessageId: string, outcome: RouteOutcom
     at,
     at,
   );
+}
+
+/** Settles a whole batch atomically so a transient error cannot leave a batch half-settled. */
+export async function settleMessages(
+  gmailMessageIds: readonly string[],
+  outcome: RouteOutcome,
+  at: string,
+): Promise<void> {
+  if (gmailMessageIds.length === 0) return;
+  const db = getDb();
+  await db.transaction(async () => {
+    for (const gmailMessageId of gmailMessageIds) {
+      await db.run(
+        `INSERT INTO gws_ea_inbox_messages (gmail_message_id, outcome, attempts, first_seen_at, settled_at)
+           VALUES (?, ?, 0, ?, ?)
+           ON CONFLICT (gmail_message_id) DO UPDATE
+              SET outcome = excluded.outcome, settled_at = excluded.settled_at, attempts = 0`,
+        gmailMessageId,
+        outcome,
+        at,
+        at,
+      );
+    }
+  });
+}
+
+/**
+ * Freezes a durable batch key per unsettled bounce message before writing the
+ * waking note, reusing any already-assigned key so partial settlement or
+ * disappearing messages on retry still target the original note id.
+ */
+export async function assignBounceBatchKeys(
+  gmailMessageIds: readonly string[],
+  computeKey: (ids: readonly string[]) => string,
+  at: string,
+): Promise<ReadonlyMap<string, string>> {
+  const db = getDb();
+  return db.transaction(async () => {
+    const assigned = new Map<string, string>();
+    const unassigned: string[] = [];
+    for (const id of gmailMessageIds) {
+      const row = await db.get<{ outcome: string | null }>(
+        'SELECT outcome FROM gws_ea_inbox_messages WHERE gmail_message_id = ?',
+        id,
+      );
+      if (row?.outcome !== undefined && row.outcome !== null && row.outcome.startsWith(BOUNCE_BATCH_PREFIX)) {
+        assigned.set(id, row.outcome.slice(BOUNCE_BATCH_PREFIX.length));
+      } else {
+        unassigned.push(id);
+      }
+    }
+    if (unassigned.length > 0) {
+      const key = computeKey(unassigned);
+      const outcome = `${BOUNCE_BATCH_PREFIX}${key}`;
+      for (const id of unassigned) {
+        await db.run(
+          `INSERT INTO gws_ea_inbox_messages (gmail_message_id, outcome, attempts, first_seen_at, settled_at)
+             VALUES (?, ?, 0, ?, NULL)
+             ON CONFLICT (gmail_message_id) DO UPDATE SET outcome = excluded.outcome`,
+          id,
+          outcome,
+          at,
+        );
+        assigned.set(id, key);
+      }
+    }
+    return assigned;
+  });
+}
+
+/** Remaining unsettled message IDs assigned to a frozen bounce batch key. */
+export async function unsettledBounceBatchMembers(key: string): Promise<string[]> {
+  const rows = await getDb().all<{ gmail_message_id: string }>(
+    'SELECT gmail_message_id FROM gws_ea_inbox_messages WHERE settled_at IS NULL AND outcome = ?',
+    `${BOUNCE_BATCH_PREFIX}${key}`,
+  );
+  return rows.map((row) => row.gmail_message_id);
 }
 
 export async function recordFailedAttempt(gmailMessageId: string, at: string): Promise<number> {
@@ -177,6 +258,59 @@ export async function countSenderMessage(sender: string, windowStart: string): P
     windowStart,
   );
   return row?.count ?? 1;
+}
+
+/**
+ * Atomically checks and reserves all applicable bounce rate-limit quotas for
+ * one Gmail message. Returns the first blocking quota key (incrementing no
+ * counters) when any key is already at or above `limit`, or undefined when
+ * admitted. Re-running on an already-admitted message consumes no extra quota.
+ */
+export async function admitBounceRateLimit(input: {
+  readonly gmailMessageId: string;
+  readonly keys: readonly string[];
+  readonly windowStart: string;
+  readonly at: string;
+  readonly limit: number;
+}): Promise<string | undefined> {
+  const db = getDb();
+  return db.transaction(async () => {
+    const existing = await db.get<{ outcome: string | null }>(
+      'SELECT outcome FROM gws_ea_inbox_messages WHERE gmail_message_id = ?',
+      input.gmailMessageId,
+    );
+    if (
+      existing?.outcome === BOUNCE_ADMITTED_OUTCOME ||
+      (existing?.outcome !== undefined && existing.outcome !== null && existing.outcome.startsWith(BOUNCE_BATCH_PREFIX))
+    ) {
+      return undefined;
+    }
+    for (const key of input.keys) {
+      const row = await db.get<{ count: number }>(
+        'SELECT count FROM gws_ea_inbox_sender_counts WHERE sender = ? AND window_start = ?',
+        key,
+        input.windowStart,
+      );
+      if ((row?.count ?? 0) >= input.limit) return key;
+    }
+    for (const key of input.keys) {
+      await db.run(
+        `INSERT INTO gws_ea_inbox_sender_counts (sender, window_start, count) VALUES (?, ?, 1)
+           ON CONFLICT (sender, window_start) DO UPDATE SET count = gws_ea_inbox_sender_counts.count + 1`,
+        key,
+        input.windowStart,
+      );
+    }
+    await db.run(
+      `INSERT INTO gws_ea_inbox_messages (gmail_message_id, outcome, attempts, first_seen_at, settled_at)
+         VALUES (?, ?, 0, ?, NULL)
+         ON CONFLICT (gmail_message_id) DO UPDATE SET outcome = excluded.outcome`,
+      input.gmailMessageId,
+      BOUNCE_ADMITTED_OUTCOME,
+      input.at,
+    );
+    return undefined;
+  });
 }
 
 export async function pruneSenderCounts(before: string): Promise<void> {
