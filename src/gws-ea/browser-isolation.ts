@@ -36,6 +36,23 @@ function validListenerPort(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 65_535;
 }
 
+interface ObservedChromeTarget {
+  readonly key: string;
+  readonly state: string;
+  readonly pid: number | undefined;
+  readonly debuggerPort: number | undefined;
+}
+
+function parseChromeTarget(key: string, raw: unknown): ObservedChromeTarget {
+  const chrome = isRecord(raw) ? raw : undefined;
+  return {
+    key,
+    state: typeof chrome?.state === 'string' ? chrome.state : 'unknown',
+    pid: typeof chrome?.pid === 'number' && Number.isSafeInteger(chrome.pid) && chrome.pid > 0 ? chrome.pid : undefined,
+    debuggerPort: validListenerPort(chrome?.debuggerPort) ? chrome.debuggerPort : undefined,
+  };
+}
+
 function observedListeners(health: unknown) {
   const available = isRecord(health) ? (health.available === undefined ? health.enabled : health.available) : undefined;
   if (
@@ -46,15 +63,22 @@ function observedListeners(health: unknown) {
     (health.proxy.state !== 'listening' && health.proxy.state !== 'stopped')
   )
     throw new Error('Invalid browser health');
-  const chrome = isRecord(health.chrome) ? health.chrome : undefined;
+  const primary = parseChromeTarget('debugger', health.chrome);
+  const profileTargets: ObservedChromeTarget[] = [];
+  if (isRecord(health.profiles)) {
+    for (const profileName of ['principal', 'assistant'] as const) {
+      if (profileName in health.profiles) {
+        profileTargets.push(parseChromeTarget(`debugger:${profileName}`, health.profiles[profileName]));
+      }
+    }
+  }
+  const chromeTargets = profileTargets.length > 0 ? profileTargets : [primary];
   return {
     available,
     proxyState: health.proxy.state,
     proxyPort: validListenerPort(health.proxy.port) ? health.proxy.port : undefined,
-    chromeState: typeof chrome?.state === 'string' ? chrome.state : 'unknown',
-    chromePid:
-      typeof chrome?.pid === 'number' && Number.isSafeInteger(chrome.pid) && chrome.pid > 0 ? chrome.pid : undefined,
-    debuggerPort: validListenerPort(chrome?.debuggerPort) ? chrome.debuggerPort : undefined,
+    chromeState: primary.state,
+    chromeTargets,
   };
 }
 
@@ -128,22 +152,31 @@ export async function inspectBrowserIsolation(
             'The running host browser or its Chrome prerequisite is unavailable. Ask your operator to inspect its status.',
         };
       } else {
-        const ports: Partial<Record<'proxy' | 'debugger', number>> = {};
+        const ports: Record<string, number> = {};
         checks.proxy = { status: 'not_run', reason: 'The browser proxy is not running.' };
         if (snapshot.proxyState === 'listening') {
           checks.proxy = { status: 'unknown', reason: 'The active browser proxy has not been verified.' };
           if (snapshot.proxyPort !== undefined) ports.proxy = snapshot.proxyPort;
         }
-        checks.debugger =
-          snapshot.chromeState === 'stopped'
-            ? { status: 'not_run', reason: 'Chrome is stopped; debugger isolation has not been tested.' }
-            : { status: 'unknown', reason: 'The host could not identify an admitted running Chrome debugger.' };
-        if (
-          snapshot.chromeState === 'running' &&
-          snapshot.chromePid !== undefined &&
-          snapshot.debuggerPort !== undefined
-        )
-          ports.debugger = snapshot.debuggerPort;
+        const debuggerKeys: string[] = [];
+        let hasIncompleteChrome = false;
+        let allStopped = true;
+        for (const target of snapshot.chromeTargets) {
+          if (target.state !== 'stopped') allStopped = false;
+          if (target.state === 'running') {
+            if (target.pid !== undefined && target.debuggerPort !== undefined) {
+              ports[target.key] = target.debuggerPort;
+              debuggerKeys.push(target.key);
+            } else {
+              hasIncompleteChrome = true;
+            }
+          } else if (target.state !== 'stopped') {
+            hasIncompleteChrome = true;
+          }
+        }
+        checks.debugger = allStopped
+          ? { status: 'not_run', reason: 'Chrome is stopped; debugger isolation has not been tested.' }
+          : { status: 'unknown', reason: 'The host could not identify an admitted running Chrome debugger.' };
         if (Object.keys(ports).length) {
           try {
             const script = `const net=require('node:net');const ports=${JSON.stringify(ports)};
@@ -178,25 +211,47 @@ Promise.all(Object.entries(ports).map(([name,port])=>new Promise((resolve,reject
             });
             const probe: unknown = result.exitCode === 0 ? JSON.parse(result.stdout) : undefined;
             if (!isRecord(probe)) throw new Error('Isolation probe failed');
-            for (const name of ['proxy', 'debugger'] as const) {
-              if (ports[name] === undefined) continue;
-              const reachable = probe[name];
+            if (ports.proxy !== undefined) {
+              const reachable = probe.proxy;
               if (typeof reachable !== 'boolean') throw new Error('Isolation probe incomplete');
-              checks[name] = reachable
+              checks.proxy = reachable
                 ? {
                     status: 'failed',
-                    reason: `An assistant-network container can reach the host ${name === 'proxy' ? 'browser proxy' : 'Chrome debugger'} through the host gateway.`,
+                    reason: 'An assistant-network container can reach the host browser proxy through the host gateway.',
                   }
                 : { status: 'passed', reason: null };
             }
-          } catch {
-            for (const name of ['proxy', 'debugger'] as const)
-              if (ports[name] !== undefined)
-                checks[name] = {
-                  status: 'unknown',
-                  reason:
-                    'The assistant-network host-gateway TCP probe could not run. Check Docker, the existing release image, and the assistant network.',
+            if (debuggerKeys.length > 0) {
+              let anyReachable = false;
+              for (const key of debuggerKeys) {
+                const reachable = probe[key];
+                if (typeof reachable !== 'boolean') throw new Error('Isolation probe incomplete');
+                if (reachable) anyReachable = true;
+              }
+              if (anyReachable) {
+                checks.debugger = {
+                  status: 'failed',
+                  reason: 'An assistant-network container can reach the host Chrome debugger through the host gateway.',
                 };
+              } else if (!hasIncompleteChrome) {
+                checks.debugger = { status: 'passed', reason: null };
+              }
+            }
+          } catch {
+            if (ports.proxy !== undefined) {
+              checks.proxy = {
+                status: 'unknown',
+                reason:
+                  'The assistant-network host-gateway TCP probe could not run. Check Docker, the existing release image, and the assistant network.',
+              };
+            }
+            if (debuggerKeys.length > 0) {
+              checks.debugger = {
+                status: 'unknown',
+                reason:
+                  'The assistant-network host-gateway TCP probe could not run. Check Docker, the existing release image, and the assistant network.',
+              };
+            }
           }
           const after = observedListeners(await ncl(runtime, ['gws-ea-browser-health']));
           if (JSON.stringify(after) !== JSON.stringify(snapshot))

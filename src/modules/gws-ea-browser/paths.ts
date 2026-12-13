@@ -3,6 +3,8 @@ import { chmod, lstat, mkdir, open, readdir, rename, rm, unlink } from 'node:fs/
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
+import type { PersistentIdentityContext } from './errands.js';
+
 export interface BrowserPaths {
   root: string;
   profileDir: string;
@@ -21,6 +23,32 @@ export function browserPaths(root: string): BrowserPaths {
     stagingDir,
     artifactsDir: path.join(stagingDir, 'artifacts'),
   };
+}
+
+/** Legacy single-profile layout used before per-context dual-Chrome isolation. */
+export function legacyBrowserPaths(root: string): BrowserPaths {
+  return browserPaths(root);
+}
+
+/** Dedicated root per persistent browser context (`assistant` or `principal`) so Chrome processes never share locks. */
+export function profileBrowserPaths(root: string, profile: PersistentIdentityContext): BrowserPaths {
+  if (!path.isAbsolute(root) || path.resolve(root) !== root)
+    throw new Error('Browser root must be a normalized absolute path');
+  const profileRoot = path.join(root, 'profiles', profile);
+  const stagingDir = path.join(profileRoot, 'staging');
+  return {
+    root: profileRoot,
+    profileDir: path.join(profileRoot, 'profile'),
+    stagingDir,
+    artifactsDir: path.join(stagingDir, 'artifacts'),
+  };
+}
+
+/** Private host-only root for captured confirmation receipts and raw MIME blobs. */
+export function browserReceiptsDir(root: string): string {
+  if (!path.isAbsolute(root) || path.resolve(root) !== root)
+    throw new Error('Browser root must be a normalized absolute path');
+  return path.join(root, 'receipts');
 }
 
 function assertOwner(stat: { uid: number }): void {

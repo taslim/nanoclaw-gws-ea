@@ -23,6 +23,7 @@ import {
   browserQueueMigration,
   browserRecipesMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
   browserTakeoverMigration,
   browserTakeoverStopKindMigration,
 } from './migration.js';
@@ -129,7 +130,10 @@ beforeEach(async () => {
   await runMigrations(db);
   if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
   if (!(await db.hasTable('gws_ea_browser_action_trace'))) await browserRecipesMigration.up(db);
-  if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
+  if (!(await db.hasTable('gws_ea_browser_site_leases'))) {
+    await browserSiteLeasesMigration.up(db);
+    await browserSiteLeasesProfileMigration.up(db);
+  }
   if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
     await browserTakeoverMigration.up(db);
     await browserTakeoverStopKindMigration.up(db);

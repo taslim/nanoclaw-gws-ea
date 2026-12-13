@@ -5,8 +5,10 @@ import type { Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ChromeConnection } from './connection.js';
-import { JobWindows } from './windows.js';
+import { ErrandTabManager, JobWindows, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
+import { BrowserOperation } from './operation.js';
+import { attachModalController } from './vendor/modal-state.js';
 
 function fixture(injectPopup = false, failSetup = false) {
   const events = new EventEmitter();
@@ -60,6 +62,9 @@ function fixture(injectPopup = false, failSetup = false) {
     session: {
       async send(method: string, parameters: unknown) {
         sends.push({ method, parameters });
+        if (method === 'Browser.getWindowForTarget') {
+          return { windowId: 1 };
+        }
         if (method === 'Target.closeTarget') {
           const target = (parameters as { targetId: string }).targetId;
           await pages.find((page) => targets.get(page) === target)?.close();
@@ -122,7 +127,7 @@ describe('quiet job windows', () => {
     const [first, second] = await Promise.all([windows.pageForJob('first'), windows.pageForJob('second')]);
     expect(first).not.toBe(second);
     expect(await windows.pageForJob('first')).toBe(first);
-    expect(sends).toEqual(
+    expect(sends.filter((entry) => entry.method === 'Target.createTarget')).toEqual(
       Array.from({ length: 2 }, () => ({
         method: 'Target.createTarget',
         parameters: { url: 'about:blank', newWindow: true, background: true },
@@ -154,17 +159,17 @@ describe('quiet job windows', () => {
 
     const page = await windows.pageForJob('job');
     expect(windows.existingPageForJob('job')).toBe(page);
-    expect(sends).toHaveLength(1);
+    expect(sends.filter((entry) => entry.method === 'Target.createTarget')).toHaveLength(1);
 
     await page.close();
     expect(windows.existingPageForJob('job')).toBeUndefined();
-    expect(sends).toHaveLength(1);
+    expect(sends.filter((entry) => entry.method === 'Target.createTarget')).toHaveLength(1);
 
     const second = await windows.pageForJob('job-two');
     expect(windows.existingPageForJob('job-two')).toBe(second);
     await windows.closeJob('job-two');
     expect(windows.existingPageForJob('job-two')).toBeUndefined();
-    expect(sends).toHaveLength(2);
+    expect(sends.filter((entry) => entry.method === 'Target.createTarget')).toHaveLength(2);
   });
 
   it('has no OS focus, foreground-target or trace path in runtime source', async () => {
@@ -176,5 +181,116 @@ describe('quiet job windows', () => {
       );
       expect(source, name).not.toMatch(/\bpage\.route\s*\(|\bcontext\.newPage\s*\(/);
     }
+  });
+
+  it('splits popup tab focus by audience, restores opener on close, and enforces 8-tab cap', async () => {
+    const { windows } = fixture();
+    expect(windows).toBeInstanceOf(ErrandTabManager);
+    const mainPage = await windows.pageForJob('errand-1');
+    const makePopup = (url = 'https://oauth.example/login'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      return {
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+    };
+
+    const popup = makePopup();
+    const initialTabId = windows.tabsForErrand('errand-1')[0]?.tabId ?? null;
+    const attached = await windows.attachPopup('errand-1', popup, initialTabId);
+    expect(attached.attached).toBe(true);
+    if (!attached.attached) return;
+
+    // Human viewer follows popup automatically; agent active tab stays explicit on mainPage.
+    expect(windows.activeTabForViewer('errand-1')).toBe(popup);
+    expect(windows.activeTabForAgent('errand-1')).toBe(mainPage);
+    expect(windows.lastOpenedTabId('errand-1')).toBe(attached.tabId);
+
+    // Explicit agent tab selection switches agent tab and clears lastOpenedTabId.
+    expect(windows.selectAgentTab('errand-1', attached.tabId)).toBe(popup);
+    expect(windows.activeTabForAgent('errand-1')).toBe(popup);
+    expect(windows.lastOpenedTabId('errand-1')).toBeNull();
+
+    // Closing popup restores focus to opener tab.
+    await popup.close();
+    expect(windows.activeTabForViewer('errand-1')).toBe(mainPage);
+    expect(windows.activeTabForAgent('errand-1')).toBe(mainPage);
+
+    // Disallowed popup schemes are rejected and closed immediately.
+    const badPopup = makePopup('file:///etc/passwd');
+    expect(await windows.attachPopup('errand-1', badPopup, initialTabId)).toEqual({
+      attached: false,
+      reason: 'disallowed_scheme',
+    });
+    expect(badPopup.isClosed()).toBe(true);
+
+    // Popup storm beyond MAX_TABS_PER_ERRAND closes excess tabs cleanly.
+    for (let i = 1; i < MAX_TABS_PER_ERRAND; i++) {
+      expect(
+        (await windows.attachPopup('errand-1', makePopup(`https://shop.example/p/${i}`), initialTabId)).attached,
+      ).toBe(true);
+    }
+    const overflow = makePopup('https://shop.example/overflow');
+    expect(await windows.attachPopup('errand-1', overflow, initialTabId)).toEqual({
+      attached: false,
+      reason: 'max_tabs_reached',
+    });
+    expect(overflow.isClosed()).toBe(true);
+    await windows.close();
+  });
+
+  it('captures confirm() dialogs via ModalState without auto-accepting and preserves live tabs on yieldForTakeover', async () => {
+    const pageEvents = new EventEmitter();
+    let closed = false;
+    const stopLoading = vi.fn(async () => ({}));
+    const fakePage = {
+      isClosed: () => closed,
+      on: pageEvents.on.bind(pageEvents),
+      once: pageEvents.once.bind(pageEvents),
+      off: pageEvents.off.bind(pageEvents),
+      context: () => ({
+        newCDPSession: async () => ({ send: stopLoading, detach: async () => undefined }),
+      }),
+      async close() {
+        closed = true;
+        pageEvents.emit('close');
+      },
+    } as unknown as Page;
+
+    const modalController = attachModalController(fakePage, { autoDismissDialogs: false });
+    const accept = vi.fn(async () => undefined);
+    const dismiss = vi.fn(async () => undefined);
+    const raced = modalController.raceAgainstModalStates(() => new Promise<string>(() => undefined));
+    pageEvents.emit('dialog', {
+      type: () => 'confirm',
+      message: () => 'Complete payment?',
+      defaultValue: () => '',
+      accept,
+      dismiss,
+    });
+    const outcome = await raced;
+    expect(outcome.ok).toBe(false);
+    expect(accept).not.toHaveBeenCalled();
+    expect(dismiss).not.toHaveBeenCalled();
+    if (!outcome.ok && outcome.modal.kind === 'dialog') {
+      expect(outcome.modal.dialogType).toBe('confirm');
+      await modalController.resolveDialog(outcome.modal.id, { accept: false });
+      expect(dismiss).toHaveBeenCalledOnce();
+    }
+
+    const op = new BrowserOperation(Date.now() + 5_000);
+    op.ownPage(fakePage);
+    op.yieldForTakeover();
+    await op.finish();
+    expect(closed).toBe(false);
+    expect(stopLoading).toHaveBeenCalledWith('Page.stopLoading');
   });
 });

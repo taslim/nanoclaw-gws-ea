@@ -16,6 +16,8 @@ interface PagePrivacyState {
   activeSecrets: Set<string>;
   unboundSecretDocuments: Set<string>;
   secretDocumentLoaders: Set<string>;
+  /** Loaders tainted by a host-filled secret or a scrubbed non-empty secret field; never cleared on handback. */
+  permanentSecretDocumentLoaders: Set<string>;
 }
 const pages = new WeakMap<Page, PagePrivacyState>();
 const documentIdentity = Symbol('browser document');
@@ -47,6 +49,7 @@ function stateFor(page: Page): PagePrivacyState {
       activeSecrets: new Set(),
       unboundSecretDocuments: new Set(),
       secretDocumentLoaders: new Set(),
+      permanentSecretDocumentLoaders: new Set(),
     };
     pages.set(page, state);
   }
@@ -148,7 +151,10 @@ export async function registerPagePaymentSecrets(
   }
   try {
     const loaders = await documentLoaders(page);
-    for (const loader of loaders) state.secretDocumentLoaders.add(loader);
+    for (const loader of loaders) {
+      state.secretDocumentLoaders.add(loader);
+      state.permanentSecretDocumentLoaders.add(loader);
+    }
     if (loaders.size > 0) {
       for (const value of values) state.unboundSecretDocuments.delete(value);
     }
@@ -286,8 +292,95 @@ export async function mainDocumentLoader(page: Page): Promise<string | undefined
 export async function bindPageSecretDocuments(page: Page, value: string): Promise<void> {
   const state = stateFor(page);
   const loaders = await documentLoaders(page);
-  for (const loader of loaders) state.secretDocumentLoaders.add(loader);
+  for (const loader of loaders) {
+    state.secretDocumentLoaders.add(loader);
+    state.permanentSecretDocumentLoaders.add(loader);
+  }
   if (loaders.size) state.unboundSecretDocuments.delete(value);
+}
+
+/**
+ * Post-takeover conservative secret scrub: scans all frames for secret fields, blanks any
+ * non-empty password/OTP/card inputs, and permanently retains document taint for any loader
+ * where a host-filled secret was present or a non-empty secret field was scrubbed (or unreadable).
+ */
+export async function scrubTakeoverSecretInputs(page: Page): Promise<{
+  readonly scrubbedCount: number;
+  readonly unreadableFrame: boolean;
+  readonly permanentlyTainted: boolean;
+}> {
+  const state = stateFor(page);
+  let scrubbedCount = 0;
+  let unreadableFrame = false;
+  try {
+    const found = await collectSecretFields(page, { takeover: true });
+    if (found) scrubbedCount += 1;
+  } catch (error) {
+    if (error instanceof ControlFactsUnavailableError) {
+      unreadableFrame = true;
+    } else {
+      throw error;
+    }
+  }
+
+  for (const frame of page.frames()) {
+    try {
+      const cleared = await frame.evaluate<number>(`(() => {
+        const sensitiveName = /pass(?:word|code|phrase)|otp|one.?time|2fa|mfa|pin|cvv|cvc|csc|card.?num|cc-number|cc-csc|security.?code|ssn|routing|account.?num/iu;
+        let count = 0;
+        const visit = (root) => {
+          for (const el of root.querySelectorAll('input,textarea')) {
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+            const descriptor = (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + autocomplete;
+            const isSensitive =
+              type === 'password' ||
+              autocomplete.includes('current-password') ||
+              autocomplete.includes('new-password') ||
+              autocomplete.includes('one-time-code') ||
+              autocomplete.includes('cc-') ||
+              sensitiveName.test(descriptor);
+            if (isSensitive && typeof el.value === 'string' && el.value.length > 0) {
+              el.value = '';
+              count += 1;
+            }
+          }
+          for (const node of root.querySelectorAll('*')) {
+            if (node.shadowRoot) visit(node.shadowRoot);
+          }
+        };
+        visit(document);
+        return count;
+      })()`);
+      scrubbedCount += cleared;
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable cross-origin frame fails closed
+    } catch {
+      unreadableFrame = true;
+    }
+  }
+
+  let currentLoaders = new Set<string>();
+  try {
+    currentLoaders = await documentLoaders(page);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable loader tree fails closed
+  } catch {
+    unreadableFrame = true;
+  }
+
+  if (scrubbedCount > 0 || unreadableFrame) {
+    for (const loader of currentLoaders) {
+      state.secretDocumentLoaders.add(loader);
+      state.permanentSecretDocumentLoaders.add(loader);
+    }
+  }
+
+  const permanentlyTainted =
+    unreadableFrame ||
+    scrubbedCount > 0 ||
+    state.activeSecrets.size > 0 ||
+    [...currentLoaders].some((loader) => state.permanentSecretDocumentLoaders.has(loader));
+
+  return { scrubbedCount, unreadableFrame, permanentlyTainted };
 }
 const SECRET_URL_PARAM_SOURCE =
   '(?:[\\w-]*(?:token|code|key|ticket|auth|secret|credential|signature|reservation)|cf_chl_[\\w-]*|session|sid|jwt|nonce|otp|[\\w-]*captcha[\\w-]*response)';
@@ -461,11 +554,17 @@ export async function collectSecretFields(page: Page, options?: { readonly takeo
 async function hostSecretOnPage(page: Page): Promise<boolean> {
   const state = stateFor(page);
   if (state.activeSecrets.size || state.unboundSecretDocuments.size) return true;
-  if (!state.secretDocumentLoaders.size) return false;
+  if (!state.secretDocumentLoaders.size && !state.permanentSecretDocumentLoaders.size) return false;
   try {
     const loaders = await documentLoaders(page);
-    return !loaders.size || [...loaders].some((loader) => state.secretDocumentLoaders.has(loader));
-  } catch (_error) {
+    return (
+      !loaders.size ||
+      [...loaders].some(
+        (loader) => state.secretDocumentLoaders.has(loader) || state.permanentSecretDocumentLoaders.has(loader),
+      )
+    );
+    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable loader tree fails closed
+  } catch {
     return true;
   }
 }

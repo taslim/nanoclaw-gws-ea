@@ -31,6 +31,7 @@ import {
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
   browserTakeoverMigration,
   browserTakeoverStopKindMigration,
 } from './migration.js';
@@ -127,6 +128,7 @@ registerMigration(browserTakeoverMigration);
 registerMigration(browserTakeoverStopKindMigration);
 registerMigration(browserPaymentIntentsMigration);
 registerMigration(browserErrandsMigration);
+registerMigration(browserSiteLeasesProfileMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();

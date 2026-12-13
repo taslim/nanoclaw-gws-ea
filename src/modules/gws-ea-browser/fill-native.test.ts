@@ -32,7 +32,7 @@ import { readPageControlFacts } from './control-facts.js';
 
 import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets } from './fill.js';
 import './merchant-signatures.js';
-import { browserConsentMigration, browserSiteLeasesMigration } from './migration.js';
+import { browserConsentMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
 import { answerSignInReply, executeSignInCode, recoverBrowserSignInMail } from './sign-in-mail.js';
 import { createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
@@ -344,7 +344,9 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(logins.store);
     useAvailableBrowser();
     vi.stubEnv('GWS_EA_BROWSER_ROOT', join(root, 'browser'));
-    await browserSiteLeasesMigration.up(await initSqliteTestDb());
+    const initDb = await initSqliteTestDb();
+    await browserSiteLeasesMigration.up(initDb);
+    await browserSiteLeasesProfileMigration.up(initDb);
     await browserSignInMigration.up(getDb());
     await browserSignInAssistantOnlyMigration.up(getDb());
     await getDb().exec(

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
@@ -9,8 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
-import { browserPaths, ensureBrowserPaths } from './paths.js';
-import { BrowserRuntime } from './runtime.js';
+import { browserPaths, ensureBrowserPaths, legacyBrowserPaths, profileBrowserPaths } from './paths.js';
+import { BrowserRuntime, GuestContextLostError } from './runtime.js';
 
 let root: string;
 let file: string;
@@ -41,6 +41,7 @@ function setupOwnedChrome() {
     });
     return { child: child as ChildProcess, debuggerPort: 45679 };
   });
+  vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
   vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
   vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
   vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
@@ -118,5 +119,90 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(disconnected).toHaveBeenCalledTimes(2);
     await runtime.stop();
     expect(disconnected).toHaveBeenCalledTimes(2);
+  });
+
+  it('launches separate principal and assistant Chrome profiles and migrates legacy profile after retiring old Chrome', async () => {
+    keptJobs.add('errand-p');
+    keptJobs.add('errand-a');
+    keptJobs.add('errand-g');
+    const legacy = legacyBrowserPaths(file);
+    await mkdir(path.join(legacy.profileDir, 'Default'), { recursive: true });
+    await writeFile(path.join(legacy.profileDir, 'Default', 'Cookies'), 'legacy-cookie');
+
+    const retire = vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    const spawnedPaths: string[] = [];
+    const browsers: EventEmitter[] = [];
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async (input) => {
+      spawnedPaths.push(input.paths.profileDir);
+      const child = Object.assign(new EventEmitter(), {
+        pid: 30000 + spawnedPaths.length,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 46000 + spawnedPaths.length };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      browsers.push(events);
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-p', 'principal');
+    await runtime.pageForErrand('errand-a', 'assistant');
+
+    expect(retire).toHaveBeenCalledWith(expect.objectContaining({ profileDir: legacy.profileDir }), process.execPath);
+    const migratedPrincipal = profileBrowserPaths(file, 'principal');
+    const assistantPaths = profileBrowserPaths(file, 'assistant');
+    expect((await lstat(path.join(migratedPrincipal.profileDir, 'Default', 'Cookies'))).isFile()).toBe(true);
+    expect(spawnedPaths).toEqual([migratedPrincipal.profileDir, assistantPaths.profileDir]);
+    expect(runtime.state().profiles).toMatchObject({
+      principal: { state: 'running', debuggerPort: 46001 },
+      assistant: { state: 'running', debuggerPort: 46002 },
+    });
+
+    // Ephemeral guest errand runs in assistant Chrome and reports explicit GuestContextLostError after disconnect.
+    await runtime.pageForErrand('errand-g', 'guest');
+    expect(spawnedPaths).toHaveLength(2);
+    browsers[1]?.emit('disconnected');
+    expect(runtime.isGuestPageLost('errand-g')).toBe(true);
+    await expect(runtime.pageForErrand('errand-g', 'guest')).rejects.toThrow(GuestContextLostError);
   });
 });

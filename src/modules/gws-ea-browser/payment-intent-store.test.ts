@@ -7,6 +7,7 @@ import {
   browserPurchaseMigration,
   browserQueueMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
 } from './migration.js';
 import { OPERATIONAL_CODES } from './operational-codes.js';
 import { derivePaymentIdempotencyKey, PaymentIntentStore, type ClaimCreatingInput } from './payment-intent-store.js';
@@ -95,7 +96,10 @@ function baseClaim(jobId: string, overrides: Partial<ClaimCreatingInput> = {}): 
 beforeEach(async () => {
   db = await initTestDb();
   await runMigrations(db);
-  if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
+  if (!(await db.hasTable('gws_ea_browser_site_leases'))) {
+    await browserSiteLeasesMigration.up(db);
+    await browserSiteLeasesProfileMigration.up(db);
+  }
   if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
   if (!(await db.hasTable('gws_ea_browser_authorities'))) await browserPurchaseMigration.up(db);
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) await browserPaymentIntentsMigration.up(db);

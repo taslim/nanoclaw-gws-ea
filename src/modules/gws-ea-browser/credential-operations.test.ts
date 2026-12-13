@@ -642,7 +642,11 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     }
   };
   const holdSite = (at = new Date().toISOString()) =>
-    getDb().run("INSERT INTO gws_ea_browser_site_leases VALUES ('shop.example', ?, 'active', ?)", job.thread_id, at);
+    getDb().run(
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES ('shop.example', ?, 'active', ?)",
+      job.thread_id,
+      at,
+    );
   const lease = () =>
     getDb().get<{ job_id: string }>("SELECT job_id FROM gws_ea_browser_site_leases WHERE site = 'shop.example'");
   /** A signup the website may or may not have taken. */

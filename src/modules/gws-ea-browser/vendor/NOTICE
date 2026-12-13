@@ -1,0 +1,7 @@
+Third-Party Notices for src/modules/gws-ea-browser/vendor/
+==========================================================
+
+1. modal-state.ts
+   Adapted from Microsoft Playwright MCP (https://github.com/microsoft/playwright-mcp)
+   Copyright (c) Microsoft Corporation.
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).

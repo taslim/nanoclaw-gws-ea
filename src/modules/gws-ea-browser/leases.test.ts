@@ -13,7 +13,12 @@ import {
   SiteLeaseStore,
   takeoverSiteHeldByOther,
 } from './leases.js';
-import { browserSiteLeasesMigration, browserTakeoverMigration, browserTakeoverStopKindMigration } from './migration.js';
+import {
+  browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
+  browserTakeoverMigration,
+  browserTakeoverStopKindMigration,
+} from './migration.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -26,6 +31,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'browser-leases-'));
   db = new SqliteDriver(new Database(path.join(root, 'leases.db')));
   await browserSiteLeasesMigration.up(db);
+  await browserSiteLeasesProfileMigration.up(db);
   const fixture = testLoginStore(path.join(root, 'browser'));
   vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(fixture.store);
   attempts = new CredentialAttempts({ store: fixture.store });
@@ -39,18 +45,28 @@ afterEach(async () => {
 });
 
 describe('persistent browser site leases', () => {
-  it('serializes a registrable domain but runs different domains concurrently', async () => {
-    expect(await leases.acquire('first', 'https://shop.example.co.uk/')).toMatchObject({
+  it('serializes a registrable domain within a profile, isolates assistant vs principal, and exempts ephemeral guest', async () => {
+    expect(await leases.acquire('first', 'https://shop.example.co.uk/', 'principal')).toMatchObject({
       acquired: true,
       site: 'example.co.uk',
     });
-    expect(await leases.acquire('second', 'https://www.example.co.uk/')).toMatchObject({
+    expect(await leases.acquire('second', 'https://www.example.co.uk/', 'principal')).toMatchObject({
       acquired: false,
       site: 'example.co.uk',
     });
-    expect(await leases.acquire('second', 'https://another.example/')).toMatchObject({ acquired: true });
-    expect(await leases.release('first')).toEqual(['second']);
-    expect(await leases.acquire('second', 'https://www.example.co.uk/')).toMatchObject({ acquired: true });
+    // Assistant profile holds an independent lease namespace on the exact same domain.
+    expect(await leases.acquire('assistant-1', 'https://www.example.co.uk/', 'assistant')).toMatchObject({
+      acquired: true,
+      site: 'example.co.uk',
+    });
+    // Ephemeral guest contexts bypass persistent site leases completely.
+    expect(await leases.acquire('guest-1', 'https://www.example.co.uk/', 'guest')).toMatchObject({
+      acquired: true,
+      site: 'example.co.uk',
+    });
+    expect(await leases.acquire('second', 'https://another.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.release('first', undefined, undefined, 'principal')).toEqual(['second']);
+    expect(await leases.acquire('second', 'https://www.example.co.uk/', 'principal')).toMatchObject({ acquired: true });
   });
   it('releases idle leases when a job waits elsewhere but retains purchase holds', async () => {
     await leases.acquire('first', 'https://alpha.example/');

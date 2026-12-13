@@ -30,7 +30,12 @@ import { BrowserStore } from '../db.js';
 import { setBrowserAdmissionReady } from '../group.js';
 import { createBrowserQueue } from '../index.js';
 import { prepareMerchantPage } from '../merchant-read.js';
-import { browserConsentMigration, browserRecipesMigration, browserSiteLeasesMigration } from '../migration.js';
+import {
+  browserConsentMigration,
+  browserRecipesMigration,
+  browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
+} from '../migration.js';
 import { observePage } from '../observe.js';
 import { refIn, type OpenWebFixture } from '../open-web-native-fixture.js';
 import { registerBrowserPurchaseDelivery, resumeBrowserPurchaseCommits } from '../purchase.js';
@@ -62,7 +67,12 @@ export async function jobDb(...jobs: string[]): Promise<SqliteDriver> {
   const db = new SqliteDriver(new Database(':memory:'));
   await db.exec('CREATE TABLE gws_ea_browser_jobs(id TEXT PRIMARY KEY)');
   for (const job of jobs) await db.run('INSERT INTO gws_ea_browser_jobs VALUES(?)', job);
-  for (const migration of [browserSiteLeasesMigration, browserConsentMigration, browserRecipesMigration])
+  for (const migration of [
+    browserSiteLeasesMigration,
+    browserSiteLeasesProfileMigration,
+    browserConsentMigration,
+    browserRecipesMigration,
+  ])
     await migration.up(db);
   await db.exec('CREATE TABLE gws_ea_browser_requests(answer_json TEXT,job_id TEXT,started_at TEXT,action TEXT)');
   return db;

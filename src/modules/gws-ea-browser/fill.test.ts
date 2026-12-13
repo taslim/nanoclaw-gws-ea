@@ -5,7 +5,7 @@ import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import '../gws-ea-profile/index.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { BrowserStore } from './db.js';
-import { browserSiteLeasesMigration } from './migration.js';
+import { browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { SiteLeaseStore } from './leases.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Page } from 'playwright-core';
@@ -37,7 +37,9 @@ const SECRET = 'fixture-secret-must-stay-host-only';
 let directory: string;
 let storeFixture: ReturnType<typeof testLoginStore>;
 beforeEach(async () => {
-  await browserSiteLeasesMigration.up(await initSqliteTestDb());
+  const initDb = await initSqliteTestDb();
+  await browserSiteLeasesMigration.up(initDb);
+  await browserSiteLeasesProfileMigration.up(initDb);
   directory = await mkdtemp(path.join(os.tmpdir(), 'fill-store-'));
   storeFixture = testLoginStore(path.join(directory, 'browser'));
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(storeFixture.store);
@@ -669,6 +671,7 @@ vi.mock('./control-facts.js', async (original) => ({
 it('leases the iframe login site before resolving its secret so another errand waits', async () => {
   const db = new SqliteDriver(new Database(':memory:'));
   await browserSiteLeasesMigration.up(db);
+  await browserSiteLeasesProfileMigration.up(db);
   try {
     const f = fixture('https://identity.example');
     f.page.url = () => 'https://shop.example/login';

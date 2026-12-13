@@ -15,6 +15,7 @@ import {
   browserPurchaseMigration,
   browserQueueMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
   browserWatchAddressMigration,
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
@@ -84,6 +85,7 @@ beforeEach(async () => {
   db = await initTestDb();
   await runMigrations(db);
   await browserSiteLeasesMigration.up(db);
+  await browserSiteLeasesProfileMigration.up(db);
   await browserQueueMigration.up(db);
   await browserPurchaseMigration.up(db);
   await browserWatchesMigration.up(db);
@@ -105,6 +107,7 @@ describe('browserErrandsMigration', () => {
     db = await initTestDb();
     await runMigrations(db);
     await browserSiteLeasesMigration.up(db);
+    await browserSiteLeasesProfileMigration.up(db);
     await browserQueueMigration.up(db);
     await browserPurchaseMigration.up(db);
     await browserPaymentIntentsMigration.up(db);

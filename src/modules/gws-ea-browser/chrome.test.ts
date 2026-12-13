@@ -49,6 +49,7 @@ describe('dedicated Chrome profile and launch', () => {
         `--user-data-dir=${paths.profileDir}`,
         '--proxy-server=http://127.0.0.1:45678',
         '--proxy-bypass-list=<-loopback>',
+        '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
         '--no-startup-window',
         '--disable-quic',
         '--deny-permission-prompts',
@@ -56,6 +57,7 @@ describe('dedicated Chrome profile and launch', () => {
         '--disable-back-forward-cache',
       ]),
     );
+    expect(launch.args).not.toContain('--block-new-web-contents');
     expect(
       launch.args.some((arg) =>
         /--(?:remote-debugging-pipe|disable-notifications|enable-automation|remote-allow-origins|headless)|AutomationControlled|CDPScreenshotNewSurface/.test(

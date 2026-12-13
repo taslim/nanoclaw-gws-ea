@@ -38,7 +38,9 @@ export type CapturedHold = (request: HeldRequest) => ((resource: string) => void
 /** A page's policy as it stood when one request paused. */
 export interface CapturedPolicy {
   /** A credential fill holds submissions across every target from before its input callbacks run. */
+  /** Optional submission hold: returns a refusal callback when refusing a request during a credential or payment hold. */
   readonly hold?: CapturedHold;
+  readonly blockPopups?: boolean;
   /** An ordinary action or security check covers script requests in every frame, including new targets. */
   readonly scriptHold?: CapturedHold;
   readonly stripReferrer?: boolean;
@@ -51,9 +53,12 @@ export interface GuardedPage {
   /** Runs synchronously when a request pauses, so later scope changes cannot reach its decision. */
   capture(): CapturedPolicy;
 }
+export interface GuardedPageRegistrationOptions {
+  readonly windowId?: number;
+}
 export interface DocumentGate {
   /** `targetId` is the page target id, which is also its main frame's id. Returns the unregistration. */
-  register(targetId: string, page: GuardedPage): () => void;
+  register(targetId: string, page: GuardedPage, options?: GuardedPageRegistrationOptions): () => void;
 }
 
 interface TargetFacts {
@@ -131,23 +136,46 @@ function serviceWorkerScript(headers: Record<string, string>): boolean {
 async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
   const session = await browser.newBrowserCDPSession();
   const pages = new Map<string, GuardedPage>();
+  const windowOwners = new Map<number, Set<GuardedPage>>();
   // Frames already traced to their guarded page. Pruned to what some page still hosts after each full read.
   const frames = new Map<string, GuardedPage>();
   const guarded = (): GuardedPage[] => [...new Set(pages.values())];
   const targetInfo = async (targetId: string): Promise<TargetFacts> =>
     (await withinTime(session.send('Target.getTargetInfo', { targetId }), PROTOCOL_READ_TIMEOUT_MS)).targetInfo;
+  const windowForTarget = async (targetId: string): Promise<number | undefined> => {
+    try {
+      const response = await withinTime(
+        session.send('Browser.getWindowForTarget', { targetId }),
+        PROTOCOL_READ_TIMEOUT_MS,
+      );
+      return typeof response.windowId === 'number' ? response.windowId : undefined;
+      // eslint-disable-next-line no-catch-all/no-catch-all -- Unavailable window lookup fails closed when guarded pages exist.
+    } catch {
+      return undefined;
+    }
+  };
 
-  const ownerOfTarget = (info: TargetFacts, visited: Set<string>, search: boolean): Promise<Owner> => {
+  const ownerOfTarget = async (info: TargetFacts, visited: Set<string>, search: boolean): Promise<Owner> => {
     if (info.type === 'page') {
       // A prerendered page is refused, so its activation falls back to a navigation the gate decides.
-      if (info.subtype === 'prerender') return Promise.resolve({ refuse: [] });
-      // A window decides under its opener; only a page nobody opened is unguarded.
+      if (info.subtype === 'prerender') return { refuse: [] };
       const opener = info.openerFrameId ?? info.openerId;
-      return opener ? ownerOf(opener, visited, search) : Promise.resolve('unguarded');
+      if (opener) return ownerOf(opener, visited, search);
+      if (pages.size === 0) return 'unguarded';
+      // Same-window rel="noopener" popups inherit their window's sole guarded errand; ambiguous or foreign targets fail closed.
+      const windowId = await windowForTarget(info.targetId);
+      if (windowId !== undefined) {
+        const owners = windowOwners.get(windowId);
+        if (owners && owners.size === 1) {
+          const sole = owners.values().next().value;
+          if (sole) return { page: sole };
+        }
+      }
+      return { refuse: guarded() };
     }
     if (info.type === 'iframe' && info.parentFrameId) return ownerOf(info.parentFrameId, visited, search);
     // A worker, or any other target, is no page's frame.
-    return Promise.resolve({ refuse: info.type === 'iframe' ? guarded() : [] });
+    return { refuse: info.type === 'iframe' ? guarded() : [] };
   };
 
   const ownerOf = async (frameId: string, visited = new Set<string>(), search = true): Promise<Owner> => {
@@ -307,6 +335,36 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         for (const page of owner.refuse) captured.get(page)?.refuse();
         return { allow: false };
       }
+      // Block non-HTTP(S)/about/data document schemes fail-closed.
+      if (URL.canParse(event.request.url)) {
+        const protocol = new URL(event.request.url).protocol;
+        if (!['http:', 'https:', 'about:', 'data:', 'blob:'].includes(protocol)) return { allow: false };
+      }
+      // A page whose guard registered after this request paused had none when it paused.
+      const policy = captured.get(owner.page);
+      if (!policy) return { allow: true };
+      // Block new popup document navigations while a credential or payment submission hold is active.
+      if (!topOf && (policy.blockPopups || policy.hold) && event.frameId) {
+        const popupRefused =
+          policy.blockPopups === true ||
+          Boolean(
+            policy.hold?.({
+              method: event.request.method,
+              url: event.request.url,
+              headers: event.request.headers,
+              body: extractHeldRequestBody(event.request),
+            }),
+          );
+        if (popupRefused) {
+          try {
+            const frameInfo = await targetInfo(event.frameId);
+            if (frameInfo.type === 'page') return { allow: false };
+            // eslint-disable-next-line no-catch-all/no-catch-all -- Non-target child iframes continue to policy.decide.
+          } catch {
+            // Subframe not a separate page target; proceed to policy.decide.
+          }
+        }
+      }
       let docBody: { readonly value: string | undefined } | undefined;
       const document: PausedDocument = {
         url: event.request.url,
@@ -318,9 +376,6 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         },
         topLevel: topOf === owner.page,
       };
-      // A page whose guard registered after this request paused had none when it paused.
-      const policy = captured.get(owner.page);
-      if (!policy) return { allow: true };
       const decision = await policy.decide(document);
       return decision.allow && policy.stripReferrer
         ? { allow: true, headers: withoutReferrer(document.headers) }
@@ -336,10 +391,26 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
     patterns: [{ requestStage: 'Request' }],
   });
   return {
-    register(targetId, page) {
+    register(targetId, page, options) {
       pages.set(targetId, page);
+      const windowId = options?.windowId;
+      if (windowId !== undefined) {
+        let owners = windowOwners.get(windowId);
+        if (!owners) {
+          owners = new Set();
+          windowOwners.set(windowId, owners);
+        }
+        owners.add(page);
+      }
       return () => {
         if (pages.get(targetId) === page) pages.delete(targetId);
+        if (windowId !== undefined) {
+          const owners = windowOwners.get(windowId);
+          if (owners) {
+            owners.delete(page);
+            if (owners.size === 0) windowOwners.delete(windowId);
+          }
+        }
         for (const [frameId, owner] of frames) if (owner === page) frames.delete(frameId);
       };
     },

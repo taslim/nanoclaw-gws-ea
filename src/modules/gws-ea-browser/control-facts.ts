@@ -5,6 +5,21 @@
 import { randomUUID } from 'node:crypto';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
+import {
+  PAYMENT_FRAME,
+  isPaymentFrameUrl,
+  isStripePaymentFrameUrl,
+  hasProcessorHint,
+  hostedCheckoutHost,
+  paymentDestinationSitesForCardFrames,
+} from './payment-destinations.js';
+export {
+  isPaymentFrameUrl,
+  isStripePaymentFrameUrl,
+  hasProcessorHint,
+  hostedCheckoutHost,
+  paymentDestinationSitesForCardFrames,
+};
 
 import {
   CODE_MAX_LENGTH,
@@ -200,107 +215,6 @@ export const PAYMENT_VOCABULARY = {
   savedCard: PAGE_VOCABULARY.savedCard,
   expressPay: PAGE_VOCABULARY.expressPay,
 } as const;
-
-/**
- * Processor frames that take payment details or an express payment, by host and path. Metrics, messaging,
- * address and sign-in frames from the same processors are not payment methods.
- */
-const PAYMENT_FRAME =
-  /^(?:js\.stripe\.com\/v3\/elements-inner-(?![\w-]*(?:messag|address|authentication|affirm|afterpay|klarna))|checkout\.stripe\.com\/|[\w-]+\.adyen\.com\/checkoutshopper\/(?:securedfields|assets\/html)\/|assets\.braintreegateway\.com\/web\/[\w.-]+\/html\/hosted-fields-frame|(?:accept|secure|test)\.authorize\.net\/|(?:www\.)?paypal\.com\/smart\/(?:card-fields|buttons))/iu;
-
-const STRIPE_PAYMENT_FRAME =
-  /^(?:js\.stripe\.com\/v3\/elements-inner-(?![\w-]*(?:messag|address|authentication|affirm|afterpay|klarna))|checkout\.stripe\.com\/)/iu;
-
-export function isPaymentFrameUrl(rawUrl: string): boolean {
-  if (!URL.canParse(rawUrl)) return false;
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:') return false;
-  return PAYMENT_FRAME.test(`${parsed.host}${parsed.pathname}`);
-}
-
-export function isStripePaymentFrameUrl(rawUrl: string): boolean {
-  if (!URL.canParse(rawUrl)) return false;
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== 'https:') return false;
-  return STRIPE_PAYMENT_FRAME.test(`${parsed.host}${parsed.pathname}`);
-}
-
-const PROCESSOR_HINTS: readonly (readonly string[])[] = [
-  ['stripe.com', 'stripe.network'],
-  ['adyen.com', 'adyenpayments.com'],
-  ['braintreegateway.com', 'braintree-api.com'],
-  ['authorize.net'],
-  ['squareup.com', 'squareupsandbox.com'],
-  ['checkout.com'],
-  ['worldpay.com'],
-  ['cybersource.com'],
-  ['mollie.com'],
-  ['razorpay.com'],
-];
-
-const CARD_FRAME_FAMILIES = [...PROCESSOR_HINTS, ['paypal.com'], ['shop.app', 'shopify.com']];
-const HOSTED_CHECKOUTS = [
-  'paypal.com',
-  'shop.app',
-  'pay.shopify.com',
-  'klarna.com',
-  'klarnaservices.com',
-  'affirm.com',
-  'afterpay.com',
-  'clearpay.co.uk',
-  'pay.google.com',
-  'payments.google.com',
-  'pay.amazon.com',
-  'payments.amazon.com',
-  'pay-api.amazon.com',
-];
-
-function normalizedHost(host: string): string {
-  return host.toLowerCase().replace(/\.$/u, '');
-}
-
-function hostMatches(host: string, domains: readonly string[]): boolean {
-  return domains.some((domain) => host === domain || host.endsWith('.' + domain));
-}
-
-export function hasProcessorHint(host: string): boolean {
-  const name = normalizedHost(host);
-  return PROCESSOR_HINTS.some((family) => hostMatches(name, family));
-}
-
-/** Hosted checkouts keep the merchant's purchase block even when their API names are ambiguous. */
-export function hostedCheckoutHost(host: string): boolean {
-  return hasProcessorHint(host) || hostMatches(normalizedHost(host), HOSTED_CHECKOUTS);
-}
-
-/**
- * Derives the exact set of HTTPS registrable domains permitted to receive PAN/CVC submissions, based strictly on
- * the origins hosting `card_number` and `cvc`. Never widened by billing/postal/commit frames; fails closed on
- * non-HTTPS or mismatched untrusted origins.
- */
-export function paymentDestinationSitesForCardFrames(
-  cardNumberOrigin: string,
-  cvcOrigin: string,
-  checkoutSite: string,
-): ReadonlySet<string> | undefined {
-  if (!URL.canParse(cardNumberOrigin) || !URL.canParse(cvcOrigin)) return undefined;
-  const cardUrl = new URL(cardNumberOrigin);
-  const cvcUrl = new URL(cvcOrigin);
-  if (cardUrl.protocol !== 'https:' || cvcUrl.protocol !== 'https:') return undefined;
-  const normalizedCheckout = checkoutSite.toLowerCase();
-  const resolveFrameFamily = (url: URL): { readonly key: string; readonly sites: readonly string[] } | undefined => {
-    const host = normalizedHost(url.hostname);
-    const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(host, domains));
-    if (family) return { key: `processor:${family[0]}`, sites: family };
-    const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
-    if (site && site === normalizedCheckout) return { key: `merchant:${site}`, sites: [site] };
-    return undefined;
-  };
-  const cardFamily = resolveFrameFamily(cardUrl);
-  const cvcFamily = resolveFrameFamily(cvcUrl);
-  if (!cardFamily || !cvcFamily || cardFamily.key !== cvcFamily.key) return undefined;
-  return new Set(cardFamily.sites);
-}
 
 /** Chat-widget providers, recognized for a child frame only. */
 const CHAT_PROVIDERS: ReadonlySet<string> = new Set([

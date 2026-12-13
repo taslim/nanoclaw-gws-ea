@@ -19,6 +19,7 @@ import * as loginStores from './login-store.js';
 import {
   browserQueueMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
   browserTakeoverMigration,
   browserTakeoverStopKindMigration,
 } from './migration.js';
@@ -144,7 +145,10 @@ describe('takeover /browser HTTP pages and mount contract', () => {
 
     const db = await initTestDb();
     await runMigrations(db);
-    if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
+    if (!(await db.hasTable('gws_ea_browser_site_leases'))) {
+      await browserSiteLeasesMigration.up(db);
+      await browserSiteLeasesProfileMigration.up(db);
+    }
     if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
     if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
       await browserTakeoverMigration.up(db);
@@ -491,7 +495,10 @@ describe.skipIf(!chromePath)(
 
       const db = await initTestDb();
       await runMigrations(db);
-      if (!(await db.hasTable('gws_ea_browser_site_leases'))) await browserSiteLeasesMigration.up(db);
+      if (!(await db.hasTable('gws_ea_browser_site_leases'))) {
+        await browserSiteLeasesMigration.up(db);
+        await browserSiteLeasesProfileMigration.up(db);
+      }
       if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
       if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) {
         await browserTakeoverMigration.up(db);

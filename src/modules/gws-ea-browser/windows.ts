@@ -1,34 +1,202 @@
-import type { Page } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
+import type { BrowserContext, Page } from 'playwright-core';
 
 import { createBackgroundPage, type ChromeConnection } from './connection.js';
 import { releaseBrowserUploads } from './files.js';
+import { hasLeanSubmissionHold } from './navigation-guard.js';
 
 const PAGE_CLOSE_TIMEOUT_MS = 5_000;
+export const MAX_TABS_PER_ERRAND = 8;
 
-/** One working page per job; target creation is serialized so simultaneous jobs cannot share a page event. */
-export class JobWindows {
-  private readonly pages = new Map<string, Page>();
+export interface ErrandTabInfo {
+  readonly tabId: string;
+  readonly page: Page;
+  readonly openerTabId: string | null;
+  readonly targetId: string | undefined;
+  readonly createdAt: string;
+}
+
+export interface ErrandTabSummary {
+  readonly tabId: string;
+  readonly url: string;
+  readonly openerTabId: string | null;
+  readonly activeForAgent: boolean;
+  readonly activeForViewer: boolean;
+}
+
+interface ErrandTabSet {
+  readonly errandId: string;
+  readonly tabs: ErrandTabInfo[];
+  agentActiveTabId: string;
+  viewerActiveTabId: string;
+  lastOpenedTabId: string | null;
+  windowId: number | undefined;
+}
+
+type TabChangeListener = (errandId: string, tabs: readonly ErrandTabSummary[]) => void;
+
+function isAllowedPopupScheme(url: string): boolean {
+  if (!url || url === 'about:blank') return true;
+  if (!URL.canParse(url)) return false;
+  const protocol = new URL(url).protocol;
+  return protocol === 'http:' || protocol === 'https:' || protocol === 'about:';
+}
+
+async function resolvePageTargetAndWindow(
+  connection: ChromeConnection,
+  context: BrowserContext,
+  page: Page,
+): Promise<{ readonly targetId: string | undefined; readonly windowId: number | undefined }> {
+  let targetId: string | undefined;
+  let windowId: number | undefined;
+  try {
+    if (typeof context?.newCDPSession === 'function') {
+      const cdp = await context.newCDPSession(page);
+      try {
+        const info = await cdp.send('Target.getTargetInfo');
+        targetId = info.targetInfo.targetId;
+      } finally {
+        await cdp.detach().catch(() => undefined);
+      }
+    }
+    if (targetId && typeof connection.session?.send === 'function') {
+      const win = await connection.session.send('Browser.getWindowForTarget', { targetId });
+      if (win && typeof win.windowId === 'number') windowId = win.windowId;
+    }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Test doubles or closed targets may omit window metadata.
+  } catch {
+    // Best-effort metadata lookup; callers fail closed when windowId is required.
+  }
+  return { targetId, windowId };
+}
+
+/**
+ * Multi-tab per-errand window manager.
+ *
+ * Splits tab switching by audience:
+ * - Human takeover viewers automatically follow newly opened popups (OAuth, 3DS, PayPal).
+ * - The browser agent's active tab stays explicit (`lastOpenedTabId` surfaces new tabs
+ *   without silently changing where agent actions dispatch).
+ */
+export class ErrandTabManager {
+  private readonly errands = new Map<string, ErrandTabSet>();
+  private readonly pageToErrand = new WeakMap<Page, { readonly errandId: string; readonly tabId: string }>();
+  private readonly listeners = new Set<TabChangeListener>();
+  private readonly context: BrowserContext;
   private opening: Promise<void> = Promise.resolve();
+  private readonly onContextPage: (page: Page) => void;
+  private detached = false;
 
-  constructor(private readonly connection: ChromeConnection) {}
+  constructor(
+    private readonly connection: ChromeConnection,
+    context?: BrowserContext,
+    private readonly browserContextId?: string,
+  ) {
+    this.context = context ?? connection.context;
+    this.onContextPage = (page: Page) => {
+      void this.handleUnrequestedPage(page);
+    };
+    if (typeof this.context?.on === 'function') {
+      this.context.on('page', this.onContextPage);
+    }
+  }
 
   get size(): number {
-    return this.pages.size;
+    return this.errands.size;
   }
 
   jobs(): readonly string[] {
-    return [...this.pages.keys()];
+    return [...this.errands.keys()];
   }
 
-  /** Returns the job's live page if one already exists; never creates a new background window. */
+  onTabChange(listener: TabChangeListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emitTabChange(set: ErrandTabSet): void {
+    const summary = this.summarizeSet(set);
+    for (const listener of [...this.listeners]) listener(set.errandId, summary);
+  }
+
+  private summarizeSet(set: ErrandTabSet): ErrandTabSummary[] {
+    return set.tabs
+      .filter((tab) => !tab.page.isClosed())
+      .map((tab) => ({
+        tabId: tab.tabId,
+        url: typeof tab.page.url === 'function' ? tab.page.url() : 'about:blank',
+        openerTabId: tab.openerTabId,
+        activeForAgent: tab.tabId === set.agentActiveTabId,
+        activeForViewer: tab.tabId === set.viewerActiveTabId,
+      }));
+  }
+
+  windowIdForErrand(errandId: string): number | undefined {
+    return this.errands.get(errandId)?.windowId;
+  }
+
+  lastOpenedTabId(errandId: string): string | null {
+    return this.errands.get(errandId)?.lastOpenedTabId ?? null;
+  }
+
+  tabsForErrand(errandId: string): readonly ErrandTabSummary[] {
+    const set = this.errands.get(errandId);
+    return set ? this.summarizeSet(set) : [];
+  }
+
+  allPagesForErrand(errandId: string): readonly Page[] {
+    const set = this.errands.get(errandId);
+    if (!set) return [];
+    return set.tabs.filter((tab) => !tab.page.isClosed()).map((tab) => tab.page);
+  }
+
+  activeTabForAgent(errandId: string): Page | undefined {
+    const set = this.errands.get(errandId);
+    if (!set) return undefined;
+    const found = set.tabs.find((tab) => tab.tabId === set.agentActiveTabId && !tab.page.isClosed());
+    if (found) return found.page;
+    return set.tabs.find((tab) => !tab.page.isClosed())?.page;
+  }
+
+  activeTabForViewer(errandId: string): Page | undefined {
+    const set = this.errands.get(errandId);
+    if (!set) return undefined;
+    const found = set.tabs.find((tab) => tab.tabId === set.viewerActiveTabId && !tab.page.isClosed());
+    if (found) return found.page;
+    return set.tabs.find((tab) => !tab.page.isClosed())?.page;
+  }
+
+  selectAgentTab(errandId: string, tabId: string): Page | undefined {
+    const set = this.errands.get(errandId);
+    if (!set) return undefined;
+    const target = set.tabs.find((tab) => tab.tabId === tabId && !tab.page.isClosed());
+    if (!target) return undefined;
+    set.agentActiveTabId = target.tabId;
+    if (set.lastOpenedTabId === target.tabId) set.lastOpenedTabId = null;
+    this.emitTabChange(set);
+    return target.page;
+  }
+
+  selectViewerTab(errandId: string, tabId: string): Page | undefined {
+    const set = this.errands.get(errandId);
+    if (!set) return undefined;
+    const target = set.tabs.find((tab) => tab.tabId === tabId && !tab.page.isClosed());
+    if (!target) return undefined;
+    set.viewerActiveTabId = target.tabId;
+    this.emitTabChange(set);
+    return target.page;
+  }
+
+  /** Returns the errand's existing live agent-active page without creating a window. */
   existingPageForJob(jobId: string): Page | undefined {
-    const existing = this.pages.get(jobId);
-    if (!existing) return undefined;
-    if (existing.isClosed()) {
-      this.pages.delete(jobId);
+    const set = this.errands.get(jobId);
+    if (!set) return undefined;
+    const live = set.tabs.filter((tab) => !tab.page.isClosed());
+    if (live.length === 0) {
+      this.errands.delete(jobId);
       return undefined;
     }
-    return existing;
+    return this.activeTabForAgent(jobId);
   }
 
   async pageForJob(jobId: string): Promise<Page> {
@@ -41,40 +209,193 @@ export class JobWindows {
     try {
       const existing = this.existingPageForJob(jobId);
       if (existing) return existing;
-      const page = await createBackgroundPage(this.connection);
-      this.pages.set(jobId, page);
-      page.once('close', () => {
-        if (this.pages.get(jobId) === page) this.pages.delete(jobId);
-      });
+      const page = await createBackgroundPage(this.connection, this.context, this.browserContextId);
+      const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+      const tabId = `tab-${randomUUID().slice(0, 8)}`;
+      const entry: ErrandTabInfo = {
+        tabId,
+        page,
+        openerTabId: null,
+        targetId,
+        createdAt: new Date().toISOString(),
+      };
+      const set: ErrandTabSet = {
+        errandId: jobId,
+        tabs: [entry],
+        agentActiveTabId: tabId,
+        viewerActiveTabId: tabId,
+        lastOpenedTabId: null,
+        windowId,
+      };
+      this.errands.set(jobId, set);
+      this.pageToErrand.set(page, { errandId: jobId, tabId });
+      this.bindTabClose(set, entry);
+      this.emitTabChange(set);
       return page;
     } finally {
       release();
     }
   }
 
+  /**
+   * Attaches a popup page to its originating errand. Human viewers follow the popup immediately;
+   * the agent stays on its current tab and sees `lastOpenedTabId` until it explicitly switches.
+   */
+  async attachPopup(
+    errandId: string,
+    popup: Page,
+    openerTabId: string | null = null,
+  ): Promise<
+    { readonly attached: true; readonly tabId: string } | { readonly attached: false; readonly reason: string }
+  > {
+    const set = this.errands.get(errandId);
+    if (!set) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'errand_not_found' };
+    }
+    const url = typeof popup.url === 'function' ? popup.url() : 'about:blank';
+    if (!isAllowedPopupScheme(url)) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'disallowed_scheme' };
+    }
+    for (const tab of set.tabs) {
+      if (!tab.page.isClosed() && (await hasLeanSubmissionHold(tab.page))) {
+        await popup.close().catch(() => undefined);
+        return { attached: false, reason: 'submission_hold_active' };
+      }
+    }
+    const liveTabs = set.tabs.filter((tab) => !tab.page.isClosed());
+    if (liveTabs.length >= MAX_TABS_PER_ERRAND) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'max_tabs_reached' };
+    }
+    if (this.pageToErrand.has(popup)) {
+      const existing = this.pageToErrand.get(popup);
+      return existing ? { attached: true, tabId: existing.tabId } : { attached: false, reason: 'already_tracked' };
+    }
+
+    const { targetId } = await resolvePageTargetAndWindow(this.connection, this.context, popup);
+    const tabId = `tab-${randomUUID().slice(0, 8)}`;
+    const entry: ErrandTabInfo = {
+      tabId,
+      page: popup,
+      openerTabId,
+      targetId,
+      createdAt: new Date().toISOString(),
+    };
+    set.tabs.push(entry);
+    // Split tab policy: human takeover follows popups automatically; agent active tab stays explicit.
+    set.viewerActiveTabId = tabId;
+    set.lastOpenedTabId = tabId;
+    this.pageToErrand.set(popup, { errandId, tabId });
+    this.bindTabClose(set, entry);
+    this.emitTabChange(set);
+    return { attached: true, tabId };
+  }
+
+  private async handleUnrequestedPage(page: Page): Promise<void> {
+    if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
+    await Promise.resolve();
+    if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
+
+    let openerPage: Page | null = null;
+    try {
+      if (typeof page.opener === 'function') openerPage = await page.opener();
+      // eslint-disable-next-line no-catch-all/no-catch-all -- Opener lookup can fail on detached popup targets.
+    } catch {
+      openerPage = null;
+    }
+
+    if (openerPage) {
+      const owner = this.pageToErrand.get(openerPage);
+      if (owner) {
+        await this.attachPopup(owner.errandId, page, owner.tabId);
+        return;
+      }
+    }
+
+    // Fallback for target="_blank" rel="noopener" popups: attribute strictly by unique Chrome windowId.
+    const { windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+    if (windowId !== undefined) {
+      const matches = [...this.errands.values()].filter((set) => set.windowId === windowId);
+      if (matches.length === 1 && matches[0]) {
+        await this.attachPopup(matches[0].errandId, page, matches[0].agentActiveTabId);
+        return;
+      }
+    }
+
+    // Ambiguous opener-less popup across concurrent errands: close fail-closed.
+    if (this.errands.size > 0) {
+      await page.close().catch(() => undefined);
+    }
+  }
+
+  private bindTabClose(set: ErrandTabSet, entry: ErrandTabInfo): void {
+    entry.page.once('close', () => {
+      const index = set.tabs.indexOf(entry);
+      if (index !== -1) set.tabs.splice(index, 1);
+      const remaining = set.tabs.filter((tab) => !tab.page.isClosed());
+      if (remaining.length === 0) {
+        if (this.errands.get(set.errandId) === set) this.errands.delete(set.errandId);
+      } else {
+        const restoreTarget =
+          (entry.openerTabId ? remaining.find((tab) => tab.tabId === entry.openerTabId) : undefined) ??
+          remaining.at(-1)!;
+        if (set.viewerActiveTabId === entry.tabId) set.viewerActiveTabId = restoreTarget.tabId;
+        if (set.agentActiveTabId === entry.tabId) set.agentActiveTabId = restoreTarget.tabId;
+        if (set.lastOpenedTabId === entry.tabId) set.lastOpenedTabId = null;
+      }
+      this.emitTabChange(set);
+    });
+  }
+
+  async closeTab(errandId: string, tabId: string): Promise<boolean> {
+    const set = this.errands.get(errandId);
+    if (!set) return false;
+    const entry = set.tabs.find((tab) => tab.tabId === tabId);
+    if (!entry) return false;
+    await closePageBounded(entry.page);
+    return true;
+  }
+
   async closeJob(jobId: string): Promise<void> {
     await this.opening;
-    const existing = this.pages.get(jobId);
-    this.pages.delete(jobId);
-    if (!existing) return;
-    let timeout: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        existing.close().catch(() => undefined),
-        new Promise<void>((resolve) => {
-          timeout = setTimeout(resolve, PAGE_CLOSE_TIMEOUT_MS);
-          timeout.unref();
-        }),
-      ]);
-    } finally {
-      if (timeout) clearTimeout(timeout);
+    const set = this.errands.get(jobId);
+    this.errands.delete(jobId);
+    if (!set) return;
+    const pages = [...set.tabs.map((tab) => tab.page)];
+    set.tabs.length = 0;
+    for (const page of pages) {
+      await closePageBounded(page);
     }
-    // A timed-out close can still be using selected files; its close hook releases them later.
-    if (existing.isClosed()) await releaseBrowserUploads(existing);
   }
 
   async close(): Promise<void> {
+    this.detached = true;
+    if (typeof this.context?.off === 'function') {
+      this.context.off('page', this.onContextPage);
+    }
     await this.opening;
-    for (const jobId of [...this.pages.keys()]) await this.closeJob(jobId);
+    for (const jobId of [...this.errands.keys()]) await this.closeJob(jobId);
   }
 }
+
+async function closePageBounded(page: Page): Promise<void> {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      page.close().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, PAGE_CLOSE_TIMEOUT_MS);
+        timeout.unref();
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+  if (page.isClosed()) await releaseBrowserUploads(page);
+}
+
+/** Backwards-clean alias while legacy callers migrate onto ErrandTabManager. */
+export const JobWindows = ErrandTabManager;
+export type JobWindows = ErrandTabManager;

@@ -816,3 +816,42 @@ export const browserErrandsMigration: PortableMigration & { name: ModuleMigratio
     }
   },
 };
+
+/**
+ * Widens persistent browser site leases and waiters to `(identity_context, site)` so
+ * `assistant` and `principal` Chrome profiles isolate site serialization while ephemeral
+ * `guest` contexts bypass persistent site leases completely.
+ */
+export const browserSiteLeasesProfileMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:site-leases-profile',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_site_leases_next (
+        identity_context TEXT NOT NULL DEFAULT 'principal' CHECK (identity_context IN ('assistant', 'principal')),
+        site TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('active', 'idle', 'purchase')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (identity_context, site)
+      );
+      INSERT INTO gws_ea_browser_site_leases_next (identity_context, site, job_id, state, updated_at)
+      SELECT 'principal', site, job_id, state, updated_at FROM gws_ea_browser_site_leases;
+      DROP TABLE gws_ea_browser_site_leases;
+      ALTER TABLE gws_ea_browser_site_leases_next RENAME TO gws_ea_browser_site_leases;
+      CREATE INDEX gws_ea_browser_site_leases_job ON gws_ea_browser_site_leases(job_id);
+
+      CREATE TABLE gws_ea_browser_site_waiters_next (
+        identity_context TEXT NOT NULL DEFAULT 'principal' CHECK (identity_context IN ('assistant', 'principal')),
+        site TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        requested_at TEXT NOT NULL,
+        PRIMARY KEY (identity_context, site, job_id)
+      );
+      INSERT INTO gws_ea_browser_site_waiters_next (identity_context, site, job_id, requested_at)
+      SELECT 'principal', site, job_id, requested_at FROM gws_ea_browser_site_waiters;
+      DROP TABLE gws_ea_browser_site_waiters;
+      ALTER TABLE gws_ea_browser_site_waiters_next RENAME TO gws_ea_browser_site_waiters;
+    `);
+  },
+};

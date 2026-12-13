@@ -1,6 +1,6 @@
 import type { Page } from 'playwright-core';
 
-export type BrowserOperationStop = 'timeout' | 'interrupted';
+export type BrowserOperationStop = 'timeout' | 'interrupted' | 'takeover_yield';
 
 /** Its owner keeps the job lock until `finish` settles: an aborted run's SDK work may still be in flight. */
 export class BrowserOperation {
@@ -10,7 +10,8 @@ export class BrowserOperation {
   private execution: Promise<unknown> | undefined;
   private page: Page | undefined;
   private closing: Promise<void> | undefined;
-  private readonly onAbort = (): void => this.abort('interrupted');
+  private yielded = false;
+  private readonly onAbort = (): void => this.cancelAndClose('interrupted');
   readonly signal: AbortSignal = this.controller.signal;
 
   constructor(
@@ -23,7 +24,7 @@ export class BrowserOperation {
         once: true,
       });
     });
-    this.timer = setTimeout(() => this.abort('timeout'), this.remaining());
+    this.timer = setTimeout(() => this.cancelAndClose('timeout'), this.remaining());
     this.timer.unref();
     parentSignal?.addEventListener('abort', this.onAbort, { once: true });
     if (parentSignal?.aborted) this.onAbort();
@@ -37,14 +38,44 @@ export class BrowserOperation {
 
   ownPage(page: Page): void {
     this.page = page;
-    if (this.signal.aborted)
+    if (this.signal.aborted && !this.yielded)
       this.closing = Promise.all([this.closing, page.close().catch(() => undefined)]).then(() => undefined);
   }
 
-  abort(reason: BrowserOperationStop): void {
+  /** Soft-yields in-flight agent work for principal takeover without closing the live tab(s). */
+  yieldForTakeover(): void {
+    if (this.signal.aborted) return;
+    this.yielded = true;
+    this.controller.abort('takeover_yield');
+    const livePage = this.page;
+    if (livePage && !livePage.isClosed()) {
+      this.closing = livePage
+        .context()
+        .newCDPSession(livePage)
+        .then(async (session) => {
+          try {
+            await session.send('Page.stopLoading').catch(() => undefined);
+          } finally {
+            await session.detach().catch(() => undefined);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /** Hard-aborts the operation and closes the owned page. */
+  cancelAndClose(reason: Exclude<BrowserOperationStop, 'takeover_yield'> = 'interrupted'): void {
     if (this.signal.aborted) return;
     this.controller.abort(reason);
     this.closing = this.closePage();
+  }
+
+  abort(reason: BrowserOperationStop): void {
+    if (reason === 'takeover_yield') {
+      this.yieldForTakeover();
+      return;
+    }
+    this.cancelAndClose(reason);
   }
 
   private async closePage(): Promise<void> {
