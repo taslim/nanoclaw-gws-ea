@@ -1,7 +1,7 @@
 # node-version.sh — the lowest Node setup accepts on each supported line.
 # Sourced by setup.sh, setup/install-node.sh and nanoclaw.sh; pure bash,
 # since it runs before Node is installed.
-NODE_MINIMUMS="22.23.4 24.22.1 26.12.1"
+NODE_MINIMUMS="24.22.1 26.12.1"
 # Where NodeSource's apt package puts node, and where else a system-wide Node
 # can live (n, nodejs.org installers); tests override both.
 NODE_APT_DIRS="${NODE_APT_DIRS:-/usr/bin /bin}"
@@ -25,15 +25,15 @@ node_meets_minimum() {
 }
 
 # node_install_line VERSION: the NodeSource line install-node.sh installs. A
-# listed line stays on its line and anything older gets 22; 23, 25 and
-# pre-releases fail, since installing 22 over them is a downgrade apt refuses.
+# listed line stays on its line and anything older gets 24; 25 and
+# pre-releases fail, since installing 24 over them is a downgrade apt refuses.
 node_install_line() {
   local v="${1#v}" re='^[0-9]+\.[0-9]+\.[0-9]+$' min
   [[ $v =~ $re ]] || return 1
   for min in $NODE_MINIMUMS; do
     [ "${min%%.*}" = "${v%%.*}" ] && { echo "${v%%.*}"; return; }
   done
-  [ "${v%%.*}" -lt 22 ] && { echo 22; return; }
+  [ "${v%%.*}" -lt 24 ] && { echo 24; return; }
   return 1
 }
 
@@ -59,7 +59,7 @@ node_minimum_message() {
 }
 
 # node_use_patched: if the PATH node is below the minimum, put one that meets
-# it from where install-node.sh installs (~/.local/bin, keg-only node@22, the
+# it from where install-node.sh installs (~/.local/bin, keg-only node@24, the
 # system dirs) in front. PATH changes stay in the calling shell, so each script
 # calls this.
 node_use_patched() {
@@ -68,7 +68,7 @@ node_use_patched() {
     return 0
   fi
   if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null 2>&1; then
-    keg="$(brew --prefix node@22 2>/dev/null || true)"
+    keg="$(brew --prefix node@24 2>/dev/null || true)"
     if [ -n "$keg" ]; then dirs+=("$keg/bin"); fi
   fi
   for dir in "${dirs[@]}" $NODE_SYSTEM_DIRS; do

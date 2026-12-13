@@ -70,14 +70,14 @@ const field = (out: string, name: string) => out.match(new RegExp(`^${name}: (.*
 
 describe('node-version.sh', () => {
   it.each([
-    ['22.23.4', true, '22'],
+    ['22.23.4', false, '24'],
     ['v24.22.1', true, '24'],
     ['26.12.1', true, '26'],
     ['27.0.0', true, ''],
-    ['22.23.3', false, '22'],
+    ['23.11.0', false, '24'],
     ['24.22.0', false, '24'],
     ['26.2.5', false, '26'],
-    ['20.19.5', false, '22'],
+    ['20.19.5', false, '24'],
     ['25.3.0', false, ''],
     ['v27.0.0-nightly20261018f88a1d25e9', false, ''],
   ])('%s: meets minimum %s, install line "%s"', (version, meets, line) => {
@@ -91,7 +91,7 @@ describe('setup/install-node.sh', () => {
     stub(bin, 'uname', 'echo Linux');
     stub(bin, 'curl', `echo "curl $*" >> ${log}`);
     stub(bin, 'sudo', `echo "sudo $*" >> ${log}; [ "$1" = -E ] && shift; exec "$@"`);
-    stub(bin, 'apt-get', `echo "apt-get $*" >> ${log}; echo v22.23.4 > ${bin}/.node-version`);
+    stub(bin, 'apt-get', `echo "apt-get $*" >> ${log}; echo v24.22.1 > ${bin}/.node-version`);
   }
 
   it('upgrades an unpatched system Node through nodesource on Linux', () => {
@@ -99,10 +99,10 @@ describe('setup/install-node.sh', () => {
     linux();
     const r = run([INSTALL_NODE], { NODE_APT_DIRS: bin });
     expect(field(r.out, 'STATUS')).toBe('installed');
-    expect(field(r.out, 'NODE_VERSION')).toBe('v22.23.4');
+    expect(field(r.out, 'NODE_VERSION')).toBe('v24.22.1');
     // curl and sudo run as one pipeline, so their two lines land in either order.
     expect(calls().slice(0, 2).sort()).toEqual([
-      'curl -fsSL https://deb.nodesource.com/setup_22.x',
+      'curl -fsSL https://deb.nodesource.com/setup_24.x',
       'sudo -E /bin/bash -',
     ]);
     expect(calls().slice(2)).toEqual(['sudo apt-get install -y nodejs', 'apt-get install -y nodejs']);
@@ -114,37 +114,37 @@ describe('setup/install-node.sh', () => {
     const r = run([INSTALL_NODE]);
     expect(r.status).toBe(1);
     expect(field(r.out, 'ERROR')).toBe(
-      `Node v22.20.0 at ${bin}/node does not meet the minimum (22.23.4 / 24.22.1 / 26.12.1). ` +
-        'Update Node in your version manager to 22.23.4 or newer, then re-run setup.',
+      `Node v22.20.0 at ${bin}/node does not meet the minimum (24.22.1 / 26.12.1). ` +
+        'Update Node in your version manager to 24.22.1 or newer, then re-run setup.',
     );
     expect(calls()).toEqual([]);
   });
 
-  it("installs Homebrew's node@22 on macOS and checks the keg Node", () => {
+  it("installs Homebrew's node@24 on macOS and checks the keg Node", () => {
     fakeNode(bin, '24.10.0');
     stub(bin, 'uname', 'echo Darwin');
     fakeNode(keg, '0.0.0');
     stub(
       bin,
       'brew',
-      `echo "brew $*" >> ${log}; case "$1" in --prefix) echo ${path.dirname(keg)} ;; install) echo v22.23.4 > ${keg}/.node-version ;; esac`,
+      `echo "brew $*" >> ${log}; case "$1" in --prefix) echo ${path.dirname(keg)} ;; install) echo v24.22.1 > ${keg}/.node-version ;; esac`,
     );
     const r = run([INSTALL_NODE]);
     expect(field(r.out, 'STATUS')).toBe('installed');
-    expect(field(r.out, 'NODE_VERSION')).toBe('v22.23.4');
+    expect(field(r.out, 'NODE_VERSION')).toBe('v24.22.1');
     expect(field(r.out, 'NOTE')).toBe(
-      `NanoClaw will use Homebrew's node@22. Your own node (${bin}/node) stays on v24.10.0 until you update it, e.g. brew upgrade node.`,
+      `NanoClaw will use Homebrew's node@24. Your own node (${bin}/node) stays on v24.10.0 until you update it, e.g. brew upgrade node.`,
     );
-    expect(calls()).toContain('brew install node@22');
+    expect(calls()).toContain('brew install node@24');
   });
 
-  it('prints no NOTE on macOS when the old Node is the keg node@22 that brew upgrades', () => {
+  it('prints no NOTE on macOS when the old Node is the keg node@24 that brew upgrades', () => {
     stub(bin, 'uname', 'echo Darwin');
     fakeNode(keg, '22.20.0');
     stub(
       bin,
       'brew',
-      `case "$1" in --prefix) echo ${path.dirname(keg)} ;; install) echo v22.23.4 > ${keg}/.node-version ;; esac`,
+      `case "$1" in --prefix) echo ${path.dirname(keg)} ;; install) echo v24.22.1 > ${keg}/.node-version ;; esac`,
     );
     const r = run([INSTALL_NODE], { PATH: `${keg}:${bin}` });
     expect(field(r.out, 'STATUS')).toBe('installed');
@@ -174,7 +174,7 @@ describe('setup.sh ensure_node', () => {
   it('uses a patched system Node behind an old PATH Node instead of installing', () => {
     stub(bin, 'uname', 'echo Linux');
     fakeNode(bin, '22.20.0');
-    fakeNode(path.join(tmp, 'sys'), '22.23.4');
+    fakeNode(path.join(tmp, 'sys'), '24.22.1');
     expect(ensureNode()).toBe('NODE_OK=true');
     expect(calls()).toEqual([]);
   });
@@ -221,7 +221,7 @@ describe('setup.sh ensure_node', () => {
 
     expect(r.out).toContain(`Node at ${bin}/node cannot start:`);
     expect(r.out).toMatch(/^ {2}(node: version GLIBC_2\.28 not found \(required by node\)|Error: boom)$/m);
-    expect(r.out).toContain('Remove it, or put a Node that works (22.23.4 / 24.22.1 / 26.12.1 or newer) ahead of it');
+    expect(r.out).toContain('Remove it, or put a Node that works (24.22.1 / 26.12.1 or newer) ahead of it');
     expect(r.out).toContain('NODE_OK=false NODE_VERSION=cannot_start');
     expect(r.status).toBe(0);
     expect(r.log).toContain(`Node at ${bin}/node cannot start: `);
@@ -295,11 +295,11 @@ describe('setup.sh ensure_node', () => {
 
   it('takes the version of a Node that works and also prints on stderr', () => {
     stub(bin, 'uname', 'echo Linux');
-    stub(bin, 'node', `echo "ERROR: ld.so: object 'x.so' cannot be preloaded: ignored." >&2; echo v22.23.4`);
+    stub(bin, 'node', `echo "ERROR: ld.so: object 'x.so' cannot be preloaded: ignored." >&2; echo v24.22.1`);
 
     const r = ensureNodeStrict();
 
-    expect(r.out).toContain('NODE_OK=true NODE_VERSION=22.23.4');
+    expect(r.out).toContain('NODE_OK=true NODE_VERSION=24.22.1');
     expect(r.out).not.toContain('cannot start');
     expect(r.log).toContain("ERROR: ld.so: object 'x.so' cannot be preloaded: ignored.\n");
     expect(calls()).toEqual([]);
@@ -331,11 +331,11 @@ describe('setup.sh ensure_node', () => {
   it('uses a Node that works from a known place when the PATH one cannot start', () => {
     stub(bin, 'uname', 'echo Linux');
     stub(bin, 'node', 'echo "node: version GLIBC_2.28 not found (required by node)" >&2; exit 1');
-    fakeNode(path.join(tmp, 'sys'), '22.23.4');
+    fakeNode(path.join(tmp, 'sys'), '24.22.1');
 
     const r = ensureNodeStrict();
 
-    expect(r.out).toContain('NODE_OK=true NODE_VERSION=22.23.4');
+    expect(r.out).toContain('NODE_OK=true NODE_VERSION=24.22.1');
     expect(r.out).not.toContain('cannot start');
     expect(r.log).toContain(`Node at ${bin}/node cannot start: `);
     expect(calls()).toEqual([]);
@@ -451,11 +451,11 @@ describe('setup.sh log_error_line', () => {
 });
 
 describe('node_use_patched', () => {
-  it('skips an old ~/.local/bin node for the keg-only node@22 on macOS', () => {
+  it('skips an old ~/.local/bin node for the keg-only node@24 on macOS', () => {
     const localBin = path.join(tmp, 'home', '.local', 'bin');
     fakeNode(bin, '22.20.0');
     fakeNode(localBin, '26.8.1');
-    fakeNode(keg, '22.23.4');
+    fakeNode(keg, '24.22.1');
     stub(bin, 'uname', 'echo Darwin');
     stub(bin, 'brew', `[ "$1" = --prefix ] && echo ${path.dirname(keg)}`);
     const r = run(['-c', `source ${LIB}; node_use_patched; echo "rc=$? $(command -v node)"`]);
@@ -466,7 +466,7 @@ describe('node_use_patched', () => {
     const sys = path.join(tmp, 'sys');
     fakeNode(bin, '22.20.0');
     fakeNode(path.join(tmp, 'home', '.local', 'bin'), '22.12.0');
-    fakeNode(sys, '22.23.4');
+    fakeNode(sys, '24.22.1');
     stub(bin, 'uname', 'echo Linux');
     const r = run(['-c', `source ${LIB}; node_use_patched; echo "rc=$? $(command -v node)"`]);
     expect(r.out.trim()).toBe(`rc=0 ${sys}/node`);
@@ -474,7 +474,7 @@ describe('node_use_patched', () => {
 });
 
 describe('nanoclaw.sh hand-off', () => {
-  it('hands setup:auto the keg-only node@22 over an older PATH Node on macOS', () => {
+  it('hands setup:auto the keg-only node@24 over an older PATH Node on macOS', () => {
     // The PATH recovery before `exec pnpm ... setup:auto`, which registers the
     // service with `command -v node`; the exec is swapped for a print of it.
     const source = fs.readFileSync(path.join(ROOT, 'nanoclaw.sh'), 'utf8');
@@ -482,7 +482,7 @@ describe('nanoclaw.sh hand-off', () => {
     const end = source.indexOf('exec pnpm --silent run setup:auto "$@"');
     expect(start, 'hand-off section not found in nanoclaw.sh').toBeGreaterThanOrEqual(0);
     fakeNode(bin, '24.10.0');
-    fakeNode(keg, '22.23.4');
+    fakeNode(keg, '24.22.1');
     stub(bin, 'uname', 'echo Darwin');
     stub(bin, 'brew', `[ "$1" = --prefix ] && echo ${path.dirname(keg)}`);
     const prelude = `set -euo pipefail; PROJECT_ROOT=${ROOT}; red() { printf '%s' "$1"; }; write_abort_entry() { :; }`;
@@ -502,21 +502,21 @@ describe('migrate-v2.sh', () => {
     const raw = path.join(tmp, 'bootstrap.log');
     fs.writeFileSync(
       raw,
-      'STATUS: installed\nNODE_VERSION: v22.23.4\n=== NANOCLAW SETUP: BOOTSTRAP ===\nNODE_VERSION: 22.23.4\nSTATUS: success\n' +
+      'STATUS: installed\nNODE_VERSION: v24.22.1\n=== NANOCLAW SETUP: BOOTSTRAP ===\nNODE_VERSION: 24.22.1\nSTATUS: success\n' +
         'STATUS: installed\n',
     );
     fs.symlinkSync(which('awk'), path.join(bin, 'awk'));
     const r = run(['-c', `BOOTSTRAP_RAW=${raw}\n${parse.join('\n')}\necho "$STATUS $NODE_VERSION"`]);
-    expect(r.out.trim()).toBe('success 22.23.4');
+    expect(r.out.trim()).toBe('success 24.22.1');
   });
 
-  it('puts the keg-only node@22 first on macOS before the later steps run', () => {
+  it('puts the keg-only node@24 first on macOS before the later steps run', () => {
     const src = source();
     const start = src.indexOf('# Later steps, and the service they register');
     const end = src.indexOf('# setup.sh may have installed pnpm to a prefix');
     expect(start, 'node check not found in migrate-v2.sh').toBeGreaterThanOrEqual(0);
     fakeNode(bin, '22.20.0');
-    fakeNode(keg, '22.23.4');
+    fakeNode(keg, '24.22.1');
     stub(bin, 'uname', 'echo Darwin');
     stub(bin, 'brew', `[ "$1" = --prefix ] && echo ${path.dirname(keg)}`);
     const prelude = `PROJECT_ROOT=${ROOT}; step_fail() { echo "$1"; }; abort() { exit 1; }`;

@@ -125,7 +125,7 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
 
   // setup:auto asks for Docker right before its container step, with ~/.local/bin on PATH.
   it('leaves Docker to the container step', () => {
-    const r = run({ node: 'v22.23.4', sudo: needsPassword, interactive: true });
+    const r = run({ node: 'v24.22.1', sudo: needsPassword, interactive: true });
     expect(r.out).toBe('');
     expect(r.sudo).toEqual([]);
     expect(run({ sudo: needsPassword, interactive: true }).out).not.toContain('Docker');
@@ -141,17 +141,16 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
   it('names a newer Node when sudo is refused for one', () => {
     const r = run({ node: 'v22.12.0', sudo: { cached: false, validates: false }, interactive: true });
     expect(r.out).toContain("Couldn't get sudo access to install a newer Node.");
-    expect(r.out).toContain('install a newer Node (minimum 22.23.4 / 24.22.1 / 26.12.1) yourself first.');
+    expect(r.out).toContain('install a newer Node (minimum 24.22.1 / 26.12.1) yourself first.');
   });
 
   // install-node.sh stops without sudo for these, or setup.sh never runs it.
   it.each<[string, Machine]>([
-    ['a patched Node', { node: 'v22.23.4' }],
+    ['a patched Node', { node: 'v24.22.1' }],
     ["a version manager's outdated Node", { node: 'v22.12.0', nodeFrom: 'manager' }],
-    ['a patched Node in ~/.local/bin behind an outdated PATH one', { node: 'v22.12.0', localNode: 'v22.23.4' }],
+    ['a patched Node in ~/.local/bin behind an outdated PATH one', { node: 'v22.12.0', localNode: 'v24.22.1' }],
     ['a patched Node in ~/.local/bin and none on PATH', { localNode: 'v24.22.1' }],
     ['uvx with an outdated system Node', { node: 'v22.12.0', uvx: true }],
-    ['Node 23', { node: 'v23.11.0' }],
     ['Node 25', { node: 'v25.1.0' }],
     ['a pre-release Node', { node: 'v24.0.0-nightly20260401abcdef' }],
   ])('does not ask to install Node for %s', (_name, m) => {
@@ -165,7 +164,7 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
     const r = run({ sudo: { cached: false, validates: false }, interactive: true });
     expect(r.rc).toBe(1);
     expect(r.out).toContain("Couldn't get sudo access to install Node.");
-    expect(r.out).toContain('install Node (minimum 22.23.4 / 24.22.1 / 26.12.1) yourself first.');
+    expect(r.out).toContain('install Node (minimum 24.22.1 / 26.12.1) yourself first.');
   });
 
   it('does not ask when sudo works without a password', () => {
@@ -189,7 +188,7 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
 
   // The bootstrap installs jq with sudo -n, so it needs the same answer.
   it('asks to install jq when it is missing and a package manager can install it', () => {
-    const r = run({ node: 'v22.23.4', pkg: 'apt-get', sudo: needsPassword, interactive: true });
+    const r = run({ node: 'v24.22.1', pkg: 'apt-get', sudo: needsPassword, interactive: true });
     expect(r.out).toContain('Setup needs to install jq, so it will ask for your Linux password');
     expect(r.sudo).toEqual(['-n true', '-v -p   [sudo] password for %p: ']);
   });
@@ -211,14 +210,14 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
   });
 
   it('does not ask for jq when it is already there', () => {
-    const r = run({ node: 'v22.23.4', jq: true, pkg: 'apt-get', sudo: needsPassword, interactive: true });
+    const r = run({ node: 'v24.22.1', jq: true, pkg: 'apt-get', sudo: needsPassword, interactive: true });
     expect(r.out).toBe('');
     expect(r.sudo).toEqual([]);
   });
 
   // Only skills need jq, so a user without sudo can still install NanoClaw.
   it('goes on without jq when sudo is refused and only jq needed it', () => {
-    const r = run({ node: 'v22.23.4', pkg: 'apt-get', sudo: { cached: false, validates: false }, interactive: true });
+    const r = run({ node: 'v24.22.1', pkg: 'apt-get', sudo: { cached: false, validates: false }, interactive: true });
     expect(r.rc).toBe(0);
     expect(r.out).toContain('Going on without jq for now.');
     expect(r.out).not.toContain("Couldn't get sudo access");
@@ -227,7 +226,7 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
   it('names jq when sudo is refused', () => {
     const r = run({ pkg: 'apt-get', sudo: { cached: false, validates: false }, interactive: true });
     expect(r.out).toContain("Couldn't get sudo access to install Node and jq.");
-    expect(r.out).toContain('install Node (minimum 22.23.4 / 24.22.1 / 26.12.1) and jq yourself first.');
+    expect(r.out).toContain('install Node (minimum 24.22.1 / 26.12.1) and jq yourself first.');
   });
 
   it('keeps the old behaviour without a terminal, never prompting', () => {
@@ -258,7 +257,7 @@ describe('sudo pre-flight (nanoclaw.sh)', { timeout: 20_000 }, () => {
 
 // pacman can install jq on a never-synced Arch only after a full system upgrade.
 describe('full system upgrade question (nanoclaw.sh)', { timeout: 20_000 }, () => {
-  const arch: Machine = { node: 'v22.23.4', pkg: 'pacman', pacmanNeverSynced: true, sudo: needsPassword };
+  const arch: Machine = { node: 'v24.22.1', pkg: 'pacman', pacmanNeverSynced: true, sudo: needsPassword };
   const warning = 'To install jq, setup must first run a full system upgrade (pacman -Syu)';
 
   it('says what the upgrade does, and a yes lets setup ask sudo for jq', () => {
@@ -313,7 +312,7 @@ describe('full system upgrade question (nanoclaw.sh)', { timeout: 20_000 }, () =
     ['apt-get', { pkg: 'apt-get' }],
     ['a user without sudo, where a yes could not run it', { pkg: 'pacman', pacmanNeverSynced: true, sudo: undefined }],
   ])('does not ask with %s', (_name, m) => {
-    const r = run({ node: 'v22.23.4', sudo: needsPassword, interactive: true, input: 'y\n', ...m });
+    const r = run({ node: 'v24.22.1', sudo: needsPassword, interactive: true, input: 'y\n', ...m });
     expect(r.upgrade).toBe('0');
     expect(r.out).not.toContain('full system upgrade');
     expect(r.logged).toEqual([]);

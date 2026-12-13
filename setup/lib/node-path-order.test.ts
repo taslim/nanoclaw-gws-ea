@@ -99,17 +99,17 @@ describe('node_use_patched', () => {
     expect(pathNode()).toEqual(['rc=0', `${localBin}/node`]);
   });
 
-  it("uses Homebrew's keg-only node@22 on macOS", () => {
+  it("uses Homebrew's keg-only node@24 on macOS", () => {
     platform('Darwin');
     fakeNode(bin, '24.10.0');
-    fakeNode(keg, '22.23.4');
+    fakeNode(keg, '24.22.1');
     expect(pathNode()).toEqual(['rc=0', `${keg}/node`]);
   });
 
   it('keeps a PATH Node that meets the minimum in front', () => {
     platform('Linux');
     fakeNode(bin, '24.22.1');
-    fakeNode(localBin, '22.23.4');
+    fakeNode(localBin, '24.22.1');
     expect(pathNode()).toEqual(['rc=0', `${bin}/node`]);
   });
 
@@ -425,15 +425,15 @@ describe('nanoclaw.sh hand-off', () => {
 
   it('keeps a PATH Node that meets the minimum ahead of an older one in ~/.local/bin', () => {
     platform('Linux');
-    fakeNode(bin, '22.23.4');
+    fakeNode(bin, '24.22.1');
     fakeNode(localBin, '22.12.0');
     expect(handoff().out).toBe(`HANDOFF ${bin}/node`);
   });
 
-  it('hands setup:auto the keg-only node@22 over a PATH Node below the minimum', () => {
+  it('hands setup:auto the keg-only node@24 over a PATH Node below the minimum', () => {
     platform('Darwin');
     fakeNode(bin, '24.10.0');
-    fakeNode(keg, '22.23.4');
+    fakeNode(keg, '24.22.1');
     expect(handoff().out).toBe(`HANDOFF ${keg}/node`);
   });
 
@@ -442,7 +442,7 @@ describe('nanoclaw.sh hand-off', () => {
     fakeNode(bin, '24.10.0');
     const r = handoff();
     expect(r.status).toBe(1);
-    expect(r.out).toContain('No Node on PATH meets the minimum (22.23.4 / 24.22.1 / 26.12.1).');
+    expect(r.out).toContain('No Node on PATH meets the minimum (24.22.1 / 26.12.1).');
     expect(r.out).not.toContain('HANDOFF');
   });
 });

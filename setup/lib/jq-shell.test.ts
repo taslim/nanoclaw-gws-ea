@@ -207,7 +207,7 @@ function bootstrap(m: Machine): { rc: number | null; out: string; jqOk?: string;
     const at = spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
     fs.symlinkSync(at, path.join(bin, tool));
   }
-  fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\n[ "$1" = --version ] && echo v22.23.4\nexit 0\n', {
+  fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\n[ "$1" = --version ] && echo v24.22.1\nexit 0\n', {
     mode: 0o755,
   });
   fs.writeFileSync(path.join(bin, 'pnpm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
