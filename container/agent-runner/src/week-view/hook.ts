@@ -106,13 +106,19 @@ function run(): void {
   // Startup, clear and compaction leave the session only its project document; a resume keeps its transcript.
   const fresh = start && raw.source !== 'resume';
   const zone = timelineZoneAt(clock, now) ?? process.env.TZ ?? 'UTC';
-  const local = DateTime.fromMillis(now, { zone });
-  const night = local.hour >= 22 || local.hour < 7;
-  const nowText = `Now: ${local.toFormat('yyyy-MM-dd HH:mm')} (${zone}; ${night ? 'night' : 'day'}; default night 22:00–07:00)`;
-  const manual = manualChanges(value.manual, fresh ? undefined : previous?.manual, process.argv[4] ?? PROJECT_DOCUMENT);
+  const formatNow = (): string => {
+    const local = DateTime.fromMillis(now, { zone });
+    const night = local.hour >= 22 || local.hour < 7;
+    return `Now: ${local.toFormat('yyyy-MM-dd HH:mm')} (${zone}; ${night ? 'night' : 'day'}; default night 22:00–07:00)`;
+  };
   if (now - parsedAsOf > STALE_AFTER_MS) {
+    const manual = manualChanges(
+      value.manual,
+      fresh ? undefined : previous?.manual,
+      process.argv[4] ?? PROJECT_DOCUMENT,
+    );
     const unavailable = `view as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm ZZZZ')} unavailable; use days`;
-    write([nowText, [unavailable, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
+    write([formatNow(), [unavailable, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
     if (id)
       recordDelivered(
         id,
@@ -131,11 +137,12 @@ function run(): void {
     manual: value.manual,
   };
   if (start && raw.source === 'resume' && snapshot.fingerprint === previous?.fingerprint) return;
+  const manual = manualChanges(value.manual, fresh ? undefined : previous?.manual, process.argv[4] ?? PROJECT_DOCUMENT);
   const days =
     start || !previous?.days.length
       ? `Coming days (as of ${DateTime.fromISO(asOf).setZone(zone).toFormat('yyyy-MM-dd HH:mm')})\n${value.text}`
       : dayChanges(previous, value.days);
-  write([nowText, [days, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
+  write([formatNow(), [days, manual].filter(Boolean).join('\n\n')].filter(Boolean).join('\n'));
   if (id) recordDelivered(id, snapshot, stateDir);
 }
 

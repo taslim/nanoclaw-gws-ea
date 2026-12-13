@@ -94,10 +94,12 @@ import { GoogleApiError, type GmailApi } from './gmail-api.js';
 import {
   decodeEncodedWords,
   domainOf,
+  hasExplicitBounceHeaders,
   headerValue,
   headerValues,
   htmlLinks,
-  isDeliveryStatusReport,
+  isBounceSenderAddress,
+  NON_FAILURE_DSN_ACTIONS,
   parseAddressList,
   splitQuoted,
   type ParsedMail,
@@ -188,36 +190,26 @@ type Sender = Exclude<SenderVerdict, { kind: 'calendar-notification' | 'workspac
 
 const BULK_PRECEDENCE: ReadonlySet<string> = new Set(['bulk', 'list', 'junk']);
 const GOOGLE_BOUNCE_SENDERS: ReadonlySet<string> = new Set(['mailer-daemon@googlemail.com', 'postmaster@google.com']);
-const NON_FAILURE_DSN_ACTIONS: ReadonlySet<string> = new Set(['delivered', 'relayed', 'expanded']);
 const BOUNCE_LIMIT = 2_000;
 
 function autoSubmittedValue(mail: ParsedMail): string | undefined {
   return headerValue(mail.headers, 'Auto-Submitted')?.split(';')[0]?.trim().toLowerCase();
 }
 
-/**
- * Mailing lists and auto-replies settle as automated before bounce detection,
- * even when they land in a tracked Gmail thread.
- */
-function isPreBounceAutomated(mail: ParsedMail): boolean {
-  if (
+function hasAutoReplyOrListHeader(mail: ParsedMail): boolean {
+  return (
     headerValue(mail.headers, 'List-Id') !== undefined ||
     headerValue(mail.headers, 'X-Autoreply') !== undefined ||
     headerValue(mail.headers, 'X-Autorespond') !== undefined
-  ) {
-    return true;
-  }
-  return autoSubmittedValue(mail) === 'auto-replied';
+  );
+}
+
+function isPreBounceAutomated(mail: ParsedMail): boolean {
+  return hasAutoReplyOrListHeader(mail) || autoSubmittedValue(mail) === 'auto-replied';
 }
 
 function isBounce(mail: ParsedMail): boolean {
-  if (mail.dsn !== undefined || isDeliveryStatusReport(mail.headers)) return true;
-  const local = mail.from?.address.slice(0, mail.from.address.lastIndexOf('@'));
-  if (local === 'mailer-daemon' || local === 'postmaster') return true;
-  return (
-    headerValue(mail.headers, 'Return-Path')?.trim() === '<>' &&
-    headerValues(mail.headers, 'X-Failed-Recipients').some((value) => value.trim() !== '')
-  );
+  return mail.dsn !== undefined || hasExplicitBounceHeaders(mail.headers, mail.from);
 }
 
 /**
@@ -227,17 +219,11 @@ function isBounce(mail: ParsedMail): boolean {
 function isAutomated(mail: ParsedMail): boolean {
   const autoSubmitted = autoSubmittedValue(mail);
   if (autoSubmitted !== undefined && autoSubmitted !== 'no') return true;
-  if (
-    headerValue(mail.headers, 'X-Autoreply') !== undefined ||
-    headerValue(mail.headers, 'X-Autorespond') !== undefined ||
-    headerValue(mail.headers, 'List-Id') !== undefined
-  )
-    return true;
+  if (hasAutoReplyOrListHeader(mail)) return true;
   if (BULK_PRECEDENCE.has(headerValue(mail.headers, 'Precedence')?.trim().toLowerCase() ?? '')) return true;
   if (/^\s*multipart\/report\b/iu.test(headerValue(mail.headers, 'Content-Type') ?? '')) return true;
   if (headerValue(mail.headers, 'Return-Path')?.trim() === '<>') return true;
-  const local = mail.from?.address.slice(0, mail.from.address.lastIndexOf('@'));
-  return local === 'mailer-daemon' || local === 'postmaster';
+  return isBounceSenderAddress(mail.from?.address);
 }
 
 /** to: main */

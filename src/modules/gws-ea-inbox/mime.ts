@@ -18,7 +18,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 
 import type { OutboundFile } from '../../channels/adapter.js';
 import { EMAIL_PATTERN } from '../../gws-ea/validation.js';
-import type { GmailMessage, GmailMessagePart } from './gmail-api.js';
+import { RECONCILIATION_HEADERS, type GmailMessage, type GmailMessagePart } from './gmail-api.js';
 
 export interface MailHeader {
   readonly name: string;
@@ -253,7 +253,10 @@ const DELIVERY_STATUS_REPORT_TYPE = /;\s*report-type\s*=\s*"?delivery-status"?(?
 const MAX_DSN_BYTES = 64 * 1024;
 const MAX_DSN_DIAGNOSTIC = 2_000;
 const MAX_DSN_ITEMS = 50;
-const NON_FAILURE_DSN_ACTIONS: ReadonlySet<string> = new Set(['delivered', 'relayed', 'expanded']);
+export const NON_FAILURE_DSN_ACTIONS: ReadonlySet<string> = new Set(['delivered', 'relayed', 'expanded']);
+const RECONCILIATION_HEADER_NAMES: ReadonlySet<string> = new Set(
+  RECONCILIATION_HEADERS.map((name) => name.toLowerCase()),
+);
 const DSN_STATUS_PART_TYPES: ReadonlySet<string> = new Set([
   'message/delivery-status',
   'message/global-delivery-status',
@@ -263,6 +266,22 @@ const DSN_HEADER_PART_TYPES: ReadonlySet<string> = new Set([
   'message/rfc822',
   'message/global-headers',
 ]);
+
+/** True when an address belongs to a standard MTA bounce sender (`mailer-daemon` or `postmaster`). */
+export function isBounceSenderAddress(address: string | undefined): boolean {
+  if (address === undefined) return false;
+  const local = address.slice(0, address.lastIndexOf('@'));
+  return local === 'mailer-daemon' || local === 'postmaster';
+}
+
+/** True when top-level headers or sender match explicit delivery-bounce indicators. */
+export function hasExplicitBounceHeaders(headers: readonly MailHeader[], from: Mailbox | undefined): boolean {
+  if (isDeliveryStatusReport(headers) || isBounceSenderAddress(from?.address)) return true;
+  return (
+    headerValue(headers, 'Return-Path')?.trim() === '<>' &&
+    headerValues(headers, 'X-Failed-Recipients').some((value) => value.trim() !== '')
+  );
+}
 
 /** True when Content-Type declares `multipart/report` with `report-type=delivery-status`. */
 export function isDeliveryStatusReport(headers: readonly MailHeader[]): boolean {
@@ -278,10 +297,9 @@ function partMimeType(part: GmailMessagePart): string {
 }
 
 function isDeliveryStatusReportPart(part: GmailMessagePart): boolean {
-  if (isDeliveryStatusReport(part.headers ?? [])) return true;
-  if (partMimeType(part) !== 'multipart/report') return false;
   const unfolded = (headerValue(part.headers ?? [], 'Content-Type') ?? '').replace(/\r?\n[ \t]+/gu, ' ');
-  return DELIVERY_STATUS_REPORT_TYPE.test(unfolded);
+  if (!DELIVERY_STATUS_REPORT_TYPE.test(unfolded)) return false;
+  return /^\s*multipart\/report\b/iu.test(unfolded) || partMimeType(part) === 'multipart/report';
 }
 
 function partTextBounded(part: GmailMessagePart, maxBytes: number): string | undefined {
@@ -299,11 +317,14 @@ function dsnMessageIdsOf(value: string): string[] {
   return /^[^<>\s@]+@[^<>\s@]+$/u.test(trimmed) ? [`<${trimmed}>`] : [];
 }
 
+function parseSingleAddress(raw: string): string | undefined {
+  return parseAddressList(raw)?.[0]?.address ?? normalizeAddress(raw.replace(/^<|>$/gu, ''));
+}
+
 function parseDsnRecipient(value: string): string | undefined {
   const semi = value.indexOf(';');
   const raw = (semi >= 0 ? value.slice(semi + 1) : value).trim();
-  if (raw === '') return undefined;
-  return parseAddressList(raw)?.[0]?.address ?? normalizeAddress(raw.replace(/^<|>$/gu, ''));
+  return raw === '' ? undefined : parseSingleAddress(raw);
 }
 
 function failedRecipientsFromHeaders(headers: readonly MailHeader[]): string[] {
@@ -312,7 +333,7 @@ function failedRecipientsFromHeaders(headers: readonly MailHeader[]): string[] {
     for (const raw of splitTopLevel(value.replace(/\r?\n[ \t]+/gu, ' '), ',')) {
       const cleaned = stripComments(raw).trim();
       if (cleaned === '') continue;
-      const address = parseAddressList(cleaned)?.[0]?.address ?? normalizeAddress(cleaned.replace(/^<|>$/gu, ''));
+      const address = parseSingleAddress(cleaned);
       if (address !== undefined) out.push(address);
     }
   }
@@ -320,7 +341,7 @@ function failedRecipientsFromHeaders(headers: readonly MailHeader[]): string[] {
 }
 
 function extractHeaderMessageIds(headers: readonly MailHeader[]): string[] {
-  return ['Message-ID', 'X-Google-Original-Message-ID'].flatMap((name) =>
+  return RECONCILIATION_HEADERS.flatMap((name) =>
     headerValues(headers, name).flatMap((value) => dsnMessageIdsOf(value)),
   );
 }
@@ -333,7 +354,7 @@ function extractRawHeaderMessageIds(text: string): string[] {
     const colon = line.indexOf(':');
     if (colon <= 0) continue;
     const name = line.slice(0, colon).trim().toLowerCase();
-    if (name === 'message-id' || name === 'x-google-original-message-id') {
+    if (RECONCILIATION_HEADER_NAMES.has(name)) {
       ids.push(...dsnMessageIdsOf(line.slice(colon + 1)));
     }
   }
@@ -559,14 +580,7 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
   const from = headerValues(headers, 'From').length === 1 && fromList?.length === 1 ? fromList[0] : undefined;
   const list = (name: string) => parseAddressList(headerValues(headers, name).join(', ')) ?? [];
 
-  const fromLocal = from?.address.slice(0, from.address.lastIndexOf('@'));
-  const explicitBounce =
-    hasDeliveryReport ||
-    isDeliveryStatusReport(headers) ||
-    fromLocal === 'mailer-daemon' ||
-    fromLocal === 'postmaster' ||
-    (headerValue(headers, 'Return-Path')?.trim() === '<>' &&
-      headerValues(headers, 'X-Failed-Recipients').some((value) => value.trim() !== ''));
+  const explicitBounce = hasDeliveryReport || hasExplicitBounceHeaders(headers, from);
 
   const primaryBlock = [...dsnBlocks].sort((a, b) => dsnActionRank(b.action) - dsnActionRank(a.action))[0];
   const hasFailureOrDelay = dsnBlocks.some((block) => dsnActionRank(block.action) >= 1);
@@ -579,11 +593,7 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
   const originalMessageIds = [...new Set(dsnMessageIds)].slice(0, MAX_DSN_ITEMS);
 
   const dsn: ParsedBounce | undefined =
-    hasDeliveryReport ||
-    isDeliveryStatusReport(headers) ||
-    primaryBlock !== undefined ||
-    finalRecipients.length > 0 ||
-    originalMessageIds.length > 0
+    hasDeliveryReport || primaryBlock !== undefined || finalRecipients.length > 0 || originalMessageIds.length > 0
       ? {
           ...(primaryBlock?.action === undefined ? {} : { action: primaryBlock.action }),
           ...(primaryBlock?.status === undefined ? {} : { status: primaryBlock.status }),

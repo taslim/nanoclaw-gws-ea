@@ -522,9 +522,37 @@ async function handlerLines(link: MatterLink, sources: LiveSources, lens: Lens):
 }
 
 export async function readLinks(links: readonly MatterLink[], sources: LiveSources, lens: Lens): Promise<string[]> {
+  const calendarCache = new Map<string, Promise<CalendarEntry | undefined>>();
+  const readTransport = sources.whatsappTransport;
+  let transportPromise: Promise<WhatsAppTransportState | undefined> | undefined;
+  const cachedSources: LiveSources = {
+    ...sources,
+    calendar: {
+      getCalendar: (calendarId: string) => {
+        const cached = calendarCache.get(calendarId);
+        if (cached !== undefined) return cached;
+        const pending = sources.calendar.getCalendar(calendarId);
+        calendarCache.set(calendarId, pending);
+        return pending;
+      },
+      getEvent: (calendarId, eventId) => sources.calendar.getEvent(calendarId, eventId),
+      getEventDetail: (calendarId, eventId) => sources.calendar.getEventDetail(calendarId, eventId),
+    },
+    ...(readTransport === undefined
+      ? {}
+      : {
+          whatsappTransport: () => {
+            transportPromise ??= readTransport();
+            return transportPromise;
+          },
+        }),
+  };
   return Promise.all(
     links.map(async (link) => {
-      const [state, handled] = await Promise.all([linkState(link, sources, lens), handlerLines(link, sources, lens)]);
+      const [state, handled] = await Promise.all([
+        linkState(link, cachedSources, lens),
+        handlerLines(link, cachedSources, lens),
+      ]);
       return [
         `- ${link.kind} ${link.reference}${state.line === '' ? '' : `: ${state.line}`}`,
         ...(state.framed === undefined ? [] : [state.framed]),

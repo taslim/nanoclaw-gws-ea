@@ -18,9 +18,9 @@ import { syncDerivedStays, type DerivationWindow } from '../../gws-ea-whereabout
 import { deriveLegs } from '../../gws-ea-whereabouts/derive.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../../gws-ea-whereabouts/timeline.js';
 import type { CalendarEntry, MeetingsCalendarApi } from '../calendar-api.js';
-import { boundedCalendarMessage, loadCalendarWeek, renderDays } from '../days.js';
+import { boundedCalendarMessage, loadCalendarWeek, readCalendarCopies, renderDays } from '../days.js';
 import { checkWeek, presentFinding } from './checker.js';
-import { digest, inWindow, spanOf, type EventCopy, type Week } from './model.js';
+import { inWindow, spanOf, type EventCopy, type Week } from './model.js';
 import { settleCalendarChanges, settledCalendarChanges, type PendingCalendarChange } from './pending-changes.js';
 import { appliedCalendarWrites, calendarWriteVersion } from './write-log.js';
 import { renderWeekView, writeWeekView } from './view.js';
@@ -218,33 +218,11 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
 
   async function readWindow(window: DerivationWindow): Promise<EventCopy[]> {
     const values: EventCopy[] = [];
+    const start = new Date(window.start).toISOString();
+    const end = new Date(window.end).toISOString();
     for (const calendar of calendars) {
-      const start = new Date(window.start).toISOString();
-      const end = new Date(window.end).toISOString();
-      if (isReadable(calendar)) {
-        values.push(
-          ...(await deps.calendar().listEventDetails(calendar.id, start, end)).map((event): EventCopy => ({
-            calendarId: calendar.id,
-            owner: 'principal',
-            event,
-          })),
-        );
-      } else if (calendar.accessRole === 'freeBusyReader') {
-        const busy = await deps.calendar().freeBusy([calendar.id], start, end);
-        values.push(
-          ...(busy[calendar.id] ?? []).map((block): EventCopy => ({
-            calendarId: calendar.id,
-            owner: 'principal',
-            freeBusyOnly: true,
-            event: {
-              id: `busy-${digest(block)}`,
-              summary: 'Busy (details unavailable)',
-              start: { dateTime: block.start },
-              end: { dateTime: block.end },
-            },
-          })),
-        );
-      }
+      const entries = await readCalendarCopies(deps.calendar(), calendar, 'principal', start, end);
+      if (entries !== undefined) values.push(...entries);
     }
     return values;
   }

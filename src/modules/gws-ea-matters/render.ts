@@ -19,7 +19,7 @@ import { matterDeadlineLines, matterPlanningLines } from './planning.js';
 import { getMatter, type LinkKind, type LinkRef, type Matter, type OpenMatterSummary } from './db.js';
 import { hostSources, loadLens, readLinks, type Lens, type LiveSources } from './live.js';
 
-export const LIVE_LINK_KINDS: ReadonlySet<LinkKind> = new Set<LinkKind>(['event', 'thread', 'file', 'chat', 'job']);
+const LIVE_LINK_KINDS: ReadonlySet<LinkKind> = new Set<LinkKind>(['event', 'thread', 'file', 'chat', 'job']);
 
 export function hasLiveLinks(links: readonly Pick<LinkRef, 'kind'>[]): boolean {
   return links.some((link) => LIVE_LINK_KINDS.has(link.kind));
