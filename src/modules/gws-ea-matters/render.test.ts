@@ -84,6 +84,8 @@ let remy: string;
 function world() {
   const gmail = new FakeGmailThreads();
   const calendar = new FakeCalendar();
+  calendar.calendars.set(MORGAN, { id: MORGAN, accessRole: 'writer', dataOwner: MORGAN, primary: true });
+  calendar.calendars.set(ASSISTANT, { id: ASSISTANT, accessRole: 'owner', dataOwner: ASSISTANT, primary: true });
   const drive = new FakeDrive(ASSISTANT);
   drive.addAccount(JUNO);
   drive.addAccount(MORGAN);
@@ -201,7 +203,7 @@ describe('a matter as main reads it', () => {
       [
         `Matter ${acme.id}, open: Acme renewal`,
         READ_AT,
-        'Open loop:',
+        'Open loop (updated Oct 10, 2026, 1:00 PM):',
         'Morgan wants it signed by Friday.',
         'Waiting on the redlines.',
         'Next look: none pending.',
@@ -290,22 +292,31 @@ describe('a matter as main reads it', () => {
         links: [{ kind: 'event', reference: KICKOFF }],
       })
     ).matter;
+    const shiftStay = async () => {
+      await addStay({
+        id: trip.id,
+        locality: 'Tokyo',
+        zone: 'Asia/Tokyo',
+        start: '2026-10-14',
+        end: '2026-10-16',
+        source: 'said',
+        certainty: 'certain',
+      });
+    };
+    const calendarWithStayShift = {
+      getCalendar: (calendarId: string) => calendar.getCalendar(calendarId),
+      getEvent: async (calendarId: string, eventId: string) => {
+        await shiftStay();
+        return calendar.getEvent(calendarId, eventId);
+      },
+      getEventDetail: async (calendarId: string, eventId: string) => {
+        await shiftStay();
+        return calendar.getEventDetail(calendarId, eventId);
+      },
+    };
     const rendered = await view(matter, {
       ...sources,
-      calendar: {
-        getEvent: async (calendarId, eventId) => {
-          await addStay({
-            id: trip.id,
-            locality: 'Tokyo',
-            zone: 'Asia/Tokyo',
-            start: '2026-10-14',
-            end: '2026-10-16',
-            source: 'said',
-            certainty: 'certain',
-          });
-          return calendar.getEvent(calendarId, eventId);
-        },
-      },
+      calendar: calendarWithStayShift,
     });
     expect(rendered).toContain(READ_AT);
     expect(rendered).toContain('Due: 2026-10-14 (end of local day; Europe/Brussels).');
@@ -346,6 +357,145 @@ describe('a matter as main reads it', () => {
       `- event ${KICKOFF}: Oct 14, 2026, 3:00 PM to 4:00 PM; confirmed; declined: Remy Vance; maybe: the assistant; accepted: Morgan Ellery, Juno Hale; no answer yet: ${NOEL}`,
     );
     expect(rendered).toContain(`- event ${DINNER}: Oct 16, 2026, all day; cancelled`);
+  });
+
+  it('frames event title and place on owned calendars, omits them when absent, and refuses unowned calendars', async () => {
+    const { calendar, sources } = world();
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'kickoff1',
+      status: 'confirmed',
+      summary: 'Lunch with Remy',
+      location: 'Balthazar, 80 Spring St',
+      start: { dateTime: '2026-10-14T12:00:00-04:00' },
+      end: { dateTime: '2026-10-14T13:00:00-04:00' },
+      attendees: [{ email: REMY, responseStatus: 'accepted' }],
+    });
+    calendar.put({
+      calendarId: ASSISTANT,
+      id: 'hold1',
+      status: 'confirmed',
+      summary: 'Assistant hold',
+      start: { dateTime: '2026-10-15T10:00:00-04:00' },
+      end: { dateTime: '2026-10-15T10:30:00-04:00' },
+    });
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'dinner1',
+      status: 'confirmed',
+      start: { dateTime: '2026-10-16T19:00:00-04:00' },
+      end: { dateTime: '2026-10-16T20:00:00-04:00' },
+    });
+    const thirdParty = 'stranger@outside.example';
+    calendar.calendars.set(thirdParty, { id: thirdParty, accessRole: 'reader', dataOwner: thirdParty });
+    calendar.put({
+      calendarId: thirdParty,
+      id: 'secret1',
+      status: 'confirmed',
+      summary: 'Private third-party title',
+      location: 'Private third-party place',
+      start: { dateTime: '2026-10-17T10:00:00-04:00' },
+      end: { dateTime: '2026-10-17T11:00:00-04:00' },
+    });
+    const detailSpy = vi.spyOn(calendar, 'getEventDetail');
+
+    const matter = await open('Calendar details', 'Track events.', [
+      { kind: 'event', reference: KICKOFF },
+      { kind: 'event', reference: `${ASSISTANT}/hold1` },
+      { kind: 'event', reference: DINNER },
+      { kind: 'event', reference: `${thirdParty}/secret1` },
+    ]);
+    const rendered = await view(matter, sources);
+
+    expect(rendered).toContain(
+      [
+        `- event ${KICKOFF}: Oct 14, 2026, 12:00 PM to 1:00 PM; confirmed; accepted: Remy Vance`,
+        framed('google_calendar', 'Title: Lunch with Remy', 'Place: Balthazar, 80 Spring St'),
+      ].join('\n'),
+    );
+    expect(rendered).toContain(
+      [
+        `- event ${ASSISTANT}/hold1: Oct 15, 2026, 10:00 AM to 10:30 AM; confirmed`,
+        framed('google_calendar', 'Title: Assistant hold'),
+      ].join('\n'),
+    );
+    expect(rendered).toContain(
+      `- event ${DINNER}: Oct 16, 2026, 7:00 PM to 8:00 PM; confirmed\n- event ${thirdParty}/secret1:`,
+    );
+    expect(rendered).toContain(`- event ${thirdParty}/secret1: not on a principal or assistant calendar`);
+    expect(rendered).not.toContain('Private third-party title');
+    expect(rendered).not.toContain('Private third-party place');
+    expect(detailSpy).not.toHaveBeenCalledWith(thirdParty, 'secret1');
+  });
+
+  it('suppresses framed event title and place when any attendee, organizer, or creator is forgotten or attendees are omitted', async () => {
+    const { calendar, sources } = world();
+    const key = await createFingerprintKey(path.join(secretsDir, FINGERPRINT_KEY_FILE_NAME));
+    await recordForgottenFingerprints([{ fingerprint: identityFingerprint(key, `email:${NOEL}`), forgotten_at: NOW }]);
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'att1',
+      status: 'confirmed',
+      summary: 'Noel attendee title',
+      location: 'Noel attendee place',
+      start: { dateTime: '2026-10-14T10:00:00-04:00' },
+      end: { dateTime: '2026-10-14T11:00:00-04:00' },
+      attendees: [{ email: NOEL, responseStatus: 'accepted' }],
+    });
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'org1',
+      status: 'confirmed',
+      summary: 'Noel organizer title',
+      location: 'Noel organizer place',
+      organizer: { email: NOEL },
+      start: { dateTime: '2026-10-14T12:00:00-04:00' },
+      end: { dateTime: '2026-10-14T13:00:00-04:00' },
+      attendees: [{ email: REMY, responseStatus: 'accepted' }],
+    });
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'cre1',
+      status: 'confirmed',
+      summary: 'Noel creator title',
+      location: 'Noel creator place',
+      creator: { email: NOEL },
+      start: { dateTime: '2026-10-14T14:00:00-04:00' },
+      end: { dateTime: '2026-10-14T15:00:00-04:00' },
+      attendees: [{ email: REMY, responseStatus: 'accepted' }],
+    });
+    calendar.put({
+      calendarId: MORGAN,
+      id: 'omi1',
+      status: 'confirmed',
+      summary: 'Omitted list title',
+      location: 'Omitted list place',
+      attendeesOmitted: true,
+      start: { dateTime: '2026-10-14T16:00:00-04:00' },
+      end: { dateTime: '2026-10-14T17:00:00-04:00' },
+      attendees: [{ email: REMY, responseStatus: 'accepted' }],
+    });
+    const matter = await open('Privacy check', 'Track.', [
+      { kind: 'event', reference: `${MORGAN}/att1` },
+      { kind: 'event', reference: `${MORGAN}/org1` },
+      { kind: 'event', reference: `${MORGAN}/cre1` },
+      { kind: 'event', reference: `${MORGAN}/omi1` },
+    ]);
+
+    const rendered = await view(matter, sources);
+    expect(rendered).not.toContain('<<<EXTERNAL_UNTRUSTED_CONTENT');
+    for (const leaked of [
+      'Noel attendee title',
+      'Noel attendee place',
+      'Noel organizer title',
+      'Noel organizer place',
+      'Noel creator title',
+      'Noel creator place',
+      'Omitted list title',
+      'Omitted list place',
+    ]) {
+      expect(rendered).not.toContain(leaked);
+    }
   });
 
   it("shows a file's latest change and who made it, and the open comments for the assistant", async () => {
@@ -530,8 +680,8 @@ describe('a matter as main reads it', () => {
     expect(await view(renewal, sources)).toBe(
       [
         `Matter ${renewal.id}, open: Renewal`,
-        READ_AT,
-        'Open loop:',
+        'No live links attached — check live sources before acting or telling the principal.',
+        'Open loop (updated Oct 10, 2026, 1:00 PM):',
         'Signed by Friday.',
         'Next look: none pending.',
         `Project ${account.id}: Acme account`,
@@ -552,6 +702,50 @@ describe('a matter as main reads it', () => {
         `- ${kickoff.id}, closed: Kickoff`,
       ].join('\n'),
     );
+  });
+
+  it('warns instead of stamping links read when a matter has zero links or only static person/memory links, and tracks open-loop update time', async () => {
+    const { sources } = world();
+    const unlinked = await open('Aaron lunch', 'Wait for Aaron to confirm.');
+    const staticOnly = await open('Gift idea', 'Buy a book for Remy.', [
+      { kind: 'person', reference: remy },
+      { kind: 'memory', reference: 'memory/people/remy.md' },
+    ]);
+
+    for (const matter of [unlinked, staticOnly]) {
+      const rendered = await view(matter, sources);
+      expect(rendered).not.toContain('Links read');
+      expect(rendered).toContain('No live links attached — check live sources before acting or telling the principal.');
+      expect(rendered).toContain('Open loop (updated Oct 10, 2026, 1:00 PM):');
+    }
+
+    vi.setSystemTime(new Date('2026-10-10T18:30:00.000Z'));
+    await updateMatter({ id: staticOnly.id, openLoop: 'Pick a biography instead.' });
+    expect(await view(staticOnly, sources)).toContain('Open loop (updated Oct 10, 2026, 2:30 PM):');
+
+    // Fall back to updated_at when open_loop_changed_at is absent on legacy rows.
+    await getDb().run('UPDATE gws_ea_matters SET open_loop_changed_at = NULL WHERE id = ?', unlinked.id);
+    expect(await view(unlinked, sources)).toContain('Open loop (updated Oct 10, 2026, 1:00 PM):');
+
+    // Every live external link kind stamps Links read and Open loop (updated <time>):.
+    for (const link of [
+      { kind: 'event', reference: KICKOFF },
+      { kind: 'thread', reference: THREAD_JUNO },
+      { kind: 'file', reference: 'file-1' },
+      { kind: 'chat', reference: 'mg-chat' },
+      { kind: 'job', reference: 'system:a2a:main:job-1' },
+    ] as const) {
+      const rendered = await renderMatter(
+        {
+          ...(await fresh(unlinked)),
+          links: [{ ...link, handler: null, linked_at: NOW }],
+        },
+        sources,
+      );
+      expect(rendered, link.kind).toContain('Links read Oct 10, 2026, 2:30 PM.');
+      expect(rendered, link.kind).not.toContain('No live links attached');
+      expect(rendered, link.kind).toContain('Open loop (updated Oct 10, 2026, 1:00 PM):');
+    }
   });
 
   it('renders a closed matter with its outcome, people by name, memory by path, and what no source knows', async () => {

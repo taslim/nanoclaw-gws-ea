@@ -180,6 +180,7 @@ beforeEach(async () => {
   vi.stubEnv(GOOGLE_GRANT_FILE_ENV, path.join(secretsDir, 'google-grant.json'));
   gmail = new FakeGmailThreads();
   calendar = new FakeCalendar();
+  calendar.calendars.set(MORGAN, { id: MORGAN, accessRole: 'writer', dataOwner: MORGAN, primary: true });
   drive = new FakeDrive(ASSISTANT);
   for (const account of [MORGAN, JUNO, REMY]) drive.addAccount(account);
   google.gmail = gmail;

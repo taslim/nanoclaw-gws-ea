@@ -16,8 +16,14 @@ import { getMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { loadTimeline, zoneAt, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 import { afterRun, getTimeAnchor, retimeAnchor } from './anchors.js';
 import { matterDeadlineLines, matterPlanningLines } from './planning.js';
-import { getMatter, type Matter, type OpenMatterSummary } from './db.js';
+import { getMatter, type LinkKind, type LinkRef, type Matter, type OpenMatterSummary } from './db.js';
 import { hostSources, loadLens, readLinks, type Lens, type LiveSources } from './live.js';
+
+export const LIVE_LINK_KINDS: ReadonlySet<LinkKind> = new Set<LinkKind>(['event', 'thread', 'file', 'chat', 'job']);
+
+export function hasLiveLinks(links: readonly Pick<LinkRef, 'kind'>[]): boolean {
+  return links.some((link) => LIVE_LINK_KINDS.has(link.kind));
+}
 
 export interface NextLookView {
   /** When it next comes, ISO. */
@@ -99,10 +105,17 @@ export async function renderMatter(
   const state = matter.open
     ? 'open'
     : `closed ${formatLocalTime(matter.closed_at ?? matter.updated_at, zoneAt(lens.timeline, Date.parse(matter.closed_at ?? matter.updated_at)) ?? timezone)}`;
+  const freshness = hasLiveLinks(matter.links)
+    ? `Links read ${formatLocalTime(readAt, timezone)}.`
+    : 'No live links attached — check live sources before acting or telling the principal.';
+  const openLoopChangedAt = matter.open_loop_changed_at ?? matter.updated_at;
+  const openLoopHeader = matter.open
+    ? `Open loop (updated ${formatLocalTime(openLoopChangedAt, zoneAt(lens.timeline, Date.parse(openLoopChangedAt)) ?? timezone)}):`
+    : 'Open loop:';
   return [
     `Matter ${matter.id}, ${state}: ${matter.title}`,
-    `Links read ${formatLocalTime(readAt, timezone)}.`,
-    'Open loop:',
+    freshness,
+    openLoopHeader,
     matter.open_loop,
     ...planning,
     matter.open

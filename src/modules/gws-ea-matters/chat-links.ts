@@ -3,6 +3,7 @@ import { isPersonsRecord, type ForgottenPerson } from '../gws-ea-people/db.js';
 
 export interface ChatLinkState {
   readonly name: string | null;
+  readonly channel_type: string;
   readonly state: string;
   readonly serving_agent_group_id: string;
   readonly member_count: number;
@@ -13,7 +14,7 @@ export async function readChatLink(messagingGroupId: string): Promise<ChatLinkSt
   const db = getDb();
   if (!(await db.hasTable('gws_ea_chats'))) return undefined;
   const chat = await db.get<Omit<ChatLinkState, 'member_count'>>(
-    `SELECT groups.name, chats.state, chats.serving_agent_group_id
+    `SELECT groups.name, groups.channel_type, chats.state, chats.serving_agent_group_id
        FROM gws_ea_chats chats JOIN messaging_groups groups ON groups.id = chats.messaging_group_id
       WHERE chats.messaging_group_id = ?`,
     messagingGroupId,

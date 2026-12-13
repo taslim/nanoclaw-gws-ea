@@ -1,18 +1,26 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { teardownChannelAdapters } from '../../channels/channel-registry.js';
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import '../gws-ea-profile/index.js';
+import { mountWhatsAppAvailability } from '../gws-ea-profile/testing/whatsapp-availability.js';
 import '../gws-ea-people/index.js';
 import '../gws-ea-inbox/index.js';
 import { addPerson } from '../gws-ea-people/db.js';
+import { WHATSAPP_DIRECTORY_ENV, writeWhatsAppLink } from '../gws-ea-whatsapp/paths.js';
 import { candidatesFor } from './candidates.js';
+import { readChatLink } from './chat-links.js';
 import { closeMatter, getMatter, openMatter, setChatLinkAccount, type Matter } from './db.js';
 import { mattersToRewrite } from './forget.js';
 import './index.js';
 import '../gws-ea-privacy/index.js';
 import '../gws-ea-whereabouts/index.js';
-import { principalLens } from './render.js';
-import { readLinks, type LiveSources } from './live.js';
+import { principalLens, renderMatter } from './render.js';
+import { hostSources, readLinks, type LiveSources } from './live.js';
 
 const NOW = '2026-10-18T12:00:00.000Z';
 const LATER = '2026-10-18T13:00:00.000Z';
@@ -21,9 +29,15 @@ const OTHER_CHAT = 'mg-project';
 const HANDLER = 'ag-trip';
 let juno: string;
 
+const calendarStub = {
+  getCalendar: async () => undefined,
+  getEvent: async () => undefined,
+  getEventDetail: async () => undefined,
+};
+
 const sources: LiveSources = {
   gmail: { getThread: async () => undefined },
-  calendar: { getEvent: async () => undefined },
+  calendar: calendarStub,
   drive: {
     getFile: async () => undefined,
     listComments: async () => [],
@@ -88,6 +102,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
+  await teardownChannelAdapters();
   await closeDb();
 });
 
@@ -143,5 +159,79 @@ describe('chat links on matters', () => {
     const matter = await open('Lake trip');
     const candidates = await candidatesFor({ kind: 'file', reference: 'itinerary', from: 'juno@example.test' });
     expect(candidates).toMatchObject([{ id: matter.id, reasons: ['same person'] }]);
+  });
+
+  it('surfaces live WhatsApp transport state on whatsapp chat links and omits it when unconfigured or on non-whatsapp chats', async () => {
+    await createMessagingGroup({
+      id: 'mg-gchat',
+      channel_type: 'gchat',
+      platform_id: 'spaces/team',
+      name: 'Team space',
+      is_group: 1,
+      unknown_sender_policy: 'public',
+      created_at: NOW,
+    });
+    await getDb().run('INSERT INTO gws_ea_chats VALUES (?, ?, ?)', 'mg-gchat', 'job', HANDLER);
+
+    expect(await readChatLink(CHAT)).toMatchObject({ channel_type: 'whatsapp' });
+    expect(await readChatLink('mg-gchat')).toMatchObject({ channel_type: 'gchat' });
+
+    const waMatter = await open('Lake trip', CHAT);
+    const gchatMatter = await open('Team sync', 'mg-gchat');
+    const waLinks = (await getMatter(waMatter.id))?.links ?? [];
+    const gchatLinks = (await getMatter(gchatMatter.id))?.links ?? [];
+
+    // Matter with a chat link stamps Links read.
+    expect(await renderMatter(waMatter, sources)).toContain('Links read ');
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gws-ea-chat-wa-'));
+    try {
+      const directory = path.join(root, 'secrets', 'whatsapp');
+      const liveWithHostTransport = { ...sources, whatsappTransport: hostSources().whatsappTransport };
+
+      // Unconfigured (no env var): omits transport suffix.
+      vi.stubEnv(WHATSAPP_DIRECTORY_ENV, '');
+      const unconfigured = (await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n');
+      expect(unconfigured).toContain(`- chat ${CHAT}: job; 2 members; served by ${HANDLER}\n`);
+      expect(unconfigured).not.toContain('WhatsApp');
+
+      // Configured directory without link.json: omits transport suffix.
+      vi.stubEnv(WHATSAPP_DIRECTORY_ENV, directory);
+      const noLinkFile = (await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n');
+      expect(noLinkFile).not.toContain('WhatsApp');
+
+      // needs-relink
+      await writeWhatsAppLink(directory, { schema_version: 1, state: 'needs-relink' });
+      expect((await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n')).toContain(
+        `- chat ${CHAT}: job; 2 members; served by ${HANDLER}; WhatsApp needs relink`,
+      );
+
+      // linking
+      await writeWhatsAppLink(directory, { schema_version: 1, state: 'linking' });
+      expect((await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n')).toContain(
+        `- chat ${CHAT}: job; 2 members; served by ${HANDLER}; WhatsApp linking`,
+      );
+
+      // connected in link.json, adapter disconnected
+      let connected = false;
+      await mountWhatsAppAvailability(() => connected);
+      await writeWhatsAppLink(directory, { schema_version: 1, state: 'connected' });
+      expect((await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n')).toContain(
+        `- chat ${CHAT}: job; 2 members; served by ${HANDLER}; WhatsApp disconnected`,
+      );
+
+      // connected in link.json and adapter connected
+      connected = true;
+      expect((await readLinks(waLinks, liveWithHostTransport, await principalLens())).join('\n')).toContain(
+        `- chat ${CHAT}: job; 2 members; served by ${HANDLER}; WhatsApp connected`,
+      );
+
+      // Non-whatsapp chat omits WhatsApp transport state even when WhatsApp is configured.
+      const gchatRendered = (await readLinks(gchatLinks, liveWithHostTransport, await principalLens())).join('\n');
+      expect(gchatRendered).toContain(`- chat mg-gchat: job; 0 members; served by ${HANDLER}`);
+      expect(gchatRendered).not.toContain('WhatsApp');
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 });
