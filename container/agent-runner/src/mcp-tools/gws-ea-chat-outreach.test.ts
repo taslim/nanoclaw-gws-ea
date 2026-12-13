@@ -30,7 +30,10 @@ it('lets the durable tool row identify the operation while carrying the citation
     principal_message: 'principal-own',
     group: 'Coffee',
   };
-  const waiting = chatReachOut.handler({ ...args, requestId: 'forged-id', agent: 'forged' });
+  const rejected = await chatReachOut.handler({ ...args, requestId: 'forged-id', agent: 'forged' });
+  expect(rejected.isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
+  const waiting = chatReachOut.handler(args);
   while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
   const row = getUndeliveredMessages()[0];
   expect(JSON.parse(row.content)).toEqual({ ...args, action: 'chat_reach_out', requestId: row.id });

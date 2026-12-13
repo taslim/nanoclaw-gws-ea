@@ -19,7 +19,11 @@ it.each<[McpToolDefinition, Record<string, unknown>, string]>([
     expect(validate(fields)).toBe(true);
     expect(validate({ ...fields, email: 'forged@example.com' })).toBe(false);
     expect(validate({ ...fields, anyone: true })).toBe(false);
-    const waiting = tool.handler({ ...fields, chat: 'foreign', token: 'forged', email: 'forged@example.com' });
+    expect(
+      (await tool.handler({ ...fields, chat: 'foreign', token: 'forged', email: 'forged@example.com' })).isError,
+    ).toBe(true);
+    expect(getUndeliveredMessages()).toHaveLength(0);
+    const waiting = tool.handler(fields);
     while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
     const row = getUndeliveredMessages()[0];
     expect(JSON.parse(row.content)).toEqual({ ...fields, action, requestId: row.id });

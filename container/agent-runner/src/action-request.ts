@@ -233,7 +233,7 @@ export interface RequestToolSpec {
   /** The fields the tool takes; only these are sent. */
   readonly properties: Readonly<Record<string, object>>;
   readonly required: readonly string[];
-  /** Close a tool's JSON schema when its host action accepts only the named fields. */
+  /** Always false on the emitted schema; accepted for callers that state it explicitly. */
   readonly additionalProperties?: false;
   readonly oneOf?: readonly object[];
   /** Whether making the same call again is safe: a repeat changes nothing twice. */
@@ -270,8 +270,9 @@ function timeoutText(requestId: string, repeatable: boolean, lateAnswer = false)
 }
 
 /**
- * The host checks what each request means, so the tool checks only that the
- * required fields are there, and sends no field it does not take.
+ * The host checks what each request means; the tool checks that required fields
+ * are present and rejects unknown argument keys before preparing or sending
+ * anything.
  */
 export function requestTool(spec: RequestToolSpec): McpToolDefinition {
   return {
@@ -282,13 +283,23 @@ export function requestTool(spec: RequestToolSpec): McpToolDefinition {
         type: 'object',
         properties: { ...spec.properties },
         required: [...spec.required],
-        ...(spec.additionalProperties === false ? { additionalProperties: false } : {}),
+        additionalProperties: spec.additionalProperties ?? false,
         ...(spec.oneOf ? { oneOf: [...spec.oneOf] } : {}),
       },
     },
     async handler(args, context) {
       const missing = spec.required.find((field) => args[field] === undefined || args[field] === null);
       if (missing !== undefined) return errorResult(`${missing} is required`);
+      const unexpected = Object.keys(args).filter(
+        (key) => args[key] !== undefined && !Object.prototype.hasOwnProperty.call(spec.properties, key),
+      );
+      if (unexpected.length > 0) {
+        const allowed = Object.keys(spec.properties);
+        const accepted =
+          allowed.length > 0 ? `Accepted parameters: ${allowed.join(', ')}.` : 'This tool takes no parameters.';
+        const label = unexpected.length === 1 ? 'Unexpected parameter' : 'Unexpected parameters';
+        return errorResult(`${label}: ${unexpected.join(', ')}. ${accepted}`);
+      }
       const signal = context?.signal;
       if (signal?.aborted) return errorResult('The request was cancelled before the host answered.');
       const given = Object.fromEntries(

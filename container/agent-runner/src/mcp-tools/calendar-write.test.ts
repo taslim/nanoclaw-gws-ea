@@ -7,7 +7,17 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
-import { CALENDAR_REQUEST_TIMEOUT_MS, changeGuests, createEvent, respondToEvent } from './calendar-write.js';
+import {
+  CALENDAR_REQUEST_TIMEOUT_MS,
+  cancelEvent,
+  changeEvent,
+  changeGuests,
+  check,
+  createEvent,
+  days,
+  peopleStats,
+  respondToEvent,
+} from './calendar-write.js';
 import type { McpToolDefinition } from './types.js';
 
 beforeEach(() => initTestSessionDb());
@@ -198,5 +208,45 @@ describe('the host calendar surface', () => {
     ]);
     expect(request).toMatchObject({ action: name, ...args });
     expect(text(result)).toBe('Calendar outcome and findings.');
+  });
+
+  it('rejects unknown arguments on days without writing to outbound.db', async () => {
+    const result = await days.handler({ from: '2026-12-14', to: '2026-12-14' }, { signal: AbortSignal.timeout(100) });
+    expect(result.isError).toBe(true);
+    const message = text(result);
+    expect(message).toContain('from');
+    expect(message).toContain('to');
+    for (const field of ['start', 'end', 'calendar', 'event', 'filter', 'export']) {
+      expect(message).toContain(field);
+    }
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+
+  it('accepts days with declared fields when optional fields are undefined', async () => {
+    const [result, request] = await Promise.all([
+      days.handler({ start: '2026-12-14', end: undefined, filter: undefined }),
+      answerNext({ message: 'Monday looks clear.' }),
+    ]);
+    expect(result.isError).toBeUndefined();
+    expect(text(result)).toBe('Monday looks clear.');
+    expect(request).toMatchObject({ action: 'days', start: '2026-12-14' });
+    expect(Object.prototype.hasOwnProperty.call(request, 'end')).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(request, 'filter')).toBe(false);
+  });
+
+  it('closes input schemas on every calendar request tool', () => {
+    const allCalendarTools = [
+      createEvent,
+      changeGuests,
+      respondToEvent,
+      peopleStats,
+      days,
+      check,
+      changeEvent,
+      cancelEvent,
+    ];
+    for (const tool of allCalendarTools) {
+      expect(tool.tool.inputSchema.additionalProperties, tool.tool.name).toBe(false);
+    }
   });
 });

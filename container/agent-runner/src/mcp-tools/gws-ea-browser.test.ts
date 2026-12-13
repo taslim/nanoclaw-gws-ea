@@ -226,12 +226,12 @@ describe('the browser tools', () => {
 
   it('sends exactly one native host request with its own action name and returns its answer', async () => {
     for (const [tool, fields] of cases) {
-      const data = { status: 'completed', detail: `${tool.tool.name} answered` };
-      const { request, result, id } = await call(
-        tool,
-        { ...fields, action: 'forged', requestId: 'forged', code: 'secret' },
-        data,
+      expect((await tool.handler({ ...fields, action: 'forged', requestId: 'forged', code: 'secret' })).isError).toBe(
+        true,
       );
+      expect(getUndeliveredMessages()).toHaveLength(0);
+      const data = { status: 'completed', detail: `${tool.tool.name} answered` };
+      const { request, result, id } = await call(tool, fields, data);
       expect(getUndeliveredMessages()).toHaveLength(1);
       expect(request).toEqual({ ...fields, action: tool.tool.name, requestId: id });
       expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify(data) }] });

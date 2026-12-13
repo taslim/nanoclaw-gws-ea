@@ -38,8 +38,15 @@ it('asks the host for one named page and sends no other field', async () => {
     { page: 'connections', token: 'secret' },
   ])
     expect(validate(fields)).toBe(false);
+  const rejected = await principalPage.handler({
+    page: 'connections',
+    url: 'https://foreign.example/',
+    token: 'secret',
+  });
+  expect(rejected.isError).toBe(true);
+  expect(getUndeliveredMessages()).toHaveLength(0);
   const answer = { status: 'available', url: 'https://juno.example.test/connections', facts: { apps: [] } };
-  const { request, id } = await call({ page: 'connections', url: 'https://foreign.example/', token: 'secret' }, answer);
+  const { request, id } = await call({ page: 'connections' }, answer);
   expect(request).toEqual({ action: 'principal_page', requestId: id, page: 'connections' });
 });
 

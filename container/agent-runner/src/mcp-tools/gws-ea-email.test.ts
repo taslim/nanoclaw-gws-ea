@@ -22,8 +22,9 @@ import {
   emailSend,
   emailToPrincipal,
   freeTime,
-  tellMain,
   signInReply,
+  sortTools,
+  tellMain,
 } from './gws-ea-email.js';
 import { requestStatus } from './request-status.js';
 import type { McpToolDefinition } from './types.js';
@@ -178,43 +179,86 @@ describe('the email tools', () => {
     }
   });
 
-  it('send no field a tool does not take', async () => {
-    const { request } = await call(emailSend, {
-      text: 'Hello',
-      thread_key: 'mail-other-thread',
-      action: 'email_handoff',
-      requestId: 'forged',
-    });
-    expect(request).toEqual({
-      text: 'Hello',
-      action: 'email_send',
-      requestId: request.messageId,
-      delivers: true,
-      messageId: request.messageId,
-    });
+  it('rejects any field a tool does not take without writing to outbound.db', async () => {
+    const sendResult = await emailSend.handler(
+      {
+        text: 'Hello',
+        thread_key: 'mail-other-thread',
+        action: 'email_handoff',
+        requestId: 'forged',
+      },
+      { signal: AbortSignal.timeout(100) },
+    );
+    expect(sendResult.isError).toBe(true);
+    expect(text(sendResult)).toContain('thread_key');
+    expect(text(sendResult)).toContain('action');
+    expect(text(sendResult)).toContain('requestId');
+    for (const field of ['text', 'subject', 'to', 'cc', 'files']) {
+      expect(text(sendResult)).toContain(field);
+    }
 
-    closeSessionDb();
-    initTestSessionDb();
     // An account is only ever of the calling thread: no thread is named, and the old message field is gone.
-    const toMain = await call(tellMain, {
-      account: 'Looped in.',
-      thread_key: 'mail-other-thread',
-      message: 'Looped in.',
-      to: ['someone@else.example'],
-      delivers: true,
-    });
-    expect(Object.keys(toMain.request).sort()).toEqual(['account', 'action', 'messageId', 'requestId']);
+    const toMainResult = await tellMain.handler(
+      {
+        account: 'Looped in.',
+        thread_key: 'mail-other-thread',
+        message: 'Looped in.',
+        to: ['someone@else.example'],
+        delivers: true,
+      },
+      { signal: AbortSignal.timeout(100) },
+    );
+    expect(toMainResult.isError).toBe(true);
+    expect(text(toMainResult)).toContain('thread_key');
+    expect(text(toMainResult)).toContain('message');
+    expect(text(toMainResult)).toContain('to');
+    expect(text(toMainResult)).toContain('delivers');
+    for (const field of ['account', 'wake', 'files']) {
+      expect(text(toMainResult)).toContain(field);
+    }
 
     // main names people; who each email goes to and who is copied is external-email's to place.
-    closeSessionDb();
-    initTestSessionDb();
-    const handoff = await call(emailHandoff, {
-      people: ['dana@acme.example'],
-      to: ['dana@acme.example'],
-      cc: ['jane@acme.example'],
-      message: 'Find Dana 30 minutes.',
-    });
-    expect(Object.keys(handoff.request).sort()).toEqual(['action', 'message', 'messageId', 'people', 'requestId']);
+    const handoffResult = await emailHandoff.handler(
+      {
+        people: ['dana@acme.example'],
+        to: ['dana@acme.example'],
+        cc: ['jane@acme.example'],
+        action: 'email_send',
+        requestId: 'forged',
+        delivers: true,
+        message: 'Find Dana 30 minutes.',
+      },
+      { signal: AbortSignal.timeout(100) },
+    );
+    expect(handoffResult.isError).toBe(true);
+    expect(text(handoffResult)).toContain('to');
+    expect(text(handoffResult)).toContain('cc');
+    expect(text(handoffResult)).toContain('action');
+    expect(text(handoffResult)).toContain('requestId');
+    expect(text(handoffResult)).toContain('delivers');
+    for (const field of ['thread_key', 'people', 'message', 'files', 'calendar', 'matter']) {
+      expect(text(handoffResult)).toContain(field);
+    }
+
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+
+  it('closes input schemas on every email request tool', () => {
+    const allEmailTools = [
+      emailHandoff,
+      emailToPrincipal,
+      signInReply,
+      emailSend,
+      tellMain,
+      freeTime,
+      book,
+      changeBooking,
+      cancelBooking,
+      sortTools,
+    ];
+    for (const tool of allEmailTools) {
+      expect(tool.tool.inputSchema.additionalProperties, tool.tool.name).toBe(false);
+    }
   });
 
   it("ask external-email for its whole account of the thread, within the host's limit, and a wake only by choice", () => {
