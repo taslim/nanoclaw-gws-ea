@@ -411,6 +411,17 @@ async function admitIdentity(
 }
 
 /**
+ * The people whose forget is running in this host, the only process that
+ * writes the store. Their identities cannot change until it ends, so the
+ * hooks, the access check and the final delete all act on the same handles.
+ */
+const beingForgotten = new Set<string>();
+
+function refuseWhileForgotten(id: string): void {
+  if (beingForgotten.has(id)) throw new Error(`${id} is being forgotten; try again once that finishes`);
+}
+
+/**
  * Take `handle`, in every spelling that reaches the same mailbox, from
  * whichever person holds it, inside the caller's transaction. Not a forget:
  * no hook runs and no fingerprint is kept.
@@ -418,7 +429,13 @@ async function admitIdentity(
 export async function removeMatchingIdentities(handle: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_people_identities'))) return;
-  await db.run('DELETE FROM gws_ea_people_identities WHERE match_key = ?', identityMatchKey(handle));
+  const key = identityMatchKey(handle);
+  const holders = await db.all<{ readonly person_id: string }>(
+    'SELECT person_id FROM gws_ea_people_identities WHERE match_key = ?',
+    key,
+  );
+  for (const { person_id } of holders) refuseWhileForgotten(person_id);
+  await db.run('DELETE FROM gws_ea_people_identities WHERE match_key = ?', key);
 }
 
 interface PersonRow {
@@ -620,6 +637,7 @@ export async function addPerson(input: AddPersonInput): Promise<Person> {
 export async function updatePerson(input: UpdatePersonInput): Promise<Person> {
   const author = parseChangeSource(input.source);
   const id = input.id.trim();
+  refuseWhileForgotten(id);
   const name = input.name === undefined ? undefined : parseLine(input.name, 'Name', NAME_MAX_LENGTH);
   if (input.addIdentity === undefined && input.identitySource !== undefined) {
     throw new Error('An identity source applies only with an identity to add');
@@ -733,6 +751,16 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
  */
 export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnswer> {
   const id = input.id.trim();
+  if (beingForgotten.has(id)) throw new Error(`${id} is already being forgotten`);
+  beingForgotten.add(id);
+  try {
+    return await forgetClaimed(id);
+  } finally {
+    beingForgotten.delete(id);
+  }
+}
+
+async function forgetClaimed(id: string): Promise<ForgetAnswer> {
   await loadFingerprintKey();
   const person = await requirePerson(id);
   const handles = person.identities.map((identity) => identity.handle);
@@ -748,24 +776,12 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
   const db = getDb();
   return db.transaction(async () => {
     const record = await requirePersonRow(id);
-    const current = await db.all<{ readonly handle: string }>(
-      'SELECT handle FROM gws_ea_people_identities WHERE person_id = ?',
-      id,
-    );
-    // A handle that moved to someone else while the hooks ran is theirs now.
-    const heldByOthers = new Set(
-      (
-        await db.all<{ readonly handle: string }>(
-          'SELECT handle FROM gws_ea_people_identities WHERE person_id <> ?',
-          id,
-        )
-      ).map((row) => row.handle),
-    );
-    const forgotten = [...new Set([...handles, ...current.map((row) => row.handle)])].filter(
-      (handle) => !heldByOthers.has(handle),
-    );
-    // An identity added while the hooks ran was not checked above.
-    await assertNoGrantedAccess(record.name, forgotten);
+    const forgotten = (
+      await db.all<{ readonly handle: string }>(
+        'SELECT handle FROM gws_ea_people_identities WHERE person_id = ? ORDER BY handle',
+        id,
+      )
+    ).map((row) => row.handle);
     const now = new Date().toISOString();
     for (const handle of forgotten) {
       await db.run(

@@ -24,6 +24,7 @@ import {
   mayNamePerson,
   registerPersonForgetHook,
   registerPersonForgetReview,
+  removeMatchingIdentities,
   setPersonLevel,
   updatePerson,
   type AddPersonInput,
@@ -701,36 +702,34 @@ describe('forgetting a person', () => {
     expect(hookCalls).toEqual([]);
   });
 
-  it('refuses, keeping the record, when an identity holding access is added while the hooks run', async () => {
-    const { id } = await addPerson(pat());
-    await createUser('whatsapp:pat');
-    await getDb().run(
-      `INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, NULL, ?)`,
-      'whatsapp:pat',
-      MAIN.id,
-      NOW,
-    );
-    meetingsHookAction = async () => {
-      await updatePerson({ id, source: 'principal', addIdentity: 'whatsapp:pat' });
-    };
-
-    await expect(forgetPerson({ id })).rejects.toThrow('Pat Doe has access to the assistant as their WhatsApp account');
-    expect(await getPersonLevel('email:pat@example.test')).toBe('close');
-    expect(await rowCount('gws_ea_people_fingerprints')).toBe(0);
-  });
-
-  it("leaves a handle that moved to someone else while the hooks ran, with that person's user row", async () => {
+  it("holds the person's identities still while their forget runs, and lets go once it ends", async () => {
     const id = await seedPat();
     const remy = await addPerson({ ...pat({ identity: 'email:remy@example.test' }), name: 'Remy Vance' });
+    const refusals: string[] = [];
     meetingsHookAction = async () => {
-      await updatePerson({ id, source: 'principal', removeIdentity: 'gchat:users/pat' });
-      await updatePerson({ id: remy.id, source: 'principal', addIdentity: 'gchat:users/pat' });
+      for (const change of [
+        () => updatePerson({ id, source: 'principal', addIdentity: 'whatsapp:pat' }),
+        () => updatePerson({ id, source: 'principal', removeIdentity: 'gchat:users/pat' }),
+        () => getDb().transaction(() => removeMatchingIdentities('email:Pat@example.test')),
+        () => forgetPerson({ id }),
+      ]) {
+        await change().then(
+          () => refusals.push('allowed'),
+          (err: unknown) => refusals.push(err instanceof Error ? err.message : String(err)),
+        );
+      }
     };
 
-    expect((await forgetPerson({ id })).identities).toEqual(['email:pat@example.test']);
+    expect((await forgetPerson({ id })).identities).toEqual(['email:pat@example.test', 'gchat:users/pat']);
+    expect(refusals).toEqual([
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is already being forgotten`,
+    ]);
+    // Someone else stays changeable throughout, and the forgotten person's handles are free afterwards.
+    await updatePerson({ id: remy.id, source: 'principal', addIdentity: 'gchat:users/pat' });
     expect(await getPersonLevel('gchat:users/pat')).toBe('close');
-    expect(await getDb().all('SELECT id FROM users')).toContainEqual({ id: 'gchat:users/pat' });
-    expect(await rowCount('gws_ea_people_fingerprints')).toBe(1);
   });
 
   it('refuses to forget someone who gave another person a NanoClaw role, naming the operator, changing nothing', async () => {
