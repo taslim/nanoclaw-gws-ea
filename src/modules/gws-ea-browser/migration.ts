@@ -650,3 +650,169 @@ export const browserPaymentIntentsMigration: PortableMigration & { name: ModuleM
     `);
   },
 };
+
+/**
+ * Principal-owned durable browser errands, synchronized decisions, private receipt capture,
+ * one-booking watch claims, and request control-epoch fencing. Existing jobs are backfilled by
+ * identical id so legacy child tables stay valid until later forward migrations drop retired tables.
+ */
+export const browserErrandsMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:errands',
+  async up(db) {
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_errands (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL UNIQUE,
+        browser_session_id TEXT UNIQUE REFERENCES sessions(id),
+        source_agent_group_id TEXT NOT NULL REFERENCES agent_groups(id),
+        matter_id TEXT,
+        title TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        identity_context TEXT NOT NULL CHECK(identity_context IN ('guest','assistant','principal')),
+        mandate_json TEXT NOT NULL,
+        mandate_revision INTEGER NOT NULL DEFAULT 1,
+        controller TEXT NOT NULL DEFAULT 'agent' CHECK(controller IN (
+          'agent','awaiting_decision','principal_claiming','principal',
+          'principal_frozen','principal_paused','principal_interrupted',
+          'reconciling','completed','cancelled'
+        )),
+        claim_return_to TEXT CHECK(claim_return_to IS NULL OR claim_return_to IN ('agent','awaiting_decision','reconciling')),
+        control_epoch INTEGER NOT NULL DEFAULT 1,
+        private_mode INTEGER NOT NULL DEFAULT 0 CHECK(private_mode IN (0,1)),
+        principal_touched INTEGER NOT NULL DEFAULT 0 CHECK(principal_touched IN (0,1)),
+        reconciliation_required INTEGER NOT NULL DEFAULT 0 CHECK(reconciliation_required IN (0,1)),
+        judge_in_flight INTEGER NOT NULL DEFAULT 0 CHECK(judge_in_flight IN (0,1)),
+        input_draining INTEGER NOT NULL DEFAULT 0 CHECK(input_draining IN (0,1)),
+        effect_state TEXT NOT NULL DEFAULT 'none' CHECK(effect_state IN ('none','unknown','confirmed')),
+        effect_proof_json TEXT,
+        principal_profile_lease TEXT CHECK(principal_profile_lease IS NULL OR principal_profile_lease IN ('assistant','principal')),
+        waiting_for_profile INTEGER NOT NULL DEFAULT 0 CHECK(waiting_for_profile IN (0,1)),
+        hold_expires_at TEXT,
+        current_url TEXT,
+        open_tabs_json TEXT NOT NULL DEFAULT '[]',
+        latest_report_json TEXT,
+        latest_facts_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX gws_ea_browser_errand_profile_lease
+        ON gws_ea_browser_errands(principal_profile_lease)
+        WHERE principal_profile_lease IS NOT NULL;
+      CREATE INDEX gws_ea_browser_errands_controller
+        ON gws_ea_browser_errands(controller, updated_at);
+      CREATE INDEX gws_ea_browser_errands_source
+        ON gws_ea_browser_errands(source_agent_group_id, controller);
+      CREATE INDEX gws_ea_browser_errands_matter
+        ON gws_ea_browser_errands(matter_id)
+        WHERE matter_id IS NOT NULL;
+      CREATE INDEX gws_ea_browser_errands_waiting_profile
+        ON gws_ea_browser_errands(identity_context, waiting_for_profile)
+        WHERE waiting_for_profile = 1;
+
+      CREATE TABLE gws_ea_browser_errand_events (
+        id TEXT PRIMARY KEY,
+        errand_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        control_epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX gws_ea_browser_errand_events_errand
+        ON gws_ea_browser_errand_events(errand_id, created_at, id);
+
+      CREATE TABLE gws_ea_browser_decisions (
+        id TEXT PRIMARY KEY,
+        errand_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        control_epoch INTEGER NOT NULL,
+        mandate_revision INTEGER NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('decide','judge_confirm','takeover_prompt','unknown_disposition')),
+        status TEXT NOT NULL CHECK(status IN ('open','answered','superseded','withdrawn','expired')),
+        approval_id TEXT UNIQUE,
+        prompt_json TEXT NOT NULL,
+        binding_json TEXT,
+        answer_json TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT
+      );
+      CREATE UNIQUE INDEX gws_ea_browser_open_decision
+        ON gws_ea_browser_decisions(errand_id)
+        WHERE status = 'open';
+      CREATE INDEX gws_ea_browser_decisions_errand
+        ON gws_ea_browser_decisions(errand_id, created_at);
+
+      CREATE TABLE gws_ea_browser_receipts (
+        id TEXT PRIMARY KEY,
+        errand_id TEXT REFERENCES gws_ea_browser_errands(id),
+        matched_status TEXT NOT NULL CHECK(matched_status IN ('matched','unmatched')),
+        gmail_message_id TEXT NOT NULL UNIQUE,
+        rfc822_message_id TEXT,
+        merchant_domain TEXT NOT NULL,
+        sender_address TEXT NOT NULL,
+        recipient_address TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        raw_mime_path TEXT,
+        raw_mime_bytes INTEGER NOT NULL DEFAULT 0,
+        sanitized_html_path TEXT,
+        scrubbed_text TEXT NOT NULL,
+        links_json TEXT NOT NULL DEFAULT '[]',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        forward_target_email TEXT,
+        forward_rfc822_message_id TEXT,
+        forward_message_id TEXT,
+        forwarded_at TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT
+      );
+      CREATE INDEX gws_ea_browser_receipts_errand
+        ON gws_ea_browser_receipts(errand_id, received_at)
+        WHERE errand_id IS NOT NULL;
+      CREATE INDEX gws_ea_browser_receipts_unmatched
+        ON gws_ea_browser_receipts(matched_status, expires_at);
+
+      CREATE TABLE gws_ea_browser_watch_claims (
+        watch_id TEXT PRIMARY KEY,
+        errand_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        state TEXT NOT NULL CHECK(state IN ('available','committing','booked','unknown')),
+        attempt_id TEXT,
+        request_id TEXT,
+        commit_started_at TEXT,
+        finished_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX gws_ea_browser_watch_claims_errand
+        ON gws_ea_browser_watch_claims(errand_id, state);
+    `);
+
+    if (await db.hasTable('gws_ea_browser_requests')) {
+      const owners = await db.columnOwners?.('control_epoch');
+      if (owners === undefined || !owners.includes('gws_ea_browser_requests')) {
+        await db.exec('ALTER TABLE gws_ea_browser_requests ADD COLUMN control_epoch INTEGER;');
+      }
+    }
+
+    if (await db.hasTable('gws_ea_browser_jobs')) {
+      const defaultMandate = JSON.stringify({
+        spend: { mode: 'confirm_all' },
+        effects: ['navigate', 'fill', 'choose'],
+      });
+      await db.run(
+        `INSERT OR IGNORE INTO gws_ea_browser_errands (
+           id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+           title, goal, identity_context, mandate_json, mandate_revision,
+           controller, control_epoch, created_at, updated_at
+         )
+         SELECT
+           id, thread_id, browser_session_id, source_agent_group_id, NULL,
+           'Browser errand', 'Migrated browser errand', 'principal', ?, 1,
+           CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'agent' END,
+           1, created_at, updated_at
+         FROM gws_ea_browser_jobs`,
+        defaultMandate,
+      );
+    }
+  },
+};

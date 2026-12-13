@@ -16,6 +16,7 @@ import {
   browserConsentOutcomesMigration,
   browserRetiredCredentialsMigration,
   browserDisclosuresMigration,
+  browserErrandsMigration,
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
@@ -125,6 +126,7 @@ registerMigration(browserWatchAddressMigration);
 registerMigration(browserTakeoverMigration);
 registerMigration(browserTakeoverStopKindMigration);
 registerMigration(browserPaymentIntentsMigration);
+registerMigration(browserErrandsMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();

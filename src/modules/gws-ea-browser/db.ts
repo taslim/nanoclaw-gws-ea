@@ -27,6 +27,7 @@ export interface BrowserRequest {
   action: string;
   payload_json: string;
   budget_ms: number;
+  control_epoch?: number | null;
   accepted_at: string;
   started_at: string | null;
   commit_started_at: string | null;
@@ -167,23 +168,39 @@ export class BrowserStore {
     action: string,
     payload: Record<string, unknown>,
     budgetMs: number,
+    controlEpoch?: number,
   ): Promise<boolean> {
     return this.db.transaction(async () => {
       const current = await this.getJob(job.id);
       if (!current || current.cancelled) throw new Error('Browser job is cancelled');
       const at = new Date().toISOString();
-      const result = await this.db.run(
-        `INSERT INTO gws_ea_browser_requests(id,job_id,session_id,request_id,action,payload_json,budget_ms,accepted_at)
-         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id,request_id) DO NOTHING`,
-        browserRequestId(session.id, requestId),
-        job.id,
-        session.id,
-        requestId,
-        action,
-        JSON.stringify(payload),
-        budgetMs,
-        at,
-      );
+      const result =
+        controlEpoch === undefined
+          ? await this.db.run(
+              `INSERT INTO gws_ea_browser_requests(id,job_id,session_id,request_id,action,payload_json,budget_ms,accepted_at)
+               VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(session_id,request_id) DO NOTHING`,
+              browserRequestId(session.id, requestId),
+              job.id,
+              session.id,
+              requestId,
+              action,
+              JSON.stringify(payload),
+              budgetMs,
+              at,
+            )
+          : await this.db.run(
+              `INSERT INTO gws_ea_browser_requests(id,job_id,session_id,request_id,action,payload_json,budget_ms,control_epoch,accepted_at)
+               VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,request_id) DO NOTHING`,
+              browserRequestId(session.id, requestId),
+              job.id,
+              session.id,
+              requestId,
+              action,
+              JSON.stringify(payload),
+              budgetMs,
+              controlEpoch,
+              at,
+            );
       if (result.changes) await this.db.run('UPDATE gws_ea_browser_jobs SET updated_at = ? WHERE id = ?', at, job.id);
       return result.changes > 0;
     });
