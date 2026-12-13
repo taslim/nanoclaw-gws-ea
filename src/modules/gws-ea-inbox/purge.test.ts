@@ -53,6 +53,7 @@ vi.mock('../gws-ea-external-email/index.js', () => ({
 }));
 
 import '../../mailbox/compose.js';
+import { getDb } from '../../db/connection.js';
 import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../../db/index.js';
 import { getSession } from '../../db/sessions.js';
 import { resolveSession, sessionDir } from '../../session-manager.js';
@@ -60,6 +61,7 @@ import { GOOGLE_GRANT_FILE_ENV } from '../gws-ea-google/grant.js';
 import { addPerson, forgetPerson } from '../gws-ea-people/db.js';
 import '../gws-ea-people/index.js';
 import '../gws-ea-profile/index.js';
+import { countSenderMessage } from './db.js';
 import './index.js';
 import { createThread, recordAuthenticatedThreadSender } from './thread-map.js';
 
@@ -196,5 +198,26 @@ describe('gws-ea-inbox person-forget purge', () => {
 
     expect(fs.existsSync(dir)).toBe(false);
     expect(await getSession(session.id)).toBeUndefined();
+  });
+
+  it('purges bounce-sender and bounce thread rate-limit rows when forgetting a person', async () => {
+    const thread = await createThread('gmail-t4', NOW, 'mail-purge-bounce');
+    await recordAuthenticatedThreadSender(thread.threadKey, 'morgan.bounce@example.test', NOW);
+    await countSenderMessage('bounce-sender:morgan.bounce@example.test', NOW);
+    await countSenderMessage(`bounce:${thread.threadKey}`, NOW);
+    await countSenderMessage('bounce-sender:other@example.test', NOW);
+
+    const { id: personId } = await addPerson({
+      name: 'Morgan Bounce',
+      level: 'active',
+      source: 'principal',
+      basis: 'test fixture',
+      identity: 'email:morgan.bounce@example.test',
+    });
+
+    await forgetPerson({ id: personId });
+
+    const remaining = await getDb().all<{ sender: string }>('SELECT sender FROM gws_ea_inbox_sender_counts');
+    expect(remaining.map((row) => row.sender)).toEqual(['bounce-sender:other@example.test']);
   });
 });

@@ -289,21 +289,24 @@ async function routeBounce(
   });
   if (match === undefined) return settled('automated');
   if (options.limited) {
-    const senderKey = `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`;
-    if (await overRateLimit(senderKey, context.at)) {
-      log.info('Inbox bounce dropped: sender over the hourly bounce limit', {
-        gmailMessageId: mail.id,
-        threadKey: match.threadKey,
-        senderKey,
-      });
-      return settled('rate-limited');
-    }
     if (await overRateLimit(`bounce:${match.threadKey}`, context.at)) {
       log.info('Inbox bounce dropped: thread over the hourly bounce limit', {
         gmailMessageId: mail.id,
         threadKey: match.threadKey,
       });
       return settled('rate-limited');
+    }
+    const isVerifiedGoogleBounce = verdict.kind === 'authenticated' && GOOGLE_BOUNCE_SENDERS.has(verdict.address);
+    if (!isVerifiedGoogleBounce) {
+      const senderKey = `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`;
+      if (await overRateLimit(senderKey, context.at)) {
+        log.info('Inbox bounce dropped: sender over the hourly bounce limit', {
+          gmailMessageId: mail.id,
+          threadKey: match.threadKey,
+          senderKey,
+        });
+        return settled('rate-limited');
+      }
     }
   }
   return { kind: 'bounce', bounce: bounceMail(mail, verdict, match.threadKey) };

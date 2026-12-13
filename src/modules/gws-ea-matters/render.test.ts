@@ -817,6 +817,23 @@ describe('a matter as main reads it', () => {
     expect(await view(acme, sources)).toContain('Next look: none pending.');
     expect(await view(office, sources)).toContain('Next look: Oct 19, 2026, 9:00 AM, repeating on "0 9 * * 1".');
   });
+
+  it('refuses getEventDetail on a freeBusyReader or unreadable principal calendar without claiming deletion', async () => {
+    const { calendar, sources } = world();
+    calendar.calendars.set(MORGAN, { id: MORGAN, accessRole: 'freeBusyReader' });
+    const detailSpy = vi.spyOn(calendar, 'getEventDetail');
+    const matter = await open('Busy calendar event', 'Confirm details.', [{ kind: 'event', reference: KICKOFF }]);
+
+    const freeBusyRendered = await view(matter, sources);
+    expect(detailSpy).not.toHaveBeenCalled();
+    expect(freeBusyRendered).toContain(`- event ${KICKOFF}: calendar is free/busy only; event details unavailable`);
+    expect(freeBusyRendered).not.toContain('not on the calendar');
+
+    calendar.calendars.set(MORGAN, { id: MORGAN, accessRole: 'unknownRole' });
+    const unknownRoleRendered = await view(matter, sources);
+    expect(detailSpy).not.toHaveBeenCalled();
+    expect(unknownRoleRendered).toContain(`- event ${KICKOFF}: calendar access is not readable`);
+  });
 });
 
 describe('the deadline facts of a due matter', () => {

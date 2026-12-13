@@ -461,6 +461,88 @@ describe('a Gmail message', () => {
       originalMessageIds: [],
     });
   });
+
+  it('ignores nested multipart/report delivery-status parts inside multipart/mixed and supports RFC 6533 message/global without body bleed', () => {
+    const nestedBounceInHumanMail = parseGmailMessage({
+      id: 'm-nested-dsn',
+      threadId: 't-nested-dsn',
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: [
+          { name: 'From', value: 'Alice <alice@acme.example>' },
+          { name: 'Subject', value: 'FYI bounce I saw' },
+          { name: 'Content-Type', value: 'multipart/mixed; boundary="outer"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Forwarding this bounce to you.') } },
+          {
+            mimeType: 'multipart/report',
+            headers: [
+              { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="inner"' },
+            ],
+            parts: [
+              {
+                mimeType: 'message/delivery-status',
+                body: { data: data('Final-Recipient: rfc822; bob@bad.example\r\nAction: failed\r\nStatus: 5.1.1\r\n') },
+              },
+              {
+                mimeType: 'text/rfc822-headers',
+                body: { data: data('Message-ID: <gws-ea.tracked@assistant.example>\r\n') },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(nestedBounceInHumanMail.dsn).toBeUndefined();
+    expect(nestedBounceInHumanMail.text).toBe('Forwarding this bounce to you.');
+
+    const signedReport = parseGmailMessage({
+      id: 'm-signed-dsn',
+      threadId: 't-signed-dsn',
+      payload: {
+        mimeType: 'multipart/signed',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mta.example' },
+          { name: 'Content-Type', value: 'multipart/signed; protocol="application/pkcs7-signature"; boundary="s"' },
+        ],
+        parts: [
+          {
+            mimeType: 'multipart/report',
+            headers: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="r"' }],
+            parts: [
+              { mimeType: 'text/plain', body: { data: data('Signed delivery failure.') } },
+              {
+                mimeType: 'message/global-delivery-status',
+                body: {
+                  data: data('Final-Recipient: utf-8; user@utf8.example\r\nAction: failed\r\nStatus: 5.1.1\r\n'),
+                },
+              },
+              {
+                mimeType: 'message/global',
+                parts: [
+                  {
+                    mimeType: 'text/plain',
+                    headers: [{ name: 'Message-ID', value: '<gws-ea.utf8@assistant.example>' }],
+                    body: { data: data('Secret original body that must not bleed.') },
+                  },
+                ],
+              },
+            ],
+          },
+          { mimeType: 'application/pkcs7-signature', filename: 'smime.p7s', body: { size: 16, attachmentId: 'sig1' } },
+        ],
+      },
+    });
+    expect(signedReport.dsn).toEqual({
+      action: 'failed',
+      status: '5.1.1',
+      finalRecipients: ['user@utf8.example'],
+      originalMessageIds: ['<gws-ea.utf8@assistant.example>'],
+    });
+    expect(signedReport.text).toBe('Signed delivery failure.');
+    expect(signedReport.text).not.toContain('Secret original body');
+  });
 });
 
 // ---------------------------------------------------------------------------

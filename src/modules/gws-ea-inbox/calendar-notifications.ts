@@ -203,6 +203,16 @@ export function isReadable(entry: CalendarListEntry): boolean {
   return entry.accessRole === 'reader' || canChangeEvents(entry);
 }
 
+/** The assistant's when one of its own addresses names it, which can never be one of the principal's. */
+export function ownerOf(
+  entry: CalendarListEntry,
+  principal: PrincipalRecognizer,
+  assistant: ReadonlySet<string>,
+): 'principal' | 'assistant' | undefined {
+  if (assistant.has(entry.id.toLowerCase())) return 'assistant';
+  return isPrincipalCalendar(entry, principal) ? 'principal' : undefined;
+}
+
 /** Roles the poll has warned of since the host started, so a role is logged once rather than every minute. */
 const warnedRoles = new Set<string>();
 

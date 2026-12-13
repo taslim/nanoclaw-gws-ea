@@ -227,8 +227,14 @@ registerPersonForgetHook('gws-ea-inbox:purge', async ({ handles }) => {
   await db.transaction(async () => {
     await clearThreadAccounts(threadKeys);
     await deleteThreadAddresses(addresses);
+    const purgedThreads = new Set(threadKeys);
     for (const row of await db.all<{ sender: string }>('SELECT DISTINCT sender FROM gws_ea_inbox_sender_counts')) {
-      if (isForgotten(row.sender)) await db.run('DELETE FROM gws_ea_inbox_sender_counts WHERE sender = ?', row.sender);
+      const address = row.sender.startsWith('bounce-sender:') ? row.sender.slice('bounce-sender:'.length) : row.sender;
+      const purgedBounceThread =
+        row.sender.startsWith('bounce:') && purgedThreads.has(row.sender.slice('bounce:'.length));
+      if (purgedBounceThread || isForgotten(address)) {
+        await db.run('DELETE FROM gws_ea_inbox_sender_counts WHERE sender = ?', row.sender);
+      }
     }
   });
 });

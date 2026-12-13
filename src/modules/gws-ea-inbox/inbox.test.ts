@@ -4360,4 +4360,64 @@ describe('outbound email bounce routing', () => {
     expect(await outcomeOf(unauthIds[MESSAGES_PER_SENDER_PER_HOUR])).toBe('rate-limited');
     expect(await outcomeOf(googleId)).toBe('bounce-note');
   });
+
+  it('does not hijack human multipart/mixed mail carrying a nested delivery-status report, and never lets verified Google bounces across distinct threads hit a 10/hr shared sender cap', async () => {
+    await seedOutboundThread({
+      threadKey: 'mail-human-nested',
+      gmailThreadId: 'g-human-nested',
+      rfcMessageId: '<gws-ea.human-nested@assistant.example>',
+    });
+
+    const nestedHumanId = gmail.receive({
+      from: 'Alice <alice@acme.example>',
+      auth: 'dmarc-pass',
+      threadId: 'g-human-nested-reply',
+      subject: 'Attached bounce screenshot/report',
+      payloadMimeType: 'multipart/mixed',
+      extra: [{ name: 'Content-Type', value: 'multipart/mixed; boundary="outer"' }],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('Hey, forwarding the bounce I got from IT.') } },
+        {
+          mimeType: 'multipart/report',
+          headers: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="inner"' }],
+          parts: [
+            {
+              mimeType: 'message/delivery-status',
+              body: { data: b64('Final-Recipient: rfc822; bob@bad.example\r\nAction: failed\r\nStatus: 5.1.1\r\n') },
+            },
+            {
+              mimeType: 'text/rfc822-headers',
+              body: { data: b64('Message-ID: <gws-ea.human-nested@assistant.example>\r\n') },
+            },
+          ],
+        },
+      ],
+    });
+
+    const googleBounceIds: string[] = [];
+    for (let i = 0; i < MESSAGES_PER_SENDER_PER_HOUR + 2; i += 1) {
+      const threadKey = `mail-google-multi-${i}`;
+      await seedOutboundThread({
+        threadKey,
+        gmailThreadId: `g-google-multi-${i}`,
+        rfcMessageId: `<gws-ea.gmulti-${i}@assistant.example>`,
+      });
+      googleBounceIds.push(
+        gmail.receive({
+          from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+          auth: 'dmarc-pass',
+          threadId: `g-google-multi-${i}`,
+          subject: 'Delivery Status Notification (Failure)',
+          body: `Bounce ${i}`,
+        }),
+      );
+    }
+
+    await inbox.tick();
+
+    expect(await outcomeOf(nestedHumanId)).toBe('outside');
+    for (const id of googleBounceIds) {
+      expect(await outcomeOf(id)).toBe('bounce-note');
+    }
+  });
 });

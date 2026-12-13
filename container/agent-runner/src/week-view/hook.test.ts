@@ -230,6 +230,16 @@ describe('the native week hooks', () => {
     expect(resumeStale.status).toBe(0);
     expect(resumeStale.stdout).toContain('Now: 2026-10-05 23:30 (Europe/Brussels; night; default night 22:00–07:00)');
     expect(resumeStale.stdout).toMatch(/view as of .+ unavailable; use days/u);
+
+    const recoveredAt = new Date(now - 30_000).toISOString();
+    fs.writeFileSync(
+      file,
+      JSON.stringify({ ...view('second', [entry('e', '10:00 Changed call')]), asOf: recoveredAt }),
+    );
+    const promptAfterRecovery = run('UserPromptSubmit');
+    expect(promptAfterRecovery.status).toBe(0);
+    expect(promptAfterRecovery.stdout).toContain('10:00 Changed call');
+    expect(promptAfterRecovery.stdout).not.toContain('Coming days (as of ');
   });
   it('renders normally when asOf is 1 hour 59 minutes old', () => {
     const almostStale = new Date(now - (2 * 60 - 1) * 60_000).toISOString();

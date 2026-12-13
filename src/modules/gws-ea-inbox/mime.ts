@@ -264,8 +264,10 @@ const DSN_STATUS_PART_TYPES: ReadonlySet<string> = new Set([
 const DSN_HEADER_PART_TYPES: ReadonlySet<string> = new Set([
   'text/rfc822-headers',
   'message/rfc822',
+  'message/global',
   'message/global-headers',
 ]);
+const EMBEDDED_MESSAGE_PART_TYPES: ReadonlySet<string> = new Set(['message/rfc822', 'message/global']);
 
 /** True when an address belongs to a standard MTA bounce sender (`mailer-daemon` or `postmaster`). */
 export function isBounceSenderAddress(address: string | undefined): boolean {
@@ -541,7 +543,7 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
         dsnMessageIds.push(...extractHeaderMessageIds(child.headers ?? []));
         const text = partTextBounded(child, MAX_DSN_BYTES);
         if (text !== undefined) dsnMessageIds.push(...extractRawHeaderMessageIds(text));
-        if (childType === 'message/rfc822') {
+        if (EMBEDDED_MESSAGE_PART_TYPES.has(childType)) {
           for (const inner of child.parts ?? []) {
             dsnMessageIds.push(...extractHeaderMessageIds(inner.headers ?? []));
           }
@@ -551,30 +553,33 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
     return consumed;
   };
 
-  const visit = (part: GmailMessagePart): void => {
+  const visit = (part: GmailMessagePart, allowDeliveryReport: boolean): void => {
     const type = partMimeType(part);
-    const consumed = isDeliveryStatusReportPart(part)
-      ? ((hasDeliveryReport = true), inspectDeliveryReportChildren(part.parts ?? []))
-      : undefined;
+    const attachment = isAttachment(part);
+    const consumed =
+      allowDeliveryReport && !attachment && isDeliveryStatusReportPart(part)
+        ? ((hasDeliveryReport = true), inspectDeliveryReportChildren(part.parts ?? []))
+        : undefined;
 
-    if (type === 'message/rfc822') {
-      if (isAttachment(part)) attachments.push(attachmentOf(part));
+    if (EMBEDDED_MESSAGE_PART_TYPES.has(type)) {
+      if (attachment) attachments.push(attachmentOf(part));
       return;
     }
-    if (isAttachment(part)) {
+    if (attachment) {
       attachments.push(attachmentOf(part));
       return;
     }
     if (type === 'text/plain' && plain === undefined) plain = partText(part);
     else if (type === 'text/html' && html === undefined) html = partText(part);
 
+    const allowChildDeliveryReport = allowDeliveryReport && type === 'multipart/signed';
     for (const child of part.parts ?? []) {
       if (consumed?.has(child)) continue;
-      visit(child);
+      visit(child, allowChildDeliveryReport);
     }
   };
 
-  visit(payload);
+  visit(payload, true);
 
   const fromList = parseAddressList(headerValues(headers, 'From').join(', '));
   const from = headerValues(headers, 'From').length === 1 && fromList?.length === 1 ? fromList[0] : undefined;

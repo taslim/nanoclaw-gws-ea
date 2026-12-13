@@ -33,7 +33,7 @@ import { log } from '../../log.js';
 import { formatLocalTime } from '../../timezone.js';
 import { GOOGLE_CONNECTION_DOWN_TEXT, isGoogleConnectionDown } from '../gws-ea-google/agent-boundary.js';
 import { hostGoogleAccessToken } from '../gws-ea-google/index.js';
-import { isPrincipalCalendar } from '../gws-ea-inbox/calendar-notifications.js';
+import { isReadable, ownerOf } from '../gws-ea-inbox/calendar-notifications.js';
 import { createGmailApi, GoogleApiError, type GmailApi } from '../gws-ea-inbox/gmail-api.js';
 import {
   decodeEncodedWords,
@@ -302,15 +302,6 @@ async function answers(attendees: readonly EventAttendee[], lens: Lens): Promise
   });
 }
 
-function calendarOwnerOf(
-  entry: CalendarEntry,
-  principal: PrincipalRecognizer,
-  assistant: ReadonlySet<string>,
-): 'principal' | 'assistant' | undefined {
-  if (assistant.has(entry.id.toLowerCase())) return 'assistant';
-  return isPrincipalCalendar(entry, principal) ? 'principal' : undefined;
-}
-
 function hasForgottenEventPerson(event: DetailedEvent, lens: Lens): boolean {
   const emails = [
     event.organizer?.email,
@@ -337,8 +328,16 @@ async function eventState(reference: string, calendar: LiveSources['calendar'], 
   const calendarId = reference.slice(0, slash);
   const eventId = reference.slice(slash + 1);
   const entry = await calendar.getCalendar(calendarId);
-  const owner = entry === undefined ? undefined : calendarOwnerOf(entry, lens.principal, lens.assistant);
+  const owner = entry === undefined ? undefined : ownerOf(entry, lens.principal, lens.assistant);
   if (entry === undefined || owner === undefined) return { line: 'not on a principal or assistant calendar' };
+  if (!isReadable(entry)) {
+    return {
+      line:
+        entry.accessRole === 'freeBusyReader'
+          ? 'calendar is free/busy only; event details unavailable'
+          : 'calendar access is not readable',
+    };
+  }
   const event = await calendar.getEventDetail(calendarId, eventId);
   if (event === undefined) return { line: 'not on the calendar' };
   const time = eventTime(event.start, event.end, lens);
