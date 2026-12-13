@@ -123,6 +123,7 @@ export type RouteOutcome =
   | 'not-in-inbox'
   | 'calendar-note'
   | 'workspace-note'
+  | 'bounce-note'
   | 'set-aside';
 
 /** Its routing attempts end here. */

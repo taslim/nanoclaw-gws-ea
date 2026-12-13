@@ -53,8 +53,10 @@ import {
   loadRoutingContext,
   routeMail,
   routeSignInMail,
+  writeBounceNote,
   writeCalendarNote,
   writeHeldNote,
+  type BounceMail,
   type HeldMail,
   type RoutingContext,
 } from './route-mail.js';
@@ -161,6 +163,7 @@ export function createInbox(deps: InboxDeps): Inbox {
     const at = context.at.toISOString();
     const reserved = signInMode ? undefined : new Set(await reservedSignInMailIds());
     const held: { gmailMessageId: string; held: HeldMail }[] = [];
+    const bounces: { gmailMessageId: string; bounce: BounceMail }[] = [];
     const calendar: { gmailMessageId: string; notice: CalendarNotice }[] = [];
     const workspace: { gmailMessageId: string; notice: WorkspaceNotice }[] = [];
     let complete = true;
@@ -209,10 +212,27 @@ export function createInbox(deps: InboxDeps): Inbox {
           continue;
         }
         const routed = await routeMail(mail, runtime, context, { limited });
-        if (routed.kind === 'held') held.push({ gmailMessageId: id, held: routed.held });
-        else if (routed.kind === 'calendar') calendar.push({ gmailMessageId: id, notice: routed.notice });
-        else if (routed.kind === 'workspace') workspace.push({ gmailMessageId: id, notice: routed.notice });
-        else await settleMessage(id, routed.outcome, at);
+        switch (routed.kind) {
+          case 'held':
+            held.push({ gmailMessageId: id, held: routed.held });
+            break;
+          case 'bounce':
+            bounces.push({ gmailMessageId: id, bounce: routed.bounce });
+            break;
+          case 'calendar':
+            calendar.push({ gmailMessageId: id, notice: routed.notice });
+            break;
+          case 'workspace':
+            workspace.push({ gmailMessageId: id, notice: routed.notice });
+            break;
+          case 'settled':
+            await settleMessage(id, routed.outcome, at);
+            break;
+          default: {
+            const unreachable: never = routed;
+            throw new Error(`Unknown routing result: ${JSON.stringify(unreachable)}`);
+          }
+        }
       } catch (error) {
         if (error instanceof GoogleApiError) throw error;
         if ((await failed(id, error, mail)) === 'retry') {
@@ -241,6 +261,7 @@ export function createInbox(deps: InboxDeps): Inbox {
       /* eslint-enable no-catch-all/no-catch-all */
     };
     await writeBatch(held, () => writeHeldNote(held, context.at), 'outside');
+    await writeBatch(bounces, () => writeBounceNote(bounces, context.at), 'bounce-note');
     await writeBatch(calendar, () => writeCalendarNote(calendar, context.at), 'calendar-note');
     await writeBatch(workspace, () => writeWorkspaceNote(workspace, deps.drive, context.at), 'workspace-note');
     if (setAside.length > 0) await noticeSetAside(setAside);

@@ -13,6 +13,7 @@ import {
   attachGmailThread,
   createThread,
   deleteSends,
+  findOutboundThreadForBounce,
   findSend,
   findThreadFor,
   getThread,
@@ -432,5 +433,100 @@ describe('the send ledger', () => {
     );
     await deleteSends(scope, 'h-2', 'sent');
     expect(await unansweredOutboundAt(threadKey)).toBeUndefined();
+  });
+
+  it('matches bounces against tracked outbound threads using a strict 3-tier anchor hierarchy', async () => {
+    const sentThread = await createThread('g-sent', AT, 'mail-sent');
+    await recordThreadMessage(
+      {
+        threadKey: sentThread.threadKey,
+        side: 'outside',
+        gmailMessageId: 'gm-out-1',
+        rfcMessageId: '<out-1@mail.gmail.com>',
+        origin: 'sent',
+      },
+      AT,
+    );
+
+    const pendingThread = await createThread('g-pending', AT, 'mail-pending');
+    await insertPendingSend(
+      {
+        id: 'send-pending',
+        scope: { threadKey: pendingThread.threadKey, side: 'principal' },
+        contentHash: 'h-pending',
+        rfcMessageId: '<gws-ea.prealloc@assistant.test>',
+      },
+      AT,
+    );
+
+    const inboundOnly = await createThread('g-inbound-only', AT, 'mail-inbound-only');
+    await recordThreadMessage(
+      {
+        threadKey: inboundOnly.threadKey,
+        side: 'outside',
+        gmailMessageId: 'gm-in-1',
+        rfcMessageId: '<in-1@outside.test>',
+        origin: 'received',
+      },
+      AT,
+    );
+
+    // Tier 1: originalMessageIds matches origin='sent' and gws_ea_thread_sends, and beats Tier 2/3.
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: ['<out-1@mail.gmail.com>'],
+        inReplyTo: ['<gws-ea.prealloc@assistant.test>'],
+        references: [],
+        gmailThreadId: 'g-pending',
+      }),
+    ).toEqual({ threadKey: sentThread.threadKey, side: 'outside' });
+
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: ['gws-ea.prealloc@assistant.test'],
+        inReplyTo: [],
+        references: [],
+        gmailThreadId: 'g-new',
+      }),
+    ).toEqual({ threadKey: pendingThread.threadKey, side: 'principal' });
+
+    // Tier 2: outer In-Reply-To / References matches outbound records and beats Tier 3.
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: ['<unknown@other.test>'],
+        inReplyTo: ['<out-1@mail.gmail.com>'],
+        references: ['<gws-ea.prealloc@assistant.test>'],
+        gmailThreadId: 'g-pending',
+      }),
+    ).toEqual({ threadKey: sentThread.threadKey, side: 'outside' });
+
+    // Tier 3: gmailThreadId matches ONLY when an outbound message or send row exists.
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: [],
+        inReplyTo: [],
+        references: [],
+        gmailThreadId: 'g-sent',
+      }),
+    ).toEqual({ threadKey: sentThread.threadKey, side: 'outside' });
+
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: [],
+        inReplyTo: [],
+        references: [],
+        gmailThreadId: 'g-pending',
+      }),
+    ).toEqual({ threadKey: pendingThread.threadKey, side: 'principal' });
+
+    // Inbound-only threads never match by Message-ID or gmailThreadId.
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: ['<in-1@outside.test>'],
+        inReplyTo: ['<in-1@outside.test>'],
+        references: ['<in-1@outside.test>'],
+        gmailThreadId: 'g-inbound-only',
+      }),
+    ).toBeUndefined();
   });
 });
