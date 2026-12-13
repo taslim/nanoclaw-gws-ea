@@ -65,9 +65,9 @@ describe('unwired sender evidence', () => {
   it('fails closed for content-only identities and records no authenticated candidate', async () => {
     await routeInbound(event('gchat-alpha', { authenticatedSender: undefined }));
 
-    // Legacy permission interceptors may still materialize content-derived
-    // users, but that identity is never attached to trust-bearing evidence.
-    expect(await getDb().all('SELECT id FROM users')).toEqual([{ id: 'gchat:spoofed-content-id' }]);
+    // A content-derived identity is never written as a user, nor attached
+    // to trust-bearing evidence.
+    expect(await getDb().all('SELECT id FROM users')).toEqual([]);
     expect(await getUnregisteredSenders()).toEqual([
       expect.objectContaining({ user_id: null, sender_authenticated: 0, sender_kind: 'unknown' }),
     ]);

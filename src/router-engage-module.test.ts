@@ -172,22 +172,30 @@ describe('module engagement after preparation', () => {
     expect(original.message.content).not.toContain('recognized');
   });
 
-  it('refuses unauthorized senders before preparing or evaluating their message', async () => {
-    await seed();
-    const decide = vi.fn(() => true);
-    router.registerEngagementDecider(channelType, decide);
-    refused = true;
-    await router.routeInbound(event('refused', 'Avery?'));
-    refused = false;
-    scopedOut = true;
-    await router.routeInbound(event('scoped-out', 'Avery?'));
+  it.each(['drop', 'accumulate'] as const)(
+    'refuses unauthorized senders before preparing or evaluating their message (%s policy)',
+    async (policy) => {
+      await seed();
+      await getDb().run(
+        'UPDATE messaging_group_agents SET ignored_message_policy = ? WHERE id = ?',
+        policy,
+        'wiring-room',
+      );
+      const decide = vi.fn(() => true);
+      router.registerEngagementDecider(channelType, decide);
+      refused = true;
+      await router.routeInbound(event('refused', 'Avery?'));
+      refused = false;
+      scopedOut = true;
+      await router.routeInbound(event('scoped-out', 'Avery?'));
 
-    expect(await rows()).toEqual([]);
-    expect(prepare).not.toHaveBeenCalled();
-    expect(decide).not.toHaveBeenCalled();
-    expect(requestWake).not.toHaveBeenCalled();
-    expect(startTypingRefresh).not.toHaveBeenCalled();
-  });
+      expect(await rows()).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(decide).not.toHaveBeenCalled();
+      expect(requestWake).not.toHaveBeenCalled();
+      expect(startTypingRefresh).not.toHaveBeenCalled();
+    },
+  );
 
   it('leaves pattern engagement on its existing path', async () => {
     await seed('room', 'pattern');

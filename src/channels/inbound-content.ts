@@ -21,6 +21,14 @@ export type SpeechResult = (
   inPrincipalPrivateConversation?: boolean;
 };
 
+export interface InboundContent {
+  text: string;
+  sender: string | null;
+  senderId: string | null;
+  /** The platform's id for the message, when the adapter serialized one. */
+  id?: string;
+}
+
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -31,11 +39,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
  * Conversation context includes transcriptions as message text. This must never
  * be used for command classification, platform mentions, or regex engagement.
  */
-export function parseInboundContent(raw: string): {
-  text: string;
-  sender: string | null;
-  senderId: string | null;
-} {
+export function parseInboundContent(raw: string): InboundContent {
   try {
     return extractInboundContent(JSON.parse(raw) as unknown);
   } catch (error) {
@@ -45,11 +49,7 @@ export function parseInboundContent(raw: string): {
 }
 
 /** Read already parsed content without parsing retained media a second time. */
-export function extractInboundContent(value: unknown): {
-  text: string;
-  sender: string | null;
-  senderId: string | null;
-} {
+export function extractInboundContent(value: unknown): InboundContent {
   const parsed = record(value);
   if (!parsed) return { text: '', sender: null, senderId: null };
 
@@ -69,5 +69,6 @@ export function extractInboundContent(value: unknown): {
     text: parts.filter((part) => part.length > 0).join('\n'),
     sender: typeof parsed.sender === 'string' ? parsed.sender : null,
     senderId: typeof parsed.senderId === 'string' ? parsed.senderId : null,
+    ...(typeof parsed.id === 'string' && parsed.id.length > 0 ? { id: parsed.id } : {}),
   };
 }

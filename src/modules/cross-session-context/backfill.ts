@@ -23,7 +23,7 @@
  * Only a group holding `conversation-context` is backfilled.
  */
 import { CONVERSATION_CONTEXT_CAPABILITY, getGroupCapabilities } from '../../capabilities.js';
-import { extractInboundContent } from '../../channels/inbound-content.js';
+import { parseInboundContent } from '../../channels/inbound-content.js';
 import { isTaskThread } from '../../db/sessions.js';
 import { log } from '../../log.js';
 import { withExistingMailboxSession, withMailboxSession } from '../../session-manager.js';
@@ -51,28 +51,6 @@ interface BackfillRow {
   platformMessageId?: string;
 }
 
-function parseTimelineContent(raw: string): {
-  id?: string;
-  text: string;
-  sender: string | null;
-  senderId: string | null;
-} {
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    const id =
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      !Array.isArray(parsed) &&
-      typeof (parsed as Record<string, unknown>).id === 'string'
-        ? ((parsed as Record<string, unknown>).id as string)
-        : undefined;
-    return { ...extractInboundContent(parsed), id };
-  } catch (error) {
-    if (!(error instanceof SyntaxError)) throw error;
-    return { text: raw, sender: null, senderId: null };
-  }
-}
-
 /**
  * TOP-LEVEL timeline rows from one sibling session:
  *  - the session's ROOT user message (per-thread sessions: the first
@@ -97,7 +75,7 @@ async function collectSiblingTopLevel(
 
   if (timeline.root) {
     const r = timeline.root;
-    const c = parseTimelineContent(r.content);
+    const c = parseInboundContent(r.content);
     if (c.text && c.senderId !== 'system' && c.sender !== 'system' && !c.text.startsWith('System instruction:')) {
       // Host-injected triggers (the welcome hand-off) are attributed to the
       // OWNER for sender-gating, so filter them by shape too — internal
@@ -116,7 +94,7 @@ async function collectSiblingTopLevel(
   }
 
   for (const r of timeline.outbound) {
-    const c = parseTimelineContent(r.content);
+    const c = parseInboundContent(r.content);
     if (!c.text) continue;
     rows.push({
       timestamp: r.timestamp,
