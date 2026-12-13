@@ -83,6 +83,7 @@ import { claimSignInMail } from './claims.js';
 import { getExternalEmailAgentGroupId } from '../gws-ea-external-email/index.js';
 import { observeInboxMail } from './observers.js';
 import {
+  admitBounceRateLimit,
   clearUnsignedNotices,
   countSenderMessage,
   emailMessagingGroupIds,
@@ -204,8 +205,12 @@ function hasAutoReplyOrListHeader(mail: ParsedMail): boolean {
   );
 }
 
+function hasBulkPrecedence(mail: ParsedMail): boolean {
+  return BULK_PRECEDENCE.has(headerValue(mail.headers, 'Precedence')?.trim().toLowerCase() ?? '');
+}
+
 function isPreBounceAutomated(mail: ParsedMail): boolean {
-  return hasAutoReplyOrListHeader(mail) || autoSubmittedValue(mail) === 'auto-replied';
+  return hasAutoReplyOrListHeader(mail) || hasBulkPrecedence(mail) || autoSubmittedValue(mail) === 'auto-replied';
 }
 
 function isBounce(mail: ParsedMail): boolean {
@@ -220,7 +225,7 @@ function isAutomated(mail: ParsedMail): boolean {
   const autoSubmitted = autoSubmittedValue(mail);
   if (autoSubmitted !== undefined && autoSubmitted !== 'no') return true;
   if (hasAutoReplyOrListHeader(mail)) return true;
-  if (BULK_PRECEDENCE.has(headerValue(mail.headers, 'Precedence')?.trim().toLowerCase() ?? '')) return true;
+  if (hasBulkPrecedence(mail)) return true;
   if (/^\s*multipart\/report\b/iu.test(headerValue(mail.headers, 'Content-Type') ?? '')) return true;
   if (headerValue(mail.headers, 'Return-Path')?.trim() === '<>') return true;
   return isBounceSenderAddress(mail.from?.address);
@@ -246,17 +251,34 @@ function bounceAuthLine(verdict: Sender): string {
 
 /** to: main */
 function bounceMail(mail: ParsedMail, verdict: Sender, threadKey: string): BounceMail {
-  const delayed = mail.dsn?.action === 'delayed';
-  const headline = delayed
-    ? `Delivery delay notice for thread ${threadKey}: the bounce report says delivery is delayed rather than permanently failed.`
-    : `Delivery failure notice for thread ${threadKey}: the bounce report says delivery failed.`;
+  const failedRecipients: string[] = [];
+  const delayedRecipients: string[] = [];
+  const otherRecipients: string[] = [];
+  for (const entry of mail.dsn?.recipients ?? []) {
+    if (entry.action === 'delayed') delayedRecipients.push(entry.address);
+    else if (entry.action === 'failed' || (entry.action === undefined && mail.dsn?.action !== 'delayed')) {
+      failedRecipients.push(entry.address);
+    } else {
+      otherRecipients.push(entry.address);
+    }
+  }
+  const mixed = failedRecipients.length > 0 && delayedRecipients.length > 0;
+  const delayedOnly =
+    failedRecipients.length === 0 &&
+    otherRecipients.length === 0 &&
+    (delayedRecipients.length > 0 || mail.dsn?.action === 'delayed');
+  const headline = mixed
+    ? `Delivery failure and delay notice for thread ${threadKey}: some recipients failed while others are delayed.`
+    : delayedOnly
+      ? `Delivery delay notice for thread ${threadKey}: the bounce report says delivery is delayed rather than permanently failed.`
+      : `Delivery failure notice for thread ${threadKey}: the bounce report says delivery failed.`;
   const details: string[] = [];
   const rawFrom = decodeEncodedWords(headerValues(mail.headers, 'From').join(', ')).replace(/\s+/gu, ' ').trim();
   if (rawFrom !== '') details.push(`From: ${rawFrom}`);
   if (mail.subject !== '') details.push(`Subject: ${mail.subject}`);
-  if (mail.dsn !== undefined && mail.dsn.finalRecipients.length > 0) {
-    details.push(`Failed recipients: ${mail.dsn.finalRecipients.join(', ')}`);
-  }
+  if (failedRecipients.length > 0) details.push(`Failed recipients: ${failedRecipients.join(', ')}`);
+  if (delayedRecipients.length > 0) details.push(`Delayed recipients: ${delayedRecipients.join(', ')}`);
+  if (otherRecipients.length > 0) details.push(`Affected recipients: ${otherRecipients.join(', ')}`);
   if (mail.dsn?.action !== undefined) details.push(`Action: ${mail.dsn.action}`);
   if (mail.dsn?.status !== undefined) details.push(`Status: ${mail.dsn.status}`);
   if (mail.dsn?.diagnostic !== undefined) details.push(`Diagnostic: ${mail.dsn.diagnostic}`);
@@ -270,6 +292,10 @@ function bounceMail(mail: ParsedMail, verdict: Sender, threadKey: string): Bounc
       `(thread ${threadKey})`,
     piece: { kind: 'thread', reference: threadKey },
   };
+}
+
+function rateLimitWindowStart(at: Date): string {
+  return new Date(Math.floor(at.getTime() / 3_600_000) * 3_600_000).toISOString();
 }
 
 async function routeBounce(
@@ -289,32 +315,32 @@ async function routeBounce(
   });
   if (match === undefined) return settled('automated');
   if (options.limited) {
-    if (await overRateLimit(`bounce:${match.threadKey}`, context.at)) {
-      log.info('Inbox bounce dropped: thread over the hourly bounce limit', {
+    const threadKeyLimit = `bounce:${match.threadKey}`;
+    const isVerifiedGoogleBounce = verdict.kind === 'authenticated' && GOOGLE_BOUNCE_SENDERS.has(verdict.address);
+    const keys = isVerifiedGoogleBounce
+      ? [threadKeyLimit]
+      : [threadKeyLimit, `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`];
+    const blockedKey = await admitBounceRateLimit({
+      gmailMessageId: mail.id,
+      keys,
+      windowStart: rateLimitWindowStart(context.at),
+      at: context.at.toISOString(),
+      limit: MESSAGES_PER_SENDER_PER_HOUR,
+    });
+    if (blockedKey !== undefined) {
+      log.info('Inbox bounce dropped: over the hourly bounce limit', {
         gmailMessageId: mail.id,
         threadKey: match.threadKey,
+        blockedKey,
       });
       return settled('rate-limited');
-    }
-    const isVerifiedGoogleBounce = verdict.kind === 'authenticated' && GOOGLE_BOUNCE_SENDERS.has(verdict.address);
-    if (!isVerifiedGoogleBounce) {
-      const senderKey = `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`;
-      if (await overRateLimit(senderKey, context.at)) {
-        log.info('Inbox bounce dropped: sender over the hourly bounce limit', {
-          gmailMessageId: mail.id,
-          threadKey: match.threadKey,
-          senderKey,
-        });
-        return settled('rate-limited');
-      }
     }
   }
   return { kind: 'bounce', bounce: bounceMail(mail, verdict, match.threadKey) };
 }
 
 async function overRateLimit(sender: string, at: Date): Promise<boolean> {
-  const hour = new Date(Math.floor(at.getTime() / 3_600_000) * 3_600_000).toISOString();
-  return (await countSenderMessage(sender, hour)) > MESSAGES_PER_SENDER_PER_HOUR;
+  return (await countSenderMessage(sender, rateLimitWindowStart(at))) > MESSAGES_PER_SENDER_PER_HOUR;
 }
 
 /**
@@ -1028,7 +1054,7 @@ export async function routeMail(
 // ---------------------------------------------------------------------------
 
 /** Order-independent, so writing the same batch's note again is a no-op. */
-function batchKey(gmailMessageIds: readonly string[]): string {
+export function batchKey(gmailMessageIds: readonly string[]): string {
   return createHash('sha256')
     .update([...gmailMessageIds].sort().join('\u0000'))
     .digest('hex')
@@ -1067,13 +1093,9 @@ export async function writeHeldNote(
 export async function writeBounceNote(
   bounces: readonly { readonly gmailMessageId: string; readonly bounce: BounceMail }[],
   at: Date,
+  key?: string,
 ): Promise<void> {
-  const id = `inbox-bounce-${batchKey(bounces.map((entry) => entry.gmailMessageId))}`;
-  /** to: main */
-  const intro =
-    bounces.length === 1
-      ? 'An outbound email thread received a delivery status notice.'
-      : `${bounces.length} outbound email threads received delivery status notices.`;
+  const id = `inbox-bounce-${key ?? batchKey(bounces.map((entry) => entry.gmailMessageId))}`;
   const seen = new Set<string>();
   const pieces: NotePiece[] = [];
   for (const entry of bounces) {
@@ -1081,6 +1103,13 @@ export async function writeBounceNote(
     seen.add(entry.bounce.threadKey);
     pieces.push(entry.bounce.piece);
   }
+  /** to: main */
+  const intro =
+    bounces.length === 1
+      ? 'An outbound email thread received a delivery status notice.'
+      : pieces.length === 1
+        ? `${bounces.length} delivery status notices arrived for an outbound email thread.`
+        : `${bounces.length} delivery status notices arrived across ${pieces.length} outbound email threads.`;
   await writeMainNote(
     {
       id,

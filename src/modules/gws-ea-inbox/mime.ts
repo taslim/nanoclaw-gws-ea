@@ -43,11 +43,17 @@ export interface MailAttachment {
   readonly data?: string;
 }
 
+export interface DsnRecipient {
+  readonly address: string;
+  readonly action?: string;
+}
+
 export interface ParsedBounce {
   readonly action?: string;
   readonly status?: string;
   readonly diagnostic?: string;
   readonly finalRecipients: readonly string[];
+  readonly recipients: readonly DsnRecipient[];
   readonly originalMessageIds: readonly string[];
 }
 
@@ -515,6 +521,65 @@ function receivedAt(internalDate: string | undefined): Date | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date;
 }
 
+const MAX_DSN_ATTACHMENT_FETCHES = 4;
+
+/**
+ * Fetches inline data for attachment-backed delivery-status and returned-header
+ * parts within a valid top-level (or signed top-level) delivery-status report,
+ * so `parseGmailMessage` can extract DSN fields and original Message-IDs even
+ * when Gmail stores those parts by `attachmentId`.
+ */
+export async function hydrateDeliveryReportParts(
+  message: GmailMessage,
+  getAttachment: (messageId: string, attachmentId: string) => Promise<string | undefined>,
+): Promise<GmailMessage> {
+  const payload = message.payload;
+  if (payload === undefined) return message;
+  let fetches = 0;
+
+  const hydratePart = async (part: GmailMessagePart, allowDeliveryReport: boolean): Promise<GmailMessagePart> => {
+    if (!allowDeliveryReport || isAttachment(part)) return part;
+    if (isDeliveryStatusReportPart(part)) {
+      const children = part.parts ?? [];
+      let changed = false;
+      const nextChildren: GmailMessagePart[] = [];
+      for (const child of children) {
+        const childType = partMimeType(child);
+        const attachmentId = child.body?.attachmentId;
+        if (
+          (DSN_STATUS_PART_TYPES.has(childType) || DSN_HEADER_PART_TYPES.has(childType)) &&
+          child.body?.data === undefined &&
+          attachmentId !== undefined &&
+          fetches < MAX_DSN_ATTACHMENT_FETCHES
+        ) {
+          fetches += 1;
+          const data = await getAttachment(message.id, attachmentId);
+          if (data !== undefined) {
+            changed = true;
+            nextChildren.push({ ...child, body: { ...child.body, data } });
+            continue;
+          }
+        }
+        nextChildren.push(child);
+      }
+      return changed ? { ...part, parts: nextChildren } : part;
+    }
+    if (partMimeType(part) !== 'multipart/signed') return part;
+    const children = part.parts ?? [];
+    let changed = false;
+    const nextChildren: GmailMessagePart[] = [];
+    for (const child of children) {
+      const nextChild = await hydratePart(child, true);
+      if (nextChild !== child) changed = true;
+      nextChildren.push(nextChild);
+    }
+    return changed ? { ...part, parts: nextChildren } : part;
+  };
+
+  const nextPayload = await hydratePart(payload, true);
+  return nextPayload === payload ? message : { ...message, payload: nextPayload };
+}
+
 /** A Gmail message (format `full` or `metadata`) reduced to what routing reads. */
 export function parseGmailMessage(message: GmailMessage): ParsedMail {
   const payload = message.payload ?? {};
@@ -589,12 +654,29 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
 
   const primaryBlock = [...dsnBlocks].sort((a, b) => dsnActionRank(b.action) - dsnActionRank(a.action))[0];
   const hasFailureOrDelay = dsnBlocks.some((block) => dsnActionRank(block.action) >= 1);
-  const recipientPool = dsnBlocks
-    .filter((block) => !hasFailureOrDelay || dsnActionRank(block.action) >= 1)
-    .flatMap((block) => block.recipients);
-  const finalRecipients = [
-    ...new Set([...recipientPool, ...(explicitBounce ? failedRecipientsFromHeaders(headers) : [])]),
-  ].slice(0, MAX_DSN_ITEMS);
+  const recipientActions = new Map<string, string | undefined>();
+  for (const block of dsnBlocks) {
+    if (hasFailureOrDelay && dsnActionRank(block.action) < 1) continue;
+    for (const address of block.recipients) {
+      if (
+        !recipientActions.has(address) ||
+        dsnActionRank(block.action) > dsnActionRank(recipientActions.get(address))
+      ) {
+        recipientActions.set(address, block.action);
+      }
+    }
+  }
+  if (explicitBounce) {
+    for (const address of failedRecipientsFromHeaders(headers)) {
+      if (!recipientActions.has(address) || recipientActions.get(address) === undefined) {
+        recipientActions.set(address, 'failed');
+      }
+    }
+  }
+  const recipients: DsnRecipient[] = [...recipientActions.entries()]
+    .slice(0, MAX_DSN_ITEMS)
+    .map(([address, action]) => ({ address, ...(action === undefined ? {} : { action }) }));
+  const finalRecipients = recipients.map((entry) => entry.address);
   const originalMessageIds = [...new Set(dsnMessageIds)].slice(0, MAX_DSN_ITEMS);
 
   const dsn: ParsedBounce | undefined =
@@ -604,6 +686,7 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
           ...(primaryBlock?.status === undefined ? {} : { status: primaryBlock.status }),
           ...(primaryBlock?.diagnostic === undefined ? {} : { diagnostic: primaryBlock.diagnostic }),
           finalRecipients,
+          recipients,
           originalMessageIds,
         }
       : undefined;

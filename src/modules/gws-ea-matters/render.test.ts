@@ -833,6 +833,16 @@ describe('a matter as main reads it', () => {
     const unknownRoleRendered = await view(matter, sources);
     expect(detailSpy).not.toHaveBeenCalled();
     expect(unknownRoleRendered).toContain(`- event ${KICKOFF}: calendar access is not readable`);
+
+    // A deleted assistant calendar is not an active source for event detail reads.
+    const assistantEvent = `${ASSISTANT}/ev-deleted-cal`;
+    calendar.calendars.set(ASSISTANT, { id: ASSISTANT, accessRole: 'owner', deleted: true });
+    const deletedAssistantMatter = await open('Deleted assistant cal', 'Track.', [
+      { kind: 'event', reference: assistantEvent },
+    ]);
+    const deletedRendered = await view(deletedAssistantMatter, sources);
+    expect(detailSpy).not.toHaveBeenCalled();
+    expect(deletedRendered).toContain(`- event ${assistantEvent}: not on a principal or assistant calendar`);
   });
 });
 

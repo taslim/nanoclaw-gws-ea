@@ -8,6 +8,7 @@ import {
   decodeEncodedWords,
   htmlLinks,
   htmlToText,
+  hydrateDeliveryReportParts,
   parseAddressList,
   parseGmailMessage,
   splitQuoted,
@@ -314,6 +315,10 @@ describe('a Gmail message', () => {
       status: '5.1.1',
       diagnostic: 'smtp; 550-5.1.1 The email account that you tried to reach 550-5.1.1 does not exist.',
       finalRecipients: ['bob@bad.example', 'carol@bad.example'],
+      recipients: [
+        { address: 'bob@bad.example', action: 'failed' },
+        { address: 'carol@bad.example', action: 'failed' },
+      ],
       originalMessageIds: [
         '<orig-from-dsn@assistant.example>',
         '<s1@mail.gmail.com>',
@@ -375,6 +380,7 @@ describe('a Gmail message', () => {
       status: '4.4.1',
       diagnostic: 'smtp; 451 Temporary local problem',
       finalRecipients: ['bob@remote.example'],
+      recipients: [{ address: 'bob@remote.example', action: 'delayed' }],
       originalMessageIds: ['<sent-nested@mail.gmail.com>', '<gws-ea.orig@assistant.example>'],
     });
   });
@@ -458,6 +464,7 @@ describe('a Gmail message', () => {
 
     expect(returnPathBounce.dsn).toEqual({
       finalRecipients: ['fail@remote.example'],
+      recipients: [{ address: 'fail@remote.example', action: 'failed' }],
       originalMessageIds: [],
     });
   });
@@ -538,10 +545,72 @@ describe('a Gmail message', () => {
       action: 'failed',
       status: '5.1.1',
       finalRecipients: ['user@utf8.example'],
+      recipients: [{ address: 'user@utf8.example', action: 'failed' }],
       originalMessageIds: ['<gws-ea.utf8@assistant.example>'],
     });
     expect(signedReport.text).toBe('Signed delivery failure.');
     expect(signedReport.text).not.toContain('Secret original body');
+  });
+
+  it('preserves per-recipient delivery actions on mixed failed/delayed reports and hydrates attachment-backed DSN header parts', async () => {
+    const mixedDsn = [
+      'Reporting-MTA: dns; mx.example',
+      '',
+      'Final-Recipient: rfc822; alice@remote.example',
+      'Action: failed',
+      'Status: 5.1.1',
+      '',
+      'Final-Recipient: rfc822; bob@remote.example',
+      'Action: delayed',
+      'Status: 4.4.1',
+      '',
+      'Final-Recipient: rfc822; carol@remote.example',
+      'Action: delivered',
+      'Status: 2.0.0',
+    ].join('\r\n');
+
+    const attachmentBackedMessage = {
+      id: 'm-att-dsn',
+      threadId: 't-att-dsn',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@googlemail.com' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="att"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Partial failure.') } },
+          { mimeType: 'message/delivery-status', body: { attachmentId: 'att-status', size: mixedDsn.length } },
+          {
+            mimeType: 'text/rfc822-headers',
+            filename: 'headers.txt',
+            body: { attachmentId: 'att-headers', size: 64 },
+          },
+          { mimeType: 'application/pdf', filename: 'ignore.pdf', body: { attachmentId: 'att-pdf', size: 100 } },
+        ],
+      },
+    };
+
+    const fetched: string[] = [];
+    const hydrated = await hydrateDeliveryReportParts(attachmentBackedMessage, async (_msgId, attId) => {
+      fetched.push(attId);
+      if (attId === 'att-status') return data(mixedDsn);
+      if (attId === 'att-headers') return data('Message-ID: <gws-ea.att-match@assistant.example>\r\n');
+      return undefined;
+    });
+    expect(fetched).toEqual(['att-status', 'att-headers']);
+
+    const parsed = parseGmailMessage(hydrated);
+    expect(parsed.dsn).toEqual({
+      action: 'failed',
+      status: '5.1.1',
+      finalRecipients: ['alice@remote.example', 'bob@remote.example'],
+      recipients: [
+        { address: 'alice@remote.example', action: 'failed' },
+        { address: 'bob@remote.example', action: 'delayed' },
+      ],
+      originalMessageIds: ['<gws-ea.att-match@assistant.example>'],
+    });
   });
 });
 

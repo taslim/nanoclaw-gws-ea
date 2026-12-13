@@ -436,21 +436,22 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
     return state.ok ? state.value : { line: unread(state.error) };
   };
   switch (link.kind) {
-    case 'chat':
-      return settled(async () => {
-        const chat = await readChatLink(link.reference);
-        if (chat === undefined) return { line: 'no such chat' };
-        let transportSuffix = '';
-        if (chat.channel_type === 'whatsapp' && sources.whatsappTransport !== undefined) {
-          const transport = await within('whatsapp transport', sources.whatsappTransport);
-          if (!transport.ok) transportSuffix = `; WhatsApp ${UNREAD}`;
-          else if (transport.value !== undefined) transportSuffix = `; WhatsApp ${transport.value}`;
-        }
-        return {
-          line: `${chat.state}; ${chat.member_count} member${chat.member_count === 1 ? '' : 's'}; served by ${chat.serving_agent_group_id}${transportSuffix}`,
-          ...(chat.name === null ? {} : { framed: untrusted(`Name: ${chat.name}`, FRAME_LIMIT, 'chat') }),
-        };
-      });
+    case 'chat': {
+      const chatRead = await within(what, () => readChatLink(link.reference));
+      if (!chatRead.ok) return { line: unread(chatRead.error) };
+      const chat = chatRead.value;
+      if (chat === undefined) return { line: 'no such chat' };
+      let transportSuffix = '';
+      if (chat.channel_type === 'whatsapp' && sources.whatsappTransport !== undefined) {
+        const transport = await within('whatsapp transport', sources.whatsappTransport);
+        if (!transport.ok) transportSuffix = `; WhatsApp ${UNREAD}`;
+        else if (transport.value !== undefined) transportSuffix = `; WhatsApp ${transport.value}`;
+      }
+      return {
+        line: `${chat.state}; ${chat.member_count} member${chat.member_count === 1 ? '' : 's'}; served by ${chat.serving_agent_group_id}${transportSuffix}`,
+        ...(chat.name === null ? {} : { framed: untrusted(`Name: ${chat.name}`, FRAME_LIMIT, 'chat') }),
+      };
+    }
     case 'job':
       return settled(async () => {
         const view = await readBrowserJob(link.reference);

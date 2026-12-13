@@ -209,6 +209,7 @@ export function ownerOf(
   principal: PrincipalRecognizer,
   assistant: ReadonlySet<string>,
 ): 'principal' | 'assistant' | undefined {
+  if (entry.deleted) return undefined;
   if (assistant.has(entry.id.toLowerCase())) return 'assistant';
   return isPrincipalCalendar(entry, principal) ? 'principal' : undefined;
 }

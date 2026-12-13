@@ -155,20 +155,6 @@ function normalizeMessageId(value: string): string | undefined {
   return undefined;
 }
 
-function firstBounceMatch(
-  rows: readonly { readonly rfc_message_id: string; readonly thread_key: string; readonly side: ThreadSide }[],
-  normalized: readonly string[],
-): OutboundBounceMatch | undefined {
-  if (rows.length === 0) return undefined;
-  const owners = new Map<string, OutboundBounceMatch>();
-  for (const row of rows) {
-    if (!owners.has(row.rfc_message_id)) {
-      owners.set(row.rfc_message_id, { threadKey: row.thread_key, side: row.side });
-    }
-  }
-  return normalized.map((id) => owners.get(id)).find((match) => match !== undefined);
-}
-
 async function findOutboundByMessageIds(ids: readonly string[]): Promise<OutboundBounceMatch | undefined> {
   const normalized = [
     ...new Set(ids.map((id) => normalizeMessageId(id)).filter((id): id is string => id !== undefined)),
@@ -183,8 +169,14 @@ async function findOutboundByMessageIds(ids: readonly string[]): Promise<Outboun
       ORDER BY recorded_at DESC, position DESC`,
     ...normalized,
   );
-  const sentHit = firstBounceMatch(sentRows, normalized);
-  if (sentHit !== undefined) return sentHit;
+  const owners = new Map<string, OutboundBounceMatch>();
+  for (const row of sentRows) {
+    if (!owners.has(row.rfc_message_id)) {
+      owners.set(row.rfc_message_id, { threadKey: row.thread_key, side: row.side });
+    }
+  }
+  const firstId = normalized[0];
+  if (firstId !== undefined && owners.has(firstId)) return owners.get(firstId);
 
   const sendRows = await db.all<{ rfc_message_id: string; thread_key: string; side: ThreadSide }>(
     `SELECT rfc_message_id, thread_key, side FROM gws_ea_thread_sends
@@ -192,7 +184,12 @@ async function findOutboundByMessageIds(ids: readonly string[]): Promise<Outboun
       ORDER BY created_at DESC, id DESC`,
     ...normalized,
   );
-  return firstBounceMatch(sendRows, normalized);
+  for (const row of sendRows) {
+    if (!owners.has(row.rfc_message_id)) {
+      owners.set(row.rfc_message_id, { threadKey: row.thread_key, side: row.side });
+    }
+  }
+  return normalized.map((id) => owners.get(id)).find((match) => match !== undefined);
 }
 
 /**

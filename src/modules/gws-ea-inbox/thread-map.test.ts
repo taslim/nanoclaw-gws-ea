@@ -528,5 +528,15 @@ describe('the send ledger', () => {
         gmailThreadId: 'g-inbound-only',
       }),
     ).toBeUndefined();
+
+    // Header order governs across both tables: In-Reply-To in gws_ea_thread_sends beats References in gws_ea_thread_messages.
+    expect(
+      await findOutboundThreadForBounce({
+        originalMessageIds: [],
+        inReplyTo: ['<gws-ea.prealloc@assistant.test>'],
+        references: ['<out-1@mail.gmail.com>'],
+        gmailThreadId: 'g-unrelated',
+      }),
+    ).toEqual({ threadKey: pendingThread.threadKey, side: 'principal' });
   });
 });

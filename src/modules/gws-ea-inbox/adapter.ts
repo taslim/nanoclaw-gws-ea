@@ -30,6 +30,7 @@ import type { DriveApi } from '../gws-ea-workspace/drive-api.js';
 import { writeWorkspaceNote, type WorkspaceNotice } from '../gws-ea-workspace/notices.js';
 import { syncCalendarList, type CalendarListApi, type CalendarNotice } from './calendar-notifications.js';
 import {
+  assignBounceBatchKeys,
   getInboxState,
   isSettled,
   isReservedSignInMail,
@@ -38,6 +39,7 @@ import {
   recordFailedAttempt,
   reservedSignInMailIds,
   settleMessage,
+  settleMessages,
   unsettledMessages,
   updateInboxState,
   type RouteOutcome,
@@ -45,11 +47,12 @@ import {
 import { GoogleApiError, type GmailApi, type GmailHistoryRecord } from './gmail-api.js';
 import { recordPollFailure, recordPollSuccess } from './health.js';
 import { hasPendingSignInMail, unmatchedSignInClaims } from './claims.js';
-import { parseGmailMessage, type ParsedMail } from './mime.js';
+import { hydrateDeliveryReportParts, parseGmailMessage, type ParsedMail } from './mime.js';
 import { noticeSetAside } from './notices.js';
 import { sendToOutside } from './outbound.js';
 import { sendToPrincipal } from './principal-reply.js';
 import {
+  batchKey,
   loadRoutingContext,
   routeMail,
   routeSignInMail,
@@ -198,7 +201,10 @@ export function createInbox(deps: InboxDeps): Inbox {
       let mail: ParsedMail | undefined;
       try {
         // Parsing is part of routing: a message the parser cannot read is retried, then set aside.
-        mail = parseGmailMessage(message);
+        const hydrated = await hydrateDeliveryReportParts(message, (messageId, attachmentId) =>
+          deps.gmail.getAttachment(messageId, attachmentId),
+        );
+        mail = parseGmailMessage(hydrated);
         if (!signInMode && !mail.labelIds.includes('INBOX')) {
           const claimed = await routeSignInMail(mail, context.at);
           await settleMessage(id, claimed ? 'browser-sign-in' : 'not-in-inbox', at);
@@ -252,7 +258,11 @@ export function createInbox(deps: InboxDeps): Inbox {
       /* eslint-disable no-catch-all/no-catch-all -- any failure to write the note is each notification's failed attempt */
       try {
         await write();
-        for (const entry of entries) await settleMessage(entry.gmailMessageId, outcome, at);
+        await settleMessages(
+          entries.map((entry) => entry.gmailMessageId),
+          outcome,
+          at,
+        );
       } catch (error) {
         for (const entry of entries) {
           if ((await failed(entry.gmailMessageId, error)) === 'retry') complete = false;
@@ -261,7 +271,23 @@ export function createInbox(deps: InboxDeps): Inbox {
       /* eslint-enable no-catch-all/no-catch-all */
     };
     await writeBatch(held, () => writeHeldNote(held, context.at), 'outside');
-    await writeBatch(bounces, () => writeBounceNote(bounces, context.at), 'bounce-note');
+    if (bounces.length > 0) {
+      const bounceKeys = await assignBounceBatchKeys(
+        bounces.map((entry) => entry.gmailMessageId),
+        batchKey,
+        at,
+      );
+      const bounceGroups = new Map<string, { gmailMessageId: string; bounce: BounceMail }[]>();
+      for (const entry of bounces) {
+        const key = bounceKeys.get(entry.gmailMessageId) ?? batchKey([entry.gmailMessageId]);
+        const group = bounceGroups.get(key);
+        if (group) group.push(entry);
+        else bounceGroups.set(key, [entry]);
+      }
+      for (const [key, group] of bounceGroups) {
+        await writeBatch(group, () => writeBounceNote(group, context.at, key), 'bounce-note');
+      }
+    }
     await writeBatch(calendar, () => writeCalendarNote(calendar, context.at), 'calendar-note');
     await writeBatch(workspace, () => writeWorkspaceNote(workspace, deps.drive, context.at), 'workspace-note');
     if (setAside.length > 0) await noticeSetAside(setAside);
