@@ -251,7 +251,7 @@ install_deps() {
     log "corepack not available — will fall back to npm-install pnpm"
   fi
 
-  # Fallback: some Node installs (older nvm, node@22 keg-only, minimal
+  # Fallback: some Node installs (older nvm, node@24 keg-only, minimal
   # distro packages) don't include corepack. Install pnpm directly at the
   # version pinned via package.json's `packageManager` field.
   if ! command -v pnpm >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then

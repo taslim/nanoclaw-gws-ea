@@ -459,7 +459,7 @@ case ":$PATH:" in
 esac
 
 # setup:auto registers the service with this shell's node, which can be an
-# older one ahead of the keg-only node@22 setup.sh used. Checked before the
+# older one ahead of the keg-only node@24 setup.sh used. Checked before the
 # npm probe, so npm runs on the node that meets the minimum.
 # shellcheck source=setup/lib/node-version.sh
 source "$PROJECT_ROOT/setup/lib/node-version.sh"

@@ -13,7 +13,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/node-version.sh"
 
 echo "=== NANOCLAW SETUP: INSTALL_NODE ==="
 
-NODE_LINE=22
+NODE_LINE=24
 CURRENT_NODE=""
 if command -v node >/dev/null 2>&1; then
   CURRENT_NODE="$(command -v node)"
@@ -60,11 +60,11 @@ else
         echo "=== END ==="
         exit 1
       fi
-      brew install node@22
-      export PATH="$(brew --prefix node@22)/bin:$PATH"
+      brew install node@24
+      export PATH="$(brew --prefix node@24)/bin:$PATH"
       case "$CURRENT_NODE" in
-        "" | "$(brew --prefix node@22)"/*) ;;
-        *) echo "NOTE: NanoClaw will use Homebrew's node@22. Your own node ($CURRENT_NODE) stays on $CURRENT_VERSION until you update it, e.g. brew upgrade node." ;;
+        "" | "$(brew --prefix node@24)"/*) ;;
+        *) echo "NOTE: NanoClaw will use Homebrew's node@24. Your own node ($CURRENT_NODE) stays on $CURRENT_VERSION until you update it, e.g. brew upgrade node." ;;
       esac
       ;;
     Linux)

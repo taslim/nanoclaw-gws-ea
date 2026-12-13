@@ -118,8 +118,8 @@ function hostRunner(host: FakeHost): SanitizedCommandOutcomeRunner {
 function dependencies(host: FakeHost, overrides: Partial<PrerequisiteDependencies> = {}): PrerequisiteDependencies {
   return {
     runCommand: hostRunner(host),
-    resolvePersisted: async () => '/opt/homebrew/Cellar/node/22.20.0/bin/node',
-    node: { version: 'v22.20.0', execPath: '/opt/homebrew/bin/node', execve: neverCalled },
+    resolvePersisted: async () => '/opt/homebrew/Cellar/node/24.22.2/bin/node',
+    node: { version: 'v24.22.2', execPath: '/opt/homebrew/bin/node', execve: neverCalled },
     platform: 'darwin',
     // No shared NanoClaw mount allowlist unless a test writes one.
     mountAllowlistFile: path.join(os.tmpdir(), `gws-ea-prereq-no-allowlist-${process.pid}`, 'mount-allowlist.json'),
@@ -174,7 +174,7 @@ describe('prerequisites', () => {
       platform: 'macos',
       homeDirectory: os.homedir(),
       runningAsRoot: process.getuid?.() === 0,
-      nodePath: '/opt/homebrew/Cellar/node/22.20.0/bin/node',
+      nodePath: '/opt/homebrew/Cellar/node/24.22.2/bin/node',
       dockerEndpoint: daemon.host,
       account: 'operator@example.com',
     });
@@ -190,19 +190,19 @@ describe('prerequisites', () => {
     ]);
   });
 
-  it('refuses a Node.js without process.execve, naming its version, before running anything', async () => {
+  it('refuses a Node.js older than 24, naming its version, before running anything', async () => {
     const host = fakeHost('unix:///var/run/docker.sock');
 
     await expect(
       checkPrerequisites(
         CREATE,
         operator(host),
-        dependencies(host, { node: { version: 'v22.14.0', execPath: '/usr/local/bin/node' } }),
+        dependencies(host, { node: { version: 'v22.23.5', execPath: '/usr/local/bin/node', execve: neverCalled } }),
       ),
     ).rejects.toMatchObject({
       code: 'node_unsupported',
-      message: expect.stringMatching(/v22\.14\.0.*22\.15.*23\.11/su),
-      details: { version: 'v22.14.0' },
+      message: expect.stringMatching(/Node\.js 24 or later.*v22\.23\.5.*bash gws-ea\.sh/su),
+      details: { version: 'v22.23.5' },
     });
     expect(host.commands).toEqual([]);
   });

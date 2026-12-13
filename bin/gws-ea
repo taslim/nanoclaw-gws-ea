@@ -25,7 +25,7 @@ for directory in ${SEARCH_DIRECTORIES[@]+"${SEARCH_DIRECTORIES[@]}"}; do
     NODE="$directory/node"
   fi
 done
-[ -n "$NODE" ] || { printf '%s\n' 'Node.js was not found on PATH. Install Node.js 22 or later, then retry.' >&2; exit 1; }
+[ -n "$NODE" ] || { printf '%s\n' 'Node.js was not found on PATH. Install Node.js 24 or later, then retry.' >&2; exit 1; }
 export PATH="$SAFE_PATH"
 
 SCRIPT="${BASH_SOURCE[0]}"

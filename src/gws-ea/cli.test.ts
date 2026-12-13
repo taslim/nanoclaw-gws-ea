@@ -1837,7 +1837,7 @@ function hostDependencies(
       return ok();
     },
     resolvePersisted: async () => process.execPath,
-    node: { version: 'v22.20.0', execPath: process.execPath, execve: neverCalled },
+    node: { version: 'v24.22.2', execPath: process.execPath, execve: neverCalled },
     platform: 'linux',
     // Never the operator's real NanoClaw mount allowlist.
     mountAllowlistFile: path.join(os.tmpdir(), `gws-ea-cli-no-allowlist-${process.pid}`, 'mount-allowlist.json'),

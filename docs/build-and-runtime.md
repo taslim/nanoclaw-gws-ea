@@ -10,7 +10,7 @@ NanoClaw runs a split stack: the host is Node + pnpm, the agent container is Bun
 Host and container each have their own package tree:
 
 ```
-/                             pnpm + Node 22
+/                             pnpm + Node 24
   pnpm-lock.yaml              host deps (channels, Chat SDK, Baileys, better-sqlite3, etc.)
   pnpm-workspace.yaml         minimumReleaseAge + onlyBuiltDependencies policy
 
@@ -37,7 +37,7 @@ Both are committed. CI and the Dockerfile run `--frozen-lockfile` variants — a
 
 ## Image build surface
 
-`container/Dockerfile` is a single-stage build on `node:22.23.5-slim`:
+`container/Dockerfile` is a single-stage build on `node:24.22.3-slim`:
 
 - **Pinned base** — tag and multi-arch digest, bumped together, at or above the minimum in `setup/lib/node-version.sh`.
 - **Pinned ARGs** — `BUN_VERSION`, `PNPM_VERSION`, `NPM_VERSION`, `INSTALL_CJK_FONTS`. Bump deliberately in PRs. Global CLI versions (`@anthropic-ai/claude-code`, `agent-browser`, `vercel`) are pinned separately in `container/cli-tools.json`, not as ARGs.

@@ -118,12 +118,15 @@ function supportedPlatform(platform: NodeJS.Platform): Prerequisites['platform']
   return instanceServicePlatform(platform);
 }
 
-/** The instance service replaces its launcher with the host process, which needs `process.execve`. */
-function assertNodeExecve(node: Pick<NodeJS.Process, 'version' | 'execve'>): void {
-  if (typeof node.execve === 'function') return;
+const MINIMUM_NODE_MAJOR = 24;
+
+/** GWS-EA is built and tested on Node.js 24 only. */
+function assertSupportedNode(node: Pick<NodeJS.Process, 'version'>): void {
+  const major = Number(/^v(\d+)\./u.exec(node.version)?.[1]);
+  if (major >= MINIMUM_NODE_MAJOR) return;
   throw new GwsEaError(
     'node_unsupported',
-    `Node.js ${node.version} cannot replace a process (process.execve), which the assistant service needs. Install Node.js 22.15 or later on 22.x, or 23.11 or later, then retry.`,
+    `GWS-EA needs Node.js ${MINIMUM_NODE_MAJOR} or later, and the node first on PATH is ${node.version}. Run bash gws-ea.sh from the GWS-EA checkout to install it, put it first on PATH, then retry.`,
     { details: { version: node.version } },
   );
 }
@@ -317,7 +320,7 @@ export async function checkPrerequisites(
   if (request.command === 'create') {
     assertSocketPathsFit(request.paths.stateRoot, platform);
   }
-  assertNodeExecve(node);
+  assertSupportedNode(node);
   await protectFromAgentMounts(request.paths, {
     homeDirectory,
     ...(dependencies.mountAllowlistFile ? { file: dependencies.mountAllowlistFile } : {}),

@@ -30,7 +30,7 @@ gws-ea create --track prod
 ### Prerequisites
 
 - **OS:** macOS (required for built-in Keychain saved logins, connected-app token encryption, and the host Chrome browser at `/Applications/Google Chrome.app`; base assistant services also run on Linux)
-- **Runtime:** Node.js 22+ (`.nvmrc` pins Node 24), pnpm 10+, and [Docker Desktop](https://docker.com/products/docker-desktop) / Docker Engine
+- **Runtime:** Node.js 24+, pnpm 10+, and [Docker Desktop](https://docker.com/products/docker-desktop) / Docker Engine
 - **Google accounts:** an operator Google Cloud account (`gcloud`) and a dedicated Google Workspace account for each assistant
 - **Model credentials:** Anthropic (default) or another installed NanoClaw provider, stored in the assistant's credential gateway
 
