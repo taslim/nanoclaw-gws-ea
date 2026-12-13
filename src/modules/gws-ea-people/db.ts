@@ -411,6 +411,20 @@ async function admitIdentity(
 }
 
 /**
+ * The people whose forget is running in this host, the only process that
+ * writes the store. Their identities cannot change until it ends, so the
+ * hooks, the access check and the final delete all act on the same handles.
+ * Writers check inside their transaction: transactions run one at a time and
+ * forget's reads wait for an open one, so a write either lands before forget
+ * reads the person or sees the claim.
+ */
+const beingForgotten = new Set<string>();
+
+function refuseWhileForgotten(id: string): void {
+  if (beingForgotten.has(id)) throw new Error(`${id} is being forgotten; try again once that finishes`);
+}
+
+/**
  * Take `handle`, in every spelling that reaches the same mailbox, from
  * whichever person holds it, inside the caller's transaction. Not a forget:
  * no hook runs and no fingerprint is kept.
@@ -418,7 +432,13 @@ async function admitIdentity(
 export async function removeMatchingIdentities(handle: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_people_identities'))) return;
-  await db.run('DELETE FROM gws_ea_people_identities WHERE match_key = ?', identityMatchKey(handle));
+  const key = identityMatchKey(handle);
+  const holders = await db.all<{ readonly person_id: string }>(
+    'SELECT person_id FROM gws_ea_people_identities WHERE match_key = ?',
+    key,
+  );
+  for (const { person_id } of holders) refuseWhileForgotten(person_id);
+  await db.run('DELETE FROM gws_ea_people_identities WHERE match_key = ?', key);
 }
 
 interface PersonRow {
@@ -635,6 +655,7 @@ export async function updatePerson(input: UpdatePersonInput): Promise<Person> {
   const now = new Date().toISOString();
   const db = getDb();
   await db.transaction(async () => {
+    refuseWhileForgotten(id);
     const person = await requirePersonRow(id);
     if (removeIdentity !== undefined) {
       const held = await db.get<{ readonly source: IdentitySource }>(
@@ -683,9 +704,19 @@ export async function setPersonLevel(input: SetPersonLevelInput): Promise<Person
   return requirePerson(id);
 }
 
+const CHAT_CHANNEL_NAMES: Readonly<Record<string, string>> = { gchat: 'Google Chat', whatsapp: 'WhatsApp' };
+
+/** How the principal recognizes an identity: an email address as itself, a chat handle by its app. */
+function accessIdentity(userId: string): string {
+  const colon = userId.indexOf(':');
+  const channel = userId.slice(0, colon);
+  if (channel === 'email') return userId.slice(colon + 1);
+  return `their ${CHAT_CHANNEL_NAMES[channel] ?? channel} account`;
+}
+
 /**
- * An `email:` user who holds or gave a role or a membership is the operator's
- * to change; forgetting never removes one on its own.
+ * A user who holds or gave a role or a membership is the operator's to
+ * change; forgetting never removes one on its own.
  */
 async function assertNoGrantedAccess(name: string, userIds: readonly string[]): Promise<void> {
   const db = getDb();
@@ -704,9 +735,8 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
     );
     if (holds || granted) {
       // main relays this to the principal, whose operator alone changes who may use the assistant.
-      const address = userId.slice('email:'.length);
       throw new Error(
-        `${name} ${holds ? 'has' : 'gave someone'} access to the assistant as ${address}, which only the principal's operator can remove: ` +
+        `${name} ${holds ? 'has' : 'gave someone'} access to the assistant as ${accessIdentity(userId)}, which only the principal's operator can remove: ` +
           'tell the principal their operator must remove that access before you can forget them.',
       );
     }
@@ -716,7 +746,7 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
 /**
  * Every review runs, then every hook, then one transaction deletes the record
  * and its identities with the core `users`, `user_dms` and dropped-message
- * rows of its `email:` identities. Only a keyed fingerprint of each identity
+ * rows of every identity. Only a keyed fingerprint of each identity
  * is kept, so learning cannot bring the person back. What `main` knows of
  * them is in its memory, which the host never reads: the answer names them
  * and their identities so `main` can clear it, with what else it wrote that
@@ -724,13 +754,20 @@ async function assertNoGrantedAccess(name: string, userIds: readonly string[]): 
  */
 export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnswer> {
   const id = input.id.trim();
+  if (beingForgotten.has(id)) throw new Error(`${id} is already being forgotten`);
+  beingForgotten.add(id);
+  try {
+    return await forgetClaimed(id);
+  } finally {
+    beingForgotten.delete(id);
+  }
+}
+
+async function forgetClaimed(id: string): Promise<ForgetAnswer> {
   await loadFingerprintKey();
   const person = await requirePerson(id);
   const handles = person.identities.map((identity) => identity.handle);
-  await assertNoGrantedAccess(
-    person.name,
-    handles.filter((handle) => handle.startsWith('email:')),
-  );
+  await assertNoGrantedAccess(person.name, handles);
   const key = await forgetKey();
 
   const rewrite = new Set<string>();
@@ -742,11 +779,12 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
   const db = getDb();
   return db.transaction(async () => {
     const record = await requirePersonRow(id);
-    const current = await db.all<{ readonly handle: string }>(
-      'SELECT handle FROM gws_ea_people_identities WHERE person_id = ?',
-      id,
-    );
-    const forgotten = [...new Set([...handles, ...current.map((row) => row.handle)])];
+    const forgotten = (
+      await db.all<{ readonly handle: string }>(
+        'SELECT handle FROM gws_ea_people_identities WHERE person_id = ? ORDER BY handle',
+        id,
+      )
+    ).map((row) => row.handle);
     const now = new Date().toISOString();
     for (const handle of forgotten) {
       await db.run(
@@ -758,7 +796,7 @@ export async function forgetPerson(input: ForgetPersonInput): Promise<ForgetAnsw
     }
     await db.run('DELETE FROM gws_ea_people_identities WHERE person_id = ?', id);
     await db.run('DELETE FROM gws_ea_people WHERE id = ?', id);
-    for (const userId of forgotten.filter((handle) => handle.startsWith('email:'))) {
+    for (const userId of forgotten) {
       await db.run('DELETE FROM user_dms WHERE user_id = ?', userId);
       await db.run('DELETE FROM unregistered_senders WHERE user_id = ?', userId);
       await db.run('DELETE FROM users WHERE id = ?', userId);

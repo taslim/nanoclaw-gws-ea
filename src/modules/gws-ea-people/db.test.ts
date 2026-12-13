@@ -24,6 +24,7 @@ import {
   mayNamePerson,
   registerPersonForgetHook,
   registerPersonForgetReview,
+  removeMatchingIdentities,
   setPersonLevel,
   updatePerson,
   type AddPersonInput,
@@ -42,8 +43,13 @@ const MAIN = { id: 'ag-main', name: 'main', folder: 'ag-main', agent_provider: n
 const hookCalls: Array<readonly [hook: string, person: ForgottenPerson]> = [];
 /** Set to make the sessions hook fail its next call, as a module whose store is down would. */
 let sessionsHookFailure: Error | undefined;
+/** Set to change the store while the next forget's hooks run. */
+let meetingsHookAction: (() => Promise<void>) | undefined;
 registerPersonForgetHook('test-meetings:purge', async (person) => {
   hookCalls.push(['meetings', person]);
+  const action = meetingsHookAction;
+  meetingsHookAction = undefined;
+  await action?.();
 });
 registerPersonForgetHook('test-sessions:purge', async (person) => {
   hookCalls.push(['sessions', person]);
@@ -111,6 +117,7 @@ beforeEach(async () => {
   vi.stubEnv(GOOGLE_GRANT_FILE_ENV, path.join(secretsDir, 'google-grant.json'));
   hookCalls.length = 0;
   reviewCalls.length = 0;
+  meetingsHookAction = undefined;
   await runMigrations(await initTestDb());
   await setUpInstance();
 });
@@ -570,10 +577,19 @@ describe('forgetting a person', () => {
         agent_group_id: null,
       });
     }
+    await recordDroppedMessage({
+      channel_type: 'gchat',
+      platform_id: 'spaces/pat-dm',
+      user_id: 'gchat:users/pat',
+      sender_name: null,
+      reason: 'no_agent_wired',
+      messaging_group_id: null,
+      agent_group_id: null,
+    });
     return id;
   }
 
-  it('deletes the record and its identities, purges its email users and dropped messages, calls every hook, keeps only keyed fingerprints, and answers with the name and identities to clear from memory and what else to rewrite', async () => {
+  it('deletes the record and its identities, purges the users and dropped messages of every identity, email and chat alike, calls every hook, keeps only keyed fingerprints, and answers with the name and identities to clear from memory and what else to rewrite', async () => {
     const id = await seedPat();
 
     expect(await forgetPerson({ id })).toEqual({
@@ -592,7 +608,6 @@ describe('forgetting a person', () => {
       'email:morgan.fixture@gmail.com',
       'email:morgan@example.test',
       'email:other@example.test',
-      'gchat:users/pat',
       'gchat:users/principal',
     ]);
     expect((await getMembers(MAIN.id)).map((member) => member.user_id).sort()).toEqual([
@@ -666,6 +681,65 @@ describe('forgetting a person', () => {
     expect(await getPersonLevel('email:pat@example.test')).toBe('close');
     expect(hookCalls).toEqual([]);
     expect(reviewCalls).toEqual([]);
+  });
+
+  it('refuses to forget someone whose chat identity holds a membership, naming the app, changing nothing', async () => {
+    const { id } = await addPerson(pat({ identity: 'gchat:users/pat' }));
+    await createUser('gchat:users/pat');
+    await getDb().run(
+      `INSERT INTO agent_group_members (user_id, agent_group_id, added_by, added_at) VALUES (?, ?, NULL, ?)`,
+      'gchat:users/pat',
+      MAIN.id,
+      NOW,
+    );
+
+    await expect(forgetPerson({ id })).rejects.toThrow(
+      "Pat Doe has access to the assistant as their Google Chat account, which only the principal's operator can remove: " +
+        'tell the principal their operator must remove that access before you can forget them.',
+    );
+    expect(await getPersonLevel('gchat:users/pat')).toBe('close');
+    expect(await getDb().all('SELECT id FROM users')).toContainEqual({ id: 'gchat:users/pat' });
+    expect(hookCalls).toEqual([]);
+  });
+
+  it("holds the person's identities still while their forget runs, and lets go once it ends", async () => {
+    const id = await seedPat();
+    const remy = await addPerson({ ...pat({ identity: 'email:remy@example.test' }), name: 'Remy Vance' });
+    const refusals: string[] = [];
+    meetingsHookAction = async () => {
+      for (const change of [
+        () => updatePerson({ id, source: 'principal', addIdentity: 'whatsapp:pat' }),
+        () => updatePerson({ id, source: 'principal', removeIdentity: 'gchat:users/pat' }),
+        () => getDb().transaction(() => removeMatchingIdentities('email:Pat@example.test')),
+        () => forgetPerson({ id }),
+      ]) {
+        await change().then(
+          () => refusals.push('allowed'),
+          (err: unknown) => refusals.push(err instanceof Error ? err.message : String(err)),
+        );
+      }
+    };
+
+    expect((await forgetPerson({ id })).identities).toEqual(['email:pat@example.test', 'gchat:users/pat']);
+    expect(refusals).toEqual([
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is being forgotten; try again once that finishes`,
+      `${id} is already being forgotten`,
+    ]);
+    // Someone else stays changeable throughout, and the forgotten person's handles are free afterwards.
+    await updatePerson({ id: remy.id, source: 'principal', addIdentity: 'gchat:users/pat' });
+    expect(await getPersonLevel('gchat:users/pat')).toBe('close');
+  });
+
+  it('refuses an identity change that started before the forget but had not written yet', async () => {
+    const id = await seedPat();
+
+    const change = updatePerson({ id, source: 'principal', removeIdentity: 'gchat:users/pat' });
+    const forget = forgetPerson({ id });
+
+    await expect(change).rejects.toThrow(`${id} is being forgotten`);
+    expect((await forget).identities).toEqual(['email:pat@example.test', 'gchat:users/pat']);
   });
 
   it('refuses to forget someone who gave another person a NanoClaw role, naming the operator, changing nothing', async () => {
