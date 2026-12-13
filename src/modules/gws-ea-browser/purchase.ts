@@ -10,6 +10,7 @@ import {
 } from './purchase-wording.js';
 import { createHash } from 'node:crypto';
 import type { ElementHandle, Page } from 'playwright-core';
+import { cardQuestionTooLong } from '../../channels/ask-question.js';
 import { forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import { isUniqueViolation } from '../../db/errors.js';
@@ -417,6 +418,7 @@ async function requestPurchaseCard(
     waitingJobs: string[];
   };
   let approvalId: string | null;
+  let tooLong: string | undefined;
   try {
     detached = await db.transaction(async () => {
       const job = await db.get<{ cancelled: number; cancel_requested: number }>(
@@ -454,29 +456,33 @@ async function requestPurchaseCard(
     await context.wakeWaiters(detached.waitingJobs, `superseded-${id}`);
     await finishPurchaseCardWithdrawals(detached.cards, purchaseCardWithdrawal());
     const earlier = { unresolved: exceptions.length, recordedNotPlaced: detached.recorded };
+    const title = purchaseCardTitle();
     const question = renderPurchaseCard(facts, bounds, earlier, await loadPrincipalClock(), change, {
       alias: await assistantWebAddress(),
       pictured: picture !== null,
     });
-    approvalId = await requestApproval({
-      session: context.session,
-      agentName: 'browser',
-      action: PURCHASE_APPROVAL,
-      payload,
-      title: purchaseCardTitle(),
-      question,
-      approverUserId: decision.approverUserId,
-      expiresAt: expires,
-      originLine: ERRAND_ORIGIN_LINE,
-      details: {
-        facts: {
-          site: facts.site,
-          ...(hasPurchaseTotal(facts) ? { total_minor: String(facts.totalMinor), currency: facts.currency } : {}),
-        },
-      },
-      pictures: [picture],
-      requirePictures: Boolean(facts.generic?.review),
-    });
+    tooLong = cardQuestionTooLong(title, `${question}\n\n${ERRAND_ORIGIN_LINE}`);
+    approvalId = tooLong
+      ? null
+      : await requestApproval({
+          session: context.session,
+          agentName: 'browser',
+          action: PURCHASE_APPROVAL,
+          payload,
+          title,
+          question,
+          approverUserId: decision.approverUserId,
+          expiresAt: expires,
+          originLine: ERRAND_ORIGIN_LINE,
+          details: {
+            facts: {
+              site: facts.site,
+              ...(hasPurchaseTotal(facts) ? { total_minor: String(facts.totalMinor), currency: facts.currency } : {}),
+            },
+          },
+          pictures: [picture],
+          requirePictures: Boolean(facts.generic?.review),
+        });
   } catch (error) {
     await abortLinkedIntent('card_request_failed');
     await db
@@ -504,14 +510,19 @@ async function requestPurchaseCard(
       id,
     );
   } else {
-    await abortLinkedIntent('card_delivery_failed');
+    await abortLinkedIntent(tooLong ? 'card_too_long' : 'card_delivery_failed');
     await db.run("UPDATE gws_ea_browser_purchase_cards SET status = 'withdrawn' WHERE id = ? AND status = 'open'", id);
     await context.wakeWaiters(
       await new SiteLeaseStore(db).release(context.job.id, facts.site),
-      `card-delivery-failed-${id}`,
+      `${tooLong ? 'card-too-long' : 'card-delivery-failed'}-${id}`,
     );
   }
-  return { status: approvalId ? 'awaiting_principal' : 'withdrawn', card_id: id, repeat_safe: false };
+  return {
+    status: approvalId ? 'awaiting_principal' : 'withdrawn',
+    ...(tooLong ? { reason: 'card_too_long' } : {}),
+    card_id: id,
+    repeat_safe: false,
+  };
 }
 
 registerApprovalHandler(

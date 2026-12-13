@@ -327,6 +327,94 @@ describe('pure watch bounds, validation, and card wording', () => {
     expect(regionCard).toContain('I’ll make at most one reservation across all the places I’m watching for this task.');
     expect(regionCard).not.toContain('merchant identity');
   });
+
+  it('compacts verbose watch venue and policy prose within the 2,000-character limit while keeping every arrival window and commitment', async () => {
+    const { cardQuestionTooLong } = await import('../../channels/ask-question.js');
+    const { watchCardTitle } = await import('./watch-wording.js');
+    const longText = (label: string, n: number) => `${label} ${'X\u200BY'.repeat(Math.ceil(n / 3))}`;
+    const verboseBounds = {
+      ...bounds,
+      venue: { id: 'v-big', name: longText('The Very Long Restaurant Name', 360) },
+      windows: [
+        { start: '2026-10-16T02:00:00.000Z', end: '2026-10-16T04:00:00.000Z' },
+        { start: '2026-10-17T02:00:00.000Z', end: '2026-10-17T04:00:00.000Z' },
+        { start: '2026-10-18T02:00:00.000Z', end: '2026-10-18T04:00:00.000Z' },
+      ],
+      financial: {
+        ...bounds.financial,
+        policy: {
+          currency: 'USD',
+          dueNowMinor: 10_000,
+          commitments: [
+            {
+              kind: 'conditional_fee' as const,
+              terms: longText('Watch no-show commitment', 1200),
+              amountMinor: 5_000,
+              perPerson: true,
+              trigger: longText('Late cancellation', 300),
+              cancellationTerms: longText('24h notice required', 300),
+              cancellationBeforeMs: 24 * 60 * 60 * 1000,
+            },
+            {
+              kind: 'deposit' as const,
+              terms: longText('Watch deposit commitment', 1200),
+              amountMinor: 7_500,
+              perPerson: false,
+            },
+          ],
+        },
+      },
+    };
+    const card = renderWatchCard(
+      { id: 'verbose', site: 'reservations.example.test', bounds_json: JSON.stringify(verboseBounds) } as WatchRow,
+      'America/Los_Angeles',
+      () => 'Asia/Tokyo',
+    );
+    expect(cardQuestionTooLong(watchCardTitle(), `${card}\n\n${ERRAND_ORIGIN_LINE}`)).toBeUndefined();
+    expect(card).toContain('Site: "reservations.example.test"');
+    expect(card).toContain('Party size: 4');
+    expect(card.match(/^Arrival window:/gmu)).toHaveLength(3);
+    expect(card).toContain('Amount: $50.00 per person × 4');
+    expect(card).toContain('Amount: $75.00 total');
+    expect(card).toContain('Cancellation deadline: 24 hours before arrival');
+    expect(card).toContain('I’ll check until');
+  });
+
+  it('never drops arrival windows or policy commitments when a watch exceeds the 2,000-character card limit', async () => {
+    const { cardQuestionTooLong } = await import('../../channels/ask-question.js');
+    const { watchCardTitle } = await import('./watch-wording.js');
+    const hugeBounds = {
+      ...bounds,
+      windows: Array.from({ length: 12 }, (_, idx) => ({
+        start: `2026-10-${16 + idx}T02:00:00.000Z`,
+        end: `2026-10-${16 + idx}T04:00:00.000Z`,
+      })),
+      financial: {
+        ...bounds.financial,
+        policy: {
+          currency: 'USD',
+          dueNowMinor: 10_000,
+          commitments: Array.from({ length: 6 }, (_, idx) => ({
+            kind: 'conditional_fee' as const,
+            terms: `Fee rule ${idx + 1}`,
+            amountMinor: (idx + 1) * 1_000,
+            perPerson: true,
+            cancellationBeforeMs: 12 * 60 * 60 * 1000,
+          })),
+        },
+      },
+    };
+    const card = renderWatchCard(
+      { id: 'huge', site: 'reservations.example.test', bounds_json: JSON.stringify(hugeBounds) } as WatchRow,
+      'America/Los_Angeles',
+      () => 'Asia/Tokyo',
+    );
+    expect(card.match(/^Arrival window:/gmu)).toHaveLength(12);
+    for (let idx = 1; idx <= 6; idx++) {
+      expect(card).toContain(`Amount: $${idx}0.00 per person × 4`);
+    }
+    expect(cardQuestionTooLong(watchCardTitle(), `${card}\n\n${ERRAND_ORIGIN_LINE}`)).toBeDefined();
+  });
 });
 
 describe('watch persistence, claims, and approval flows', () => {

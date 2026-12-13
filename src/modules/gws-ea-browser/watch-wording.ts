@@ -1,5 +1,5 @@
 import { formatLocalTimeWithZone } from '../../timezone.js';
-import { cardEventSpan, commitmentLines, SELLER_TEXT_LIMIT } from './cards.js';
+import { browserCardBudget, cardEventSpan, commitmentLines, fitQuoted, SELLER_TEXT_LIMIT } from './cards.js';
 import { quoted } from '../approvals/request-text.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { boundsOf, type WatchRow } from './watch-state.js';
@@ -46,6 +46,18 @@ function cancellationCutoff(beforeMs: number): string {
     : `${minutes} ${minutes === 1 ? 'minute' : 'minutes'} before arrival`;
 }
 
+interface WatchCardCaps {
+  readonly quote: (text: string, limit: number) => string;
+  readonly seller: number;
+  readonly term: number;
+}
+
+const WATCH_CARD_PROFILES: readonly WatchCardCaps[] = [
+  { quote: quoted, seller: SELLER_TEXT_LIMIT, term: 1200 },
+  { quote: fitQuoted, seller: 200, term: 360 },
+  { quote: fitQuoted, seller: 100, term: 160 },
+  { quote: fitQuoted, seller: 48, term: 64 },
+];
 /**
  * Arrival windows read on the venue's clock; conversions and the deadline on the principal's.
  * to: principal
@@ -54,33 +66,40 @@ export function renderWatchCard(watch: WatchRow, venueTimeZone: string, clock: P
   const bounds = boundsOf(watch),
     financial = bounds.financial;
   const money = (amount: number): string => formatMoney(amount, financial.currency);
-  const lines = [
-    `Venue: ${quoted(bounds.venue.name, SELLER_TEXT_LIMIT)}`,
-    `Site: ${quoted(watch.site, SELLER_TEXT_LIMIT)}`,
-    `Party size: ${bounds.partySize}`,
-    ...bounds.windows.map(
-      (window) => `Arrival window: ${cardEventSpan(window.start, window.end, venueTimeZone, clock)}`,
-    ),
-    `Up to ${money(financial.maxTotalMinor)} (${financial.currency}) for the whole group, including fees.`,
-  ];
-  if (bounds.kind === 'region') {
-    lines.push(
-      'I’ll book only if checkout confirms these details and the total, amount due now, and fees fit this limit. I’ll ask first about changes, extras, trials, or subscriptions.',
-    );
-  } else {
-    lines.push(`Maximum due now: ${money(financial.maxDueNowMinor)}`);
-    for (const term of financial.policy!.commitments) {
-      lines.push(...commitmentLines(term, bounds.partySize, money, clock, 1200));
-      if (term.amountMinor === undefined) lines.push('I couldn’t read the amount.');
-      if (term.cancellationBeforeMs !== undefined)
-        lines.push(`Cancellation deadline: ${cancellationCutoff(term.cancellationBeforeMs)}`);
+  const budget = browserCardBudget(watchCardTitle());
+  let rendered = '';
+  // Never omit authorized arrival windows or policy commitments; only compact verbose merchant text.
+  for (const caps of WATCH_CARD_PROFILES) {
+    const lines = [
+      `Venue: ${caps.quote(bounds.venue.name, caps.seller)}`,
+      `Site: ${caps.quote(watch.site, caps.seller)}`,
+      `Party size: ${bounds.partySize}`,
+      ...bounds.windows.map(
+        (window) => `Arrival window: ${cardEventSpan(window.start, window.end, venueTimeZone, clock)}`,
+      ),
+      `Up to ${money(financial.maxTotalMinor)} (${financial.currency}) for the whole group, including fees.`,
+    ];
+    if (bounds.kind === 'region') {
+      lines.push(
+        'I’ll book only if checkout confirms these details and the total, amount due now, and fees fit this limit. I’ll ask first about changes, extras, trials, or subscriptions.',
+      );
+    } else {
+      lines.push(`Maximum due now: ${money(financial.maxDueNowMinor)}`);
+      for (const term of financial.policy!.commitments) {
+        lines.push(...commitmentLines(term, bounds.partySize, money, clock, caps.term, caps.seller, caps.quote));
+        if (term.amountMinor === undefined) lines.push('I couldn’t read the amount.');
+        if (term.cancellationBeforeMs !== undefined)
+          lines.push(`Cancellation deadline: ${cancellationCutoff(term.cancellationBeforeMs)}`);
+      }
     }
+    lines.push(
+      `I’ll check until ${formatLocalTimeWithZone(bounds.until, clock(bounds.until))}.`,
+      'I’ll make at most one reservation across all the places I’m watching for this task.',
+    );
+    rendered = lines.join('\n');
+    if (rendered.length <= budget) return rendered;
   }
-  lines.push(
-    `I’ll check until ${formatLocalTimeWithZone(bounds.until, clock(bounds.until))}.`,
-    'I’ll make at most one reservation across all the places I’m watching for this task.',
-  );
-  return lines.join('\n');
+  return rendered;
 }
 
 /** to: browser */
