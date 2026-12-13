@@ -50,9 +50,9 @@ type Agent = 'main' | 'external-email' | 'external-chat' | 'job' | 'browser';
 /** A raise needs its reason here; each reason records the size its budget was set from. */
 const BUDGETS: Readonly<Record<Agent, { readonly tokens: number; readonly reason: string }>> = {
   main: {
-    tokens: 8_950,
+    tokens: 9_100,
     reason:
-      "8,922 tokens (35,685 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, and saved-login discovery via principal_page logins facts before choosing guest checkout; rounded up.",
+      "9,066 tokens (36,264 characters): main's whole document with web connector enabled after trimming resident tool-schema repetition (interactive, artifacts, whatsapp-formatting) to deferred MCP descriptions and on-demand SKILL.md, automatic adaptive order/pickup tracking craft (with matter deduplication) across connected apps, browser and email, saved-login discovery via principal_page logins facts before choosing guest checkout, and standing-authority autonomy, silence-is-never-consent fallback prohibition, and live-link/fresh-source verification on matters; rounded up.",
   },
   'external-email': {
     tokens: 4_100,

@@ -54,10 +54,16 @@ import { log } from '../../log.js';
 import { mainConversation, oneAtATime } from './looks.js';
 import { cancelDailySync, keepClose, closeVerdict, finishClose, forgetSundaySnapshot, todayVerdict } from './sync.js';
 import { morningVerdict } from './morning.js';
-import { closeRunsMigration } from './close-runs.js';
+import {
+  clearCloseReports,
+  closeReportDurabilityMigration,
+  closeRunsMigration,
+  type CloseReportDisposition,
+} from './close-runs.js';
 import './ledger.js';
 
 registerMigration(closeRunsMigration);
+registerMigration(closeReportDurabilityMigration);
 registerMigration(gwsEaMattersMigration);
 registerMigration(gwsEaMatterJobsMigration);
 registerMigration(gwsEaMatterChatsMigration);
@@ -83,6 +89,7 @@ onHostStart(async ({ signal }) => {
 registerPersonForgetReview('gws-ea-matters:forget', mattersToRewrite);
 registerPersonForgetHook('gws-ea-matters:forget', forgetFromMatters);
 registerPersonForgetHook('gws-ea-matters:sunday-snapshot', forgetSundaySnapshot);
+registerPersonForgetHook('gws-ea-close:report-text', clearCloseReports);
 
 // ---------------------------------------------------------------------------
 // `ncl matters …` — main's read and write path.
@@ -459,25 +466,34 @@ registerResource({
     evening: {
       access: 'open',
       description:
-        'The host-kept evening close. Read its run facts; after both planning results, once ncl day has been read in this session, mark the open run done and leave main your report. --notify is your decision that main should take a turn now.',
+        'The host-kept evening close. Read its run facts; after both planning results and updating any matters they need, once ncl day has been read in this session, mark the open run done and leave main your report. Omit delivery flags for a quiet close (receipt only), pass --for-morning to hold an actionable report for the morning gate, or pass --notify to wake main now.',
       args: [
         { name: 'run', type: 'string', description: 'Close-run id supplied by the host task.' },
         { name: 'done', type: 'string', description: 'Open close-run id to complete in this session.' },
         { name: 'report', type: 'string', description: 'Your report for main; a repeat for this run keeps the first.' },
+        {
+          name: 'for_morning',
+          type: 'boolean',
+          description: 'Hold an actionable report for main’s morning gate instead of staying quiet.',
+        },
         { name: 'notify', type: 'boolean', description: 'Wake main now for what you judge needs the principal.' },
       ],
       examples: [
         'ncl matters evening',
         'ncl matters evening --done gws-ea-close-123 --report "Nothing needs Morgan now."',
+        'ncl matters evening --done gws-ea-close-123 --for-morning --report "Juno’s lunch still unconfirmed; confirm before noon."',
       ],
       formatHuman: (verdict) => JSON.stringify(verdict),
       handler: async (args, ctx) =>
         asMain(ctx, async () => {
           if (ctx.caller !== 'agent') throw new Error('An evening close belongs to its calling session.');
           const done = optionalString(args.done);
-          return done === undefined
-            ? closeVerdict(ctx.sessionId, optionalString(args.run))
-            : finishClose(ctx.sessionId, done, optionalString(args.report), args.notify === true);
+          if (done === undefined) return closeVerdict(ctx.sessionId, optionalString(args.run));
+          const forMorning = args.for_morning === true;
+          const notify = args.notify === true;
+          if (forMorning && notify) throw new Error('Use either --for-morning or --notify, not both.');
+          const disposition: CloseReportDisposition = notify ? 'notify' : forMorning ? 'for-morning' : 'quiet';
+          return finishClose(ctx.sessionId, done, optionalString(args.report), disposition);
         }),
     },
     morning: {

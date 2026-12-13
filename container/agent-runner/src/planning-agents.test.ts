@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { createPlanningRuntime } from './planning-agents.js';
+import { createPlanningRuntime, PLANNING_AGENTS } from './planning-agents.js';
 
 let directory: string;
 const base = {
@@ -100,4 +100,14 @@ it('refuses shell operators and substitutions outside single quotes', async () =
   ).toMatchObject({
     permissionDecisionReason: expect.stringContaining('use single quotes for $ or a literal backtick'),
   });
+});
+
+it('keeps planning agents from proposing self-authorizing fallback deadlines or unnecessary escalations, and asks look-ahead for live link ids', () => {
+  for (const role of ['look-back', 'look-ahead'] as const) {
+    const prompt = PLANNING_AGENTS[role].prompt;
+    expect(prompt).toContain('standing authority or an active principal goal versus needing the principal');
+    expect(prompt).toContain('never propose self-authorizing fallback deadlines');
+    expect(prompt).toContain('never ask to escalate routine work main can handle directly');
+  }
+  expect(PLANNING_AGENTS['look-ahead'].prompt).toContain('exact live link ids');
 });

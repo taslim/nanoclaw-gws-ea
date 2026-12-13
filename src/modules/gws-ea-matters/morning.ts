@@ -1,6 +1,7 @@
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
+import { formatLocalTime } from '../../timezone.js';
 import type { Session } from '../../types.js';
 import { getSchedulingPreferenceValues, type SchedulingPreferenceValues } from '../gws-ea-preferences/db.js';
 import { noteCarriesNewFact } from '../gws-ea-profile/main-note.js';
@@ -9,7 +10,10 @@ import { dateString, parseDate, wallClock, zonedInstant } from '../gws-ea-wherea
 import { WEEKDAYS } from '../gws-ea-whereabouts/records.js';
 import { loadTimeline, zoneAt } from '../gws-ea-whereabouts/timeline.js';
 import { ECHO_CHANNEL_TYPE } from '../cross-session-context/config.js';
+import { pendingMorningCloseRuns, surfacedMorningCloseRuns } from './close-runs.js';
 import { mainConversations, type ScriptVerdict } from './looks.js';
+
+const MAX_CLOSE_REPORT_CHARS = 4_000;
 
 const minutes = (clock: string): number => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3));
 
@@ -106,28 +110,51 @@ export async function keepMorning(conversation: Session): Promise<void> {
   const preferences = await getSchedulingPreferenceValues();
   const at = zonedInstant(parseDate(day), morningMinute(day, preferences), zone);
   if (Date.now() < at || zoneAt(timeline, at) !== zone) return;
-  const ids = [...(await morningLookIds())];
-  const needed = ids.length > 0 || (await heldNotes());
-  const decision: MorningDecision = {
-    day,
-    scheduled_at: new Date(at).toISOString(),
-    zone,
-    session_id: conversation.id,
-    task_id: needed ? `gws-ea-morning-${day}` : null,
-    matters_json: JSON.stringify(ids),
-    created: needed ? 0 : 1,
-  };
-  await getDb().run(
-    `INSERT INTO gws_ea_morning_decisions (day,scheduled_at,zone,session_id,task_id,matters_json,created) VALUES (?,?,?,?,?,?,?)`,
-    day,
-    decision.scheduled_at,
-    zone,
-    conversation.id,
-    decision.task_id,
-    decision.matters_json,
-    decision.created,
-  );
-  await ensureMorningTask(decision);
+  const notesWaiting = await heldNotes();
+  // Stamp eligible for-morning close runs atomically with the morning decision
+  // before publishing the due task, so morningVerdict sees them immediately and
+  // retries never claim a later close run for an already-decided morning.
+  const decision = await getDb().transaction(async (): Promise<MorningDecision | undefined> => {
+    if (await getDb().get('SELECT day FROM gws_ea_morning_decisions WHERE day=?', day)) return undefined;
+    const ids = [...(await morningLookIds())];
+    const pendingCloses = await pendingMorningCloseRuns();
+    const needed = ids.length > 0 || pendingCloses.length > 0 || notesWaiting;
+    const next: MorningDecision = {
+      day,
+      scheduled_at: new Date(at).toISOString(),
+      zone,
+      session_id: conversation.id,
+      task_id: needed ? `gws-ea-morning-${day}` : null,
+      matters_json: JSON.stringify(ids),
+      created: needed ? 0 : 1,
+    };
+    await getDb().run(
+      `INSERT INTO gws_ea_morning_decisions (day,scheduled_at,zone,session_id,task_id,matters_json,created) VALUES (?,?,?,?,?,?,?)`,
+      day,
+      next.scheduled_at,
+      zone,
+      conversation.id,
+      next.task_id,
+      next.matters_json,
+      next.created,
+    );
+    if (needed) {
+      for (const run of pendingCloses) {
+        await getDb().run(
+          `UPDATE gws_ea_close_runs SET morning_surfaced_day=?
+            WHERE id=?
+              AND state='completed'
+              AND report_disposition='for-morning'
+              AND report_text IS NOT NULL
+              AND morning_surfaced_day IS NULL`,
+          day,
+          run.id,
+        );
+      }
+    }
+    return next;
+  });
+  if (decision) await ensureMorningTask(decision);
 }
 
 export async function morningVerdict(day: string): Promise<ScriptVerdict> {
@@ -144,5 +171,13 @@ export async function morningVerdict(day: string): Promise<ScriptVerdict> {
     const row = byId.get(id);
     if (row) matters.push(`- ${id}: ${row.title}`);
   }
-  return { wakeAgent: true, data: [`Morning ${day} in ${decision.zone}.`, ...matters] };
+  const closeRuns = await surfacedMorningCloseRuns(day);
+  const closeLines = closeRuns.flatMap((run) => {
+    const text = run.report_text?.trim() ?? '';
+    if (text === '') return [];
+    const bounded = text.length > MAX_CLOSE_REPORT_CHARS ? `${text.slice(0, MAX_CLOSE_REPORT_CHARS - 1)}…` : text;
+    const at = run.completed_at ?? run.ledger_through_at ?? run.scheduled_at;
+    return [`Evening close report (${formatLocalTime(at, decision.zone)}): ${bounded}`];
+  });
+  return { wakeAgent: true, data: [`Morning ${day} in ${decision.zone}.`, ...closeLines, ...matters] };
 }
