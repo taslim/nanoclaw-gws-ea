@@ -180,10 +180,10 @@ function unread(error: unknown): string {
 type Read<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
 
 /** Never rejects: a read that fails or misses the deadline answers `ok: false`. */
-async function within<T>(what: string, read: () => Promise<T>): Promise<Read<T>> {
+async function within<T>(what: string, read: () => Promise<T>, deadlineMs = READ_DEADLINE_MS): Promise<Read<T>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_answer, fail) => {
-    timer = setTimeout(() => fail(new Error(`No answer within ${READ_DEADLINE_MS} ms`)), READ_DEADLINE_MS);
+    timer = setTimeout(() => fail(new Error(`No answer within ${deadlineMs} ms`)), deadlineMs);
   });
   /* eslint-disable no-catch-all/no-catch-all -- a source that fails or is late costs its own link's line, never the render */
   try {
@@ -437,13 +437,15 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
   };
   switch (link.kind) {
     case 'chat': {
+      const started = Date.now();
       const chatRead = await within(what, () => readChatLink(link.reference));
       if (!chatRead.ok) return { line: unread(chatRead.error) };
       const chat = chatRead.value;
       if (chat === undefined) return { line: 'no such chat' };
       let transportSuffix = '';
       if (chat.channel_type === 'whatsapp' && sources.whatsappTransport !== undefined) {
-        const transport = await within('whatsapp transport', sources.whatsappTransport);
+        const remaining = Math.max(0, READ_DEADLINE_MS - (Date.now() - started));
+        const transport = await within('whatsapp transport', sources.whatsappTransport, remaining);
         if (!transport.ok) transportSuffix = `; WhatsApp ${UNREAD}`;
         else if (transport.value !== undefined) transportSuffix = `; WhatsApp ${transport.value}`;
       }

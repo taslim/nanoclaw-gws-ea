@@ -4647,6 +4647,61 @@ describe('outbound email bounce routing', () => {
     });
     await inbox.tick();
     expect(await outcomeOf(eleventhId)).toBe('rate-limited');
+
+    const { admitBounceRateLimit } = await import('./db.js');
+    const boundaryWindow = '2026-10-08T12:00:00.000Z';
+    const boundaryKeys = ['bounce:mail-boundary', 'bounce-sender:mailer-daemon@boundary.example'];
+    for (let i = 0; i < MESSAGES_PER_SENDER_PER_HOUR - 1; i += 1) {
+      expect(
+        await admitBounceRateLimit({
+          gmailMessageId: `m-boundary-${i}`,
+          keys: boundaryKeys,
+          windowStart: boundaryWindow,
+          at: boundaryWindow,
+          limit: MESSAGES_PER_SENDER_PER_HOUR,
+        }),
+      ).toBeUndefined();
+    }
+    expect(
+      await admitBounceRateLimit({
+        gmailMessageId: 'm-boundary-10',
+        keys: boundaryKeys,
+        windowStart: boundaryWindow,
+        at: boundaryWindow,
+        limit: MESSAGES_PER_SENDER_PER_HOUR,
+      }),
+    ).toBeUndefined();
+    // Replaying the exact same message ID at the quota ceiling still admits and does not increment either counter.
+    expect(
+      await admitBounceRateLimit({
+        gmailMessageId: 'm-boundary-10',
+        keys: boundaryKeys,
+        windowStart: boundaryWindow,
+        at: boundaryWindow,
+        limit: MESSAGES_PER_SENDER_PER_HOUR,
+      }),
+    ).toBeUndefined();
+    const counts = await getDb().all<{ sender: string; count: number }>(
+      'SELECT sender, count FROM gws_ea_inbox_sender_counts WHERE window_start = ? AND sender IN (?, ?)',
+      boundaryWindow,
+      boundaryKeys[0],
+      boundaryKeys[1],
+    );
+    expect(counts).toEqual(
+      expect.arrayContaining([
+        { sender: boundaryKeys[0], count: MESSAGES_PER_SENDER_PER_HOUR },
+        { sender: boundaryKeys[1], count: MESSAGES_PER_SENDER_PER_HOUR },
+      ]),
+    );
+    expect(
+      await admitBounceRateLimit({
+        gmailMessageId: 'm-boundary-11',
+        keys: boundaryKeys,
+        windowStart: boundaryWindow,
+        at: boundaryWindow,
+        limit: MESSAGES_PER_SENDER_PER_HOUR,
+      }),
+    ).toBe(boundaryKeys[0]);
   });
 
   it('reuses the persisted bounce batch identity when retrying a partially settled batch without duplicating the waking note', async () => {
@@ -4676,12 +4731,15 @@ describe('outbound email bounce routing', () => {
     await inbox.tick();
     expect(await outcomeOf(firstId)).toBe('bounce-note');
     expect(await outcomeOf(secondId)).toBe('bounce-note');
-    const beforeCount = notes(/delivery status notices/iu).length;
-    expect(beforeCount).toBe(1);
-
-    // Simulate secondId still carrying the frozen batch outcome while firstId already settled, then retry.
     const { batchKey } = await import('./route-mail.js');
     const originalBatchKey = batchKey([firstId, secondId]);
+    const bounceNoteIds = () =>
+      notes()
+        .filter((entry) => entry.row.id.startsWith('inbox-bounce-'))
+        .map((entry) => entry.row.id);
+    expect(bounceNoteIds()).toEqual([`inbox-bounce-${originalBatchKey}`]);
+
+    // Simulate secondId still carrying the frozen batch outcome while firstId already settled, then retry.
     await getDb().run(
       'UPDATE gws_ea_inbox_messages SET outcome = ?, settled_at = NULL WHERE gmail_message_id = ?',
       `bounce-batch:${originalBatchKey}`,
@@ -4690,6 +4748,158 @@ describe('outbound email bounce routing', () => {
 
     await inbox.tick();
     expect(await outcomeOf(secondId)).toBe('bounce-note');
-    expect(notes(/delivery status notices/iu)).toHaveLength(beforeCount);
+    expect(bounceNoteIds()).toEqual([`inbox-bounce-${originalBatchKey}`]);
+  });
+
+  it('handles permanent 403 DSN attachments without blocking the inbox, reports unreadable status truthfully, admits structured auto-replied DSNs, enforces quota on pre-admission retries, and defers incomplete frozen bounce batches', async () => {
+    await seedOutboundThread({
+      threadKey: 'mail-hardening',
+      gmailThreadId: 'g-hardening',
+      rfcMessageId: '<gws-ea.hardening@assistant.example>',
+    });
+
+    // 1. Permanent 403 on DSN status attachment does not stall the poll and reports unreadable status honestly.
+    const originalGetAttachment = gmail.getAttachment.bind(gmail);
+    vi.spyOn(gmail, 'getAttachment').mockImplementation(async (messageId, attachmentId) => {
+      if (attachmentId === 'att-403') throw new GoogleApiError(403, 'forbidden');
+      return originalGetAttachment(messageId, attachmentId);
+    });
+    const forbiddenStatusId = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-hardening-403',
+      subject: 'Delivery Status Notification',
+      payloadMimeType: 'multipart/report',
+      extra: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="f403"' }],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('Report body text.') } },
+        { mimeType: 'message/delivery-status', body: { attachmentId: 'att-403', size: 120 } },
+        {
+          mimeType: 'text/rfc822-headers',
+          body: { data: b64('Message-ID: <gws-ea.hardening@assistant.example>\r\n') },
+        },
+      ],
+    });
+    // 2. Structured DSN carrying RFC 3834 `Auto-Submitted: auto-replied` still routes to main.
+    const autoRepliedDsnId = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-hardening-ar',
+      subject: 'Delivery Status Notification (Failure)',
+      payloadMimeType: 'multipart/report',
+      extra: [
+        { name: 'Auto-Submitted', value: 'auto-replied' },
+        { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="ar"' },
+      ],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('User unknown.') } },
+        {
+          mimeType: 'message/delivery-status',
+          body: { data: b64('Final-Recipient: rfc822; bad@partner.example\r\nAction: failed\r\nStatus: 5.1.1\r\n') },
+        },
+        {
+          mimeType: 'text/rfc822-headers',
+          body: { data: b64('Message-ID: <gws-ea.hardening@assistant.example>\r\n') },
+        },
+      ],
+    });
+
+    await inbox.tick();
+    expect(await outcomeOf(forbiddenStatusId)).toBe('bounce-note');
+    expect(await outcomeOf(autoRepliedDsnId)).toBe('bounce-note');
+    const note = notes().find((entry) => entry.row.id.startsWith('inbox-bounce-'));
+    expect(note).toBeDefined();
+    expect(hostText(note!.text)).toContain('its structured status could not be read');
+    expect(note!.text).toContain('Failed recipients: bad@partner.example');
+
+    // 3. Frozen bounce batch [A, B]: if B fails transiently on retry before note insertion, A is deferred rather than
+    // writing an A-only note under the shared key; once B succeeds, one note carries both A and B.
+    const { batchKey } = await import('./route-mail.js');
+    const groupA = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-grp-a',
+      inReplyTo: '<gws-ea.hardening@assistant.example>',
+      subject: 'Group A',
+      body: 'Failure Alpha',
+    });
+    const groupB = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-grp-b',
+      subject: 'Group B',
+      payloadMimeType: 'multipart/report',
+      extra: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="gb"' }],
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('Failure Beta') } },
+        {
+          mimeType: 'message/delivery-status',
+          body: { data: b64('Final-Recipient: rfc822; beta@partner.example\r\nAction: failed\r\nStatus: 5.1.1\r\n') },
+        },
+        { mimeType: 'text/rfc822-headers', body: { attachmentId: 'att-group-b', size: 54 } },
+      ],
+    });
+    gmail.files.set('att-group-b', Buffer.from('Message-ID: <gws-ea.hardening@assistant.example>\r\n', 'utf8'));
+    const frozenKey = batchKey([groupA, groupB]);
+    const nowIso = new Date().toISOString();
+    for (const id of [groupA, groupB]) {
+      await getDb().run(
+        `INSERT INTO gws_ea_inbox_messages (gmail_message_id, outcome, attempts, first_seen_at, settled_at)
+           VALUES (?, ?, 1, ?, NULL)`,
+        id,
+        `bounce-batch:${frozenKey}`,
+        nowIso,
+      );
+    }
+    let failBOnce = true;
+    vi.spyOn(gmail, 'getAttachment').mockImplementation(async (messageId, attachmentId) => {
+      if (attachmentId === 'att-group-b' && failBOnce) {
+        failBOnce = false;
+        throw new Error('transient parser error');
+      }
+      return originalGetAttachment(messageId, attachmentId);
+    });
+    await inbox.tick();
+    // groupB hit a retryable per-message error so loop broke after routing groupA; groupA must defer instead of writing a partial note.
+    expect(await outcomeOf(groupA)).toBe(`bounce-batch:${frozenKey}`);
+    expect(notes().some((entry) => entry.row.id === `inbox-bounce-${frozenKey}`)).toBe(false);
+
+    // Next tick: both A and B route together and one note carries both texts.
+    await inbox.tick();
+    expect(await outcomeOf(groupA)).toBe('bounce-note');
+    expect(await outcomeOf(groupB)).toBe('bounce-note');
+    const combinedNote = notes().find((entry) => entry.row.id === `inbox-bounce-${frozenKey}`);
+    expect(combinedNote).toBeDefined();
+    expect(combinedNote!.text).toContain('Failure Alpha');
+    expect(combinedNote!.text).toContain('Failure Beta');
+
+    // 4. Pre-admission retry (failed before quota check, retried via unsettledMessages with limited: false) still honors cap.
+    await seedOutboundThread({
+      threadKey: 'mail-preadmit-cap',
+      gmailThreadId: 'g-preadmit-cap',
+      rfcMessageId: '<gws-ea.preadmit@assistant.example>',
+    });
+    for (let i = 0; i < MESSAGES_PER_SENDER_PER_HOUR; i += 1) {
+      gmail.receive({
+        from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+        auth: 'dmarc-pass',
+        threadId: `g-pa-${i}`,
+        inReplyTo: '<gws-ea.preadmit@assistant.example>',
+        subject: `PA ${i}`,
+        body: 'Failed',
+      });
+    }
+    await inbox.tick();
+    const overCapRetryId = gmail.receive({
+      from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+      auth: 'dmarc-pass',
+      threadId: 'g-pa-over',
+      inReplyTo: '<gws-ea.preadmit@assistant.example>',
+      subject: 'Over cap retry',
+      body: 'Failed over cap',
+    });
+    await recordFailedAttempt(overCapRetryId, new Date().toISOString());
+    await inbox.tick();
+    expect(await outcomeOf(overCapRetryId)).toBe('rate-limited');
   });
 });

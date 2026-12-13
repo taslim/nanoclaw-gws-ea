@@ -104,31 +104,8 @@ export function renderWeekView(week: Week, asOf: string, manual: readonly string
     roundRobin(farIndices, freeBusyLists);
   };
 
-  const moreText = (count: number): string => `+${count} more; use days`;
-  const totalCount = daySlices.map((day) => day.nonFreeBusy.length + day.freeBusy.length);
-  const shownEntries = daySlices.map((): ViewEntry[] => []);
-  let textUsed =
-    daySlices.reduce(
-      (sum, day, index) =>
-        sum + day.header.length + (totalCount[index] > 0 ? 1 + moreText(totalCount[index]).length : 0),
-      0,
-    ) +
-    Math.max(0, daySlices.length - 1) * 2;
-  allocatePasses((dayIndex, candidate) => {
-    const omittedBefore = totalCount[dayIndex] - shownEntries[dayIndex].length;
-    const omittedAfter = omittedBefore - 1;
-    const moreDelta =
-      omittedAfter === 0
-        ? -(1 + moreText(omittedBefore).length)
-        : moreText(omittedAfter).length - moreText(omittedBefore).length;
-    const delta = 1 + candidate.text.length + moreDelta;
-    if (textUsed + delta <= VIEW_CHARACTERS) {
-      shownEntries[dayIndex].push(candidate);
-      textUsed += delta;
-    }
-  });
-
   const trackedEntries = daySlices.map((): ViewEntry[] => []);
+  const trackedSet = new Set<ViewEntry>();
   let trackedUsed =
     2 +
     daySlices.reduce(
@@ -142,7 +119,33 @@ export function renderWeekView(week: Week, asOf: string, manual: readonly string
     const cost = JSON.stringify(candidate).length + (trackedEntries[dayIndex].length > 0 ? 1 : 0);
     if (trackedUsed + cost <= TRACKED_CHARACTERS) {
       trackedEntries[dayIndex].push(candidate);
+      trackedSet.add(candidate);
       trackedUsed += cost;
+    }
+  });
+
+  const moreText = (count: number): string => `+${count} more; use days`;
+  const totalCount = daySlices.map((day) => day.nonFreeBusy.length + day.freeBusy.length);
+  const shownEntries = daySlices.map((): ViewEntry[] => []);
+  let textUsed =
+    daySlices.reduce(
+      (sum, day, index) =>
+        sum + day.header.length + (totalCount[index] > 0 ? 1 + moreText(totalCount[index]).length : 0),
+      0,
+    ) +
+    Math.max(0, daySlices.length - 1) * 2;
+  allocatePasses((dayIndex, candidate) => {
+    if (!trackedSet.has(candidate)) return;
+    const omittedBefore = totalCount[dayIndex] - shownEntries[dayIndex].length;
+    const omittedAfter = omittedBefore - 1;
+    const moreDelta =
+      omittedAfter === 0
+        ? -(1 + moreText(omittedBefore).length)
+        : moreText(omittedAfter).length - moreText(omittedBefore).length;
+    const delta = 1 + candidate.text.length + moreDelta;
+    if (textUsed + delta <= VIEW_CHARACTERS) {
+      shownEntries[dayIndex].push(candidate);
+      textUsed += delta;
     }
   });
 

@@ -40,6 +40,7 @@ import {
   reservedSignInMailIds,
   settleMessage,
   settleMessages,
+  unsettledBounceBatchMembers,
   unsettledMessages,
   updateInboxState,
   type RouteOutcome,
@@ -201,9 +202,14 @@ export function createInbox(deps: InboxDeps): Inbox {
       let mail: ParsedMail | undefined;
       try {
         // Parsing is part of routing: a message the parser cannot read is retried, then set aside.
-        const hydrated = await hydrateDeliveryReportParts(message, (messageId, attachmentId) =>
-          deps.gmail.getAttachment(messageId, attachmentId),
-        );
+        const hydrated = await hydrateDeliveryReportParts(message, async (messageId, attachmentId) => {
+          try {
+            return await deps.gmail.getAttachment(messageId, attachmentId);
+          } catch (error) {
+            if (error instanceof GoogleApiError && !error.retryable) return undefined;
+            throw error;
+          }
+        });
         mail = parseGmailMessage(hydrated);
         if (!signInMode && !mail.labelIds.includes('INBOX')) {
           const claimed = await routeSignInMail(mail, context.at);
@@ -285,6 +291,13 @@ export function createInbox(deps: InboxDeps): Inbox {
         else bounceGroups.set(key, [entry]);
       }
       for (const [key, group] of bounceGroups) {
+        const expected = await unsettledBounceBatchMembers(key);
+        const present = new Set(group.map((entry) => entry.gmailMessageId));
+        if (expected.some((id) => !present.has(id))) {
+          // Another member of this frozen batch has not routed yet; wait so we never write a partial note under `key`.
+          complete = false;
+          continue;
+        }
         await writeBatch(group, () => writeBounceNote(group, context.at, key), 'bounce-note');
       }
     }

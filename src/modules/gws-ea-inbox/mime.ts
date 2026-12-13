@@ -55,6 +55,10 @@ export interface ParsedBounce {
   readonly finalRecipients: readonly string[];
   readonly recipients: readonly DsnRecipient[];
   readonly originalMessageIds: readonly string[];
+  /** True when a valid top-level (or signed top-level) `multipart/report; report-type=delivery-status` part was parsed. */
+  readonly structured?: true;
+  /** True when a structured delivery-status part was present but its bytes could not be read. */
+  readonly statusUnreadable?: true;
 }
 
 export interface ParsedMail {
@@ -329,10 +333,32 @@ function parseSingleAddress(raw: string): string | undefined {
   return parseAddressList(raw)?.[0]?.address ?? normalizeAddress(raw.replace(/^<|>$/gu, ''));
 }
 
+function decodeRfc6533Utf8Address(value: string): string | undefined {
+  let valid = true;
+  const decoded = value.replace(/\\x\{([0-9A-Fa-f]{2,6})\}/gu, (_match, hex: string) => {
+    const code = parseInt(hex, 16);
+    if (
+      !Number.isSafeInteger(code) ||
+      code > 0x10ffff ||
+      (code >= 0xd800 && code <= 0xdfff) ||
+      code <= 0x1f ||
+      (code >= 0x7f && code <= 0x9f)
+    ) {
+      valid = false;
+      return '';
+    }
+    return String.fromCodePoint(code);
+  });
+  return valid ? decoded : undefined;
+}
+
 function parseDsnRecipient(value: string): string | undefined {
   const semi = value.indexOf(';');
+  const addressType = semi >= 0 ? value.slice(0, semi).trim().toLowerCase() : '';
   const raw = (semi >= 0 ? value.slice(semi + 1) : value).trim();
-  return raw === '' ? undefined : parseSingleAddress(raw);
+  if (raw === '') return undefined;
+  const normalized = addressType === 'utf-8' ? decodeRfc6533Utf8Address(raw) : raw;
+  return normalized === undefined ? undefined : parseSingleAddress(normalized);
 }
 
 function failedRecipientsFromHeaders(headers: readonly MailHeader[]): string[] {
@@ -588,6 +614,7 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
   let html: string | undefined;
   const attachments: MailAttachment[] = [];
   let hasDeliveryReport = false;
+  let statusUnreadable = false;
   const dsnBlocks: DsnRecipientBlock[] = [];
   const dsnMessageIds: string[] = [];
 
@@ -602,6 +629,8 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
           const parsed = parseDeliveryStatusText(text);
           dsnBlocks.push(...parsed.blocks);
           dsnMessageIds.push(...parsed.originalMessageIds);
+        } else {
+          statusUnreadable = true;
         }
       } else if (DSN_HEADER_PART_TYPES.has(childType)) {
         consumed.add(child);
@@ -688,6 +717,8 @@ export function parseGmailMessage(message: GmailMessage): ParsedMail {
           finalRecipients,
           recipients,
           originalMessageIds,
+          ...(hasDeliveryReport ? { structured: true as const } : {}),
+          ...(statusUnreadable && primaryBlock === undefined ? { statusUnreadable: true as const } : {}),
         }
       : undefined;
 

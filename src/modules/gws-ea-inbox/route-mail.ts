@@ -210,7 +210,9 @@ function hasBulkPrecedence(mail: ParsedMail): boolean {
 }
 
 function isPreBounceAutomated(mail: ParsedMail): boolean {
-  return hasAutoReplyOrListHeader(mail) || hasBulkPrecedence(mail) || autoSubmittedValue(mail) === 'auto-replied';
+  if (hasAutoReplyOrListHeader(mail) || hasBulkPrecedence(mail)) return true;
+  // RFC 3834 allows `Auto-Submitted: auto-replied` on structured DSNs; keep blocking it for ordinary/header-only mail.
+  return !mail.dsn?.structured && autoSubmittedValue(mail) === 'auto-replied';
 }
 
 function isBounce(mail: ParsedMail): boolean {
@@ -267,11 +269,18 @@ function bounceMail(mail: ParsedMail, verdict: Sender, threadKey: string): Bounc
     failedRecipients.length === 0 &&
     otherRecipients.length === 0 &&
     (delayedRecipients.length > 0 || mail.dsn?.action === 'delayed');
-  const headline = mixed
-    ? `Delivery failure and delay notice for thread ${threadKey}: some recipients failed while others are delayed.`
-    : delayedOnly
-      ? `Delivery delay notice for thread ${threadKey}: the bounce report says delivery is delayed rather than permanently failed.`
-      : `Delivery failure notice for thread ${threadKey}: the bounce report says delivery failed.`;
+  const unknownStatus =
+    mail.dsn?.statusUnreadable === true &&
+    failedRecipients.length === 0 &&
+    delayedRecipients.length === 0 &&
+    otherRecipients.length === 0;
+  const headline = unknownStatus
+    ? `Delivery status notice for thread ${threadKey}: a delivery report arrived, but its structured status could not be read — check the untrusted text below to see whether delivery failed, was delayed, or succeeded.`
+    : mixed
+      ? `Delivery failure and delay notice for thread ${threadKey}: some recipients failed while others are delayed.`
+      : delayedOnly
+        ? `Delivery delay notice for thread ${threadKey}: the bounce report says delivery is delayed rather than permanently failed.`
+        : `Delivery failure notice for thread ${threadKey}: the bounce report says delivery failed.`;
   const details: string[] = [];
   const rawFrom = decodeEncodedWords(headerValues(mail.headers, 'From').join(', ')).replace(/\s+/gu, ' ').trim();
   if (rawFrom !== '') details.push(`From: ${rawFrom}`);
@@ -298,12 +307,7 @@ function rateLimitWindowStart(at: Date): string {
   return new Date(Math.floor(at.getTime() / 3_600_000) * 3_600_000).toISOString();
 }
 
-async function routeBounce(
-  mail: ParsedMail,
-  verdict: Sender,
-  context: RoutingContext,
-  options: { readonly limited: boolean },
-): Promise<Routed> {
+async function routeBounce(mail: ParsedMail, verdict: Sender, context: RoutingContext): Promise<Routed> {
   if (mail.dsn?.action !== undefined && NON_FAILURE_DSN_ACTIONS.has(mail.dsn.action)) {
     return settled('automated');
   }
@@ -314,27 +318,25 @@ async function routeBounce(
     gmailThreadId: mail.threadId,
   });
   if (match === undefined) return settled('automated');
-  if (options.limited) {
-    const threadKeyLimit = `bounce:${match.threadKey}`;
-    const isVerifiedGoogleBounce = verdict.kind === 'authenticated' && GOOGLE_BOUNCE_SENDERS.has(verdict.address);
-    const keys = isVerifiedGoogleBounce
-      ? [threadKeyLimit]
-      : [threadKeyLimit, `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`];
-    const blockedKey = await admitBounceRateLimit({
+  const threadKeyLimit = `bounce:${match.threadKey}`;
+  const isVerifiedGoogleBounce = verdict.kind === 'authenticated' && GOOGLE_BOUNCE_SENDERS.has(verdict.address);
+  const keys = isVerifiedGoogleBounce
+    ? [threadKeyLimit]
+    : [threadKeyLimit, `bounce-sender:${verdict.kind === 'authenticated' ? verdict.address : 'unauthenticated'}`];
+  const blockedKey = await admitBounceRateLimit({
+    gmailMessageId: mail.id,
+    keys,
+    windowStart: rateLimitWindowStart(context.at),
+    at: context.at.toISOString(),
+    limit: MESSAGES_PER_SENDER_PER_HOUR,
+  });
+  if (blockedKey !== undefined) {
+    log.info('Inbox bounce dropped: over the hourly bounce limit', {
       gmailMessageId: mail.id,
-      keys,
-      windowStart: rateLimitWindowStart(context.at),
-      at: context.at.toISOString(),
-      limit: MESSAGES_PER_SENDER_PER_HOUR,
+      threadKey: match.threadKey,
+      blockedKey,
     });
-    if (blockedKey !== undefined) {
-      log.info('Inbox bounce dropped: over the hourly bounce limit', {
-        gmailMessageId: mail.id,
-        threadKey: match.threadKey,
-        blockedKey,
-      });
-      return settled('rate-limited');
-    }
+    return settled('rate-limited');
   }
   return { kind: 'bounce', bounce: bounceMail(mail, verdict, match.threadKey) };
 }
@@ -1032,7 +1034,7 @@ export async function routeMail(
     await clearUnsignedNotices(verdict.address);
   } else {
     if (isPreBounceAutomated(mail)) return settled('automated');
-    if (isBounce(mail)) return routeBounce(mail, verdict, context, options);
+    if (isBounce(mail)) return routeBounce(mail, verdict, context);
   }
   if (isAutomated(mail)) return settled('automated');
   const refused = verdict.kind === 'unauthenticated' ? refusedPrincipalAddress(verdict, context.auth) : undefined;

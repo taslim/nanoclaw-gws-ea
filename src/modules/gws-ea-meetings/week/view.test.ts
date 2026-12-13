@@ -260,4 +260,34 @@ describe('the session week view', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('guarantees every entry shown in text is also tracked in days even when entries exhaust tracked budget', () => {
+    const denseEvents = Array.from({ length: 160 }, (_, index) => {
+      const day = 5 + (index % 8);
+      const hour = 8 + Math.floor(index / 16);
+      const summary =
+        index < 150
+          ? `Long event ${index} ${'details '.repeat(35)}with quotes "escaped"`.slice(0, 260)
+          : `Tiny ${index}`;
+      return {
+        calendarId: 'morgan@ellery.example',
+        owner: 'principal' as const,
+        event: {
+          id: `dense-${index}`,
+          status: 'confirmed',
+          summary,
+          start: { dateTime: `2026-10-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:00:00-07:00` },
+          end: { dateTime: `2026-10-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:30:00-07:00` },
+        },
+      };
+    });
+
+    const view = renderWeekView(buildWeek(input(denseEvents, { dayCount: 8 })), '2026-10-05T15:00:00.000Z', []);
+    const trackedJoined = view.days.flatMap((day) => day.entries.map((entry) => entry.text)).join('\n');
+    const shownTitles = [...view.text.matchAll(/(?:Long event \d+|Tiny \d+)/gu)].map((match) => match[0]);
+    expect(shownTitles.length).toBeGreaterThan(0);
+    for (const title of shownTitles) {
+      expect(trackedJoined).toContain(title);
+    }
+  });
 });

@@ -324,6 +324,7 @@ describe('a Gmail message', () => {
         '<s1@mail.gmail.com>',
         '<gws-ea.abc@assistant.example>',
       ],
+      structured: true,
     });
   });
 
@@ -382,6 +383,7 @@ describe('a Gmail message', () => {
       finalRecipients: ['bob@remote.example'],
       recipients: [{ address: 'bob@remote.example', action: 'delayed' }],
       originalMessageIds: ['<sent-nested@mail.gmail.com>', '<gws-ea.orig@assistant.example>'],
+      structured: true,
     });
   });
 
@@ -547,6 +549,7 @@ describe('a Gmail message', () => {
       finalRecipients: ['user@utf8.example'],
       recipients: [{ address: 'user@utf8.example', action: 'failed' }],
       originalMessageIds: ['<gws-ea.utf8@assistant.example>'],
+      structured: true,
     });
     expect(signedReport.text).toBe('Signed delivery failure.');
     expect(signedReport.text).not.toContain('Secret original body');
@@ -610,6 +613,60 @@ describe('a Gmail message', () => {
         { address: 'bob@remote.example', action: 'delayed' },
       ],
       originalMessageIds: ['<gws-ea.att-match@assistant.example>'],
+      structured: true,
+    });
+  });
+
+  it('decodes RFC 6533 utf-8 escaped recipients and marks missing delivery-status parts as statusUnreadable', () => {
+    const escapedDsn = [
+      'Reporting-MTA: dns; mx.example',
+      '',
+      'Final-Recipient: utf-8; jos\\x{E9}@example.test',
+      'Action: failed',
+      'Status: 5.1.1',
+      '',
+      'Final-Recipient: utf-8; bad\\x{0A}@example.test',
+      'Action: failed',
+      'Status: 5.1.1',
+    ].join('\r\n');
+
+    const escaped = parseGmailMessage({
+      id: 'm-rfc6533',
+      threadId: 't-rfc6533',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mx.example' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="e"' },
+        ],
+        parts: [{ mimeType: 'message/delivery-status', body: { data: data(escapedDsn) } }],
+      },
+    });
+    expect(escaped.dsn?.finalRecipients).toEqual(['josé@example.test']);
+    expect(escaped.dsn?.recipients).toEqual([{ address: 'josé@example.test', action: 'failed' }]);
+
+    const unreadable = parseGmailMessage({
+      id: 'm-unreadable-status',
+      threadId: 't-unreadable-status',
+      payload: {
+        mimeType: 'multipart/report',
+        headers: [
+          { name: 'From', value: 'mailer-daemon@mx.example' },
+          { name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="u"' },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: data('Delivery status report.') } },
+          { mimeType: 'message/delivery-status', body: { attachmentId: 'missing-att', size: 100 } },
+          { mimeType: 'text/rfc822-headers', body: { data: data('Message-ID: <gws-ea.unr@assistant.example>\r\n') } },
+        ],
+      },
+    });
+    expect(unreadable.dsn).toEqual({
+      finalRecipients: [],
+      recipients: [],
+      originalMessageIds: ['<gws-ea.unr@assistant.example>'],
+      structured: true,
+      statusUnreadable: true,
     });
   });
 });

@@ -211,6 +211,15 @@ export async function assignBounceBatchKeys(
   });
 }
 
+/** Remaining unsettled message IDs assigned to a frozen bounce batch key. */
+export async function unsettledBounceBatchMembers(key: string): Promise<string[]> {
+  const rows = await getDb().all<{ gmail_message_id: string }>(
+    'SELECT gmail_message_id FROM gws_ea_inbox_messages WHERE settled_at IS NULL AND outcome = ?',
+    `${BOUNCE_BATCH_PREFIX}${key}`,
+  );
+  return rows.map((row) => row.gmail_message_id);
+}
+
 export async function recordFailedAttempt(gmailMessageId: string, at: string): Promise<number> {
   const db = getDb();
   await db.run(

@@ -343,7 +343,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       timeline = await loadTimeline();
     }
     const currentDay = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
-    const asOf = reads.length ? at.toISOString() : (lastReadAt ?? at.toISOString());
+    const asOf = full ? at.toISOString() : (lastReadAt ?? at.toISOString());
     const week = await publish(updated, timeline, at, asOf);
     copies = updated;
     lastReadAt = asOf;

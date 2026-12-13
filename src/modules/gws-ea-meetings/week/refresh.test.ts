@@ -211,7 +211,9 @@ describe('the independent week refresher', () => {
     expect(listCalendars).toHaveBeenCalledTimes(1);
     expect(readView().asOf).toBe(new Date(at).toISOString());
 
-    // Partial single-day read at 20m updates asOf, but must not reset the 45m full-refresh clock.
+    // Partial single-day read at 20m publishes the changed event immediately, but keeps asOf at the last full read
+    // so untouched days cannot appear fresher than the 2h staleness ceiling, and does not reset the 45m clock.
+    const initialAsOf = new Date(at).toISOString();
     at += 20 * 60_000;
     calendar.put({
       calendarId: principal,
@@ -227,7 +229,8 @@ describe('the independent week refresher', () => {
     );
     await refresher.refresh();
     expect(listCalendars).toHaveBeenCalledTimes(1);
-    expect(readView().asOf).toBe(new Date(at).toISOString());
+    expect(readView().text).toContain('Partial event');
+    expect(readView().asOf).toBe(initialAsOf);
 
     // Quiet at 44m since last full read: skips full refresh.
     at = Date.parse(stamp) + 44 * 60_000;
