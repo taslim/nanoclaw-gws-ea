@@ -2,19 +2,27 @@
 
 An opinionated Google Workspace executive assistant built on [NanoClaw](https://github.com/nanocoai/nanoclaw) v2.
 
-Each assistant runs as its own isolated deployment — its own Workspace account, checkout, background service, Docker containers, OneCLI credential gateway, databases, and state — managed from a single `gws-ea` control plane.
+Each assistant runs as its own isolated install with a dedicated Google Workspace account, release checkout, background service, Docker containers, OneCLI credential gateway, and databases. You manage all assistants on a machine through the `gws-ea` CLI.
 
-## What It Does
+## What it does
 
-- **Google Workspace as its own account** — talks to you in Google Chat as itself (Pub/Sub events, reactions, DMs, and group spaces), handles Gmail with an isolated `external-email` compartment for third-party mail, manages Calendar, and works across Drive, Docs, Sheets, Slides, and Forms.
-- **Day planning and follow-through** — maintains a Manual of the principal, whereabouts and principal-local timezones, a coming-days calendar view, a daily evening close, and durable matters tracking so open loops do not drop.
-- **Built-in host browser** — runs web errands in a dedicated per-assistant Chrome via host Playwright over a private loopback proxy, with macOS Keychain-encrypted saved logins, site consent handling, page-change watches, and principal-approved purchases.
-- **WhatsApp and optional voice notes** — connects WhatsApp as a principal channel and supports an optional host-wide `voice` connector for local voice-note transcription.
-- **Assistant web and connected apps (`web` connector)** — gives each assistant a Cloudflare Access-protected hostname (`<name>.<zone>`) serving HTML artifacts (`/artifacts`), saved logins (`/logins`), and principal-connected remote MCP apps (`/connections`) with per-tool approval controls.
-- **Isolated credentials and containers** — agents run in Linux Docker containers and never hold raw API keys or OAuth tokens. Model and Google credentials stay in each assistant's OneCLI gateway; saved website logins and principal-app OAuth tokens stay encrypted on the host.
-- **Multi-assistant operator CLI (`gws-ea`)** — exact-commit deploys, database migration dry-runs, staged updates (`gws-ea update --id` / `--all`), rollback (`gws-ea rollback`), read-only health/status probes, and clean teardown (`gws-ea remove`).
+- **Google Workspace.** Uses its own account for Google Chat, Gmail (third-party mail runs in a separate `external-email` agent), Calendar, Drive, Docs, Sheets, Slides, and Forms.
+- **Planning and follow-through.** Tracks the principal's profile, contacts, preferences, and local timezones. Refreshes a coming-days calendar view, runs a daily evening close, and tracks open follow-ups.
+- **Built-in browser.** Runs web tasks in a dedicated Chrome instance via host Playwright and a public-only proxy. Handles saved logins, site consent, page-change watches, live security-check handoffs, and principal-approved purchases through merchant-saved cards or host-sealed Stripe Link checkouts capped to the declared charge.
+- **Web pages and connected apps.** With the `web` connector, each assistant serves a Cloudflare Access-protected site (`<name>.<zone>`) with a home page (`/`), HTML artifacts (`/artifacts`), saved logins (`/logins`), live browser handoffs (`/browser`), and connected apps (`/connections`). Principals connect custom remote MCP servers or reviewed catalog apps (Chowdeck, Notion, Granola, Todoist, plus operator-installed Link and Shop) with per-tool approval cards.
+- **WhatsApp and voice notes.** Connects WhatsApp per assistant (`gws-ea whatsapp link`) and supports local voice-note transcription through the `voice` connector.
+- **Credential boundaries.** Agent containers run Linux and never read raw API keys, OAuth tokens, or website passwords. Model and Google credentials stay in OneCLI, saved logins and OAuth app tokens are encrypted on the host under per-assistant macOS Keychain keys, and Link runs on the host with an owner-only auth file outside container mounts.
 
-## Quick Start
+## Quick start
+
+### Prerequisites
+
+- **OS:** macOS for Keychain-encrypted logins and connected apps plus Chrome at `/Applications/Google Chrome.app`; base assistant services also run on Linux.
+- **Runtime:** Node.js 24+, pnpm 10+, and [Docker Desktop](https://docker.com/products/docker-desktop) or Docker Engine.
+- **Google accounts:** an operator Google Cloud account (`gcloud`) and a dedicated Google Workspace account for each assistant.
+- **Model provider:** Anthropic (default) or another installed NanoClaw provider, stored in OneCLI.
+
+### Install and create an assistant
 
 ```bash
 git clone https://github.com/taslim/nanoclaw-gws-ea.git
@@ -23,20 +31,13 @@ bash gws-ea.sh
 gws-ea create --track prod
 ```
 
-`bash gws-ea.sh` installs Node.js, pnpm, and dependencies through NanoClaw's bootstrap and links `gws-ea` into `~/.local/bin`. `gws-ea create --track prod` then provisions a dedicated assistant deployment from this checkout's committed release.
+`bash gws-ea.sh` installs Node.js, pnpm, and dependencies through NanoClaw's bootstrap and links `gws-ea` into `~/.local/bin`. `gws-ea create --track prod` provisions an assistant from this checkout's committed release.
 
-> **Important:** Do not run `nanoclaw.sh`, `pnpm run dev`, `./container/build.sh`, or `/update-nanoclaw` inside your `gws-ea` tool checkout. `gws-ea` deploys each assistant into its own isolated release directory and cleans stray NanoClaw installs in the tool checkout automatically.
+> **Do not run NanoClaw directly inside this checkout.** Commands like `nanoclaw.sh`, `pnpm run dev`, `./container/build.sh`, and `/update-nanoclaw` create a separate install in the tool checkout, which `gws-ea` removes on its next `create`, `update`, or `cleanup`.
 
-### Prerequisites
+## Day-to-day operations
 
-- **OS:** macOS (required for built-in Keychain saved logins, connected-app token encryption, and the host Chrome browser at `/Applications/Google Chrome.app`; base assistant services also run on Linux)
-- **Runtime:** Node.js 24+, pnpm 10+, and [Docker Desktop](https://docker.com/products/docker-desktop) / Docker Engine
-- **Google accounts:** an operator Google Cloud account (`gcloud`) and a dedicated Google Workspace account for each assistant
-- **Model credentials:** Anthropic (default) or another installed NanoClaw provider, stored in the assistant's credential gateway
-
-## Updating
-
-Update the tool checkout, refresh dependencies, then roll eligible assistants forward:
+### Updating and rollback
 
 ```bash
 git pull
@@ -44,32 +45,47 @@ bash gws-ea.sh
 gws-ea update --all
 ```
 
-Each update stages the new release beside the running assistant, dry-runs central database migrations against a copy of live state, previews changes before cutover, and supports rollback with `gws-ea rollback --id <instance_id>`.
+Each update stages the new release beside the running assistant, dry-runs central database migrations against a copy of live state, and previews changes before cutover. Roll back any assistant with `gws-ea rollback --id <instance_id>`.
 
-## Release Tracks
+### Lifecycle commands
+
+Use `gws-ea list` and `gws-ea status` to inspect assistants, `gws-ea start`, `stop`, and `restart` to control them (`stop` keeps an assistant off until `start`), `gws-ea alias` to configure an assistant's web email alias, and `gws-ea remove` to tear one down.
+
+### Optional connectors
+
+Install, inspect, verify, or uninstall host connectors with `gws-ea connectors <install|show|check|uninstall> <name>`:
+
+| Connector | Purpose |
+| --- | --- |
+| `voice` | Local voice-note transcription (shared host models and binaries) |
+| `web` | Per-assistant Cloudflare Tunnel and Access hostname for the assistant's web pages |
+| `link` | Pinned host-run `@stripe/link-cli` for Link connected app and browser checkouts |
+| `shop` | Operator Shopify OAuth client for the Shop connected app |
+
+## Release tracks
 
 Track-to-branch mapping lives in [`src/gws-ea/release-tracks.json`](src/gws-ea/release-tracks.json):
 
 | Track | Branch | Purpose |
 | --- | --- | --- |
 | `prod` | `main` | Promoted releases for operators (`gws-ea create --track prod`) |
-| `dogfood` | `dogfood` | Integration and canary branch where PRs and upstream NanoClaw syncs land first |
+| `dogfood` | `dogfood` | Integration branch where PRs and upstream NanoClaw syncs land first |
 
-Use `--source-remote <url>` to deploy a track from another repository or private downstream fork.
+Pass `--source-remote <url>` to deploy from another repository or fork.
 
 ## Documentation
 
-- [docs/gws-ea-cli.md](docs/gws-ea-cli.md) — full `gws-ea` operator, connector, browser, and automation guide
+- [docs/gws-ea-cli.md](docs/gws-ea-cli.md) — full `gws-ea` CLI, connector, browser, and automation guide
 - [docs/gws-ea-artifacts.md](docs/gws-ea-artifacts.md) — HTML artifacts lifecycle and sharing
-- [docs/gws-ea-voice.md](docs/gws-ea-voice.md) — optional `voice` connector setup
+- [docs/gws-ea-voice.md](docs/gws-ea-voice.md) — `voice` connector setup
 - [docs/gws-ea-whatsapp.md](docs/gws-ea-whatsapp.md) — WhatsApp channel setup
-- [CLAUDE.md](CLAUDE.md) — architecture overview, invariants, and maintainer release workflow
+- [CLAUDE.md](CLAUDE.md) — architecture, invariants, and maintainer release workflow
 - [docs/architecture.md](docs/architecture.md) — underlying NanoClaw v2 architecture
 
-## Legacy Branches
+## Legacy branches
 
-Earlier generations are preserved read-only on [`v2-legacy`](https://github.com/taslim/nanoclaw-gws-ea/tree/v2-legacy) (pre-rebuild v2) and [`v1`](https://github.com/taslim/nanoclaw-gws-ea/tree/v1).
+Earlier generations stay read-only on [`v2-legacy`](https://github.com/taslim/nanoclaw-gws-ea/tree/v2-legacy) (pre-rebuild v2) and [`v1`](https://github.com/taslim/nanoclaw-gws-ea/tree/v1).
 
 ## License
 
-MIT — built on [NanoClaw](https://github.com/nanocoai/nanoclaw).
+MIT. Built on [NanoClaw](https://github.com/nanocoai/nanoclaw).
