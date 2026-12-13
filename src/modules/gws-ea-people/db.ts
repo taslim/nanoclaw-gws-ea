@@ -414,6 +414,9 @@ async function admitIdentity(
  * The people whose forget is running in this host, the only process that
  * writes the store. Their identities cannot change until it ends, so the
  * hooks, the access check and the final delete all act on the same handles.
+ * Writers check inside their transaction: transactions run one at a time and
+ * forget's reads wait for an open one, so a write either lands before forget
+ * reads the person or sees the claim.
  */
 const beingForgotten = new Set<string>();
 
@@ -637,7 +640,6 @@ export async function addPerson(input: AddPersonInput): Promise<Person> {
 export async function updatePerson(input: UpdatePersonInput): Promise<Person> {
   const author = parseChangeSource(input.source);
   const id = input.id.trim();
-  refuseWhileForgotten(id);
   const name = input.name === undefined ? undefined : parseLine(input.name, 'Name', NAME_MAX_LENGTH);
   if (input.addIdentity === undefined && input.identitySource !== undefined) {
     throw new Error('An identity source applies only with an identity to add');
@@ -653,6 +655,7 @@ export async function updatePerson(input: UpdatePersonInput): Promise<Person> {
   const now = new Date().toISOString();
   const db = getDb();
   await db.transaction(async () => {
+    refuseWhileForgotten(id);
     const person = await requirePersonRow(id);
     if (removeIdentity !== undefined) {
       const held = await db.get<{ readonly source: IdentitySource }>(

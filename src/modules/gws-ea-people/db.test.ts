@@ -732,6 +732,16 @@ describe('forgetting a person', () => {
     expect(await getPersonLevel('gchat:users/pat')).toBe('close');
   });
 
+  it('refuses an identity change that started before the forget but had not written yet', async () => {
+    const id = await seedPat();
+
+    const change = updatePerson({ id, source: 'principal', removeIdentity: 'gchat:users/pat' });
+    const forget = forgetPerson({ id });
+
+    await expect(change).rejects.toThrow(`${id} is being forgotten`);
+    expect((await forget).identities).toEqual(['email:pat@example.test', 'gchat:users/pat']);
+  });
+
   it('refuses to forget someone who gave another person a NanoClaw role, naming the operator, changing nothing', async () => {
     const { id } = await addPerson(pat());
     await createUser('email:pat@example.test');
