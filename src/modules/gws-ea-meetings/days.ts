@@ -9,7 +9,7 @@ import { listPrivateValues } from '../gws-ea-privacy/db.js';
 import { getSchedulingPreferenceValues } from '../gws-ea-preferences/db.js';
 import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
 import { assistantAddresses } from '../gws-ea-inbox/runtime.js';
-import { isPrincipalCalendar } from '../gws-ea-inbox/calendar-notifications.js';
+import { isPrincipalCalendar, isReadable } from '../gws-ea-inbox/calendar-notifications.js';
 import { normalizeAddress } from '../gws-ea-inbox/mime.js';
 import { boundary, dateString, isDate, nextDate, parseDate, wallClock, zonedIso } from '../gws-ea-whereabouts/clock.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../gws-ea-whereabouts/timeline.js';
@@ -21,6 +21,7 @@ import { checkWeek, presentFinding } from './week/checker.js';
 import {
   buildWeek,
   calendarText,
+  digest,
   presentWeek,
   type EventCopy,
   type InvolvedPerson,
@@ -312,7 +313,45 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
         }),
       };
     }
-    const week = await loadCalendarWeek(deps.calendar(), { start, end, timeline });
+    const calendarId = lineOf(content.calendar, 'calendar', 254);
+    let eventSnapshot: readonly EventCopy[] | undefined;
+    if (calendarId) {
+      const [entry, profile, assistant] = await Promise.all([
+        deps.calendar().getCalendar(calendarId),
+        getGwsEaProfile(),
+        assistantAddresses(),
+      ]);
+      const owner = entry && ownerOf(entry, principalRecognizer(profile.principal_emails), assistant);
+      if (!entry || !owner) throw forbidden('Read days on a principal calendar or your own calendar.');
+      const rangeStart = new Date(start - DAY).toISOString();
+      const rangeEnd = new Date(end + DAY).toISOString();
+      if (isReadable(entry)) {
+        eventSnapshot = (await deps.calendar().listEventDetails(entry.id, rangeStart, rangeEnd)).map(
+          (event): EventCopy => ({ calendarId: entry.id, owner, event }),
+        );
+      } else if (entry.accessRole === 'freeBusyReader') {
+        const busy = await deps.calendar().freeBusy([entry.id], rangeStart, rangeEnd);
+        eventSnapshot = (busy[entry.id] ?? []).map((block): EventCopy => ({
+          calendarId: entry.id,
+          owner,
+          freeBusyOnly: true,
+          event: {
+            id: `busy-${digest(block)}`,
+            summary: 'Busy (details unavailable)',
+            start: { dateTime: block.start },
+            end: { dateTime: block.end },
+          },
+        }));
+      } else {
+        throw forbidden('Read days on a readable calendar or one with busy-window access.');
+      }
+    }
+    const week = await loadCalendarWeek(deps.calendar(), {
+      start,
+      end,
+      timeline,
+      ...(eventSnapshot ? { eventSnapshot } : {}),
+    });
     const filter = lineOf(content.filter, 'filter', 200);
     if (flagOf(content.export, 'export')) {
       const selected = filterEvents(week.events, filter);

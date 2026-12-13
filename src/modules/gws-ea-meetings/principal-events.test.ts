@@ -2478,3 +2478,115 @@ it('defaults days to exactly eight local dates when the clock changes during the
     clock.mockRestore();
   }
 });
+
+describe('days single-calendar filtering', () => {
+  it('scopes days to a named principal calendar, supports filter and export, and still merges when omitted', async () => {
+    calendar.put({
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'work-lunch',
+      calendarId: PRINCIPAL,
+      summary: 'Work lunch with Remy',
+      start: { dateTime: '2026-10-09T19:00:00Z' },
+      end: { dateTime: '2026-10-09T20:00:00Z' },
+    });
+    calendar.put({
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'work-sync',
+      calendarId: PRINCIPAL,
+      summary: 'Work standup',
+      start: { dateTime: '2026-10-09T16:00:00Z' },
+      end: { dateTime: '2026-10-09T16:30:00Z' },
+    });
+    calendar.put({
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'family-dinner',
+      calendarId: READ_ONLY,
+      summary: 'Family dinner with Remy',
+      start: { dateTime: '2026-10-09T23:00:00Z' },
+      end: { dateTime: '2026-10-10T00:00:00Z' },
+    });
+
+    const single = data(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: PRINCIPAL }));
+    expect(single.message).toContain('2 events across 1 local days.');
+    expect(single.message).toContain('Work lunch with Remy');
+    expect(single.message).toContain('Work standup');
+    expect(single.message).not.toContain('Family dinner with Remy');
+
+    const filtered = data(
+      await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: PRINCIPAL, filter: 'Remy' }),
+    );
+    expect(filtered.message).toContain('1 events across 1 local days.');
+    expect(filtered.message).toContain('Work lunch with Remy');
+    expect(filtered.message).not.toContain('Family dinner with Remy');
+    expect(filtered.message).not.toContain('Work standup');
+
+    const exported = data(
+      await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: READ_ONLY, export: true }),
+    );
+    expect(exported.count).toBe(1);
+    const file = fs.readFileSync(
+      `${sessionMailboxDir({ agentGroupId: main.agent_group_id, sessionId: main.id })}/${String(exported.path)}`,
+      'utf8',
+    );
+    expect(file).toContain('Family dinner with Remy');
+    expect(file).not.toContain('Work lunch with Remy');
+
+    const merged = data(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09' }));
+    expect(merged.message).toContain('3 events across 1 local days.');
+    expect(merged.message).toContain('Work lunch with Remy');
+    expect(merged.message).toContain('Family dinner with Remy');
+  });
+
+  it('reads the assistant calendar even when empty or when no principal calendar is subscribed', async () => {
+    calendar.calendars.delete(PRINCIPAL);
+    calendar.calendars.delete(READ_ONLY);
+
+    const empty = data(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: ASSISTANT }));
+    expect(empty.message).toContain('0 events across 1 local days.');
+
+    calendar.put({
+      ...teamSync([ASSISTANT_GUEST]),
+      id: 'assistant-hold',
+      calendarId: ASSISTANT,
+      summary: 'Assistant hold',
+      organizer: { email: ASSISTANT },
+      start: { dateTime: '2026-10-09T17:00:00Z' },
+      end: { dateTime: '2026-10-09T17:30:00Z' },
+    });
+    const filled = data(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: ASSISTANT }));
+    expect(filled.message).toContain('1 events across 1 local days.');
+    expect(filled.message).toContain('Assistant hold');
+  });
+
+  it('uses freeBusy for a principal freeBusyReader calendar without calling listEventDetails', async () => {
+    calendar.calendars.set(READ_ONLY, { id: READ_ONLY, accessRole: 'freeBusyReader' });
+    calendar.put({
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'busy-block',
+      calendarId: READ_ONLY,
+      summary: 'Private appointment',
+      start: { dateTime: '2026-10-09T18:00:00Z' },
+      end: { dateTime: '2026-10-09T19:00:00Z' },
+    });
+    const listSpy = vi.spyOn(calendar, 'listEventDetails');
+    const freeBusySpy = vi.spyOn(calendar, 'freeBusy');
+
+    const result = data(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: READ_ONLY }));
+    expect(listSpy).not.toHaveBeenCalled();
+    expect(freeBusySpy).toHaveBeenCalledTimes(1);
+    expect(result.message).toContain('1 events across 1 local days.');
+    expect(result.message).toContain('Busy (details unavailable)');
+    expect(result.message).not.toContain('Private appointment');
+  });
+
+  it('refuses unknown or third-party calendars with forbidden', async () => {
+    expect(
+      refusal(await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: COLLEAGUE_CALENDAR })),
+    ).toContain('principal calendar or your own calendar');
+    expect(
+      refusal(
+        await send(main, 'days', { start: '2026-10-09', end: '2026-10-09', calendar: 'stranger@outside.example' }),
+      ),
+    ).toContain('principal calendar or your own calendar');
+  });
+});
