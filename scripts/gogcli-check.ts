@@ -271,13 +271,42 @@ function advisoryIdentifiers(hit: AdvisoryHit): string[] {
 }
 
 export function mergeAdvisories(primary: readonly AdvisoryHit[], secondary: readonly AdvisoryHit[]): AdvisoryHit[] {
-  const merged = [...primary];
-  const knownIds = new Set(merged.flatMap(advisoryIdentifiers));
-  for (const hit of secondary) {
-    const ids = advisoryIdentifiers(hit);
-    if (ids.some((id) => knownIds.has(id))) continue;
-    merged.push(hit);
-    for (const id of ids) knownIds.add(id);
+  const all = [...primary, ...secondary];
+  const parent = all.map((_, index) => index);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root]! !== root) root = parent[root]!;
+    let current = index;
+    while (parent[current]! !== root) {
+      const next = parent[current]!;
+      parent[current] = root;
+      current = next;
+    }
+    return root;
+  };
+  const ownerById = new Map<string, number>();
+  for (let i = 0; i < all.length; i++) {
+    for (const id of advisoryIdentifiers(all[i]!)) {
+      const existing = ownerById.get(id);
+      if (existing === undefined) {
+        ownerById.set(id, i);
+        continue;
+      }
+      const rootA = find(existing);
+      const rootB = find(i);
+      if (rootA !== rootB) {
+        if (rootA < rootB) parent[rootB] = rootA;
+        else parent[rootA] = rootB;
+      }
+    }
+  }
+  const merged: AdvisoryHit[] = [];
+  const seenRoots = new Set<number>();
+  for (let i = 0; i < all.length; i++) {
+    const root = find(i);
+    if (seenRoots.has(root)) continue;
+    seenRoots.add(root);
+    merged.push(all[root]!);
   }
   return merged;
 }

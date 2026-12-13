@@ -160,13 +160,19 @@ describe('semver and advisory matching', () => {
     const osvHits = findMatchingOsvAdvisories([
       {
         vulns: [
-          { id: 'GO-2026-0001', aliases: ['CVE-2026-9999'], summary: 'Duplicate via CVE alias' },
+          { id: 'GO-2026-0001', aliases: ['CVE-2026-9999', 'CVE-2026-7777'], summary: 'Duplicate via CVE alias' },
+          { id: 'GO-2026-0004', aliases: ['CVE-2026-7777'], summary: 'Chained duplicate via second CVE alias' },
           { id: 'GO-2026-0002', aliases: ['GHSA-hit-1'], summary: 'Duplicate via GHSA alias' },
           { id: 'GO-2026-0003', aliases: ['CVE-2026-8888'], summary: 'Distinct advisory' },
         ],
       },
     ]);
     expect(mergeAdvisories(githubHits, osvHits).map((hit) => hit.id)).toEqual(['CVE-2026-9999', 'GO-2026-0003']);
+    // Out-of-order chained aliases also coalesce into the primary record.
+    expect(mergeAdvisories(githubHits, [...osvHits].reverse()).map((hit) => hit.id)).toEqual([
+      'CVE-2026-9999',
+      'GO-2026-0003',
+    ]);
   });
 
   it('deduplicates OSV vulnerability hits across module paths', () => {
