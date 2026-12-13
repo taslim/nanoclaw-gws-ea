@@ -665,3 +665,131 @@ it('allows host-authored live /browser/<id> links only to the principal, blocks 
     ).allowed,
   ).toBe(true);
 });
+
+it('permits main and host to send /browser and /browser/<errandId> in principal DM and blocks non-main agents and multi-person chats', async () => {
+  const { ErrandControlCoordinator } = await import('../gws-ea-browser/errands.js');
+  const { judgeArtifactSend } = await import('./links.js');
+
+  const now = new Date().toISOString();
+  await createAgentGroup({ id: 'browser', name: 'Browser', folder: 'browser', agent_provider: null, created_at: now });
+  await createSession({
+    id: 'browser-sess',
+    agent_group_id: 'browser',
+    messaging_group_id: null,
+    thread_id: 'errand-link-thread',
+    agent_provider: null,
+    status: 'active',
+    container_status: 'idle',
+    last_active: now,
+    created_at: now,
+  });
+  await getDb().run(
+    "UPDATE gws_ea_profile SET assistant_first_name = 'Juno', principal_first_name = 'Morgan', main_agent_group_id = 'main' WHERE singleton = 1",
+  );
+
+  const created = await new ErrandControlCoordinator(getDb()).createErrand({
+    id: 'errand-link-1',
+    threadId: 'errand-link-thread',
+    browserSessionId: 'browser-sess',
+    sourceAgentGroupId: 'main',
+    isMainDelegator: true,
+    title: 'Concert tickets',
+    goal: 'Check availability',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+  });
+  if (!created.ok) throw new Error(created.message);
+
+  const indexUrl = 'https://aya.example.com/browser';
+  const errandUrl = 'https://aya.example.com/browser/errand-link-1';
+
+  await upsertUser({ id: 'gchat:principal-u2', kind: 'human', display_name: 'Principal', created_at: now });
+  await bindVerifiedPrincipalUser('gchat:principal-u2', now);
+  await getDb().run(
+    `INSERT INTO messaging_groups (id, channel_type, platform_id, instance, name, unknown_sender_policy, created_at)
+     VALUES ('mg-principal-dm-2', 'gchat', 'dm-principal-2', 'gchat', 'Principal DM', 'drop', ?),
+            ('mg-group-chat-2', 'gchat', 'room-group-2', 'gchat', 'Team Room', 'drop', ?)`,
+    now,
+    now,
+  );
+  await getDb().run(
+    `INSERT INTO user_dms (user_id, channel_type, messaging_group_id, resolved_at) VALUES ('gchat:principal-u2', 'gchat', 'mg-principal-dm-2', ?)`,
+    now,
+  );
+
+  // Main sending /browser and /browser/<errandId> in principal DM is allowed.
+  for (const url of [indexUrl, errandUrl]) {
+    expect(
+      (
+        await judgeArtifactSend({
+          channelType: 'gchat',
+          platformId: 'dm-principal-2',
+          instance: 'gchat',
+          threadId: null,
+          kind: 'chat',
+          content: JSON.stringify({ text: `Watch here: ${url}` }),
+          files: undefined,
+          sourceSessionId: 'session',
+        })
+      ).effect,
+      url,
+    ).toBe('allow');
+  }
+
+  // Host sending /browser/<errandId> in principal DM is allowed.
+  expect(
+    (
+      await judgeArtifactSend({
+        channelType: 'gchat',
+        platformId: 'dm-principal-2',
+        instance: 'gchat',
+        threadId: null,
+        kind: 'chat',
+        content: JSON.stringify({ text: `Watch here: ${errandUrl}` }),
+        files: undefined,
+      })
+    ).effect,
+  ).toBe('allow');
+
+  // Non-main agent (`browser`) sending /browser/<errandId> even to principal DM is refused.
+  expect(
+    (
+      await judgeArtifactSend({
+        channelType: 'gchat',
+        platformId: 'dm-principal-2',
+        instance: 'gchat',
+        threadId: null,
+        kind: 'chat',
+        content: JSON.stringify({ text: `Watch here: ${errandUrl}` }),
+        files: undefined,
+        sourceSessionId: 'browser-sess',
+      })
+    ).effect,
+  ).toBe('refuse');
+
+  // Multi-person group chat is refused even when sent by main or host.
+  expect(
+    (
+      await checkArtifactLinksOpenable({
+        texts: [errandUrl],
+        recipients: ['principal@example.com', 'juno@example.com'],
+        nonPrincipalChatMembers: true,
+        sourceIsMain: true,
+      })
+    ).allowed,
+  ).toBe(false);
+  expect(
+    (
+      await judgeArtifactSend({
+        channelType: 'gchat',
+        platformId: 'room-group-2',
+        instance: 'gchat',
+        threadId: null,
+        kind: 'chat',
+        content: JSON.stringify({ text: `Watch here: ${errandUrl}` }),
+        files: undefined,
+        sourceSessionId: 'session',
+      })
+    ).effect,
+  ).toBe('refuse');
+});

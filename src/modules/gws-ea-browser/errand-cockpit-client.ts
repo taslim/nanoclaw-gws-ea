@@ -1,0 +1,1113 @@
+/**
+ * Client-side script for the principal browser errand cockpit (`/browser/<errandId>`).
+ * Runs inside the page kit's nonced script scope (`pageScript`) with zero runtime string interpolation:
+ * configuration enters via escaped `data-*` attributes and dynamic updates write strictly via `.textContent`.
+ */
+export const ERRAND_COCKPIT_SCRIPT = String.raw`
+  const root = document.getElementById('cockpit-root');
+  if (!root) return;
+
+  const frame = document.getElementById('takeover-frame');
+  const stage = document.getElementById('takeover-stage');
+  const canvas = document.getElementById('takeover-canvas');
+  const hostEl = document.getElementById('takeover-host');
+  const pathEl = document.getElementById('takeover-path');
+  const statusBanner = document.getElementById('takeover-status-banner');
+  const statusBannerText = document.getElementById('takeover-status-banner-text');
+  const connectingLabel = document.getElementById('takeover-connecting-label');
+  const toastEl = document.getElementById('takeover-toast');
+  const overlay = document.getElementById('takeover-overlay');
+  const overlayTitle = document.getElementById('takeover-overlay-title');
+  const overlayMessage = document.getElementById('takeover-overlay-message');
+  const overlayAction = document.getElementById('takeover-overlay-action');
+  const backBtn = document.getElementById('takeover-back');
+  const reloadBtn = document.getElementById('takeover-reload');
+  const panToggle = document.getElementById('takeover-pan-toggle');
+  const zoomPill = document.getElementById('takeover-zoom-pill');
+  const keysToggles = [...document.querySelectorAll('[data-keys-toggle]')];
+  const fullscreenToggles = [...document.querySelectorAll('[data-fullscreen-toggle]')];
+  const inputDock = document.getElementById('takeover-input-dock');
+  const keysCloseBtn = document.getElementById('takeover-keys-close');
+  const textForm = document.getElementById('takeover-text-form');
+  const textInput = document.getElementById('takeover-text-input');
+  const specialButtons = [...document.querySelectorAll('[data-special-key]')];
+  const commandButtons = [...document.querySelectorAll('[data-edit-command]')];
+  const zoomButtons = [...document.querySelectorAll('[data-zoom]')];
+
+  const primaryActionBtn = document.getElementById('cockpit-primary-action');
+  const actionsToggleBtn = document.getElementById('cockpit-actions-toggle');
+  const actionsSheet = document.getElementById('cockpit-actions-sheet');
+  const actionsCloseBtn = document.getElementById('cockpit-actions-close');
+  const finishedBtn = document.getElementById('cockpit-finished-btn');
+  const keepPausedBtn = document.getElementById('cockpit-keep-paused-btn');
+  const cancelBtn = document.getElementById('cockpit-cancel-btn');
+  const openPrincipalBtn = document.getElementById('cockpit-open-principal-btn');
+  const modeBadge = document.getElementById('cockpit-mode-badge');
+  const tabStrip = document.getElementById('cockpit-tab-strip');
+
+  const decisionBanner = document.getElementById('cockpit-decision-banner');
+  const decisionTitle = document.getElementById('cockpit-decision-title');
+  const decisionSummary = document.getElementById('cockpit-decision-summary');
+  const decisionOptionsEl = document.getElementById('cockpit-decision-options');
+  const decisionForm = document.getElementById('cockpit-decision-form');
+  const decisionCustomInput = document.getElementById('cockpit-decision-custom');
+
+  const paymentModal = document.getElementById('cockpit-payment-modal');
+  const paymentMessage = document.getElementById('cockpit-payment-message');
+  const paymentCancelConfirmBtn = document.getElementById('cockpit-payment-cancel-confirm');
+  const paymentKeepBtn = document.getElementById('cockpit-payment-keep');
+
+  const dialogModal = document.getElementById('cockpit-dialog-modal');
+  const dialogTitle = document.getElementById('cockpit-dialog-title');
+  const dialogMessage = document.getElementById('cockpit-dialog-message');
+  const dialogPromptWrap = document.getElementById('cockpit-dialog-prompt-wrap');
+  const dialogPromptInput = document.getElementById('cockpit-dialog-prompt-input');
+  const dialogAcceptBtn = document.getElementById('cockpit-dialog-accept');
+  const dialogDismissBtn = document.getElementById('cockpit-dialog-dismiss');
+
+  const fileModal = document.getElementById('cockpit-file-modal');
+  const fileForm = document.getElementById('cockpit-file-form');
+  const fileInput = document.getElementById('cockpit-file-input');
+  const fileCancelBtn = document.getElementById('cockpit-file-cancel');
+
+  const selectModal = document.getElementById('cockpit-select-modal');
+  const selectList = document.getElementById('cockpit-select-list');
+  const selectConfirmBtn = document.getElementById('cockpit-select-confirm');
+  const selectCancelBtn = document.getElementById('cockpit-select-cancel');
+
+  const finishConfirmModal = document.getElementById('cockpit-finish-modal');
+  const finishConfirmBtn = document.getElementById('cockpit-finish-confirm');
+  const finishBackBtn = document.getElementById('cockpit-finish-back');
+
+  if (!(canvas instanceof HTMLCanvasElement)) return;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return;
+
+  const errandId = root.dataset.errandId || '';
+  const wsBase = root.dataset.wsPath || '';
+  const basePath = '/browser/' + encodeURIComponent(errandId);
+  if (!errandId || !wsBase) return;
+
+  const phoneMedia = matchMedia('(max-width: 719px)');
+  let controller = root.dataset.controller || 'agent';
+  let controlEpoch = Number(root.dataset.controlEpoch || '1') || 1;
+  let role = root.dataset.initialRole === 'control' ? 'control' : 'watch';
+  let privateMode = root.dataset.privateMode === 'true';
+  let pausedForPrivacy = false;
+  let secretMasked = false;
+  let activeDecisionId = root.dataset.openDecisionId || '';
+  let currentUrl = root.dataset.currentUrl || '';
+  let disposed = false;
+  let currentWs;
+  let reconnectTimer;
+  let reconnectAttempt = 0;
+  let toastTimer;
+
+  let hasFrame = false;
+  let frameW = 1280;
+  let frameH = 800;
+  let lastFrameSeq = 0;
+  let lastFrameCapturedAtMs = 0;
+  let zoomMode = 'fit';
+  let customScale = 1;
+  let panMode = false;
+  let panX = 0;
+  let panY = 0;
+  let decoding = false;
+  let pendingBlob;
+  let renderRafId;
+  let overlayActionKind = 'none';
+  let activeModalId = '';
+  let activeSelectId = '';
+  let activeSelectMultiple = false;
+  let activeFocusTrapEl = null;
+
+  const frameBuffer = document.createElement('canvas');
+  frameBuffer.width = 1280;
+  frameBuffer.height = 800;
+  const frameBufferCtx = frameBuffer.getContext('2d', { alpha: false });
+
+  const activePointers = new Map();
+  let primaryPointerId;
+  let panningPointerId;
+  let lastPanClientX = 0;
+  let lastPanClientY = 0;
+  let pinchMidX = 0;
+  let pinchMidY = 0;
+  let lastPinchDist = 0;
+  let twoFingerActive = false;
+
+  function clamp(v, min, max) {
+    return Math.max(min, Math.min(max, v));
+  }
+
+  function isZoomed() {
+    return zoomMode === '1' || zoomMode === '2' || (zoomMode === 'custom' && customScale > 1.02);
+  }
+
+  function showToast(message) {
+    if (!toastEl || !message) return;
+    toastEl.textContent = message;
+    toastEl.hidden = false;
+    if (toastTimer !== undefined) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.hidden = true;
+    }, 3600);
+  }
+
+  function sendWs(payload) {
+    if (!currentWs || currentWs.readyState !== WebSocket.OPEN) return false;
+    try {
+      currentWs.send(JSON.stringify(payload));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function postJson(subpath, body) {
+    const res = await fetch(basePath + subpath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = {};
+    }
+    return { ok: res.ok, status: res.status, data: parsed };
+  }
+
+  function focusableInside(container) {
+    if (!container) return [];
+    return [...container.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')].filter(
+      (el) => !el.hidden && el.offsetParent !== null,
+    );
+  }
+
+  function openModal(el) {
+    if (!el) return;
+    el.hidden = false;
+    activeFocusTrapEl = el;
+    const focusables = focusableInside(el);
+    if (focusables.length > 0 && focusables[0] instanceof HTMLElement) {
+      focusables[0].focus();
+    }
+  }
+
+  function closeModal(el) {
+    if (!el) return;
+    el.hidden = true;
+    if (activeFocusTrapEl === el) {
+      activeFocusTrapEl = null;
+      canvas.focus();
+    }
+  }
+
+  document.addEventListener('keydown', (event) => {
+    if (!activeFocusTrapEl || activeFocusTrapEl.hidden) return;
+    if (event.key === 'Tab') {
+      const focusables = focusableInside(activeFocusTrapEl);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        if (last instanceof HTMLElement) last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        if (first instanceof HTMLElement) first.focus();
+      }
+    }
+  });
+
+  function updateModeChrome() {
+    const isControl = role === 'control' && controller === 'principal';
+    canvas.setAttribute('role', isControl ? 'application' : 'img');
+    canvas.setAttribute(
+      'aria-label',
+      isControl
+        ? 'Interactive browser session in your control.'
+        : 'Live read-only view of the browser session. Select Take control to interact.',
+    );
+    if (frame) frame.dataset.role = isControl ? 'control' : 'watch';
+    if (modeBadge) {
+      modeBadge.textContent = isControl
+        ? 'In your control'
+        : controller === 'principal_frozen'
+          ? 'Control paused'
+          : controller === 'principal_paused'
+            ? 'Paused'
+            : controller === 'awaiting_decision'
+              ? 'Needs decision'
+              : controller === 'reconciling'
+                ? 'Checking changes'
+                : 'Watching live';
+    }
+    if (primaryActionBtn) {
+      if (isControl) {
+        primaryActionBtn.textContent = 'Continue from here';
+        primaryActionBtn.dataset.action = 'continue';
+        primaryActionBtn.disabled = false;
+      } else if (controller === 'principal_frozen' || controller === 'principal_paused') {
+        primaryActionBtn.textContent = 'Resume control';
+        primaryActionBtn.dataset.action = 'resume';
+        primaryActionBtn.disabled = false;
+      } else if (pausedForPrivacy) {
+        primaryActionBtn.textContent = 'Take control on this device';
+        primaryActionBtn.dataset.action = 'claim-device';
+        primaryActionBtn.disabled = false;
+      } else {
+        primaryActionBtn.textContent = 'Take control';
+        primaryActionBtn.dataset.action = 'claim';
+        primaryActionBtn.disabled = controller === 'completed' || controller === 'cancelled';
+      }
+    }
+
+    if (overlay && overlayTitle && overlayMessage && overlayAction) {
+      if (pausedForPrivacy) {
+        overlayTitle.textContent = 'Paused for private control';
+        overlayMessage.textContent = 'Another of your devices is currently driving this checkout privately.';
+        overlayAction.textContent = 'Take control on this device';
+        overlayAction.hidden = false;
+        overlayActionKind = 'claim-device';
+        overlay.hidden = false;
+      } else if (controller === 'principal_frozen') {
+        overlayTitle.textContent = 'Connection paused';
+        overlayMessage.textContent = 'Your checkout is still open. Tap Resume control when you are ready to continue.';
+        overlayAction.textContent = 'Resume control';
+        overlayAction.hidden = false;
+        overlayActionKind = 'resume';
+        overlay.hidden = false;
+      } else if (secretMasked && !isControl) {
+        overlayTitle.textContent = 'Private field in progress';
+        overlayMessage.textContent = 'Live video is temporarily shielded while a sensitive field is filled.';
+        overlayAction.hidden = true;
+        overlayActionKind = 'none';
+        overlay.hidden = false;
+      } else if (controller === 'completed' || controller === 'cancelled') {
+        overlayTitle.textContent = controller === 'completed' ? 'Errand complete' : 'Errand cancelled';
+        overlayMessage.textContent = 'Reload to view the summary and captured receipts.';
+        overlayAction.textContent = 'Reload page';
+        overlayAction.hidden = false;
+        overlayActionKind = 'reload';
+        overlay.hidden = false;
+      } else {
+        overlay.hidden = true;
+        overlayActionKind = 'none';
+      }
+    }
+  }
+
+  function viewMetrics() {
+    const portraitExpanded = phoneMedia.matches && isZoomed();
+    if (stage) stage.dataset.zoomed = portraitExpanded ? 'true' : 'false';
+    const rect = canvas.getBoundingClientRect();
+    const cssW = rect.width > 0 ? rect.width : frameW;
+    const cssH = rect.height > 0 ? rect.height : frameH;
+
+    let viewW = frameW;
+    if (zoomMode === '1') viewW = Math.min(frameW, Math.max(120, cssW));
+    else if (zoomMode === '2') viewW = Math.min(frameW, Math.max(120, cssW / 2));
+    else if (zoomMode === 'custom') viewW = Math.min(frameW, Math.max(120, frameW / clamp(customScale, 1, 3.5)));
+
+    let viewH;
+    let drawX = 0;
+    let drawY = 0;
+    let drawW = cssW;
+    let drawH = cssH;
+
+    if (portraitExpanded && cssW > 0 && cssH > 0) {
+      const idealViewH = viewW * (cssH / cssW);
+      if (idealViewH <= frameH) viewH = idealViewH;
+      else {
+        viewH = frameH;
+        drawH = cssW * (frameH / viewW);
+        drawY = (cssH - drawH) / 2;
+      }
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const targetW = Math.max(1, Math.round(cssW * dpr));
+      const targetH = Math.max(1, Math.round(cssH * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    } else {
+      viewH = Math.min(frameH, viewW * (frameH / frameW));
+      if (canvas.width !== frameW || canvas.height !== frameH) {
+        canvas.width = frameW;
+        canvas.height = frameH;
+      }
+    }
+
+    const maxPanX = Math.max(0, frameW - viewW);
+    const maxPanY = Math.max(0, frameH - viewH);
+    panX = clamp(panX, 0, maxPanX);
+    panY = clamp(panY, 0, maxPanY);
+    if (zoomPill) {
+      zoomPill.hidden = !isZoomed();
+      if (!zoomPill.hidden) {
+        const ratio = frameW / Math.max(1, viewW);
+        zoomPill.textContent = (Math.round(ratio * 10) / 10).toFixed(1) + '× · Reset';
+      }
+    }
+    return { rect, cssW, cssH, viewW, viewH, maxPanX, maxPanY, drawX, drawY, drawW, drawH };
+  }
+
+  function renderFrame() {
+    if (!hasFrame || !frameBufferCtx) return;
+    const { cssW, cssH, viewW, viewH, drawX, drawY, drawW, drawH } = viewMetrics();
+    const scaleX = cssW > 0 ? canvas.width / cssW : 1;
+    const scaleY = cssH > 0 ? canvas.height / cssH : 1;
+    const dx = Math.round(drawX * scaleX);
+    const dy = Math.round(drawY * scaleY);
+    const dw = Math.round(drawW * scaleX);
+    const dh = Math.round(drawH * scaleY);
+    if (dx > 0 || dy > 0 || dw < canvas.width || dh < canvas.height) {
+      ctx.fillStyle = '#0e0e10';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    const sx = (panX / frameW) * frameBuffer.width;
+    const sy = (panY / frameH) * frameBuffer.height;
+    const sw = (viewW / frameW) * frameBuffer.width;
+    const sh = (viewH / frameH) * frameBuffer.height;
+    ctx.drawImage(frameBuffer, sx, sy, sw, sh, dx, dy, dw, dh);
+  }
+
+  function scheduleRender() {
+    if (renderRafId !== undefined || disposed) return;
+    renderRafId = requestAnimationFrame(() => {
+      renderRafId = undefined;
+      if (!disposed) renderFrame();
+    });
+  }
+
+  function mapClientToChrome(clientX, clientY) {
+    const { rect, drawX, drawY, drawW, drawH, viewW, viewH } = viewMetrics();
+    if (drawW <= 0 || drawH <= 0) return { x: 0, y: 0 };
+    const normX = clamp((clientX - rect.left - drawX) / drawW, 0, 1);
+    const normY = clamp((clientY - rect.top - drawY) / drawH, 0, 1);
+    return {
+      x: clamp(Math.round(panX + normX * viewW), 0, frameW),
+      y: clamp(Math.round(panY + normY * viewH), 0, frameH),
+    };
+  }
+
+  async function decodeLatestBlob() {
+    if (decoding || !pendingBlob) return;
+    decoding = true;
+    const blob = pendingBlob;
+    pendingBlob = undefined;
+    try {
+      const bitmap = await createImageBitmap(blob);
+      if (frameBufferCtx) {
+        if (frameBuffer.width !== bitmap.width || frameBuffer.height !== bitmap.height) {
+          frameBuffer.width = bitmap.width;
+          frameBuffer.height = bitmap.height;
+        }
+        frameBufferCtx.drawImage(bitmap, 0, 0);
+        hasFrame = true;
+        if (connectingLabel) connectingLabel.hidden = true;
+        scheduleRender();
+      }
+      bitmap.close();
+      if (lastFrameSeq > 0) sendWs({ type: 'frame_ack', seq: lastFrameSeq });
+    } catch {
+      // ignore corrupt frame
+    } finally {
+      decoding = false;
+      if (pendingBlob) void decodeLatestBlob();
+    }
+  }
+
+  function renderTabs(tabs) {
+    if (!tabStrip || !Array.isArray(tabs)) return;
+    tabStrip.textContent = '';
+    if (tabs.length <= 1) {
+      tabStrip.hidden = true;
+      return;
+    }
+    tabStrip.hidden = false;
+    for (let i = 0; i < tabs.length; i += 1) {
+      const tab = tabs[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cockpit-tab';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', tab.activeForViewer ? 'true' : 'false');
+      let label = 'Tab ' + String(i + 1);
+      if (typeof tab.url === 'string' && tab.url) {
+        try {
+          label = new URL(tab.url).hostname.replace(/^www\./, '') || label;
+        } catch {
+          // keep fallback label
+        }
+      }
+      btn.textContent = label;
+      btn.addEventListener('click', () => {
+        sendWs({ type: 'switch_tab', tabId: tab.tabId });
+      });
+      tabStrip.appendChild(btn);
+    }
+  }
+
+  function renderDecision(decision) {
+    if (!decisionBanner) return;
+    if (!decision) {
+      activeDecisionId = '';
+      decisionBanner.hidden = true;
+      return;
+    }
+    activeDecisionId = decision.id || '';
+    const prompt = decision.prompt || {};
+    if (decisionTitle) {
+      decisionTitle.textContent =
+        typeof prompt.title === 'string' && prompt.title ? prompt.title : 'Decision needed';
+    }
+    if (decisionSummary) {
+      decisionSummary.textContent =
+        typeof prompt.question === 'string' && prompt.question
+          ? prompt.question
+          : typeof prompt.summary === 'string'
+            ? prompt.summary
+            : '';
+    }
+    if (decisionOptionsEl) {
+      decisionOptionsEl.textContent = '';
+      const opts = Array.isArray(prompt.options) ? prompt.options : [];
+      for (const opt of opts) {
+        const label = typeof opt === 'string' ? opt : opt && typeof opt.label === 'string' ? opt.label : '';
+        const value = typeof opt === 'string' ? opt : opt && typeof opt.value === 'string' ? opt.value : label;
+        if (!label) continue;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'button button-secondary';
+        btn.textContent = label;
+        btn.addEventListener('click', () => {
+          void submitDecision(value, '');
+        });
+        decisionOptionsEl.appendChild(btn);
+      }
+    }
+    decisionBanner.hidden = false;
+  }
+
+  async function submitDecision(choice, customText) {
+    if (!activeDecisionId) return;
+    const res = await postJson('/decide', {
+      decisionId: activeDecisionId,
+      epoch: controlEpoch,
+      choice,
+      ...(customText ? { customText } : {}),
+    });
+    if (res.ok) {
+      renderDecision(null);
+      showToast('Decision sent.');
+    } else {
+      showToast((res.data && res.data.error) || 'Could not record that decision.');
+    }
+  }
+
+  function connect(requestedMode) {
+    if (disposed) return;
+    if (currentWs) {
+      try {
+        currentWs.close(1000, 'Switching mode');
+      } catch {
+        // ignore
+      }
+    }
+    const modeQuery = requestedMode === 'control' ? '?mode=control' : '?mode=watch';
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(proto + '//' + location.host + wsBase + modeQuery);
+    ws.binaryType = 'blob';
+    currentWs = ws;
+
+    ws.addEventListener('open', () => {
+      reconnectAttempt = 0;
+      if (frame) frame.dataset.connection = 'live';
+      if (statusBanner) statusBanner.hidden = true;
+    });
+
+    ws.addEventListener('message', (event) => {
+      if (event.data instanceof Blob) {
+        pendingBlob = event.data;
+        void decodeLatestBlob();
+        return;
+      }
+      if (typeof event.data !== 'string') return;
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.type !== 'string') return;
+
+      switch (msg.type) {
+        case 'frame_meta':
+          if (typeof msg.seq === 'number') lastFrameSeq = msg.seq;
+          if (typeof msg.capturedAtMs === 'number') lastFrameCapturedAtMs = msg.capturedAtMs;
+          if (typeof msg.width === 'number' && msg.width > 0) frameW = msg.width;
+          if (typeof msg.height === 'number' && msg.height > 0) frameH = msg.height;
+          break;
+        case 'errand_state':
+          if (typeof msg.controller === 'string') controller = msg.controller;
+          if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
+          if (typeof msg.role === 'string') role = msg.role === 'control' ? 'control' : 'watch';
+          privateMode = Boolean(msg.privateMode);
+          pausedForPrivacy = Boolean(msg.pausedForPrivacy);
+          updateModeChrome();
+          break;
+        case 'state':
+          if (hostEl && typeof msg.host === 'string') hostEl.textContent = msg.host;
+          if (pathEl && typeof msg.path === 'string') pathEl.textContent = msg.path;
+          if (typeof msg.url === 'string') currentUrl = msg.url;
+          if (backBtn instanceof HTMLButtonElement) backBtn.disabled = !msg.canGoBack;
+          if (Array.isArray(msg.tabs)) renderTabs(msg.tabs);
+          break;
+        case 'mask':
+          secretMasked = Boolean(msg.masked);
+          updateModeChrome();
+          break;
+        case 'decision':
+          renderDecision(msg.decision);
+          break;
+        case 'decision_cleared':
+          renderDecision(null);
+          break;
+        case 'modal':
+          handleModalEvent(msg.modal);
+          break;
+        case 'select_overlay':
+          openSelectOverlay(msg);
+          break;
+        case 'toast':
+          if (typeof msg.message === 'string') showToast(msg.message);
+          break;
+        case 'replaced':
+          role = 'watch';
+          pausedForPrivacy = true;
+          updateModeChrome();
+          break;
+        case 'ended':
+          controller = msg.status === 'cancelled' ? 'cancelled' : 'completed';
+          updateModeChrome();
+          break;
+      }
+    });
+
+    ws.addEventListener('close', (ev) => {
+      if (disposed || currentWs !== ws) return;
+      if (ev.code === 4410 || ev.code === 4401) return;
+      if (frame) frame.dataset.connection = 'reconnecting';
+      if (statusBanner && statusBannerText) {
+        statusBannerText.textContent = 'Reconnecting…';
+        statusBanner.hidden = false;
+      }
+      reconnectAttempt += 1;
+      const delay = Math.min(5000, 600 * reconnectAttempt);
+      reconnectTimer = setTimeout(() => {
+        connect('watch');
+      }, delay);
+    });
+  }
+
+  function handleModalEvent(modal) {
+    if (!modal) {
+      activeModalId = '';
+      closeModal(dialogModal);
+      closeModal(fileModal);
+      return;
+    }
+    activeModalId = modal.id || '';
+    if (modal.kind === 'dialog') {
+      if (dialogTitle) {
+        dialogTitle.textContent =
+          modal.dialogType === 'confirm'
+            ? 'Website confirmation'
+            : modal.dialogType === 'prompt'
+              ? 'Website prompt'
+              : 'Website alert';
+      }
+      if (dialogMessage) dialogMessage.textContent = modal.message || '';
+      if (dialogPromptWrap) dialogPromptWrap.hidden = modal.dialogType !== 'prompt';
+      if (dialogPromptInput instanceof HTMLInputElement) dialogPromptInput.value = modal.defaultValue || '';
+      if (dialogDismissBtn) dialogDismissBtn.hidden = modal.dialogType === 'alert';
+      openModal(dialogModal);
+    } else if (modal.kind === 'filechooser') {
+      if (fileInput instanceof HTMLInputElement) {
+        fileInput.multiple = Boolean(modal.isMultiple);
+        fileInput.value = '';
+      }
+      openModal(fileModal);
+    }
+  }
+
+  function openSelectOverlay(payload) {
+    if (!selectModal || !selectList || !Array.isArray(payload.options)) return;
+    activeSelectId = payload.selectId || '';
+    activeSelectMultiple = Boolean(payload.multiple);
+    selectList.textContent = '';
+    for (const opt of payload.options) {
+      const label = document.createElement('label');
+      label.className = 'cockpit-select-option';
+      const input = document.createElement('input');
+      input.type = activeSelectMultiple ? 'checkbox' : 'radio';
+      input.name = 'cockpit-select-choice';
+      input.value = String(opt.index);
+      input.checked = Boolean(opt.selected);
+      input.disabled = Boolean(opt.disabled);
+      const span = document.createElement('span');
+      span.textContent = opt.group ? opt.group + ' — ' + opt.label : opt.label;
+      label.appendChild(input);
+      label.appendChild(span);
+      if (!activeSelectMultiple) {
+        input.addEventListener('change', () => {
+          sendWs({ type: 'select_choose', selectId: activeSelectId, indices: [opt.index] });
+          closeModal(selectModal);
+        });
+      }
+      selectList.appendChild(label);
+    }
+    if (selectConfirmBtn) selectConfirmBtn.hidden = !activeSelectMultiple;
+    openModal(selectModal);
+  }
+
+  async function requestClaim() {
+    const res = await postJson('/claim', { epoch: controlEpoch });
+    if (!res.ok) {
+      showToast((res.data && res.data.error) || 'Could not take control right now.');
+      return;
+    }
+    if (res.data.status === 'confirm_cancel_payment') {
+      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+      controller = 'principal_claiming';
+      if (paymentMessage) {
+        paymentMessage.textContent =
+          'A Link payment (' + (res.data.amountLabel || 'pending') + ') is waiting on this checkout. Cancel it before taking manual control?';
+      }
+      openModal(paymentModal);
+      return;
+    }
+    if (res.data.status === 'claimed') {
+      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+      controller = 'principal';
+      role = 'control';
+      pausedForPrivacy = false;
+      updateModeChrome();
+      connect('control');
+    }
+  }
+
+  async function requestResume() {
+    const res = await postJson('/resume', { epoch: controlEpoch });
+    if (res.ok && res.data.ok) {
+      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+      controller = 'principal';
+      role = 'control';
+      pausedForPrivacy = false;
+      updateModeChrome();
+      connect('control');
+    } else {
+      showToast((res.data && res.data.error) || 'Could not resume control.');
+    }
+  }
+
+  async function requestClaimDevice() {
+    const res = await postJson('/claim-device', { epoch: controlEpoch });
+    if (res.ok && res.data.ok) {
+      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+      controller = 'principal';
+      role = 'control';
+      pausedForPrivacy = false;
+      updateModeChrome();
+      connect('control');
+    } else {
+      showToast((res.data && res.data.error) || 'Could not move control to this device.');
+    }
+  }
+
+  async function requestHandback(mode) {
+    const res = await postJson('/handback', { epoch: controlEpoch, mode });
+    if (!res.ok || !res.data.ok) {
+      showToast((res.data && res.data.error) || 'Could not update session.');
+      return;
+    }
+    closeModal(actionsSheet);
+    closeModal(finishConfirmModal);
+    if (mode === 'continue') {
+      role = 'watch';
+      controller = 'reconciling';
+      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+      updateModeChrome();
+      connect('watch');
+      showToast('Handed back. Checking what changed…');
+    } else {
+      location.reload();
+    }
+  }
+
+  if (primaryActionBtn) {
+    primaryActionBtn.addEventListener('click', () => {
+      const action = primaryActionBtn.dataset.action;
+      if (action === 'claim') void requestClaim();
+      else if (action === 'resume') void requestResume();
+      else if (action === 'claim-device') void requestClaimDevice();
+      else if (action === 'continue') void requestHandback('continue');
+    });
+  }
+
+  if (overlayAction) {
+    overlayAction.addEventListener('click', () => {
+      if (overlayActionKind === 'claim-device') void requestClaimDevice();
+      else if (overlayActionKind === 'resume') void requestResume();
+      else if (overlayActionKind === 'reload') location.reload();
+    });
+  }
+
+  if (paymentCancelConfirmBtn) {
+    paymentCancelConfirmBtn.addEventListener('click', async () => {
+      const res = await postJson('/claim-confirm', { epoch: controlEpoch });
+      closeModal(paymentModal);
+      if (res.ok && res.data.status === 'claimed') {
+        if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
+        controller = 'principal';
+        role = 'control';
+        pausedForPrivacy = false;
+        updateModeChrome();
+        connect('control');
+      } else {
+        showToast((res.data && res.data.error) || 'Could not cancel Link payment.');
+      }
+    });
+  }
+
+  if (paymentKeepBtn) {
+    paymentKeepBtn.addEventListener('click', async () => {
+      const res = await postJson('/claim-abort', { epoch: controlEpoch });
+      closeModal(paymentModal);
+      if (res.ok && typeof res.data.controller === 'string') {
+        controller = res.data.controller;
+        updateModeChrome();
+      }
+    });
+  }
+
+  if (actionsToggleBtn && actionsSheet) {
+    actionsToggleBtn.addEventListener('click', () => openModal(actionsSheet));
+  }
+  if (actionsCloseBtn && actionsSheet) {
+    actionsCloseBtn.addEventListener('click', () => closeModal(actionsSheet));
+  }
+  if (finishedBtn && finishConfirmModal) {
+    finishedBtn.addEventListener('click', () => {
+      closeModal(actionsSheet);
+      openModal(finishConfirmModal);
+    });
+  }
+  if (finishConfirmBtn) {
+    finishConfirmBtn.addEventListener('click', () => void requestHandback('finished'));
+  }
+  if (finishBackBtn) {
+    finishBackBtn.addEventListener('click', () => closeModal(finishConfirmModal));
+  }
+  if (keepPausedBtn) {
+    keepPausedBtn.addEventListener('click', () => void requestHandback('keep_paused'));
+  }
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', () => void requestHandback('cancel'));
+  }
+  if (openPrincipalBtn) {
+    openPrincipalBtn.addEventListener('click', async () => {
+      const res = await postJson('/open-principal', { url: currentUrl });
+      if (res.ok && typeof res.data.href === 'string') {
+        location.assign(res.data.href);
+      } else {
+        showToast((res.data && res.data.error) || 'Could not open a new Principal errand.');
+      }
+    });
+  }
+
+  if (decisionOptionsEl) {
+    decisionOptionsEl.addEventListener('click', (event) => {
+      const target = event.target instanceof HTMLElement ? event.target.closest('[data-decision-value]') : null;
+      if (!target) return;
+      const val = target.getAttribute('data-decision-value');
+      if (val) void submitDecision(val, '');
+    });
+  }
+
+  if (decisionForm && decisionCustomInput instanceof HTMLInputElement) {
+    decisionForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const custom = decisionCustomInput.value.trim();
+      if (!custom) return;
+      decisionCustomInput.value = '';
+      void submitDecision('custom', custom);
+    });
+  }
+
+  if (dialogAcceptBtn) {
+    dialogAcceptBtn.addEventListener('click', () => {
+      const promptText = dialogPromptInput instanceof HTMLInputElement ? dialogPromptInput.value : undefined;
+      sendWs({ type: 'modal_dialog_reply', id: activeModalId, accept: true, ...(promptText !== undefined ? { promptText } : {}) });
+      closeModal(dialogModal);
+    });
+  }
+  if (dialogDismissBtn) {
+    dialogDismissBtn.addEventListener('click', () => {
+      sendWs({ type: 'modal_dialog_reply', id: activeModalId, accept: false });
+      closeModal(dialogModal);
+    });
+  }
+
+  if (fileForm && fileInput instanceof HTMLInputElement) {
+    fileForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!fileInput.files || fileInput.files.length === 0) return;
+      const formData = new FormData();
+      formData.append('modalId', activeModalId);
+      formData.append('epoch', String(controlEpoch));
+      for (const file of fileInput.files) {
+        formData.append('file', file, file.name);
+      }
+      const res = await fetch(basePath + '/filechooser', {
+        method: 'POST',
+        credentials: 'same-origin',
+        body: formData,
+      });
+      if (res.ok) {
+        closeModal(fileModal);
+        showToast('File selected.');
+      } else {
+        showToast('Could not upload file (check 25 MB limit).');
+      }
+    });
+  }
+  if (fileCancelBtn) {
+    fileCancelBtn.addEventListener('click', () => {
+      if (activeModalId) sendWs({ type: 'modal_filechooser_cancel', id: activeModalId });
+      closeModal(fileModal);
+    });
+  }
+
+  if (selectConfirmBtn && selectList) {
+    selectConfirmBtn.addEventListener('click', () => {
+      const checked = [...selectList.querySelectorAll('input:checked')].map((el) => Number(el.value));
+      sendWs({ type: 'select_choose', selectId: activeSelectId, indices: checked });
+      closeModal(selectModal);
+    });
+  }
+  if (selectCancelBtn) {
+    selectCancelBtn.addEventListener('click', () => closeModal(selectModal));
+  }
+
+  // Pointer & pinch/pan over fixed 1280x800 viewport.
+  canvas.addEventListener('pointerdown', (event) => {
+    canvas.setPointerCapture(event.pointerId);
+    activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (activePointers.size === 2) {
+      twoFingerActive = true;
+      const pts = [...activePointers.values()];
+      pinchMidX = (pts[0].x + pts[1].x) / 2;
+      pinchMidY = (pts[0].y + pts[1].y) / 2;
+      lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      return;
+    }
+    if (panMode || role !== 'control') {
+      panningPointerId = event.pointerId;
+      lastPanClientX = event.clientX;
+      lastPanClientY = event.clientY;
+      return;
+    }
+    primaryPointerId = event.pointerId;
+    const coords = mapClientToChrome(event.clientX, event.clientY);
+    const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
+    const clickCount = event.detail >= 3 ? 3 : event.detail === 2 ? 2 : 1;
+    sendWs({
+      type: 'pointerdown',
+      x: coords.x,
+      y: coords.y,
+      button,
+      clickCount,
+      frameSeq: lastFrameSeq,
+      frameCapturedAtMs: lastFrameCapturedAtMs,
+    });
+  });
+
+  canvas.addEventListener('pointermove', (event) => {
+    if (activePointers.has(event.pointerId)) {
+      activePointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    }
+    if (twoFingerActive && activePointers.size === 2) {
+      const pts = [...activePointers.values()];
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      if (lastPinchDist > 10 && dist > 10) {
+        zoomMode = 'custom';
+        customScale = clamp(customScale * (dist / lastPinchDist), 1, 3.5);
+        lastPinchDist = dist;
+      }
+      const { drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
+      if (drawW > 0 && drawH > 0) {
+        panX = clamp(panX - ((midX - pinchMidX) / drawW) * viewW, 0, maxPanX);
+        panY = clamp(panY - ((midY - pinchMidY) / drawH) * viewH, 0, maxPanY);
+      }
+      pinchMidX = midX;
+      pinchMidY = midY;
+      scheduleRender();
+      return;
+    }
+    if (panningPointerId === event.pointerId) {
+      const { drawW, drawH, viewW, viewH, maxPanX, maxPanY } = viewMetrics();
+      if (drawW > 0 && drawH > 0) {
+        panX = clamp(panX - ((event.clientX - lastPanClientX) / drawW) * viewW, 0, maxPanX);
+        panY = clamp(panY - ((event.clientY - lastPanClientY) / drawH) * viewH, 0, maxPanY);
+      }
+      lastPanClientX = event.clientX;
+      lastPanClientY = event.clientY;
+      scheduleRender();
+      return;
+    }
+    if (role !== 'control') return;
+    const coords = mapClientToChrome(event.clientX, event.clientY);
+    sendWs({ type: 'pointermove', x: coords.x, y: coords.y });
+  });
+
+  function finishPointer(event) {
+    activePointers.delete(event.pointerId);
+    if (activePointers.size < 2) twoFingerActive = false;
+    if (panningPointerId === event.pointerId) panningPointerId = undefined;
+    if (primaryPointerId === event.pointerId) {
+      primaryPointerId = undefined;
+      if (role === 'control') {
+        const coords = mapClientToChrome(event.clientX, event.clientY);
+        const button = event.button === 2 ? 'right' : event.button === 1 ? 'middle' : 'left';
+        sendWs({ type: 'pointerup', x: coords.x, y: coords.y, button, clickCount: 1 });
+      }
+    }
+  }
+  canvas.addEventListener('pointerup', finishPointer);
+  canvas.addEventListener('pointercancel', finishPointer);
+
+  canvas.addEventListener(
+    'wheel',
+    (event) => {
+      event.preventDefault();
+      if (role !== 'control') return;
+      const coords = mapClientToChrome(event.clientX, event.clientY);
+      sendWs({ type: 'wheel', x: coords.x, y: coords.y, deltaX: event.deltaX, deltaY: event.deltaY });
+    },
+    { passive: false },
+  );
+
+  canvas.addEventListener('keydown', (event) => {
+    if (role !== 'control') return;
+    if (event.metaKey || event.ctrlKey) {
+      const lower = event.key.toLowerCase();
+      if (lower === 'a') {
+        event.preventDefault();
+        sendWs({ type: 'command', name: 'selectAll' });
+        return;
+      }
+      if (lower === 'z') {
+        event.preventDefault();
+        sendWs({ type: 'command', name: event.shiftKey ? 'redo' : 'undo' });
+        return;
+      }
+    }
+    const modifiers = (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+    event.preventDefault();
+    sendWs({ type: 'key', key: event.key, action: 'press', modifiers });
+  });
+
+  if (textForm && textInput instanceof HTMLTextAreaElement) {
+    textForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const val = textInput.value;
+      if (!val) return;
+      textInput.value = '';
+      sendWs({ type: 'text', text: val });
+    });
+  }
+
+  for (const btn of specialButtons) {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-special-key');
+      if (key) sendWs({ type: 'key', key, action: 'press', modifiers: 0 });
+    });
+  }
+  for (const btn of commandButtons) {
+    btn.addEventListener('click', () => {
+      const name = btn.getAttribute('data-edit-command');
+      if (name) sendWs({ type: 'command', name });
+    });
+  }
+  for (const btn of keysToggles) {
+    btn.addEventListener('click', () => {
+      if (!inputDock) return;
+      const open = inputDock.hidden;
+      inputDock.hidden = !open;
+      for (const toggle of keysToggles) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open && textInput instanceof HTMLTextAreaElement) textInput.focus();
+    });
+  }
+  if (keysCloseBtn && inputDock) {
+    keysCloseBtn.addEventListener('click', () => {
+      inputDock.hidden = true;
+      for (const toggle of keysToggles) toggle.setAttribute('aria-expanded', 'false');
+      canvas.focus();
+    });
+  }
+  if (backBtn) backBtn.addEventListener('click', () => sendWs({ type: 'back' }));
+  if (reloadBtn) reloadBtn.addEventListener('click', () => sendWs({ type: 'reload' }));
+  if (zoomPill) {
+    zoomPill.addEventListener('click', () => {
+      zoomMode = 'fit';
+      customScale = 1;
+      panX = 0;
+      panY = 0;
+      scheduleRender();
+    });
+  }
+  for (const btn of zoomButtons) {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute('data-zoom') || 'fit';
+      zoomMode = next;
+      customScale = next === '2' ? 2 : 1;
+      for (const z of zoomButtons) z.setAttribute('aria-pressed', z === btn ? 'true' : 'false');
+      if (panToggle) panToggle.hidden = next === 'fit';
+      scheduleRender();
+    });
+  }
+  if (panToggle) {
+    panToggle.addEventListener('click', () => {
+      panMode = !panMode;
+      panToggle.setAttribute('aria-pressed', panMode ? 'true' : 'false');
+      canvas.dataset.panMode = panMode ? 'true' : 'false';
+    });
+  }
+  for (const btn of fullscreenToggles) {
+    btn.addEventListener('click', () => {
+      if (!frame) return;
+      const next = frame.dataset.fullscreen !== 'true';
+      frame.dataset.fullscreen = next ? 'true' : 'false';
+      for (const t of fullscreenToggles) t.setAttribute('aria-pressed', next ? 'true' : 'false');
+    });
+  }
+
+  window.addEventListener('pagehide', () => {
+    disposed = true;
+    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    if (currentWs) currentWs.close(1000, 'Page closed');
+  });
+
+  updateModeChrome();
+  connect(role);
+`;

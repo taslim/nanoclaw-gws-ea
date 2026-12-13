@@ -450,6 +450,49 @@ export class ErrandControlCoordinator {
     );
   }
 
+  listActiveErrands(limit = 50): Promise<BrowserErrandRow[]> {
+    return this.db.all<BrowserErrandRow>(
+      "SELECT * FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT ?",
+      limit,
+    );
+  }
+
+  listRecentCompletedErrands(limit = 20): Promise<BrowserErrandRow[]> {
+    return this.db.all<BrowserErrandRow>(
+      "SELECT * FROM gws_ea_browser_errands WHERE controller IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT ?",
+      limit,
+    );
+  }
+
+  listExpiredPrincipalHolds(now: Date = new Date()): Promise<BrowserErrandRow[]> {
+    return this.db.all<BrowserErrandRow>(
+      `SELECT * FROM gws_ea_browser_errands
+       WHERE controller IN ('principal_frozen', 'principal_paused')
+         AND hold_expires_at IS NOT NULL
+         AND hold_expires_at <= ?`,
+      now.toISOString(),
+    );
+  }
+
+  async updateErrandLocation(
+    errandId: string,
+    input: { readonly currentUrl?: string | null; readonly openTabsJson?: string; readonly now?: Date },
+  ): Promise<void> {
+    const at = (input.now ?? new Date()).toISOString();
+    const sets: string[] = ['updated_at = ?'];
+    const params: unknown[] = [at];
+    if (input.currentUrl !== undefined) {
+      sets.push('current_url = ?');
+      params.push(input.currentUrl);
+    }
+    if (input.openTabsJson !== undefined) {
+      sets.push('open_tabs_json = ?');
+      params.push(input.openTabsJson);
+    }
+    params.push(errandId);
+    await this.db.run(`UPDATE gws_ea_browser_errands SET ${sets.join(', ')} WHERE id = ?`, ...params);
+  }
+
   listEvents(errandId: string): Promise<BrowserErrandEventRow[]> {
     return this.db.all<BrowserErrandEventRow>(
       'SELECT * FROM gws_ea_browser_errand_events WHERE errand_id = ? ORDER BY created_at ASC, id ASC',
@@ -1028,6 +1071,36 @@ export class ErrandControlCoordinator {
       await appendEvent(this.db, errand.id, expectedEpoch, 'takeover_resumed_from_freeze', 'principal', {}, at);
       const updated = await this.getErrand(errand.id);
       if (!updated) throw new Error(`Errand ${errand.id} missing after resumeFromFreeze`);
+      return { ok: true, errand: updated };
+    });
+  }
+
+  /** Transfers active single-writer principal control to another principal device by rotating control_epoch. */
+  async rotatePrincipalDeviceEpoch(
+    errandId: string,
+    expectedEpoch: number,
+    now: Date = new Date(),
+  ): Promise<TransitionResult> {
+    const at = now.toISOString();
+    return this.db.transaction(async () => {
+      const errand = await this.getErrand(errandId);
+      if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+      if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+
+      const nextEpoch = errand.control_epoch + 1;
+      await this.db.run(
+        `UPDATE gws_ea_browser_errands
+         SET control_epoch = ?, updated_at = ?
+         WHERE id = ? AND control_epoch = ? AND controller = 'principal'`,
+        nextEpoch,
+        at,
+        errand.id,
+        expectedEpoch,
+      );
+      await appendEvent(this.db, errand.id, nextEpoch, 'takeover_device_claimed', 'principal', {}, at);
+      const updated = await this.getErrand(errand.id);
+      if (!updated) throw new Error(`Errand ${errand.id} missing after rotatePrincipalDeviceEpoch`);
       return { ok: true, errand: updated };
     });
   }

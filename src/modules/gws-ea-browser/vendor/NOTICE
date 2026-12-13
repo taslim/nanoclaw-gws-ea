@@ -5,3 +5,9 @@ Third-Party Notices for src/modules/gws-ea-browser/vendor/
    Adapted from Microsoft Playwright MCP (https://github.com/microsoft/playwright-mcp)
    Copyright (c) Microsoft Corporation.
    Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+2. input-model.ts
+   Adapted from Chromium DevTools Frontend InputModel.ts
+   (https://chromium.googlesource.com/devtools/devtools-frontend)
+   Copyright (c) The Chromium Authors. All rights reserved.
+   Licensed under the BSD 3-Clause License (https://opensource.org/licenses/BSD-3-Clause).

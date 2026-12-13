@@ -185,17 +185,17 @@ it("applies each page's own link guard: a delegator gets only the logins link, a
   for (const id of ['main', 'research', 'browser', 'external', 'other']) {
     const caller = await session(id);
     outcomes[id] = {};
-    for (const page of ['home', 'logins', 'connections'])
+    for (const page of ['home', 'logins', 'connections', 'browser'])
       outcomes[id][page] = (await deliverAction(caller, PRINCIPAL_PAGE_ACTION, { page })).ok;
   }
   expect(outcomes).toEqual({
-    main: { home: true, logins: true, connections: true },
-    research: { home: false, logins: true, connections: false },
-    browser: { home: false, logins: false, connections: false },
-    external: { home: false, logins: false, connections: false },
-    other: { home: false, logins: false, connections: false },
+    main: { home: true, logins: true, connections: true, browser: true },
+    research: { home: false, logins: true, connections: false, browser: false },
+    browser: { home: false, logins: false, connections: false, browser: false },
+    external: { home: false, logins: false, connections: false, browser: false },
+    other: { home: false, logins: false, connections: false, browser: false },
   });
-  for (const id of ['main', 'research', 'browser', 'external', 'other']) {
+  for (const id of ['research', 'browser', 'external', 'other']) {
     expect(await deliverAction(await session(id), PRINCIPAL_PAGE_ACTION, { page: 'browser' })).toMatchObject({
       ok: false,
       error: { code: 'forbidden' },
