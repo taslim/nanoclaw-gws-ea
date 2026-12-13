@@ -48,12 +48,11 @@ jobs:
           fi
           version=$(jq -r '.pin.version' "$report")
           digest_count=$(jq '.digestErrors | length' "$report")
+          advisory_count=$(jq '.advisories | length' "$report")
           if [ "$digest_count" -gt 0 ]; then
             jq -r '.digestErrors[]' "$report" >&2
-            exit 1
           fi
-          advisory_count=$(jq '.advisories | length' "$report")
-          if [ "$advisory_count" -eq 0 ]; then
+          if [ "$digest_count" -eq 0 ] && [ "$advisory_count" -eq 0 ]; then
             echo "::error::gogcli-check exited non-zero without digest errors or advisories" >&2
             exit 1
           fi
@@ -83,3 +82,6 @@ jobs:
           Update \`GOGCLI_VERSION\`, \`GOGCLI_SHA256_AMD64\`, and \`GOGCLI_SHA256_ARM64\` in \`container/Dockerfile\` together.
           EOF
           done
+          if [ "$digest_count" -gt 0 ]; then
+            exit 1
+          fi

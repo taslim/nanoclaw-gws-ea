@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   compareSemver,
+  fetchAllGitHubAdvisories,
   findMatchingGitHubAdvisories,
   findMatchingOsvAdvisories,
+  mergeAdvisories,
   parseDockerfileGogcliPin,
   queryOsvAdvisories,
   verifyReleaseDigests,
@@ -33,9 +35,10 @@ describe('parseDockerfileGogcliPin', () => {
     expect(parseDockerfileGogcliPin(SAMPLE_DOCKERFILE)).toEqual(SAMPLE_PIN);
   });
 
-  it('rejects duplicate, missing, or malformed pins', () => {
+  it('rejects duplicate, missing, or malformed pins including mixed-case ARG instructions', () => {
     expect(() => parseDockerfileGogcliPin('ARG GOGCLI_VERSION=0.43.0\n')).toThrow(/GOGCLI_SHA256_AMD64/);
     expect(() => parseDockerfileGogcliPin(`${SAMPLE_DOCKERFILE}\nARG GOGCLI_VERSION=0.44.0\n`)).toThrow(/found 2/);
+    expect(() => parseDockerfileGogcliPin(`${SAMPLE_DOCKERFILE}\narg GOGCLI_VERSION=0.44.0\n`)).toThrow(/found 2/);
     expect(() => parseDockerfileGogcliPin(SAMPLE_DOCKERFILE.replace(AMD64_SHA, 'not-hex'))).toThrow(
       /64-char lowercase hex/,
     );
@@ -106,6 +109,7 @@ describe('semver and advisory matching', () => {
       {
         source: 'github',
         id: 'CVE-2026-9999',
+        aliases: ['GHSA-hit-1'],
         severity: 'high',
         summary: 'Token leak in redirect',
         url: 'https://github.com/openclaw/gogcli/security/advisories/GHSA-hit-1',
@@ -113,6 +117,56 @@ describe('semver and advisory matching', () => {
         patched: '0.44.0',
       },
     ]);
+  });
+
+  it('follows GitHub advisory Link rel="next" pagination and preserves single-page responses', async () => {
+    const requested: string[] = [];
+    const paged = await fetchAllGitHubAdvisories('https://api.github.com/page1', async (url) => {
+      requested.push(url);
+      if (url.endsWith('/page1')) {
+        return {
+          data: [{ ghsa_id: 'GHSA-1', summary: 'Page 1' }],
+          headers: new Headers({
+            link: '<https://api.github.com/page2>; rel="next", <https://api.github.com/page2>; rel="last"',
+          }),
+        };
+      }
+      return {
+        data: [{ ghsa_id: 'GHSA-2', summary: 'Page 2' }],
+        headers: new Headers({ link: '<https://api.github.com/page1>; rel="prev"' }),
+      };
+    });
+    expect(requested).toEqual(['https://api.github.com/page1', 'https://api.github.com/page2']);
+    expect(paged.map((item) => item.ghsa_id)).toEqual(['GHSA-1', 'GHSA-2']);
+
+    const single = await fetchAllGitHubAdvisories('https://api.github.com/only', async () => ({
+      data: [{ ghsa_id: 'GHSA-only', summary: 'Only page' }],
+      headers: new Headers(),
+    }));
+    expect(single.map((item) => item.ghsa_id)).toEqual(['GHSA-only']);
+  });
+
+  it('merges GitHub and OSV advisories when IDs or aliases overlap while keeping unrelated hits', () => {
+    const githubHits = findMatchingGitHubAdvisories('0.43.0', [
+      {
+        ghsa_id: 'GHSA-hit-1',
+        cve_id: 'CVE-2026-9999',
+        severity: 'high',
+        state: 'published',
+        summary: 'Token leak in redirect',
+        vulnerabilities: [{ vulnerable_version_range: '< 0.44.0' }],
+      },
+    ]);
+    const osvHits = findMatchingOsvAdvisories([
+      {
+        vulns: [
+          { id: 'GO-2026-0001', aliases: ['CVE-2026-9999'], summary: 'Duplicate via CVE alias' },
+          { id: 'GO-2026-0002', aliases: ['GHSA-hit-1'], summary: 'Duplicate via GHSA alias' },
+          { id: 'GO-2026-0003', aliases: ['CVE-2026-8888'], summary: 'Distinct advisory' },
+        ],
+      },
+    ]);
+    expect(mergeAdvisories(githubHits, osvHits).map((hit) => hit.id)).toEqual(['CVE-2026-9999', 'GO-2026-0003']);
   });
 
   it('deduplicates OSV vulnerability hits across module paths', () => {

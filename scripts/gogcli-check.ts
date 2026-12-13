@@ -67,6 +67,7 @@ export interface OsvQueryPayload {
 export interface AdvisoryHit {
   readonly source: 'github' | 'osv';
   readonly id: string;
+  readonly aliases?: readonly string[];
   readonly severity: string;
   readonly summary: string;
   readonly url: string;
@@ -78,7 +79,7 @@ const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+$/u;
 const SHA256_RE = /^[0-9a-f]{64}$/u;
 
 function extractSingleArg(dockerfile: string, name: string, pattern: RegExp, description: string): string {
-  const regex = new RegExp(`^\\s*ARG\\s+${name}=([^\\s#]+)`, 'gmu');
+  const regex = new RegExp(`^\\s*[Aa][Rr][Gg]\\s+${name}=([^\\s#]+)`, 'gmu');
   const matches = [...dockerfile.matchAll(regex)];
   if (matches.length !== 1) {
     throw new Error(`Expected exactly one ARG ${name}=... line in Dockerfile (found ${matches.length})`);
@@ -169,9 +170,12 @@ export function findMatchingGitHubAdvisories(version: string, advisories: readon
       if (!range) continue;
       if (versionMatchesRange(version, range)) {
         const patched = vuln.patched_versions || vuln.first_patched_version || undefined;
+        const id = advisory.cve_id || advisory.ghsa_id;
+        const aliases = advisory.cve_id && advisory.ghsa_id !== advisory.cve_id ? [advisory.ghsa_id] : undefined;
         hits.push({
           source: 'github',
-          id: advisory.cve_id || advisory.ghsa_id,
+          id,
+          ...(aliases ? { aliases } : {}),
           severity: advisory.severity ?? 'unknown',
           summary: advisory.summary,
           url: advisory.html_url ?? `https://github.com/${GOGCLI_REPO}/security/advisories/${advisory.ghsa_id}`,
@@ -194,9 +198,11 @@ export function findMatchingOsvAdvisories(responses: readonly OsvQueryResponse[]
       seen.add(vuln.id);
       const url =
         vuln.references?.find((ref) => typeof ref.url === 'string')?.url ?? `https://osv.dev/vulnerability/${vuln.id}`;
+      const aliases = vuln.aliases?.filter((alias) => alias && alias !== vuln.id);
       hits.push({
         source: 'osv',
         id: vuln.id,
+        ...(aliases?.length ? { aliases } : {}),
         severity: 'unknown',
         summary: vuln.summary ?? 'Reported vulnerability in OSV',
         url,
@@ -215,12 +221,65 @@ function githubHeaders(): Record<string, string> {
   };
 }
 
-async function fetchJson<T>(url: string, init: RequestInit): Promise<T> {
+export interface JsonResponse<T> {
+  readonly data: T;
+  readonly headers: Headers;
+}
+
+async function fetchJsonWithHeaders<T>(url: string, init: RequestInit): Promise<JsonResponse<T>> {
   const response = await fetch(url, init);
   if (!response.ok) {
     throw new Error(`HTTP ${response.status} from ${url}`);
   }
-  return (await response.json()) as T;
+  return { data: (await response.json()) as T, headers: response.headers };
+}
+
+async function fetchJson<T>(url: string, init: RequestInit): Promise<T> {
+  return (await fetchJsonWithHeaders<T>(url, init)).data;
+}
+
+const MAX_GITHUB_ADVISORY_PAGES = 50;
+
+export function nextLinkUrl(linkHeader: string | null | undefined): string | undefined {
+  if (!linkHeader) return undefined;
+  for (const part of linkHeader.split(',')) {
+    const match = /<([^>]+)>\s*;\s*[^,]*\brel="?next"?/u.exec(part);
+    if (match?.[1]) return match[1];
+  }
+  return undefined;
+}
+
+export async function fetchAllGitHubAdvisories(
+  initialUrl: string,
+  fetchPage: (url: string) => Promise<JsonResponse<GitHubAdvisory[]>>,
+): Promise<GitHubAdvisory[]> {
+  const all: GitHubAdvisory[] = [];
+  let url: string | undefined = initialUrl;
+  for (let page = 0; page < MAX_GITHUB_ADVISORY_PAGES && url; page++) {
+    const response = await fetchPage(url);
+    all.push(...response.data);
+    url = nextLinkUrl(response.headers.get('link'));
+  }
+  if (url) {
+    throw new Error(`GitHub security advisories exceeded ${MAX_GITHUB_ADVISORY_PAGES} pages`);
+  }
+  return all;
+}
+
+function advisoryIdentifiers(hit: AdvisoryHit): string[] {
+  return [hit.id, ...(hit.aliases ?? [])];
+}
+
+export function mergeAdvisories(primary: readonly AdvisoryHit[], secondary: readonly AdvisoryHit[]): AdvisoryHit[] {
+  const merged = [...primary];
+  const knownIds = new Set(merged.flatMap(advisoryIdentifiers));
+  for (const hit of secondary) {
+    const ids = advisoryIdentifiers(hit);
+    if (ids.some((id) => knownIds.has(id))) continue;
+    merged.push(hit);
+    for (const id of ids) knownIds.add(id);
+  }
+  return merged;
 }
 
 export interface CheckReport {
@@ -288,13 +347,13 @@ export async function checkGogcliPin(dockerfilePath: string, strictOsv = false):
   const headers = githubHeaders();
   const [release, ghAdvisories] = await Promise.all([
     fetchJson<GitHubRelease>(`https://api.github.com/repos/${GOGCLI_REPO}/releases/tags/v${pin.version}`, { headers }),
-    fetchJson<GitHubAdvisory[]>(
+    fetchAllGitHubAdvisories(
       `https://api.github.com/repos/${GOGCLI_REPO}/security-advisories?state=published&per_page=100`,
-      { headers },
+      (url) => fetchJsonWithHeaders<GitHubAdvisory[]>(url, { headers }),
     ),
   ]);
   const digestErrors = verifyReleaseDigests(pin, release);
-  const advisories = [...findMatchingGitHubAdvisories(pin.version, ghAdvisories)];
+  const githubHits = findMatchingGitHubAdvisories(pin.version, ghAdvisories);
 
   const osv = await queryOsvAdvisories(pin.version, GOGCLI_GO_MODULES, strictOsv, (payload) =>
     fetchJson<OsvQueryResponse>('https://api.osv.dev/v1/query', {
@@ -303,10 +362,7 @@ export async function checkGogcliPin(dockerfilePath: string, strictOsv = false):
       body: JSON.stringify(payload),
     }),
   );
-  const knownIds = new Set(advisories.map((hit) => hit.id));
-  for (const hit of osv.advisories) {
-    if (!knownIds.has(hit.id)) advisories.push(hit);
-  }
+  const advisories = mergeAdvisories(githubHits, osv.advisories);
 
   return { pin, digestErrors, advisories, warnings: osv.warnings };
 }
