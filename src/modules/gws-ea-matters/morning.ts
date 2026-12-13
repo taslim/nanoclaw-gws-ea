@@ -72,14 +72,6 @@ async function ensureMorningTask(decision: MorningDecision): Promise<void> {
       );
       await getDb().run('DELETE FROM gws_ea_morning_looks WHERE matter_id=?', id);
     }
-    await getDb().run(
-      `UPDATE gws_ea_close_runs SET morning_surfaced_day=?
-        WHERE state='completed'
-          AND report_disposition='for-morning'
-          AND report_text IS NOT NULL
-          AND morning_surfaced_day IS NULL`,
-      decision.day,
-    );
     await getDb().run('UPDATE gws_ea_morning_decisions SET created=1 WHERE day=?', decision.day);
   });
 }
@@ -118,32 +110,51 @@ export async function keepMorning(conversation: Session): Promise<void> {
   const preferences = await getSchedulingPreferenceValues();
   const at = zonedInstant(parseDate(day), morningMinute(day, preferences), zone);
   if (Date.now() < at || zoneAt(timeline, at) !== zone) return;
-  const [ids, pendingCloses, notesWaiting] = await Promise.all([
-    morningLookIds().then((set) => [...set]),
-    pendingMorningCloseRuns(),
-    heldNotes(),
-  ]);
-  const needed = ids.length > 0 || pendingCloses.length > 0 || notesWaiting;
-  const decision: MorningDecision = {
-    day,
-    scheduled_at: new Date(at).toISOString(),
-    zone,
-    session_id: conversation.id,
-    task_id: needed ? `gws-ea-morning-${day}` : null,
-    matters_json: JSON.stringify(ids),
-    created: needed ? 0 : 1,
-  };
-  await getDb().run(
-    `INSERT INTO gws_ea_morning_decisions (day,scheduled_at,zone,session_id,task_id,matters_json,created) VALUES (?,?,?,?,?,?,?)`,
-    day,
-    decision.scheduled_at,
-    zone,
-    conversation.id,
-    decision.task_id,
-    decision.matters_json,
-    decision.created,
-  );
-  await ensureMorningTask(decision);
+  const notesWaiting = await heldNotes();
+  // Stamp eligible for-morning close runs atomically with the morning decision
+  // before publishing the due task, so morningVerdict sees them immediately and
+  // retries never claim a later close run for an already-decided morning.
+  const decision = await getDb().transaction(async (): Promise<MorningDecision | undefined> => {
+    if (await getDb().get('SELECT day FROM gws_ea_morning_decisions WHERE day=?', day)) return undefined;
+    const ids = [...(await morningLookIds())];
+    const pendingCloses = await pendingMorningCloseRuns();
+    const needed = ids.length > 0 || pendingCloses.length > 0 || notesWaiting;
+    const next: MorningDecision = {
+      day,
+      scheduled_at: new Date(at).toISOString(),
+      zone,
+      session_id: conversation.id,
+      task_id: needed ? `gws-ea-morning-${day}` : null,
+      matters_json: JSON.stringify(ids),
+      created: needed ? 0 : 1,
+    };
+    await getDb().run(
+      `INSERT INTO gws_ea_morning_decisions (day,scheduled_at,zone,session_id,task_id,matters_json,created) VALUES (?,?,?,?,?,?,?)`,
+      day,
+      next.scheduled_at,
+      zone,
+      conversation.id,
+      next.task_id,
+      next.matters_json,
+      next.created,
+    );
+    if (needed) {
+      for (const run of pendingCloses) {
+        await getDb().run(
+          `UPDATE gws_ea_close_runs SET morning_surfaced_day=?
+            WHERE id=?
+              AND state='completed'
+              AND report_disposition='for-morning'
+              AND report_text IS NOT NULL
+              AND morning_surfaced_day IS NULL`,
+          day,
+          run.id,
+        );
+      }
+    }
+    return next;
+  });
+  if (decision) await ensureMorningTask(decision);
 }
 
 export async function morningVerdict(day: string): Promise<ScriptVerdict> {
