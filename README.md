@@ -28,10 +28,10 @@ Each assistant runs as its own isolated install with a dedicated Google Workspac
 git clone https://github.com/taslim/nanoclaw-gws-ea.git
 cd nanoclaw-gws-ea
 bash gws-ea.sh
-gws-ea create --track prod
+gws-ea create
 ```
 
-`bash gws-ea.sh` installs Node.js, pnpm, and dependencies through NanoClaw's bootstrap and links `gws-ea` into `~/.local/bin`. `gws-ea create --track prod` provisions an assistant from this checkout's committed release.
+`bash gws-ea.sh` installs Node.js, pnpm, and dependencies through NanoClaw's bootstrap and links `gws-ea` into `~/.local/bin`. `gws-ea create` provisions an assistant on the `prod` track from this checkout's committed release.
 
 > **Do not run NanoClaw directly inside this checkout.** Commands like `nanoclaw.sh`, `pnpm run dev`, `./container/build.sh`, and `/update-nanoclaw` create a separate install in the tool checkout, which `gws-ea` removes on its next `create`, `update`, or `cleanup`.
 
@@ -55,21 +55,21 @@ Use `gws-ea list` and `gws-ea status` to inspect assistants, `gws-ea start`, `st
 
 Install, inspect, verify, or uninstall host connectors with `gws-ea connectors <install|show|check|uninstall> <name>`:
 
-| Connector | Purpose |
-| --- | --- |
-| `voice` | Local voice-note transcription (shared host models and binaries) |
-| `web` | Per-assistant Cloudflare Tunnel and Access hostname for the assistant's web pages |
-| `link` | Pinned host-run `@stripe/link-cli` for Link connected app and browser checkouts |
-| `shop` | Operator Shopify OAuth client for the Shop connected app |
+| Connector | Purpose                                                                           |
+| --------- | --------------------------------------------------------------------------------- |
+| `voice`   | Local voice-note transcription (shared host models and binaries)                  |
+| `web`     | Per-assistant Cloudflare Tunnel and Access hostname for the assistant's web pages |
+| `link`    | Pinned host-run `@stripe/link-cli` for Link connected app and browser checkouts   |
+| `shop`    | Operator Shopify OAuth client for the Shop connected app                          |
 
 ## Release tracks
 
 Track-to-branch mapping lives in [`src/gws-ea/release-tracks.json`](src/gws-ea/release-tracks.json):
 
-| Track | Branch | Purpose |
-| --- | --- | --- |
-| `prod` | `main` | Promoted releases for operators (`gws-ea create --track prod`) |
-| `dogfood` | `dogfood` | Integration branch where PRs and upstream NanoClaw syncs land first |
+| Track     | Branch    | Purpose                                                                                               |
+| --------- | --------- | ----------------------------------------------------------------------------------------------------- |
+| `prod`    | `main`    | Promoted releases for operators; the default for `gws-ea create`                                      |
+| `dogfood` | `dogfood` | Integration branch where PRs and upstream NanoClaw syncs land first (`gws-ea create --track dogfood`) |
 
 Pass `--source-remote <url>` to deploy from another repository or fork.
 
