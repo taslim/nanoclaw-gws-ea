@@ -67,7 +67,7 @@ import {
 } from './bookings-db.js';
 import { bookingSurfaceFor, resolveBookingSurface, type BookingSurface } from './booking-surface.js';
 import { addressesOf, flagOf, instantOf, lineOf, notesOf, timezoneOf } from './fields.js';
-import { createCalendarFactTools } from './calendar-facts.js';
+import { createCalendarFactTools, invalidatePeopleStatsCache } from './calendar-facts.js';
 import { affectedPeople, calendarFindings, loadCalendarWeek } from './days.js';
 import { buildWeek, spanOf as weekSpan, type Week } from './week/model.js';
 import { resolvePlace, travelBetween, type ResolvedPlace } from './week/places.js';
@@ -1213,6 +1213,22 @@ export function createBookingTools(deps: BookingToolsDeps) {
       sent = await send(row, next);
     } catch (error) {
       return writeFailure(row, view, error, recovering);
+    }
+    if (next.action === 'book') {
+      invalidatePeopleStatsCache(Date.parse(next.fields.start));
+    } else if (next.action === 'change') {
+      const targetStart = next.fields.start !== undefined ? Date.parse(next.fields.start) : undefined;
+      const priorStart = preparedOf(row).previous.start;
+      if (
+        !Number.isFinite(priorStart) ||
+        priorStart < Date.now() ||
+        (targetStart !== undefined && targetStart < Date.now())
+      ) {
+        invalidatePeopleStatsCache();
+      }
+    } else {
+      const priorStart = preparedOf(row).previous.start;
+      invalidatePeopleStatsCache(Number.isFinite(priorStart) ? priorStart : undefined);
     }
     if (sent === 'read-back') return settleRequest(row, view, false, recovering);
     if (row.action === 'cancel') return finishRequest(row, view, successOutcome(row, view));

@@ -55,15 +55,18 @@ import '../gws-ea-profile/index.js';
 import { addPrincipalAddress, recordExternalEmailAgentGroupId } from '../gws-ea-profile/db.js';
 import { EXTERNAL_EMAIL_CAPABILITIES } from '../gws-ea-external-email/group.js';
 import '../gws-ea-inbox/index.js';
+import { GOOGLE_GRANT_FILE_ENV } from '../gws-ea-google/grant.js';
 import { GoogleGrantRevokedError, GoogleScopeNotGrantedError } from '../gws-ea-google/tokens.js';
 import { GoogleApiError } from '../gws-ea-inbox/gmail-api.js';
 import type { DetailedAttendee } from './calendar-api.js';
 import {
   createCalendarFactTools,
   findPrincipalCalendarConflicts,
+  invalidatePeopleStatsCache,
   type Conflict,
   type PersonStats,
 } from './calendar-facts.js';
+import { addPerson, forgetPerson } from '../gws-ea-people/db.js';
 import './index.js';
 import { FakeCalendar, type StoredEvent } from './testing/fake-calendar.js';
 
@@ -273,6 +276,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   await closeDb();
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
@@ -1040,5 +1044,117 @@ describe('people_stats', () => {
     expect(listed).toBeGreaterThan(0);
     expect(listed).toBeLessThan(100);
     expect(result.message.endsWith(`\n${120 - listed} more not listed.`)).toBe(true);
+  });
+
+  it('shares one single-flight 6-month history fetch across callers and invalidates on forget, past writes, calendar changes, day rollover, and errors', async () => {
+    calendar.put(
+      timed(WORK, '2026-09-01T10:00:00+01:00', '2026-09-01T10:30:00+01:00', {
+        organizer: { email: WORK, self: true },
+        attendees: [own(WORK), guest(ALICE, 'accepted', 'Alice Ng')],
+      }),
+    );
+    calendar.put(
+      timed(HOME, '2026-09-02T11:00:00+01:00', '2026-09-02T11:30:00+01:00', {
+        organizer: { email: HOME, self: true },
+        attendees: [own(HOME), guest(BOB, 'accepted', 'Bob Ode')],
+      }),
+    );
+
+    const historySpy = vi.spyOn(calendar, 'listEventDetails');
+    // Concurrent cold calls share one single-flight scan across [WORK, HOME].
+    const [aliceFirst, bobFirst] = await Promise.all([stats({ people: [ALICE] }), stats({ people: [BOB] })]);
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    expect(aliceFirst.people[0]).toMatchObject({ identity: `email:${ALICE}`, meetings: 1 });
+    expect(bobFirst.people[0]).toMatchObject({ identity: `email:${BOB}`, meetings: 1 });
+
+    // Subsequent read for a different subset hits cache with 0 Google reads.
+    historySpy.mockClear();
+    const bothWarm = await stats({});
+    expect(historySpy).not.toHaveBeenCalled();
+    expect(bothWarm.people.map((p) => p.identity)).toEqual([`email:${ALICE}`, `email:${BOB}`]);
+
+    // Live conflict check always reads live calendars even while peopleStats cache is warm.
+    await conflicts({
+      start: '2026-10-06T09:00:00Z',
+      end: '2026-10-06T10:00:00Z',
+    });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    historySpy.mockClear();
+
+    // Future-dated write does not evict historical cache; past-dated write does.
+    invalidatePeopleStatsCache(Date.now() + 3_600_000);
+    await stats({ people: [ALICE] });
+    expect(historySpy).not.toHaveBeenCalled();
+    invalidatePeopleStatsCache(Date.now() - 3_600_000);
+    await stats({ people: [ALICE] });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    historySpy.mockClear();
+
+    // forgetPerson invalidates immediately via registerPersonForgetHook.
+    const secretsDir = `${TEST_DIR}/secrets`;
+    fs.mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
+    vi.stubEnv(GOOGLE_GRANT_FILE_ENV, `${secretsDir}/google-grant.json`);
+    const record = await addPerson({
+      name: 'Alice Ng',
+      level: 'known',
+      source: 'principal',
+      basis: 'Test',
+      identity: `email:${ALICE}`,
+    });
+    await forgetPerson({ id: record.id });
+    await stats({ people: [ALICE] });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    historySpy.mockClear();
+
+    // Midnight rollover invalidates via localDay cache key.
+    vi.setSystemTime(new Date('2026-10-06T07:00:00.000Z'));
+    await stats({ people: [ALICE] });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    historySpy.mockClear();
+
+    // Calendar-access change alters the cache key immediately.
+    const extraCal = 'extra@northwind.example';
+    await addPrincipalAddress(extraCal);
+    calendar.calendars.set(extraCal, { id: extraCal, accessRole: 'owner', summary: 'Extra' });
+    await stats({ people: [ALICE] });
+    expect(historySpy).toHaveBeenCalledTimes(3);
+    historySpy.mockClear();
+
+    // Errors never populate the cache, so the next call retries live.
+    invalidatePeopleStatsCache();
+    historySpy.mockImplementationOnce(async () => {
+      throw new GoogleApiError(503, 'Temporary outage');
+    });
+    expect(refusal(await send(main, 'people_stats', {}))).toMatch(/Temporary outage/u);
+    historySpy.mockClear();
+    const recovered = await stats({ people: [ALICE] });
+    expect(recovered.people[0]?.meetings).toBe(1);
+    expect(historySpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not poison the cache when invalidated while a history fetch is in flight', async () => {
+    calendar.put(
+      timed(WORK, '2026-09-01T10:00:00+01:00', '2026-09-01T10:30:00+01:00', {
+        organizer: { email: WORK, self: true },
+        attendees: [own(WORK), guest(ALICE, 'accepted', 'Alice Ng')],
+      }),
+    );
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const realList = calendar.listEventDetails.bind(calendar);
+    const spy = vi.spyOn(calendar, 'listEventDetails').mockImplementationOnce(async (...args) => {
+      await gate;
+      return realList(...args);
+    });
+    const pending = stats({ people: [ALICE] });
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled(), { interval: 5 });
+    invalidatePeopleStatsCache();
+    release();
+    await pending;
+    spy.mockClear();
+    await stats({ people: [ALICE] });
+    expect(spy).toHaveBeenCalledTimes(2);
   });
 });

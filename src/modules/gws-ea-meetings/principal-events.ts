@@ -76,6 +76,7 @@ import {
 } from './calendar-actions.js';
 import { addressesOf, flagOf, instantOf, lineOf, notesOf, timezoneOf } from './fields.js';
 import { calendarName, calendarNames } from './calendar-names.js';
+import { invalidatePeopleStatsCache } from './calendar-facts.js';
 
 const TITLE_MAX = 200;
 const NOTES_MAX = 8_000;
@@ -736,6 +737,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       }
     }
     recordOwnChange(owner, entry.id, eventId);
+    invalidatePeopleStatsCache(recurrence?.length ? undefined : Date.parse(allDay ? `${start}T00:00:00Z` : start));
     await markCalendarWriteApplied(
       requestId,
       `Added "${title}" to ${owner === 'assistant' ? 'your own calendar' : "the principal's calendar"}: ${when}.`,
@@ -861,6 +863,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       if (written === 'gone') throw forbidden(`No event ${eventId} on that calendar.`);
       if (written === 'set') {
         recordOwnChange(owner, entry.id, eventId);
+        invalidatePeopleStatsCache();
         return answered(
           invited,
           `Its guests now: ${words.guestsNow(invited, answer)}. ${tellsGuests ? 'Google sent the guests the update.' : 'Google emailed no one.'}`,
@@ -938,6 +941,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         : await calendar().setOwnEntry(entry.id, eventId, next, sendUpdates, current.etag);
       if (written === 'gone') throw forbidden(noEvent);
       if (written === 'changed') continue;
+      invalidatePeopleStatsCache();
 
       const notice = sendUpdates === 'all' ? 'Google was asked to tell the organizer.' : 'Google emailed no one.';
       let after: EventGuests | undefined;
@@ -1428,6 +1432,13 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       }
       if (wrote) {
         recordOwnChange(owner, calendarId, firstId);
+        const beforeStart = Date.parse(
+          before.start?.dateTime ?? (before.start?.date ? `${before.start.date}T00:00:00Z` : ''),
+        );
+        const afterStart = patch.start ? Date.parse(patch.allDay ? `${patch.start}T00:00:00Z` : patch.start) : Infinity;
+        if (split || !Number.isFinite(beforeStart) || beforeStart < Date.now() || afterStart < Date.now()) {
+          invalidatePeopleStatsCache();
+        }
         if (split) recordOwnChange(owner, calendarId, eventId);
       }
       if (split?.following) {
