@@ -5,8 +5,7 @@
  * what lets the conformance suite drive a real spec through real realization
  * logic against a fake runtime.
  */
-import { execFile, spawn } from 'child_process';
-import { promisify } from 'util';
+import { execFileSync, spawn } from 'child_process';
 
 export interface SupervisedProcess {
   /** Fires once with the exit code (or null when killed by signal). */
@@ -20,33 +19,24 @@ export interface SupervisedProcess {
 
 export interface Cli {
   readonly bin: string;
-  /** Run to completion. Rejects on a non-zero exit. */
-  run(args: string[], opts?: { input?: string; timeoutMs?: number }): Promise<string>;
+  /** Run to completion. Throws on a non-zero exit. */
+  run(args: string[], opts?: { input?: string; timeoutMs?: number }): string;
   /** Start and supervise. */
   start(args: string[], opts?: { captureStdout?: boolean }): SupervisedProcess;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const execFileAsync = promisify(execFile);
 
 export function realCli(bin: string): Cli {
   return {
     bin,
-    async run(args, opts) {
-      const command = execFileAsync(bin, args, {
-        encoding: 'utf8',
+    run(args, opts) {
+      return execFileSync(bin, args, {
+        stdio: 'pipe',
+        input: opts?.input,
         timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         maxBuffer: 16 * 1024 * 1024,
-      });
-      // An early exit can close the pipe. Prefer the command's own diagnostic.
-      let inputError: Error | undefined;
-      command.child.stdin?.on('error', (error: Error) => {
-        inputError = error;
-      });
-      command.child.stdin?.end(opts?.input);
-      const { stdout } = await command;
-      if (inputError) throw inputError;
-      return stdout;
+      }).toString();
     },
     start(args, opts) {
       const child = spawn(bin, args, {

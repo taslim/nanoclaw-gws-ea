@@ -293,38 +293,24 @@ export function resumeGatewaySessionAdmission(): void {
 }
 
 /**
- * Before a new spawn, recover an unclaimed survivor or finish tearing down
- * its original containers. Neither has a supervisor in the active registry.
+ * Sessions whose running container could not be claim-fenced at adoption (the
+ * store was unreachable). They are deliberately NOT in the registry — nothing
+ * supervises them yet — but they are alive, so the wake path must reclaim them
+ * instead of spawning a duplicate. Cleared on a successful retry, on
+ * discovering the container gone, or on losing the claim to another live host.
  */
-type PendingAdoption = { action: 'adopt' } | { action: 'stop'; handle: SupervisedHandle; reason: string };
-const pendingAdoptions = new Map<string, PendingAdoption>();
+const pendingAdoptions = new Set<string>();
+/**
+ * Pending sessions whose container a retry decided to stop but could not.
+ * Later retries only re-attempt that stop: the handle keeps its stop intent,
+ * so adopting it would leave its exit unobserved.
+ */
+const pendingStops = new Map<string, string>();
 
 export function _resetAdoptionRetryStateForTesting(): void {
   pendingAdoptions.clear();
+  pendingStops.clear();
   adoptionRetries.clear();
-}
-
-async function stopUnadopted(handle: SupervisedHandle, reason: string): Promise<void> {
-  const { sessionId } = handle.key;
-  // The agent may disappear before the last proxy does. Only this handle
-  // still knows which container IDs belong to the unfinished teardown.
-  pendingAdoptions.set(sessionId, { action: 'stop', handle, reason });
-  try {
-    await handle.stop(reason);
-    pendingAdoptions.delete(sessionId);
-  } catch (err) {
-    throw new Error(`session ${sessionId}: surviving container could not be stopped (${reason})`, { cause: err });
-  }
-}
-
-function stopAtStartup(handle: SupervisedHandle, reason: string): Promise<boolean> {
-  return stopUnadopted(handle, reason).then(
-    () => true,
-    (err: unknown) => {
-      log.warn('Incomplete startup teardown — the next sweep retries', { sessionId: handle.key.sessionId, err });
-      return false;
-    },
-  );
 }
 
 /**
@@ -336,31 +322,44 @@ function stopAtStartup(handle: SupervisedHandle, reason: string): Promise<boolea
  * container, or one the gateway cannot adopt, is stopped.
  */
 async function retryPendingAdoption(sessionId: string): Promise<boolean> {
-  const pending = pendingAdoptions.get(sessionId);
-  if (pending?.action === 'stop') {
-    // Re-fence first: a live peer may have claimed the session since, making the container its own.
-    const incarnation = await claimSessionRun(sessionId, pending.handle.name);
-    if (incarnation === null) {
-      pendingAdoptions.delete(sessionId);
-      throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
-    }
-    try {
-      await stopUnadopted(pending.handle, pending.reason);
-    } finally {
-      await releaseClaimQuietly(sessionId, incarnation);
-    }
-    return false;
-  }
   const driver = getSessionDriver();
   const snapshots = await driver.listSessions(INSTALL_SLUG);
   const snapshot = snapshots.find(({ handle, phase }) => handle.key.sessionId === sessionId && phase === 'running');
   if (!snapshot) {
     pendingAdoptions.delete(sessionId);
+    pendingStops.delete(sessionId);
+    return false;
+  }
+  // Throws while the stop keeps failing, so neither path spawns beside it.
+  const stopUnadopted = async (reason: string): Promise<void> => {
+    try {
+      await snapshot.handle.stop(reason);
+    } catch (err) {
+      pendingStops.set(sessionId, reason);
+      throw new Error(`session ${sessionId}: surviving container could not be stopped (${reason})`, { cause: err });
+    }
+    pendingStops.delete(sessionId);
+    pendingAdoptions.delete(sessionId);
+  };
+  const pendingStop = pendingStops.get(sessionId);
+  if (pendingStop) {
+    // Re-fence first: a live peer may have claimed the session since, making the container its own.
+    const incarnation = await claimSessionRun(sessionId, snapshot.handle.name);
+    if (incarnation === null) {
+      pendingAdoptions.delete(sessionId);
+      pendingStops.delete(sessionId);
+      throw new Error(`session ${sessionId} is claimed by another live host process — leaving its container alone`);
+    }
+    try {
+      await stopUnadopted(pendingStop);
+    } finally {
+      await releaseClaimQuietly(sessionId, incarnation);
+    }
     return false;
   }
   const session = await getSession(sessionId);
   if (!session || session.status !== 'active') {
-    await stopUnadopted(snapshot.handle, 'orphan-at-startup');
+    await stopUnadopted('orphan-at-startup');
     return false;
   }
   const claimIncarnation = await claimSessionRun(session.id, snapshot.handle.name);
@@ -384,7 +383,7 @@ async function retryPendingAdoption(sessionId: string): Promise<boolean> {
     });
   } catch (err) {
     try {
-      await stopUnadopted(snapshot.handle, 'gateway-adoption-failed');
+      await stopUnadopted('gateway-adoption-failed');
     } finally {
       await releaseClaimQuietly(session.id, claimIncarnation);
     }
@@ -608,9 +607,6 @@ async function spawnContainer(session: Session): Promise<void> {
       void finishAndResolve(session.id, runtime, failure);
     },
     afterStart: () => {
-      if (runtime.stopReason || runtime.finished) {
-        throw new Error('Session stopped during agent start');
-      }
       return markContainerRunning(session.id);
     },
     beforeStart: async () => {
@@ -705,29 +701,21 @@ function registerRuntime(
  * other stop, and the next wake spawns it under the current policy.
  */
 async function stopIfOffNetworkPolicy(sessionId: string, runtime: ActiveSessionRuntime): Promise<boolean> {
-  let reason: string | undefined;
+  let reason: string;
   /* eslint-disable no-catch-all/no-catch-all -- fail closed: a network that cannot be checked is stopped, never kept */
   try {
     const access = runtime.gateway.lease.contribution.networkAccess;
-    if ((await getSessionDriver().reconcileNetworkAccess?.(access, runtime.handle)) === 'restart') {
-      reason = 'network-policy-changed';
-      log.warn('Stopping adopted session: it is not on the network the current policy requires', {
-        sessionId,
-        containerName: runtime.containerName,
-      });
-    }
+    if ((await getSessionDriver().reconcileNetworkAccess?.(access, runtime.handle)) !== 'restart') return false;
+    reason = 'network-policy-changed';
+    log.warn('Stopping adopted session: it is not on the network the current policy requires', {
+      sessionId,
+      containerName: runtime.containerName,
+    });
   } catch (err) {
     reason = 'network-reconcile-failed';
     log.error('Network could not be reconciled for adopted session; stopping it', { sessionId, err });
   }
   /* eslint-enable no-catch-all/no-catch-all */
-  // A terminal event or gateway shutdown can win while Docker is inspecting.
-  // Its completion owns the bookkeeping and any successor owns its own stop.
-  if (activeContainers.get(sessionId) !== runtime || runtime.stopReason || runtime.finished) {
-    await runtime.finishedPromise;
-    return true;
-  }
-  if (!reason) return false;
   killContainer(sessionId, reason);
   await runtime.finishedPromise;
   return true;
@@ -945,8 +933,9 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     });
   }
 
-  const waking = wakePromises.get(sessionId);
-  if (activeContainers.get(sessionId) === runtime) activeContainers.delete(sessionId);
+  if (activeContainers.get(sessionId) === runtime) {
+    activeContainers.delete(sessionId);
+  }
   if (runtime.claimIncarnation !== undefined) {
     await releaseClaimQuietly(sessionId, runtime.claimIncarnation);
   }
@@ -959,19 +948,13 @@ async function finish(sessionId: string, runtime: ActiveSessionRuntime, failure?
     log.error('Gateway session release failed', { sessionId, containerName, err });
   }
   void notifyContainerStopped(sessionId);
-  const runCallbacks = () => {
-    for (const callback of runtime.exitCallbacks) {
-      try {
-        callback();
-      } catch (err) {
-        log.error('Container exit callback failed', { sessionId, containerName, err });
-      }
+  for (const callback of runtime.exitCallbacks) {
+    try {
+      callback();
+    } catch (err) {
+      log.error('Container exit callback failed', { sessionId, containerName, err });
     }
-  };
-  // A canceled start waits for finish. Only after it leaves wakePromises
-  // can a restart callback launch the replacement instead of joining it.
-  if (waking) void waking.then(runCallbacks);
-  else runCallbacks();
+  }
 }
 
 /** Kill a container for a session. */
@@ -1029,7 +1012,8 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
     // no per-handle status() round trip. `stop()` on a corpse is still full
     // teardown — a self-exited runtime needs its residue cleaned up.
     if (!session || !agentGroup || session.status !== 'active' || phase !== 'running') {
-      if (await stopAtStartup(handle, 'orphan-at-startup')) stopped += 1;
+      await handle.stop('orphan-at-startup').catch(() => {});
+      stopped += 1;
       continue;
     }
     // Claim before adopting: a lost CAS means another live process already
@@ -1048,7 +1032,7 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
         sessionId: session.id,
         err,
       });
-      pendingAdoptions.set(session.id, { action: 'adopt' });
+      pendingAdoptions.add(session.id);
       continue;
     }
     /* eslint-enable no-catch-all/no-catch-all */
@@ -1069,8 +1053,9 @@ export async function adoptRunningSessions(): Promise<{ adopted: number; stopped
       });
     } catch (err) {
       log.error('Gateway could not adopt running session; stopping it', { sessionId: session.id, err });
-      if (await stopAtStartup(handle, 'gateway-adoption-failed')) stopped += 1;
+      await handle.stop('gateway-adoption-failed').catch(() => {});
       await releaseClaimQuietly(session.id, claimIncarnation);
+      stopped += 1;
       continue;
     }
     const runtime = registerRuntime(session.id, handle, gatewaySession, handle.name, true);
@@ -1143,8 +1128,8 @@ export async function stopOrphanedSessions(): Promise<number> {
  * waits on `adoptionRetries`, then wakes as usual.
  */
 export async function retryPendingAdoptions(): Promise<void> {
-  for (const sessionId of [...pendingAdoptions.keys()]) {
-    if (activeContainers.has(sessionId) || wakePromises.has(sessionId) || adoptionRetries.has(sessionId)) continue;
+  for (const sessionId of [...pendingAdoptions]) {
+    if (activeContainers.has(sessionId) || wakePromises.has(sessionId)) continue;
     const retry = retryPendingAdoption(sessionId)
       .then(
         () => true,

@@ -20,7 +20,6 @@ import { createHash } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 
-import type { NetworkAttachment } from '../egress-lockdown.js';
 import { log } from '../log.js';
 
 import { realCli, validateRuntimeName, type Cli, type SupervisedProcess } from './cli.js';
@@ -54,28 +53,9 @@ import {
 export interface DockerDriverOptions extends MountPolicy {
   cli?: Cli;
   /** Docker network the session's containers attach to, resolved by the overlay. */
-  networkArgsFor?: (spec: SessionSpec) => Promise<string[]>;
+  networkArgsFor?: (spec: SessionSpec) => string[];
   /** `attachedNetworks` lists the adopted container's networks, read only when called. */
-  reconcileNetworkAccess?: (
-    access: NetworkAccessIntent,
-    attachedNetworks: (gateway?: string) => Promise<NetworkAttachment[]>,
-  ) => Promise<NetworkReconcile>;
-}
-
-interface DockerObject {
-  name: string;
-  id: string;
-}
-
-type PreparationCleanup =
-  | { kind: 'lost-response'; lineage: string }
-  | { kind: 'rollback'; auxiliaries: DockerObject[]; network: DockerObject }
-  | { kind: 'missing-auxiliary'; handle: DockerHandle };
-
-function dockerObject(name: string, output: string): DockerObject {
-  const id = output.trim();
-  if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('Docker did not return a full object ID');
-  return { name: validateRuntimeName(name, 'runtime object'), id };
+  reconcileNetworkAccess?: (access: NetworkAccessIntent, attachedNetworks: () => string[]) => NetworkReconcile | void;
 }
 
 /** Watch reconnection: bounded backoff, never give up (see `watchSessions`). */
@@ -92,15 +72,15 @@ const WATCH_RECOVERY_MAX_MS = 30_000;
  * at the deadline still runs. A Docker that honours timeouts therefore ends the
  * wait at most about two floors past the budget (a last inspect, then one
  * `rm --force`). The first `rm` before that reply keeps the normal CLI timeout,
- * and a Docker process that ignores its timeout signal can still overrun.
+ * and since `Cli.run` is synchronous, a Docker process that ignores the timeout
+ * kill can still overrun.
  */
-const NAME_CONFLICT = /container name .+ is already in use/i;
 const REMOVAL_IN_PROGRESS = /removal of container .+ is already in progress/i;
 const CONTAINER_NOT_FOUND = /No such (container|object)/i;
 const NETWORK_NOT_FOUND = /No such network|network .* not found/i;
 const REMOVAL_WAIT_BUDGET_MS = 15_000;
 const REMOVAL_WAIT_INTERVALS_MS = [200, 400, 800, 1_000];
-/** Minimum timeout for any Docker call inside the removal wait, so the probe at the deadline still runs (`execFile` treats 0 as no timeout). */
+/** Minimum timeout for any Docker call inside the removal wait, so the probe at the deadline still runs (`execFileSync` treats 0 as no timeout). */
 const REMOVAL_PROBE_FLOOR_MS = 1_000;
 
 interface InstallWatch {
@@ -121,8 +101,6 @@ export class DockerSessionDriver implements SessionDriver {
    * the re-list alone cannot name it — only this registry can.
    */
   readonly #knownKeys = new Map<string, Map<string, SessionKey>>();
-  /** Failed preparations have no supervisor to retry an interrupted cleanup. */
-  readonly #pendingCleanup = new Map<string, PreparationCleanup>();
 
   constructor(private readonly opts: DockerDriverOptions) {
     this.#cli = opts.cli ?? realCli('docker');
@@ -145,14 +123,11 @@ export class DockerSessionDriver implements SessionDriver {
   }
 
   async ensureReady(): Promise<void> {
-    await ensureDockerRunning(this.#cli);
+    ensureDockerRunning(this.#cli);
   }
 
   async reconcileNetworkAccess(access: NetworkAccessIntent, handle: SessionHandle): Promise<NetworkReconcile | void> {
-    if (!(handle instanceof DockerHandle)) throw specInvalid('Docker network check requires a Docker handle');
-    return this.opts.reconcileNetworkAccess?.(access, (gateway) =>
-      attachedNetworks(this.#cli, handle.agent.id, gateway),
-    );
+    return this.opts.reconcileNetworkAccess?.(access, () => attachedNetworks(this.#cli, handle.name));
   }
 
   async prepare(spec: SessionSpec): Promise<SessionHandle> {
@@ -161,6 +136,7 @@ export class DockerSessionDriver implements SessionDriver {
     const extra = spec.containers.filter((c) => c.role !== 'agent');
     const agent = spec.containers.find((c) => c.role === 'agent')!;
     const name = validateRuntimeName(agentContainerName(spec), 'container');
+    const networkArgs = this.opts.networkArgsFor?.(spec) ?? [];
     if (extra.length > 0 && spec.networkAccess.target.kind !== 'session-container') {
       throw specInvalid('a session cannot use both a central gateway network and an auxiliary gateway container');
     }
@@ -168,222 +144,130 @@ export class DockerSessionDriver implements SessionDriver {
     if (target.kind === 'session-container' && !extra.some((c) => c.role === target.role)) {
       throw specInvalid('session-container network target must name an auxiliary container');
     }
+    const privateNetwork = extra.length > 0 ? sessionNetworkName(spec) : undefined;
+    const auxiliaryNames = extra.map((container) => auxiliaryContainerName(spec, container.role));
+
     this.#remember(spec.key);
-    const cleanup = this.#pendingCleanup.get(keyId(spec.key));
-    if (cleanup) await this.#cleanup(spec.key, cleanup);
 
-    // Multi-container preparation allocates the network and proxy first. A
-    // conflict at that point cannot establish whether the agent already exists.
-    if (extra.length) {
-      const existing = await this.#existingSession(name, spec);
-      if (existing) return existing;
-    }
-    let networkArgs = extra.length ? [] : ((await this.opts.networkArgsFor?.(spec)) ?? []);
-    try {
-      for (const container of spec.containers) assertMountSourcesExist(container.mounts);
-    } catch (error) {
-      // A source deleted after a successful bind must not prevent adoption.
-      if (!extra.length) {
-        const existing = await this.#existingSession(name, spec);
-        if (existing) return existing;
-      }
-      throw error;
-    }
-
-    const auxiliaries: DockerObject[] = [];
-    let network: DockerObject | undefined;
-    if (extra.length) {
+    // Idempotency on key: an existing live container for this key is the session,
+    // unless it is not on the network this spec would give it, or that cannot be
+    // checked — then it is replaced, never left running unsupervised.
+    if (this.#existingSession(name, spec.key)) {
+      let verdict: NetworkReconcile | void = 'restart';
       try {
-        network = await this.#createNetwork(spec);
-        for (const container of extra) {
-          const auxiliaryName = auxiliaryContainerName(spec, container.role);
-          const auxiliary = await this.#create(spec, container, auxiliaryName, auxiliaryNetworkArgs());
-          auxiliaries.push(auxiliary);
+        verdict = this.opts.reconcileNetworkAccess?.(spec.networkAccess, () => attachedNetworks(this.#cli, name));
+      } catch (error) {
+        log.warn('Network check failed for existing container', { containerName: name, error });
+      }
+      if (verdict !== 'restart') {
+        return new DockerHandle(spec.key, name, this.#cli, null, auxiliaryNames, privateNetwork, this.#emit);
+      }
+      log.warn('Replacing existing container that is not on the required network', { containerName: name });
+      // A bare remove is enough: no host runtime supervises this container (a
+      // registered one makes the wake a no-op before prepare), and an
+      // off-network verdict only comes for targets without auxiliary containers.
+      try {
+        this.#cli.run(['rm', '--force', name]);
+      } catch (error) {
+        throw normalizeDockerError(error);
+      }
+    }
+
+    // Composition existsSync-gates mount sources; re-check here so a
+    // realization cannot silently invent one (Docker mounts a missing source
+    // as a fresh empty directory — see `assertMountSourcesExist`). After the
+    // idempotency return: an existing container's mounts are already bound,
+    // and a source deleted since must not refuse adoption of a live session.
+    for (const container of spec.containers) assertMountSourcesExist(container.mounts);
+
+    const created: string[] = [];
+    try {
+      if (privateNetwork) {
+        this.#cli.run([
+          'network',
+          'create',
+          '--internal',
+          ...labelArgs(labelsForKey(spec.key, 'session-network', spec.labels)),
+          privateNetwork,
+        ]);
+        for (let i = 0; i < extra.length; i++) {
+          const container = extra[i];
+          const auxiliaryName = auxiliaryNames[i];
+          created.push(auxiliaryName);
+          this.#cli.run(containerCreateArgs(spec, container, auxiliaryName, auxiliaryNetworkArgs()));
           const alias =
-            target.kind === 'session-container' && target.role === container.role
+            spec.networkAccess.target.kind === 'session-container' && spec.networkAccess.target.role === container.role
               ? spec.networkAccess.endpoint
               : container.role;
-          await this.#cli.run(['network', 'connect', '--alias', alias, network.id, auxiliary.id]);
+          this.#cli.run(['network', 'connect', '--alias', alias, privateNetwork, auxiliaryName]);
         }
-      } catch (error) {
-        if (network) await this.#cleanup(spec.key, { kind: 'rollback', auxiliaries, network }).catch(() => {});
-        throw preparationFailure(error);
       }
-    }
-
-    for (let attempt = 0; ; attempt++) {
-      try {
-        if (network) networkArgs = ['--network', network.id];
-        const agentObject = await this.#create(spec, agent, name, networkArgs);
-        return new DockerHandle(spec.key, agentObject, this.#cli, spec, auxiliaries, network, this.#emit);
-      } catch (error) {
-        if (!network && attempt === 0 && NAME_CONFLICT.test(errorMessage(error))) {
-          const existing = await this.#existingSession(name, spec);
-          if (existing) return existing;
-          networkArgs = (await this.opts.networkArgsFor?.(spec)) ?? [];
-          assertMountSourcesExist(agent.mounts);
-          continue;
-        }
-        if (network) await this.#cleanup(spec.key, { kind: 'rollback', auxiliaries, network }).catch(() => {});
-        throw preparationFailure(error);
-      }
-    }
-  }
-
-  async #createNetwork(spec: SessionSpec): Promise<DockerObject> {
-    const name = sessionNetworkName(spec);
-    try {
-      const output = await this.#cli.run([
-        'network',
-        'create',
-        '--internal',
-        ...labelArgs(labelsForKey(spec.key, 'session-network', spec.labels)),
-        name,
-      ]);
-      return dockerObject(name, output);
+      created.push(name);
+      this.#cli.run(
+        containerCreateArgs(spec, agent, name, privateNetwork ? ['--network', privateNetwork] : networkArgs),
+      );
     } catch (error) {
-      const lineage = spec.labels['nanoclaw-container-name'];
-      if (lineage && !/already exists/i.test(errorMessage(error))) {
-        await this.#cleanup(spec.key, { kind: 'lost-response', lineage }).catch(() => {});
-      }
-      throw error;
-    }
-  }
-
-  // A timeout can occur after Docker allocated the network. Retry on the
-  // next prepare if the daemon cannot yet confirm which allocation survived.
-  async #recoverNetwork(key: SessionKey, lineage: string): Promise<void> {
-    const name = sessionNetworkName({ key });
-    const labels = [LABELS.install, LABELS.group, LABELS.session, LABELS.role].map(
-      (label) => `{{index .Labels "${label}"}}`,
-    );
-    try {
-      const result = await this.#cli.run([
-        'network',
-        'inspect',
-        name,
-        '--format',
-        [...labels, '{{.Id}}', '{{index .Labels "nanoclaw-container-name"}}', '{{len .Containers}}'].join('|'),
-      ]);
-      const [installSlug, agentGroupId, sessionId, role, id, attempt, endpoints] = result.trim().split('|');
-      if (
-        keyId({ installSlug, agentGroupId, sessionId }) === keyId(key) &&
-        role === 'session-network' &&
-        attempt === lineage &&
-        endpoints === '0'
-      ) {
-        await this.#cli.run(['network', 'rm', dockerObject(name, id).id]);
-      }
-    } catch (error) {
-      if (!NETWORK_NOT_FOUND.test(errorMessage(error))) throw normalizeDockerError(error);
-    }
-  }
-
-  async #create(
-    spec: SessionSpec,
-    container: ContainerSpec,
-    name: string,
-    networkArgs: string[],
-  ): Promise<DockerObject> {
-    if (spec.containers.length > 1) assertMountSourcesExist(container.mounts);
-    try {
-      return dockerObject(name, await this.#cli.run(containerCreateArgs(spec, container, name, networkArgs)));
-    } catch (error) {
-      // A timeout can lose the response to a successful create. Reclaim only
-      // this attempt's pending allocation. A non-forced rm preserves a
-      // container that began running between our inspect and cleanup.
-      const lineage = spec.labels['nanoclaw-container-name'];
-      if (lineage && !NAME_CONFLICT.test(errorMessage(error))) {
+      for (const createdName of created.reverse()) {
         try {
-          const entry = await this.#inspectContainer(name);
-          if (
-            entry &&
-            entry.status === 'created' &&
-            entry.lineage === lineage &&
-            entry.role === container.role &&
-            keyId(entry.key) === keyId(spec.key)
-          ) {
-            await this.#cli.run(['rm', entry.container.id]);
-          }
+          this.#cli.run(['rm', '--force', createdName]);
         } catch {
-          /* startup residue cleanup owns an unconfirmed allocation */
+          /* prepare is atomic: allocate all or leave nothing */
         }
       }
-      throw error;
-    }
-  }
-
-  // Preserve the original diagnostic on a failed prepare. If the daemon is
-  // unavailable during cleanup, finish it before reusing any of the names.
-  async #cleanup(key: SessionKey, cleanup: PreparationCleanup): Promise<void> {
-    const id = keyId(key);
-    this.#pendingCleanup.set(id, cleanup);
-    switch (cleanup.kind) {
-      case 'missing-auxiliary':
-        await cleanup.handle.stop('missing-auxiliary', 'private');
-        break;
-      case 'lost-response':
-        await this.#recoverNetwork(key, cleanup.lineage);
-        break;
-      case 'rollback':
-        for (const auxiliary of [...cleanup.auxiliaries].reverse()) {
-          try {
-            await this.#cli.run(['rm', '--force', auxiliary.id]);
-          } catch (error) {
-            if (!CONTAINER_NOT_FOUND.test(errorMessage(error))) throw normalizeDockerError(error);
-          }
-        }
+      if (privateNetwork) {
         try {
-          await this.#cli.run(['network', 'rm', cleanup.network.id]);
-        } catch (error) {
-          if (!NETWORK_NOT_FOUND.test(errorMessage(error))) throw normalizeDockerError(error);
+          this.#cli.run(['network', 'rm', privateNetwork]);
+        } catch {
+          /* prepare is atomic: allocate all or leave nothing */
         }
-        break;
+      }
+      throw normalizeDockerError(error);
     }
-    if (this.#pendingCleanup.get(id) === cleanup) this.#pendingCleanup.delete(id);
+    return new DockerHandle(spec.key, name, this.#cli, spec, auxiliaryNames, privateNetwork, this.#emit);
   }
 
   async listSessions(installSlug: string): Promise<SessionSnapshot[]> {
-    // One snapshot carries phase and role for every session container. Group
-    // by the full canonical key; ps may list auxiliaries before their agent.
-    const agents: Array<{ key: SessionKey; agent: DockerObject; phase: SessionPhase }> = [];
-    const auxiliaries = new Map<string, DockerObject[]>();
+    // Adoption contract: reconstruct handles from labels alone. `{{.State}}`
+    // rides along because `ps -a` includes exited/created containers, and a
+    // caller must be able to tell an adoptable session from a corpse without
+    // a per-handle status() round trip.
+    let out: string;
     try {
-      const out = await this.#cli.run([
+      out = this.#cli.run([
         'ps',
         '-a',
-        '--no-trunc',
         '--filter',
         `label=${LABELS.install}=${installSlug}`,
         '--filter',
-        `label=${LABELS.session}`,
+        `label=${LABELS.role}=agent`,
         '--format',
-        `{{.Names}}|{{.State}}|{{.Label "${LABELS.group}"}}|{{.Label "${LABELS.session}"}}|{{.Label "${LABELS.role}"}}|{{.ID}}`,
+        `{{.Names}}|{{.State}}|{{.Label "${LABELS.group}"}}|{{.Label "${LABELS.session}"}}`,
       ]);
-      for (const line of out.trim().split('\n')) {
-        const [name, state, agentGroupId, sessionId, role, id] = line.split('|');
-        if (!sessionId || !agentGroupId || !role) continue;
-        const key: SessionKey = { installSlug, agentGroupId, sessionId };
-        const container = dockerObject(name, id);
-        if (role === 'agent') {
-          agents.push({ key, agent: container, phase: dockerStatePhase(state) });
-        } else {
-          const index = keyId(key);
-          const group = auxiliaries.get(index) ?? [];
-          group.push(container);
-          auxiliaries.set(index, group);
-        }
-      }
     } catch (error) {
       throw normalizeDockerError(error);
     }
-    return agents.map(({ key, agent, phase }) => {
-      this.#remember(key);
-      return {
-        handle: new DockerHandle(key, agent, this.#cli, null, auxiliaries.get(keyId(key)) ?? [], undefined, this.#emit),
-        phase,
-      };
-    });
+    return out
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const [name, state, agentGroupId, sessionId] = line.split('|');
+        const key: SessionKey = { installSlug, agentGroupId, sessionId };
+        const auxiliaries = auxiliaryContainerNames(this.#cli, key);
+        this.#remember(key);
+        return {
+          handle: new DockerHandle(
+            key,
+            name,
+            this.#cli,
+            null,
+            auxiliaries,
+            auxiliaries.length > 0 ? sessionNetworkName({ key }) : undefined,
+            this.#emit,
+          ),
+          phase: dockerStatePhase(state),
+        };
+      });
   }
 
   watchSessions(installSlug: string, onEvent: (event: SessionEvent) => void): SessionWatch {
@@ -489,44 +373,45 @@ export class DockerSessionDriver implements SessionDriver {
     for (const subscriber of watch.subscribers) subscriber(event);
   };
 
-  async #removeResidue(installSlug: string, kind: 'inactive' | 'pre-seam'): Promise<string[]> {
-    const args = ['ps'];
-    if (kind === 'inactive') args.push('-a');
-    args.push('--no-trunc', '--filter', `label=${LABELS.install}=${installSlug}`);
-    if (kind === 'inactive')
-      args.push('--filter', 'status=exited', '--filter', 'status=created', '--filter', 'status=dead');
-    const out = await this.#cli.run([
-      ...args,
-      '--format',
-      `{{.Names}}|{{.Label "${LABELS.session}"}}|{{.Label "${LABELS.role}"}}|{{.ID}}`,
-    ]);
-    const stale = out
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => line.split('|'))
-      .filter(([, sessionId, role]) => (kind === 'inactive' || !sessionId) && !isGatewayOwned(sessionId, role))
-      .map(([name, , , id]) => dockerObject(name, id));
-    for (const { id } of stale) {
-      try {
-        await this.#cli.run(['rm', '--force', id]);
-      } catch {
-        /* already gone */
-      }
-    }
-    return stale.map(({ name }) => name);
-  }
-
   /**
    * Residue a stopped session cannot clean up itself: install-labeled networks
    * whose containers are already gone. `stop()` is full teardown for a live
    * session; this covers a host that died between the two.
    */
   async reapResidue(installSlug: string): Promise<void> {
+    // Containers first: an auxiliary container whose host died has no owner left
+    // to close it. Only non-running ones — an adopted session's are still serving it.
     // A stopped gateway is kept: removing it leaves nothing to recreate it.
     try {
-      const names = await this.#removeResidue(installSlug, 'inactive');
-      if (names.length > 0) log.info('Removed orphaned containers', { count: names.length, names });
+      const out = this.#cli.run([
+        'ps',
+        '-a',
+        '--filter',
+        `label=${LABELS.install}=${installSlug}`,
+        '--filter',
+        'status=exited',
+        '--filter',
+        'status=created',
+        '--filter',
+        'status=dead',
+        '--format',
+        `{{.Names}}|{{.Label "${LABELS.session}"}}|{{.Label "${LABELS.role}"}}`,
+      ]);
+      const stale = out
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => line.split('|'))
+        .filter(([, sessionId, role]) => !isGatewayOwned(sessionId, role))
+        .map(([name]) => name);
+      for (const name of stale) {
+        try {
+          this.#cli.run(['rm', '--force', validateRuntimeName(name, 'container')]);
+        } catch {
+          /* already gone */
+        }
+      }
+      if (stale.length > 0) log.info('Removed orphaned containers', { count: stale.length, names: stale });
     } catch (err) {
       log.warn('Failed to clean up orphaned containers', { err });
     }
@@ -535,39 +420,51 @@ export class DockerSessionDriver implements SessionDriver {
     // Gateway-owned containers are the one session-less kind that must survive
     // driver reconciliation.
     try {
-      const names = await this.#removeResidue(installSlug, 'pre-seam');
-      if (names.length > 0) log.info('Stopped pre-seam containers', { count: names.length, names });
+      const out = this.#cli.run([
+        'ps',
+        '--filter',
+        `label=${LABELS.install}=${installSlug}`,
+        '--format',
+        `{{.Names}}|{{.Label "${LABELS.session}"}}|{{.Label "${LABELS.role}"}}`,
+      ]);
+      const preSeam = out
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => line.split('|'))
+        .filter(([, sessionId, role]) => !sessionId && !isGatewayOwned(sessionId, role))
+        .map(([name]) => name);
+      for (const name of preSeam) {
+        try {
+          this.#cli.run(['rm', '--force', validateRuntimeName(name, 'container')]);
+        } catch {
+          /* already gone */
+        }
+      }
+      if (preSeam.length > 0) log.info('Stopped pre-seam containers', { count: preSeam.length, names: preSeam });
     } catch (err) {
       log.warn('Failed to clean up pre-seam containers', { err });
     }
 
-    let networks: DockerObject[];
+    let names: string[] = [];
     try {
-      const out = await this.#cli.run([
+      const out = this.#cli.run([
         'network',
         'ls',
-        '--no-trunc',
         '--filter',
         `label=${LABELS.install}=${installSlug}`,
         '--format',
-        '{{.Name}}|{{.ID}}',
+        '{{.Name}}',
       ]);
-      networks = out
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => {
-          const [name, id] = line.split('|');
-          return dockerObject(name, id);
-        });
+      names = out.trim().split('\n').filter(Boolean);
     } catch (err) {
       log.warn('Failed to list install-owned networks', { err });
       return;
     }
     const removed: string[] = [];
-    for (const { name, id } of networks) {
+    for (const name of names) {
       try {
-        await this.#cli.run(['network', 'rm', id]);
+        this.#cli.run(['network', 'rm', validateRuntimeName(name, 'network')]);
         removed.push(name);
       } catch {
         /* still in use by a live session, or already gone */
@@ -576,139 +473,75 @@ export class DockerSessionDriver implements SessionDriver {
     if (removed.length > 0) log.info('Removed orphaned networks', { count: removed.length, names: removed });
   }
 
-  async #inspectContainer(name: string) {
+  /**
+   * Name-existence alone cannot answer "is this MY session": the name is
+   * key-derived, but a foreign container can wear it — another install sharing
+   * this daemon whose truncated identity collides, or an operator's hand-made
+   * container. Adopting one by name would attach this session to a runtime it
+   * does not own, so the canonical labels are verified and a mismatch refuses
+   * loudly instead of aliasing.
+   */
+  #existingSession(name: string, key: SessionKey): boolean {
+    let out: string;
     try {
-      const labels = [LABELS.install, LABELS.group, LABELS.session, LABELS.role].map(
-        (label) => `{{index .Config.Labels "${label}"}}`,
-      );
-      const out = await this.#cli.run([
+      out = this.#cli.run([
         'inspect',
-        '--type',
-        'container',
         '--format',
-        [...labels, '{{.Id}}', '{{index .Config.Labels "nanoclaw-container-name"}}', '{{.State.Status}}'].join('|'),
+        `{{index .Config.Labels "${LABELS.install}"}}|{{index .Config.Labels "${LABELS.group}"}}|{{index .Config.Labels "${LABELS.session}"}}`,
         name,
       ]);
-      const [installSlug, agentGroupId, sessionId, role, id, lineage, status] = out.trim().split('|');
-      return {
-        key: { installSlug, agentGroupId, sessionId },
-        role,
-        container: dockerObject(name, id),
-        lineage,
-        status,
-      };
-    } catch (error) {
-      if (CONTAINER_NOT_FOUND.test(errorMessage(error))) return undefined;
-      throw normalizeDockerError(error);
+    } catch {
+      return false;
     }
-  }
-
-  /** Never adopt or remove a name collision without proving ownership. */
-  async #existingSession(name: string, spec: SessionSpec): Promise<SessionHandle | undefined> {
-    const entry = await this.#inspectContainer(name);
-    if (!entry) return undefined;
-    const key = spec.key;
-    if (keyId(entry.key) !== keyId(key) || entry.role !== 'agent') {
-      log.warn('Container name collision: existing container is not this session', {
-        containerName: name,
-        wanted: key,
-        found: { ...entry.key, role: entry.role },
-      });
-      throw asFailureError({ kind: 'unknown', retryable: false, opaqueRef: `name-collision-${name}` });
-    }
-    if (spec.containers.length > 1) {
-      const all = await this.listSessions(key.installSlug);
-      const existing = all.find(
-        ({ handle }) => handle instanceof DockerHandle && handle.agent.id === entry.container.id,
-      )?.handle;
-      if (!(existing instanceof DockerHandle)) return undefined;
-      const available = new Set(existing.auxiliaries.map((auxiliary) => auxiliary.name));
-      for (const { role } of spec.containers) {
-        if (role !== 'agent' && !available.has(auxiliaryContainerName(spec, role))) {
-          await this.#cleanup(key, { kind: 'missing-auxiliary', handle: existing });
-          throw asFailureError({ kind: 'runtime-unavailable', retryable: true });
-        }
-      }
-      return existing;
-    }
-    const handle = new DockerHandle(key, entry.container, this.#cli, null, [], undefined, this.#emit);
-    try {
-      if ((await this.reconcileNetworkAccess(spec.networkAccess, handle)) !== 'restart') return handle;
-    } catch (error) {
-      log.warn('Network check failed for existing container', { containerName: name, error });
-    }
-    log.warn('Replacing existing container that is not on the required network', { containerName: name });
-    try {
-      await this.#cli.run(['rm', '--force', handle.agent.id]);
-    } catch (error) {
-      if (!CONTAINER_NOT_FOUND.test(errorMessage(error))) throw normalizeDockerError(error);
-    }
-    return undefined;
+    const [install, group, session] = out.trim().split('|');
+    if (install === key.installSlug && group === key.agentGroupId && session === key.sessionId) return true;
+    log.warn('Container name collision: existing container is not this session', {
+      containerName: name,
+      wanted: key,
+      found: { install, group, session },
+    });
+    throw asFailureError({ kind: 'unknown', retryable: false, opaqueRef: `name-collision-${name}` });
   }
 }
 
-type DockerLifecycle =
-  | { phase: 'prepared' | 'started' | 'incomplete' | 'stopped' }
-  | { phase: 'starting' | 'stopping'; task: Promise<void> };
-
 class DockerHandle implements SessionHandle {
   #proc: SupervisedProcess | null = null;
-  #state: DockerLifecycle = { phase: 'prepared' };
-  /** Remove the main container first, then auxiliaries in reverse order. */
-  readonly #remaining: DockerObject[];
+  /** Log hygiene only — events are never intent-filtered here (that is the hub's job). */
+  #stopping = false;
+  /** In-flight teardown only; cleared when it settles. Progress lives in the flags below. */
+  #stopPromise: Promise<void> | undefined;
+  #mainContainerRemoved = false;
+  readonly #removedAuxiliaryNames = new Set<string>();
+  #privateNetworkRemoved = false;
   /** Exit code the attach process observed; undefined until it exits. */
   #attachExitCode: number | null | undefined;
   readonly #stderrTail: string[] = [];
 
   constructor(
     readonly key: SessionKey,
-    readonly agent: DockerObject,
+    readonly name: string,
     private readonly cli: Cli,
     /** Present only between prepare and start; null for an adopted handle. */
     private readonly pendingSpec: SessionSpec | null,
-    readonly auxiliaries: readonly DockerObject[],
-    private privateNetwork: DockerObject | undefined,
+    private readonly auxiliaryNames: readonly string[],
+    private readonly privateNetwork: string | undefined,
     private readonly emit: (event: SessionEvent) => void,
-  ) {
-    this.#remaining = [agent, ...[...auxiliaries].reverse()];
-  }
+  ) {}
 
-  get name(): string {
-    return this.agent.name;
-  }
-
-  get #stopping(): boolean {
-    return this.#state.phase === 'stopping' || this.#state.phase === 'incomplete' || this.#state.phase === 'stopped';
-  }
-
-  start(): Promise<void> {
-    if (this.#state.phase === 'starting') return this.#state.task;
-    if (this.#state.phase === 'started') return Promise.resolve();
-    if (this.#stopping) return Promise.reject(new Error('Session stopped before agent start'));
-    const task = Promise.resolve()
-      .then(() => this.#start())
-      .finally(() => {
-        if (this.#state.phase === 'starting') this.#state = { phase: this.#proc ? 'started' : 'prepared' };
-      });
-    this.#state = { phase: 'starting', task };
-    return task;
-  }
-
-  async #start(): Promise<void> {
-    for (const auxiliary of this.auxiliaries) {
-      if (this.#stopping) throw new Error('Session stopped before auxiliary start');
+  async start(): Promise<void> {
+    if (this.#proc) return; // idempotent
+    for (const auxiliary of this.auxiliaryNames) {
       try {
-        await this.cli.run(['start', auxiliary.id]);
+        this.cli.run(['start', auxiliary]);
       } catch (error) {
         throw normalizeDockerError(error);
       }
     }
-    if (this.#stopping) throw new Error('Session stopped before agent start');
     // `start --attach` is the supervision channel: it exits with the container's
     // exit code and streams the stderr that explains a boot failure. A container
     // that dies at boot (unknown provider, missing binary, bad config) explains
     // itself only here, so keep a tail and surface it at warn on a non-zero exit.
-    const proc = this.cli.start(['start', '--attach', this.agent.id]);
+    const proc = this.cli.start(['start', '--attach', this.name]);
     this.#proc = proc;
     proc.onStderr((line) => {
       log.debug(line, { container: this.name });
@@ -729,9 +562,7 @@ class DockerHandle implements SessionHandle {
   async status(): Promise<SessionStatus> {
     let state: string;
     try {
-      state = (
-        await this.cli.run(['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}', this.agent.id])
-      ).trim();
+      state = this.cli.run(['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}', this.name]).trim();
     } catch {
       // `--rm` means an exited container has already been removed; the attach
       // exit code is the only record of how it ended. A host-requested stop is
@@ -756,11 +587,10 @@ class DockerHandle implements SessionHandle {
     }
     const [status, exit] = state.split('|');
     if (status === 'running') {
-      for (const auxiliary of this.auxiliaries) {
+      for (const auxiliary of this.auxiliaryNames) {
         try {
-          const [auxStatus, auxExit] = (
-            await this.cli.run(['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}', auxiliary.id])
-          )
+          const [auxStatus, auxExit] = this.cli
+            .run(['inspect', '--format', '{{.State.Status}}|{{.State.ExitCode}}', auxiliary])
             .trim()
             .split('|');
           if (auxStatus !== 'running') {
@@ -787,103 +617,86 @@ class DockerHandle implements SessionHandle {
   }
 
   /**
-   * Claim stop before awaiting an auxiliary start. That start checks the
-   * intent before launching the agent, and teardown waits for its last
-   * command before removing anything. Independent handles use immutable IDs
-   * so a late stop cannot touch a successor that reused the name.
+   * Full teardown. That this blocks until the container is gone is an
+   * implementation behavior (it happens to serialize workspace single-writer
+   * during termination), not a contract guarantee — see `SessionHandle.stop`.
+   *
+   * Concurrent stops share one in-flight teardown: the removal poll yields, and
+   * a second teardown could finish first and see a successor reuse this
+   * container name. Completed steps are remembered per handle, so a later stop
+   * never re-runs them and a failed teardown retries only what is left
+   * (container-runner's finishAndResolve relies on that). The memory is
+   * per-handle only: handles built independently by listSessions do not share it.
    */
-  stop(reason: string, network: 'private' | 'shared' = this.auxiliaries.length ? 'private' : 'shared'): Promise<void> {
-    if (this.#state.phase === 'stopping') {
+  stop(reason: string): Promise<void> {
+    if (this.#stopPromise) {
       log.info('Stopping session container', { containerName: this.name, reason, joined: true });
-      return this.#state.task;
+      return this.#stopPromise;
     }
     log.info('Stopping session container', { containerName: this.name, reason });
-    // A previous attempt removed the agent, but its attach helper may linger.
-    if (this.#remaining[0] !== this.agent && this.#proc && this.#attachExitCode === undefined) this.#proc.kill();
-    if (this.#state.phase === 'stopped') return Promise.resolve();
-    const starting = this.#state.phase === 'starting' ? this.#state.task : Promise.resolve();
-    const task = starting
-      .catch(() => {})
-      .then(() => this.#teardown(network))
-      .then(
-        () => {
-          this.#state = { phase: 'stopped' };
-        },
-        (error: unknown) => {
-          this.#state = { phase: 'incomplete' };
-          throw error;
-        },
-      );
-    this.#state = { phase: 'stopping', task };
-    return task;
+    const teardown = this.#teardown().finally(() => {
+      if (this.#stopPromise === teardown) this.#stopPromise = undefined;
+    });
+    this.#stopPromise = teardown;
+    return teardown;
   }
 
-  async #teardown(network: 'private' | 'shared'): Promise<void> {
-    // A ps snapshot has no network IDs. Before ending an adopted session,
-    // pin its network by checking for one of this handle's exact endpoints.
-    let networkFailure: Error | undefined;
-    if (!this.privateNetwork && network === 'private' && this.#remaining.length) {
-      const name = sessionNetworkName(this);
+  async #teardown(): Promise<void> {
+    this.#stopping = true;
+    if (this.#mainContainerRemoved) {
+      // Removed by an earlier stop; the attach process may still be alive.
+      if (this.#proc && this.#attachExitCode === undefined) this.#proc.kill();
+    } else {
+      const grace = String(this.pendingSpec?.stopGraceSeconds ?? 1);
       try {
-        const output = await this.cli.run([
-          'network',
-          'inspect',
-          name,
-          '--format',
-          '{{.Id}}|{{range $id, $_ := .Containers}}{{$id}} {{end}}',
-        ]);
-        const [id, endpoints] = output.trim().split('|');
-        const owners = new Set(endpoints?.split(/\s+/));
-        if (this.#remaining.some((container) => owners.has(container.id))) this.privateNetwork = dockerObject(name, id);
-      } catch (error) {
-        // Stop the agent even on failure. Preserve an endpoint so the host's
-        // next teardown attempt can still establish which network we own.
-        if (!NETWORK_NOT_FOUND.test(errorMessage(error))) {
-          networkFailure = this.#teardownError(error, { networkName: name });
-          // With a missing gateway the isolated agent is the only proof
-          // left. Keep it until a retry can identify the private network.
-          if (!this.auxiliaries.length) throw networkFailure;
-        }
-      }
-    }
-
-    for (let container = this.#remaining[0]; container; container = this.#remaining[0]) {
-      if (networkFailure && container !== this.agent) throw networkFailure;
-      const grace = container === this.agent ? (this.pendingSpec?.stopGraceSeconds ?? 1) : 1;
-      try {
-        await this.cli.run(['stop', '-t', String(grace), container.id]);
+        this.cli.run(['stop', '-t', grace, this.name]);
       } catch {
-        if (container === this.agent) this.#proc?.kill();
+        // Already gone, or the daemon refused: fall back to killing the attach
+        // process so supervision never hangs waiting for an exit that cannot come.
+        this.#proc?.kill();
       }
       try {
-        await this.cli.run(['rm', '--force', container.id]);
+        this.cli.run(['rm', '--force', this.name]);
       } catch (error) {
-        await this.#removeAfterFailure(container, error);
+        await this.#removeAfterFailure(this.name, error);
       }
-      this.#remaining.shift();
+      this.#mainContainerRemoved = true;
     }
-    if (this.privateNetwork) {
+    for (const auxiliary of [...this.auxiliaryNames].reverse()) {
+      if (this.#removedAuxiliaryNames.has(auxiliary)) continue;
       try {
-        await this.cli.run(['network', 'rm', this.privateNetwork.id]);
+        this.cli.run(['stop', '-t', '1', auxiliary]);
+      } catch {
+        /* already gone */
+      }
+      try {
+        this.cli.run(['rm', '--force', auxiliary]);
+      } catch (error) {
+        await this.#removeAfterFailure(auxiliary, error);
+      }
+      this.#removedAuxiliaryNames.add(auxiliary);
+    }
+    if (this.privateNetwork && !this.#privateNetworkRemoved) {
+      try {
+        this.cli.run(['network', 'rm', this.privateNetwork]);
       } catch (error) {
         if (!NETWORK_NOT_FOUND.test(errorMessage(error))) {
-          throw this.#teardownError(error, { networkName: this.privateNetwork.name });
+          throw this.#teardownError(error, { networkName: this.privateNetwork });
         }
       }
+      this.#privateNetworkRemoved = true;
     }
   }
 
-  /** Container status by full ID. A missing container returns `null`, other failures throw. */
-  async #probeStatus(container: DockerObject, timeoutMs?: number): Promise<string | null> {
+  /** Container status from an exact-name inspect; `null` when the container is gone. Other failures throw. */
+  #probeStatus(name: string, timeoutMs?: number): string | null {
     try {
-      return (
-        await this.cli.run(['inspect', '--type', 'container', '--format', '{{.State.Status}}', container.id], {
-          timeoutMs,
-        })
-      ).trim();
+      return this.cli
+        .run(['inspect', '--type', 'container', '--format', '{{.State.Status}}', name], { timeoutMs })
+        .trim();
     } catch (probeError) {
       if (CONTAINER_NOT_FOUND.test(errorMessage(probeError))) return null;
-      throw this.#teardownError(probeError, { containerName: container.name });
+      throw this.#teardownError(probeError, { containerName: name });
     }
   }
 
@@ -891,28 +704,27 @@ class DockerHandle implements SessionHandle {
    * `rm --force` failed. Only Docker's "removal already in progress" error is
    * waited out; anything else gets a single existence probe and no sleep.
    */
-  async #removeAfterFailure(container: DockerObject, error: unknown): Promise<void> {
+  async #removeAfterFailure(name: string, error: unknown): Promise<void> {
     const message = errorMessage(error);
     if (CONTAINER_NOT_FOUND.test(message)) return;
     if (!REMOVAL_IN_PROGRESS.test(message)) {
-      if ((await this.#probeStatus(container)) === null) return;
-      throw this.#teardownError(error, { containerName: container.name });
+      if (this.#probeStatus(name) === null) return;
+      throw this.#teardownError(error, { containerName: name });
     }
     // Monotonic elapsed-time deadline: Docker call latency counts against the budget, not just the sleeps.
     const deadline = performance.now() + REMOVAL_WAIT_BUDGET_MS;
     const callTimeoutMs = () => Math.max(Math.ceil(deadline - performance.now()), REMOVAL_PROBE_FLOOR_MS);
     for (let step = 0; ; step++) {
-      const status = await this.#probeStatus(container, callTimeoutMs());
+      const status = this.#probeStatus(name, callTimeoutMs());
       if (status === null) return;
       if (status !== 'removing') {
         try {
-          await this.cli.run(['rm', '--force', container.id], { timeoutMs: callTimeoutMs() });
+          this.cli.run(['rm', '--force', name], { timeoutMs: callTimeoutMs() });
           return;
         } catch (retryError) {
           const retryMessage = errorMessage(retryError);
           if (CONTAINER_NOT_FOUND.test(retryMessage)) return;
-          if (!REMOVAL_IN_PROGRESS.test(retryMessage))
-            throw this.#teardownError(retryError, { containerName: container.name });
+          if (!REMOVAL_IN_PROGRESS.test(retryMessage)) throw this.#teardownError(retryError, { containerName: name });
         }
       }
       // The loop also probes once at the full budget, so a removal that finishes during the last sleep is seen.
@@ -921,7 +733,7 @@ class DockerHandle implements SessionHandle {
       const scheduledInterval = REMOVAL_WAIT_INTERVALS_MS[Math.min(step, REMOVAL_WAIT_INTERVALS_MS.length - 1)]!;
       await new Promise((resolve) => setTimeout(resolve, Math.min(scheduledInterval, remainingMs)));
     }
-    throw this.#teardownError(error, { containerName: container.name });
+    throw this.#teardownError(error, { containerName: name });
   }
 
   /**
@@ -947,8 +759,8 @@ class DockerHandle implements SessionHandle {
   execSpec(command: string[]): SessionExecSpec {
     return {
       bin: 'docker',
-      argsTty: ['exec', '-it', this.agent.id, ...command],
-      argsPlain: ['exec', '-i', this.agent.id, ...command],
+      argsTty: ['exec', '-it', this.name, ...command],
+      argsPlain: ['exec', '-i', this.name, ...command],
     };
   }
 }
@@ -1016,10 +828,7 @@ export function dockerEventToSessionEvent(doc: unknown, installSlug: string): Se
 export function agentContainerName(spec: Pick<SessionSpec, 'key'>): string {
   const raw = `${spec.key.installSlug}-${spec.key.sessionId}`.replaceAll(/[^a-zA-Z0-9_.-]/g, '-');
   if (raw.length <= 48) return `ncl-${raw}`;
-  const hash = createHash('sha256')
-    .update(`${spec.key.installSlug}\u0000${spec.key.sessionId}`)
-    .digest('hex')
-    .slice(0, 8);
+  const hash = createHash('sha256').update(`${spec.key.installSlug} ${spec.key.sessionId}`).digest('hex').slice(0, 8);
   return `ncl-${raw.slice(0, 39)}-${hash}`;
 }
 
@@ -1039,25 +848,42 @@ export function auxiliaryNetworkArgs(platform: NodeJS.Platform = os.platform()):
   return ['--network', 'bridge', ...(platform === 'linux' ? ['--add-host=host.docker.internal:host-gateway'] : [])];
 }
 
-/** A single container inspect can verify both sides of the gateway hop. */
-async function attachedNetworks(cli: Cli, id: string, gateway?: string): Promise<NetworkAttachment[]> {
+function auxiliaryContainerNames(cli: Cli, key: SessionKey): string[] {
   try {
-    const out = await cli.run([
-      'inspect',
-      '--type',
-      'container',
-      '--format',
-      '{{.Name}}|{{json .NetworkSettings.Networks}}',
-      id,
-      ...(gateway ? [validateRuntimeName(gateway, 'gateway')] : []),
-    ]);
-    return out
+    return cli
+      .run([
+        'ps',
+        '-a',
+        '--filter',
+        `label=${LABELS.install}=${key.installSlug}`,
+        '--filter',
+        `label=${LABELS.group}=${key.agentGroupId}`,
+        '--filter',
+        `label=${LABELS.session}=${key.sessionId}`,
+        '--format',
+        `{{.Names}}|{{.Label "${LABELS.role}"}}`,
+      ])
       .trim()
       .split('\n')
-      .map((row) => {
-        const [name, networks] = row.split('|');
-        return { name: name.replace(/^\//, ''), networks: JSON.parse(networks) as NetworkAttachment['networks'] };
-      });
+      .filter(Boolean)
+      .map((line) => line.split('|'))
+      .filter(([, role]) => role !== 'agent')
+      .map(([name]) => validateRuntimeName(name, 'container'));
+  } catch {
+    return [];
+  }
+}
+
+/** The networks a container is attached to. Throws when they cannot be read. */
+function attachedNetworks(cli: Cli, name: string): string[] {
+  try {
+    const out = cli.run([
+      'inspect',
+      '--format',
+      '{{json .NetworkSettings.Networks}}',
+      validateRuntimeName(name, 'container'),
+    ]);
+    return Object.keys((JSON.parse(out) as Record<string, unknown> | null) ?? {});
   } catch (error) {
     throw normalizeDockerError(error);
   }
@@ -1147,12 +973,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function preparationFailure(error: unknown): Error {
-  // A host-side mount check can fail even after Docker created the network.
-  if (error instanceof Error && 'kind' in error && error.kind === 'spec-invalid') return error;
-  return normalizeDockerError(error);
-}
-
 export function normalizeDockerError(error: unknown): Error & SessionFailure {
   const msg = error instanceof Error ? error.message : String(error);
   const failure: SessionFailure = /manifest unknown|pull access denied|not found: manifest|No such image/i.test(msg)
@@ -1185,9 +1005,9 @@ export function assertMountSourcesExist(mounts: readonly MountSpec[]): void {
 }
 
 /** Ensure the container runtime is reachable. Fatal at startup — agents cannot run without it. */
-export async function ensureDockerRunning(cli: Cli = realCli('docker')): Promise<void> {
+export function ensureDockerRunning(cli: Cli = realCli('docker')): void {
   try {
-    await cli.run(['info'], { timeoutMs: 10_000 });
+    cli.run(['info'], { timeoutMs: 10_000 });
     log.debug('Container runtime already running');
   } catch (err) {
     log.error('Failed to reach container runtime', { err });

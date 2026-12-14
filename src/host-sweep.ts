@@ -102,7 +102,7 @@ export function startHostSweep(): void {
       // lockdown is disabled.
       'singleton:egress-reheal': async () => {
         try {
-          await ensureEgressNetwork();
+          ensureEgressNetwork();
         } catch (err) {
           log.error('Egress lockdown re-heal failed', { err });
         }

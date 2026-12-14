@@ -54,9 +54,9 @@ beforeEach(() => {
     });
   vi.mocked(ensureEgressNetwork)
     .mockReset()
-    .mockImplementation(async () => {
+    .mockImplementation(() => {
       order.push('egress');
-      return 'a'.repeat(64);
+      return true;
     });
   vi.mocked(sweepAwaitingReasonRejects)
     .mockReset()
@@ -99,21 +99,6 @@ afterEach(async () => {
 });
 
 describe('sweep over the workqueue', () => {
-  it('drains a failed asynchronous egress check before re-arming', async () => {
-    let fail!: (error: Error) => void;
-    vi.mocked(ensureEgressNetwork).mockImplementationOnce(
-      () =>
-        new Promise((_resolve, reject) => {
-          fail = reject;
-        }),
-    );
-    startHostSweep();
-    await vi.waitFor(() => expect(retryPendingAdoptions).toHaveBeenCalledOnce());
-    expect(sweepCallbacks).toHaveLength(0);
-    fail(new Error('daemon unavailable'));
-    await vi.waitFor(() => expect(sweepCallbacks).toHaveLength(1));
-  });
-
   it('reconciles each active session exactly once per tick, in order, then re-arms', async () => {
     await runSweepTick();
 

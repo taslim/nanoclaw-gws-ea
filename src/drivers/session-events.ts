@@ -71,7 +71,6 @@ function idOf(key: SessionKey): string {
 }
 
 interface KeyState {
-  preparationGeneration: number;
   /** Latest inner (unwrapped) handle for this key — the truth-read channel. */
   handle: SessionHandle;
   cb: ((failure?: SessionFailure) => void) | null;
@@ -86,50 +85,32 @@ interface KeyState {
 
 class SessionEventsHub {
   readonly #states = new Map<string, KeyState>();
-  #preparations = 0;
   readonly #watches = new Map<string, SessionWatch>();
 
   constructor(private readonly driver: SessionDriver) {}
 
-  #newState(handle: SessionHandle, preparationGeneration: number): KeyState {
-    return {
-      preparationGeneration,
+  /** A fresh incarnation resets the key: fired/stop-intent belong to the old one. */
+  trackPrepared(handle: SessionHandle): void {
+    this.#states.set(idOf(handle.key), {
       handle,
       cb: null,
       stopIntent: false,
       fired: false,
       verifying: false,
       recheck: false,
-    };
-  }
-
-  /** A fresh incarnation resets the key: fired/stop-intent belong to the old one. */
-  trackPrepared(handle: SessionHandle): KeyState {
-    const state = this.#newState(handle, ++this.#preparations);
-    this.#states.set(idOf(handle.key), state);
-    return state;
-  }
-
-  async listSessions(installSlug: string): Promise<SupervisedSnapshot[]> {
-    const generationAtListStart = this.#preparations;
-    const snapshots = await this.driver.listSessions(installSlug);
-    return snapshots.map((snapshot) => {
-      const handle = snapshot.handle;
-      const key = idOf(handle.key);
-      const current = this.#states.get(key);
-      const state =
-        current && current.preparationGeneration <= generationAtListStart
-          ? current
-          : this.#newState(handle, generationAtListStart);
-      state.handle = handle;
-      if (!current) this.#states.set(key, state);
-      return { ...snapshot, handle: new HubHandle(handle, this, state) };
     });
   }
 
-  arm(state: KeyState, cb: (failure?: SessionFailure) => void): void {
-    const key = state.handle.key;
-    if (this.#states.get(idOf(key)) !== state) return;
+  /** A listed handle refreshes the truth-read channel without resetting state. */
+  trackListed(handle: SessionHandle): void {
+    const state = this.#states.get(idOf(handle.key));
+    if (state) state.handle = handle;
+    else this.trackPrepared(handle);
+  }
+
+  arm(key: SessionKey, cb: (failure?: SessionFailure) => void): void {
+    const state = this.#states.get(idOf(key));
+    if (!state) return; // only handles this hub wrapped can register
     state.cb = cb;
     this.#ensureWatch(key.installSlug);
     if (state.pending) {
@@ -140,8 +121,9 @@ class SessionEventsHub {
   }
 
   /** Intent first: events the teardown itself provokes must already be suppressed. */
-  markStopIntent(state: KeyState): void {
-    state.stopIntent = true;
+  markStopIntent(key: SessionKey): void {
+    const state = this.#states.get(idOf(key));
+    if (state) state.stopIntent = true;
   }
 
   async resync(installSlug: string): Promise<void> {
@@ -217,9 +199,8 @@ class SessionEventsHub {
 
 class HubHandle implements SupervisedHandle {
   constructor(
-    readonly inner: SessionHandle,
+    private readonly inner: SessionHandle,
     private readonly hub: SessionEventsHub,
-    private readonly state: KeyState,
   ) {}
 
   get key(): SessionKey {
@@ -238,11 +219,11 @@ class HubHandle implements SupervisedHandle {
     return this.inner.execSpec(command);
   }
   stop(reason: string): Promise<void> {
-    this.hub.markStopIntent(this.state);
+    this.hub.markStopIntent(this.inner.key);
     return this.inner.stop(reason);
   }
   onTerminal(cb: (failure?: SessionFailure) => void): void {
-    this.hub.arm(this.state, cb);
+    this.hub.arm(this.inner.key, cb);
   }
 }
 
@@ -258,15 +239,19 @@ export function withSessionEvents(driver: SessionDriver): SessionEventsDriver {
     capabilities: () => driver.capabilities(),
     prepare: async (spec) => {
       const handle = await driver.prepare(spec);
-      return new HubHandle(handle, hub, hub.trackPrepared(handle));
+      hub.trackPrepared(handle);
+      return new HubHandle(handle, hub);
     },
-    listSessions: (installSlug) => hub.listSessions(installSlug),
+    listSessions: async (installSlug) =>
+      (await driver.listSessions(installSlug)).map((snapshot): SupervisedSnapshot => {
+        hub.trackListed(snapshot.handle);
+        return { ...snapshot, handle: new HubHandle(snapshot.handle, hub) };
+      }),
     watchSessions: (installSlug, onEvent) => driver.watchSessions(installSlug, onEvent),
     resync: (installSlug) => hub.resync(installSlug),
   };
   if (driver.reconcileNetworkAccess)
-    wrapped.reconcileNetworkAccess = (access, handle) =>
-      driver.reconcileNetworkAccess!(access, handle instanceof HubHandle ? handle.inner : handle);
+    wrapped.reconcileNetworkAccess = (access, handle) => driver.reconcileNetworkAccess!(access, handle);
   if (driver.ensureReady) wrapped.ensureReady = (): Promise<void> => driver.ensureReady!();
   if (driver.reapResidue) wrapped.reapResidue = (installSlug): Promise<void> => driver.reapResidue!(installSlug);
   return wrapped;
