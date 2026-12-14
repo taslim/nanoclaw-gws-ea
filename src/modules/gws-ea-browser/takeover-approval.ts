@@ -2061,6 +2061,7 @@ export async function handbackErrand(input: {
 
     const result = await coordinator.handbackContinue(input.errandId, input.expectedEpoch, input.now, {
       possibleSubmission: input.possibleSubmission,
+      clearPrincipalTouchUnknown: input.possibleSubmission !== true,
     });
     if (result.ok) {
       errandControlHooks.onStateChange?.(result.errand);

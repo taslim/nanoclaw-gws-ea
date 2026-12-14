@@ -1,5 +1,4 @@
 import { recordPendingCalendarChange } from '../gws-ea-meetings/week/pending-changes.js';
-import { interceptBrowserReceiptMail } from '../gws-ea-browser/receipts.js';
 import { loadTimeline, zoneAt, type Timeline } from '../gws-ea-whereabouts/timeline.js';
 /**
  * Where each message goes: to the part allowed to write to everyone who can
@@ -442,20 +441,15 @@ async function fetchAttachment(gmail: GmailApi, messageId: string, attachmentId:
 }
 
 async function fetchFiles(gmail: GmailApi, mail: ParsedMail): Promise<Files> {
-  const results = await Promise.all(
-    mail.attachments.map(async (file) => {
-      const data =
-        file.size > MAX_ATTACHMENT_BYTES
-          ? undefined
-          : (file.data ??
-            (file.attachmentId === undefined ? undefined : await fetchAttachment(gmail, mail.id, file.attachmentId)));
-      const bytes = data === undefined ? undefined : Buffer.from(data, 'base64url');
-      return { file, bytes };
-    }),
-  );
   const staged: StagedFile[] = [];
   const unfetched: { name: string; size: number }[] = [];
-  for (const { file, bytes } of results) {
+  for (const file of mail.attachments) {
+    const data =
+      file.size > MAX_ATTACHMENT_BYTES
+        ? undefined
+        : (file.data ??
+          (file.attachmentId === undefined ? undefined : await fetchAttachment(gmail, mail.id, file.attachmentId)));
+    const bytes = data === undefined ? undefined : Buffer.from(data, 'base64url');
     if (bytes === undefined || bytes.length > MAX_ATTACHMENT_BYTES) {
       unfetched.push({ name: file.filename || 'unnamed', size: file.size });
       continue;
@@ -1042,20 +1036,6 @@ export async function routeMail(
   if (verdict.kind === 'principal') {
     await clearUnsignedNotices(verdict.address);
   } else {
-    if (!isBounce(mail)) {
-      const receipt = await interceptBrowserReceiptMail({
-        mail,
-        verdict,
-        gmail: runtime.gmail,
-        at: context.at,
-        isAutomatedMail: isPreBounceAutomated(mail) || isAutomated(mail),
-        checkRateLimit: (senderKey) =>
-          options.limited ? overRateLimit(senderKey, context.at) : Promise.resolve(false),
-      });
-      if (receipt.kind === 'rate-limited') return settled('rate-limited');
-      if (receipt.kind === 'captured') return settled('private-receipt');
-      if (receipt.kind === 'unmatched-recorded') return settled('automated');
-    }
     if (isPreBounceAutomated(mail)) return settled('automated');
     if (isBounce(mail)) return routeBounce(mail, verdict, context);
   }

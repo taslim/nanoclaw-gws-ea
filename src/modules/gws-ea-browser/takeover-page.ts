@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, rm, rmdir, unlink } from 'node:fs/promises';
-import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
+import type { IncomingMessage, RequestListener } from 'node:http';
 import path from 'node:path';
 
 import { isSafeAttachmentName } from '../../attachment-safety.js';
@@ -11,9 +11,6 @@ import type { DbDriver } from '../../db/driver.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { formatLocalTime } from '../../timezone.js';
 import { finishApprovalWithdrawal } from '../approvals/index.js';
-import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
-import type { GmailApi } from '../gws-ea-inbox/gmail-api.js';
-import { forwardPrivateReceiptToPrincipal } from '../gws-ea-inbox/receipt-forward.js';
 import type { WebIdentity } from '../gws-ea-web/access.js';
 import {
   handle,
@@ -35,14 +32,6 @@ import { retainBrowserUpload } from './files.js';
 import { registrableSite } from './navigation-guard.js';
 import { ensurePrivateDirectory, profileBrowserPaths } from './paths.js';
 import {
-  hasReceiptInScope,
-  listUnmatchedReceipts,
-  readReceiptAttachmentFile,
-  readReceiptPreviewHtml,
-  RECEIPT_FILE_CSP,
-  RECEIPT_PREVIEW_CSP,
-} from './receipts.js';
-import {
   abortErrandTakeoverClaim,
   answerErrandDecision,
   beginErrandTakeoverClaim,
@@ -62,9 +51,7 @@ import {
   type ErrandIndexRow,
   type ErrandIndexSections,
   type OpenDecisionViewData,
-  type ReceiptSummaryViewData,
   type TakeoverPageState,
-  type UnmatchedReceiptIndexRow,
   type WatchIndexRow,
 } from './takeover-page-view.js';
 import {
@@ -97,30 +84,6 @@ const ERRAND_ACTION_ROUTE = new RegExp(
   'u',
 );
 const FILECHOOSER_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/filechooser$`, 'u');
-const RECEIPT_PREVIEW_ROUTE = new RegExp(
-  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/preview$`,
-  'u',
-);
-const RECEIPT_FILE_ROUTE = new RegExp(
-  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/files\\/(${ERRAND_ID_SOURCE})$`,
-  'u',
-);
-const RECEIPT_FORWARD_ROUTE = new RegExp(
-  `^\\/browser\\/(unmatched|${ERRAND_ID_SOURCE})\\/receipts\\/(${ERRAND_ID_SOURCE})\\/forward$`,
-  'u',
-);
-
-function refuseSandboxed(response: ServerResponse): void {
-  response.shouldKeepAlive = false;
-  response.writeHead(404, {
-    'cache-control': 'no-store, no-transform',
-    'content-type': 'text/plain; charset=utf-8',
-    'content-security-policy': RECEIPT_FILE_CSP,
-    'referrer-policy': 'no-referrer',
-    'x-content-type-options': 'nosniff',
-  });
-  response.end();
-}
 
 export const MAX_FILECHOOSER_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
@@ -133,8 +96,6 @@ export interface TakeoverPageHandlerOptions {
   readonly settle?: (stopId: string, targetStatus: ActiveTakeoverTerminalStatus) => Promise<SettleTakeoverResult>;
   readonly readShell?: () => Promise<Shell>;
   readonly stagingDir?: string;
-  readonly receiptsRootDir?: string;
-  readonly forwardGmail?: GmailApi;
 }
 
 async function safePrincipalClock(): Promise<PrincipalClock> {
@@ -286,117 +247,15 @@ async function isPrincipalPausedWatch(
   return false;
 }
 
-function parseReceiptLink(
-  item: unknown,
-): { readonly label: string; readonly href: string; readonly domain: string } | undefined {
-  if (!isRecord(item) || typeof item.href !== 'string' || typeof item.label !== 'string') return undefined;
-  const trimmedHref = item.href.trim();
-  if (!trimmedHref || stripUnsafeChars(trimmedHref) !== trimmedHref || !URL.canParse(trimmedHref)) return undefined;
-  const parsed = new URL(trimmedHref);
-  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) return undefined;
-  const domain = stripUnsafeChars(parsed.hostname.toLowerCase());
-  if (!domain) return undefined;
-  return {
-    label: stripUnsafeChars(item.label) || 'Open link',
-    href: parsed.href,
-    domain,
-  };
-}
-
-async function loadErrandReceipts(
-  errandId: string,
-  clock?: PrincipalClock,
-): Promise<readonly ReceiptSummaryViewData[]> {
-  const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_receipts'))) return [];
-  const rows = await db.all<{
-    id: string;
-    subject: string;
-    merchant_domain: string;
-    links_json: string;
-    attachments_json: string;
-    sanitized_html_path: string | null;
-    received_at: string;
-  }>(
-    'SELECT id, subject, merchant_domain, links_json, attachments_json, sanitized_html_path, received_at FROM gws_ea_browser_receipts WHERE errand_id = ? ORDER BY received_at DESC',
-    errandId,
-  );
-  if (rows.length === 0) return [];
-  const resolvedClock = clock ?? (await safePrincipalClock());
-  const safeErrandId = encodeURIComponent(errandId);
-  return rows.map((row) => {
-    let links: Array<{ readonly label: string; readonly href: string; readonly domain: string }> = [];
-    let attachments: Array<{ readonly id: string; readonly name: string; readonly href: string }> = [];
-    /* eslint-disable no-catch-all/no-catch-all -- tolerate legacy/partial receipt JSON safely */
-    try {
-      const parsedLinks = JSON.parse(row.links_json);
-      if (Array.isArray(parsedLinks)) {
-        links = parsedLinks
-          .map(parseReceiptLink)
-          .filter(
-            (item): item is { readonly label: string; readonly href: string; readonly domain: string } =>
-              item !== undefined,
-          );
-      }
-    } catch {
-      links = [];
-    }
-    try {
-      const parsedAtts = JSON.parse(row.attachments_json);
-      if (Array.isArray(parsedAtts)) {
-        attachments = parsedAtts
-          .filter(
-            (item): item is { id: string; name: string; savedLocally?: boolean } =>
-              isRecord(item) &&
-              typeof item.id === 'string' &&
-              typeof item.name === 'string' &&
-              item.savedLocally !== false,
-          )
-          .map((item) => ({
-            id: item.id,
-            name: stripUnsafeChars(item.name) || 'Attachment',
-            href: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/files/${encodeURIComponent(item.id)}`,
-          }));
-      }
-    } catch {
-      attachments = [];
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
-    return {
-      id: row.id,
-      subject: stripUnsafeChars(row.subject) || 'Receipt',
-      senderDomain: stripUnsafeChars(row.merchant_domain),
-      receivedLabel: formatPrincipalInstantWith(resolvedClock, row.received_at),
-      ...(row.sanitized_html_path
-        ? { previewHref: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/preview` }
-        : {}),
-      forwardHref: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/forward`,
-      links,
-      attachments,
-    };
-  });
-}
-
 async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
   const coordinator = new ErrandControlCoordinator(db);
-  const [
-    recentActiveErrands,
-    completedErrands,
-    hasReceiptsTable,
-    hasDecisionsTable,
-    hasWatchesTable,
-    hasPrincipalAddressesTable,
-    unmatchedRows,
-  ] = await Promise.all([
+  const [recentActiveErrands, completedErrands, hasDecisionsTable, hasWatchesTable] = await Promise.all([
     coordinator.listActiveErrands(50),
     coordinator.listRecentCompletedErrands(20),
-    db.hasTable('gws_ea_browser_receipts'),
     db.hasTable('gws_ea_browser_decisions'),
     db.hasTable('gws_ea_browser_watches'),
-    db.hasTable('gws_ea_principal_addresses'),
-    listUnmatchedReceipts(),
   ]);
 
   const attentionErrands = await db.all<BrowserErrandRow>(
@@ -411,14 +270,7 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   }
   const activeErrands = [...activeErrandsById.values()];
 
-  const displayedErrandIds = [...activeErrands.map((e) => e.id), ...completedErrands.map((e) => e.id)];
-  const [counts, openDecisionRows, watchRows, principalEmailRows] = await Promise.all([
-    hasReceiptsTable && displayedErrandIds.length > 0
-      ? db.all<{ errand_id: string; count: number }>(
-          `SELECT errand_id, COUNT(*) AS count FROM gws_ea_browser_receipts WHERE errand_id IN (${displayedErrandIds.map(() => '?').join(', ')}) GROUP BY errand_id`,
-          ...displayedErrandIds,
-        )
-      : Promise.resolve([]),
+  const [openDecisionRows, watchRows] = await Promise.all([
     hasDecisionsTable
       ? db.all<{ errand_id: string }>("SELECT DISTINCT errand_id FROM gws_ea_browser_decisions WHERE status = 'open'")
       : Promise.resolve([]),
@@ -434,11 +286,8 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
           "SELECT id, job_id, site, status, next_check_at, updated_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
         )
       : Promise.resolve([]),
-    hasPrincipalAddressesTable ? listPrincipalAddresses(db) : Promise.resolve([]),
   ]);
 
-  const receiptCounts = new Map<string, number>();
-  for (const row of counts) receiptCounts.set(row.errand_id, row.count);
   const openDecisionErrands = new Set<string>(openDecisionRows.map((row) => row.errand_id));
 
   const nowMs = Date.now();
@@ -460,7 +309,6 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
       detail: formatRemainingTime(errand.hold_expires_at, nowMs),
       identityContext: errand.identity_context,
       href: `/browser/${encodeURIComponent(errand.id)}`,
-      receiptCount: receiptCounts.get(errand.id) ?? 0,
       urgent,
     };
     if (urgent) needsYou.push(row);
@@ -477,12 +325,11 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
       detail: '',
       identityContext: errand.identity_context,
       href: `/browser/${encodeURIComponent(errand.id)}`,
-      receiptCount: receiptCounts.get(errand.id) ?? 0,
       urgent: false,
     };
   });
 
-  const needsClock = watchRows.some((w) => w.next_check_at !== null) || unmatchedRows.length > 0;
+  const needsClock = watchRows.some((w) => w.next_check_at !== null);
   const clock = needsClock ? await safePrincipalClock() : undefined;
 
   const watches: WatchIndexRow[] = await Promise.all(
@@ -502,18 +349,7 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
     }),
   );
 
-  const unmatchedReceipts: UnmatchedReceiptIndexRow[] = unmatchedRows.map((row) => ({
-    id: row.id,
-    subject: stripUnsafeChars(row.subject) || 'Automated message',
-    senderAddress: stripUnsafeChars(row.senderAddress),
-    senderDomain: stripUnsafeChars(row.merchantDomain),
-    receivedLabel: clock ? formatPrincipalInstantWith(clock, row.receivedAt) : '',
-    forwardHref: `/browser/unmatched/receipts/${encodeURIComponent(row.id)}/forward`,
-    forwarded: row.forwardedAt !== null,
-  }));
-  const principalEmails = principalEmailRows.map((row) => row.email);
-
-  return { needsYou, active, watches, recentCompleted, unmatchedReceipts, principalEmails };
+  return { needsYou, active, watches, recentCompleted };
 }
 
 function parseDecisionView(
@@ -572,40 +408,6 @@ function extractMultipartBoundary(contentType: string): string | undefined {
   const match = /^multipart\/form-data\s*;\s*.*boundary=(?:"([^"]+)"|([^\s;]+))/iu.exec(contentType);
   const boundary = match?.[1] ?? match?.[2];
   return boundary && boundary.length <= 128 ? boundary : undefined;
-}
-
-function formatAttachmentDisposition(filename: string): string {
-  const cleaned = filename.replace(/[\r\n]/gu, '_');
-  const isSafePureAscii = /^[\x20-\x7e]+$/u.test(cleaned) && !cleaned.includes('"') && !cleaned.includes('\\');
-  if (isSafePureAscii) {
-    return `attachment; filename="${cleaned}"`;
-  }
-  const asciiFallback =
-    cleaned
-      .replace(/[^\x20-\x7e]/gu, '_')
-      .replace(/["\\]/gu, '_')
-      .replace(/^_+(?=\.)/u, 'attachment') || 'attachment';
-  const rfc5987 = encodeURIComponent(cleaned).replace(
-    /[!'()*]/gu,
-    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
-  );
-  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987}`;
-}
-
-function forwardErrorStatus(code: string): number {
-  switch (code) {
-    case 'unverified_recipient':
-      return 403;
-    case 'not_found':
-      return 404;
-    case 'inbox_unavailable':
-    case 'raw_unavailable':
-      return 503;
-    case 'forward_in_progress':
-      return 409;
-    default:
-      return 400;
-  }
 }
 
 function parseMultipartFormData(body: Buffer, boundary: string): ParsedMultipartUpload {
@@ -736,87 +538,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
     const serve = async (): Promise<void> => {
       const route = (request.url ?? '').split('?', 1)[0];
       const method = request.method ?? '';
-
-      const receiptPreviewMatch = RECEIPT_PREVIEW_ROUTE.exec(route);
-      if (receiptPreviewMatch) {
-        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
-          return refuseSandboxed(response);
-        }
-        const [, scope, receiptId] = receiptPreviewMatch;
-        const html = await readReceiptPreviewHtml(scope, receiptId, options.receiptsRootDir);
-        if (html === undefined) return refuseSandboxed(response);
-        const body = Buffer.from(html, 'utf8');
-        response.writeHead(200, {
-          'cache-control': 'no-store, no-transform',
-          'content-type': 'text/html; charset=utf-8',
-          'content-length': String(body.byteLength),
-          'content-security-policy': RECEIPT_PREVIEW_CSP,
-          'referrer-policy': 'no-referrer',
-          'x-content-type-options': 'nosniff',
-          'x-dns-prefetch-control': 'off',
-        });
-        response.end(method === 'HEAD' ? undefined : body);
-        return;
-      }
-
-      const receiptFileMatch = RECEIPT_FILE_ROUTE.exec(route);
-      if (receiptFileMatch) {
-        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
-          return refuseSandboxed(response);
-        }
-        const [, scope, receiptId, attachmentId] = receiptFileMatch;
-        const file = await readReceiptAttachmentFile(scope, receiptId, attachmentId, options.receiptsRootDir);
-        if (!file) return refuseSandboxed(response);
-        response.writeHead(200, {
-          'cache-control': 'no-store, no-transform',
-          'content-type': file.mimeType,
-          'content-disposition': formatAttachmentDisposition(file.filename),
-          'content-length': String(file.bytes.byteLength),
-          'content-security-policy': RECEIPT_FILE_CSP,
-          'referrer-policy': 'no-referrer',
-          'x-content-type-options': 'nosniff',
-        });
-        response.end(method === 'HEAD' ? undefined : file.bytes);
-        return;
-      }
-
-      const receiptForwardMatch = RECEIPT_FORWARD_ROUTE.exec(route);
-      if (receiptForwardMatch) {
-        if (method !== 'POST') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        if (!sameOriginJson(request, options.hostname)) return refuse(response);
-        const [, scope, receiptId] = receiptForwardMatch;
-        if (!(await hasReceiptInScope(scope, receiptId))) return refuse(response);
-
-        const data = await readSubmission(request);
-        const to = typeof data.to === 'string' && data.to.trim() !== '' ? data.to.trim() : undefined;
-        const forwarded = await forwardPrivateReceiptToPrincipal({
-          receiptId,
-          ...(to ? { to } : {}),
-          ...(options.forwardGmail ? { gmail: options.forwardGmail } : {}),
-          ...(options.receiptsRootDir ? { browserRootDir: options.receiptsRootDir } : {}),
-        });
-        if (!forwarded.ok) {
-          sendJson(response, forwardErrorStatus(forwarded.code), {
-            ok: false,
-            code: forwarded.code,
-            error: forwarded.message,
-            ...(forwarded.principalEmails ? { principalEmails: forwarded.principalEmails } : {}),
-          });
-          return;
-        }
-        sendJson(response, 200, {
-          ok: true,
-          receiptId: forwarded.receiptId,
-          to: forwarded.to,
-          alreadyForwarded: forwarded.alreadyForwarded,
-          forwardedAt: forwarded.forwardedAt,
-          omittedAttachments: forwarded.omittedAttachments,
-        });
-        return;
-      }
 
       const fileChooserMatch = FILECHOOSER_ROUTE.exec(route);
       if (fileChooserMatch) {
@@ -1400,14 +1121,10 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             errand.controller === 'principal_frozen' ||
             errand.controller === 'principal_interrupted';
           const clock = isHead ? undefined : await safePrincipalClock();
-          const [shell, receipts, principalEmails, sleepingWatchRow] = isHead
-            ? [undefined, [], [], undefined]
+          const [shell, sleepingWatchRow] = isHead
+            ? [undefined, undefined]
             : await Promise.all([
                 loadShell(),
-                loadErrandReceipts(id, clock),
-                db
-                  .hasTable('gws_ea_principal_addresses')
-                  .then((has) => (has ? listPrincipalAddresses(db).then((rows) => rows.map((row) => row.email)) : [])),
                 !liveTab && !isStaticState
                   ? db.hasTable('gws_ea_browser_watches').then((has) =>
                       has
@@ -1458,8 +1175,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                   holdExpiresLabel: clock ? formatPrincipalInstantWith(clock, errand.hold_expires_at) : '',
                   updatedLabel: clock ? formatPrincipalInstantWith(clock, errand.updated_at) : '',
                   outcomeSummary: stripUnsafeChars(errand.goal),
-                  receipts,
-                  principalEmails,
                   ...(sleepingWatch ? { watch: sleepingWatch } : {}),
                 },
               },
@@ -1470,7 +1185,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               status: 200,
               nonce,
               location: `/browser/${id}`,
-              frameSrcSelf: receipts.length > 0,
               body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
             });
             return;
@@ -1502,8 +1216,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 holdRemainingLabel: formatRemainingTime(errand.hold_expires_at, Date.now()),
                 ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
                 openDecision: parseDecisionView(openDecision, clock),
-                receipts,
-                principalEmails,
               },
             },
             outcome: '',
@@ -1514,7 +1226,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             nonce,
             location: `/browser/${id}`,
             connectWebsocketHost: options.hostname,
-            frameSrcSelf: receipts.length > 0,
             body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
           });
           return;

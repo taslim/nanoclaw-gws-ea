@@ -103,13 +103,10 @@ import {
   type GmailMessageRef,
   type Inbox,
 } from './index.js';
-import { FORWARD_TO_PRINCIPAL_ACTION } from './outbound.js';
-import { setActiveInbox } from './runtime.js';
 import { emailMessagingGroupIds } from './db.js';
 import { createThread, findThreadFor, getThread, recordThreadAddresses, threadMessages } from './thread-map.js';
 import { LINKS_UNCHECKED } from '../gws-ea-workspace/link-access.js';
 import { FakeDrive } from '../gws-ea-workspace/testing/fake-drive.js';
-import { browserErrandsMigration } from '../gws-ea-browser/migration.js';
 
 const JUNO = 'juno@assistant.example';
 const PRINCIPAL = 'pat@principal.example';
@@ -1326,44 +1323,5 @@ describe('a Google link in an email to outsiders', () => {
     await reply(session, key, `Sam, the agenda: ${docUrl(agenda)}`);
     expect(refusals(session)).toEqual([]);
     expect(gmail.sent.map((sent) => [sent.to, sent.cc])).toEqual([[['first.last+news@gmail.com'], [SAM]]]);
-  });
-});
-
-describe('forward_to_principal action error mapping', () => {
-  async function forwardReceipt(
-    session: Session,
-    fields: Record<string, unknown>,
-    requestId = `act-fwd-${++outgoing}`,
-  ): Promise<ResponseFrame> {
-    const db = new Database(outboundDbPath(session.agent_group_id, session.id));
-    db.prepare(
-      `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, thread_id, content)
-       VALUES (?, ?, 'system', NULL, NULL, NULL, ?)`,
-    ).run(requestId, now(), JSON.stringify({ ...fields, action: FORWARD_TO_PRINCIPAL_ACTION, requestId }));
-    db.close();
-    await deliverSessionMessages(session);
-    return answerTo(session, requestId);
-  }
-
-  it('maps inbox_unavailable to handler-error, unverified_recipient to forbidden, and not_found to invalid-args', async () => {
-    await browserErrandsMigration.up(getDb());
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_receipts (
-         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
-         recipient_address, subject, received_at, scrubbed_text, created_at
-       ) VALUES ('rcpt-out-1', NULL, 'unmatched', 'gm-out-1', 'tix.example', 'tickets@tix.example',
-         'juno@assistant.example', 'Order confirmed', '2026-12-13T15:00:00.000Z', 'Paid', '2026-12-13T15:00:00.000Z')`,
-    );
-
-    const missing = await forwardReceipt(main, { receipt_id: 'rcpt-does-not-exist' });
-    expect(missing).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
-
-    const unverified = await forwardReceipt(main, { receipt_id: 'rcpt-out-1', to: 'attacker@evil.example' });
-    expect(unverified).toMatchObject({ ok: false, error: { code: 'forbidden' } });
-
-    // Disconnecting Gmail returns an operational handler-error rather than invalid-args.
-    setActiveInbox(undefined);
-    const unavailable = await forwardReceipt(main, { receipt_id: 'rcpt-out-1' });
-    expect(unavailable).toMatchObject({ ok: false, error: { code: 'handler-error' } });
   });
 });
