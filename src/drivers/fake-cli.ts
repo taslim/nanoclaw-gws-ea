@@ -53,13 +53,13 @@ export class FakeCli implements Cli {
   /** Matched in order against the joined argv; first hit wins. */
   responses: Array<{ match: RegExp; output?: string; throws?: Error | string; once?: boolean }> = [];
   /** Runs after a call is recorded and before a response is matched; tests use it to simulate call latency. */
-  beforeRun?: (args: string[]) => void;
+  beforeRun?: (args: string[]) => void | Promise<void>;
 
   constructor(readonly bin = 'fake') {}
 
-  run(args: string[], opts?: { input?: string; timeoutMs?: number }): string {
+  async run(args: string[], opts?: { input?: string; timeoutMs?: number }): Promise<string> {
     this.calls.push({ args, input: opts?.input, timeoutMs: opts?.timeoutMs, seq: this.#seq++ });
-    this.beforeRun?.(args);
+    await this.beforeRun?.(args);
     const joined = args.join(' ');
     for (const response of this.responses) {
       if (!response.match.test(joined)) continue;

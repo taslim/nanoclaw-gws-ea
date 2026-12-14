@@ -40,7 +40,7 @@ import os from 'os';
 import path from 'path';
 
 import { DATA_DIR, GROUPS_DIR } from '../config.js';
-import { EGRESS_NETWORK, egressNetworkArgs, ensureEgressNetwork, onEgressNetworkOnly } from '../egress-lockdown.js';
+import { EGRESS_NETWORK, ensureEgressNetwork, onEgressNetworkOnly } from '../egress-lockdown.js';
 import { readEnvFile } from '../env.js';
 import { log } from '../log.js';
 import '../provider-contracts/index.js';
@@ -77,11 +77,12 @@ export function readSetting(key: (typeof SETTINGS)[number], env: NodeJS.ProcessE
  * composition never sees an argv-shaped network selection: `spec.network`
  * states the intent, this realizes it, and nothing rides between them.
  */
-function dockerNetworkArgs(spec: SessionSpec): string[] {
+async function dockerNetworkArgs(spec: SessionSpec): Promise<string[]> {
   if (spec.networkAccess.target.kind === 'session-container') return [];
-  if (ensureEgressNetwork(spec.networkAccess)) {
+  const networkId = await ensureEgressNetwork(spec.networkAccess);
+  if (networkId) {
     log.info('Egress lockdown active', { containerName: agentContainerName(spec), network: EGRESS_NETWORK });
-    return egressNetworkArgs();
+    return ['--network', networkId];
   }
   return os.platform() === 'linux' ? [`--add-host=${spec.networkAccess.endpoint}:host-gateway`] : [];
 }
@@ -94,10 +95,9 @@ registerSessionDriver(
       networkArgsFor: dockerNetworkArgs,
       // An adopted container keeps the network it was spawned with. Under
       // lockdown it must match what dockerNetworkArgs gives a new one.
-      reconcileNetworkAccess: (access, attachedNetworks) => {
+      reconcileNetworkAccess: async (access, attachedNetworks) => {
         if (access.target.kind === 'session-container') return 'kept';
-        if (!ensureEgressNetwork(access)) return 'kept';
-        return onEgressNetworkOnly(attachedNetworks()) ? 'kept' : 'restart';
+        return (await onEgressNetworkOnly(access, attachedNetworks)) ? 'kept' : 'restart';
       },
     }),
 );

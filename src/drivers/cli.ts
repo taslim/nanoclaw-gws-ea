@@ -5,7 +5,7 @@
  * what lets the conformance suite drive a real spec through real realization
  * logic against a fake runtime.
  */
-import { execFileSync, spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 
 export interface SupervisedProcess {
   /** Fires once with the exit code (or null when killed by signal). */
@@ -19,8 +19,8 @@ export interface SupervisedProcess {
 
 export interface Cli {
   readonly bin: string;
-  /** Run to completion. Throws on a non-zero exit. */
-  run(args: string[], opts?: { input?: string; timeoutMs?: number }): string;
+  /** Run to completion. Rejects on a non-zero exit. */
+  run(args: string[], opts?: { input?: string; timeoutMs?: number }): Promise<string>;
   /** Start and supervise. */
   start(args: string[], opts?: { captureStdout?: boolean }): SupervisedProcess;
 }
@@ -31,12 +31,25 @@ export function realCli(bin: string): Cli {
   return {
     bin,
     run(args, opts) {
-      return execFileSync(bin, args, {
-        stdio: 'pipe',
-        input: opts?.input,
-        timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        maxBuffer: 16 * 1024 * 1024,
-      }).toString();
+      return new Promise<string>((resolve, reject) => {
+        let inputError: Error | undefined;
+        const child = execFile(
+          bin,
+          args,
+          { encoding: 'utf8', timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
+          (error, stdout, stderr) => {
+            if (error) reject(Object.assign(error, { stdout, stderr }));
+            else if (inputError) reject(inputError);
+            else resolve(stdout);
+          },
+        );
+        // An early exit can close the pipe while input is still being written.
+        // Observe the error and let the command's own diagnostic take precedence.
+        child.stdin?.on('error', (error: Error) => {
+          inputError = error;
+        });
+        child.stdin?.end(opts?.input);
+      });
     },
     start(args, opts) {
       const child = spawn(bin, args, {

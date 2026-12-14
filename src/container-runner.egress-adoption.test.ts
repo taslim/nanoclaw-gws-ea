@@ -7,11 +7,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FakeCli } from './drivers/fake-cli.js';
+import { fixtureSpec } from './drivers/spec-fixture.js';
 
 const CONTAINER = 'ncl-fixture-sess-1';
+const agentId = 'c'.repeat(64);
+const networkId = 'a'.repeat(64);
 
 const state = vi.hoisted(() => ({
   lockdown: true,
+  network: 'internal' as 'internal' | 'replaced',
   /** Networks the adopted container is attached to, as `docker inspect` reports them; null fails the read. */
   networks: {} as Record<string, unknown> | null,
   alive: true,
@@ -23,17 +27,27 @@ const state = vi.hoisted(() => ({
 }));
 
 class ScriptedCli extends FakeCli {
-  override run(args: string[], opts?: { input?: string }): string {
-    super.run(args, opts);
+  override async run(args: string[], opts?: { input?: string; timeoutMs?: number }): Promise<string> {
+    await super.run(args, opts);
     const joined = args.join(' ');
-    if (args[0] === 'ps' && joined.includes('label=nanoclaw-role=agent')) {
-      return state.alive ? `${CONTAINER}|running|ag-1|sess-1\n` : '';
+    if (args[0] === 'ps' && joined.includes('{{.State}}')) {
+      return state.alive ? `${CONTAINER}|running|ag-1|sess-1|agent|${agentId}\n` : '';
     }
-    if (args[0] === 'ps' && joined.includes('name=^/')) return state.alive ? CONTAINER : '';
+    if (joined.startsWith('network inspect ')) {
+      return state.network === 'internal'
+        ? `${networkId}|true|fixture-gateway`
+        : `${'b'.repeat(64)}|false|fixture-gateway`;
+    }
+    if (args[0] === 'create') {
+      if (state.network === 'replaced' && args.includes(networkId)) throw new Error('No such network');
+      return agentId;
+    }
     if (args[0] === 'inspect' && joined.includes('.NetworkSettings.Networks')) {
       state.onNetworksRead?.();
       if (!state.networks) throw new Error('Error response from daemon');
-      return JSON.stringify(state.networks);
+      const agent = `/${CONTAINER}|${JSON.stringify(state.networks)}`;
+      if (args.at(-1) !== 'fixture-gateway') return agent;
+      return `${agent}\n/fixture-gateway|{"fixture-egress":{"NetworkID":"${networkId}"}}`;
     }
     if (args[0] === 'inspect') {
       if (!state.alive) throw new Error('No such object');
@@ -51,21 +65,6 @@ vi.mock('./drivers/cli.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./drivers/cli.js')>()),
   realCli: () => state.cli,
 }));
-// The lockdown module shells docker directly for the network and gateway.
-vi.mock('child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('child_process')>();
-  return {
-    ...actual,
-    execFileSync: ((bin: string, args: string[], opts: unknown) =>
-      bin === 'docker'
-        ? args.includes('{{.Internal}}')
-          ? 'true'
-          : args.includes('--format')
-            ? 'fixture-gateway '
-            : ''
-        : actual.execFileSync(bin, args, opts as never)) as typeof actual.execFileSync,
-  };
-});
 vi.mock('./config.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./config.js')>()),
   EGRESS_NETWORK: 'fixture-egress',
@@ -83,7 +82,7 @@ import {
   retryPendingAdoptions,
   wakeContainer,
 } from './container-runner.js';
-import { resetSessionDriver } from './drivers/index.js';
+import { getSessionDriver, resetSessionDriver } from './drivers/index.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession, getSession } from './db/index.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
 
@@ -105,6 +104,7 @@ function stopCalls(): string[] {
 
 beforeEach(async () => {
   state.lockdown = true;
+  state.network = 'internal';
   state.networks = {};
   state.alive = true;
   state.stopFails = false;
@@ -164,7 +164,42 @@ afterEach(async () => {
   await closeDb();
 });
 
+describe('spawning under egress lockdown', () => {
+  it('pins the inspected ID through create and rejects a same-name replacement on the next spawn', async () => {
+    const driver = getSessionDriver();
+    const spec = fixtureSpec({
+      networkAccess: { endpoint: 'host.docker.internal', target: { kind: 'runtime', identity: 'fixture-gateway' } },
+    });
+    spec.containers[0].mounts = [];
+    cli().beforeRun = ([command]) => {
+      if (command === 'create') state.network = 'replaced';
+    };
+    await expect(driver.prepare(spec)).rejects.toMatchObject({ kind: 'unknown' });
+    const create = cli().callMatching(/^create /)!.args;
+    expect(create[create.indexOf('--network') + 1]).toBe(networkId);
+    await expect(driver.prepare(spec)).rejects.toThrow('network is not internal');
+    expect(cli().calls.filter(({ args }) => args[0] === 'create')).toHaveLength(1);
+    expect(cli().calls.filter(({ args }) => args[0] === 'network')).toHaveLength(2);
+  });
+});
+
 describe('adopting a running container under egress lockdown', () => {
+  it('does not adopt a session whose stop began during its network read', async () => {
+    state.networks = { 'fixture-egress': { NetworkID: 'a'.repeat(64) } };
+    state.onNetworksRead = () => killContainer('sess-1', 'gateway-unavailable');
+
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
+    expect(isContainerRunning('sess-1')).toBe(false);
+    expect((await getSession('sess-1'))?.container_status).toBe('stopped');
+    expect(release).toHaveBeenCalledWith({ kind: 'session-ended', reason: 'gateway-unavailable' });
+  });
+
+  it('stops an adopted container on a different network under the same name', async () => {
+    state.networks = { 'fixture-egress': { NetworkID: 'b'.repeat(64) } };
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 1 });
+    expect(state.alive).toBe(false);
+  });
+
   it('stops a container that is not on the locked network', async () => {
     state.networks = { bridge: {} };
 
@@ -172,7 +207,7 @@ describe('adopting a running container under egress lockdown', () => {
 
     expect({ adopted, stopped }).toEqual({ adopted: 0, stopped: 1 });
     expect(isContainerRunning('sess-1')).toBe(false);
-    expect(stopCalls()).toContain(`stop -t 1 ${CONTAINER}`);
+    expect(stopCalls()).toContain(`stop -t 1 ${agentId}`);
     expect(state.alive).toBe(false);
     // The ordinary stop path: session marked stopped, gateway lease ended, so
     // the sweep retries any in-flight turn on a fresh, locked-down container.
@@ -181,12 +216,12 @@ describe('adopting a running container under egress lockdown', () => {
   });
 
   it('stops a container on the locked network that is also on another network', async () => {
-    state.networks = { 'fixture-egress': {}, bridge: {} };
+    state.networks = { 'fixture-egress': { NetworkID: networkId }, bridge: {} };
 
     const { adopted, stopped } = await adoptRunningSessions();
 
     expect({ adopted, stopped }).toEqual({ adopted: 0, stopped: 1 });
-    expect(stopCalls()).toContain(`stop -t 1 ${CONTAINER}`);
+    expect(stopCalls()).toContain(`stop -t 1 ${agentId}`);
     expect(state.alive).toBe(false);
   });
 
@@ -200,7 +235,7 @@ describe('adopting a running container under egress lockdown', () => {
   });
 
   it('leaves a container that is only on the locked network running', async () => {
-    state.networks = { 'fixture-egress': {} };
+    state.networks = { 'fixture-egress': { NetworkID: networkId } };
 
     const { adopted, stopped } = await adoptRunningSessions();
 
@@ -243,7 +278,7 @@ describe('adopting a running container under egress lockdown', () => {
 
     await wakeContainer((await getSession('sess-1'))!);
 
-    expect(stopCalls()).toContain(`stop -t 1 ${CONTAINER}`);
+    expect(stopCalls()).toContain(`stop -t 1 ${agentId}`);
     expect(state.alive).toBe(false);
     expect(isContainerRunning('sess-1')).toBe(false);
     expect(release).toHaveBeenCalledWith({ kind: 'session-ended', reason: 'network-policy-changed' });

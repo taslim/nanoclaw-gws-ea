@@ -607,6 +607,9 @@ async function spawnContainer(session: Session): Promise<void> {
       void finishAndResolve(session.id, runtime, failure);
     },
     afterStart: () => {
+      if (runtime.stopReason || runtime.finished) {
+        throw new Error('Session stopped during agent start');
+      }
       return markContainerRunning(session.id);
     },
     beforeStart: async () => {
@@ -701,21 +704,29 @@ function registerRuntime(
  * other stop, and the next wake spawns it under the current policy.
  */
 async function stopIfOffNetworkPolicy(sessionId: string, runtime: ActiveSessionRuntime): Promise<boolean> {
-  let reason: string;
+  let reason: string | undefined;
   /* eslint-disable no-catch-all/no-catch-all -- fail closed: a network that cannot be checked is stopped, never kept */
   try {
     const access = runtime.gateway.lease.contribution.networkAccess;
-    if ((await getSessionDriver().reconcileNetworkAccess?.(access, runtime.handle)) !== 'restart') return false;
-    reason = 'network-policy-changed';
-    log.warn('Stopping adopted session: it is not on the network the current policy requires', {
-      sessionId,
-      containerName: runtime.containerName,
-    });
+    if ((await getSessionDriver().reconcileNetworkAccess?.(access, runtime.handle)) === 'restart') {
+      reason = 'network-policy-changed';
+      log.warn('Stopping adopted session: it is not on the network the current policy requires', {
+        sessionId,
+        containerName: runtime.containerName,
+      });
+    }
   } catch (err) {
     reason = 'network-reconcile-failed';
     log.error('Network could not be reconciled for adopted session; stopping it', { sessionId, err });
   }
   /* eslint-enable no-catch-all/no-catch-all */
+  // A terminal event or gateway shutdown can win while Docker is inspecting.
+  // Its completion owns the bookkeeping and any successor owns its own stop.
+  if (activeContainers.get(sessionId) !== runtime || runtime.stopReason || runtime.finished) {
+    await runtime.finishedPromise;
+    return true;
+  }
+  if (!reason) return false;
   killContainer(sessionId, reason);
   await runtime.finishedPromise;
   return true;

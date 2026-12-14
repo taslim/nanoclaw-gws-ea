@@ -81,16 +81,16 @@ class AutoRemovingCli extends FakeCli {
     super('docker');
   }
 
-  override run(args: string[], opts?: Parameters<FakeCli['run']>[1]): string {
+  override async run(args: string[], opts?: Parameters<FakeCli['run']>[1]): Promise<string> {
     const name = this.#removing;
     if (name === undefined || (args.at(-1) !== name && !args.includes(`name=^/${name}$`))) {
-      const output = super.run(args, opts);
+      const output = await super.run(args, opts);
       if (args[0] === 'stop') this.#removing = args.at(-1);
       return output;
     }
     const scripted = this.responses;
     this.responses = [];
-    super.run(args, opts); // record the call only
+    await super.run(args, opts); // record the call only
     this.responses = scripted;
     const present = this.probesWhileRemoving > 0;
     if (args[0] === 'rm') {
@@ -224,7 +224,10 @@ describe('session claim lifecycle', () => {
     // A live install: the kill's stop and finish()'s stop both still saw the
     // container, so the claim and lease waited out the 60s deferred finish.
     const cli = new AutoRemovingCli(2);
-    cli.responses = [{ match: /^inspect /, throws: new Error('No such object') }];
+    cli.responses = [
+      { match: /^create /, output: 'a'.repeat(64) },
+      { match: /^inspect /, throws: new Error('No such object') },
+    ];
     const agent = { ...fixtureSpec().containers[0]!, mounts: [] };
     const spec = fixtureSpec({
       key: { installSlug: 'test-install', agentGroupId: 'ag-1', sessionId: 'sess-1' },

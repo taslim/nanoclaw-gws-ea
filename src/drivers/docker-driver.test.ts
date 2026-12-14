@@ -10,8 +10,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { realCli } from './cli.js';
 import {
   DockerSessionDriver,
+  type DockerDriverOptions,
   auxiliaryNetworkArgs,
   dockerEventToSessionEvent,
   ensureDockerRunning,
@@ -38,12 +40,20 @@ import fs from 'fs';
 import { log } from '../log.js';
 
 let cli: FakeCli;
+const agentId = 'a'.repeat(64);
+const auxiliaryId = 'b'.repeat(64);
+const networkId = 'c'.repeat(64);
+const nameConflict = 'Conflict. The container name "/ncl-spike-s1" is already in use by container "old".';
 
-function driver(): DockerSessionDriver {
-  return new DockerSessionDriver({ ...FIXTURE_POLICY, cli });
+function driver(options: Partial<DockerDriverOptions> = {}): DockerSessionDriver {
+  cli.responses.push(
+    { match: /^network create /, output: networkId },
+    { match: /^create --rm --name ncl-spike-s1-egress-proxy /, output: auxiliaryId },
+    { match: /^create /, output: agentId },
+  );
+  return new DockerSessionDriver({ ...FIXTURE_POLICY, cli, ...options });
 }
 
-/** `inspect` is how the driver asks "does this exist?" — default to "no". */
 function createArgs(): string[] {
   const call = cli.callMatching(/^create /);
   expect(call, 'expected a `docker create` call').toBeDefined();
@@ -57,6 +67,32 @@ beforeEach(() => {
 });
 
 describe('spec realization', () => {
+  it('issues only create for a fresh agent', async () => {
+    await driver().prepare(fixtureSpec());
+    expect(cli.calls.map(({ args }) => args[0])).toEqual(['create']);
+  });
+
+  it('does not remove somebody else’s container after a conflict and an unreadable inspect', async () => {
+    cli.responses = [
+      { match: /^create /, throws: nameConflict },
+      { match: /^inspect /, throws: 'Cannot connect to the Docker daemon' },
+    ];
+    await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'runtime-unavailable' });
+    expect(cli.callMatching(/^rm /)).toBeUndefined();
+  });
+
+  it('never rolls back a private network or auxiliary it did not create', async () => {
+    cli.responses.unshift({ match: /^network create /, throws: 'network already exists' });
+    await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
+    expect(cli.callMatching(/^(network )?rm /)).toBeUndefined();
+
+    cli.responses.shift();
+    cli.responses.unshift({ match: /^create /, throws: nameConflict });
+    await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
+    expect(cli.callMatching(/^rm /)).toBeUndefined();
+    expect(cli.joined()).toContain(`network rm ${networkId}`);
+  });
+
   it('emits the agent container with its image, entrypoint split and canonical labels', async () => {
     await driver().prepare(fixtureSpec());
     const args = createArgs();
@@ -176,10 +212,8 @@ describe('spec realization', () => {
     // Topology is driver-private: injected at registration (`drivers/index.ts`),
     // never carried on the spec. Argv-shaped input has no channel through
     // composition anymore.
-    const d = new DockerSessionDriver({
-      ...FIXTURE_POLICY,
-      cli,
-      networkArgsFor: () => ['--network', 'nc-spike-abcd-session'],
+    const d = driver({
+      networkArgsFor: async () => ['--network', 'nc-spike-abcd-session'],
     });
     await d.prepare(fixtureSpec());
     const args = createArgs();
@@ -204,6 +238,17 @@ describe('spec realization', () => {
     expect(proxies.at(-1)).toBe('HTTPS_PROXY=http://gateway-must-win:15001');
   });
 
+  it('rechecks the mount source after waiting for the network', async () => {
+    const d = driver({
+      networkArgsFor: async () => {
+        vi.mocked(fs.existsSync).mockReturnValueOnce(false);
+        return ['--network', networkId];
+      },
+    });
+    await expect(d.prepare(fixtureSpec())).rejects.toThrow();
+    expect(cli.callMatching(/^create /)).toBeUndefined();
+  });
+
   it('realizes an auxiliary gateway on an isolated session network', async () => {
     const handle = await driver().prepare(fixtureSpecWithAux());
     const calls = cli.joined();
@@ -211,24 +256,24 @@ describe('spec realization', () => {
     const agent = cli.calls.find((call) => call.args[0] === 'create' && call.args[3] === 'ncl-spike-s1')!;
 
     expect(calls).toEqual(expect.arrayContaining([expect.stringContaining('network create --internal')]));
-    expect(calls).toContain('network connect --alias egress-proxy ncl-spike-s1-private ncl-spike-s1-egress-proxy');
+    expect(calls).toContain(`network connect --alias egress-proxy ${networkId} ${auxiliaryId}`);
     expect(auxiliary.args).toContain('--read-only');
     expect(auxiliary.args).toContain('bridge');
     expect(auxiliary.args).toContain(
       '/install/data/session-materials/channel-abc-XXXX/session-key.pem:/run/session/session-key.pem:ro',
     );
-    expect(agent.args).toContain('ncl-spike-s1-private');
+    expect(agent.args).toContain(networkId);
     expect(agent.args.join(' ')).not.toContain('session-key.pem');
 
     await handle.start();
-    const auxiliaryStart = cli.calls.find((call) => call.args.join(' ') === 'start ncl-spike-s1-egress-proxy')!;
-    const agentStart = cli.started.find((started) => started.args.join(' ') === 'start --attach ncl-spike-s1')!;
+    const auxiliaryStart = cli.calls.find((call) => call.args.join(' ') === `start ${auxiliaryId}`)!;
+    const agentStart = cli.started.find((started) => started.args.join(' ') === `start --attach ${agentId}`)!;
     expect(auxiliaryStart.seq).toBeLessThan(agentStart.seq);
 
     await handle.stop('test');
-    const agentStop = cli.calls.find((call) => call.args.join(' ') === 'stop -t 1 ncl-spike-s1')!;
-    const auxiliaryStop = cli.calls.find((call) => call.args.join(' ') === 'stop -t 1 ncl-spike-s1-egress-proxy')!;
-    const networkRemove = cli.calls.find((call) => call.args.join(' ') === 'network rm ncl-spike-s1-private')!;
+    const agentStop = cli.calls.find((call) => call.args.join(' ') === `stop -t 1 ${agentId}`)!;
+    const auxiliaryStop = cli.calls.find((call) => call.args.join(' ') === `stop -t 1 ${auxiliaryId}`)!;
+    const networkRemove = cli.calls.find((call) => call.args.join(' ') === `network rm ${networkId}`)!;
     expect(agentStop.seq).toBeLessThan(auxiliaryStop.seq);
     expect(auxiliaryStop.seq).toBeLessThan(networkRemove.seq);
   });
@@ -333,17 +378,77 @@ describe('failure normalization', () => {
     await expect(driver().prepare(fixtureSpec())).rejects.toThrow(/^session realization failed: unknown$/);
   });
 
-  it('leaves nothing allocated when create fails', async () => {
-    cli.responses = [
-      { match: /^inspect /, throws: new Error('No such object') },
-      { match: /^create /, throws: new Error('boom') },
-    ];
-    await expect(driver().prepare(fixtureSpec())).rejects.toThrow();
-    expect(cli.joined().some((c) => c.startsWith('rm --force ncl-spike-s1'))).toBe(true);
+  it.each([
+    ['nanoclaw-v2-agent-one-1700000000000', 'created', true],
+    ['another-attempt', 'created', false],
+    ['nanoclaw-v2-agent-one-1700000000000', 'running', false],
+  ] as const)(
+    'after a lost create response only removes this pending allocation (%s, %s)',
+    async (lineage, status, owned) => {
+      cli.responses = [
+        { match: /^create /, throws: new Error('timed out') },
+        { match: /^inspect /, output: `spike|g1|s1|agent|${agentId}|${lineage}|${status}` },
+      ];
+      await expect(driver().prepare(fixtureSpec())).rejects.toThrow();
+      expect(cli.joined().filter((call) => call.startsWith('rm '))).toEqual(owned ? [`rm ${agentId}`] : []);
+    },
+  );
+
+  it('releases all acquired resources after an agent create failure', async () => {
+    cli.responses.unshift({ match: /^create --rm --name ncl-spike-s1 /, throws: new Error('boom') });
+    await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
+    expect(cli.joined().slice(-2)).toEqual([`rm --force ${auxiliaryId}`, `network rm ${networkId}`]);
   });
 });
 
 describe('lifecycle', () => {
+  it('lets timers run during a 500 ms create and stop', async () => {
+    const node = realCli(process.execPath);
+    cli.beforeRun = async ([command]) => {
+      if (command === 'create' || command === 'stop') await node.run(['-e', 'setTimeout(() => {}, 500)']);
+    };
+    async function measure<T>(task: () => Promise<T>): Promise<T> {
+      const started = performance.now();
+      const ping = new Promise<number>((resolve) => setTimeout(() => resolve(performance.now() - started), 1));
+      const result = await task();
+      expect(performance.now() - started).toBeGreaterThanOrEqual(500);
+      expect(await ping).toBeLessThan(20);
+      return result;
+    }
+    const handle = await measure(() => driver().prepare(fixtureSpec()));
+    await measure(() => handle.stop('test'));
+    expect(cli.joined()).toContain(`stop -t 1 ${agentId}`);
+  });
+
+  it('coalesces concurrent starts while an auxiliary is starting', async () => {
+    const handle = await driver().prepare(fixtureSpecWithAux());
+    await Promise.all([handle.start(), handle.start()]);
+    expect(cli.joined().filter((call) => call.startsWith('start '))).toHaveLength(1);
+    expect(cli.started).toHaveLength(1);
+  });
+
+  it('waits for an in-flight auxiliary start and suppresses agent launch after stop', async () => {
+    const handle = await driver().prepare(fixtureSpecWithAux());
+    let finish!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    cli.beforeRun = ([command]) => (command === 'start' ? barrier : undefined);
+    const starting = handle.start();
+    await Promise.resolve();
+    expect(cli.joined()).toContain(`start ${auxiliaryId}`);
+    const stopping = handle.stop('gateway-unavailable');
+    await Promise.resolve();
+    expect(cli.callMatching(/^stop /)).toBeUndefined();
+    finish();
+    await expect(starting).rejects.toThrow();
+    await stopping;
+    expect(cli.started).toHaveLength(0);
+    expect(cli.joined()).toContain(`rm --force ${auxiliaryId}`);
+    await expect(handle.start()).rejects.toThrow();
+    expect(cli.started).toHaveLength(0);
+  });
+
   /** The hub delivers a tick after the runtime's event: it re-reads truth first. */
   async function settled(): Promise<void> {
     await new Promise((resolve) => setImmediate(resolve));
@@ -360,7 +465,7 @@ describe('lifecycle', () => {
     await handle.start();
 
     const started = cli.started.at(-1)!;
-    expect(started.args).toEqual(['start', '--attach', 'ncl-spike-s1']);
+    expect(started.args).toEqual(['start', '--attach', agentId]);
 
     started.proc.emitExit(3);
     started.proc.emitExit(3);
@@ -405,8 +510,8 @@ describe('lifecycle', () => {
     await handle.start();
     await handle.stop('sweep-kill');
 
-    expect(cli.joined()).toContain('stop -t 1 ncl-spike-s1');
-    expect(cli.joined()).toContain('rm --force ncl-spike-s1');
+    expect(cli.joined()).toContain(`stop -t 1 ${agentId}`);
+    expect(cli.joined()).toContain(`rm --force ${agentId}`);
     expect(cli.joined().some((call) => call.startsWith('inspect --type container'))).toBe(false);
   });
 
@@ -489,8 +594,8 @@ describe('lifecycle', () => {
       await vi.advanceTimersByTimeAsync(1_000);
 
       await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
-      expect(commandCount('stop -t 1 ncl-spike-s1')).toBe(1);
-      expect(commandCount('rm --force ncl-spike-s1')).toBe(1);
+      expect(commandCount(`stop -t 1 ${agentId}`)).toBe(1);
+      expect(commandCount(`rm --force ${agentId}`)).toBe(1);
     });
 
     it('retries teardown after a failed stop', async () => {
@@ -511,7 +616,7 @@ describe('lifecycle', () => {
         { match: /^inspect --type container/, throws: noSuchContainer },
       ];
       await expect(handle.stop('sweep-kill')).resolves.toBeUndefined();
-      expect(commandCount('rm --force ncl-spike-s1')).toBe(2);
+      expect(commandCount(`rm --force ${agentId}`)).toBe(2);
     });
 
     it('probes once without sleeping when rm fails for another reason and the container still exists', async () => {
@@ -535,7 +640,7 @@ describe('lifecycle', () => {
       ];
 
       await expect(handle.stop('sweep-kill')).resolves.toBeUndefined();
-      expect(cli.joined()).toContain('inspect --type container --format {{.State.Status}} ncl-spike-s1');
+      expect(cli.joined()).toContain(`inspect --type container --format {{.State.Status}} ${agentId}`);
     });
 
     it('retries rm once the container stops reporting removing', async () => {
@@ -551,7 +656,7 @@ describe('lifecycle', () => {
       await vi.advanceTimersByTimeAsync(1_000);
 
       await expect(stopped).resolves.toBeUndefined();
-      expect(commandCount('rm --force ncl-spike-s1')).toBe(2);
+      expect(commandCount(`rm --force ${agentId}`)).toBe(2);
     });
 
     it('waits through a long removal until the container disappears', async () => {
@@ -704,6 +809,7 @@ describe('lifecycle', () => {
         expect(removalsAfterFirst).toBe(2);
 
         await expect(handle.stop('sweep-kill')).resolves.toBeUndefined();
+        expect(cli.started.at(-1)?.proc.killed).toBe(true);
         const networkRemovals = cli.joined().filter((call) => call.startsWith('network rm '));
         expect(networkRemovals).toHaveLength(2);
         expect(cli.joined().filter((call) => call.startsWith('stop -t '))).toHaveLength(stopsAfterFirst);
@@ -724,9 +830,56 @@ describe('lifecycle', () => {
         await expect(handle.stop('sweep-kill')).resolves.toBeUndefined();
       });
 
-      it.todo(
-        'a stop through an independently built handle never touches a same-name successor (deferred: name-keyed teardown)',
-      );
+      it('a stop through an independently built handle never touches a same-name successor', async () => {
+        const d = driver();
+        const original = await d.prepare(fixtureSpec());
+        cli.responses = [{ match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${agentId}\n` }];
+        const [snapshot] = await d.listSessions('spike');
+        await original.stop('finished');
+        const successorId = 'd'.repeat(64);
+        cli.responses = [
+          { match: /^create /, output: successorId },
+          { match: /^inspect /, throws: 'No such object' },
+        ];
+        const successor = await d.prepare(fixtureSpec());
+        expect(successor.name).toBe(snapshot.handle.name);
+        const before = cli.calls.length;
+        await snapshot.handle.stop('late');
+        expect(cli.joined().slice(before)).toEqual([`stop -t 1 ${agentId}`, `rm --force ${agentId}`]);
+      });
+
+      it('finishes agent teardown and retries private-network identification before removing the last endpoint', async () => {
+        cli.responses = [
+          {
+            match: /^ps -a/,
+            output: `ncl-spike-s1|running|g1|s1|agent|${agentId}\nncl-spike-s1-egress-proxy|running|g1|s1|egress-proxy|${auxiliaryId}`,
+          },
+          { match: /^network inspect /, throws: 'Cannot connect to the Docker daemon', once: true },
+          { match: /^network inspect /, output: `${networkId}|${auxiliaryId}` },
+        ];
+        const [{ handle }] = await driver().listSessions('spike');
+        await expect(handle.stop('test')).rejects.toMatchObject({ kind: 'runtime-unavailable' });
+        expect(cli.joined().filter((call) => call.startsWith('rm '))).toEqual([`rm --force ${agentId}`]);
+        await handle.stop('retry');
+        expect(cli.joined().filter((call) => call.startsWith('rm '))).toEqual([
+          `rm --force ${agentId}`,
+          `rm --force ${auxiliaryId}`,
+        ]);
+        expect(cli.joined().at(-1)).toBe(`network rm ${networkId}`);
+      });
+
+      it('leaves a replacement private network that belongs to a new pair of containers', async () => {
+        cli.responses = [
+          {
+            match: /^ps -a/,
+            output: `ncl-spike-s1|running|g1|s1|agent|${agentId}\nncl-spike-s1-egress-proxy|running|g1|s1|egress-proxy|${auxiliaryId}`,
+          },
+          { match: /^network inspect /, output: `${networkId}|${'d'.repeat(64)} ${'e'.repeat(64)}` },
+        ];
+        const [{ handle }] = await driver().listSessions('spike');
+        await handle.stop('late');
+        expect(cli.callMatching(/^network rm /)).toBeUndefined();
+      });
 
       it('kills a still-running attach process on a later stop', async () => {
         const handle = await driver().prepare(fixtureSpec());
@@ -765,7 +918,7 @@ describe('lifecycle', () => {
       });
     });
 
-    it('probes by exact container name, never by filter', async () => {
+    it('probes by exact container ID, never by filter', async () => {
       const handle = await driver().prepare(fixtureSpec());
       await handle.start();
       cli.responses = [
@@ -776,7 +929,7 @@ describe('lifecycle', () => {
       await handle.stop('sweep-kill');
 
       const probe = cli.callMatching(/^inspect --type container/)!.args;
-      expect(probe.at(-1)).toBe('ncl-spike-s1');
+      expect(probe.at(-1)).toBe(agentId);
       expect(probe).not.toContain('--filter');
     });
   });
@@ -806,7 +959,7 @@ describe('lifecycle', () => {
     it('logs a failed rm of a container that is still there', async () => {
       const handle = await driver().prepare(fixtureSpec());
       cli.responses.unshift(
-        { match: /^rm --force ncl-spike-s1$/, throws: new Error(busy) },
+        { match: /^rm --force a{64}$/, throws: new Error(busy) },
         { match: /^inspect --type container /, output: 'running' },
       );
 
@@ -854,8 +1007,8 @@ describe('lifecycle', () => {
       const handle = await driver().prepare(fixtureSpecWithAux());
       await handle.start();
       cli.responses = [
-        { match: /^rm --force ncl-spike-s1-egress-proxy$/, throws: new Error(busy) },
-        { match: /^inspect --type container .* ncl-spike-s1-egress-proxy$/, output: 'running\n' },
+        { match: /^rm --force b{64}$/, throws: new Error(busy) },
+        { match: /^inspect --type container .* b{64}$/, output: 'running\n' },
       ];
 
       await expectLogged(handle.stop('sweep-kill'), { containerName: 'ncl-spike-s1-egress-proxy' }, busy);
@@ -910,8 +1063,8 @@ describe('lifecycle', () => {
     const handle = await driver().prepare(fixtureSpecWithAux());
     await handle.start();
     cli.responses = [
-      { match: /^inspect .* ncl-spike-s1$/, output: 'running|0' },
-      { match: /^inspect .* ncl-spike-s1-egress-proxy$/, output: 'exited|9' },
+      { match: /^inspect .* a{64}$/, output: 'running|0' },
+      { match: /^inspect .* b{64}$/, output: 'exited|9' },
     ];
 
     expect(await handle.status()).toEqual({
@@ -922,70 +1075,117 @@ describe('lifecycle', () => {
 });
 
 describe('idempotency and adoption', () => {
-  it('returns the existing session rather than creating a second one', async () => {
-    cli.responses = [{ match: /^inspect /, output: 'spike|g1|s1\n' }];
+  it('associates every auxiliary with its full session key using one ps -a', async () => {
+    const agents = Array.from({ length: 20 }, (_, i) => {
+      const id = (i + 1).toString(16).padStart(64, '0');
+      return `agent-${i}|running|group-${i}|s${i % 5}|agent|${id}`;
+    });
+    const extras = Array.from({ length: 5 }, (_, i) => {
+      const id = (i + 21).toString(16).padStart(64, '0');
+      return `extra-${i}|running|group-${i}|s${i}|egress-proxy|${id}`;
+    });
+    cli.responses = [
+      {
+        match: /^ps -a/,
+        output: [...extras, ...agents, `gateway|running|||gateway|${auxiliaryId}`].join('\n'),
+      },
+    ];
+    const snapshots = await driver().listSessions('spike');
+    expect(cli.calls).toHaveLength(1);
+    expect(cli.calls[0].args).toContain('--no-trunc');
+    expect(snapshots).toHaveLength(20);
+    for (const [index, { handle }] of snapshots.entries()) {
+      const before = cli.calls.length;
+      await handle.stop('test');
+      const stopped = cli.calls
+        .slice(before)
+        .filter(({ args }) => args[0] === 'stop')
+        .map(({ args }) => args.at(-1));
+      const owned = [index + 1, ...(index < 5 ? [index + 21] : [])];
+      expect(stopped).toEqual(owned.map((id) => id.toString(16).padStart(64, '0')));
+    }
+  });
 
+  function conflict(labels = 'spike|g1|s1|agent'): void {
+    cli.responses = [
+      { match: /^create /, throws: nameConflict, once: true },
+      { match: /^inspect .*Config.Labels/, output: `${labels}|${agentId}\n` },
+    ];
+  }
+
+  it('returns the existing session after a conflict without creating a second one', async () => {
+    conflict();
     const handle = await driver().prepare(fixtureSpec());
-
     expect(handle.name).toBe('ncl-spike-s1');
-    expect(cli.callMatching(/^create /)).toBeUndefined();
+    expect(cli.calls.map(({ args }) => args[0])).toEqual(['create', 'inspect']);
+    expect(handle.execSpec(['true']).argsPlain).toContain(agentId);
   });
 
-  it('replaces an existing session that is not on the network the spec requires', async () => {
-    cli.responses = [
-      { match: /^inspect --format \{\{json \.NetworkSettings\.Networks\}\}/, output: '{"bridge":{}}' },
-      { match: /^inspect /, output: 'spike|g1|s1\n' },
-    ];
-    const reconcile = vi.fn((_access: unknown, networks: () => string[]) =>
-      networks().includes('bridge') ? ('restart' as const) : ('kept' as const),
-    );
-
-    await new DockerSessionDriver({ ...FIXTURE_POLICY, cli, reconcileNetworkAccess: reconcile }).prepare(fixtureSpec());
-
-    const removed = cli.callMatching(/^rm --force ncl-spike-s1$/);
-    expect(removed).toBeDefined();
-    expect(createArgs()).toBeDefined();
-    expect(cli.callMatching(/^create /)!.seq).toBeGreaterThan(removed!.seq);
+  it('can still adopt a bound session after a mount source disappears', async () => {
+    conflict();
+    vi.mocked(fs.existsSync).mockReturnValueOnce(false);
+    const handle = await driver().prepare(fixtureSpec());
+    expect(handle.name).toBe('ncl-spike-s1');
+    expect(cli.calls.map(({ args }) => args[0])).toEqual(['inspect']);
   });
 
-  it('replaces an existing session whose networks cannot be read', async () => {
+  it.each([
+    { condition: 'is off policy', output: '/ncl-spike-s1|{"bridge":{}}' },
+    { condition: 'has unreadable networks', throws: 'Error response from daemon' },
+  ])('replaces an existing session that $condition after rechecking the spawn network', async (response) => {
+    conflict();
+    cli.responses.push({ match: /^inspect .*NetworkSettings.Networks/, ...response });
+    const nextNetworkId = 'd'.repeat(64);
+    const nextAgentId = 'e'.repeat(64);
+    cli.responses.push({ match: /^create /, output: nextAgentId });
+    const networkArgsFor = vi
+      .fn()
+      .mockResolvedValueOnce(['--network', networkId])
+      .mockResolvedValueOnce(['--network', nextNetworkId]);
+    const handle = await driver({
+      networkArgsFor,
+      reconcileNetworkAccess: async (_access, networks) => {
+        const [container] = await networks();
+        return 'bridge' in container.networks ? 'restart' : 'kept';
+      },
+    }).prepare(fixtureSpec());
+    expect(cli.calls.map(({ args }) => args[0])).toEqual(['create', 'inspect', 'inspect', 'rm', 'create']);
+    expect(cli.calls[0].args).toContain(networkId);
+    expect(cli.calls[2].args.at(-1)).toBe(agentId);
+    expect(cli.calls[3].args).toEqual(['rm', '--force', agentId]);
+    expect(cli.calls[4].args).toContain(nextNetworkId);
+    expect(handle.execSpec(['true']).argsPlain).toContain(nextAgentId);
+  });
+
+  it('refuses to start a surviving private agent when its required gateway is gone', async () => {
     cli.responses = [
-      { match: /^inspect --format \{\{json \.NetworkSettings\.Networks\}\}/, throws: 'Error response from daemon' },
-      { match: /^inspect /, output: 'spike|g1|s1\n' },
+      { match: /^inspect /, output: `spike|g1|s1|agent|${agentId}` },
+      { match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${agentId}` },
     ];
-    const reconcile = (_access: unknown, networks: () => string[]) => (networks().length ? 'kept' : 'restart');
-
-    await new DockerSessionDriver({ ...FIXTURE_POLICY, cli, reconcileNetworkAccess: reconcile }).prepare(fixtureSpec());
-
-    expect(cli.callMatching(/^rm --force ncl-spike-s1$/)).toBeDefined();
-    expect(createArgs()).toBeDefined();
+    await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
+    expect(cli.started).toHaveLength(0);
   });
 
   it('reuses an existing session the network policy keeps', async () => {
-    cli.responses = [{ match: /^inspect /, output: 'spike|g1|s1\n' }];
-
-    await new DockerSessionDriver({ ...FIXTURE_POLICY, cli, reconcileNetworkAccess: () => 'kept' }).prepare(
-      fixtureSpec(),
-    );
-
-    expect(cli.callMatching(/^rm /)).toBeUndefined();
-    expect(cli.callMatching(/^create /)).toBeUndefined();
+    conflict();
+    const reconcile = vi.fn(async () => 'kept' as const);
+    await driver({ reconcileNetworkAccess: reconcile }).prepare(fixtureSpec());
+    expect(reconcile).toHaveBeenCalledOnce();
+    expect(cli.calls.map(({ args }) => args[0])).toEqual(['create', 'inspect']);
   });
 
-  it('refuses a name collision with a container that is not this session', async () => {
-    // The name is key-derived, but a foreign container can wear it — another
-    // install whose truncated identity collides, or an operator's hand-made
-    // container. Adopting by name would attach the session to a runtime it
-    // does not own.
-    cli.responses = [{ match: /^inspect /, output: 'other-install|g9|s1\n' }];
-
-    await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'unknown', retryable: false });
-    expect(cli.callMatching(/^create /)).toBeUndefined();
-    expect(log.warn).toHaveBeenCalledWith(
-      'Container name collision: existing container is not this session',
-      expect.objectContaining({ containerName: 'ncl-spike-s1' }),
-    );
-  });
+  it.each(['other-install|g9|s1|agent', 'spike|g1|s1|proxy'])(
+    'leaves a foreign name collision untouched (%s)',
+    async (labels) => {
+      conflict(labels);
+      await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'unknown', retryable: false });
+      expect(cli.calls.map(({ args }) => args[0])).toEqual(['create', 'inspect']);
+      expect(log.warn).toHaveBeenCalledWith(
+        'Container name collision: existing container is not this session',
+        expect.objectContaining({ containerName: 'ncl-spike-s1' }),
+      );
+    },
+  );
 
   it('scopes the container name by install, truncating-then-hashing over-length identities', async () => {
     // Two peer installs holding the same session id must never alias one
@@ -1004,8 +1204,13 @@ describe('idempotency and adoption', () => {
     expect(second.length).toBeLessThanOrEqual(52);
   });
 
-  it('rebuilds handles from labels alone, filtered to this install and the agent role', async () => {
-    cli.responses = [{ match: /^ps -a/, output: 'ncl-spike-s1|running|g1|s1\nncl-spike-s2|running|g2|s2\n' }];
+  it('rebuilds handles from labels alone, filtered to this install and sessions', async () => {
+    cli.responses = [
+      {
+        match: /^ps -a/,
+        output: `ncl-spike-s1|running|g1|s1|agent|${'a'.repeat(64)}\nncl-spike-s2|running|g2|s2|agent|${'b'.repeat(64)}\n`,
+      },
+    ];
 
     const snapshots = await driver().listSessions('spike');
 
@@ -1013,7 +1218,8 @@ describe('idempotency and adoption', () => {
     // Scoped by install label so a crash-looping peer install cannot reap our
     // containers, and we cannot reap theirs.
     expect(psArgs).toContain(`label=${LABELS.install}=spike`);
-    expect(psArgs).toContain(`label=${LABELS.role}=agent`);
+    expect(psArgs).toContain(`label=${LABELS.session}`);
+    expect(psArgs).toContain(`{{.Label "${LABELS.role}"}}`);
     expect(snapshots.map((s) => s.handle.key)).toEqual([
       { installSlug: 'spike', agentGroupId: 'g1', sessionId: 's1' },
       { installSlug: 'spike', agentGroupId: 'g2', sessionId: 's2' },
@@ -1028,7 +1234,7 @@ describe('idempotency and adoption', () => {
     cli.responses = [
       {
         match: /^ps -a/,
-        output: 'ncl-spike-s1|exited|g1|s1\nncl-spike-s2|created|g2|s2\nncl-spike-s3|running|g3|s3\n',
+        output: `ncl-spike-s1|exited|g1|s1|agent|${'a'.repeat(64)}\nncl-spike-s2|created|g2|s2|agent|${'b'.repeat(64)}\nncl-spike-s3|running|g3|s3|agent|${'c'.repeat(64)}\n`,
       },
     ];
 
@@ -1049,19 +1255,18 @@ describe('idempotency and adoption', () => {
     // that behavior, scoped to exactly the containers adoption cannot claim.
     cli.responses = [
       {
-        match: /^ps --filter/,
-        output:
-          'nanoclaw-v2-agent-one-1700000000000||\nnanoclaw-gateway||gateway\nncl-spike-s1|s1|agent\nbare-proxy||proxy\n',
+        match: /^ps --no-trunc --filter/,
+        output: `nanoclaw-v2-agent-one-1700000000000|||${'e'.repeat(64)}\nnanoclaw-gateway||gateway|${'f'.repeat(64)}\nncl-spike-s1|s1|agent|${agentId}\nbare-proxy||proxy|${auxiliaryId}\n`,
       },
     ];
 
     await driver().reapResidue('spike');
 
-    expect(cli.joined()).toContain('rm --force nanoclaw-v2-agent-one-1700000000000');
+    expect(cli.joined()).toContain(`rm --force ${'e'.repeat(64)}`);
     // Only GATEWAY_ROLE is spared: the running pass matches the exited pass.
-    expect(cli.joined()).toContain('rm --force bare-proxy');
-    expect(cli.joined().some((c) => c === 'rm --force nanoclaw-gateway')).toBe(false);
-    expect(cli.joined().some((c) => c === 'rm --force ncl-spike-s1')).toBe(false);
+    expect(cli.joined()).toContain(`rm --force ${auxiliaryId}`);
+    expect(cli.joined().some((c) => c === `rm --force ${'f'.repeat(64)}`)).toBe(false);
+    expect(cli.joined().some((c) => c === `rm --force ${agentId}`)).toBe(false);
   });
 
   it('removes exited session residue but keeps a stopped gateway-owned container', async () => {
@@ -1070,30 +1275,32 @@ describe('idempotency and adoption', () => {
     cli.responses = [
       {
         match: /^ps -a/,
-        output: 'ncl-spike-s1-aux|s1|mcp\ngateway-spike||gateway\nold-residue||\nbare-proxy||proxy\n',
+        output: `ncl-spike-s1-aux|s1|mcp|${agentId}\ngateway-spike||gateway|${'f'.repeat(64)}\nold-residue|||${'e'.repeat(64)}\nbare-proxy||proxy|${auxiliaryId}\n`,
       },
     ];
 
     await driver().reapResidue('spike');
 
-    expect(cli.joined()).toContain('rm --force ncl-spike-s1-aux');
-    expect(cli.joined()).toContain('rm --force old-residue');
-    expect(cli.joined()).toContain('rm --force bare-proxy');
-    expect(cli.joined().some((c) => c === 'rm --force gateway-spike')).toBe(false);
+    expect(cli.joined()).toContain(`rm --force ${agentId}`);
+    expect(cli.joined()).toContain(`rm --force ${'e'.repeat(64)}`);
+    expect(cli.joined()).toContain(`rm --force ${auxiliaryId}`);
+    expect(cli.joined().some((c) => c === `rm --force ${'f'.repeat(64)}`)).toBe(false);
   });
 
   it('reaps install-owned networks whose containers are gone', async () => {
-    cli.responses = [{ match: /^network ls/, output: 'nc-spike-a-session\nnc-spike-a-uplink\n' }];
+    cli.responses = [
+      { match: /^network ls/, output: `nc-spike-a-session|${networkId}\nnc-spike-a-uplink|${'d'.repeat(64)}\n` },
+    ];
 
     await driver().reapResidue('spike');
 
-    expect(cli.joined()).toContain('network rm nc-spike-a-session');
-    expect(cli.joined()).toContain('network rm nc-spike-a-uplink');
+    expect(cli.joined()).toContain(`network rm ${networkId}`);
+    expect(cli.joined()).toContain(`network rm ${'d'.repeat(64)}`);
     expect(log.info).toHaveBeenCalledWith('Removed orphaned networks', expect.objectContaining({ count: 2 }));
   });
 
   it('refuses a network name it did not shape', async () => {
-    cli.responses = [{ match: /^network ls/, output: 'network$(id)\n' }];
+    cli.responses = [{ match: /^network ls/, output: `network$(id)|${networkId}\n` }];
 
     await driver().reapResidue('spike');
 
@@ -1195,14 +1402,19 @@ describe('watchSessions', () => {
       const d = driver();
       // Two keys the driver knows: during the gap s1 dies and `--rm` removes
       // it (absent from the re-list); s2 dies and sits exited (a corpse).
-      cli.responses = [{ match: /^ps -a/, output: 'ncl-spike-s1|running|g1|s1\nncl-spike-s2|running|g1|s2\n' }];
+      cli.responses = [
+        {
+          match: /^ps -a/,
+          output: `ncl-spike-s1|running|g1|s1|agent|${'a'.repeat(64)}\nncl-spike-s2|running|g1|s2|agent|${'b'.repeat(64)}\n`,
+        },
+      ];
       await d.listSessions('spike');
 
       const seen: SessionEvent[] = [];
       d.watchSessions('spike', (e) => seen.push(e));
       expect(seen).toEqual([]); // the first connect is not a gap — nothing to replay
 
-      cli.responses = [{ match: /^ps -a/, output: 'ncl-spike-s2|exited|g1|s2\n' }];
+      cli.responses = [{ match: /^ps -a/, output: `ncl-spike-s2|exited|g1|s2|agent|${'b'.repeat(64)}\n` }];
       cli.started.find((s) => s.args[0] === 'events')!.proc.emitExit(1);
       await vi.advanceTimersByTimeAsync(1_000);
 
@@ -1224,7 +1436,7 @@ describe('watchSessions', () => {
     vi.useFakeTimers();
     try {
       const d = driver();
-      cli.responses = [{ match: /^ps -a/, output: 'ncl-spike-s1|running|g1|s1\n' }];
+      cli.responses = [{ match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${'a'.repeat(64)}\n` }];
       await d.listSessions('spike');
       const seen: SessionEvent[] = [];
       d.watchSessions('spike', (e) => seen.push(e));
@@ -1254,14 +1466,14 @@ describe('dockerEventToSessionEvent', () => {
 });
 
 describe('ensureDockerRunning', () => {
-  it('passes when the daemon answers', () => {
-    expect(() => ensureDockerRunning(cli)).not.toThrow();
+  it('passes when the daemon answers', async () => {
+    await expect(ensureDockerRunning(cli)).resolves.toBeUndefined();
     expect(cli.joined()).toContain('info');
   });
 
-  it('throws a fatal startup error when it does not', () => {
+  it('throws a fatal startup error when it does not', async () => {
     cli.responses = [{ match: /^info$/, throws: new Error('Cannot connect to the Docker daemon') }];
-    expect(() => ensureDockerRunning(cli)).toThrow('Container runtime is required but failed to start');
+    await expect(ensureDockerRunning(cli)).rejects.toThrow('Container runtime is required but failed to start');
     expect(log.error).toHaveBeenCalled();
   });
 });

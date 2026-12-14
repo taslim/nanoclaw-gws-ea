@@ -7,19 +7,35 @@
  * Fail-fast: when the flag is on but the network/gateway can't be set up, throw
  * rather than silently spawn an agent with open egress.
  */
-import { execFileSync } from 'child_process';
-
 import { EGRESS_LOCKDOWN, EGRESS_NETWORK } from './config.js';
 import { CONTAINER_RUNTIME_BIN } from './container-runtime.js';
+import { realCli } from './drivers/cli.js';
 import type { NetworkAccessIntent } from './drivers/types.js';
 import { log } from './log.js';
 
-// Perimeter knobs (locked-down network, gateway container, on/off flag) are read
-// via config.ts so they honor .env under the shipped service, not just process.env.
 export { EGRESS_NETWORK };
+
+const PROOF_TTL_MS = 30_000;
+const INSPECT_FORMAT = '{{.Id}}|{{.Internal}}|{{range .Containers}}{{.Name}} {{end}}';
+
+interface Gateway {
+  identity: string;
+  endpoint: string;
+}
+
+export interface NetworkAttachment {
+  name: string;
+  networks: Record<string, { NetworkID?: string } | null>;
+}
+
+type NetworkCheck =
+  | { kind: 'idle' }
+  | { kind: 'checking'; gateway: Gateway; task: Promise<string> }
+  | { kind: 'verified'; gateway: Gateway; id: string; expires: number };
 
 // The sweep re-heals the last selected gateway after its container is restarted.
 let selectedAccess: NetworkAccessIntent | undefined;
+let check: NetworkCheck = { kind: 'idle' };
 
 /** Raised when lockdown is requested but can't be established. */
 export class EgressLockdownError extends Error {
@@ -29,103 +45,127 @@ export class EgressLockdownError extends Error {
   }
 }
 
-function dockerOk(args: string[]): boolean {
-  try {
-    execFileSync(CONTAINER_RUNTIME_BIN, args, { stdio: 'pipe', timeout: 15000 });
-    return true;
-  } catch {
-    return false;
-  }
+function docker(args: string[]): Promise<string> {
+  return realCli(CONTAINER_RUNTIME_BIN).run(['network', ...args], { timeoutMs: 15_000 });
 }
 
-/**
- * Whether the egress network is `--internal`; undefined when it does not exist.
- * Any other inspect failure (daemon down, timeout) throws: creating the network
- * would fail too, under a misleading message.
- */
-function egressNetworkInternal(): boolean | undefined {
-  try {
-    const out = execFileSync(
-      CONTAINER_RUNTIME_BIN,
-      ['network', 'inspect', EGRESS_NETWORK, '--format', '{{.Internal}}'],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        encoding: 'utf-8',
-        timeout: 15000,
-      },
-    );
-    return out.trim() === 'true';
-  } catch (err) {
-    const { stderr, message } = err as { stderr?: unknown; message?: unknown };
-    if (/no such network|not found/i.test(`${String(stderr ?? '')} ${String(message ?? '')}`)) return undefined;
-    throw new EgressLockdownError(`the "${EGRESS_NETWORK}" network could not be inspected`);
-  }
+function diagnostic(error: unknown): string {
+  if (error instanceof Error && 'stderr' in error && typeof error.stderr === 'string') return error.stderr;
+  return error instanceof Error ? error.message : String(error);
 }
 
-/** Is the selected gateway currently attached to the egress network? */
-function gatewayAttached(identity: string): boolean {
-  try {
-    const out = execFileSync(
-      CONTAINER_RUNTIME_BIN,
-      ['network', 'inspect', EGRESS_NETWORK, '--format', '{{range .Containers}}{{.Name}} {{end}}'],
-      { stdio: ['pipe', 'pipe', 'pipe'], encoding: 'utf-8', timeout: 15000 },
-    );
-    return out.split(/\s+/).includes(identity);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Ensure the egress network exists with the selected gateway attached.
- * Idempotent + self-healing. Returns false when lockdown
- * is disabled (caller uses the host gateway), true when it's active. Throws
- * EgressLockdownError when enabled but unestablishable — fail fast rather than
- * spawn an agent with open egress.
- */
-export function ensureEgressNetwork(access = selectedAccess): boolean {
-  if (!EGRESS_LOCKDOWN) return false;
-  if (!access) return false;
-  selectedAccess = access;
+function gatewayFor(access: NetworkAccessIntent): Gateway {
   if (access.target.kind !== 'runtime') {
     throw new EgressLockdownError(`the selected gateway target '${access.target.kind}' cannot join a locked network`);
   }
+  return { identity: access.target.identity, endpoint: access.endpoint };
+}
 
-  // The name alone proves nothing: a network made by hand, or a setting naming
-  // an ordinary one, would put agents on an uplink.
-  const internal = egressNetworkInternal();
-  if (internal === false) {
-    throw new EgressLockdownError(`the "${EGRESS_NETWORK}" network is not internal`);
+function sameGateway(a: Gateway, b: Gateway): boolean {
+  return a.identity === b.identity && a.endpoint === b.endpoint;
+}
+
+/** One daemon snapshot binds isolation, the exact network ID and gateway membership. */
+async function inspect(identity: string): Promise<{ id: string; attached: boolean } | undefined> {
+  let output: string;
+  try {
+    output = await docker(['inspect', EGRESS_NETWORK, '--format', INSPECT_FORMAT]);
+  } catch (error) {
+    if (/no such network|network [^\r\n]+ not found/i.test(diagnostic(error))) return undefined;
+    throw new EgressLockdownError(`the "${EGRESS_NETWORK}" network could not be inspected`);
   }
-  if (internal === undefined && !dockerOk(['network', 'create', '--internal', EGRESS_NETWORK])) {
-    throw new EgressLockdownError(`the "${EGRESS_NETWORK}" internal network could not be created`);
+  const [id, internal, names, extra] = output.trim().split('|');
+  if (internal === 'false') throw new EgressLockdownError(`the "${EGRESS_NETWORK}" network is not internal`);
+  if (!/^[a-f0-9]{64}$/.test(id) || internal !== 'true' || names === undefined || extra !== undefined) {
+    throw new EgressLockdownError(`the "${EGRESS_NETWORK}" network could not be inspected`);
   }
+  return { id, attached: names.split(/\s+/).includes(identity) };
+}
 
-  if (gatewayAttached(access.target.identity)) return true;
+async function verifyNetwork({ identity, endpoint }: Gateway): Promise<string> {
+  let network = await inspect(identity);
+  if (!network) {
+    try {
+      await docker(['create', '--internal', EGRESS_NETWORK]);
+    } catch (error) {
+      if (!/network .*already exists/i.test(diagnostic(error))) {
+        throw new EgressLockdownError(`the "${EGRESS_NETWORK}" internal network could not be created`);
+      }
+    }
+    // Even a successful creation does not prove which network currently owns the name.
+    network = await inspect(identity);
+    if (!network) throw new EgressLockdownError(`the "${EGRESS_NETWORK}" internal network could not be created`);
+  }
+  if (network.attached) return network.id;
 
+  const refused = new EgressLockdownError(`gateway target "${identity}" could not be attached to "${EGRESS_NETWORK}"`);
+  try {
+    await docker(['connect', '--alias', endpoint, network.id, identity]);
+  } catch (error) {
+    if (!/endpoint .*already exists/i.test(diagnostic(error))) throw refused;
+  }
+  const connected = await inspect(identity);
+  if (!connected?.attached || connected.id !== network.id) throw refused;
+  log.info('Egress lockdown: gateway attached', { network: EGRESS_NETWORK, gateway: identity, endpoint });
+  return network.id;
+}
+
+/**
+ * Every new spawn and sweep needs current gateway membership. Concurrent
+ * callers may share the same check. The immutable ID, never the reusable
+ * name, goes into docker create so a replacement cannot inherit the verdict.
+ */
+export async function ensureEgressNetwork(access = selectedAccess): Promise<string | undefined> {
+  if (!EGRESS_LOCKDOWN || !access) return undefined;
+  const gateway = gatewayFor(access);
+  selectedAccess = access;
+  while (check.kind === 'checking') {
+    if (sameGateway(check.gateway, gateway)) return check.task;
+    // Different targets share only the network creation boundary.
+    await check.task.catch(() => undefined);
+  }
+  const task = Promise.resolve().then(() => verifyNetwork(gateway));
+  check = { kind: 'checking', gateway, task };
+  try {
+    const id = await task;
+    check = { kind: 'verified', gateway, id, expires: performance.now() + PROOF_TTL_MS };
+    return id;
+  } catch (error) {
+    check = { kind: 'idle' };
+    throw error;
+  }
+}
+
+/**
+ * An adopted container must have exactly the verified network. The internal
+ * flag is immutable for an ID. During a burst of adoptions reuse that fact
+ * only if one live container inspect proves both endpoints still use that ID.
+ */
+export async function onEgressNetworkOnly(
+  access: NetworkAccessIntent,
+  attachedNetworks: (gateway?: string) => Promise<NetworkAttachment[]>,
+): Promise<boolean> {
+  if (!EGRESS_LOCKDOWN) return true;
+  const gateway = gatewayFor(access);
+  const proof =
+    check.kind === 'verified' && sameGateway(check.gateway, gateway) && check.expires > performance.now()
+      ? check
+      : undefined;
+  const [agent, target] = await attachedNetworks(proof?.gateway.identity).catch((error: unknown) => {
+    if (check === proof) check = { kind: 'idle' };
+    throw error;
+  });
+  const agentId = agent.networks[EGRESS_NETWORK]?.NetworkID;
   if (
-    dockerOk(['network', 'connect', '--alias', access.endpoint, EGRESS_NETWORK, access.target.identity]) &&
-    gatewayAttached(access.target.identity)
+    proof &&
+    check === proof &&
+    proof.expires > performance.now() &&
+    agentId === proof.id &&
+    target?.name === gateway.identity &&
+    target.networks[EGRESS_NETWORK]?.NetworkID === proof.id
   ) {
-    log.info('Egress lockdown: gateway attached', {
-      network: EGRESS_NETWORK,
-      gateway: access.target.identity,
-      endpoint: access.endpoint,
-    });
-    return true;
+    return Object.keys(agent.networks).length === 1;
   }
-
-  throw new EgressLockdownError(
-    `gateway target "${access.target.identity}" could not be attached to "${EGRESS_NETWORK}"`,
-  );
-}
-
-/** CLI args placing a container on the locked-down egress network. */
-export function egressNetworkArgs(): string[] {
-  return ['--network', EGRESS_NETWORK];
-}
-
-/** Whether a container attached to these networks is on the egress network alone. */
-export function onEgressNetworkOnly(networks: readonly string[]): boolean {
-  return networks.length > 0 && networks.every((name) => name === EGRESS_NETWORK);
+  const id = await ensureEgressNetwork(access);
+  return id !== undefined && agentId === id && Object.keys(agent.networks).length === 1;
 }

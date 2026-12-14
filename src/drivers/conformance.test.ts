@@ -60,7 +60,12 @@ type Harness = {
 
 function dockerHarness(): Harness {
   const cli = new FakeCli('docker');
-  cli.responses = [{ match: /^inspect /, throws: new Error('No such object') }];
+  cli.responses = [
+    { match: /^inspect /, throws: new Error('No such object') },
+    { match: /^network create /, output: 'c'.repeat(64) },
+    { match: /^create .*s1-egress-proxy /, output: 'b'.repeat(64) },
+    { match: /^create /, output: 'a'.repeat(64) },
+  ];
   // Wrapped exactly as `createSessionDriver` wraps it in production: the
   // conformance surface is the seam consumers see, and `onTerminal` lives in
   // the session-events hub, not in any driver.
@@ -673,14 +678,17 @@ describe('conformance: lifecycle', () => {
   eachDriver('prepare is idempotent on key', async (h) => {
     // An existing live session for this key IS the session — this is also how
     // adoption works.
-    h.cli.responses = [{ match: /^inspect /, output: 'spike|g1|s1\n' }];
-
     const first = await h.driver.prepare(fixtureSpec());
+    h.cli.responses = [
+      { match: /^create /, throws: 'Conflict. The container name "/ncl-spike-s1" is already in use' },
+      { match: /^inspect /, output: `spike|g1|s1|agent|${'a'.repeat(64)}\n` },
+    ];
     const second = await h.driver.prepare(fixtureSpec());
 
     expect(first.key).toEqual(second.key);
     expect(first.name).toBe(second.name);
-    expect(h.cli.calls.some((c) => c.args[0] === 'create')).toBe(false);
+    expect(first.execSpec(['true'])).toEqual(second.execSpec(['true']));
+    expect(h.cli.calls.some((c) => c.args[0] === 'rm')).toBe(false);
   });
 
   eachDriver('fires at most one terminal event, however many hints the stream carries', async (h) => {
@@ -717,11 +725,11 @@ describe('conformance: lifecycle', () => {
     expect(terminal).not.toHaveBeenCalled();
     const issued = h.cli.joined().join(' | ');
     // Whatever the runtime calls it, nothing this key allocated may survive.
-    expect(issued).toMatch(/rm --force ncl-spike-s1/);
+    expect(issued).toMatch(/rm --force a{64}/);
   });
 
   eachDriver('reconstructs adopted handles from labels alone', async (h) => {
-    h.cli.responses = [{ match: /^ps -a/, output: 'ncl-spike-s1|running|g1|s1\n' }];
+    h.cli.responses = [{ match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${'a'.repeat(64)}\n` }];
 
     const snapshots = await h.driver.listSessions('spike');
 
@@ -737,7 +745,7 @@ describe('conformance: lifecycle', () => {
     h.cli.responses = [
       {
         match: /^ps -a/,
-        output: 'ncl-spike-s1|running|g1|s1\nncl-spike-s2|exited|g2|s2\nncl-spike-s3|created|g3|s3\n',
+        output: `ncl-spike-s1|running|g1|s1|agent|${'a'.repeat(64)}\nncl-spike-s2|exited|g2|s2|agent|${'b'.repeat(64)}\nncl-spike-s3|created|g3|s3|agent|${'c'.repeat(64)}\n`,
       },
     ];
 

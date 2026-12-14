@@ -224,6 +224,53 @@ describe('stop-intent suppression is hub-owned', () => {
     expect(terminal).not.toHaveBeenCalled();
   });
 
+  it('does not suppress a successor when an older listed handle stops late', async () => {
+    const driver = new FakeDriver();
+    const first = await prepared(driver, 's1');
+    driver.snapshots = [{ handle: first.inner, phase: 'running' }];
+    const [old] = await first.hub.listSessions('spike');
+    const next = new FakeHandle(makeKey('s1'));
+    driver.nextPrepared = next;
+    const successor = await first.hub.prepare(fixtureSpec());
+    const terminal = vi.fn();
+    successor.onTerminal(terminal);
+    await old.handle.stop('orphan-at-startup');
+    next.statusValue = { phase: 'stopped' };
+    driver.emit({ key: next.key, kind: 'terminal' });
+    await settled();
+    expect(terminal).toHaveBeenCalledOnce();
+  });
+
+  it('does not overwrite a new session with a list taken before its preparation', async () => {
+    const driver = new FakeDriver();
+    const first = await prepared(driver, 's1');
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(driver, 'listSessions').mockImplementationOnce(async () => {
+      await pending;
+      return [{ handle: first.inner, phase: 'running' }];
+    });
+    const listing = first.hub.listSessions('spike');
+    const next = new FakeHandle(makeKey('s1'));
+    driver.nextPrepared = next;
+    const successor = await first.hub.prepare(fixtureSpec());
+    const terminal = vi.fn();
+    successor.onTerminal(terminal);
+    first.inner.statusValue = { phase: 'stopped' };
+    finish();
+    const [snapshot] = await listing;
+    driver.emit({ key: next.key, kind: 'terminal' });
+    await settled();
+    expect(terminal).not.toHaveBeenCalled();
+    await snapshot.handle.stop('orphan-at-startup');
+    next.statusValue = { phase: 'stopped' };
+    driver.emit({ key: next.key, kind: 'terminal' });
+    await settled();
+    expect(terminal).toHaveBeenCalledOnce();
+  });
+
   it('sees stop() on adopted handles too — the wrapper rides the driver boundary', async () => {
     const driver = new FakeDriver();
     const hub = withSessionEvents(driver);
