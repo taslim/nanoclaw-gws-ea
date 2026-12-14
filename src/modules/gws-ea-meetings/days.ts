@@ -76,8 +76,8 @@ export async function readCalendarStores() {
 
 /** Session mailboxes have their own locks. Read them only after releasing the central transaction. */
 export async function withLookTasks(stores: Awaited<ReturnType<typeof readCalendarStores>>) {
-  const ids = stores.matters.flatMap((m) => (m.look_task_id ? [m.look_task_id] : []));
-  const tasks = ids.length ? await findTasks(ids) : undefined;
+  const ids = new Set(stores.matters.flatMap((m) => (m.look_task_id ? [m.look_task_id] : [])));
+  const tasks = ids.size ? await findTasks([...ids]) : undefined;
   return {
     ...stores,
     matters: stores.matters.map((matter) => ({
@@ -354,7 +354,8 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
         assistantAddresses(),
         deps.calendar().getEventDetail(calendarId, eventId),
       ]);
-      const owner = entry && ownerOf(entry, principalRecognizer(profile.principal_emails), assistant);
+      const principal = principalRecognizer(profile.principal_emails);
+      const owner = entry && ownerOf(entry, principal, assistant);
       if (!entry || !owner) throw forbidden('Read an event on a principal calendar or your own calendar.');
       if (!detail || detail.status === 'cancelled') return { message: 'That event is no longer on this calendar.' };
       const detailStart = dayBoundary(detail.start?.date ?? detail.start?.dateTime, 'event start', timeline, false);
@@ -368,24 +369,25 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
       const target: EventCopy = { calendarId, event: detail, owner };
       const copies: EventCopy[] = [target];
       if (detail.iCalUID) {
-        const principal = principalRecognizer(profile.principal_emails);
         const siblings = (await deps.calendar().listCalendars()).filter(
           (c) => c.id !== calendarId && isPrincipalCalendar(c, principal) && isReadable(c),
         );
         const occurrence = originalKey(target);
         const results = await mapConcurrentOrThrow(siblings, 4, async (sibling) => {
-          const events = await deps
-            .calendar()
-            .listEventDetails(
-              sibling.id,
-              new Date(detailStart).toISOString(),
-              new Date(Math.max(detailStart + 1, detailEnd)).toISOString(),
-            );
-          return events.flatMap((event) => {
-            if (event.iCalUID !== detail.iCalUID || event.status === 'cancelled' || ignored(event.id)) return [];
-            const copy: EventCopy = { calendarId: sibling.id, owner: 'principal', event };
-            return originalKey(copy) === occurrence ? [copy] : [];
-          });
+          const candidates = await readCalendarCopies(
+            deps.calendar(),
+            sibling,
+            'principal',
+            new Date(detailStart).toISOString(),
+            new Date(Math.max(detailStart + 1, detailEnd)).toISOString(),
+          );
+          return (candidates ?? []).filter(
+            (copy) =>
+              copy.event.iCalUID === detail.iCalUID &&
+              copy.event.status !== 'cancelled' &&
+              !ignored(copy.event.id) &&
+              originalKey(copy) === occurrence,
+          );
         });
         for (const result of results) copies.push(...result);
       }

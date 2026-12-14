@@ -177,7 +177,6 @@ function mentions(text: string, key: string): boolean {
   return false;
 }
 
-/** Prepared for one build only. Count even excluded names when deciding if a first name is unambiguous. */
 function indexPeople(input: WeekInput) {
   const firstNames = input.people.map((person) => normalized(person.name.split(/\s+/u)[0]));
   const counts = new Map<string, number>();
@@ -277,6 +276,7 @@ function eventFrom(
   input: WeekInput,
   openMatterEventRefs: ReadonlySet<string>,
   people: ReturnType<typeof indexPeople>,
+  windows: readonly (Span & { readonly date: string })[],
 ): WeekEvent | undefined {
   const copy =
     copies.length === 1
@@ -298,6 +298,10 @@ function eventFrom(
     return undefined;
   }
   const clock = eventClock(event, span, input.timeline);
+  const visible = clock.allDay
+    ? clock.day <= windows[windows.length - 1].date && clock.lastDay >= windows[0].date
+    : windows.some((window) => inWindow(span, window));
+  if (!visible) return undefined;
   const id = event.id ?? digest([copy.calendarId, event]);
   const principalOrganizes =
     input.principal.has(event.organizer?.email) || (copy.owner === 'principal' && event.organizer?.self === true);
@@ -432,7 +436,7 @@ export function buildWeek(input: WeekInput): Week {
   }
   const windows = dates.map((date) => {
     const zone = zoneForDay(input.timeline, date) ?? 'UTC';
-    return { start: boundary(date, zone, 'start'), end: boundary(date, zone, 'end') };
+    return { date, start: boundary(date, zone, 'start'), end: boundary(date, zone, 'end') };
   });
   const firstDate = dates[0];
   const lastDate = dates[dates.length - 1];
@@ -448,10 +452,7 @@ export function buildWeek(input: WeekInput): Week {
   );
   const people = indexPeople(input);
   const events = [...groups.values()]
-    .flatMap((c) => eventFrom(c, input, openMatterEventRefs, people) ?? [])
-    .filter((e) =>
-      e.allDay ? e.day <= lastDate && e.lastDay >= firstDate : windows.some((window) => inWindow(e, window)),
-    )
+    .flatMap((c) => eventFrom(c, input, openMatterEventRefs, people, windows) ?? [])
     .sort((a, b) => a.start - b.start || a.key.localeCompare(b.key));
   const matters: WeekMatter[] = input.matters
     .filter((m) => m.matter.open)

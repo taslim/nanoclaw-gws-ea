@@ -25,7 +25,6 @@
  * each become one note for `main` after the poll's messages are routed.
  */
 import type { ChannelAdapter, ChannelContextDefaults, ChannelDefaults, ChannelSetup } from '../../channels/adapter.js';
-import { mapConcurrent } from '../../concurrency.js';
 import { log } from '../../log.js';
 import type { DriveApi } from '../gws-ea-workspace/drive-api.js';
 import { writeWorkspaceNote, type WorkspaceNotice } from '../gws-ea-workspace/notices.js';
@@ -160,17 +159,17 @@ export function createInbox(deps: InboxDeps): Inbox {
     },
   };
 
-  /** Limit buffered MIME bodies as well as in-flight requests. Deliver a failure only
-   * when its turn arrives, so earlier mail can settle before the cursor retries.
-   * Sign-in search stops reading immediately when the last claim matches. */
   async function* readMessages(ids: readonly string[], reserved: ReadonlySet<string> | undefined, search: boolean) {
     const width = search ? 1 : 6;
     const pending = [...new Set(ids)].filter((id) => !reserved?.has(id));
     for (let offset = 0; offset < pending.length; offset += width) {
-      const reads = await mapConcurrent(pending.slice(offset, offset + width), width, async (id) => {
-        if (await isSettled(id)) return undefined;
-        return { id, message: await deps.gmail.getMessage(id, 'full') };
-      });
+      const batch = pending.slice(offset, offset + width);
+      const reads = await Promise.allSettled(
+        batch.map(async (id) => {
+          if (await isSettled(id)) return undefined;
+          return { id, message: await deps.gmail.getMessage(id, 'full') };
+        }),
+      );
       for (const read of reads) {
         if (read.status === 'rejected') throw read.reason;
         if (read.value) yield read.value;

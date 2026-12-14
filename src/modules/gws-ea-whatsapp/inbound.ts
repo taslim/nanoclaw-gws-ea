@@ -57,7 +57,7 @@ export interface WhatsAppInboundOptions {
 export class WhatsAppRoutes {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly waiting: (() => void)[] = [];
-  private available = 3; // Bound in-memory attachments across chats as well as downloads.
+  private availableRouteSlots = 3;
 
   private sequence<T>(key: string, work: () => Promise<T>): Promise<T> {
     const result = (this.tails.get(key) ?? Promise.resolve()).then(work);
@@ -76,14 +76,14 @@ export class WhatsAppRoutes {
 
   run(chat: string, work: () => Promise<void>): Promise<void> {
     return this.sequence(chat, async () => {
-      if (this.available === 0) await new Promise<void>((resolve) => this.waiting.push(resolve));
-      else this.available--;
+      if (this.availableRouteSlots === 0) await new Promise<void>((resolve) => this.waiting.push(resolve));
+      else this.availableRouteSlots--;
       try {
         await work();
       } finally {
         const next = this.waiting.shift();
         if (next) next();
-        else this.available++;
+        else this.availableRouteSlots++;
       }
     });
   }
@@ -298,8 +298,7 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
     }
     options.index.routed(platformId, id, rawChat);
   }
-  const enqueue = async (messages: readonly WAMessage[]): Promise<void> => {
-    for (const message of messages) options.index.intake(message);
+  const routeBatch = async (messages: readonly WAMessage[]): Promise<void> => {
     options.index.prune(options.now());
     await Promise.all(
       messages.map(async (message) => {
@@ -313,5 +312,12 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
       }),
     );
   };
-  return { receive: enqueue, replay: () => enqueue(options.index.unrouted()), settled: () => options.routes.settled() };
+  return {
+    async receive(messages: readonly WAMessage[]) {
+      for (const message of messages) options.index.intake(message);
+      await routeBatch(messages);
+    },
+    replay: () => routeBatch(options.index.unrouted()),
+    settled: () => options.routes.settled(),
+  };
 }

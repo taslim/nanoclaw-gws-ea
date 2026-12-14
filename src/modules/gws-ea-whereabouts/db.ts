@@ -386,8 +386,6 @@ export async function syncDerivedStays(
   if (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end <= window.start)
     throw new Error('A derivation window must have ordered instant bounds');
   const changed = await getDb().transaction(async () => {
-    // A calendar read can outlive an address change. Check its authority in the
-    // same transaction as both the removals and the inserts it would cause.
     const current = await listPrincipalAddresses();
     if (current.length !== calendarOwners.length || current.some(({ email }, i) => email !== calendarOwners[i]))
       throw new Error('Principal calendars changed during refresh');

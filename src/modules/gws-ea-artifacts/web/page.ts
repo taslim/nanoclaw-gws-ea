@@ -47,7 +47,6 @@ const MAX_VIEW_BYTES = 16 * 1024 * 1024;
 
 type CachedView = ArtifactDocument | ArtifactView;
 function viewBytes(view: CachedView): number {
-  // Charge two bytes per code unit plus array and source-link entries, including expanded URLs.
   let bytes = 2 * view.lang.length;
   const parts = 'childParts' in view ? view.childParts : [view.html, view.staticHtml];
   for (const part of parts) bytes += 2 * part.length + 64;
@@ -123,7 +122,6 @@ export function createArtifactViewHandler(
       const nonce = randomBytes(24).toString('base64url');
       let rendered: ArtifactHtmlResponse;
       if (route.expectedSourceHash) {
-        // Compile script positions only when the frame is requested. Replace the larger parsed inputs.
         const frame = 'childParts' in document ? document : prepareArtifactView(document);
         remember(sourceHash, frame);
         rendered = renderArtifactChild({ document: frame, nonce });

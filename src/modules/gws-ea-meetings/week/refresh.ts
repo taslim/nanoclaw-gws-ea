@@ -202,7 +202,6 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
   let copies: readonly EventCopy[] | undefined;
   let calendars: readonly CalendarEntry[] = [];
   let fullDay: string | undefined;
-  let lastReadAt: string | undefined;
   let lastFullAt = 0;
   let writeVersion: string | undefined;
   let lastOwners: string | undefined;
@@ -305,8 +304,8 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
         at.getTime() - lastFullAt >= BUSY_REFRESH);
     const changes = await settledCalendarChanges(at);
     const version = await calendarWriteVersion();
-    if (reason !== 'tick' && copies && lastReadAt && owners === lastOwners) {
-      await publish(copies, timeline, { at, asOf: lastReadAt, version, owners, idle: false });
+    if (reason !== 'tick' && copies && published && owners === lastOwners) {
+      await publish(copies, timeline, { at, asOf: published.view.asOf, version, owners, idle: false });
     }
     const writes = version !== writeVersion ? await appliedCalendarWrites() : [];
     const own = [...ownChanges.values()];
@@ -396,7 +395,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       timeline = await loadTimeline();
     }
     const currentDay = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
-    const asOf = full ? at.toISOString() : (lastReadAt ?? at.toISOString());
+    const asOf = full ? at.toISOString() : (published?.view.asOf ?? at.toISOString());
     const week = await publish(updated, timeline, {
       at,
       asOf,
@@ -405,7 +404,6 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       idle: !full && !reads.length && !changes.length,
     });
     copies = updated;
-    lastReadAt = asOf;
     if (full) {
       forceFull = false;
       lastOwners = owners;

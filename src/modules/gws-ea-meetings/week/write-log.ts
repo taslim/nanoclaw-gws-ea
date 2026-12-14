@@ -107,10 +107,10 @@ registerPersonForgetHook('gws-ea-meetings:calendar-write-log', async ({ id, hand
   const tokens = [id, ...handles, ...handles.filter((h) => h.startsWith('email:')).map((h) => h.slice(6))].map((h) =>
     h.toLowerCase(),
   );
-  // The forget hook runs inside the people transaction. Advance even for a same-millisecond edit
-  // of an older receipt, or after the system clock moved back.
   const previous = await appliedWriteSummary();
-  const updated = new Date(Math.max(Date.now(), previous.latest ? Date.parse(previous.latest) + 1 : 0)).toISOString();
+  const nextAppliedWriteTimestamp = new Date(
+    Math.max(Date.now(), previous.latest ? Date.parse(previous.latest) + 1 : 0),
+  ).toISOString();
   for (const row of await db.all<Row>('SELECT * FROM gws_ea_calendar_write_log')) {
     const text =
       `${row.request_json}\n${row.before_json ?? ''}\n${row.plan_json ?? ''}\n${row.outcome ?? ''}`.toLowerCase();
@@ -118,7 +118,7 @@ registerPersonForgetHook('gws-ea-meetings:calendar-write-log', async ({ id, hand
       await db.run(
         "UPDATE gws_ea_calendar_write_log SET request_json='{}',before_json=NULL,plan_json=NULL,outcome=?,state='applied',findings_checked=1,updated_at=? WHERE request_id=?",
         'This request involved a forgotten person; its event was not changed again.',
-        updated,
+        nextAppliedWriteTimestamp,
         row.request_id,
       );
   }

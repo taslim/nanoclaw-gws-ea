@@ -83,8 +83,8 @@ try{observer=new ReportingObserver(reports=>{for(const report of reports){const 
   defaultTreeAdapter.insertText(script, bootstrap);
   defaultTreeAdapter.appendChild(body, script);
   const parts = serialize(parsed).split(marker);
-  // Only the authored script attributes and the host bootstrap may contain our marker.
-  if (parts.length !== scripts + 2) throw new Error('Ambiguous artifact nonce positions.');
+  const expectedNonceCount = scripts + 1;
+  if (parts.length - 1 !== expectedNonceCount) throw new Error('Ambiguous artifact nonce positions.');
   return parts;
 }
 

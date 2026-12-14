@@ -444,7 +444,6 @@ async function fetchAttachment(gmail: GmailApi, messageId: string, attachmentId:
 async function fetchFiles(gmail: GmailApi, mail: ParsedMail): Promise<Files> {
   const staged: StagedFile[] = [];
   const unfetched: { name: string; size: number }[] = [];
-  // Decode inside each worker to avoid retaining a second full set of attachment bodies.
   const files = await mapConcurrentOrThrow(mail.attachments, 3, async (file) => {
     const data =
       file.size > MAX_ATTACHMENT_BYTES

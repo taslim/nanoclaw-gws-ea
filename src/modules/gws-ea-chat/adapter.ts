@@ -313,7 +313,6 @@ export class AssistantChatAdapter
   ): Promise<RawMessage<unknown>> {
     const { spaceName, threadName } = this.decodeThreadId(threadId);
     const attachment: Array<{ attachmentDataRef: Record<string, unknown> }> = [];
-    // Bound multipart copies and stop submitting new batches on a failed upload.
     const width = 3;
     for (let i = 0; i < files.length; i += width) {
       attachment.push(

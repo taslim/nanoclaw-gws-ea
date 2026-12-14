@@ -151,7 +151,7 @@ export function renderManualSections(snapshot: ManualSnapshot): string[] {
   ];
 }
 
-export async function loadManualSections(timeline?: Timeline): Promise<string[]> {
+async function loadManualSections(timeline?: Timeline): Promise<string[]> {
   return renderManualSections(await loadManualSnapshot(timeline));
 }
 

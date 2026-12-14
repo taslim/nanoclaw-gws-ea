@@ -37,7 +37,6 @@ interface OpenStore {
   readonly identity: StoreIdentity;
 }
 
-/** Only a first open creates files or tightens modes. A replacement must already be safe. */
 async function openStore(file: string, schema: string, replacement?: StoreIdentity): Promise<OpenStore> {
   if (!path.isAbsolute(file) || path.resolve(file) !== file) throw new Error('Private store path is not normalized');
   const directory = path.dirname(file);

@@ -17,7 +17,6 @@ export function googleGrantFilePath(): string | undefined {
   return process.env[GOOGLE_GRANT_FILE_ENV] || readEnvFile([GOOGLE_GRANT_FILE_ENV])[GOOGLE_GRANT_FILE_ENV] || undefined;
 }
 
-// Each host has one grant. Keep at most one in memory, and never a failed lookup.
 let cached: { readonly file: string; readonly key: string; readonly grant: GoogleGrant } | undefined;
 
 function grantIdentity(info: BigIntStats): string {
@@ -40,7 +39,6 @@ export async function readGoogleGrantFile(file: string): Promise<GoogleGrant | u
     const verify = (info: BigIntStats): void => {
       if (grantIdentity(info) !== key) throw new GwsEaError('unsafe_secret', 'Google grant changed during read');
     };
-    // Check the opened descriptor as well as the path before and after the asynchronous read.
     const text = await readOwnerOnlyFile(file, verify);
     verify(lstatSync(file, { bigint: true }));
     const grant = parseGoogleGrant(parseJson(text, 'Google grant', 'invalid_google_grant'));
