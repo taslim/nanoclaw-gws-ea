@@ -69,6 +69,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let reconnectTimer;
   let reconnectAttempt = 0;
   let statusPollTimer;
+  let statusPollGeneration = 0;
+  let statusPollActive = false;
+  let recoveryStopped = false;
   let statusGeneration = 0;
   let statusPollDelayMs = 2000;
   let toastTimer;
@@ -130,12 +133,33 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     try { currentWs.send(JSON.stringify(payload)); return true; } catch { return false; }
   }
 
-  function clearStatusPoll() {
-    statusGeneration += 1;
+  function isTerminalController() {
+    return controller === 'completed' || controller === 'cancelled';
+  }
+
+  function hasWorkingSocket() {
+    return Boolean(
+      currentWs &&
+        (currentWs.readyState === 0 || currentWs.readyState === WebSocket.OPEN) &&
+        !noLiveTab,
+    );
+  }
+
+  function hasPendingRecoveryOrSocket() {
+    return hasWorkingSocket() || reconnectTimer !== undefined;
+  }
+
+  function stopStatusPoll() {
+    statusPollActive = false;
+    statusPollGeneration += 1;
     if (statusPollTimer !== undefined) {
       clearTimeout(statusPollTimer);
       statusPollTimer = undefined;
     }
+  }
+
+  function invalidateStatusReads() {
+    statusGeneration += 1;
   }
 
   async function postJson(subpath, body) {
@@ -204,6 +228,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       else if (data.live === true) noLiveTab = false;
       updateModeChrome();
       syncPendingPaymentModal();
+      if (isTerminalController()) {
+        recoveryStopped = true;
+        stopStatusPoll();
+      } else if (data.live === true && !recoveryStopped && (statusPollActive || !hasPendingRecoveryOrSocket())) {
+        statusPollDelayMs = 2000;
+        connect(role);
+      } else if (data.live === false && !recoveryStopped && !statusPollActive && !hasPendingRecoveryOrSocket()) {
+        scheduleStatusPoll(statusPollDelayMs);
+      }
       return { stale: false, data };
     } catch {
       return { stale: disposed || gen !== statusGeneration, data: null };
@@ -619,15 +652,19 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function scheduleStatusPoll(delayMs) {
-    clearStatusPoll();
-    if (disposed || controller === 'completed' || controller === 'cancelled') return;
-    const scheduledGen = statusGeneration;
+    stopStatusPoll();
+    if (disposed || recoveryStopped || isTerminalController()) return;
+    statusPollActive = true;
+    const scheduledPollGen = statusPollGeneration;
     statusPollTimer = setTimeout(async () => {
       statusPollTimer = undefined;
-      if (disposed || scheduledGen !== statusGeneration) return;
-      const { stale, data } = await refreshStatusFromServer();
-      if (disposed || stale) return;
-      if (controller === 'completed' || controller === 'cancelled') return;
+      if (disposed || !statusPollActive || scheduledPollGen !== statusPollGeneration) return;
+      const { data } = await refreshStatusFromServer();
+      if (disposed || !statusPollActive || scheduledPollGen !== statusPollGeneration) return;
+      if (recoveryStopped || isTerminalController()) {
+        stopStatusPoll();
+        return;
+      }
       if (data && data.live === true) {
         noLiveTab = false;
         statusPollDelayMs = 2000;
@@ -650,7 +687,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (frame) frame.dataset.connection = 'ended';
     if (statusBanner) statusBanner.hidden = true;
     updateModeChrome();
-    if (controller !== 'completed' && controller !== 'cancelled') {
+    if (!recoveryStopped && !isTerminalController() && !statusPollActive) {
       scheduleStatusPoll(statusPollDelayMs);
     }
   }
@@ -659,14 +696,18 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     reconnectAttempt = 0;
     noLiveTab = false;
     statusPollDelayMs = 2000;
-    clearStatusPoll();
+    recoveryStopped = false;
+    stopStatusPoll();
+    invalidateStatusReads();
     if (frame) frame.dataset.connection = 'live';
     if (statusBanner) statusBanner.hidden = true;
   }
 
   function connect(requestedMode) {
     if (disposed) return;
-    clearStatusPoll();
+    recoveryStopped = false;
+    stopStatusPoll();
+    invalidateStatusReads();
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
@@ -717,7 +758,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           };
           break;
         case 'errand_state':
-          statusGeneration += 1;
+          invalidateStatusReads();
           if (typeof msg.controller === 'string') controller = msg.controller;
           if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
           if (typeof msg.role === 'string') role = msg.role === 'control' ? 'control' : 'watch';
@@ -725,7 +766,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           if (controller !== 'principal_claiming') pendingPaymentAmount = '';
           if (role !== 'control') closeControlOverlays();
           syncPendingPaymentModal();
-          if (msg.live === false) {
+          if (isTerminalController()) {
+            recoveryStopped = true;
+            stopStatusPoll();
+            updateModeChrome();
+          } else if (msg.live === false) {
             enterNoLiveTabState();
           } else {
             markLiveSignal();
@@ -780,7 +825,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           updateModeChrome();
           break;
         case 'ended':
-          clearStatusPoll();
+          recoveryStopped = true;
+          stopStatusPoll();
+          invalidateStatusReads();
           controller = msg.status === 'cancelled' ? 'cancelled' : 'completed';
           pendingPaymentAmount = '';
           closeControlOverlays();
@@ -792,10 +839,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
     ws.addEventListener('close', (ev) => {
       if (disposed || currentWs !== ws || gen !== wsGeneration) return;
+      currentWs = undefined;
       incomingFrameMeta = null;
       pendingFrame = null;
       if (ev.code === 4410 || ev.code === 4401) {
-        clearStatusPoll();
+        recoveryStopped = true;
+        stopStatusPoll();
+        invalidateStatusReads();
         return;
       }
       if (ev.code === 4404 || noLiveTab) {
@@ -810,6 +860,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       reconnectAttempt += 1;
       const delay = Math.min(15000, 600 * Math.pow(2, Math.min(reconnectAttempt - 1, 5)));
       reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
         connect('watch');
       }, delay);
     });
@@ -914,7 +965,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       changed = true;
     }
     if (changed) {
-      statusGeneration += 1;
+      invalidateStatusReads();
+      if (isTerminalController()) {
+        recoveryStopped = true;
+        stopStatusPoll();
+      }
       syncPendingPaymentModal();
       updateModeChrome();
     }
@@ -1031,6 +1086,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     else if (overlayActionKind === 'resume') void requestControlPost('/resume', 'Could not resume control.', overlayAction);
     else if (overlayActionKind === 'reload') location.reload();
     else if (overlayActionKind === 'check-status') {
+      recoveryStopped = false;
       statusPollDelayMs = 2000;
       scheduleStatusPoll(0);
     }
@@ -1443,8 +1499,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   window.addEventListener('pagehide', () => {
     disposed = true;
     wsGeneration += 1;
-    clearStatusPoll();
-    if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+    recoveryStopped = true;
+    stopStatusPoll();
+    invalidateStatusReads();
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
     if (currentWs) currentWs.close(1000, 'Page closed');
   });
 

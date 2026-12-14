@@ -485,4 +485,268 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(connectionClose).toHaveBeenCalledOnce();
     expect(runtime.state().proxy.state).toBe('stopped');
   });
+
+  it('does not block closeJob for a principal errand while an unrelated guest setup is stalled', async () => {
+    keptJobs.add('errand-principal');
+    keptJobs.add('errand-stalled-guest');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async (_input) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 43001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 48001 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markGuestListStarted!: () => void;
+    const guestListStarted = new Promise<void>((resolve) => {
+      markGuestListStarted = resolve;
+    });
+    let releaseGuestList!: () => void;
+    const guestListGate = new Promise<void>((resolve) => {
+      releaseGuestList = resolve;
+    });
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              markGuestListStarted();
+              await guestListGate;
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const principalPage = await runtime.pageForErrand('errand-principal', 'principal');
+    const guestCreating = runtime.pageForErrand('errand-stalled-guest', 'guest');
+    await guestListStarted;
+
+    // Principal closeJob must complete immediately even though guest setup is stalled in Target.getBrowserContexts.
+    await runtime.closeJob('errand-principal');
+    expect(principalPage.isClosed()).toBe(true);
+    expect(runtime.existingPageForJob('errand-principal')).toBeUndefined();
+
+    releaseGuestList();
+    const guestPage = await guestCreating;
+    expect(guestPage.isClosed()).toBe(false);
+  });
+
+  it('recovers guest setup after stop() retires a Chrome generation with a hung pre-policy CDP call', async () => {
+    keptJobs.add('errand-hung-prepolicy');
+    keptJobs.add('errand-after-restart');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    let launchCount = 0;
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      launchCount += 1;
+      const child = Object.assign(new EventEmitter(), {
+        pid: 44000 + launchCount,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49000 + launchCount };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markHungCallStarted!: () => void;
+    const hungCallStarted = new Promise<void>((resolve) => {
+      markHungCallStarted = resolve;
+    });
+    let connectCount = 0;
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      connectCount += 1;
+      const gen = connectCount;
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              if (gen === 1) {
+                markHungCallStarted();
+                return new Promise<never>(() => undefined);
+              }
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-gen${gen}-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const firstGuest = runtime.pageForErrand('errand-hung-prepolicy', 'guest');
+    const firstRejection = expect(firstGuest).rejects.toThrow(GuestContextLostError);
+    await hungCallStarted;
+
+    await runtime.stop();
+    await firstRejection;
+
+    // After restart, a new Chrome generation starts guest setup without waiting on the retired generation.
+    const nextGuestPage = await runtime.pageForErrand('errand-after-restart', 'guest');
+    expect(nextGuestPage.isClosed()).toBe(false);
+    expect(connectCount).toBe(2);
+  });
+
+  it('waits for in-progress guest disposal on concurrent closeJob calls for the same job', async () => {
+    keptJobs.add('errand-concurrent-close');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49501 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markDownloadWait!: () => void;
+    const downloadWaitStarted = new Promise<void>((resolve) => {
+      markDownloadWait = resolve;
+    });
+    let releaseDownloads!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownloads = resolve;
+    });
+    vi.spyOn(connection, 'waitForContextDownloads').mockImplementation(async () => {
+      markDownloadWait();
+      await downloadGate;
+    });
+    let contextClosed = false;
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-concurrent-close');
+            return {
+              close: async () => {
+                contextClosed = true;
+              },
+              addInitScript: async () => undefined,
+            };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-concurrent-close', 'guest');
+    let firstDone = false;
+    let secondDone = false;
+    const firstClose = runtime.closeJob('errand-concurrent-close').then(() => {
+      firstDone = true;
+    });
+    await downloadWaitStarted;
+
+    const secondClose = runtime.closeJob('errand-concurrent-close').then(() => {
+      secondDone = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+    expect(contextClosed).toBe(false);
+
+    releaseDownloads();
+    await Promise.all([firstClose, secondClose]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(contextClosed).toBe(true);
+  });
 });

@@ -662,10 +662,82 @@ function collectReferenceTokensFromJson(rawJson: string | null, out: Set<string>
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+const ATTEMPT_SCOPE_KEYS = ['effect_attempt_id', 'effectAttemptId', 'attempt_id', 'attemptId'] as const;
+const EMAIL_REFERENCE_TOKEN_PATTERN = /[A-Za-z0-9]+(?:[._#-]+[A-Za-z0-9]+)*/gu;
+
+function readAttemptScope(record: Readonly<Record<string, unknown>>): {
+  readonly present: boolean;
+  readonly attemptId?: string;
+} {
+  let found: string | undefined;
+  let present = false;
+  for (const key of ATTEMPT_SCOPE_KEYS) {
+    if (!(key in record)) continue;
+    const raw = record[key];
+    if (raw === undefined || raw === null) continue;
+    present = true;
+    if (typeof raw !== 'string' || raw.trim() === '') {
+      return { present: true };
+    }
+    const trimmed = raw.trim();
+    if (found !== undefined && found !== trimmed) {
+      return { present: true };
+    }
+    found = trimmed;
+  }
+  return present ? { present: true, attemptId: found } : { present: false };
+}
+
+function collectAttemptScopedReferenceTokensFromValue(
+  value: unknown,
+  expectedAttemptId: string,
+  out: Set<string>,
+  inheritedScope?: string,
+  depth = 0,
+): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectAttemptScopedReferenceTokensFromValue(item, expectedAttemptId, out, inheritedScope, depth + 1);
+    }
+    return;
+  }
+  if (!isRecord(value)) return;
+  const ownScope = readAttemptScope(value);
+  const effectiveScope = ownScope.present ? ownScope.attemptId : inheritedScope;
+  for (const [key, entry] of Object.entries(value)) {
+    if (effectiveScope === expectedAttemptId && REFERENCE_FIELD_PATTERN.test(key)) {
+      const token = normalizeReferenceToken(entry);
+      if (token) out.add(token);
+    }
+    if (typeof entry === 'object' && entry !== null) {
+      collectAttemptScopedReferenceTokensFromValue(entry, expectedAttemptId, out, effectiveScope, depth + 1);
+    }
+  }
+}
+
+function collectAttemptScopedReferenceTokensFromJson(
+  rawJson: string | null,
+  expectedAttemptId: string,
+  out: Set<string>,
+): void {
+  if (!rawJson) return;
+  /* eslint-disable no-catch-all/no-catch-all -- tolerate partial/malformed errand metadata JSON */
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    collectAttemptScopedReferenceTokensFromValue(parsed, expectedAttemptId, out);
+  } catch {
+    // ignore
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
 function emailContainsReferenceToken(haystack: string, token: string): boolean {
-  const escaped = token.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-  const pattern = new RegExp(`(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`, 'iu');
-  return pattern.test(haystack);
+  const target = token.toLowerCase();
+  for (const match of haystack.matchAll(EMAIL_REFERENCE_TOKEN_PATTERN)) {
+    if (match[0].toLowerCase() === target) return true;
+  }
+  return false;
 }
 
 interface ErrandPaymentIntentRow {
@@ -865,7 +937,18 @@ async function findMatchingErrandForSite(
       const attemptToken = normalizeReferenceToken(errand.effect_attempt_id);
       if (attemptToken) proofTokens.add(attemptToken);
       for (const token of owningIntentTokens) proofTokens.add(token);
-      for (const token of errandMetaTokens) {
+      const attemptScopedMetaTokens = new Set<string>();
+      collectAttemptScopedReferenceTokensFromJson(
+        errand.latest_facts_json,
+        errand.effect_attempt_id,
+        attemptScopedMetaTokens,
+      );
+      collectAttemptScopedReferenceTokensFromJson(
+        errand.latest_report_json,
+        errand.effect_attempt_id,
+        attemptScopedMetaTokens,
+      );
+      for (const token of attemptScopedMetaTokens) {
         const lower = token.toLowerCase();
         if (!otherIntentTokensLower.has(lower) || owningIntentTokensLower.has(lower)) {
           proofTokens.add(token);
@@ -1313,6 +1396,38 @@ async function prepareReceiptCapture(input: InterceptReceiptInput): Promise<Prep
   };
 }
 
+interface PendingProofRef {
+  readonly attemptId: string;
+  readonly controlEpoch?: number;
+}
+
+function encodePendingProofRef(attemptId: string, controlEpoch: number): string {
+  return JSON.stringify({ attemptId, controlEpoch });
+}
+
+function parsePendingProofRef(raw: string | null): PendingProofRef | undefined {
+  if (!raw) return undefined;
+  if (raw.startsWith('{')) {
+    /* eslint-disable no-catch-all/no-catch-all -- fall back to legacy plain attempt ID */
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        isRecord(parsed) &&
+        typeof parsed.attemptId === 'string' &&
+        parsed.attemptId.length > 0 &&
+        typeof parsed.controlEpoch === 'number' &&
+        Number.isInteger(parsed.controlEpoch)
+      ) {
+        return { attemptId: parsed.attemptId, controlEpoch: parsed.controlEpoch };
+      }
+    } catch {
+      // fall through to plain attempt ID
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  return { attemptId: raw };
+}
+
 async function stageAndFinalizeMatchedReceipt(params: {
   readonly receiptId: string;
   readonly prepared: PreparedReceiptCapture;
@@ -1324,6 +1439,7 @@ async function stageAndFinalizeMatchedReceipt(params: {
 }): Promise<void> {
   const db = getDb();
   const { receiptId, prepared, rootDir, maxTotalBytes, at, removeDir, cleanExistingDir } = params;
+  const doRemoveDir = removeDir ?? ((target: string) => rm(target, { recursive: true, force: true }));
 
   let rawMimePath: string | null = null;
   let rawMimeBytes = 0;
@@ -1331,12 +1447,18 @@ async function stageAndFinalizeMatchedReceipt(params: {
   let sanitizedHtmlPath: string | null = null;
   let finalAttachments: readonly ReceiptAttachmentMeta[] = prepared.initialAttachments;
   let stagedReceiptDir: string | undefined;
+  let retainPendingReservationOnError = cleanExistingDir;
 
   try {
     let withinQuota = false;
     let receiptsRoot: string | undefined;
+    let receiptDir: string | undefined;
     if (rootDir) {
       receiptsRoot = browserReceiptsDir(rootDir);
+      receiptDir = path.join(receiptsRoot, receiptId);
+      if (cleanExistingDir) {
+        await doRemoveDir(receiptDir);
+      }
       await ensurePrivateDirectory(receiptsRoot);
       withinQuota = await enforceReceiptStorageQuota(
         receiptsRoot,
@@ -1349,11 +1471,7 @@ async function stageAndFinalizeMatchedReceipt(params: {
       );
     }
 
-    if (receiptsRoot && withinQuota && prepared.plannedDiskBytes > 0) {
-      const receiptDir = path.join(receiptsRoot, receiptId);
-      if (cleanExistingDir) {
-        await rm(receiptDir, { recursive: true, force: true }).catch(() => undefined);
-      }
+    if (receiptsRoot && receiptDir && withinQuota && prepared.plannedDiskBytes > 0) {
       stagedReceiptDir = receiptDir;
       await ensurePrivateDirectory(receiptDir);
 
@@ -1417,16 +1535,21 @@ async function stageAndFinalizeMatchedReceipt(params: {
     stagedReceiptDir = undefined;
   } catch (error) {
     if (stagedReceiptDir) {
-      await rm(stagedReceiptDir, { recursive: true, force: true }).catch(() => undefined);
+      const removed = await removeReceiptDir(stagedReceiptDir, doRemoveDir);
+      if (!removed) {
+        retainPendingReservationOnError = true;
+      }
       stagedReceiptDir = undefined;
     }
-    await db
-      .run(
-        `DELETE FROM gws_ea_browser_receipts
-         WHERE id = ? AND disk_bytes < 0 AND main_notified_at IS NULL AND proof_recorded_at IS NULL`,
-        receiptId,
-      )
-      .catch(() => undefined);
+    if (!retainPendingReservationOnError) {
+      await db
+        .run(
+          `DELETE FROM gws_ea_browser_receipts
+           WHERE id = ? AND disk_bytes < 0 AND main_notified_at IS NULL AND proof_recorded_at IS NULL`,
+          receiptId,
+        )
+        .catch(() => undefined);
+    }
     throw error;
   }
 }
@@ -1446,9 +1569,10 @@ async function completeMatchedReceiptPostCommit(receiptId: string, at: Date, exp
   );
   if (!errand) return;
 
-  if (row.proof_attempt_id !== null && row.proof_recorded_at === null) {
+  const pendingProof = parsePendingProofRef(row.proof_attempt_id);
+  if (pendingProof !== undefined && row.proof_recorded_at === null) {
     const coordinator = new ErrandControlCoordinator(db);
-    const epochToCheck = expectedEpoch ?? errand.control_epoch;
+    const epochToCheck = pendingProof.controlEpoch ?? expectedEpoch ?? errand.control_epoch;
     const proofResult = await coordinator.recordIndependentEffectProof(
       errand.id,
       {
@@ -1457,12 +1581,12 @@ async function completeMatchedReceiptPostCommit(receiptId: string, at: Date, exp
         merchantDomain: row.merchant_domain,
         gmailMessageId: row.gmail_message_id,
         subject: row.subject,
-        attemptId: row.proof_attempt_id,
+        attemptId: pendingProof.attemptId,
       },
       at,
       {
         expectedEpoch: epochToCheck,
-        expectedEffectAttemptId: row.proof_attempt_id,
+        expectedEffectAttemptId: pendingProof.attemptId,
       },
     );
     if (proofResult.ok) {
@@ -1695,7 +1819,7 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
     ) {
       const committedSite = await errandCommittedMerchantSite(matched);
       if (committedSite && committedSite === senderSite) {
-        pendingProofAttemptId = matched.effect_attempt_id;
+        pendingProofAttemptId = encodePendingProofRef(matched.effect_attempt_id, matched.control_epoch);
       }
     }
 

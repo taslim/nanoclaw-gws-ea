@@ -27,6 +27,7 @@ import {
 } from './payment-intent-store.js';
 import { revokeIntentInProvider } from './payment-orchestrator.js';
 import type { BrowserQueue } from './queue.js';
+import { closePageBounded } from './windows.js';
 
 export type TakeoverWebHostResolver = () => Promise<string | undefined>;
 
@@ -296,9 +297,7 @@ async function closeAndVerifyErrandTabs(
     } else if (trackedPages.length === 0) {
       return false;
     }
-    for (const page of trackedPages) {
-      if (!page.isClosed()) await page.close();
-    }
+    await Promise.all(trackedPages.map((page) => (page.isClosed() ? Promise.resolve() : closePageBounded(page))));
   } catch (error) {
     log.warn('Failed to close browser errand tabs after unreadable frame', {
       errandId,
@@ -493,6 +492,9 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
     if (errand.controller !== 'principal_claiming' || errand.control_epoch !== input.expectedEpoch) {
       return { status: 'failed', reason: 'stale_epoch', errand };
     }
+    if (errand.input_draining === 1) {
+      return { status: 'failed', reason: 'input_draining', errand };
+    }
 
     const prePressIntents = await findActivePaymentIntents(input.errandId, ERRAND_PRE_PRESS_PAYMENT_STATES_SQL);
     let escalatedToScoped3ds = false;
@@ -506,7 +508,10 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
           freshErrand.controller !== 'principal_claiming' ||
           freshErrand.control_epoch !== input.expectedEpoch
         ) {
-          return { stale: true as const, errand: freshErrand };
+          return { failureReason: 'stale_epoch' as const, errand: freshErrand };
+        }
+        if (freshErrand.input_draining === 1) {
+          return { failureReason: 'input_draining' as const, errand: freshErrand };
         }
         await db.run(
           `UPDATE gws_ea_browser_payment_intents
@@ -519,12 +524,12 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
           'SELECT * FROM gws_ea_browser_payment_intents WHERE id = ?',
           intent.id,
         );
-        return { stale: false as const, intent: currentIntent };
+        return { failureReason: null, intent: currentIntent };
       });
-      if (claimGuard.stale) {
+      if (claimGuard.failureReason !== null) {
         return {
           status: 'failed',
-          reason: 'stale_epoch',
+          reason: claimGuard.failureReason,
           errand: claimGuard.errand ?? errand,
         };
       }
@@ -639,6 +644,9 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
     ) {
       return { status: 'failed', reason: 'stale_epoch', errand: beforeScrub ?? errand };
     }
+    if (beforeScrub.input_draining === 1) {
+      return { status: 'failed', reason: 'input_draining', errand: beforeScrub };
+    }
 
     await errandControlHooks.onCleanPaymentDom?.(input.errandId);
     const scrub = await scrubLiveErrandTabs(input.errandId);
@@ -649,7 +657,6 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
         errand: (await coordinator.getErrand(input.errandId)) ?? beforeScrub,
       };
     }
-    await coordinator.markInputDrained(input.errandId, input.now);
 
     const postPressIntents = await findActivePaymentIntents(input.errandId, "'committing','unconfirmed'");
     const scopedPostPress3ds = escalatedToScoped3ds || postPressIntents.length > 0;
@@ -944,8 +951,17 @@ export async function handbackErrand(input: {
     if (result.ok) {
       errandControlHooks.onStateChange?.(result.errand);
       if (result.releasedWaitingErrandIds.length > 0 && errandControlHooks.onWakeWaitingErrands) {
-        await errandControlHooks.onWakeWaitingErrands(result.releasedWaitingErrandIds);
-        await coordinator.acknowledgeProfileWaitersWoken(result.releasedWaitingErrandIds, input.now);
+        /* eslint-disable no-catch-all/no-catch-all -- isolate profile-waiter wake failures so principal_handback_reconcile still runs and sweep retries failed waiters */
+        try {
+          await errandControlHooks.onWakeWaitingErrands(result.releasedWaitingErrandIds);
+          await coordinator.acknowledgeProfileWaitersWoken(result.releasedWaitingErrandIds, input.now);
+        } catch (error) {
+          log.warn('Failed to wake waiting errands after continue handback', {
+            errandId: input.errandId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
       }
       await errandControlHooks.onWakeErrandAgent?.(result.errand, 'principal_handback_reconcile', {
         effect_state: result.errand.effect_state,
