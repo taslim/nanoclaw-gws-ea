@@ -460,16 +460,19 @@ export function wrapSqliteOutbound(
         .map(deliveryMessage),
     writeDirect: async (message) => {
       const writer = writable();
-      const sequence = nextSequence();
-      const record = createDirectOutboundRecord(message, sequence, new Date().toISOString());
+      const insert = writer.prepare(
+        `INSERT OR IGNORE INTO messages_out
+           (id, seq, in_reply_to, timestamp, deliver_after, recurrence, kind, platform_id, channel_type, thread_id, content)
+         VALUES
+           (@id, @sequence, @inReplyTo, @timestamp, @deliverAfter, @recurrence, @kind, @platformId, @channelType, @threadId, @content)`,
+      );
       writer
-        .prepare(
-          `INSERT OR IGNORE INTO messages_out
-             (id, seq, in_reply_to, timestamp, deliver_after, recurrence, kind, platform_id, channel_type, thread_id, content)
-           VALUES
-             (@id, @sequence, @inReplyTo, @timestamp, @deliverAfter, @recurrence, @kind, @platformId, @channelType, @threadId, @content)`,
-        )
-        .run(record);
+        .transaction(() => {
+          const sequence = nextSequence();
+          const record = createDirectOutboundRecord(message, sequence, new Date().toISOString());
+          insert.run(record);
+        })
+        .immediate();
     },
     getOutboundHistory: (limit) =>
       (

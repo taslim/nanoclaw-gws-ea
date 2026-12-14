@@ -518,4 +518,35 @@ describe('SQLite mailbox canonical serialization', () => {
     const history = wrapSqliteOutbound(outboundDb, undefined, undefined, inboundDb).getOutboundHistory(10);
     expect(history.map((row) => row.platformMessageId)).toEqual([undefined, '1767225601.000100']);
   });
+
+  it('allocates and inserts writeDirect rows atomically inside an immediate transaction', async () => {
+    const outboundDb = new Database(':memory:');
+    databases.push(outboundDb);
+    outboundDb.exec(OUTBOUND_SCHEMA);
+    let inTransactionDuringSeq = false;
+    const outbound = wrapSqliteOutbound(
+      outboundDb,
+      () => outboundDb,
+      () => {
+        inTransactionDuringSeq = outboundDb.inTransaction;
+        const max = (outboundDb.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_out').get() as { m: number })
+          .m;
+        return max % 2 === 0 ? max + 2 : max + 1;
+      },
+    );
+    await outbound.writeDirect({
+      id: 'direct-1',
+      kind: 'chat',
+      platformId: 'room',
+      channelType: 'test',
+      threadId: null,
+      content: '{"text":"atomic"}',
+    });
+    expect(inTransactionDuringSeq).toBe(true);
+    expect(outboundDb.inTransaction).toBe(false);
+    expect(outboundDb.prepare('SELECT id, seq FROM messages_out WHERE id = ?').get('direct-1')).toEqual({
+      id: 'direct-1',
+      seq: 2,
+    });
+  });
 });
