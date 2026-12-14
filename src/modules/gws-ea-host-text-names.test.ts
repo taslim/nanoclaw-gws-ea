@@ -168,6 +168,9 @@ const POLICY: Policy = {
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',
     },
+    'gws-ea-browser/delegate.ts': {
+      effect_state: 'an errand effect-state field name in host-side settlement/refusal text',
+    },
     'gws-ea-browser/errand-cockpit-client.ts': {
       principal_frozen: 'a client WebSocket controller state in the principal cockpit page script',
       principal_paused: 'a client WebSocket controller state in the principal cockpit page script',
@@ -198,6 +201,9 @@ const POLICY: Policy = {
     },
     'gws-ea-browser/judge.ts': {
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
+    },
+    'gws-ea-browser/migration.ts': {
+      cancel_requested: 'a SQL column fragment in a host-only migration statement',
     },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
