@@ -400,30 +400,31 @@ export function validateTakeoverRequest(content: Record<string, unknown>): Recor
 
 async function hasOpenPurchaseHold(jobId: string): Promise<boolean> {
   const db = getDb();
-  if (
-    (await db.hasTable('gws_ea_browser_purchase_cards')) &&
-    (await db.get("SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1", jobId))
-  )
-    return true;
-  if (
-    (await db.hasTable('gws_ea_browser_authorities')) &&
-    (await db.get(
-      "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
-      jobId,
-    ))
-  )
-    return true;
-  if (
-    (await db.hasTable('gws_ea_browser_payment_intents')) &&
-    (await db.get(
-      `SELECT 1 FROM gws_ea_browser_payment_intents
-       WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
-       LIMIT 1`,
-      jobId,
-    ))
-  )
-    return true;
-  return false;
+  const [hasCards, hasAuthorities, hasIntents] = await Promise.all([
+    db.hasTable('gws_ea_browser_purchase_cards'),
+    db.hasTable('gws_ea_browser_authorities'),
+    db.hasTable('gws_ea_browser_payment_intents'),
+  ]);
+  const [card, authority, intent] = await Promise.all([
+    hasCards
+      ? db.get("SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1", jobId)
+      : Promise.resolve(undefined),
+    hasAuthorities
+      ? db.get(
+          "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
+          jobId,
+        )
+      : Promise.resolve(undefined),
+    hasIntents
+      ? db.get(
+          `SELECT 1 FROM gws_ea_browser_payment_intents
+           WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
+           LIMIT 1`,
+          jobId,
+        )
+      : Promise.resolve(undefined),
+  ]);
+  return Boolean(card || authority || intent);
 }
 
 export async function deliverTakeoverOutcome(stop: ChallengeStop, status: ActiveTakeoverTerminalStatus): Promise<void> {
@@ -1159,9 +1160,17 @@ export const requestTakeoverAction: BrowserQueuedAction = {
 // Errand Cockpit Control, Decision Sync, Payment × Takeover, and Handback
 // ---------------------------------------------------------------------------
 
+const ERRAND_PRE_PRESS_PAYMENT_STATES = new Set([
+  'creating',
+  'awaiting_approval',
+  'requires_action',
+  'approved_ready',
+  'issuing',
+  'revoking',
+]);
 const ERRAND_PRE_PRESS_PAYMENT_STATES_SQL =
   "'creating','awaiting_approval','requires_action','approved_ready','issuing','revoking'";
-const ERRAND_POST_PRESS_PAYMENT_STATES_SQL = "'committing','unconfirmed'";
+const ERRAND_ALL_ACTIVE_PAYMENT_STATES_SQL = `${ERRAND_PRE_PRESS_PAYMENT_STATES_SQL},'committing','unconfirmed'`;
 
 export interface ErrandPrePressPaymentSummary {
   readonly intentId: string;
@@ -1316,23 +1325,22 @@ export async function beginErrandTakeoverClaim(input: {
   await errandControlHooks.onClearWatchOverlay?.(input.errandId);
   await coordinator.markInputDrained(input.errandId, input.now);
 
-  const prePressIntents = await findActivePaymentIntents(input.errandId, ERRAND_PRE_PRESS_PAYMENT_STATES_SQL);
-  if (prePressIntents.length > 0) {
-    const first = prePressIntents[0];
+  const activeIntents = await findActivePaymentIntents(input.errandId, ERRAND_ALL_ACTIVE_PAYMENT_STATES_SQL);
+  const prePressIntent = activeIntents.find((intent) => ERRAND_PRE_PRESS_PAYMENT_STATES.has(intent.state));
+  if (prePressIntent) {
     return {
       status: 'confirm_cancel_payment',
       errand: (await coordinator.getErrand(input.errandId)) ?? claimed.errand,
       payment: {
-        intentId: first.id,
-        site: first.site,
-        state: first.state,
-        amountLabel: summarizePaymentAmount(first),
+        intentId: prePressIntent.id,
+        site: prePressIntent.site,
+        state: prePressIntent.state,
+        amountLabel: summarizePaymentAmount(prePressIntent),
       },
     };
   }
 
-  const postPressIntents = await findActivePaymentIntents(input.errandId, ERRAND_POST_PRESS_PAYMENT_STATES_SQL);
-  const scoped3ds = postPressIntents.length > 0;
+  const scoped3ds = activeIntents.length > 0;
 
   await scrubLiveErrandTabs(input.errandId);
 
@@ -1429,13 +1437,14 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
       errand: (await coordinator.getErrand(input.errandId)) ?? errand,
     };
   }
+  let latest = confirmed.errand;
   if (escalatedToScoped3ds) {
-    await coordinator.recordPrincipalInteraction(input.errandId, confirmed.errand.control_epoch, {
+    const interacted = await coordinator.recordPrincipalInteraction(input.errandId, confirmed.errand.control_epoch, {
       possibleSubmission: true,
       now: input.now,
     });
+    if (interacted.ok) latest = interacted.errand;
   }
-  const latest = (await coordinator.getErrand(input.errandId)) ?? confirmed.errand;
   errandControlHooks.onStateChange?.(latest);
   return { status: 'claimed', errand: latest, scoped3ds: escalatedToScoped3ds };
 }

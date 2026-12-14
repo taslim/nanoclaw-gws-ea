@@ -37,7 +37,6 @@ export interface HeldRequest {
 export type CapturedHold = (request: HeldRequest) => ((resource: string) => void) | undefined;
 /** A page's policy as it stood when one request paused. */
 export interface CapturedPolicy {
-  /** A credential fill holds submissions across every target from before its input callbacks run. */
   /** Optional submission hold: returns a refusal callback when refusing a request during a credential or payment hold. */
   readonly hold?: CapturedHold;
   readonly blockPopups?: boolean;
@@ -343,7 +342,11 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
       // A page whose guard registered after this request paused had none when it paused.
       const policy = captured.get(owner.page);
       if (!policy) return { allow: true };
-      // Block new popup document navigations while a credential or payment submission hold is active.
+      let docBody: { readonly value: string | undefined } | undefined;
+      const readDocBody = (): string | undefined => {
+        docBody ??= { value: extractHeldRequestBody(event.request) };
+        return docBody.value;
+      };
       if (!topOf && (policy.blockPopups || policy.hold) && event.frameId) {
         const popupRefused =
           policy.blockPopups === true ||
@@ -352,7 +355,9 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
               method: event.request.method,
               url: event.request.url,
               headers: event.request.headers,
-              body: extractHeldRequestBody(event.request),
+              get body() {
+                return readDocBody();
+              },
             }),
           );
         if (popupRefused) {
@@ -365,14 +370,12 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           }
         }
       }
-      let docBody: { readonly value: string | undefined } | undefined;
       const document: PausedDocument = {
         url: event.request.url,
         method: event.request.method,
         headers: event.request.headers,
         get body() {
-          docBody ??= { value: extractHeldRequestBody(event.request) };
-          return docBody.value;
+          return readDocBody();
         },
         topLevel: topOf === owner.page,
       };

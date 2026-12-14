@@ -1,26 +1,25 @@
-/**
- * Handle-based verbatim raw-MIME receipt forwarding to verified principal email
- * addresses, plus raw RFC 5322 / MIME byte splitting shared with receipt capture.
- *
- * The host reads the captured receipt solely by opaque `receipt_id` from SQLite
- * and private disk storage (or fetches `format=raw` from Gmail on demand for
- * header-only unmatched recovery records). Container agents never touch raw
- * bearer URLs or attachment bytes, and recipients are strictly verified against
- * `principal_emails`.
- */
 import { randomBytes } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import path from 'node:path';
 
 import { getDb } from '../../db/connection.js';
 import { log } from '../../log.js';
 import { browserRoot } from '../gws-ea-browser/availability.js';
-import { browserReceiptsDir } from '../gws-ea-browser/paths.js';
+import { browserReceiptsDir, readConfinedPrivateFile } from '../gws-ea-browser/paths.js';
 import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
+import { escapeHtml } from '../gws-ea-web/kit/html.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import { GoogleApiError, type GmailApi } from './gmail-api.js';
-import { decodeEncodedWords, domainOf, newMessageId, normalizeAddress, oneLine, type MailHeader } from './mime.js';
+import {
+  decodeEncodedWords,
+  domainOf,
+  headerText,
+  headerValue,
+  mailboxText,
+  mailDate,
+  newMessageId,
+  normalizeAddress,
+  oneLine,
+  type MailHeader,
+} from './mime.js';
 import { activeInbox } from './runtime.js';
 import { carriesMessageId } from './send.js';
 
@@ -28,6 +27,7 @@ import { carriesMessageId } from './send.js';
 export const MAX_FORWARD_RAW_BODY_BYTES = 18 * 1024 * 1024;
 const FORWARD_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
 const RECENT_SENT_CHECKED = 10;
+const DASH_BYTE = 0x2d;
 
 const ALLOWED_FORWARD_EXTENSIONS: ReadonlyMap<string, string> = new Map([
   ['pdf', 'application/pdf'],
@@ -114,10 +114,6 @@ export interface ForwardReceiptInput {
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
-// ---------------------------------------------------------------------------
-// Raw RFC 5322 / MIME parsing (byte-preserving)
-// ---------------------------------------------------------------------------
-
 function findHeaderBodySplit(raw: Buffer): { readonly headerEnd: number; readonly bodyStart: number } | undefined {
   const crlf = raw.indexOf(Buffer.from('\r\n\r\n', 'latin1'));
   const lf = raw.indexOf(Buffer.from('\n\n', 'latin1'));
@@ -142,15 +138,10 @@ function parseRawHeaders(headerText: string): MailHeader[] {
   return headers;
 }
 
-function rawHeaderValue(headers: readonly MailHeader[], name: string): string | undefined {
-  const wanted = name.toLowerCase();
-  return headers.find((header) => header.name.toLowerCase() === wanted)?.value;
-}
-
-function extractMimeParam(headerValue: string, param: string): string | undefined {
+function extractMimeParam(rawValue: string, param: string): string | undefined {
   const escaped = param.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
   const starRegex = new RegExp(`(?:^|;)\\s*${escaped}\\*\\s*=\\s*([^;]+)`, 'iu');
-  const starMatch = starRegex.exec(headerValue);
+  const starMatch = starRegex.exec(rawValue);
   if (starMatch?.[1]) {
     const raw = starMatch[1].trim().replace(/^"|"$/gu, '');
     const parts = raw.split("'");
@@ -166,7 +157,7 @@ function extractMimeParam(headerValue: string, param: string): string | undefine
     }
   }
   const plainRegex = new RegExp(`(?:^|;)\\s*${escaped}\\s*=\\s*(?:"([^"]*)"|([^;\\s]+))`, 'iu');
-  const plainMatch = plainRegex.exec(headerValue);
+  const plainMatch = plainRegex.exec(rawValue);
   const value = plainMatch?.[1] ?? plainMatch?.[2];
   return value === undefined ? undefined : decodeEncodedWords(value.trim());
 }
@@ -177,13 +168,13 @@ export function splitRawMimeMessage(raw: Buffer): RawMimePart | undefined {
   const headerText = raw.subarray(0, split.headerEnd).toString('latin1');
   const bodyBytes = raw.subarray(split.bodyStart);
   const headers = parseRawHeaders(headerText);
-  const contentType = rawHeaderValue(headers, 'Content-Type') ?? 'text/plain; charset=utf-8';
+  const contentType = headerValue(headers, 'Content-Type') ?? 'text/plain; charset=utf-8';
   const mimeType = contentType.split(';')[0]?.trim().toLowerCase() ?? 'text/plain';
   const boundary = mimeType.startsWith('multipart/') ? extractMimeParam(contentType, 'boundary') : undefined;
-  const contentTransferEncoding = (rawHeaderValue(headers, 'Content-Transfer-Encoding') ?? '7bit').trim().toLowerCase();
-  const contentDisposition = rawHeaderValue(headers, 'Content-Disposition') ?? '';
+  const contentTransferEncoding = (headerValue(headers, 'Content-Transfer-Encoding') ?? '7bit').trim().toLowerCase();
+  const contentDisposition = headerValue(headers, 'Content-Disposition') ?? '';
   const filename = extractMimeParam(contentDisposition, 'filename') ?? extractMimeParam(contentType, 'name') ?? '';
-  const rawCid = rawHeaderValue(headers, 'Content-ID')?.trim();
+  const rawCid = headerValue(headers, 'Content-ID')?.trim();
   const contentId = rawCid ? rawCid.replace(/^<|>$/gu, '').trim() : undefined;
 
   return {
@@ -210,8 +201,8 @@ export function splitMultipartParts(body: Buffer, boundary: string): RawMimePart
     const start = body.indexOf(delimiter, searchFrom);
     if (start === -1) break;
     const afterDelimiter = start + delimiter.length;
-    if (body[afterDelimiter] === 0x2d && body[afterDelimiter + 1] === 0x2d) {
-      break; // closing --boundary--
+    if (body[afterDelimiter] === DASH_BYTE && body[afterDelimiter + 1] === DASH_BYTE) {
+      break;
     }
     let partStart = afterDelimiter;
     if (body[partStart] === 0x0d && body[partStart + 1] === 0x0a) partStart += 2;
@@ -258,7 +249,6 @@ export function decodeRawMimePartBody(part: RawMimePart): Buffer {
   return part.bodyBytes;
 }
 
-/** Recursively walks a raw RFC 5322 message and returns all leaf MIME parts. */
 export function extractRawMimeLeafParts(raw: Buffer, maxDepth = 6): RawMimePart[] {
   const root = splitRawMimeMessage(raw);
   if (!root) return [];
@@ -275,37 +265,6 @@ export function extractRawMimeLeafParts(raw: Buffer, maxDepth = 6): RawMimePart[
   };
   walk(root, 0);
   return leaves;
-}
-
-// ---------------------------------------------------------------------------
-// Verbatim raw-MIME forward composer
-// ---------------------------------------------------------------------------
-
-const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-function formatRfc5322Date(date: Date): string {
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return (
-    `${DAYS[date.getUTCDay()]}, ${pad(date.getUTCDate())} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()} ` +
-    `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())} +0000`
-  );
-}
-
-function encodeHeaderWord(value: string): string {
-  const clean = oneLine(value);
-  if (/^[\x20-\x7e]*$/u.test(clean)) return clean;
-  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
-}
-
-function escapeBannerHtml(value: string): string {
-  return value.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;').replace(/"/gu, '&quot;');
-}
-
-function formatMailbox(address: string, displayName?: string | null): string {
-  const cleanName = displayName ? oneLine(displayName) : '';
-  if (!cleanName) return address;
-  return `${encodeHeaderWord(cleanName)} <${address}>`;
 }
 
 function canonicalAllowedAttachmentMime(part: RawMimePart): string | undefined {
@@ -378,25 +337,25 @@ function buildBannerPart(input: {
   const plain = lines.join('\r\n');
   const htmlParts = [
     `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:13px;line-height:1.45;color:#333;background:#f5f6f8;border:1px solid #d9dde4;border-radius:8px;padding:12px 14px;margin-bottom:14px">`,
-    `<div><strong>Forwarded receipt</strong> from <code>${escapeBannerHtml(oneLine(input.row.sender_address))}</code> (verified domain: <strong>${escapeBannerHtml(oneLine(input.row.merchant_domain))}</strong>)</div>`,
-    `<div>Original subject: ${escapeBannerHtml(oneLine(input.row.subject))}</div>`,
+    `<div><strong>Forwarded receipt</strong> from <code>${escapeHtml(oneLine(input.row.sender_address))}</code> (verified domain: <strong>${escapeHtml(oneLine(input.row.merchant_domain))}</strong>)</div>`,
+    `<div>Original subject: ${escapeHtml(oneLine(input.row.subject))}</div>`,
   ];
   if (input.omittedAttachments.length > 0) {
-    const label = escapeBannerHtml(input.omittedAttachments.join(', '));
+    const label = escapeHtml(input.omittedAttachments.join(', '));
     htmlParts.push(
       `<div style="margin-top:6px">Attachments too large for email (${label}) remain downloadable ${
         input.browserLink
-          ? `<a href="${escapeBannerHtml(input.browserLink)}" rel="noopener noreferrer">on your browser page</a>.`
+          ? `<a href="${escapeHtml(input.browserLink)}" rel="noopener noreferrer">on your browser page</a>.`
           : 'on your browser page.'
       }</div>`,
     );
   } else if (input.browserLink) {
     htmlParts.push(
-      `<div style="margin-top:6px"><a href="${escapeBannerHtml(input.browserLink)}" rel="noopener noreferrer">Open private browser copy</a></div>`,
+      `<div style="margin-top:6px"><a href="${escapeHtml(input.browserLink)}" rel="noopener noreferrer">Open private browser copy</a></div>`,
     );
   }
   if (input.fallbackText) {
-    htmlParts.push(`<pre style="white-space:pre-wrap;margin-top:10px">${escapeBannerHtml(input.fallbackText)}</pre>`);
+    htmlParts.push(`<pre style="white-space:pre-wrap;margin-top:10px">${escapeHtml(input.fallbackText)}</pre>`);
   }
   htmlParts.push('</div>');
   const html = htmlParts.join('');
@@ -510,10 +469,10 @@ export function composeForwardedReceiptMime(input: {
   const subject = /^fwd?:/iu.test(subjectText) ? subjectText : `Fwd: ${subjectText || 'Receipt'}`;
 
   const outerHeaders = [
-    `From: ${formatMailbox(input.fromAddress, input.fromDisplayName)}`,
+    `From: ${mailboxText({ address: input.fromAddress, ...(input.fromDisplayName ? { displayName: input.fromDisplayName } : {}) })}`,
     `To: ${input.toAddress}`,
-    `Subject: ${encodeHeaderWord(subject)}`,
-    `Date: ${formatRfc5322Date(input.date)}`,
+    `Subject: ${headerText(subject)}`,
+    `Date: ${mailDate(input.date)}`,
     `Message-ID: ${input.rfc822MessageId}`,
     'MIME-Version: 1.0',
     `Content-Type: multipart/mixed; boundary="${outerBoundary}"`,
@@ -532,24 +491,24 @@ export function composeForwardedReceiptMime(input: {
   return { mime: Buffer.concat(chunks), omittedAttachments };
 }
 
-// ---------------------------------------------------------------------------
-// Crash-safe Gmail reconciliation & private file loading
-// ---------------------------------------------------------------------------
-
 async function findForwardedInGmail(
   gmail: GmailApi,
   rfc822MessageId: string,
 ): Promise<{ readonly id: string; readonly threadId: string } | undefined> {
   const bare = rfc822MessageId.slice(1, -1);
-  const candidates = [
-    ...(await gmail.listMessages({ q: `rfc822msgid:${bare}`, maxResults: 5 })),
-    ...(await gmail.listMessages({ labelIds: ['SENT'], maxResults: RECENT_SENT_CHECKED })),
-  ];
-  const seen = new Set<string>();
-  for (const candidate of candidates) {
-    if (seen.has(candidate.id)) continue;
-    seen.add(candidate.id);
-    const meta = await gmail.getMessage(candidate.id, 'metadata');
+  const direct = await gmail.listMessages({ q: `rfc822msgid:${bare}`, maxResults: 5 });
+  const directMetas = await Promise.all(direct.map((candidate) => gmail.getMessage(candidate.id, 'metadata')));
+  for (const meta of directMetas) {
+    if (meta && carriesMessageId(meta.payload?.headers ?? [], rfc822MessageId)) {
+      return { id: meta.id, threadId: meta.threadId };
+    }
+  }
+  const seen = new Set(direct.map((candidate) => candidate.id));
+  const recent = (await gmail.listMessages({ labelIds: ['SENT'], maxResults: RECENT_SENT_CHECKED })).filter(
+    (candidate) => !seen.has(candidate.id),
+  );
+  const recentMetas = await Promise.all(recent.map((candidate) => gmail.getMessage(candidate.id, 'metadata')));
+  for (const meta of recentMetas) {
     if (meta && carriesMessageId(meta.payload?.headers ?? [], rfc822MessageId)) {
       return { id: meta.id, threadId: meta.threadId };
     }
@@ -583,27 +542,6 @@ async function sendMediaWithReconciliation(
   }
 }
 
-async function readStoredRawMime(rawMimePath: string, receiptsRoot: string): Promise<Buffer | undefined> {
-  const resolvedRoot = path.resolve(receiptsRoot);
-  const resolvedFile = path.resolve(rawMimePath);
-  const rel = path.relative(resolvedRoot, resolvedFile);
-  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
-  /* eslint-disable no-catch-all/no-catch-all -- missing/evicted blob falls back cleanly to Gmail format=raw */
-  try {
-    const stat = await lstat(resolvedFile);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return undefined;
-    const handle = await open(resolvedFile, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      return await handle.readFile();
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return undefined;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
-}
-
 async function optionalBrowserLink(errandId: string | null): Promise<string | undefined> {
   if (!errandId) return undefined;
   /* eslint-disable no-catch-all/no-catch-all -- forwarding succeeds even when web policy is absent or unreadable */
@@ -617,15 +555,6 @@ async function optionalBrowserLink(errandId: string | null): Promise<string | un
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
-// ---------------------------------------------------------------------------
-// Host entrypoint
-// ---------------------------------------------------------------------------
-
-/**
- * Forwards a captured private receipt verbatim to a verified principal email
- * address via Gmail media upload (`message/rfc822`), reconciling crash retries
- * via `rfc822msgid:` and never depending on `gws-ea-web` availability.
- */
 export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInput): Promise<ForwardReceiptResult> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_receipts'))) {
@@ -685,7 +614,6 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
   const sleep =
     input.sleep ?? inbox?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
-  // Idempotent return if already forwarded to the same verified principal email.
   if (row.forward_message_id && row.forward_target_email === targetEmail) {
     return {
       ok: true,
@@ -699,8 +627,6 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
     };
   }
 
-  // Crash recovery: if a prior attempt allocated a Message-ID for this target before Gmail confirmed,
-  // check Gmail before sending again so we never emit duplicate forwards.
   let rfc822MessageId: string | undefined;
   if (row.forward_rfc822_message_id && row.forward_target_email === targetEmail) {
     const existing = await findForwardedInGmail(gmail, row.forward_rfc822_message_id);
@@ -728,11 +654,10 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
     rfc822MessageId = row.forward_rfc822_message_id;
   }
 
-  // Load intact raw MIME from private disk storage, or fall back to Gmail `format=raw` (e.g. 30-day unmatched mail).
   const rootDir = input.browserRootDir ?? browserRoot();
   let rawMime: Buffer | undefined;
   if (row.raw_mime_path && rootDir) {
-    rawMime = await readStoredRawMime(row.raw_mime_path, browserReceiptsDir(rootDir));
+    rawMime = await readConfinedPrivateFile(row.raw_mime_path, browserReceiptsDir(rootDir));
   }
   if (!rawMime) {
     const fetched = await gmail.getMessage(row.gmail_message_id, 'raw');

@@ -13,7 +13,7 @@ import { refuseUpgrade } from '../gws-ea-web/server.js';
 import { getModalController, type PublicModalState } from './vendor/modal-state.js';
 import { ErrandControlCoordinator, type BrowserDecisionRow, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
-import { pageHostnameIsPrivate, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
+import { pageHostnameIsPrivate, pageTextRedactor, sanitizeBrowserUrl } from './page-privacy.js';
 import { freezeErrandOnDisconnect } from './takeover-approval.js';
 import {
   buildEditingCommandParams,
@@ -141,10 +141,8 @@ type CockpitClientRole = 'watch' | 'control';
 interface CockpitClient {
   readonly clientId: number;
   readonly ws: WebSocket;
-  readonly wss: WebSocketServer;
   readonly identity: VerifiedWebIdentity;
   readonly policyDigest: string;
-  role: CockpitClientRole;
   controlEpoch: number;
   maxFps: number;
   lastSentSeq: number;
@@ -159,10 +157,55 @@ interface CockpitClient {
   readonly heldKeys: Map<string, { readonly descriptor: KeyDescriptor; readonly modifiers: number }>;
   readonly dispatchedButtons: Set<MouseButtonName>;
   readonly dispatchedKeys: Map<string, { readonly descriptor: KeyDescriptor; readonly modifiers: number }>;
-  lastPointerX: number;
-  lastPointerY: number;
   dispatchedPointerX: number;
   dispatchedPointerY: number;
+}
+
+function clientRole(cockpit: LiveErrandCockpit, clientId: number): CockpitClientRole {
+  return cockpit.activeControlClientId === clientId ? 'control' : 'watch';
+}
+
+function errandStatePayload(
+  errand: BrowserErrandRow,
+  role: CockpitClientRole,
+  pausedForPrivacy: boolean,
+  extra?: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    type: 'errand_state',
+    errandId: errand.id,
+    controller: errand.controller,
+    controlEpoch: errand.control_epoch,
+    privateMode: errand.private_mode === 1,
+    effectState: errand.effect_state,
+    role,
+    pausedForPrivacy,
+    ...(pausedForPrivacy ? { message: 'Paused for private control' } : {}),
+    ...(errand.hold_expires_at ? { holdExpiresAt: errand.hold_expires_at } : {}),
+    ...extra,
+  };
+}
+
+function decisionPayload(decision: BrowserDecisionRow): Record<string, unknown> {
+  let prompt: Record<string, unknown> = {};
+  /* eslint-disable no-catch-all/no-catch-all -- defensive parse of stored prompt JSON */
+  try {
+    const parsed = JSON.parse(decision.prompt_json);
+    if (isRecord(parsed)) prompt = parsed;
+  } catch {
+    prompt = {};
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+  return {
+    type: 'decision',
+    decision: {
+      id: decision.id,
+      kind: decision.kind,
+      controlEpoch: decision.control_epoch,
+      prompt,
+      expiresAt: decision.expires_at,
+    },
+  };
 }
 
 interface PendingMove {
@@ -525,7 +568,7 @@ export class ErrandCockpitManager {
     if (!cockpit) return;
     cockpit.secretMasked = masked;
     for (const client of cockpit.clients.values()) {
-      if (client.role === 'watch') {
+      if (clientRole(cockpit, client.clientId) === 'watch') {
         sendJson(client.ws, { type: 'mask', masked, ...(masked ? { reason: 'secret_fill' } : {}) });
       }
     }
@@ -590,15 +633,14 @@ export class ErrandCockpitManager {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
     await this.drainInput(errandId);
-    for (const client of [...cockpit.clients.values()]) {
-      if (client.role === 'control' && client.controlEpoch < newEpoch) {
-        if (cockpit.activeControlClientId === client.clientId) {
-          cockpit.activeControlClientId = undefined;
-        }
-        client.role = 'watch';
-        sendJson(client.ws, { type: 'replaced', message: 'Control moved to another device.' });
-        closeSocketBounded(client.ws, 4409, 'Replaced by another device');
-      }
+    const activeId = cockpit.activeControlClientId;
+    if (activeId === undefined) return;
+    const active = cockpit.clients.get(activeId);
+    if (active && active.controlEpoch < newEpoch) {
+      cockpit.activeControlClientId = undefined;
+      active.maxFps = this.watchMaxFps;
+      sendJson(active.ws, { type: 'replaced', message: 'Control moved to another device.' });
+      closeSocketBounded(active.ws, 4409, 'Replaced by another device');
     }
   }
 
@@ -610,7 +652,6 @@ export class ErrandCockpitManager {
     if (errand.controller !== 'principal') {
       cockpit.activeControlClientId = undefined;
       for (const client of cockpit.clients.values()) {
-        client.role = 'watch';
         client.controlEpoch = errand.control_epoch;
         client.maxFps = this.watchMaxFps;
       }
@@ -618,24 +659,14 @@ export class ErrandCockpitManager {
       const controller = cockpit.clients.get(cockpit.activeControlClientId);
       if (controller && controller.controlEpoch !== errand.control_epoch) {
         cockpit.activeControlClientId = undefined;
-        controller.role = 'watch';
+        controller.maxFps = this.watchMaxFps;
       }
     }
 
     for (const client of cockpit.clients.values()) {
-      const pausedForPrivacy = errand.private_mode === 1 && client.clientId !== cockpit.activeControlClientId;
-      sendJson(client.ws, {
-        type: 'errand_state',
-        errandId: errand.id,
-        controller: errand.controller,
-        controlEpoch: errand.control_epoch,
-        privateMode: errand.private_mode === 1,
-        effectState: errand.effect_state,
-        role: client.role,
-        pausedForPrivacy,
-        ...(pausedForPrivacy ? { message: 'Paused for private control' } : {}),
-        ...(errand.hold_expires_at ? { holdExpiresAt: errand.hold_expires_at } : {}),
-      });
+      const role = clientRole(cockpit, client.clientId);
+      const pausedForPrivacy = errand.private_mode === 1 && role !== 'control';
+      sendJson(client.ws, errandStatePayload(errand, role, pausedForPrivacy));
     }
     this.schedulePushForAllClients(cockpit);
   }
@@ -644,30 +675,9 @@ export class ErrandCockpitManager {
   broadcastErrandDecision(errandId: string, decision: BrowserDecisionRow | null): void {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
+    const payload = decision ? decisionPayload(decision) : { type: 'decision_cleared' };
     for (const client of cockpit.clients.values()) {
-      if (decision) {
-        let prompt: Record<string, unknown> = {};
-        /* eslint-disable no-catch-all/no-catch-all -- defensive parse of stored prompt JSON */
-        try {
-          const parsed = JSON.parse(decision.prompt_json);
-          if (isRecord(parsed)) prompt = parsed;
-        } catch {
-          prompt = {};
-        }
-        /* eslint-enable no-catch-all/no-catch-all */
-        sendJson(client.ws, {
-          type: 'decision',
-          decision: {
-            id: decision.id,
-            kind: decision.kind,
-            controlEpoch: decision.control_epoch,
-            prompt,
-            expiresAt: decision.expires_at,
-          },
-        });
-      } else {
-        sendJson(client.ws, { type: 'decision_cleared' });
-      }
+      sendJson(client.ws, payload);
     }
   }
 
@@ -727,21 +737,11 @@ export class ErrandCockpitManager {
         return;
       }
       const cockpit = this.cockpits.get(errandId);
-      const openDecision = await coordinator.getOpenDecision(errandId);
       if (!cockpit || cockpit.page.isClosed()) {
         socket.off('error', ignoreErr);
         wss.handleUpgrade(request, socket, head, (ws) => {
           ws.on('error', () => undefined);
-          sendJson(ws, {
-            type: 'errand_state',
-            errandId: errand.id,
-            controller: errand.controller,
-            controlEpoch: errand.control_epoch,
-            privateMode: errand.private_mode === 1,
-            effectState: errand.effect_state,
-            role: 'watch',
-            live: false,
-          });
+          sendJson(ws, errandStatePayload(errand, 'watch', false, { live: false }));
           if (errand.controller === 'completed' || errand.controller === 'cancelled') {
             sendJson(ws, { type: 'ended', status: errand.controller });
             closeSocketBounded(ws, 4410, 'Errand ended');
@@ -752,6 +752,8 @@ export class ErrandCockpitManager {
         return;
       }
 
+      const openDecision = await coordinator.getOpenDecision(errandId);
+      if (socket.destroyed) return;
       const rawQuery = (request.url ?? '').split('?', 2)[1] ?? '';
       const params = new URLSearchParams(rawQuery);
       const requestedMode = params.get('mode');
@@ -760,7 +762,7 @@ export class ErrandCockpitManager {
 
       socket.off('error', ignoreErr);
       wss.handleUpgrade(request, socket, head, (ws) => {
-        this.attachClient(cockpit, errand, openDecision, ws, wss, identity, policyDigest, wantsControl);
+        this.attachClient(cockpit, errand, openDecision, ws, identity, policyDigest, wantsControl);
       });
     } catch {
       socket.off('error', ignoreErr);
@@ -839,7 +841,6 @@ export class ErrandCockpitManager {
     errand: BrowserErrandRow,
     openDecision: BrowserDecisionRow | undefined,
     ws: WebSocket,
-    wss: WebSocketServer,
     identity: VerifiedWebIdentity,
     policyDigest: string,
     grantControl: boolean,
@@ -854,10 +855,8 @@ export class ErrandCockpitManager {
     const client: CockpitClient = {
       clientId,
       ws,
-      wss,
       identity,
       policyDigest,
-      role,
       controlEpoch: errand.control_epoch,
       maxFps: role === 'control' ? this.controlMaxFps : this.watchMaxFps,
       lastSentSeq: 0,
@@ -872,8 +871,6 @@ export class ErrandCockpitManager {
       heldKeys: new Map(),
       dispatchedButtons: new Set(),
       dispatchedKeys: new Map(),
-      lastPointerX: 0,
-      lastPointerY: 0,
       dispatchedPointerX: 0,
       dispatchedPointerY: 0,
     };
@@ -882,40 +879,19 @@ export class ErrandCockpitManager {
     if (role === 'control') {
       cockpit.activeControlClientId = clientId;
       void this.clearWatchOverlay(cockpit.errandId);
-      // Pause all secondary devices immediately during private_mode.
+      const pausedPayload = errandStatePayload({ ...errand, private_mode: 1 }, 'watch', true);
       for (const other of cockpit.clients.values()) {
         if (other.clientId !== clientId) {
-          sendJson(other.ws, {
-            type: 'errand_state',
-            errandId: errand.id,
-            controller: errand.controller,
-            controlEpoch: errand.control_epoch,
-            privateMode: true,
-            effectState: errand.effect_state,
-            role: 'watch',
-            pausedForPrivacy: true,
-            message: 'Paused for private control',
-          });
+          sendJson(other.ws, pausedPayload);
         }
       }
     }
 
     const pausedForPrivacy = errand.private_mode === 1 && clientId !== cockpit.activeControlClientId;
-    sendJson(ws, {
-      type: 'errand_state',
-      errandId: errand.id,
-      controller: errand.controller,
-      controlEpoch: errand.control_epoch,
-      privateMode: errand.private_mode === 1,
-      effectState: errand.effect_state,
-      role,
-      pausedForPrivacy,
-      ...(pausedForPrivacy ? { message: 'Paused for private control' } : {}),
-      ...(errand.hold_expires_at ? { holdExpiresAt: errand.hold_expires_at } : {}),
-    });
+    sendJson(ws, errandStatePayload(errand, role, pausedForPrivacy));
 
     if (openDecision) {
-      this.broadcastErrandDecision(cockpit.errandId, openDecision);
+      sendJson(ws, decisionPayload(openDecision));
     }
     if (cockpit.secretMasked && role === 'watch') {
       sendJson(ws, { type: 'mask', masked: true, reason: 'secret_fill' });
@@ -960,7 +936,7 @@ export class ErrandCockpitManager {
     }
     if (terminate) client.ws.terminate();
 
-    const wasController = cockpit.activeControlClientId === clientId && client.role === 'control';
+    const wasController = cockpit.activeControlClientId === clientId;
     if (wasController) {
       cockpit.activeControlClientId = undefined;
       cockpit.inputQueue.length = 0;
@@ -1146,7 +1122,7 @@ export class ErrandCockpitManager {
     if (cockpit.activeControlClientId !== undefined && client.clientId !== cockpit.activeControlClientId) {
       return false;
     }
-    if (client.role === 'watch' && cockpit.secretMasked) return false;
+    if (clientRole(cockpit, client.clientId) === 'watch' && cockpit.secretMasked) return false;
     return true;
   }
 
@@ -1215,11 +1191,10 @@ export class ErrandCockpitManager {
       history.entries[history.currentIndex - 1].url !== 'about:blank',
     );
     const rawUrl = cockpit.page.url();
-    const redactedFull = redactPageText(cockpit.page, rawUrl);
+    const redact = pageTextRedactor(cockpit.page);
+    const redactedFull = redact(rawUrl);
     const safeUrl =
-      redactedFull !== rawUrl
-        ? redactPageText(cockpit.page, sanitizeBrowserUrl(cockpit.page, rawUrl) ?? redactedFull)
-        : redactedFull;
+      redactedFull !== rawUrl ? redact(sanitizeBrowserUrl(cockpit.page, rawUrl) ?? redactedFull) : redactedFull;
     let host = '';
     let urlPath = '';
     if (URL.canParse(rawUrl)) {
@@ -1292,8 +1267,7 @@ export class ErrandCockpitManager {
       return;
     }
 
-    // Watch-only sockets are strictly read-only: reject all input messages without disconnecting.
-    if (client.role !== 'control' || cockpit.activeControlClientId !== client.clientId) {
+    if (cockpit.activeControlClientId !== client.clientId) {
       sendJson(client.ws, {
         type: 'toast',
         code: 'watch_only',
@@ -1333,8 +1307,6 @@ export class ErrandCockpitManager {
         const beforeMask = computeButtonMask(client.heldButtons);
         client.heldButtons.add(msg.button);
         const afterMask = computeButtonMask(client.heldButtons);
-        client.lastPointerX = msg.x;
-        client.lastPointerY = msg.y;
         void this.onPrincipalInteracted?.(cockpit.errandId, client.controlEpoch, true);
         this.enqueueInput(cockpit, client, async (cdp) => {
           const interceptedSelect = await this.inspectNativeSelectAt(cockpit, msg.x, msg.y);
@@ -1368,8 +1340,6 @@ export class ErrandCockpitManager {
       case 'pointermove': {
         const mask = computeButtonMask(client.heldButtons);
         const button = primaryHeldButton(client.heldButtons);
-        client.lastPointerX = msg.x;
-        client.lastPointerY = msg.y;
         cockpit.pendingMove = { x: msg.x, y: msg.y, button, mask };
         this.pumpInput(cockpit, client);
         break;
@@ -1377,8 +1347,6 @@ export class ErrandCockpitManager {
       case 'pointerup': {
         client.heldButtons.delete(msg.button);
         const afterMask = computeButtonMask(client.heldButtons);
-        client.lastPointerX = msg.x;
-        client.lastPointerY = msg.y;
         this.enqueueInput(cockpit, client, async (cdp) => {
           client.dispatchedPointerX = msg.x;
           client.dispatchedPointerY = msg.y;

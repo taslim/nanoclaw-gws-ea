@@ -1,21 +1,5 @@
-/**
- * Private receipt and ticket capture for browser errands.
- *
- * Intercepts authenticated merchant confirmation mail before bulk/automated mail
- * settlement, persists the intact raw Gmail MIME and allowlisted attachments
- * privately under `<browser_root>/receipts/<receiptId>/`, sanitizes HTML via
- * `parse5` (inlining verified `cid:` QR images exclusively into the opaque-origin
- * preview document while stripping scripts, forms, event handlers, and remote
- * tracking pixels), delivers a URL-scrubbed text summary + opaque `receipt_id`
- * to `main`, and keeps a 30-day principal-only unmatched recovery index for
- * delayed or cross-domain automated confirmation emails.
- *
- * Never initiates outbound HTTP requests to any URL found in email and never
- * blind-forwards mail.
- */
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open, readdir, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { parse, type DefaultTreeAdapterTypes } from 'parse5';
@@ -45,16 +29,15 @@ import {
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { getGwsEaProfile } from '../gws-ea-profile/db.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
+import { escapeHtml } from '../gws-ea-web/kit/html.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import { browserRoot } from './availability.js';
 import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
-import { browserReceiptsDir, ensurePrivateDirectory, writePrivateFile } from './paths.js';
+import { browserReceiptsDir, ensurePrivateDirectory, readConfinedPrivateFile, writePrivateFile } from './paths.js';
 
-/** CSP for opaque-origin receipt HTML previews (`img-src data:` allowed here only; parent `/browser` keeps `img-src 'none'`). */
 export const RECEIPT_PREVIEW_CSP =
   "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";
-/** CSP for opaque-ID allowlisted attachment downloads (`.pdf`, `.pkpass`, `.ics`). */
 export const RECEIPT_FILE_CSP = "sandbox; default-src 'none'; frame-ancestors 'none'";
 
 export const MAX_RECEIPT_RAW_BYTES = 25 * 1024 * 1024;
@@ -355,10 +338,6 @@ function escapeHtmlText(value: string): string {
   return value.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
 }
 
-function escapeHtmlAttr(value: string): string {
-  return escapeHtmlText(value).replace(/"/gu, '&quot;').replace(/'/gu, '&#39;');
-}
-
 function sanitizeInlineStyle(raw: string): string {
   const kept: string[] = [];
   for (const decl of raw.split(';')) {
@@ -427,7 +406,7 @@ export function sanitizeReceiptHtml(
         const width = child.attrs.find((attr) => attr.name.toLowerCase() === 'width')?.value ?? '';
         const height = child.attrs.find((attr) => attr.name.toLowerCase() === 'height')?.value ?? '';
         const attrs = [`src="${dataUri}"`];
-        if (alt) attrs.push(`alt="${escapeHtmlAttr(alt.slice(0, 160))}"`);
+        if (alt) attrs.push(`alt="${escapeHtml(alt.slice(0, 160))}"`);
         if (/^\d{1,4}$/u.test(width.trim())) attrs.push(`width="${width.trim()}"`);
         if (/^\d{1,4}$/u.test(height.trim())) attrs.push(`height="${height.trim()}"`);
         out += `<img ${attrs.join(' ')}>`;
@@ -441,7 +420,7 @@ export function sanitizeReceiptHtml(
         if (!parsed) {
           out += `<span>${inner}</span>`;
         } else {
-          out += `<a href="${escapeHtmlAttr(parsed.toString())}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
+          out += `<a href="${escapeHtml(parsed.toString())}" target="_blank" rel="noopener noreferrer">${inner}</a>`;
         }
         continue;
       }
@@ -452,7 +431,7 @@ export function sanitizeReceiptHtml(
         if (name.startsWith('on')) continue;
         if (name === 'style') {
           const safeStyle = sanitizeInlineStyle(attr.value);
-          if (safeStyle) attrs.push(`style="${escapeHtmlAttr(safeStyle)}"`);
+          if (safeStyle) attrs.push(`style="${escapeHtml(safeStyle)}"`);
         } else if ((name === 'colspan' || name === 'rowspan') && /^\d{1,3}$/u.test(attr.value.trim())) {
           attrs.push(`${name}="${attr.value.trim()}"`);
         } else if (name === 'align' && /^(?:left|center|right)$/iu.test(attr.value.trim())) {
@@ -529,8 +508,6 @@ function isMailAuthenticatedForSite(mail: ParsedMail, verdict: SenderVerdict, si
   if (verdict.kind !== 'authenticated') return false;
   const senderDomain = domainOf(verdict.address);
   if (getDomain(senderDomain, { allowPrivateDomains: true }) !== site) return false;
-  // authenticateSender already verified Gmail's top-level DMARC pass or aligned DKIM pass;
-  // also reject differing Sender headers so relayed mail cannot spoof the merchant domain.
   const senderHeader = headerValue(mail.headers, 'Sender');
   if (senderHeader !== undefined) {
     const normalizedSender = normalizeAddress(senderHeader);
@@ -547,19 +524,22 @@ async function belongsToExistingHumanThread(mail: ParsedMail): Promise<boolean> 
     mail.threadId,
   );
   if (byGmailThread) return true;
-  const refs = [...mail.inReplyTo, ...mail.references];
+  const refs = [...new Set([...mail.inReplyTo, ...mail.references].slice(-6))];
   if (refs.length === 0 || !(await db.hasTable('gws_ea_thread_messages'))) return false;
-  for (const ref of refs.slice(-6)) {
-    const match = await db.get<{ thread_key: string }>(
-      'SELECT thread_key FROM gws_ea_thread_messages WHERE rfc_message_id = ? LIMIT 1',
-      ref,
-    );
-    if (match) return true;
-  }
-  return false;
+  const placeholders = refs.map(() => '?').join(',');
+  const match = await db.get<{ thread_key: string }>(
+    `SELECT thread_key FROM gws_ea_thread_messages WHERE rfc_message_id IN (${placeholders}) LIMIT 1`,
+    ...refs,
+  );
+  return match !== undefined;
 }
 
-async function collectErrandSites(errand: BrowserErrandRow): Promise<Set<string>> {
+type MatchableErrandRow = Pick<
+  BrowserErrandRow,
+  'id' | 'title' | 'controller' | 'current_url' | 'open_tabs_json' | 'effect_state'
+>;
+
+function extractInlineErrandSites(errand: MatchableErrandRow): Set<string> {
   const sites = new Set<string>();
   const addUrl = (raw: unknown): void => {
     if (typeof raw !== 'string') return;
@@ -567,7 +547,6 @@ async function collectErrandSites(errand: BrowserErrandRow): Promise<Set<string>
     if (site) sites.add(site);
   };
   addUrl(errand.current_url);
-
   /* eslint-disable no-catch-all/no-catch-all -- tolerate malformed open_tabs_json gracefully */
   try {
     const tabs: unknown = JSON.parse(errand.open_tabs_json);
@@ -581,53 +560,21 @@ async function collectErrandSites(errand: BrowserErrandRow): Promise<Set<string>
     // ignore
   }
   /* eslint-enable no-catch-all/no-catch-all */
-
-  const db = getDb();
-  if (await db.hasTable('gws_ea_browser_payment_intents')) {
-    const intents = await db.all<{ site: string }>(
-      'SELECT DISTINCT site FROM gws_ea_browser_payment_intents WHERE job_id = ?',
-      errand.id,
-    );
-    for (const row of intents) {
-      if (row.site) sites.add(row.site.toLowerCase());
-    }
-  }
-  if (await db.hasTable('gws_ea_browser_errand_events')) {
-    const events = await db.all<{ payload_json: string }>(
-      'SELECT payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? ORDER BY created_at DESC LIMIT 30',
-      errand.id,
-    );
-    for (const ev of events) {
-      /* eslint-disable no-catch-all/no-catch-all -- skip partial event JSON */
-      try {
-        const payload: unknown = JSON.parse(ev.payload_json);
-        if (isRecord(payload)) {
-          addUrl(payload.url);
-          addUrl(payload.currentUrl);
-          if (typeof payload.site === 'string' && payload.site.includes('.')) {
-            sites.add(payload.site.toLowerCase());
-          }
-        }
-      } catch {
-        // ignore
-      }
-      /* eslint-enable no-catch-all/no-catch-all */
-    }
-  }
   return sites;
 }
 
 async function findMatchingErrandForSite(
   site: string,
   at: Date,
-): Promise<{ readonly matched?: BrowserErrandRow; readonly hasAnyRecentErrand: boolean }> {
+): Promise<{ readonly matched?: MatchableErrandRow; readonly hasAnyRecentErrand: boolean }> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) {
     return { hasAnyRecentErrand: false };
   }
   const cutoff = new Date(at.getTime() - ERRAND_MATCH_WINDOW_MS).toISOString();
-  const candidates = await db.all<BrowserErrandRow>(
-    `SELECT * FROM gws_ea_browser_errands
+  const candidates = await db.all<MatchableErrandRow>(
+    `SELECT id, title, controller, current_url, open_tabs_json, effect_state
+     FROM gws_ea_browser_errands
      WHERE controller NOT IN ('completed','cancelled') OR updated_at >= ?
      ORDER BY updated_at DESC, id DESC
      LIMIT 50`,
@@ -636,15 +583,67 @@ async function findMatchingErrandForSite(
   if (candidates.length === 0) return { hasAnyRecentErrand: false };
 
   for (const errand of candidates) {
-    const sites = await collectErrandSites(errand);
-    if (sites.has(site)) {
+    if (extractInlineErrandSites(errand).has(site)) {
       return { matched: errand, hasAnyRecentErrand: true };
     }
   }
+
+  const candidateIds = candidates.map((errand) => errand.id);
+  const placeholders = candidateIds.map(() => '?').join(',');
+  const [hasIntents, hasEvents] = await Promise.all([
+    db.hasTable('gws_ea_browser_payment_intents'),
+    db.hasTable('gws_ea_browser_errand_events'),
+  ]);
+
+  if (hasIntents) {
+    const intentRows = await db.all<{ job_id: string }>(
+      `SELECT DISTINCT job_id FROM gws_ea_browser_payment_intents
+       WHERE job_id IN (${placeholders}) AND lower(site) = ?`,
+      ...candidateIds,
+      site,
+    );
+    if (intentRows.length > 0) {
+      const matchedIds = new Set(intentRows.map((row) => row.job_id));
+      const matched = candidates.find((errand) => matchedIds.has(errand.id));
+      if (matched) return { matched, hasAnyRecentErrand: true };
+    }
+  }
+
+  if (hasEvents) {
+    const eventRows = await db.all<{ errand_id: string; payload_json: string }>(
+      `SELECT errand_id, payload_json FROM gws_ea_browser_errand_events
+       WHERE errand_id IN (${placeholders})
+       ORDER BY created_at DESC LIMIT 200`,
+      ...candidateIds,
+    );
+    const matchedIds = new Set<string>();
+    for (const ev of eventRows) {
+      if (matchedIds.has(ev.errand_id)) continue;
+      /* eslint-disable no-catch-all/no-catch-all -- skip partial event JSON */
+      try {
+        const payload: unknown = JSON.parse(ev.payload_json);
+        if (!isRecord(payload)) continue;
+        const urlSite = typeof payload.url === 'string' ? registrableSite(payload.url) : undefined;
+        const curSite = typeof payload.currentUrl === 'string' ? registrableSite(payload.currentUrl) : undefined;
+        const explicitSite = typeof payload.site === 'string' ? payload.site.toLowerCase() : undefined;
+        if (urlSite === site || curSite === site || explicitSite === site) {
+          matchedIds.add(ev.errand_id);
+        }
+      } catch {
+        // ignore
+      }
+      /* eslint-enable no-catch-all/no-catch-all */
+    }
+    if (matchedIds.size > 0) {
+      const matched = candidates.find((errand) => matchedIds.has(errand.id));
+      if (matched) return { matched, hasAnyRecentErrand: true };
+    }
+  }
+
   return { hasAnyRecentErrand: true };
 }
 
-async function errandCommittedMerchantSite(errand: BrowserErrandRow): Promise<string | undefined> {
+async function errandCommittedMerchantSite(errand: MatchableErrandRow): Promise<string | undefined> {
   const db = getDb();
   if (await db.hasTable('gws_ea_browser_payment_intents')) {
     const intent = await db.get<{ site: string }>(
@@ -666,12 +665,13 @@ export async function pruneExpiredUnmatchedReceipts(at: Date = new Date()): Prom
     at.toISOString(),
   );
   if (expired.length === 0) return 0;
-  for (const row of expired) {
-    if (row.raw_mime_path) {
-      await rm(path.dirname(row.raw_mime_path), { recursive: true, force: true }).catch(() => undefined);
-    }
-    await db.run('DELETE FROM gws_ea_browser_receipts WHERE id = ?', row.id);
-  }
+  await Promise.all(
+    expired
+      .filter((row): row is { id: string; raw_mime_path: string } => row.raw_mime_path !== null)
+      .map((row) => rm(path.dirname(row.raw_mime_path), { recursive: true, force: true }).catch(() => undefined)),
+  );
+  const placeholders = expired.map(() => '?').join(',');
+  await db.run(`DELETE FROM gws_ea_browser_receipts WHERE id IN (${placeholders})`, ...expired.map((row) => row.id));
   return expired.length;
 }
 
@@ -737,89 +737,75 @@ async function extractReceiptMedia(
   }> = [];
   const seenAttachmentKeys = new Set<string>();
 
-  // 1. Inspect raw MIME leaves first (catches multipart/related inline CID images with no filename/attachmentId).
+  const tryAddCidImage = (contentId: string | undefined, bytes: Buffer): void => {
+    if (!contentId || cidImages.size >= MAX_INLINE_CID_IMAGES) return;
+    const key = contentId.toLowerCase();
+    if (cidImages.has(key) || bytes.byteLength === 0 || bytes.byteLength > MAX_INLINE_CID_IMAGE_BYTES) return;
+    const detected = detectSafeRasterImageMime(bytes);
+    if (detected) cidImages.set(key, { mimeType: detected, data: bytes });
+  };
+
+  const tryAddAttachment = (filename: string, mimeType: string, bytes: Buffer): void => {
+    if (!filename || bytes.byteLength === 0 || bytes.byteLength > MAX_RECEIPT_ATTACHMENT_BYTES) return;
+    const allowed = resolveAllowedAttachment(filename, mimeType);
+    if (!allowed) return;
+    const key = `${allowed.safeName}:${bytes.byteLength}`;
+    if (seenAttachmentKeys.has(key)) return;
+    seenAttachmentKeys.add(key);
+    attachments.push({
+      id: `att-${randomUUID().replace(/-/gu, '').slice(0, 16)}`,
+      name: allowed.safeName,
+      mimeType: allowed.canonicalMime,
+      bytes,
+    });
+  };
+
   if (rawMime) {
     for (const part of extractRawMimeLeafParts(rawMime)) {
-      if (part.contentId && cidImages.size < MAX_INLINE_CID_IMAGES) {
-        const bytes = decodeRawMimePartBody(part);
-        if (bytes.byteLength > 0 && bytes.byteLength <= MAX_INLINE_CID_IMAGE_BYTES) {
-          const detected = detectSafeRasterImageMime(bytes);
-          if (detected) {
-            cidImages.set(part.contentId.toLowerCase(), { mimeType: detected, data: bytes });
-          }
-        }
-      }
-      if (part.filename) {
-        const allowed = resolveAllowedAttachment(part.filename, part.mimeType);
-        if (allowed) {
-          const bytes = decodeRawMimePartBody(part);
-          if (bytes.byteLength > 0 && bytes.byteLength <= MAX_RECEIPT_ATTACHMENT_BYTES) {
-            const key = `${allowed.safeName}:${bytes.byteLength}`;
-            if (!seenAttachmentKeys.has(key)) {
-              seenAttachmentKeys.add(key);
-              attachments.push({
-                id: `att-${randomUUID().replace(/-/gu, '').slice(0, 16)}`,
-                name: allowed.safeName,
-                mimeType: allowed.canonicalMime,
-                bytes,
-              });
-            }
-          }
-        }
-      }
+      if (!part.contentId && !part.filename) continue;
+      const needsCid =
+        part.contentId !== undefined &&
+        !cidImages.has(part.contentId.toLowerCase()) &&
+        cidImages.size < MAX_INLINE_CID_IMAGES;
+      const allowed = part.filename ? resolveAllowedAttachment(part.filename, part.mimeType) : undefined;
+      if (!needsCid && !allowed) continue;
+      const bytes = decodeRawMimePartBody(part);
+      if (needsCid) tryAddCidImage(part.contentId, bytes);
+      if (allowed) tryAddAttachment(part.filename, part.mimeType, bytes);
     }
   }
 
-  // 2. Supplement from parsed Gmail payload parts (handles fixtures where raw MIME lacks hydrated attachment parts).
-  for (const att of mail.attachments) {
-    const rawData =
-      att.data ??
-      (att.attachmentId && att.size <= MAX_RECEIPT_ATTACHMENT_BYTES
-        ? await gmail.getAttachment(mail.id, att.attachmentId).catch(() => undefined)
-        : undefined);
+  const eligibleAttachments = mail.attachments.filter((att) => {
+    const needsCid =
+      att.contentId !== undefined &&
+      !cidImages.has(att.contentId.toLowerCase()) &&
+      cidImages.size < MAX_INLINE_CID_IMAGES;
+    const allowed = resolveAllowedAttachment(att.filename, att.mimeType) !== undefined;
+    return (needsCid || allowed) && att.size <= MAX_RECEIPT_ATTACHMENT_BYTES;
+  });
+
+  const fetchedData = await Promise.all(
+    eligibleAttachments.map((att) =>
+      att.data !== undefined
+        ? Promise.resolve(att.data)
+        : att.attachmentId
+          ? gmail.getAttachment(mail.id, att.attachmentId).catch(() => undefined)
+          : Promise.resolve(undefined),
+    ),
+  );
+
+  for (let i = 0; i < eligibleAttachments.length; i += 1) {
+    const att = eligibleAttachments[i]!;
+    const rawData = fetchedData[i];
     if (!rawData) continue;
     const bytes = Buffer.from(rawData, 'base64url');
-    if (bytes.byteLength === 0) continue;
-
-    if (att.contentId && !cidImages.has(att.contentId.toLowerCase()) && cidImages.size < MAX_INLINE_CID_IMAGES) {
-      if (bytes.byteLength <= MAX_INLINE_CID_IMAGE_BYTES) {
-        const detected = detectSafeRasterImageMime(bytes);
-        if (detected) {
-          cidImages.set(att.contentId.toLowerCase(), { mimeType: detected, data: bytes });
-        }
-      }
-    }
-
-    const allowed = resolveAllowedAttachment(att.filename, att.mimeType);
-    if (allowed && bytes.byteLength <= MAX_RECEIPT_ATTACHMENT_BYTES) {
-      const key = `${allowed.safeName}:${bytes.byteLength}`;
-      if (!seenAttachmentKeys.has(key)) {
-        seenAttachmentKeys.add(key);
-        attachments.push({
-          id: `att-${randomUUID().replace(/-/gu, '').slice(0, 16)}`,
-          name: allowed.safeName,
-          mimeType: allowed.canonicalMime,
-          bytes,
-        });
-      }
-    }
+    tryAddCidImage(att.contentId, bytes);
+    tryAddAttachment(att.filename, att.mimeType, bytes);
   }
 
   return { cidImages, attachments };
 }
 
-// ---------------------------------------------------------------------------
-// Unified host receipt interceptor (called from route-mail.ts)
-// ---------------------------------------------------------------------------
-
-/**
- * Intercepts authenticated merchant confirmation mail before bulk/automated
- * mail drops it, strictly excluding bounces and enforcing per-sender rate
- * limits. Returns `'captured'` for errand-matched private receipts,
- * `'unmatched-recorded'` when indexed only in the 30-day principal recovery
- * list, `'rate-limited'` when the sender exceeded the hourly limit, or
- * `'ignored'` so normal routing continues untouched.
- */
 export async function interceptBrowserReceiptMail(input: InterceptReceiptInput): Promise<ReceiptInterceptOutcome> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_receipts'))) {
@@ -833,7 +819,6 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
     return { kind: 'ignored' };
   }
 
-  // Idempotent replay check: if already recorded, settle without double-notifying.
   const existing = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status'>>(
     'SELECT id, errand_id, matched_status FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
     mail.id,
@@ -852,7 +837,10 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
   const toWebAlias = mailAddressedToAlias(mail, webAlias);
   const receiptCues = hasReceiptCues(mail);
 
-  // Never hijack an ongoing external-email human conversation thread.
+  if (!input.isAutomatedMail && !receiptCues && !toWebAlias) {
+    return { kind: 'ignored' };
+  }
+
   if (await belongsToExistingHumanThread(mail)) {
     return { kind: 'ignored' };
   }
@@ -865,8 +853,7 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
     profile?.assistant_workspace_email ??
     '';
 
-  // Case 1: Authenticated mail matching an open or recently active/committed errand's merchant domain.
-  if (matched && (input.isAutomatedMail || receiptCues || toWebAlias)) {
+  if (matched) {
     if (await input.checkRateLimit(verdict.address)) {
       log.info('Private receipt dropped: sender is over the hourly rate limit', {
         gmailMessageId: mail.id,
@@ -1075,7 +1062,7 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
 
 async function notifyMainOfCapturedReceipt(input: {
   readonly receiptId: string;
-  readonly errand: BrowserErrandRow;
+  readonly errand: MatchableErrandRow;
   readonly senderAddress: string;
   readonly merchantDomain: string;
   readonly subject: string;
@@ -1165,25 +1152,23 @@ export async function listUnmatchedReceipts(
   }));
 }
 
-async function readPrivateReceiptFile(filePath: string, rootDir: string): Promise<Buffer | undefined> {
-  const receiptsRoot = path.resolve(browserReceiptsDir(rootDir));
-  const resolved = path.resolve(filePath);
-  const rel = path.relative(receiptsRoot, resolved);
-  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
-  /* eslint-disable no-catch-all/no-catch-all -- missing/unreadable file returns uniform not-found */
-  try {
-    const stat = await lstat(resolved);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return undefined;
-    const handle = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      return await handle.readFile();
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return undefined;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
+async function getScopedReceiptRow<T extends Record<string, unknown>>(
+  columns: string,
+  scope: string,
+  receiptId: string,
+): Promise<T | undefined> {
+  const db = getDb();
+  if (!(await db.hasTable('gws_ea_browser_receipts'))) return undefined;
+  return scope === 'unmatched'
+    ? db.get<T>(
+        `SELECT ${columns} FROM gws_ea_browser_receipts WHERE id = ? AND matched_status = 'unmatched'`,
+        receiptId,
+      )
+    : db.get<T>(`SELECT ${columns} FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?`, receiptId, scope);
+}
+
+export async function hasReceiptInScope(scope: string, receiptId: string): Promise<boolean> {
+  return (await getScopedReceiptRow<{ id: string }>('id', scope, receiptId)) !== undefined;
 }
 
 export async function readReceiptPreviewHtml(
@@ -1191,23 +1176,15 @@ export async function readReceiptPreviewHtml(
   receiptId: string,
   rootDir?: string,
 ): Promise<string | undefined> {
-  const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_receipts'))) return undefined;
-  const row =
-    scope === 'unmatched'
-      ? await db.get<Pick<BrowserReceiptDbRow, 'sanitized_html_path'>>(
-          "SELECT sanitized_html_path FROM gws_ea_browser_receipts WHERE id = ? AND matched_status = 'unmatched'",
-          receiptId,
-        )
-      : await db.get<Pick<BrowserReceiptDbRow, 'sanitized_html_path'>>(
-          'SELECT sanitized_html_path FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?',
-          receiptId,
-          scope,
-        );
+  const row = await getScopedReceiptRow<Pick<BrowserReceiptDbRow, 'sanitized_html_path'>>(
+    'sanitized_html_path',
+    scope,
+    receiptId,
+  );
   if (!row?.sanitized_html_path) return undefined;
   const effectiveRoot = rootDir ?? browserRoot();
   if (!effectiveRoot) return undefined;
-  const bytes = await readPrivateReceiptFile(row.sanitized_html_path, effectiveRoot);
+  const bytes = await readConfinedPrivateFile(row.sanitized_html_path, browserReceiptsDir(effectiveRoot));
   return bytes?.toString('utf8');
 }
 
@@ -1218,19 +1195,11 @@ export async function readReceiptAttachmentFile(
   rootDir?: string,
 ): Promise<{ readonly filename: string; readonly mimeType: string; readonly bytes: Buffer } | undefined> {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(attachmentId)) return undefined;
-  const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_receipts'))) return undefined;
-  const row =
-    scope === 'unmatched'
-      ? await db.get<Pick<BrowserReceiptDbRow, 'attachments_json'>>(
-          "SELECT attachments_json FROM gws_ea_browser_receipts WHERE id = ? AND matched_status = 'unmatched'",
-          receiptId,
-        )
-      : await db.get<Pick<BrowserReceiptDbRow, 'attachments_json'>>(
-          'SELECT attachments_json FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?',
-          receiptId,
-          scope,
-        );
+  const row = await getScopedReceiptRow<Pick<BrowserReceiptDbRow, 'attachments_json'>>(
+    'attachments_json',
+    scope,
+    receiptId,
+  );
   if (!row) return undefined;
 
   let meta: ReceiptAttachmentMeta | undefined;
@@ -1257,21 +1226,9 @@ export async function readReceiptAttachmentFile(
 
   const effectiveRoot = rootDir ?? browserRoot();
   if (!effectiveRoot) return undefined;
-  const filePath = path.join(browserReceiptsDir(effectiveRoot), receiptId, 'files', attachmentId);
-  const bytes = await readPrivateReceiptFile(filePath, effectiveRoot);
+  const receiptsRoot = browserReceiptsDir(effectiveRoot);
+  const filePath = path.join(receiptsRoot, receiptId, 'files', attachmentId);
+  const bytes = await readConfinedPrivateFile(filePath, receiptsRoot);
   if (!bytes) return undefined;
   return { filename: allowed.safeName, mimeType: allowed.canonicalMime, bytes };
-}
-
-/** Counts disk directories currently stored under `<browser_root>/receipts` (used for diagnostics/tests). */
-export async function listStoredReceiptDirectories(rootDir?: string): Promise<string[]> {
-  const effectiveRoot = rootDir ?? browserRoot();
-  if (!effectiveRoot) return [];
-  const receiptsRoot = browserReceiptsDir(effectiveRoot);
-  try {
-    return await readdir(receiptsRoot);
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
-    throw error;
-  }
 }

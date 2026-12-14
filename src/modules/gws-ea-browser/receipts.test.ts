@@ -883,6 +883,36 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       browserRootDir: tmpRoot,
     });
     expect(rateOutcome).toEqual({ kind: 'rate-limited' });
+
+    // Differing RFC 5322 Sender header fails closed even when DKIM/DMARC pass.
+    const spoofedSenderMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-sender-mismatch-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — Your tickets',
+        text: 'Order confirmed!',
+        html: '<p>Order confirmed</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        extraHeaders: [
+          { name: 'Sender', value: 'relay@other.example' },
+          { name: 'Precedence', value: 'bulk' },
+        ],
+      }),
+    );
+    const spoofedVerdict = authenticateSender(spoofedSenderMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const spoofedOutcome = await interceptBrowserReceiptMail({
+      mail: spoofedSenderMail,
+      verdict: spoofedVerdict,
+      gmail,
+      at,
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(spoofedOutcome).toEqual({ kind: 'ignored' });
   });
 
   it('omits >18 MB PDF attachments from forwarded MIME with a browser drawer link while keeping Gmail media payload under 25 MB', () => {

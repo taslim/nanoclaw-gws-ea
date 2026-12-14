@@ -33,6 +33,7 @@ import { retainBrowserUpload } from './files.js';
 import { registrableSite } from './navigation-guard.js';
 import { ensurePrivateDirectory, profileBrowserPaths } from './paths.js';
 import {
+  hasReceiptInScope,
   listUnmatchedReceipts,
   readReceiptAttachmentFile,
   readReceiptPreviewHtml,
@@ -78,6 +79,11 @@ import {
   type SettleTakeoverResult,
 } from './takeover-store.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
+import type { WatchStatus } from './watch-state.js';
+
+const DASH_BYTE = 0x2d;
+const CR_BYTE = 0x0d;
+const LF_BYTE = 0x0a;
 
 const ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const DETAIL_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})$`, 'u');
@@ -233,7 +239,10 @@ function errandControllerLabel(controller: BrowserErrandRow['controller']): stri
   }
 }
 
-async function loadErrandReceipts(errandId: string): Promise<readonly ReceiptSummaryViewData[]> {
+async function loadErrandReceipts(
+  errandId: string,
+  clock?: PrincipalClock,
+): Promise<readonly ReceiptSummaryViewData[]> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_receipts'))) return [];
   const rows = await db.all<{
@@ -249,7 +258,7 @@ async function loadErrandReceipts(errandId: string): Promise<readonly ReceiptSum
     errandId,
   );
   if (rows.length === 0) return [];
-  const clock = await safePrincipalClock();
+  const resolvedClock = clock ?? (await safePrincipalClock());
   const safeErrandId = encodeURIComponent(errandId);
   return rows.map((row) => {
     let links: Array<{ readonly label: string; readonly href: string; readonly domain: string }> = [];
@@ -294,7 +303,7 @@ async function loadErrandReceipts(errandId: string): Promise<readonly ReceiptSum
       id: row.id,
       subject: stripUnsafeChars(row.subject) || 'Receipt',
       senderDomain: stripUnsafeChars(row.merchant_domain),
-      receivedLabel: formatPrincipalInstantWith(clock, row.received_at),
+      receivedLabel: formatPrincipalInstantWith(resolvedClock, row.received_at),
       ...(row.sanitized_html_path
         ? { previewHref: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/preview` }
         : {}),
@@ -309,24 +318,52 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
   const coordinator = new ErrandControlCoordinator(db);
-  const [activeErrands, completedErrands] = await Promise.all([
+  const [
+    activeErrands,
+    completedErrands,
+    hasReceiptsTable,
+    hasDecisionsTable,
+    hasWatchesTable,
+    hasPrincipalAddressesTable,
+    unmatchedRows,
+  ] = await Promise.all([
     coordinator.listActiveErrands(50),
     coordinator.listRecentCompletedErrands(20),
+    db.hasTable('gws_ea_browser_receipts'),
+    db.hasTable('gws_ea_browser_decisions'),
+    db.hasTable('gws_ea_browser_watches'),
+    db.hasTable('gws_ea_principal_addresses'),
+    listUnmatchedReceipts(),
   ]);
+
+  const displayedErrandIds = [...activeErrands.map((e) => e.id), ...completedErrands.map((e) => e.id)];
+  const [counts, openDecisionRows, watchRows, principalEmailRows] = await Promise.all([
+    hasReceiptsTable && displayedErrandIds.length > 0
+      ? db.all<{ errand_id: string; count: number }>(
+          `SELECT errand_id, COUNT(*) AS count FROM gws_ea_browser_receipts WHERE errand_id IN (${displayedErrandIds.map(() => '?').join(', ')}) GROUP BY errand_id`,
+          ...displayedErrandIds,
+        )
+      : Promise.resolve([]),
+    hasDecisionsTable
+      ? db.all<{ errand_id: string }>("SELECT DISTINCT errand_id FROM gws_ea_browser_decisions WHERE status = 'open'")
+      : Promise.resolve([]),
+    hasWatchesTable
+      ? db.all<{
+          id: string;
+          job_id: string;
+          site: string;
+          status: WatchStatus;
+          next_check_at: string | null;
+        }>(
+          "SELECT id, job_id, site, status, next_check_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
+        )
+      : Promise.resolve([]),
+    hasPrincipalAddressesTable ? listPrincipalAddresses(db) : Promise.resolve([]),
+  ]);
+
   const receiptCounts = new Map<string, number>();
-  if (await db.hasTable('gws_ea_browser_receipts')) {
-    const counts = await db.all<{ errand_id: string; count: number }>(
-      'SELECT errand_id, COUNT(*) AS count FROM gws_ea_browser_receipts WHERE errand_id IS NOT NULL GROUP BY errand_id',
-    );
-    for (const row of counts) receiptCounts.set(row.errand_id, row.count);
-  }
-  const openDecisionErrands = new Set<string>();
-  if (await db.hasTable('gws_ea_browser_decisions')) {
-    const open = await db.all<{ errand_id: string }>(
-      "SELECT DISTINCT errand_id FROM gws_ea_browser_decisions WHERE status = 'open'",
-    );
-    for (const row of open) openDecisionErrands.add(row.errand_id);
-  }
+  for (const row of counts) receiptCounts.set(row.errand_id, row.count);
+  const openDecisionErrands = new Set<string>(openDecisionRows.map((row) => row.errand_id));
 
   const nowMs = Date.now();
   const needsYou: ErrandIndexRow[] = [];
@@ -369,46 +406,29 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
     };
   });
 
-  const watches: WatchIndexRow[] = [];
-  if (await db.hasTable('gws_ea_browser_watches')) {
-    const clock = await safePrincipalClock();
-    const watchRows = await db.all<{
-      id: string;
-      job_id: string;
-      site: string;
-      status: string;
-      next_check_at: string | null;
-      bounds_json: string | null;
-    }>(
-      "SELECT id, job_id, site, status, next_check_at, bounds_json FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
-    );
-    for (const w of watchRows) {
-      watches.push({
-        id: w.id,
-        title: stripUnsafeChars(w.site) || 'Watch',
-        site: stripUnsafeChars(w.site),
-        status: w.status,
-        nextCheckLabel: w.next_check_at ? `Next ${formatPrincipalInstantWith(clock, w.next_check_at)}` : '',
-        boundsLabel: '',
-        href: `/browser/${encodeURIComponent(w.job_id)}`,
-      });
-    }
-  }
+  const needsClock = watchRows.some((w) => w.next_check_at !== null) || unmatchedRows.length > 0;
+  const clock = needsClock ? await safePrincipalClock() : undefined;
 
-  const unmatchedRows = await listUnmatchedReceipts();
-  const unmatchedClock = unmatchedRows.length > 0 ? await safePrincipalClock() : undefined;
+  const watches: WatchIndexRow[] = watchRows.map((w) => ({
+    id: w.id,
+    title: stripUnsafeChars(w.site) || 'Watch',
+    site: stripUnsafeChars(w.site),
+    status: w.status,
+    nextCheckLabel: w.next_check_at && clock ? `Next ${formatPrincipalInstantWith(clock, w.next_check_at)}` : '',
+    boundsLabel: '',
+    href: `/browser/${encodeURIComponent(w.job_id)}`,
+  }));
+
   const unmatchedReceipts: UnmatchedReceiptIndexRow[] = unmatchedRows.map((row) => ({
     id: row.id,
     subject: stripUnsafeChars(row.subject) || 'Automated message',
     senderAddress: stripUnsafeChars(row.senderAddress),
     senderDomain: stripUnsafeChars(row.merchantDomain),
-    receivedLabel: unmatchedClock ? formatPrincipalInstantWith(unmatchedClock, row.receivedAt) : '',
+    receivedLabel: clock ? formatPrincipalInstantWith(clock, row.receivedAt) : '',
     forwardHref: `/browser/unmatched/receipts/${encodeURIComponent(row.id)}/forward`,
     forwarded: row.forwardedAt !== null,
   }));
-  const principalEmails = (await db.hasTable('gws_ea_principal_addresses'))
-    ? (await listPrincipalAddresses(db)).map((row) => row.email)
-    : [];
+  const principalEmails = principalEmailRows.map((row) => row.email);
 
   return { needsYou, active, watches, recentCompleted, unmatchedReceipts, principalEmails };
 }
@@ -481,12 +501,12 @@ function parseMultipartFormData(body: Buffer, boundary: string): ParsedMultipart
 
   while (offset !== -1) {
     const start = offset + delimiter.length;
-    if (body[start] === 0x2d && body[start + 1] === 0x2d) break; // --boundary--
-    const partStart = body[start] === 0x0d && body[start + 1] === 0x0a ? start + 2 : start;
+    if (body[start] === DASH_BYTE && body[start + 1] === DASH_BYTE) break;
+    const partStart = body[start] === CR_BYTE && body[start + 1] === LF_BYTE ? start + 2 : start;
     const nextOffset = body.indexOf(delimiter, partStart);
     if (nextOffset === -1) throw new InvalidSubmission();
     let partEnd = nextOffset;
-    if (partEnd >= 2 && body[partEnd - 2] === 0x0d && body[partEnd - 1] === 0x0a) partEnd -= 2;
+    if (partEnd >= 2 && body[partEnd - 2] === CR_BYTE && body[partEnd - 1] === LF_BYTE) partEnd -= 2;
 
     const headerEnd = body.indexOf(Buffer.from('\r\n\r\n', 'latin1'), partStart);
     if (headerEnd === -1 || headerEnd >= partEnd) throw new InvalidSubmission();
@@ -563,7 +583,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
       const route = (request.url ?? '').split('?', 1)[0];
       const method = request.method ?? '';
 
-      // 0a. Opaque-origin sandboxed HTML preview for privately captured receipts.
       const receiptPreviewMatch = RECEIPT_PREVIEW_ROUTE.exec(route);
       if (receiptPreviewMatch) {
         if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
@@ -587,7 +606,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      // 0b. Authenticated opaque-ID allowlisted receipt attachment download (.pdf, .pkpass, .ics).
       const receiptFileMatch = RECEIPT_FILE_ROUTE.exec(route);
       if (receiptFileMatch) {
         if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
@@ -611,27 +629,13 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      // 0c. Authenticated same-origin receipt forward action (`POST /browser/<scope>/receipts/<receiptId>/forward`).
       const receiptForwardMatch = RECEIPT_FORWARD_ROUTE.exec(route);
       if (receiptForwardMatch) {
         if (method !== 'POST') return refuse(response);
         if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
         if (!sameOriginJson(request, options.hostname)) return refuse(response);
         const [, scope, receiptId] = receiptForwardMatch;
-        const db = getDb();
-        if (!(await db.hasTable('gws_ea_browser_receipts'))) return refuse(response);
-        const receiptRow =
-          scope === 'unmatched'
-            ? await db.get<{ id: string }>(
-                "SELECT id FROM gws_ea_browser_receipts WHERE id = ? AND matched_status = 'unmatched'",
-                receiptId,
-              )
-            : await db.get<{ id: string }>(
-                'SELECT id FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?',
-                receiptId,
-                scope,
-              );
-        if (!receiptRow) return refuse(response);
+        if (!(await hasReceiptInScope(scope, receiptId))) return refuse(response);
 
         const data = await readSubmission(request);
         const to = typeof data.to === 'string' && data.to.trim() !== '' ? data.to.trim() : undefined;
@@ -662,7 +666,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      // 1. Authenticated same-origin multipart filechooser upload endpoint.
       const fileChooserMatch = FILECHOOSER_ROUTE.exec(route);
       if (fileChooserMatch) {
         if (method !== 'POST') return refuse(response);
@@ -757,7 +760,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         }
       }
 
-      // 2. Status JSON route (errand or legacy challenge stop).
       const statusMatch = STATUS_ROUTE.exec(route);
       if (statusMatch) {
         if (method !== 'GET') return refuse(response);
@@ -809,7 +811,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return refuse(response);
       }
 
-      // 3. Errand cockpit JSON actions.
       const errandActionMatch = ERRAND_ACTION_ROUTE.exec(route);
       if (errandActionMatch) {
         if (method !== 'POST') return refuse(response);
@@ -973,7 +974,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         }
       }
 
-      // 4. Legacy challenge-stop POST actions (`hand-back` | `cancel`).
       const legacyActionMatch = LEGACY_ACTION_ROUTE.exec(route);
       if (legacyActionMatch) {
         if (method !== 'POST') return refuse(response);
@@ -1033,7 +1033,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      // 5. GET / HEAD `/browser` and `/browser/<id>`.
       if (method !== 'GET' && method !== 'HEAD') return refuse(response);
       if (route !== '/browser' && !DETAIL_ROUTE.test(route)) return refuse(response);
       if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
@@ -1066,12 +1065,10 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
       const id = detailMatch[1];
       const db = getDb();
 
-      // 5a. Check durable `gws_ea_browser_errands` first.
       if (await db.hasTable('gws_ea_browser_errands')) {
         const coordinator = new ErrandControlCoordinator(db);
         const errand = await coordinator.getErrand(id);
         if (errand) {
-          const shell = isHead ? undefined : await loadShell();
           const liveTab = hasLiveErrand(id);
           const isStaticState =
             errand.controller === 'completed' ||
@@ -1079,48 +1076,43 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             errand.controller === 'principal_paused' ||
             errand.controller === 'principal_frozen' ||
             errand.controller === 'principal_interrupted';
-
-          const [receipts, principalEmails] = isHead
-            ? [[], []]
+          const clock = isHead ? undefined : await safePrincipalClock();
+          const [shell, receipts, principalEmails, sleepingWatchRow] = isHead
+            ? [undefined, [], [], undefined]
             : await Promise.all([
-                loadErrandReceipts(id),
-                (await db.hasTable('gws_ea_principal_addresses'))
-                  ? listPrincipalAddresses(db).then((rows) => rows.map((row) => row.email))
-                  : Promise.resolve([]),
+                loadShell(),
+                loadErrandReceipts(id, clock),
+                db
+                  .hasTable('gws_ea_principal_addresses')
+                  .then((has) => (has ? listPrincipalAddresses(db).then((rows) => rows.map((row) => row.email)) : [])),
+                !liveTab && !isStaticState
+                  ? db.hasTable('gws_ea_browser_watches').then((has) =>
+                      has
+                        ? db.get<{
+                            id: string;
+                            status: WatchStatus;
+                            next_check_at: string | null;
+                            site: string;
+                          }>(
+                            "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
+                            id,
+                          )
+                        : undefined,
+                    )
+                  : Promise.resolve(undefined),
               ]);
           const urlParts = parseUrlParts(errand.current_url);
 
-          // Check if this errand hosts a sleeping watch when no live tab is attached.
-          let sleepingWatch:
-            | {
-                readonly watchId: string;
-                readonly status: string;
-                readonly boundsLabel: string;
-                readonly nextCheckLabel: string;
+          const sleepingWatch = sleepingWatchRow
+            ? {
+                watchId: sleepingWatchRow.id,
+                status: sleepingWatchRow.status,
+                boundsLabel: stripUnsafeChars(sleepingWatchRow.site),
+                nextCheckLabel: clock ? formatPrincipalInstantWith(clock, sleepingWatchRow.next_check_at) : '',
               }
-            | undefined;
-          if (!liveTab && !isStaticState && (await db.hasTable('gws_ea_browser_watches'))) {
-            const watchRow = await db.get<{
-              id: string;
-              status: string;
-              next_check_at: string | null;
-              site: string;
-            }>(
-              "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
-              id,
-            );
-            if (watchRow) {
-              sleepingWatch = {
-                watchId: watchRow.id,
-                status: watchRow.status,
-                boundsLabel: stripUnsafeChars(watchRow.site),
-                nextCheckLabel: await formatPrincipalInstant(watchRow.next_check_at),
-              };
-            }
-          }
+            : undefined;
 
           if (isStaticState || sleepingWatch) {
-            const clock = shell ? await safePrincipalClock() : undefined;
             const state: TakeoverPageState = {
               view: {
                 kind: 'errand-static',
@@ -1156,9 +1148,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             return;
           }
 
-          const [openDecision, clock] = isHead
-            ? [undefined, undefined]
-            : await Promise.all([coordinator.getOpenDecision(id), safePrincipalClock()]);
+          const openDecision = isHead ? undefined : await coordinator.getOpenDecision(id);
           const state: TakeoverPageState = {
             view: {
               kind: 'errand-cockpit',
@@ -1180,7 +1170,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 openDecision: parseDecisionView(openDecision, clock),
                 receipts,
                 principalEmails,
-                hasLiveTab: liveTab,
               },
             },
             outcome: '',
@@ -1198,7 +1187,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         }
       }
 
-      // 5b. Fallback to legacy challenge-stop lookup by 48-hex takeoverId.
       const shell = isHead ? undefined : await loadShell();
       const stop =
         TAKEOVER_ID_PATTERN.test(id) && (await db.hasTable('gws_ea_browser_challenge_stops'))

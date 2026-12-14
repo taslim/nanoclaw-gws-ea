@@ -491,16 +491,17 @@ export function sanitizeBrowserUrl(page: Page, rawUrl: string): string | undefin
   parsed.username = '';
   parsed.password = '';
   parsed.hash = '';
+  const redact = pageTextRedactor(page);
   for (const [key, value] of [...parsed.searchParams.entries()]) {
-    if (SECRET_URL_PARAM_NAME.test(key) || redactPageText(page, value) !== value || redactPageText(page, key) !== key) {
+    if (SECRET_URL_PARAM_NAME.test(key) || redact(value) !== value || redact(key) !== key) {
       parsed.searchParams.delete(key);
     }
   }
   const scrubbed = parsed.href;
-  if (redactPageText(page, scrubbed) === scrubbed) return scrubbed;
+  if (redact(scrubbed) === scrubbed) return scrubbed;
   const withoutQuery = `${parsed.origin}${parsed.pathname}`;
-  if (redactPageText(page, withoutQuery) === withoutQuery) return withoutQuery;
-  return redactPageText(page, parsed.origin) === parsed.origin ? parsed.origin : undefined;
+  if (redact(withoutQuery) === withoutQuery) return withoutQuery;
+  return redact(parsed.origin) === parsed.origin ? parsed.origin : undefined;
 }
 
 /** Case-insensitive: URL parsing lowercases the hostname a diagnostic records. */
@@ -541,14 +542,21 @@ export function browserPageReplayUrl(page: Page): BrowserReplayUrl | undefined {
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
   const values = await readPageSecretValues(page, options);
+  if (values.length === 0) return false;
+  const state = stateFor(page);
   for (const value of values) {
     registerPageRedaction(page, value);
-    stateFor(page).unboundSecretDocuments.add(value);
+    state.unboundSecretDocuments.add(value);
   }
-  for (const value of values) {
-    await bindPageSecretDocuments(page, value);
+  const loaders = await documentLoaders(page);
+  for (const loader of loaders) {
+    state.secretDocumentLoaders.add(loader);
+    state.permanentSecretDocumentLoaders.add(loader);
   }
-  return values.length > 0;
+  if (loaders.size > 0) {
+    for (const value of values) state.unboundSecretDocuments.delete(value);
+  }
+  return true;
 }
 
 async function hostSecretOnPage(page: Page): Promise<boolean> {

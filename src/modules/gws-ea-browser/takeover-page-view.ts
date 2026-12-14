@@ -20,6 +20,7 @@ import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
 import type { BrowserErrandController, BrowserIdentityContext } from './errands.js';
 import { TAKEOVER_PAGE_SCRIPT } from './takeover-page-client.js';
 import type { ChallengeStopStatus } from './takeover-store.js';
+import type { WatchStatus } from './watch-state.js';
 
 export interface ActiveTakeoverRow {
   readonly takeoverId: string;
@@ -45,7 +46,7 @@ export interface WatchIndexRow {
   readonly id: string;
   readonly title: string;
   readonly site: string;
-  readonly status: string;
+  readonly status: WatchStatus;
   readonly nextCheckLabel: string;
   readonly boundsLabel: string;
   readonly href: string;
@@ -108,7 +109,6 @@ export interface ErrandCockpitViewData {
   readonly openDecision?: OpenDecisionViewData;
   readonly receipts: readonly ReceiptSummaryViewData[];
   readonly principalEmails?: readonly string[];
-  readonly hasLiveTab: boolean;
 }
 
 export interface ErrandStaticViewData {
@@ -129,7 +129,7 @@ export interface ErrandStaticViewData {
   readonly principalEmails?: readonly string[];
   readonly watch?: {
     readonly watchId: string;
-    readonly status: string;
+    readonly status: WatchStatus;
     readonly boundsLabel: string;
     readonly nextCheckLabel: string;
     readonly alertMessage?: string;
@@ -1043,6 +1043,21 @@ function contextBadgeLabel(context: BrowserIdentityContext): string {
   }
 }
 
+function renderReceiptForwardForm(
+  href: string,
+  selectId: string,
+  principalEmails: readonly string[],
+  multiEmailButtonLabel: string,
+): string {
+  if (principalEmails.length > 1) {
+    const opts = principalEmails
+      .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
+      .join('');
+    return `<form method="post" action="${escapeHtml(href)}" data-send class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button></form>`;
+  }
+  return `<form method="post" action="${escapeHtml(href)}" data-send><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
+}
+
 function renderReceiptList(
   receipts: readonly ReceiptSummaryViewData[],
   principalEmails: readonly string[] = [],
@@ -1061,17 +1076,9 @@ function renderReceiptList(
           `<a class="button button-secondary" href="${escapeHtml(att.href)}" download>${escapeHtml(att.name)}</a>`,
       )
       .join('');
-    let forwardControl = '';
-    if (receipt.forwardHref) {
-      if (principalEmails.length > 1) {
-        const opts = principalEmails
-          .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
-          .join('');
-        forwardControl = `<form method="post" action="${escapeHtml(receipt.forwardHref)}" data-send class="cockpit-decision-custom"><label class="sr-only" for="fwd-${escapeHtml(receipt.id)}">Forward to email</label><select id="fwd-${escapeHtml(receipt.id)}" name="to">${opts}</select><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
-      } else {
-        forwardControl = `<form method="post" action="${escapeHtml(receipt.forwardHref)}" data-send><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
-      }
-    }
+    const forwardControl = receipt.forwardHref
+      ? renderReceiptForwardForm(receipt.forwardHref, `fwd-${receipt.id}`, principalEmails, 'Forward to my email')
+      : '';
     const previewIframe = receipt.previewHref
       ? `<iframe class="cockpit-receipt-frame" sandbox="" src="${escapeHtml(receipt.previewHref)}" title="${escapeHtml(`Email preview: ${receipt.subject}`)}"></iframe>`
       : '';
@@ -1129,15 +1136,12 @@ function renderUnmatchedReceiptRows(
     const subParts = [displaySite(row.senderDomain), row.receivedLabel, row.forwarded ? 'Forwarded' : ''].filter(
       Boolean,
     );
-    let forwardForm: string;
-    if (principalEmails.length > 1) {
-      const opts = principalEmails
-        .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
-        .join('');
-      forwardForm = `<form method="post" action="${escapeHtml(row.forwardHref)}" data-send class="cockpit-decision-custom"><label class="sr-only" for="unmatched-fwd-${escapeHtml(row.id)}">Forward to email</label><select id="unmatched-fwd-${escapeHtml(row.id)}" name="to">${opts}</select><button class="button button-secondary" type="submit">Forward</button></form>`;
-    } else {
-      forwardForm = `<form method="post" action="${escapeHtml(row.forwardHref)}" data-send><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
-    }
+    const forwardForm = renderReceiptForwardForm(
+      row.forwardHref,
+      `unmatched-fwd-${row.id}`,
+      principalEmails,
+      'Forward',
+    );
     return renderRow({
       title: row.subject,
       sub: subParts.join(' · '),
@@ -1473,7 +1477,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-send><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
       );
-    } else if (item.watch.status === 'paused') {
+    } else if (item.watch.status === 'blocked') {
       actions.push(
         `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-send><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );

@@ -92,7 +92,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let controller = root.dataset.controller || 'agent';
   let controlEpoch = Number(root.dataset.controlEpoch || '1') || 1;
   let role = root.dataset.initialRole === 'control' ? 'control' : 'watch';
-  let privateMode = root.dataset.privateMode === 'true';
   let pausedForPrivacy = false;
   let secretMasked = false;
   let activeDecisionId = root.dataset.openDecisionId || '';
@@ -559,7 +558,6 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           if (typeof msg.controller === 'string') controller = msg.controller;
           if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
           if (typeof msg.role === 'string') role = msg.role === 'control' ? 'control' : 'watch';
-          privateMode = Boolean(msg.privateMode);
           pausedForPrivacy = Boolean(msg.pausedForPrivacy);
           updateModeChrome();
           break;
@@ -678,6 +676,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     openModal(selectModal);
   }
 
+  function enterPrincipalControl(data) {
+    if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
+    controller = 'principal';
+    role = 'control';
+    pausedForPrivacy = false;
+    updateModeChrome();
+    connect('control');
+  }
+
   async function requestClaim() {
     const res = await postJson('/claim', { epoch: controlEpoch });
     if (!res.ok) {
@@ -695,24 +702,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       return;
     }
     if (res.data.status === 'claimed') {
-      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
-      controller = 'principal';
-      role = 'control';
-      pausedForPrivacy = false;
-      updateModeChrome();
-      connect('control');
+      enterPrincipalControl(res.data);
     }
   }
 
   async function requestResume() {
     const res = await postJson('/resume', { epoch: controlEpoch });
     if (res.ok && res.data.ok) {
-      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
-      controller = 'principal';
-      role = 'control';
-      pausedForPrivacy = false;
-      updateModeChrome();
-      connect('control');
+      enterPrincipalControl(res.data);
     } else {
       showToast((res.data && res.data.error) || 'Could not resume control.');
     }
@@ -721,12 +718,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   async function requestClaimDevice() {
     const res = await postJson('/claim-device', { epoch: controlEpoch });
     if (res.ok && res.data.ok) {
-      if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
-      controller = 'principal';
-      role = 'control';
-      pausedForPrivacy = false;
-      updateModeChrome();
-      connect('control');
+      enterPrincipalControl(res.data);
     } else {
       showToast((res.data && res.data.error) || 'Could not move control to this device.');
     }
@@ -775,12 +767,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const res = await postJson('/claim-confirm', { epoch: controlEpoch });
       closeModal(paymentModal);
       if (res.ok && res.data.status === 'claimed') {
-        if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
-        controller = 'principal';
-        role = 'control';
-        pausedForPrivacy = false;
-        updateModeChrome();
-        connect('control');
+        enterPrincipalControl(res.data);
       } else {
         showToast((res.data && res.data.error) || 'Could not cancel Link payment.');
       }

@@ -157,3 +157,25 @@ export async function readPrivateFile(file: string, maxBytes = 64 * 1024): Promi
     await handle.close();
   }
 }
+
+/** Reads an owner-only regular file strictly inside `rootDir` using O_NOFOLLOW + fstat without pre-lstat TOCTOU. */
+export async function readConfinedPrivateFile(filePath: string, rootDir: string): Promise<Buffer | undefined> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedFile = path.resolve(filePath);
+  const rel = path.relative(resolvedRoot, resolvedFile);
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+  /* eslint-disable no-catch-all/no-catch-all -- missing or unreadable confined private file returns undefined */
+  try {
+    const handle = await open(resolvedFile, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1) return undefined;
+      return await handle.readFile();
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return undefined;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}

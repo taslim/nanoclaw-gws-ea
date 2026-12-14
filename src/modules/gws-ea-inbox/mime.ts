@@ -860,12 +860,12 @@ function encodeWords(value: string): string {
   return words.join(' ');
 }
 
-function headerText(value: string): string {
+export function headerText(value: string): string {
   const line = oneLine(value);
   return isPlainAscii(line) ? line : encodeWords(line);
 }
 
-function mailboxText(mailbox: Mailbox): string {
+export function mailboxText(mailbox: Mailbox): string {
   const name = mailbox.displayName === undefined ? '' : oneLine(mailbox.displayName);
   if (name === '') return mailbox.address;
   if (!isPlainAscii(name)) return `${encodeWords(name)} <${mailbox.address}>`;
@@ -901,7 +901,7 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** An RFC 5322 date in UTC. */
-function mailDate(date: Date): string {
+export function mailDate(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0');
   return (
     `${DAYS[date.getUTCDay()]}, ${pad(date.getUTCDate())} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()} ` +

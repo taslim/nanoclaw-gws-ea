@@ -546,15 +546,15 @@ export class BrowserRuntime {
 
   private async stopOwned(): Promise<void> {
     try {
-      for (const errandId of [...this.guestContexts.keys()]) {
-        const guest = this.guestContexts.get(errandId);
-        this.guestContexts.delete(errandId);
-        await guest?.tabs.close().catch(() => undefined);
-        await guest?.context.close().catch(() => undefined);
-      }
-      for (const profile of PERSISTENT_PROFILES) {
-        await this.stopSlotChrome(this.slots[profile]);
-      }
+      const guests = [...this.guestContexts.values()];
+      this.guestContexts.clear();
+      await Promise.allSettled(
+        guests.map(async (guest) => {
+          await guest.tabs.close().catch(() => undefined);
+          await guest.context.close().catch(() => undefined);
+        }),
+      );
+      await Promise.allSettled(PERSISTENT_PROFILES.map((profile) => this.stopSlotChrome(this.slots[profile])));
     } finally {
       await this.proxy?.close();
       this.proxy = undefined;

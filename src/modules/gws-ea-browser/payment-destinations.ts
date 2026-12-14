@@ -1,4 +1,4 @@
-import { getDomain } from 'tldts';
+import { registrableSite } from './navigation-guard.js';
 
 /**
  * Processor frames that take payment details or an express payment, by host and path. Metrics, messaging,
@@ -95,7 +95,7 @@ export function paymentDestinationSitesForCardFrames(
     const host = normalizedHost(url.hostname);
     const family = CARD_FRAME_FAMILIES.find((domains) => hostMatches(host, domains));
     if (family) return { key: `processor:${family[0]}`, sites: family };
-    const site = getDomain(url.hostname, { allowPrivateDomains: true })?.toLowerCase();
+    const site = registrableSite(url.href);
     if (site && site === normalizedCheckout) return { key: `merchant:${site}`, sites: [site] };
     return undefined;
   };
@@ -114,6 +114,6 @@ export function isPaymentFrameOriginBound(frameUrl: string, checkoutSite: string
   const parsed = new URL(frameUrl);
   if (parsed.protocol !== 'https:') return false;
   if (isPaymentFrameUrl(frameUrl) || hostedCheckoutHost(parsed.hostname)) return true;
-  const site = getDomain(parsed.hostname, { allowPrivateDomains: true })?.toLowerCase();
+  const site = registrableSite(frameUrl);
   return site !== undefined && site === checkoutSite.toLowerCase();
 }

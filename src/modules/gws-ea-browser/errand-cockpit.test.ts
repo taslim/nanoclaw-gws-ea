@@ -9,10 +9,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { createPendingApproval, getPendingApproval } from '../../db/sessions.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
 import { readShell } from '../gws-ea-web/kit/index.js';
 import type { WebPolicyFile } from '../gws-ea-web/policy.js';
+import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { ErrandCockpitManager, errandCockpit } from './errand-cockpit-session.js';
 import {
@@ -364,12 +366,19 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     await errandCockpit.highlightWatchRect('errand-watch-1', { x: 10, y: 20, width: 120, height: 40 });
     expect(fake.cdp.calls.some((c) => c.method === 'Overlay.highlightRect')).toBe(true);
 
-    // Secret-fill masking suppresses Watch frames and notifies Watch clients.
+    // Secret-fill masking suppresses Watch frames (even when Chrome emits new frames) and notifies Watch clients.
     errandCockpit.setSecretFillMask('errand-watch-1', true);
     await waitForMessage(
       viewer1.msgs,
       (m) => (m as { type?: string; masked?: boolean }).type === 'mask' && (m as { masked?: boolean }).masked === true,
     );
+    const viewer1BinsBeforeMask = viewer1.bins.length;
+    const viewer2BinsBeforeMask = viewer2.bins.length;
+    fake.emitFrame(100);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(viewer1.bins.length).toBe(viewer1BinsBeforeMask);
+    expect(viewer2.bins.length).toBe(viewer2BinsBeforeMask);
+
     errandCockpit.setSecretFillMask('errand-watch-1', false);
     await waitForMessage(
       viewer1.msgs,
@@ -495,7 +504,34 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     expect(domClean).toHaveBeenCalledTimes(1);
     if (confirmed.status !== 'claimed') throw new Error('expected claimed');
 
-    // 4. "Take control on this device" rotates control_epoch and invokes eviction.
+    // 4. "Take control on this device" rotates control_epoch and evicts the live prior control WS with 4409 + replaced.
+    const fakePay = makeFakePage('https://tix.africa/pay');
+    errandCockpit.attachErrand('errand-pay-1', fakePay.page);
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+      onControlEvict: async (id, epoch) => {
+        evicted(id, epoch);
+        await errandCockpit.evictPriorController(id, epoch);
+      },
+    });
+    const priorWs = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-pay-1/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const priorMsgs: unknown[] = [];
+    const priorClose = new Promise<number>((resolve) => priorWs.once('close', (code) => resolve(code)));
+    priorWs.on('message', (data, isBinary) => {
+      if (!isBinary) priorMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      priorWs.once('open', () => resolve());
+      priorWs.once('error', reject);
+    });
+    await waitForMessage(
+      priorMsgs,
+      (m) =>
+        (m as { type?: string; role?: string }).type === 'errand_state' && (m as { role?: string }).role === 'control',
+    );
+
     const promoted = await claimErrandControlOnDevice({
       errandId: 'errand-pay-1',
       expectedEpoch: confirmed.errand.control_epoch,
@@ -504,6 +540,8 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     if (!promoted.ok) throw new Error('expected promote');
     expect(promoted.errand.control_epoch).toBe(confirmed.errand.control_epoch + 1);
     expect(evicted).toHaveBeenCalledWith('errand-pay-1', promoted.errand.control_epoch);
+    await waitForMessage(priorMsgs, (m) => (m as { type?: string }).type === 'replaced');
+    expect(await priorClose).toBe(4409);
 
     // 5. Disconnect transitions to principal_frozen (never returns to agent); Resume control returns to principal.
     const frozen = await freezeErrandOnDisconnect({
@@ -533,6 +571,110 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     if (!handedBack.ok) throw new Error('expected handback');
     expect(handedBack.errand.controller).toBe('reconciling');
     expect(handedBack.errand.effect_state).toBe('unknown');
+
+    // 7. Post-press committing payment allows scoped 3DS takeover without cancel prompt and sets effect_state = 'unknown' on escalation.
+    const created3ds = await coordinator.createErrand({
+      id: 'errand-pay-3ds',
+      threadId: 'thread-pay-3ds',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: '3DS Verification',
+      goal: 'Complete 3DS challenge',
+      identityContext: 'principal',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 20_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!created3ds.ok) throw new Error(created3ds.message);
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-pay-3ds', 'browser', NULL, 'thread-pay-3ds', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-pay-3ds', 'thread-pay-3ds', 'sess-pay-3ds', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-post-1', 'errand-pay-3ds', 'req-3ds', 1, 'tix.africa', 'link', 'external', 'card',
+        'committing', 0, 'idem-3ds', '{"currency":"NGN","totalText":"50,860"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+    const claim3ds = await beginErrandTakeoverClaim({ errandId: 'errand-pay-3ds', expectedEpoch: 1 });
+    expect(claim3ds.status).toBe('claimed');
+    if (claim3ds.status !== 'claimed') throw new Error('expected 3ds claimed');
+    expect(claim3ds.scoped3ds).toBe(true);
+    expect(claim3ds.errand.controller).toBe('principal');
+    const finished3ds = await handbackErrand({
+      errandId: 'errand-pay-3ds',
+      expectedEpoch: claim3ds.errand.control_epoch,
+      mode: 'finished',
+    });
+    expect(finished3ds.ok).toBe(true);
+
+    // Also verify pre-press race where remote cancel reports alreadySubmitted escalates to scoped 3DS + effect_state = 'unknown'.
+    const createdRace = await coordinator.createErrand({
+      id: 'errand-pay-race',
+      threadId: 'thread-pay-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Race Purchase',
+      goal: 'Cancel racing payment',
+      identityContext: 'principal',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 20_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!createdRace.ok) throw new Error(createdRace.message);
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-pay-race', 'browser', NULL, 'thread-pay-race', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-pay-race', 'thread-pay-race', 'sess-pay-race', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-race-1', 'errand-pay-race', 'req-race', 1, 'tix.africa', 'link', 'external', 'card',
+        'issuing', 0, 'idem-race', '{"currency":"NGN","totalText":"50,860"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+    configureErrandControlHooks({
+      onCancelRemotePayment: vi.fn().mockResolvedValue({ cancelled: false, alreadySubmitted: true }),
+    });
+    const claimRace = await beginErrandTakeoverClaim({ errandId: 'errand-pay-race', expectedEpoch: 1 });
+    expect(claimRace.status).toBe('confirm_cancel_payment');
+    if (claimRace.status !== 'confirm_cancel_payment') throw new Error('expected confirm_cancel_payment');
+    const confirmedRace = await confirmErrandClaimWithPaymentCancel({
+      errandId: 'errand-pay-race',
+      expectedEpoch: claimRace.errand.control_epoch,
+    });
+    expect(confirmedRace.status).toBe('claimed');
+    if (confirmedRace.status === 'claimed') {
+      expect(confirmedRace.scoped3ds).toBe(true);
+      expect(confirmedRace.errand.effect_state).toBe('unknown');
+    }
   });
 
   it('serves /browser index, synchronized decisions, non-live views, open-principal, web_unavailable fallback, and hardened /filechooser', async () => {
@@ -744,7 +886,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     expect(interruptedView.body).toContain('I finished');
   });
 
-  it('synchronizes web decision answers with bound chat approval cards cleanly', async () => {
+  it('synchronizes web decision answers with bound chat approval cards cleanly and keeps cockpit client XSS-sink free', async () => {
     const created = await coordinator.createErrand({
       id: 'errand-dec-sync',
       threadId: 'thread-dec-sync',
@@ -757,10 +899,22 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     });
     if (!created.ok) throw new Error(created.message);
 
+    await createPendingApproval({
+      approval_id: 'appr-dec-sync-1',
+      request_id: 'req-dec-sync-1',
+      action: 'gws_ea_browser.decision',
+      payload: JSON.stringify({ errandId: 'errand-dec-sync' }),
+      created_at: '2026-12-13T10:00:00.000Z',
+      title: 'Accept terms?',
+      options_json: JSON.stringify(['Approve', 'Decline']),
+    });
+    expect(await getPendingApproval('appr-dec-sync-1')).toBeDefined();
+
     const opened = await openErrandDecision({
       errandId: 'errand-dec-sync',
       expectedEpoch: 1,
       kind: 'judge_confirm',
+      approvalId: 'appr-dec-sync-1',
       prompt: { title: 'Accept terms?', question: 'Website requires agreeing to refund policy.' },
     });
     if (!opened.ok) throw new Error(opened.reason);
@@ -778,6 +932,62 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     });
     expect(answered.ok).toBe(true);
     expect(clearedEvents).toEqual([null]);
+    expect(await getPendingApproval('appr-dec-sync-1')).toBeUndefined();
+
+    // Verify sleeping paused/blocked watch offers Rearm watch after pausing via /watch-action.
+    const db = getDb();
+    const watchErrand = await coordinator.createErrand({
+      id: 'errand-watch-ui',
+      threadId: 'thread-watch-ui',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Dinner Watch',
+      goal: 'Watch table availability',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!watchErrand.ok) throw new Error(watchErrand.message);
+    const now = '2026-12-13T10:00:00.000Z';
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-watch-ui', 'browser', NULL, 'thread-watch-ui', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-watch-ui', 'thread-watch-ui', 'sess-watch-ui', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-ui-1', 'errand-watch-ui', 'resy.example', 'https://resy.example/r', '{}', 'armed', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      now,
+      now,
+    );
+    const pauseRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-watch-ui/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-ui-1', op: 'pause' }),
+    });
+    expect(pauseRes.status).toBe(200);
+    const pausedView = await httpCall(port, {
+      path: '/browser/errand-watch-ui',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(pausedView.status).toBe(200);
+    expect(pausedView.body).toContain('Rearm watch');
+
+    // Client cockpit script must never introduce HTML injection sinks or template interpolation.
+    expect(ERRAND_COCKPIT_SCRIPT).not.toMatch(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/u);
+    expect(ERRAND_COCKPIT_SCRIPT).not.toContain('${');
   });
 });
 
