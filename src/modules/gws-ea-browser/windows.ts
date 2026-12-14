@@ -102,6 +102,7 @@ async function resolvePageTargetAndWindow(
  */
 export class ErrandTabManager {
   private readonly errands = new Map<string, ErrandTabSet>();
+  private readonly refusedOpenPages = new Map<string, Set<Page>>();
   private readonly pageToErrand = new WeakMap<Page, { readonly errandId: string; readonly tabId: string }>();
   private readonly pendingPages = new WeakSet<Page>();
   private readonly listeners = new Set<TabChangeListener>();
@@ -173,9 +174,30 @@ export class ErrandTabManager {
   }
 
   allPagesForErrand(errandId: string): readonly Page[] {
+    const pages: Page[] = [];
+    const seen = new Set<Page>();
     const set = this.errands.get(errandId);
-    if (!set) return [];
-    return set.tabs.filter((tab) => !tab.page.isClosed()).map((tab) => tab.page);
+    if (set) {
+      for (const tab of set.tabs) {
+        if (!tab.page.isClosed() && !seen.has(tab.page)) {
+          seen.add(tab.page);
+          pages.push(tab.page);
+        }
+      }
+    }
+    const refused = this.refusedOpenPages.get(errandId);
+    if (refused) {
+      for (const page of [...refused]) {
+        if (page.isClosed()) {
+          refused.delete(page);
+        } else if (!seen.has(page)) {
+          seen.add(page);
+          pages.push(page);
+        }
+      }
+      if (refused.size === 0) this.refusedOpenPages.delete(errandId);
+    }
+    return pages;
   }
 
   pageForTab(errandId: string, tabId: string): Page | undefined {
@@ -303,6 +325,32 @@ export class ErrandTabManager {
     }
   }
 
+  private trackRefusedOpenPage(errandId: string, page: Page): void {
+    if (this.detached || page.isClosed()) return;
+    let set = this.refusedOpenPages.get(errandId);
+    if (!set) {
+      set = new Set();
+      this.refusedOpenPages.set(errandId, set);
+    }
+    if (set.has(page)) return;
+    set.add(page);
+    if (typeof page.once === 'function') {
+      page.once('close', () => {
+        const current = this.refusedOpenPages.get(errandId);
+        if (!current) return;
+        current.delete(page);
+        if (current.size === 0) this.refusedOpenPages.delete(errandId);
+      });
+    }
+  }
+
+  private async closeRefusedPopup(errandId: string, popup: Page): Promise<void> {
+    await closePageBounded(popup);
+    if (!popup.isClosed()) {
+      this.trackRefusedOpenPage(errandId, popup);
+    }
+  }
+
   /**
    * Attaches a popup page to its originating errand. Human viewers follow the popup immediately;
    * the agent stays on its current tab and sees `lastOpenedTabId` until it explicitly switches.
@@ -316,12 +364,12 @@ export class ErrandTabManager {
     { readonly attached: true; readonly tabId: string } | { readonly attached: false; readonly reason: string }
   > {
     if (this.detached) {
-      await popup.close().catch(() => undefined);
+      await closePageBounded(popup);
       return { attached: false, reason: 'errand_not_found' };
     }
     const set = this.errands.get(errandId);
     if (!set) {
-      await popup.close().catch(() => undefined);
+      await closePageBounded(popup);
       return { attached: false, reason: 'errand_not_found' };
     }
     if (this.pageToErrand.has(popup)) {
@@ -330,18 +378,18 @@ export class ErrandTabManager {
     }
     const url = typeof popup.url === 'function' ? popup.url() : 'about:blank';
     if (!isAllowedPopupScheme(url)) {
-      await popup.close().catch(() => undefined);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'disallowed_scheme' };
     }
     const liveTabs = set.tabs.filter((tab) => !tab.page.isClosed());
     if (liveTabs.length >= MAX_TABS_PER_ERRAND) {
-      await popup.close().catch(() => undefined);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'max_tabs_reached' };
     }
     for (const tab of liveTabs) {
       const holdCheck = await checkTabSubmissionHold(tab.page);
       if (holdCheck !== 'clear') {
-        await closePageBounded(popup);
+        await this.closeRefusedPopup(errandId, popup);
         return { attached: false, reason: holdCheck };
       }
     }
@@ -351,13 +399,13 @@ export class ErrandTabManager {
       if (tab.page.isClosed()) continue;
       const holdCheck = await checkTabSubmissionHold(tab.page);
       if (holdCheck !== 'clear') {
-        await closePageBounded(popup);
+        await this.closeRefusedPopup(errandId, popup);
         return { attached: false, reason: holdCheck };
       }
     }
     // Revalidate all invariants synchronously right before registration so no hold or teardown can interleave.
     if (this.detached || this.errands.get(errandId) !== set) {
-      await popup.close().catch(() => undefined);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'errand_not_found' };
     }
     if (popup.isClosed()) {
@@ -368,16 +416,16 @@ export class ErrandTabManager {
     }
     const urlAfterAwait = typeof popup.url === 'function' ? popup.url() : 'about:blank';
     if (!isAllowedPopupScheme(urlAfterAwait)) {
-      await popup.close().catch(() => undefined);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'disallowed_scheme' };
     }
     const liveTabsAfterAwait = set.tabs.filter((tab) => !tab.page.isClosed());
     if (liveTabsAfterAwait.length >= MAX_TABS_PER_ERRAND) {
-      await popup.close().catch(() => undefined);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'max_tabs_reached' };
     }
     if (liveTabsAfterAwait.some((tab) => hasLeanSubmissionHoldSync(tab.page))) {
-      await closePageBounded(popup);
+      await this.closeRefusedPopup(errandId, popup);
       return { attached: false, reason: 'submission_hold_active' };
     }
 
@@ -485,9 +533,19 @@ export class ErrandTabManager {
     await this.opening;
     const set = this.errands.get(jobId);
     this.errands.delete(jobId);
-    if (!set) return;
-    const pages = [...set.tabs.map((tab) => tab.page)];
-    set.tabs.length = 0;
+    const refused = this.refusedOpenPages.get(jobId);
+    this.refusedOpenPages.delete(jobId);
+    const pages: Page[] = [];
+    if (set) {
+      pages.push(...set.tabs.map((tab) => tab.page));
+      set.tabs.length = 0;
+    }
+    if (refused) {
+      for (const page of refused) {
+        if (!page.isClosed()) pages.push(page);
+      }
+    }
+    if (pages.length === 0) return;
     await Promise.all(pages.map((page) => closePageBounded(page)));
   }
 
@@ -497,7 +555,8 @@ export class ErrandTabManager {
       this.context.off('page', this.onContextPage);
     }
     await this.opening;
-    await Promise.all([...this.errands.keys()].map((jobId) => this.closeJob(jobId)));
+    const jobIds = new Set([...this.errands.keys(), ...this.refusedOpenPages.keys()]);
+    await Promise.all([...jobIds].map((jobId) => this.closeJob(jobId)));
   }
 }
 

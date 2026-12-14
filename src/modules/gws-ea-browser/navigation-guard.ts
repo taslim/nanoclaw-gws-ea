@@ -208,7 +208,9 @@ export function ensureLeanNavigationGuard(page: Page, windowId?: number): Promis
 }
 
 export function hasLeanSubmissionHoldSync(page: Page): boolean {
-  return resolvedLeanGuards.get(page)?.hasSubmissionHold() ?? false;
+  const resolved = resolvedLeanGuards.get(page);
+  if (resolved) return resolved.hasSubmissionHold();
+  return leanGuards.has(page);
 }
 
 export async function hasLeanSubmissionHold(page: Page): Promise<boolean> {
