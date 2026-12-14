@@ -1,3 +1,5 @@
+import { isUtf8 } from 'node:buffer';
+
 import { getDb } from '../../db/connection.js';
 import { getSession } from '../../db/sessions.js';
 import type { OutboundGuardDecision, OutboundSend } from '../../delivery.js';
@@ -27,13 +29,43 @@ type ArtifactLinkCheck = { readonly allowed: true } | { readonly allowed: false;
 const URLS = /https?:\/\/[^\s<>"'`\\]+/giu;
 const TRAILING = /[.,;:!?)\]}*'"]+$/u;
 const UUID = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
+
+// A bad byte elsewhere in an attachment must not hide a link. Check for a
+// scheme (including escaped punctuation and character references) or GFM's
+// www. prefix before decoding the whole buffer. A numeric reference occupies
+// at most ten bytes. An angle-bracket email autolink beginning with // must
+// still contain at least the shortest valid hostname (four printable bytes).
+const LINK_PREFIX = /(?:https?|ircs?|mailto|xmpp)\\?:$|www\.$|&(?:colon|#(?:\d{1,7}|x[\da-f]{1,6}));$/iu;
+function mayContainLinkBytes(data: Buffer): boolean {
+  for (let i = data.indexOf('<//'); i >= 0; i = data.indexOf('<//', i + 3)) {
+    if (/[!-~]{4}/u.test(data.toString('latin1', i + 3, i + 7))) return true;
+  }
+  if (!data.includes(0x3a) && !data.includes(0x2e) && !data.includes(0x3b)) return false;
+  for (let i = 3; i < data.length; i++) {
+    const marker = data[i];
+    if (marker !== 0x3a && marker !== 0x2e && marker !== 0x3b) continue; // : . ;
+    // Avoid allocating a string for every punctuation byte in binary data.
+    const previous = data[i - 1];
+    const letter = previous | 0x20;
+    if (previous !== 0x5c && !(previous >= 0x30 && previous <= 0x39) && !(letter >= 0x61 && letter <= 0x7a)) continue;
+    if (LINK_PREFIX.test(data.toString('latin1', Math.max(0, i - 9), i + 1))) return true;
+  }
+  return false;
+}
+
 function artifactUrls(texts: readonly string[], config: WebPolicyFile): readonly string[] {
   return [
     ...new Set(
-      texts.flatMap((text) => [
-        ...(text.match(URLS) ?? []).map((url) => url.replace(TRAILING, '')),
-        ...linkTargets(text),
-      ]),
+      texts.flatMap((text) => {
+        // Markdown may reconstruct a host from escapes or references.
+        // URL parsing also decodes percent escapes and maps Unicode via IDNA.
+        const possible =
+          text.toLowerCase().includes(config.hostname) ||
+          (/(?:\[|<|https?:\/\/|www\.)/iu.test(text) && /[&\\%\P{ASCII}]/u.test(text));
+        return possible
+          ? [...(text.match(URLS) ?? []).map((url) => url.replace(TRAILING, '')), ...linkTargets(text)]
+          : [];
+      }),
     ),
   ].filter((written) => {
     const url = URL.parse(written);
@@ -196,7 +228,7 @@ export async function judgeArtifactSend(send: OutboundSend): Promise<OutboundGua
   const texts = messageStrings(send.content);
   for (const file of send.files ?? []) {
     texts.push(file.filename);
-    texts.push(file.data.toString('utf8'));
+    if (isUtf8(file.data) || mayContainLinkBytes(file.data)) texts.push(file.data.toString('utf8'));
   }
   if (artifactUrls(texts, policy.config).length === 0) return { effect: 'allow' };
   let audience: {

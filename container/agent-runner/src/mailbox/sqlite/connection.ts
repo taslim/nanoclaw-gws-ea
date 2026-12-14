@@ -72,6 +72,22 @@ export function getInboundDb(): Database {
   return _inbound;
 }
 
+// Only the runner can upgrade a live outbound file. The host seeds the
+// tables, which can be absent on a first open before provisioning.
+function indexOutbound(db: Database): void {
+  const exists = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+  if (exists.get('messages_out')) {
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_messages_out_scheduled ON messages_out(deliver_after) WHERE deliver_after IS NOT NULL',
+    );
+  }
+  if (exists.get('processing_ack')) {
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_processing_ack_processing ON processing_ack(status) WHERE status = 'processing'",
+    );
+  }
+}
+
 /**
  * Outbound DB, written by several container processes: the runner, the MCP
  * server and each `ncl` call. `path` (tests only) applies to the first open.
@@ -84,6 +100,7 @@ export function getOutboundDb(path = DEFAULT_OUTBOUND_PATH): Database {
     _outbound.exec('PRAGMA busy_timeout = 5000');
     _outbound.exec('PRAGMA journal_mode = DELETE');
     _outbound.exec('PRAGMA foreign_keys = ON');
+    indexOutbound(_outbound);
     // Lightweight forward-compat: session_state was added after the initial
     // v2 schema, so older session DBs don't have it. Create it on demand
     // instead of requiring a formal migration pass. Also handle the case
@@ -189,6 +206,8 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
       content        TEXT NOT NULL,
       on_wake        INTEGER NOT NULL DEFAULT 0
     );
+    CREATE INDEX idx_messages_in_status_trigger ON messages_in(status, "trigger");
+    CREATE INDEX idx_messages_in_pending ON messages_in(status, seq) WHERE status = 'pending';
     CREATE TABLE delivered (
       message_out_id      TEXT PRIMARY KEY,
       platform_message_id TEXT,
@@ -241,6 +260,7 @@ export function initTestSessionDb(): { inbound: Database; outbound: Database } {
     );
   `);
 
+  indexOutbound(_outbound);
   return { inbound: _inbound, outbound: _outbound };
 }
 

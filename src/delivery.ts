@@ -569,20 +569,15 @@ async function drainSession(session: Session): Promise<void> {
   // same key, and implementations may serialize session() per key — holding
   // the session across delivery would deadlock them. Same re-entry class the
   // reconciler avoids around requestWake (see reconcile-session.ts).
-  let delivered: Set<string>;
+  let firstDelivery: boolean;
   let pending: OutboundMessage[];
   try {
-    const existing = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) => {
-      const delivered = mailbox.getDeliveredIds();
-      return {
-        delivered,
-        pending: mailbox
-          .getDueMessages(delivered)
-          .filter((candidate) => !delivered.has(candidate.id) && !parked.has(candidate.id)),
-      };
-    });
+    const existing = await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) =>
+      mailbox.getPendingDeliveries(),
+    );
     if (!existing) return;
-    ({ delivered, pending } = existing);
+    firstDelivery = existing.firstDelivery;
+    pending = existing.pending.filter((candidate) => !parked.has(candidate.id));
   } catch (err) {
     log.error('Session mailbox delivery failed', {
       agentGroupId: agentGroup.id,
@@ -612,7 +607,6 @@ async function drainSession(session: Session): Promise<void> {
       givenUp.push(msg);
       continue;
     }
-    const firstDelivery = delivered.size === 0;
     const send = deliverMessage(msg, session);
     if (!(await settlesWithin(send, DELIVERY_DEADLINE_MS))) {
       parkOverdueDelivery(msg, session, agentGroup, send, firstDelivery);
@@ -623,7 +617,7 @@ async function drainSession(session: Session): Promise<void> {
     }
     try {
       await completeDelivery(msg, session, agentGroup, await send, firstDelivery);
-      delivered.add(msg.id);
+      firstDelivery = false;
     } catch (err) {
       if ((await settleFailedSend(msg, session, agentGroup, err)) === 'given-up') givenUp.push(msg);
     } finally {

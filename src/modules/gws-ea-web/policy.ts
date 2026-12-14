@@ -96,38 +96,79 @@ function verifiedPublicPaths(value: unknown): value is readonly string[] {
     WEB_PUBLIC_PATHS.every((pattern) => value.includes(pattern))
   );
 }
-export function webPolicyFile(): string | undefined {
+
+// One assistant per host process. Keep only the most recent verified file of
+// each kind, with native timestamp precision so same-size rewrites invalidate.
+let cachedEnv: { version: string; file: string } | undefined;
+let cachedPolicy: { version: string; policy: WebPolicy } | undefined;
+
+function fileVersion(file: string, stat: fs.BigIntStats): string {
+  return [file, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.mode, stat.uid, stat.nlink].join('\0');
+}
+
+function ownerOnly(stat: fs.BigIntStats): boolean {
   return (
-    process.env[WEB_POLICY_FILE_ENV]?.trim() ||
-    readEnvFile([WEB_POLICY_FILE_ENV])[WEB_POLICY_FILE_ENV]?.trim() ||
-    undefined
+    stat.nlink === 1n &&
+    (stat.mode & 0o077n) === 0n &&
+    (typeof process.getuid !== 'function' || stat.uid === BigInt(process.getuid()))
   );
 }
+
+export function webPolicyFile(): string | undefined {
+  const direct = process.env[WEB_POLICY_FILE_ENV]?.trim();
+  if (direct) return direct;
+  const env = path.join(process.cwd(), '.env');
+  const read = () => readEnvFile([WEB_POLICY_FILE_ENV])[WEB_POLICY_FILE_ENV]?.trim() || undefined;
+  try {
+    const stat = fs.lstatSync(env, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (!stat.isFile()) return read();
+    const version = fileVersion(env, stat);
+    if (version === cachedEnv?.version) return cachedEnv.file;
+    const file = read();
+    if (file && version === fileVersion(env, fs.lstatSync(env, { bigint: true }))) cachedEnv = { version, file };
+    return file;
+    // eslint-disable-next-line no-catch-all/no-catch-all -- If metadata is unavailable, retain the ordinary uncached .env read.
+  } catch {
+    return read();
+  }
+}
+
 export async function readWebPolicy(file = webPolicyFile()): Promise<WebPolicy> {
   if (!file) return { status: 'disabled', enabled: false };
   /* eslint-disable no-catch-all/no-catch-all -- invalid optional operator state closes this capability without breaking conversation */
   try {
     if (!path.isAbsolute(file)) return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };
+    const current = fs.lstatSync(file, { bigint: true });
+    if (ownerOnly(current) && cachedPolicy?.version === fileVersion(file, current)) return cachedPolicy.policy;
+    cachedPolicy = undefined;
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     let bytes: Buffer;
+    let version: string;
     try {
-      const stat = fs.fstatSync(fd);
-      if (
-        stat.nlink !== 1 ||
-        (stat.mode & 0o077) !== 0 ||
-        (typeof process.getuid === 'function' && stat.uid !== process.getuid())
-      )
-        return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!ownerOnly(stat)) return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };
+      // The path can change between lstat and open. Bind the entry to the
+      // descriptor whose permissions and contents were actually checked.
+      version = fileVersion(file, stat);
       bytes = readRegularFileBounded(fd, 16 * 1024);
+      if (fileVersion(file, fs.fstatSync(fd, { bigint: true })) !== version)
+        return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };
     } finally {
       fs.closeSync(fd);
     }
     const config = parseWebPolicyFile(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)));
     if (!config) return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };
-    return config.enabled
+    Object.freeze(config.cloudflare);
+    if (config.publicPaths) Object.freeze(config.publicPaths);
+    Object.freeze(config);
+    const policy: WebPolicy = config.enabled
       ? { status: 'enabled', enabled: true, config }
       : { status: 'disabled', enabled: false, config };
+    cachedPolicy = { version, policy: Object.freeze(policy) };
+    return policy;
   } catch (error) {
+    cachedPolicy = undefined;
     if (error instanceof Error && 'code' in error && error.code === 'ENOENT')
       return { status: 'disabled', enabled: false };
     return { status: 'unavailable', enabled: false, reason: 'invalid-web-policy' };

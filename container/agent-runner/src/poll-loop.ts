@@ -8,7 +8,7 @@ import {
   markScriptSkipped,
   type MessageInRow,
 } from './db/messages-in.js';
-import { getUndeliveredMessages, writeMessageOut, type MessageOutRow } from './db/messages-out.js';
+import { getUndeliveredMessages, maxOutboundSeq, writeMessageOut, type MessageOutRow } from './db/messages-out.js';
 import { clearStaleProcessingAcks } from './db/container-state.js';
 import { resolveDestinationThread } from './db/session-routing.js';
 import { touchHeartbeat } from './heartbeat.js';
@@ -1131,11 +1131,6 @@ function trailingTagPrefixStart(masked: string): number {
   return -1;
 }
 
-/** Current outbound seq high-water mark (0 when the table is empty). */
-function maxOutboundSeq(): number {
-  return getUndeliveredMessages().reduce((max, message) => Math.max(max, message.seq ?? 0), 0);
-}
-
 /** Outbound seq window (after, upto]. */
 type SeqWindow = { after: number; upto: number };
 
@@ -1144,12 +1139,9 @@ type SeqWindow = { after: number; upto: number };
  * door, tool and error sends alike. Every caller fails toward a nudge or a
  * delivery, so a lookup error returns none.
  */
-function chatRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[] {
+function chatRowsInWindow(afterSeq: number, uptoSeq: number): MessageOutRow[] {
   try {
-    // ponytail: reuse the existing semantic read; add a cursor operation only if history scans show up in profiles.
-    return getUndeliveredMessages().filter(
-      (message) => (message.seq ?? 0) > afterSeq && (message.seq ?? 0) <= uptoSeq && message.kind === 'chat',
-    );
+    return getUndeliveredMessages({ after: afterSeq, upto: uptoSeq, kind: 'chat' });
   } catch (err) {
     log(`Outbound lookup failed: ${err instanceof Error ? err.message : String(err)}`);
     return [];
@@ -1164,8 +1156,8 @@ function chatRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[]
  */
 function sentSince(afterSeq: number): MessageOutRow[] {
   try {
-    return getUndeliveredMessages().filter(
-      (message) => (message.seq ?? 0) > afterSeq && (message.kind === 'chat' || deliveredByRequest(message)),
+    return getUndeliveredMessages({ after: afterSeq }).filter(
+      (message) => message.kind === 'chat' || deliveredByRequest(message),
     );
   } catch (err) {
     log(`Outbound lookup failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -24,6 +24,7 @@ import {
   sqliteMarkFailed,
   sqliteMarkProcessing,
   sqliteMarkScriptSkipped,
+  sqliteMaxOutboundSeq,
   sqliteSetState,
   sqliteTimestamp,
   sqliteWriteMessageOut,
@@ -42,6 +43,7 @@ import type {
   MailboxOperations,
   MailboxSessionKey,
   OutboundMessage,
+  OutboundWindow,
   ProcessingStatus,
 } from '../types.js';
 
@@ -180,8 +182,12 @@ export class SqliteAgentMailbox implements AgentMailbox {
     return row ? { threadId: row.thread_id, inReplyTo: row.id } : null;
   }
 
-  getUndeliveredMessages(): OutboundMessage[] {
-    return sqliteGetUndeliveredMessages().map(outboundMessage);
+  maxOutboundSeq(): number {
+    return sqliteMaxOutboundSeq();
+  }
+
+  getUndeliveredMessages(window?: OutboundWindow): OutboundMessage[] {
+    return sqliteGetUndeliveredMessages(window).map(outboundMessage);
   }
 
   getDeliveryStatus(messageOutId: string) {

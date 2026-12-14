@@ -165,6 +165,7 @@ function sendText(send: OutboundSend): string[] {
 /** Email to the inbox's outside threads is checked as the inbox builds it, so the guard leaves it to the inbox. */
 export async function judgeSend(send: OutboundSend): Promise<OutboundGuardDecision> {
   if (send.channelType === EMAIL_CHANNEL_TYPE && send.platformId === INBOX_PLATFORM_ID) return { effect: 'allow' };
+  if ((await resolveAudience(send)) === 'principal') return { effect: 'allow' };
   const target = await getDb().get<{ id: string }>(
     'SELECT id FROM messaging_groups WHERE channel_type = ? AND platform_id = ? AND instance = ?',
     send.channelType,
@@ -172,7 +173,7 @@ export async function judgeSend(send: OutboundSend): Promise<OutboundGuardDecisi
     send.instance ?? send.channelType,
   );
   const values = await compiledValues(target?.id);
-  if (values.length === 0 || (await resolveAudience(send)) === 'principal') return { effect: 'allow' };
+  if (values.length === 0) return { effect: 'allow' };
   const kind = kindGivenAway(values, readingsOf(sendText(send)));
   return kind ? { effect: 'refuse', reason: refusalReason(kind) } : { effect: 'allow' };
 }

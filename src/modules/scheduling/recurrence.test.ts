@@ -32,9 +32,12 @@ vi.mock('../../db/agent-groups.js', () => ({
 // resolveGroupTimezone reads the group's config row from the central DB
 // (not initialized here). Default: no override → falls back to the mocked
 // install TIMEZONE; individual tests set an override to test precedence.
-const containerConfigState = vi.hoisted(() => ({ timezone: null as string | null }));
+const containerConfigState = vi.hoisted(() => ({ timezone: null as string | null, read: vi.fn() }));
 vi.mock('../../db/container-configs.js', () => ({
-  getContainerConfig: () => ({ timezone: containerConfigState.timezone }),
+  getContainerConfig: () => {
+    containerConfigState.read();
+    return { timezone: containerConfigState.timezone };
+  },
 }));
 
 const TEST_DIR = '/tmp/nanoclaw-recurrence-test';
@@ -59,6 +62,17 @@ function fakeSession(): Session {
     container_status: 'stopped',
   } as Session;
 }
+
+it('leaves the central config alone when the session has no recurrence to schedule', async () => {
+  const db = freshDb();
+  try {
+    containerConfigState.read.mockClear();
+    await handleRecurrence(wrapSqliteInbound(db), fakeSession());
+    expect(containerConfigState.read).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});
 
 afterEach(() => {
   containerConfigState.timezone = null;

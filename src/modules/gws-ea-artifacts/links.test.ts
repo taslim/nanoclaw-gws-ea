@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { micromark } from 'micromark';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const ROOT = await vi.hoisted(async () => {
   const { realpathSync } = await import('node:fs');
@@ -12,6 +13,7 @@ vi.mock('../../config.js', async (original) => ({
   DATA_DIR: ROOT,
 }));
 vi.mock('../../log.js', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock('micromark', { spy: true });
 import '../index.js';
 import { closeDb, createAgentGroup, createPendingApproval, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createSession } from '../../db/sessions.js';
@@ -19,7 +21,7 @@ import { bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
 import { upsertUser } from '../permissions/db/users.js';
 import { HELD_APP_CALL_ACTION, type HeldAppCallPayload } from '../gws-ea-connections/held-calls.js';
 import { saveArtifact, prepareArtifactSource } from './db.js';
-import { checkArtifactLinksOpenable } from './links.js';
+import { checkArtifactLinksOpenable, judgeArtifactSend } from './links.js';
 import { checkLinksOpenable } from '../gws-ea-workspace/link-access.js';
 import { DENY, defineGuardedAction } from '../../guard/index.js';
 import { principalPages, registerWebMount } from '../gws-ea-web/mounts.js';
@@ -467,6 +469,81 @@ it('refuses a final channel delivery after revocation and never drops a member w
   expect(deliver).toHaveBeenCalledTimes(4);
 });
 
+it('does not send stray binary punctuation through the Markdown parser', async () => {
+  const data = Buffer.from([0xff, 0x3a, 0x2e, 0x3b, 0x3c, 0x2f, 0x2f, 0x80, 0x5b, 0x25]);
+  vi.mocked(micromark).mockClear();
+  expect(
+    await judgeArtifactSend({
+      channelType: 'gchat',
+      platformId: 'unknown-room',
+      instance: undefined,
+      threadId: null,
+      kind: 'chat',
+      content: '{}',
+      files: [{ filename: 'report.bin', data }],
+    }),
+  ).toEqual({ effect: 'allow' });
+  expect(micromark).not.toHaveBeenCalled();
+});
+
+it('skips Markdown for unrelated chat and skips decoding a 2 MiB binary PNG without links', async () => {
+  const data = Buffer.alloc(2 * 1024 * 1024, 0xff);
+  data.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const decode = vi.spyOn(data, 'toString');
+  vi.mocked(micromark).mockClear();
+  const send = {
+    channelType: 'gchat',
+    platformId: 'unknown-room',
+    instance: undefined,
+    threadId: null,
+    kind: 'chat',
+    files: [{ filename: 'chart.png', data }],
+  };
+  for (const text of ['All set.', 'Coffee & tea ☕', '[See the report](https://other.example.com/report)']) {
+    expect(await judgeArtifactSend({ ...send, content: JSON.stringify({ text }) })).toEqual({ effect: 'allow' });
+  }
+  expect.soft(decode.mock.calls.length).toBe(0);
+  expect.soft(vi.mocked(micromark).mock.calls.length).toBe(0);
+
+  for (const text of [
+    'HTTPS://AYA.EXAMPLE.COM/artifacts/1',
+    '[open](https://&#97;ya.example.com/artifacts/1)',
+    '[open](https://AYA&#46;example.com/artifacts/1)',
+    '[open](https://aya\\.example.com/artifacts/1)',
+    '[open](https://%61ya.example.com/artifacts/1)x',
+    '[open](https://ａｙａ。example.com/artifacts/1)x',
+    '[open][id]\n\n[id]: &#104;ttps&colon;//aya&#46;example.com/artifacts/1',
+    '<https://aya。example.com/artifacts/1>x',
+  ]) {
+    expect((await judgeArtifactSend({ ...send, content: JSON.stringify({ text }) })).effect, text).toBe('refuse');
+  }
+  expect(decode).not.toHaveBeenCalled();
+});
+
+it('still checks obfuscated Markdown links when a damaged byte precedes the attachment text', async () => {
+  for (const text of [
+    '[open](HTTPS://AYA\\.EXAMPLE.COM/artifacts/1)',
+    '[open](&#104;ttps&colon;&sol;&sol;aya&#46;example.com/artifacts/1)',
+    '[open](https:%61ya.example.com/artifacts/1)',
+    '[open][page]\n\n[page]: https&#x00003A;&sol;&sol;aya&period;example.com/artifacts/1 "Report"',
+    '[open](irc://aya.example.com/artifacts/1)',
+    '<//x@aya.example.com>',
+    'C:\\outbox\\report\\https://aya.example.com/artifacts/1',
+  ]) {
+    const data = Buffer.concat([Buffer.from([0xff, 0x0a]), Buffer.from(text)]);
+    const decision = await judgeArtifactSend({
+      channelType: 'gchat',
+      platformId: 'unknown-room',
+      instance: undefined,
+      threadId: null,
+      kind: 'chat',
+      content: '{}',
+      files: [{ filename: 'report.bin', data }],
+    });
+    expect(decision.effect, text).toBe('refuse');
+  }
+});
+
 it.each(['private', 'named', 'public'] as const)(
   'checks a %s artifact URL in an attachment containing invalid UTF-8 at the final delivery boundary',
   async (kind) => {
@@ -570,7 +647,6 @@ it('allows host-authored live /browser/<id> links only to the principal, blocks 
   ).toBe(true);
 
   // Judge outbound delivery boundary: sourceSessionId present refuses even toward principal DM, absent allows.
-  const { judgeArtifactSend } = await import('./links.js');
   await upsertUser({ id: 'gchat:principal-u', kind: 'human', display_name: 'Principal', created_at: now });
   await bindVerifiedPrincipalUser('gchat:principal-u', now);
   await getDb().run(
@@ -668,7 +744,6 @@ it('allows host-authored live /browser/<id> links only to the principal, blocks 
 
 it('permits main and host to send /browser and /browser/<errandId> in principal DM and blocks non-main agents and multi-person chats', async () => {
   const { ErrandControlCoordinator } = await import('../gws-ea-browser/errands.js');
-  const { judgeArtifactSend } = await import('./links.js');
 
   const now = new Date().toISOString();
   await createAgentGroup({ id: 'browser', name: 'Browser', folder: 'browser', agent_provider: null, created_at: now });

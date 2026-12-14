@@ -148,7 +148,7 @@ it.skipIf(!process.env.GWS_EA_ARTIFACT_NATIVE_IMAGE)(
     const address = origin.address();
     if (!address || typeof address === 'string') throw new Error('No fixture origin');
     const view = (route: string, email?: string) =>
-      new Promise<{ status: number; body: string }>((resolve, reject) => {
+      new Promise<{ status: number; body: string; cache: string | undefined }>((resolve, reject) => {
         const request = httpRequest(
           {
             hostname: '127.0.0.1',
@@ -158,15 +158,20 @@ it.skipIf(!process.env.GWS_EA_ARTIFACT_NATIVE_IMAGE)(
           },
           (response) => {
             let body = '';
-            expect(response.headers['cache-control']).toBe('no-store');
+            response.on('error', reject);
             response.on('data', (chunk: Buffer) => {
               body += chunk.toString();
             });
-            response.on('end', () => resolve({ status: response.statusCode ?? 0, body }));
+            response.on('end', () =>
+              resolve({ status: response.statusCode ?? 0, body, cache: response.headers['cache-control'] }),
+            );
           },
         );
         request.on('error', reject);
         request.end();
+      }).then((response) => {
+        expect(response.cache).toBe(response.status === 200 ? 'no-store, no-transform' : 'no-store');
+        return response;
       });
     const stages: string[] = [];
     async function check(stage: Checkpoint): Promise<void> {
