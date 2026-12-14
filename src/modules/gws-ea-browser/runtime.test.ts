@@ -1132,9 +1132,14 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
 
     let allowSecondClose = false;
     let secondCloseCalls = 0;
+    let rejectSecondClose!: (error: Error) => void;
     const secondContextClose = vi.fn(async () => {
       secondCloseCalls += 1;
-      if (!allowSecondClose) return new Promise<never>(() => undefined);
+      if (!allowSecondClose) {
+        return new Promise<never>((_resolve, reject) => {
+          rejectSecondClose = reject;
+        });
+      }
     });
 
     vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
@@ -1250,7 +1255,16 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
       expect((timeoutErr as Error).message).toContain('Target.getBrowserContexts timed out');
       expect(secondCloseCalls).toBe(1);
 
-      // Sweep retries the orphaned context and removes it once context.close() succeeds.
+      // While the first close() is still in flight, a sweep waits without calling a redundant close()
+      // (which in Playwright resolves immediately while closing) and keeps the orphan tracked.
+      const pendingSweep = runtime.releaseUnusedPages();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await pendingSweep;
+      expect(secondCloseCalls).toBe(1);
+
+      // Once the original hanging close() rejects, the next sweep issues a fresh retry and untracks on success.
+      rejectSecondClose(new Error('late close failure'));
+      await vi.advanceTimersByTimeAsync(0);
       allowSecondClose = true;
       await runtime.releaseUnusedPages();
       expect(secondCloseCalls).toBe(2);

@@ -183,7 +183,9 @@ interface OrphanedGuestContext {
   readonly connection: ChromeConnection;
   readonly context: BrowserContext;
   deferActivityVersion: number | undefined;
-  inFlightClose: Promise<boolean> | undefined;
+  pendingClose: Promise<boolean> | undefined;
+  readonly onContextClose: (() => void) | undefined;
+  disposed: boolean;
 }
 
 type GuestContextSlot = LiveGuestContextSlot | LostGuestContextSlot;
@@ -495,6 +497,10 @@ export class BrowserRuntime {
   }
 
   private removeOrphanedGuestContext(entry: OrphanedGuestContext): void {
+    entry.disposed = true;
+    if (entry.onContextClose && typeof entry.context.off === 'function') {
+      entry.context.off('close', entry.onContextClose);
+    }
     const entries = this.orphanedGuestContexts.get(entry.errandId);
     if (!entries) return;
     entries.delete(entry);
@@ -502,11 +508,10 @@ export class BrowserRuntime {
   }
 
   private pruneOrphanedGuestContexts(connection: ChromeConnection): void {
-    for (const [errandId, entries] of [...this.orphanedGuestContexts.entries()]) {
+    for (const entries of [...this.orphanedGuestContexts.values()]) {
       for (const entry of [...entries]) {
-        if (entry.connection === connection) entries.delete(entry);
+        if (entry.connection === connection) this.removeOrphanedGuestContext(entry);
       }
-      if (entries.size === 0) this.orphanedGuestContexts.delete(errandId);
     }
   }
 
@@ -515,7 +520,12 @@ export class BrowserRuntime {
     connection: ChromeConnection,
     context: BrowserContext,
   ): Promise<void> {
+    let settledResult: boolean | undefined;
     const { closed, settled } = closeContextBounded(context, GUEST_SHUTDOWN_WAIT_MS);
+    const trackedSettled = settled.then((resolved) => {
+      settledResult = resolved;
+      return resolved;
+    });
     if (await closed) return;
     if (!this.isGuestConnectionActive(connection)) return;
     let entries = this.orphanedGuestContexts.get(errandId);
@@ -523,20 +533,30 @@ export class BrowserRuntime {
       entries = new Set();
       this.orphanedGuestContexts.set(errandId, entries);
     }
+    const onContextClose = (): void => {
+      this.removeOrphanedGuestContext(entry);
+    };
     const entry: OrphanedGuestContext = {
       errandId,
       connection,
       context,
       deferActivityVersion: this.activities === 1 ? this.activityVersion : undefined,
-      inFlightClose: undefined,
+      pendingClose: settledResult === undefined ? trackedSettled : undefined,
+      onContextClose: typeof context.once === 'function' ? onContextClose : undefined,
+      disposed: false,
     };
+    if (entry.onContextClose && typeof context.once === 'function') {
+      context.once('close', entry.onContextClose);
+    }
     entries.add(entry);
-    void settled.then((resolved) => {
+    void trackedSettled.then((resolved) => {
+      if (entry.pendingClose === trackedSettled) entry.pendingClose = undefined;
       if (resolved) this.removeOrphanedGuestContext(entry);
     });
   }
 
   private async retryOrphanedGuestContext(entry: OrphanedGuestContext, allowRetired = false): Promise<void> {
+    if (entry.disposed) return;
     if (!allowRetired && !this.isGuestConnectionActive(entry.connection)) {
       this.removeOrphanedGuestContext(entry);
       return;
@@ -545,25 +565,24 @@ export class BrowserRuntime {
       this.removeOrphanedGuestContext(entry);
       return;
     }
-    if (entry.inFlightClose) {
-      await entry.inFlightClose;
+    if (entry.pendingClose) {
+      await waitBestEffort(entry.pendingClose, GUEST_SHUTDOWN_WAIT_MS);
+      if (!entry.disposed && !allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+        this.removeOrphanedGuestContext(entry);
+      }
       return;
     }
     const { closed, settled } = closeContextBounded(entry.context, GUEST_SHUTDOWN_WAIT_MS);
+    entry.pendingClose = settled;
     void settled.then((resolved) => {
+      if (entry.pendingClose === settled) entry.pendingClose = undefined;
       if (resolved) this.removeOrphanedGuestContext(entry);
     });
-    const attempt = closed.then((didClose) => {
-      if (didClose || (!allowRetired && !this.isGuestConnectionActive(entry.connection))) {
-        this.removeOrphanedGuestContext(entry);
-      }
-      return didClose;
-    });
-    entry.inFlightClose = attempt;
-    try {
-      await attempt;
-    } finally {
-      if (entry.inFlightClose === attempt) entry.inFlightClose = undefined;
+    const didClose = await closed;
+    if (didClose) {
+      this.removeOrphanedGuestContext(entry);
+    } else if (!entry.disposed && !allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+      this.removeOrphanedGuestContext(entry);
     }
   }
 
