@@ -189,7 +189,7 @@ export function renderWeekView(week: Week, asOf: string, manual: readonly string
 export async function writeWeekView(view: WeekView, unchanged = false): Promise<void> {
   const main = await getMainAgentGroupId();
   if (!main) return;
-  const bytes = JSON.stringify(view) + '\n';
+  let bytes: string | undefined;
   const sessions = await findConversationSessions(main);
   for (const session of await getActiveSessions())
     if (session.agent_group_id === main && (await getOpenCloseRun(session.id))) sessions.push(session);
@@ -197,7 +197,8 @@ export async function writeWeekView(view: WeekView, unchanged = false): Promise<
     const dir = AnchoredDir.open(sessionDir(main, session.id), [], true);
     if (!dir) throw new Error('The conversation directory is unavailable');
     try {
-      if (!unchanged || !dir.entries().includes(WEEK_VIEW_NAME)) dir.replaceFile(WEEK_VIEW_NAME, bytes);
+      if (!unchanged || !dir.entries().includes(WEEK_VIEW_NAME))
+        dir.replaceFile(WEEK_VIEW_NAME, (bytes ??= JSON.stringify(view) + '\n'));
     } finally {
       dir.close();
     }

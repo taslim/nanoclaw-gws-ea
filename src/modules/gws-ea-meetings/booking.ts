@@ -444,7 +444,11 @@ export function createBookingTools(deps: BookingToolsDeps) {
     return invitees;
   }
 
-  async function shapingFacts(view: BookingView, priorCounts?: Readonly<Record<string, number | null>> | null) {
+  async function shapingFacts(
+    view: BookingView,
+    priorCounts?: Readonly<Record<string, number | null>> | null,
+    peopleStats = createCalendarFactTools({ calendar, timeline: view.principal.timeline }).peopleStats,
+  ) {
     const assistant = await assistantAddresses();
     const emails = [...new Set((await view.surface.schedulingPeople()).map((email) => email.toLowerCase()))]
       .filter((email) => !view.principal.addresses.has(email) && !assistant.has(email))
@@ -456,7 +460,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
     if (priorCounts === undefined && emails.length > 0) {
       /* eslint-disable no-catch-all/no-catch-all -- an optional history read cannot turn valid availability into a refusal or an invented zero */
       try {
-        const stats = await createCalendarFactTools({ calendar, timeline: view.principal.timeline }).peopleStats({
+        const stats = await peopleStats({
           people: emails,
         });
         meetings = new Map(stats.people.map((person) => [person.identity, person.meetings]));
@@ -879,8 +883,9 @@ export function createBookingTools(deps: BookingToolsDeps) {
     outcome: BookingOutcome,
   ): Promise<Record<string, unknown>> {
     let completed = outcome;
+    const peopleStats = createCalendarFactTools({ calendar, timeline: view.principal.timeline }).statsForRequest();
     if (outcome.kind === 'success' && row.action !== 'cancel' && !(row.applied && row.carriedOver)) {
-      const facts = await shapingFacts(view, row.applied ? (outcome.meetingCounts ?? null) : undefined);
+      const facts = await shapingFacts(view, row.applied ? (outcome.meetingCounts ?? null) : undefined, peopleStats);
       completed = {
         ...outcome,
         meetingCounts: Object.fromEntries(facts.people.map((person) => [person.email, person.meetings])),
@@ -911,7 +916,7 @@ export function createBookingTools(deps: BookingToolsDeps) {
           start: Math.min(prepared.previous.start, outcome.span.start),
           end: Math.max(prepared.previous.end, outcome.span.end),
           timeline: view.principal.timeline,
-          shaping: row.action !== 'cancel',
+          shaping: row.action === 'cancel' ? false : peopleStats,
         });
         const event = week.events.find((entry) => entry.calendarId === row.calendarId && entry.id === row.eventId);
         mainFindings = [

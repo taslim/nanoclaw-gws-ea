@@ -22,7 +22,7 @@ export const MANUAL_FRONT_PAGE_BUDGET_CHARS = 8_000;
 /** A host snapshot of native stores. No agent-controlled memory file enters composition. */
 interface ManualSnapshot {
   readonly profile: GwsEaProfile;
-  readonly whereabouts: Whereabouts;
+  readonly whereabouts: Pick<Whereabouts, 'base' | 'places' | 'rhythm' | 'pairs'>;
   readonly timeline: Timeline;
   readonly preferences: SchedulingPreferenceValues;
   readonly innerCircle: readonly PersonSummary[];
@@ -53,7 +53,7 @@ function block(title: string, lines: readonly string[], budget: number, pointer:
 }
 
 /** to: main */
-function renderManualSections(snapshot: ManualSnapshot): string[] {
+export function renderManualSections(snapshot: ManualSnapshot): string[] {
   const { profile, whereabouts, sections } = snapshot;
   const places = new Map(whereabouts.places.map((place) => [place.id, place]));
   const home = whereabouts.base.home_place_id === null ? undefined : places.get(whereabouts.base.home_place_id);

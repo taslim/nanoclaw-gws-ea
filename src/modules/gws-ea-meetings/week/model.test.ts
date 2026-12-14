@@ -7,6 +7,29 @@ import type { Matter } from '../../gws-ea-matters/db.js';
 import { event, input, timeline } from './testing/fixture.js';
 
 describe('the coming days', () => {
+  it('matches normalized names and handles once, without ambiguous first names, partial words, guests or the principal', () => {
+    const people = ['Émilie André', 'E\u0301milie Roy', 'Ｌｅｏ Tan', 'Jo Wu', 'Morgan Ellery', 'Noah Jones'].map(
+      (name, i) => ({
+        id: 'p' + i,
+        name,
+        level: 'known' as const,
+        identities: ['email:friend' + i + '@example.org'],
+      }),
+    );
+    const args = input(
+      [
+        event('call', '2026-10-05T16:00:00Z', '2026-10-05T17:00:00Z', {
+          summary: 'Émilie said to try Leo and John. Morgan Ellery, Noah Jones.',
+          description: 'E\u0301milie André, FRIEND2@example.org',
+          attendees: [{ email: 'FRIEND5@example.org' }],
+        }),
+      ],
+      { people },
+    );
+    const involved = buildWeek(args).events[0].involvement;
+    expect(involved.named.map((p) => p.personId)).toEqual(['p0', 'p2']);
+    expect(involved.guests.map((p) => p.personId)).toEqual(['p5']);
+  });
   it('is deterministic, folds real copies and leaves out ignored sync copies', () => {
     const original = event('meeting', '2026-10-05T16:00:00Z', '2026-10-05T17:00:00Z', { iCalUID: 'same' });
     const copy = { ...original, calendarId: 'other' };

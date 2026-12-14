@@ -11,6 +11,7 @@ import {
   getMatter,
   listClosedMatters,
   listOpenMatters,
+  listOpenMatterDetails,
   openMatter,
   placeInMatter,
   placeNowhere,
@@ -165,6 +166,22 @@ describe('the matters schema', () => {
 });
 
 describe('opening and placing', () => {
+  it('batches open projects, strands and links in listing order, including closed strand summaries', async () => {
+    const project = await open('Project', [person(remy), thread(THREAD_A), person(juno)]);
+    await open('First', [thread(THREAD_B)], project.id);
+    at(LATER);
+    const finished = await open('Finished', [], project.id);
+    await closeMatter({ id: finished.id, outcome: 'Done' });
+    await open('Second', [person(remy)], project.id);
+    await open('Third', [person(juno)], project.id);
+    await open('Another project');
+    const ids = (await listOpenMatters()).flatMap((m) => [m.id, ...m.strands.map((child) => child.id)]);
+    const expected = await Promise.all(ids.map((id) => getMatter(id)));
+    const queries = vi.spyOn(getDb(), 'all');
+    expect(await listOpenMatterDetails()).toEqual(expected);
+    expect(queries).toHaveBeenCalledTimes(3);
+    queries.mockRestore();
+  });
   it('opens a matter with its title, open loop and links, which get returns', async () => {
     const opened = await openMatter({
       title: '  Acme renewal  ',

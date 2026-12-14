@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { mapConcurrent } from './concurrency.js';
+import { mapConcurrent, mapConcurrentOrThrow } from './concurrency.js';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -52,5 +52,21 @@ describe('mapConcurrent', () => {
   it('handles an empty input and a limit below one', async () => {
     expect(await mapConcurrent([], 8, async () => 1)).toEqual([]);
     expect(await mapConcurrent([1], 0, async (n) => n)).toEqual([{ status: 'fulfilled', value: 1 }]);
+  });
+});
+
+describe('mapConcurrentOrThrow', () => {
+  it('returns in input order or propagates the first input failure after draining all reads', async () => {
+    expect(await mapConcurrentOrThrow([2, 1], 2, async (n) => n * 2)).toEqual([4, 2]);
+    const completed: number[] = [];
+    await expect(
+      mapConcurrentOrThrow([1, 2, 3], 2, async (n) => {
+        if (n !== 2) await tick();
+        completed.push(n);
+        if (n < 3) throw new Error('failure ' + n);
+        return n;
+      }),
+    ).rejects.toThrow('failure 1');
+    expect(completed.sort()).toEqual([1, 2, 3]);
   });
 });

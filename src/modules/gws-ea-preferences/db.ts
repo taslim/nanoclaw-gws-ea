@@ -375,6 +375,12 @@ function byWeekday<T extends { readonly weekday: Weekday }>(values: T[]): T[] {
   return values.sort((left, right) => WEEKDAYS.indexOf(left.weekday) - WEEKDAYS.indexOf(right.weekday));
 }
 
+export async function ignoredEventPrefixes(): Promise<string[]> {
+  return (await getDb().all<{ prefix: string }>('SELECT prefix FROM gws_ea_pref_ignored_events ORDER BY prefix')).map(
+    (row) => row.prefix,
+  );
+}
+
 /** Every stored preference with its main-only basis and reason. For `main` and the host only. */
 export async function getSchedulingPreferences(): Promise<SchedulingPreferences> {
   const db = getDb();

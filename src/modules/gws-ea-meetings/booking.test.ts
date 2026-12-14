@@ -315,13 +315,22 @@ describe('outward availability in the principal’s days', () => {
     expect(JSON.stringify(answer)).not.toMatch(
       /Private record name|Private relationship basis|Private invitation|2026-09-01|old-private-meeting|copied@|body@/u,
     );
+    const history = vi.spyOn(calendar, 'listEventDetails');
+    const historyCalendars = () =>
+      history.mock.calls
+        .filter(([, start, end]) => Date.parse(end) - Date.parse(start) > 180 * 86_400_000)
+        .map(([id]) => id)
+        .sort();
     const booked = answerData(await reads.book({ ...BOOK, title: 'Morgan and Juno' }, emailSession, 'facts-book'));
+    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
+    history.mockClear();
     expect(booked.people).toEqual(answer.people);
     expect(booked.meeting_lengths).toEqual(answer.meeting_lengths);
     const moved = answerData(
       await reads.changeBooking({ booking: booked.booking, start: LATER }, emailSession, 'facts-move'),
     );
     expect(moved.people).toEqual(answer.people);
+    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
     expect(moved).toMatchObject({ organizer: 'the principal', move: 'change' });
     expect(JSON.stringify(moved)).not.toMatch(/Private record name|Private invitation|2026-09-01|copied@|body@/u);
     const chatAnswer = await reads.freeTime(RANGE, chatSession, 'chat-facts');

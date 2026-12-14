@@ -3,6 +3,7 @@ import { closeDb, initTestDb, runMigrations } from '../../../db/index.js';
 import '../index.js';
 import {
   beginCalendarWrite,
+  calendarWriteVersion,
   markCalendarWriteApplied,
   completeCalendarWriteFindings,
   getCalendarWrite,
@@ -26,14 +27,18 @@ it('durably keeps one request and its findings gap until a successful recheck', 
     affectedStart: '2026-10-05T16:00:00Z',
     affectedEnd: '2026-10-06T17:00:00Z',
   };
+  const before = await calendarWriteVersion();
   await beginCalendarWrite(write);
   await beginCalendarWrite(write);
+  expect(await calendarWriteVersion()).toEqual(before);
   await markCalendarWriteApplied('req-1', 'Changed.');
   expect(await getCalendarWrite('req-1')).toMatchObject({
     state: 'applied',
     outcome: 'Changed.',
     findingsChecked: false,
   });
+  const applied = await calendarWriteVersion();
+  expect(applied).not.toEqual(before);
   await completeCalendarWriteFindings('req-1');
   expect(await getCalendarWrite('req-1')).toMatchObject({ findingsChecked: true });
 });

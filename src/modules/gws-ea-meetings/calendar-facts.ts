@@ -362,8 +362,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
     };
   };
 
-  const peopleStats = async (content: Record<string, unknown>) => {
-    const asked = addressesOf(content.people, 'people', MAX_PEOPLE_ASKED);
+  const readHistory = async () => {
     const view = await viewOf();
     const assistant = new Set([...(await assistantAddresses())].map(mailbox));
     const now = Date.now();
@@ -469,38 +468,50 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
       }
     }
 
-    const people = [...new Set(asked ?? tallies.keys())]
-      .map((email): PersonStats => {
-        const tally = tallies.get(email);
-        return {
-          identity: `email:${email}`,
-          display_name: tally?.name === undefined ? null : untrustedLine(tally.name, MAX_NAME_CHARS, CALENDAR_SOURCE),
-          meetings: tally?.meetings ?? 0,
-          meetings_by_calendar: Object.fromEntries(
-            [...(tally?.byCalendar ?? [])].sort(([a, inA], [b, inB]) => inB - inA || a.localeCompare(b)),
-          ),
-          one_on_ones: tally?.oneOnOnes ?? 0,
-          recurring_series: tally?.series.size ?? 0,
-          first_meeting:
-            tally === undefined ? null : dayLabel(tally.first, zoneAt(view.timeline, tally.first) ?? 'UTC'),
-          last_meeting: tally === undefined ? null : dayLabel(tally.last, zoneAt(view.timeline, tally.last) ?? 'UTC'),
-        };
-      })
-      .sort((a, b) => b.meetings - a.meetings || a.identity.localeCompare(b.identity));
-    const listed = people.slice(0, MAX_LISTED_PEOPLE);
-    const since = dayLabel(history.start, zoneAt(view.timeline, history.start) ?? 'UTC');
-    return {
-      since,
-      people: listed,
-      people_not_listed: people.length - listed.length,
-      events: counts,
-      message: listMessage(
-        `Counted ${counts.counted} meetings the principal organized or accepted since ${since}, with ${tallies.size} people.`,
-        listed.map((person) => personLine(person, view)),
-        people.length,
-      ),
+    return (asked?: readonly string[]) => {
+      const people = [...new Set(asked ?? tallies.keys())]
+        .map((email): PersonStats => {
+          const tally = tallies.get(email);
+          return {
+            identity: `email:${email}`,
+            display_name: tally?.name === undefined ? null : untrustedLine(tally.name, MAX_NAME_CHARS, CALENDAR_SOURCE),
+            meetings: tally?.meetings ?? 0,
+            meetings_by_calendar: Object.fromEntries(
+              [...(tally?.byCalendar ?? [])].sort(([a, inA], [b, inB]) => inB - inA || a.localeCompare(b)),
+            ),
+            one_on_ones: tally?.oneOnOnes ?? 0,
+            recurring_series: tally?.series.size ?? 0,
+            first_meeting:
+              tally === undefined ? null : dayLabel(tally.first, zoneAt(view.timeline, tally.first) ?? 'UTC'),
+            last_meeting: tally === undefined ? null : dayLabel(tally.last, zoneAt(view.timeline, tally.last) ?? 'UTC'),
+          };
+        })
+        .sort((a, b) => b.meetings - a.meetings || a.identity.localeCompare(b.identity));
+      const listed = people.slice(0, MAX_LISTED_PEOPLE);
+      const since = dayLabel(history.start, zoneAt(view.timeline, history.start) ?? 'UTC');
+      return {
+        since,
+        people: listed,
+        people_not_listed: people.length - listed.length,
+        events: counts,
+        message: listMessage(
+          `Counted ${counts.counted} meetings the principal organized or accepted since ${since}, with ${tallies.size} people.`,
+          listed.map((person) => personLine(person, view)),
+          people.length,
+        ),
+      };
     };
   };
 
-  return { findConflicts, peopleStats };
+  /** Only the tallies are shared. Each audience gets its own validated selection, even on a booking replay. */
+  function statsForRequest() {
+    let history: ReturnType<typeof readHistory> | undefined;
+    return async (content: Record<string, unknown>) => {
+      const asked = addressesOf(content.people, 'people', MAX_PEOPLE_ASKED);
+      history ??= readHistory();
+      return (await history)(asked);
+    };
+  }
+  const peopleStats = (content: Record<string, unknown>) => statsForRequest()(content);
+  return { findConflicts, peopleStats, statsForRequest };
 }
