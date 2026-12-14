@@ -4,9 +4,8 @@ import { writeDestinations } from '../agent-to-agent/write-destinations.js';
 import { deleteDestination } from '../agent-to-agent/db/agent-destinations.js';
 import { getBrowserAgentGroupId, getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
-import { browserDelegators, errandSource } from './access.js';
+import { browserDelegators } from './access.js';
 import { browserConfigured } from './availability.js';
-import { cancelBrowserJob } from './cancel.js';
 import { ErrandControlCoordinator } from './errands.js';
 import {
   BROWSER_JUDGE_NAME,
@@ -69,11 +68,10 @@ async function closingAdmissionOnFailure(work: () => Promise<void>): Promise<voi
 }
 
 /**
- * Cancel every errand whose group may not delegate now (covering both `gws_ea_browser_errands`
- * and transitional `gws_ea_browser_jobs` rows): an unconfigured root cancels them all, and
- * revoking a group's grant cancels its own.
+ * Cancel every active errand in `gws_ea_browser_errands` whose group may not delegate now:
+ * an unconfigured root cancels them all, and revoking a group's grant cancels its own.
  */
-async function cancelErrandsOutside(browser: string, delegators: ReadonlySet<string>): Promise<Set<string>> {
+async function cancelErrandsOutside(delegators: ReadonlySet<string>): Promise<Set<string>> {
   const sources = new Set<string>();
   const db = getDb();
 
@@ -93,25 +91,6 @@ async function cancelErrandsOutside(browser: string, delegators: ReadonlySet<str
       }
     }
   }
-
-  if (await db.hasTable('gws_ea_browser_jobs')) {
-    for (const session of await getSessionsByAgentGroup(browser)) {
-      const thread = session.thread_id;
-      const source = errandSource(thread);
-      if (thread === null || source === undefined || session.status !== 'active' || session.messaging_group_id !== null)
-        continue;
-      sources.add(source);
-      if (!delegators.has(source) && !(await db.get('SELECT 1 FROM gws_ea_browser_jobs WHERE id = ?', thread)))
-        await cancelBrowserJob(thread);
-    }
-    const jobs = await db.all<{ thread_id: string; source_agent_group_id: string }>(
-      'SELECT thread_id, source_agent_group_id FROM gws_ea_browser_jobs WHERE cancelled = 0',
-    );
-    for (const job of jobs) {
-      sources.add(job.source_agent_group_id);
-      if (!delegators.has(job.source_agent_group_id)) await cancelBrowserJob(job.thread_id);
-    }
-  }
   return sources;
 }
 
@@ -124,7 +103,7 @@ async function reconcileDestinations(root?: string): Promise<string | null> {
   const sources =
     existing === null
       ? new Set<string>()
-      : await cancelErrandsOutside(existing, new Set(delegators.map((delegator) => delegator.agentGroupId)));
+      : await cancelErrandsOutside(new Set(delegators.map((delegator) => delegator.agentGroupId)));
 
   if (delegators.length === 0) {
     if (existing === null) return null;

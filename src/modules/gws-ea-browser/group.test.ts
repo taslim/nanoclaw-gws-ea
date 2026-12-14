@@ -224,9 +224,9 @@ describe('sealed browser group, access, and destination policy', () => {
     expect((await getGroupCapabilities('research')).has('browser-purchase-outcome')).toBe(true);
     expect((await materializeContainerJson('research')).capabilities).toEqual([
       'reply',
+      'gws-ea-principal-pages',
       'browser-delegate',
       'browser-purchase-outcome',
-      'gws-ea-principal-pages',
     ]);
     expect((await materializeContainerJson('main')).capabilities).toEqual(
       expect.arrayContaining(['browser-delegate', 'browser-purchase-outcome']),

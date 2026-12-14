@@ -333,24 +333,6 @@ async function isErrandLiveForSession(
       return { live, sourceAgentGroupId: errand.source_agent_group_id };
     }
   }
-  if (await db.hasTable('gws_ea_browser_jobs')) {
-    const job = await db.get<{
-      browser_session_id: string;
-      cancelled: number;
-      cancel_requested: number;
-      source_agent_group_id: string;
-    }>(
-      'SELECT browser_session_id, cancelled, cancel_requested, source_agent_group_id FROM gws_ea_browser_jobs WHERE id = ?',
-      errandId,
-    );
-    if (job) {
-      const live =
-        !job.cancelled &&
-        !job.cancel_requested &&
-        (expectedSessionId === undefined || job.browser_session_id === expectedSessionId);
-      return { live, sourceAgentGroupId: job.source_agent_group_id };
-    }
-  }
   return { live: false };
 }
 
@@ -804,15 +786,99 @@ registerApprovalResolvedHandler(async (event) => {
   if (event.outcome !== 'reject') await settleWatchOutcome(event);
 });
 
-export const watchAction: BrowserQueuedAction = {
-  validate(raw) {
-    validateWatchRequest(raw);
-    return Object.fromEntries(
-      Object.entries(raw).filter(([key]) => !['action', 'requestId', 'budget_ms'].includes(key)),
+async function listErrandWatches(context: BrowserExecutionContext): Promise<Record<string, unknown>> {
+  const watches = await context.store.db.all<WatchRow>(
+    'SELECT * FROM gws_ea_browser_watches WHERE job_id = ? ORDER BY created_at, id',
+    context.job.id,
+  );
+  const clock = await loadPrincipalClock();
+  const now = Date.now();
+  const listed: Array<Record<string, unknown>> = [];
+  for (const watch of watches) {
+    const baseline = parseWatchBaseline(watch);
+    listed.push({
+      id: watch.id,
+      status: watch.status,
+      on_match: watch.on_match,
+      site: watch.site,
+      address: watch.address,
+      bounds: boundsOf(watch),
+      release: watch.release_json ? (JSON.parse(watch.release_json) as WatchReleaseRule) : null,
+      playwright_version: watch.playwright_version,
+      rearm_count: watch.rearm_count,
+      ignore_text: watchIgnoreText(watch),
+      subtractive_selectors: watchSubtractiveSelectors(watch),
+      schema_offer: baseline?.schemaOffer ?? null,
+      next_check_at:
+        watch.status === 'armed'
+          ? new Date(
+              watchStartAt(
+                watchSitePolicy(watch.site),
+                Math.max(Date.parse(watch.next_check_at), now),
+                watchReleases(watch),
+                clock,
+              ),
+            ).toISOString()
+          : watch.next_check_at,
+      region: watch.region_json
+        ? {
+            marked_at: watch.region_marked_at,
+            missing_since: watch.region_missing_since,
+            wakes_this_hour: (await regionWakesThisHour(context.store.db, watch.id, now)).length,
+            baseline: { untrusted: true, text: excerpt(baseline?.regionText ?? '') },
+          }
+        : null,
+    });
+  }
+  return { watches: listed };
+}
+
+async function cancelErrandWatch(context: BrowserExecutionContext, watchId: string): Promise<Record<string, unknown>> {
+  const watch = await getBrowserWatch(watchId, context.store.db);
+  if (!watch || watch.job_id !== context.job.id) throw invalidArgs(watchMessage('belongs'));
+  if (watch.status === 'booking') return { status: 'in_progress', watch_id: watch.id };
+  const withdrawn = await context.store.db.transaction(() =>
+    detachBrowserWatchCards(watch.job_id, 'cancelled', watch.id, context.store.db),
+  );
+  for (const approval of withdrawn) await finishApprovalWithdrawal(approval, watchCardWithdrawal());
+  for (const approval of withdrawn) {
+    await context.store.db.run(
+      'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
+      new Date().toISOString(),
+      approval.approval_id,
     );
+  }
+  return { status: 'cancelled', watch_id: watch.id };
+}
+
+export const watchPageAction: BrowserQueuedAction = {
+  validate(content) {
+    const operation = content.operation;
+    if (operation === 'list') return { operation: 'list' };
+    if (operation === 'cancel') {
+      if (typeof content.watch_id !== 'string' || !content.watch_id.trim()) throw invalidArgs(watchMessage('watchId'));
+      return { operation: 'cancel', watch_id: content.watch_id.trim() };
+    }
+    if (operation === 'rearm') return { operation: 'rearm', ...validateWatchRearmRequest(content) };
+    if (operation === 'create') {
+      const rest = Object.fromEntries(
+        Object.entries(content).filter(([key]) => !['operation', 'action', 'requestId', 'budget_ms'].includes(key)),
+      );
+      validateWatchRequest(rest);
+      return { operation: 'create', ...rest };
+    }
+    throw invalidArgs(watchMessage('operation'));
   },
   async execute(context, payload) {
-    const result = await createBrowserWatch(context, payload);
+    if (payload.operation === 'list') return listErrandWatches(context);
+    if (payload.operation === 'cancel') return cancelErrandWatch(context, String(payload.watch_id));
+    const result =
+      payload.operation === 'rearm'
+        ? await rearmBrowserWatch(context, payload)
+        : await createBrowserWatch(
+            context,
+            Object.fromEntries(Object.entries(payload).filter(([key]) => key !== 'operation')),
+          );
     return result.region
       ? {
           ...result,
@@ -822,113 +888,5 @@ export const watchAction: BrowserQueuedAction = {
           }),
         }
       : result;
-  },
-};
-
-export const listWatchesAction: BrowserQueuedAction = {
-  validate: () => ({}),
-  async execute(context) {
-    const watches = await context.store.db.all<WatchRow>(
-      'SELECT * FROM gws_ea_browser_watches WHERE job_id = ? ORDER BY created_at, id',
-      context.job.id,
-    );
-    const clock = await loadPrincipalClock();
-    const now = Date.now();
-    const listed: Array<Record<string, unknown>> = [];
-    for (const watch of watches) {
-      const baseline = parseWatchBaseline(watch);
-      listed.push({
-        id: watch.id,
-        status: watch.status,
-        on_match: watch.on_match,
-        site: watch.site,
-        address: watch.address,
-        bounds: boundsOf(watch),
-        release: watch.release_json ? (JSON.parse(watch.release_json) as WatchReleaseRule) : null,
-        playwright_version: watch.playwright_version,
-        rearm_count: watch.rearm_count,
-        ignore_text: watchIgnoreText(watch),
-        subtractive_selectors: watchSubtractiveSelectors(watch),
-        schema_offer: baseline?.schemaOffer ?? null,
-        next_check_at:
-          watch.status === 'armed'
-            ? new Date(
-                watchStartAt(
-                  watchSitePolicy(watch.site),
-                  Math.max(Date.parse(watch.next_check_at), now),
-                  watchReleases(watch),
-                  clock,
-                ),
-              ).toISOString()
-            : watch.next_check_at,
-        region: watch.region_json
-          ? {
-              marked_at: watch.region_marked_at,
-              missing_since: watch.region_missing_since,
-              wakes_this_hour: (await regionWakesThisHour(context.store.db, watch.id, now)).length,
-              baseline: { untrusted: true, text: excerpt(baseline?.regionText ?? '') },
-            }
-          : null,
-      });
-    }
-    return { watches: listed };
-  },
-};
-
-export const cancelWatchAction: BrowserQueuedAction = {
-  validate(raw) {
-    if (typeof raw.watch_id !== 'string' || !raw.watch_id.trim()) throw invalidArgs(watchMessage('watchId'));
-    return { watch_id: raw.watch_id.trim() };
-  },
-  async execute(context, payload) {
-    const watch = await getBrowserWatch(String(payload.watch_id), context.store.db);
-    if (!watch || watch.job_id !== context.job.id) throw invalidArgs(watchMessage('belongs'));
-    if (watch.status === 'booking') return { status: 'in_progress', watch_id: watch.id };
-    const withdrawn = await context.store.db.transaction(() =>
-      detachBrowserWatchCards(watch.job_id, 'cancelled', watch.id, context.store.db),
-    );
-    for (const approval of withdrawn) await finishApprovalWithdrawal(approval, watchCardWithdrawal());
-    for (const approval of withdrawn) {
-      await context.store.db.run(
-        'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
-        new Date().toISOString(),
-        approval.approval_id,
-      );
-    }
-    return { status: 'cancelled', watch_id: watch.id };
-  },
-};
-
-export const watchPageAction: BrowserQueuedAction = {
-  validate(content) {
-    const operation = content.operation;
-    if (operation === 'list') return { operation: 'list' };
-    if (operation === 'cancel') return { operation: 'cancel', ...cancelWatchAction.validate(content) };
-    if (operation === 'rearm') return { operation: 'rearm', ...validateWatchRearmRequest(content) };
-    if (operation === 'create') {
-      const rest = { ...content };
-      delete rest.operation;
-      return { operation: 'create', ...watchAction.validate(rest) };
-    }
-    throw invalidArgs(watchMessage('operation'));
-  },
-  async execute(context, payload) {
-    if (payload.operation === 'list') return listWatchesAction.execute(context, {});
-    if (payload.operation === 'cancel') return cancelWatchAction.execute(context, payload);
-    if (payload.operation === 'rearm') {
-      const result = await rearmBrowserWatch(context, payload);
-      return result.region
-        ? {
-            ...result,
-            observation: await observePage(await context.page(), context.assertActive, {
-              remaining: context.remaining,
-              signal: context.signal,
-            }),
-          }
-        : result;
-    }
-    const rest = { ...payload };
-    delete rest.operation;
-    return watchAction.execute(context, rest);
   },
 };

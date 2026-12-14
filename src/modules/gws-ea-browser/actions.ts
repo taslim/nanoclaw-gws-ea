@@ -57,18 +57,7 @@ export const BROWSER_ACTION_NAMES = [
   'fill_credentials',
   'pay',
   'watch_page',
-  'fill_secret',
-  'credential_form',
-  'sign_in_code',
-  'save_recipe',
-  'run_recipe',
-  'request_consent',
-  'request_takeover',
-  'purchase',
   'browser_purchase_commit',
-  'watch',
-  'list_watches',
-  'cancel_watch',
 ] as const;
 
 /** The 8 lean stop outcomes emitted by the site-agnostic errand browser executor. */
@@ -131,7 +120,6 @@ export type BrowserAction =
   | { kind: 'navigate'; url: string; effect?: BrowserActionEffectDecl }
   | { kind: 'observe'; within?: BrowserRef; annotate?: boolean }
   | { kind: 'tabs'; operation: 'list' | 'select' | 'close'; tab_id?: string }
-  | { kind: 'screenshot' }
   | ({ kind: 'click'; effect?: BrowserActionEffectDecl } & BrowserRef)
   | { kind: 'click'; x: number; y: number; effect?: BrowserActionEffectDecl }
   | ({ kind: 'hover' } & BrowserRef)
@@ -141,8 +129,6 @@ export type BrowserAction =
   | ({ kind: 'key'; key: string; effect?: BrowserActionEffectDecl } & Partial<BrowserRef>)
   | { kind: 'scroll'; direction: 'up' | 'down' | 'left' | 'right'; amount?: number }
   | { kind: 'wait'; text?: string; ms?: number; timeout_ms?: number }
-  | { kind: 'wait_for'; text?: string; timeout_ms?: number }
-  | { kind: 'form_input'; fields: Array<BrowserRef & { value: string }>; submit?: BrowserRef }
   | ({ kind: 'upload'; path: string; effect?: BrowserActionEffectDecl } & BrowserRef)
   | {
       kind: 'exit_reconciliation';
@@ -160,8 +146,6 @@ export interface BrowserBatchOptions {
   record?: boolean;
   readOnly?: boolean;
   siteAccess?: (url: URL) => Promise<string>;
-  /** Host-only persisted targets, in the action's target order. Never converted through model refs. */
-  targets?: readonly import('./locators.js').StructuredBrowserLocator[];
   /** Optional isolated `about:blank` page for host-side judge / SoM compositing. */
   compositorPage?: Page;
   /** Optional alignment judge override for deterministic testing. */
@@ -208,43 +192,23 @@ export type BrowserActionResult = { index: number } & (
       /** The ref of what covers the control, when the stop is `target_covered` and the closing look shows it. */
       covered_by?: string;
       trace_index?: number;
-      consent?: readonly import('./consent.js').ConsentStopView[];
     }
 );
 
-export interface BrowserChallengeStopView {
-  readonly stop_id: string;
-  readonly site: string;
-  readonly url: string;
-}
-
-export type BrowserCommitmentContinuation =
-  | { readonly status: 'ready'; readonly target: BrowserRef }
-  | { readonly status: 'changed' }
-  | { readonly status: 'refused' };
-
 /** Core batch outcomes are closed; domain tools keep their own native result contracts. */
 export type BrowserBatchResult = (
-  | { status: 'completed'; reason?: never; cause?: never; actions: BrowserActionResult[]; continuation?: never }
+  | { status: 'completed'; reason?: never; cause?: never; actions: BrowserActionResult[] }
   | {
       status: 'stopped';
       reason: BrowserStopReason;
       cause?: BrowserStopCause;
       covered_by?: string;
       actions?: BrowserActionResult[];
-      /** Next step when `reason === 'purchase_control'`; grants no purchase authority. */
-      continuation?: BrowserCommitmentContinuation;
     }
 ) & {
   repeat_safe: boolean;
-  consent?: readonly import('./consent.js').ConsentStopView[];
-  challenge?: BrowserChallengeStopView;
-  recording?: { status: 'complete' | 'unavailable'; trace_indices: number[] };
   images?: ReadonlyArray<{ mime_type: 'image/png' | 'image/jpeg'; data: string }>;
   observation?: import('./observe.js').BrowserObservation | import('./observe.js').ErrandPageObservation;
-  incident?: { readonly site: string; readonly reference: string; readonly charged?: string };
-  /** A free booking's host press, or the earlier one a repeat would have repeated. */
-  press?: import('./free-press.js').FreePressFacts;
   /** Newly opened tabs reported without silently changing the agent's active tab. */
   opened_by_last_action?: readonly { readonly tab_id: string; readonly url: string }[];
   /** Blocking JS dialog or filechooser modal reported via ModalState. */
@@ -256,8 +220,7 @@ export type BrowserBatchResult = (
 };
 
 export function browserActionRefs(action: BrowserAction): BrowserRef[] {
-  if ('ref' in action && typeof action.ref === 'string' && typeof action.generation === 'number') {
-    return [{ ref: action.ref, generation: action.generation }];
-  }
-  return action.kind === 'form_input' ? [...action.fields, ...(action.submit ? [action.submit] : [])] : [];
+  return 'ref' in action && typeof action.ref === 'string' && typeof action.generation === 'number'
+    ? [{ ref: action.ref, generation: action.generation }]
+    : [];
 }

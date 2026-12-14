@@ -20,11 +20,9 @@ import {
 import type { BrowserExecutionContext } from './actions.js';
 import type { PinnedBrowserRef } from './observe.js';
 import { observePage, configureBrowserSiteInfo } from './observe.js';
-import { pageFieldHoldsHostSecret, pageHasSecret } from './page-privacy.js';
-import * as navigation from './commit-classifier.js';
+import { pageFieldHoldsHostSecret, pageHasSecret, pageSecretHooks } from './page-privacy.js';
+import * as navigation from './navigation-guard.js';
 import * as nativeAuthentication from './authentication-submit.js';
-import * as isolatedFacts from './control-facts.js';
-import * as consentEngine from './consent.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -43,6 +41,7 @@ beforeEach(async () => {
   directory = await mkdtemp(path.join(os.tmpdir(), 'fill-store-'));
   storeFixture = testLoginStore(path.join(directory, 'browser'));
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(storeFixture.store);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
   configureBrowserSiteInfo({ vault: readVaultSiteInfo });
   // A nonempty relative root is unavailable and cannot fall back to the operator's .env.
   vi.stubEnv('GWS_EA_BROWSER_ROOT', 'unconfigured-browser-root');
@@ -146,33 +145,17 @@ function fixture(origin = 'https://www.shop.example') {
     wakeWaiters: vi.fn(async () => undefined),
     store: new BrowserStore(getDb()),
   } as unknown as BrowserExecutionContext;
-  vi.spyOn(navigation, 'ensureBrowserNavigationGuard').mockResolvedValue({
-    reason: () => undefined,
-    cause: () => undefined,
-    clearReason: () => undefined,
+  vi.spyOn(navigation, 'ensureLeanNavigationGuard').mockResolvedValue({
     holdSubmissions: () => undefined,
     allowSubmissions: () => undefined,
     hasSubmissionHold: () => false,
-    pushPolicyScope: () => ({ pop: () => undefined }),
-    setTakeoverScriptBlocking: () => undefined,
-    actionsSettled: async () => undefined,
-    runIsolated: async (operation) => operation(),
-    runWithPolicy: async (_policy, operation) => operation(),
-    duringAction: async (_budget, operation) => operation(),
+    setTakeoverActive: () => undefined,
+    runWithPolicy: async <T>(_policy: unknown, operation: () => Promise<T>) => operation(),
+    dispose: () => undefined,
   });
   // These tests double the external renderer boundary. Native node identity,
   // prototype isolation and submission are exercised in the real Chrome suite.
-  vi.spyOn(isolatedFacts, 'readPageControlFacts').mockImplementation(async () => ({
-    name: 'Sign in',
-    visibleLabel: 'Sign in',
-    role: '',
-    tag: 'button',
-    type: 'submit',
-    href: null,
-    formMethod: form.method,
-    formAction: form.action,
-    transaction: false,
-  }));
+  void form;
   vi.spyOn(nativeAuthentication, 'inspectNativeCredentialControl').mockImplementation(async (element) => {
     const node = (element as unknown as { node: typeof field | typeof button }).node;
     return {
@@ -188,6 +171,8 @@ function fixture(origin = 'https://www.shop.example') {
         type: node.type,
         autocomplete: node.getAttribute('autocomplete') ?? '',
         required: false,
+        label: '',
+        href: '',
         readonly: false,
         disabled: false,
         override: null,
@@ -215,12 +200,6 @@ function fixture(origin = 'https://www.shop.example') {
     },
   );
   const nativeSubmit = vi.fn(async () => undefined);
-  vi.spyOn(consentEngine, 'runConsentPass').mockResolvedValue({
-    status: 'ready',
-    agreements: [],
-    addOns: [],
-    changed: false,
-  });
   vi.spyOn(nativeAuthentication, 'activateNativeCredentialControl').mockImplementation(
     async (_frame, _group, values, assertActive) => {
       await assertActive();
@@ -593,6 +572,8 @@ it('refuses a login saved for another site (naming both) and one edited between 
         type: node.type,
         autocomplete: node.getAttribute('autocomplete') ?? '',
         required: false,
+        label: '',
+        href: '',
         readonly: false,
         disabled: false,
         override: null,
@@ -662,11 +643,7 @@ it('refuses a login saved for another site (naming both) and one edited between 
   expect(f.nativeSubmit).not.toHaveBeenCalled();
 });
 
-// These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.
-vi.mock('./control-facts.js', async (original) => ({
-  ...(await original<typeof import('./control-facts.js')>()),
-  readPageSecretValues: vi.fn(async () => []),
-}));
+// Isolated secret scans are stubbed in beforeEach because fake pages have no real DOM.
 
 it('leases the iframe login site before resolving its secret so another errand waits', async () => {
   const db = new SqliteDriver(new Database(':memory:'));

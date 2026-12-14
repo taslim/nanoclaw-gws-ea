@@ -162,57 +162,35 @@ export function derivePaymentIdempotencyKey(jobId: string, requestId: string, at
 }
 
 export async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
-  if (await db.hasTable('gws_ea_browser_errands')) {
-    const errand = await db.get<{ controller: string }>(
-      'SELECT controller FROM gws_ea_browser_errands WHERE id = ?',
-      jobId,
-    );
-    if (errand) {
-      if (errand.controller === 'completed' || errand.controller === 'cancelled') return false;
-      if (await db.hasTable('gws_ea_browser_jobs')) {
-        const legacy = await db.get<{ cancelled: number; cancel_requested: number }>(
-          'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-          jobId,
-        );
-        if (legacy && (legacy.cancelled !== 0 || legacy.cancel_requested !== 0)) return false;
-      }
-      return true;
-    }
-  }
-  if (!(await db.hasTable('gws_ea_browser_jobs'))) return false;
-  const job = await db.get<{ cancelled: number; cancel_requested: number }>(
-    'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
+  if (!(await db.hasTable('gws_ea_browser_errands'))) return false;
+  const errand = await db.get<{ controller: string; latest_facts_json: string | null }>(
+    'SELECT controller, latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
     jobId,
   );
-  return job !== undefined && job.cancelled === 0 && job.cancel_requested === 0;
+  if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') return false;
+  if (errand.latest_facts_json) {
+    try {
+      const parsed: unknown = JSON.parse(errand.latest_facts_json);
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).cancel_requested === true
+      ) {
+        return false;
+      }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  return true;
 }
 
 async function revokeLinkedAuthorityInTx(
-  db: DbDriver,
-  intent: Pick<PaymentIntentRow, 'id' | 'authority_id'>,
+  _db: DbDriver,
+  _intent: Pick<PaymentIntentRow, 'id' | 'authority_id'>,
 ): Promise<void> {
-  if ((await db.hasTable('gws_ea_browser_pending_commits')) && (await db.hasTable('gws_ea_browser_authorities'))) {
-    await db.run(
-      `DELETE FROM gws_ea_browser_pending_commits
-       WHERE authority_id IN (
-         SELECT id FROM gws_ea_browser_authorities
-         WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))
-       )`,
-      intent.id,
-      intent.authority_id,
-      intent.authority_id,
-    );
-  }
-  if (await db.hasTable('gws_ea_browser_authorities')) {
-    await db.run(
-      `UPDATE gws_ea_browser_authorities
-       SET state = 'revoked'
-       WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))`,
-      intent.id,
-      intent.authority_id,
-      intent.authority_id,
-    );
-  }
+  // Legacy authority table has been retired; payment intents are the sole source of truth.
 }
 
 export class PaymentIntentStore {
@@ -531,20 +509,9 @@ export class PaymentIntentStore {
       ) {
         return undefined;
       }
-      const hasAuthoritiesTable = await this.db.hasTable('gws_ea_browser_authorities');
-      const usesLegacyAuthority =
-        hasAuthoritiesTable && Boolean(current.authority_id && current.authority_id !== current.id);
-      const authority = usesLegacyAuthority
-        ? await this.db.get<{ expires_at: string }>(
-            `SELECT expires_at FROM gws_ea_browser_authorities WHERE id = ? AND payment_intent_id = ? AND state = 'live'`,
-            current.authority_id,
-            current.id,
-          )
-        : undefined;
-      if (usesLegacyAuthority && !authority) return undefined;
       const now = response.now ?? new Date();
       const timestamp = now.toISOString();
-      const deadline = verificationDeadline(current, { ...response, now }, authority?.expires_at);
+      const deadline = verificationDeadline(current, { ...response, now }, undefined);
       if (deadline <= timestamp) {
         // Issuance aborts immediately. A poll leaves the expired row for its end-of-pass sweep.
         await this.shortenExpiry(current, deadline);
@@ -558,14 +525,6 @@ export class PaymentIntentStore {
           { now },
         );
         return moved ? { kind: 'restart', intent: moved, action: response.action } : undefined;
-      }
-      if (authority && deadline < authority.expires_at) {
-        await this.db.run(
-          `UPDATE gws_ea_browser_authorities SET expires_at = ? WHERE id = ? AND state = 'live' AND expires_at > ?`,
-          deadline,
-          current.authority_id,
-          deadline,
-        );
       }
       if (current.state === 'requires_action' && current.expires_at === deadline) {
         return { kind: 'waiting', intent: current };

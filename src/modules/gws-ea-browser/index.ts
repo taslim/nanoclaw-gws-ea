@@ -21,6 +21,7 @@ import {
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
+  browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
   browserPurchaseOutcomesMigration,
@@ -39,42 +40,25 @@ import {
 } from './migration.js';
 import { BrowserStore } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
-import { freePressInProgress } from './free-press.js';
-import { notifyPendingIncidents } from './incidents.js';
+import { errandCockpit } from './errand-cockpit-session.js';
 import { registerBrowserJudgeDelivery } from './judge.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
 import { configureBrowserDelegateHooks, registerBrowserDelegateDelivery } from './delegate.js';
 
-import { saveRecipeAction, runRecipeAction } from './recipes.js';
-
 import './capability.js';
-import { fillSecretAction, readVaultSiteInfo } from './fill.js';
-import {
-  credentialFormAction,
-  fillCredentialsAction,
-  registerCredentialAuthorityDelivery,
-} from './credential-operations.js';
+import { readVaultSiteInfo } from './fill.js';
+import { fillCredentialsAction, registerCredentialAuthorityDelivery } from './credential-operations.js';
 import { browserAdmissionReady, setBrowserAdmissionReady } from './group.js';
 import './destination-policy.js';
 import './guidance.js';
-import {
-  configureBrowserCancellation,
-  finishRequestedCancellation,
-  registerBrowserCancellationDelivery,
-  sweepBrowserJobSessions,
-} from './cancel.js';
+import { configureBrowserCancellation, finishRequestedCancellation, sweepBrowserJobSessions } from './cancel.js';
 import { reconcileBrowserGroup } from './reconcile.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
+import { cleanupBrowserSignInMail, recoverBrowserSignInMail, registerSignInMailDelivery } from './sign-in-mail.js';
 import {
-  cleanupBrowserSignInMail,
-  recoverBrowserSignInMail,
-  registerSignInMailDelivery,
-  signInCodeAction,
-} from './sign-in-mail.js';
-import {
+  configureBrowserPurchaseQueue,
   enqueuePurchaseCommit,
-  registerBrowserPurchaseDelivery,
   purchaseAction,
   purchaseCommitAction,
   recordUnknownBrowserPurchaseRequest,
@@ -89,27 +73,12 @@ import {
   stopPaymentPoller,
   sweepBrowserPaymentIntents,
 } from './payment-orchestrator.js';
-import { registerPurchaseOutcomeDelivery } from './purchase-outcome.js';
-import { registerReservationGuaranteeDelivery } from './reservation-guarantee.js';
-import { recoverConsentOutcomes, registerConsentGrantsDelivery, requestConsentAction } from './consent-approval.js';
-import {
-  configureErrandControlHooks,
-  configureTakeoverQueue,
-  configureTakeoverSessionHooks,
-  disconnectLiveBrowserTakeovers,
-  recoverTakeoverOutcomes,
-  requestTakeoverAction,
-  shutdownBrowserTakeovers,
-  sweepBrowserErrandHolds,
-  sweepBrowserTakeovers,
-} from './takeover-approval.js';
-import { errandCockpit, takeoverSessions } from './takeover-session.js';
+import { configureErrandControlHooks, configureTakeoverQueue, sweepBrowserErrandHolds } from './takeover-approval.js';
 import { resetPageObservation } from './observe.js';
-import { registerDisclosureDelivery } from './disclosures.js';
 import { loginsWebMount } from './web/mount.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
-import { watchAction, listWatchesAction, cancelWatchAction, watchPageAction } from './watches.js';
+import { watchPageAction } from './watches.js';
 import { configureWatchAlertHook } from './watch-state.js';
 
 import type { BrowserActions, BrowserExecutionContext } from './actions.js';
@@ -118,7 +87,6 @@ import { notifyOrphanCredentialAttempts } from './credential-operations.js';
 import { createBrowserWatchScheduler, repairBrowserWatchChecks, type BrowserWatchScheduler } from './scheduler.js';
 
 configureBrowserSiteInfo({ vault: readVaultSiteInfo });
-configureTakeoverSessionHooks(takeoverSessions.hooks);
 
 registerMigration(browserSiteLeasesMigration);
 registerMigration(browserQueueMigration);
@@ -146,6 +114,7 @@ registerMigration(browserErrandsMigration);
 registerMigration(browserSiteLeasesProfileMigration);
 registerMigration(browserErrandFkRepointMigration);
 registerMigration(browserWatchOverhaulMigration);
+registerMigration(browserLegacyCleanupMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -173,10 +142,7 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
   return (
     isContainerRunning(job.browser_session_id) ||
     (await store.hasPending(jobId)) ||
-    (await store.hasCheckoutPageHold(jobId)) ||
-    (await store.hasTakeoverPageHold(jobId)) ||
-    // A free booking's verification dialog waits on a code the site texted, within the site's hold on the table.
-    freePressInProgress(jobId)
+    (await store.hasCheckoutPageHold(jobId))
   );
 });
 
@@ -211,7 +177,6 @@ let watchScheduler: BrowserWatchScheduler | undefined;
 let reconcileTimer: NodeJS.Timeout | undefined;
 let reconciling = false;
 let detachHostAbort: (() => void) | undefined;
-let detachTakeoverDisconnect: (() => void) | undefined;
 onContainerStopped(() => runtime.releaseUnusedPages());
 onHostStart(async ({ signal }) => {
   const closeAdmission = (): void => runtime.closeAdmission();
@@ -222,12 +187,6 @@ onHostStart(async ({ signal }) => {
   const activeQueue = getBrowserQueue();
   configureBrowserCancellation(activeQueue);
   configureTakeoverQueue(activeQueue);
-  detachTakeoverDisconnect?.();
-  detachTakeoverDisconnect = runtime.onDisconnected(() => {
-    void disconnectLiveBrowserTakeovers(activeQueue).catch(() =>
-      log.warn('Browser takeovers could not be disconnected', { reason: 'disconnected' }),
-    );
-  });
   let recovered = false;
   const optional = async (operation: () => Promise<void>): Promise<boolean> => {
     // Optional capability failures must not stop messaging or later cleanup.
@@ -278,14 +237,10 @@ onHostStart(async ({ signal }) => {
       () => activeQueue.retryAnswers(),
       () => sweepBrowserJobSessions(),
       () => cleanupBrowserSignInMail(),
-      () => recoverConsentOutcomes(),
-      () => sweepBrowserTakeovers(activeQueue),
       () => sweepBrowserErrandHolds().then(() => undefined),
-      () => recoverTakeoverOutcomes(activeQueue),
       () => notifyOrphanCredentialAttempts(),
       () => sweepBrowserPurchaseState(activeQueue),
       () => sweepBrowserPaymentIntents(activeQueue),
-      () => notifyPendingIncidents(),
       () => runtime.releaseUnusedPages(),
     ])
       await optional(task);
@@ -316,18 +271,7 @@ export const browserActions: BrowserActions = {
   fill_credentials: fillCredentialsAction,
   pay: purchaseAction,
   watch_page: watchPageAction,
-  fill_secret: fillSecretAction,
-  credential_form: credentialFormAction,
-  sign_in_code: signInCodeAction,
-  save_recipe: saveRecipeAction,
-  run_recipe: runRecipeAction,
-  request_consent: requestConsentAction,
-  request_takeover: requestTakeoverAction,
-  purchase: purchaseAction,
   browser_purchase_commit: purchaseCommitAction,
-  watch: watchAction,
-  list_watches: listWatchesAction,
-  cancel_watch: cancelWatchAction,
 };
 
 export const browserQueueFollowUps = {
@@ -355,15 +299,6 @@ registerBrowserActionDelivery('browser', getBrowserQueue);
 registerBrowserActionDelivery('fill_credentials', getBrowserQueue);
 registerBrowserActionDelivery('pay', getBrowserQueue);
 registerBrowserActionDelivery('watch_page', getBrowserQueue);
-registerBrowserActionDelivery('fill_secret', getBrowserQueue);
-registerBrowserActionDelivery('credential_form', getBrowserQueue);
-registerBrowserActionDelivery('sign_in_code', getBrowserQueue);
-registerBrowserActionDelivery('save_recipe', getBrowserQueue);
-registerBrowserActionDelivery('run_recipe', getBrowserQueue);
-registerBrowserActionDelivery('request_consent', getBrowserQueue);
-registerBrowserActionDelivery('request_takeover', getBrowserQueue);
-for (const name of ['watch', 'list_watches', 'cancel_watch'] as const)
-  registerBrowserActionDelivery(name, getBrowserQueue);
 registerBrowserDelegateDelivery();
 configureBrowserDelegateHooks({
   closeErrandTabs: async (errandId) => {
@@ -374,15 +309,10 @@ configureBrowserDelegateHooks({
     await cleanErrandPaymentDom(errandId, runtime);
   },
 });
-registerBrowserCancellationDelivery(getBrowserQueue);
 registerBrowserJudgeDelivery();
 registerSignInMailDelivery();
-registerBrowserPurchaseDelivery(getBrowserQueue);
+configureBrowserPurchaseQueue(getBrowserQueue);
 registerPaymentOrchestratorHandlers(getBrowserQueue);
-registerPurchaseOutcomeDelivery(getBrowserQueue);
-registerReservationGuaranteeDelivery();
-registerConsentGrantsDelivery();
-registerDisclosureDelivery();
 registerWebMount(loginsWebMount);
 registerWebMount(browserTakeoverWebMount);
 registerCredentialAuthorityDelivery(getBrowserQueue);
@@ -395,43 +325,29 @@ export {
   type BrowserRequest,
 } from './db.js';
 export { registerBrowserActionDelivery } from './queue.js';
-export type { BrowserCommitmentContinuation, BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
-export {
-  activateControl,
-  classifyActivation,
-  ensureBrowserNavigationGuard,
-  withBrowserJobNavigation,
-} from './commit-classifier.js';
+export type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
+export { ensureLeanNavigationGuard, withErrandNavigationGuard } from './navigation-guard.js';
 export { observePage, pinBrowserRefs, disposeBrowserRefs, type BrowserRef, type PinnedBrowserRef } from './observe.js';
 export { registerPageSecret, releasePageSecret, redactPageText, pageHasSecret } from './page-privacy.js';
 onHostShutdown(async () => {
   runtime.closeAdmission();
   detachHostAbort?.();
   detachHostAbort = undefined;
-  detachTakeoverDisconnect?.();
-  detachTakeoverDisconnect = undefined;
   setBrowserAdmissionReady(false);
   const paymentPollerStopped = stopPaymentPoller();
   if (reconcileTimer) clearInterval(reconcileTimer);
   reconcileTimer = undefined;
   const scheduler = watchScheduler;
   watchScheduler = undefined;
-  let takeoverShutdownError: unknown;
   try {
-    try {
-      await shutdownBrowserTakeovers(queue);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- shutdown must still stop scheduler, queue, and Chrome runtime before rethrowing
-    } catch (error) {
-      takeoverShutdownError = error;
-    }
     const stopped = await Promise.allSettled([
+      errandCockpit.closeAll('Host shutting down'),
       paymentPollerStopped,
       scheduler?.stop(),
       queue?.stop(),
       runtime.shutdown(),
     ]);
     const failure = stopped.find((result) => result.status === 'rejected');
-    if (takeoverShutdownError !== undefined) throw takeoverShutdownError;
     if (failure?.status === 'rejected') throw failure.reason;
   } finally {
     try {
@@ -472,5 +388,3 @@ register({
     }
   },
 });
-
-export { classifyNavigationUrl, type NavigationUrlPurpose } from './control-policy.js';

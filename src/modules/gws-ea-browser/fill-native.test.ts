@@ -27,12 +27,9 @@ import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
 import { connectChrome, type ChromeConnection } from './connection.js';
 import { executeBrowserBatch } from './executor.js';
-import { classifyActivation } from './commit-classifier.js';
-import { readPageControlFacts } from './control-facts.js';
 
 import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets } from './fill.js';
-import './merchant-signatures.js';
-import { browserConsentMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
+import { browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
 import { answerSignInReply, executeSignInCode, recoverBrowserSignInMail } from './sign-in-mail.js';
 import { createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
@@ -349,10 +346,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     await browserSiteLeasesProfileMigration.up(initDb);
     await browserSignInMigration.up(getDb());
     await browserSignInAssistantOnlyMigration.up(getDb());
-    await getDb().exec(
-      "CREATE TABLE gws_ea_browser_jobs(id TEXT PRIMARY KEY); INSERT INTO gws_ea_browser_jobs VALUES('native-fill-job')",
-    );
-    await browserConsentMigration.up(getDb());
     posts.length = 0;
     assetReads.length = 0;
     parentDocuments.length = 0;
@@ -469,7 +462,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     const { next } = await refsFor({ next: 'Continue' });
     expect(
       await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...next }] }, { record: false }),
-    ).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    ).toMatchObject({ status: 'completed' });
     await expect.poll(() => page.locator('h1').textContent()).toBe('Enter your password');
     expect(
       await executeFillSecret(context(), {
@@ -612,36 +605,8 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(page.url()).toBe('https://auth.example/native-get');
   });
 
-  it('reclassifies and clears filled fields when input or consent callbacks mutate the control or clear values', async () => {
+  it('clears filled fields when an input callback clears the password', async () => {
     const item = await saved('auth.example');
-    // 1. Input callback turns control into purchase, copies username into hidden input and DOM text -> refused, fields cleared, redacted, screenshots blocked.
-    await page.goto('https://auth.example/u/login');
-    await page.evaluate(`
-      document.querySelector('input[name=password]').addEventListener('input', () => {
-        document.getElementById('go').textContent = 'Pay now';
-        const username = document.querySelector('input[name=username]').value;
-        const mirror = document.createElement('p');
-        mirror.textContent = username;
-        document.body.append(mirror);
-        const copy = document.createElement('input');
-        copy.type = 'hidden';
-        copy.name = 'copied-account';
-        copy.value = username;
-        document.body.append(copy);
-      });
-    `);
-    await expect(savedFill(item.id, ['username', 'password'])).rejects.toMatchObject({ code: 'forbidden' });
-    expect(posts).toEqual([]);
-    expect(await page.locator('input[name=username]').inputValue()).toBe('');
-    expect(await page.locator('input[name=copied-account]').inputValue()).toBe('');
-    expect(await page.locator('input[name=password]').inputValue()).toBe('');
-    expect(await page.locator('p').textContent()).toBe('principal@example.test');
-    expect(JSON.stringify(await observePage(page))).not.toContain('principal@example.test');
-    expect(
-      await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false }),
-    ).toMatchObject({ status: 'stopped', reason: 'secret_field' });
-
-    // 2. Input callback invalidating password clears username too.
     await page.goto('https://auth.example/u/login');
     await page.evaluate(
       "document.querySelector('input[name=password]').addEventListener('input', event => { event.target.value = ''; });",
@@ -650,46 +615,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     expect(posts).toEqual([]);
     expect(await page.locator('input[name=username]').inputValue()).toBe('');
     expect(await page.locator('input[name=password]').inputValue()).toBe('');
-
-    // 3. Consent callback mutating control into Pay now reclassifies and refuses.
-    await page.goto('https://auth.example/u/login');
-    await page.evaluate(`
-      document.querySelector('form').insertAdjacentHTML('beforeend', '<label><input id="terms" type="checkbox" required>I accept the Terms of Service</label>');
-      let choices = 0;
-      document.getElementById('terms').addEventListener('change', event => {
-        if (event.target.checked && ++choices === 2) document.getElementById('go').textContent = 'Pay now';
-      });
-      document.querySelector('input[name=password]').addEventListener('input', () => { document.getElementById('terms').checked = false; });
-    `);
-    await expect(savedFill(item.id, ['username', 'password'])).rejects.toMatchObject({ code: 'forbidden' });
-    expect(await page.locator('#go').textContent()).toBe('Pay now');
-    expect(posts).toEqual([]);
-    expect(await page.locator('input[name=password]').inputValue()).toBe('');
-  });
-
-  it('returns a recorded consent stop before reading saved credentials', async () => {
-    const item = await logins.store.create({
-      site: 'auth.example',
-      title: 'Login',
-      username: 'principal@example.test',
-      password: secret,
-    });
-    const read = vi.spyOn(logins.store, 'secret');
-    await page.goto('https://auth.example/u/login');
-    await page.evaluate(
-      `document.querySelector('form').insertAdjacentHTML('beforeend', '<label><input type="checkbox" required>I agree to binding arbitration</label>');`,
-    );
-    const result = await savedFill(item.id, ['username', 'password']);
-    expect(result).toMatchObject({
-      status: 'stopped',
-      reason: 'consent_required',
-      consent: [{ stop_id: expect.any(String), site: 'auth.example' }],
-    });
-    const stops = await getDb().all<{ id: string }>('SELECT id FROM gws_ea_browser_consent_stops');
-    expect(result.consent).toMatchObject([{ stop_id: stops[0]?.id }]);
-    expect(read).not.toHaveBeenCalled();
-    expect(posts).toEqual([]);
-    expect(JSON.stringify(result)).not.toContain(secret);
   });
 
   it('keeps a code binding usable while Send code is disabled for cooldown', async () => {
@@ -737,7 +662,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     await expect.poll(() => page.locator('h1').textContent()).toBe('Signed in');
   });
 
-  it('allows a login beside a separate checkout and still refuses its purchase', async () => {
+  it('allows a login beside a separate checkout form', async () => {
     const item = await logins.store.create({
       site: 'auth.example',
       title: 'Login',
@@ -748,14 +673,6 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     await page.evaluate(
       `document.body.insertAdjacentHTML('beforeend', '<form id="checkout"><p>Total: $42.00</p><p>Visa ending in 4242</p><button type="submit">Place order</button></form>');`,
     );
-    const login = await page.locator('#go').elementHandle();
-    const purchase = await page.locator('#checkout button').elementHandle();
-    if (!login || !purchase) throw new Error('Missing controls');
-    expect(await readPageControlFacts(page, login)).toMatchObject({
-      transaction: true,
-      region: { transaction: false },
-    });
-    expect(await classifyActivation(page, purchase)).toBe('purchase_control');
     await savedFill(item.id, ['username', 'password']);
     expect(posts).toHaveLength(1);
     expect(Object.fromEntries(new URLSearchParams(posts[0].body))).toEqual({
@@ -870,7 +787,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       { actions: [{ kind: 'navigate', url: 'https://www.amazon.com/ap/signin' }] },
       { record: false },
     );
-    expect(result).toMatchObject({ status: 'stopped', reason: 'navigated' });
+    expect(result).toMatchObject({ status: 'completed' });
     expect(page.url()).toBe('https://www.amazon.com/ap/signin');
     const bound = await binding(page.mainFrame());
     expect(await fillBoundBrowserSecrets(context(), bound, async () => [secret])).toEqual({ status: 'submitted' });
@@ -890,8 +807,16 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       status: 'cleared_after_submit',
     });
     await expect.poll(() => frame.locator('#mirror').textContent()).toBe(secret);
-    const refused = await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false });
-    expect(refused).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+    const refused = await executeBrowserBatch(
+      context(),
+      { actions: [{ kind: 'observe', annotate: true }] },
+      { record: false },
+    );
+    expect(refused).toMatchObject({
+      status: 'completed',
+      observation: { screenshot_suppressed: 'secret_document' },
+    });
+    expect(refused.images).toBeUndefined();
     expect(JSON.stringify(refused)).not.toContain(secret);
     // Leaving the hosting document ends its taint, together with every frame document under it.
     await executeBrowserBatch(
@@ -900,8 +825,8 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       { record: false },
     );
     expect(
-      await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false }),
-    ).toMatchObject({ status: 'completed', images: [{ mime_type: 'image/png' }] });
+      await executeBrowserBatch(context(), { actions: [{ kind: 'observe', annotate: true }] }, { record: false }),
+    ).toMatchObject({ status: 'completed', images: [{ mime_type: 'image/jpeg' }] });
   });
 
   it('loads nothing speculatively, so every page is a request the document gate decides', async () => {
@@ -970,7 +895,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       const { send } = await refsFor({ send: 'Send code' });
       expect(
         await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...send }] }, { record: false }),
-      ).toMatchObject({ status: 'stopped', reason: 'navigated' });
+      ).toMatchObject({ status: 'completed' });
       await expect.poll(() => page.locator('h1').textContent()).toBe('Check your email');
       await deliver('482913');
       // The code waits for a step that names its field.

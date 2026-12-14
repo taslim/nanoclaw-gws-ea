@@ -211,8 +211,9 @@ describe('BrowserWatchScheduler generic watch execution', () => {
     const noticeTexts = messages.map((m) => {
       try {
         return (JSON.parse(m.content) as { text?: string }).text ?? m.content;
-      } catch {
-        return m.content;
+      } catch (error) {
+        if (error instanceof SyntaxError) return m.content;
+        throw error;
       }
     });
     const triggeredNotice = noticeTexts.find((text) => text.includes('"status":"triggered"'));
@@ -266,7 +267,21 @@ describe('BrowserWatchScheduler generic watch execution', () => {
 
     const conflictScheduler = createBrowserWatchScheduler(queue, {
       calendar: async () => ({
-        conflicts: [{ title: 'Board Meeting', start: '2026-10-16T19:00:00Z', end: '2026-10-16T21:00:00Z' }],
+        conflicts: [
+          {
+            calendars: ['primary'],
+            event_id: 'ev-board',
+            ical_uid: 'uid-board',
+            title: 'Board Meeting',
+            start: '2026-10-16T19:00:00Z',
+            end: '2026-10-16T21:00:00Z',
+            when: 'Fri Oct 16, 7:00 PM - 9:00 PM',
+            all_day: false,
+            overlap_minutes: 120,
+            principal_response: 'accepted',
+            organizer: null,
+          },
+        ],
         conflicts_not_listed: 0,
         message: 'Busy',
       }),

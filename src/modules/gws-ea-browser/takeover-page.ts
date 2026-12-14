@@ -48,47 +48,24 @@ import {
   confirmErrandClaimWithPaymentCancel,
   handbackErrand,
   resumeErrandControl,
-  settleActiveTakeover,
   spawnPrincipalErrandFromCurrent,
-  takeoverCardResolution,
   type ErrandHandbackMode,
 } from './takeover-approval.js';
 import {
   renderTakeoverPage,
-  type ActiveTakeoverRow,
   type ErrandIndexRow,
   type ErrandIndexSections,
   type OpenDecisionViewData,
   type ReceiptSummaryViewData,
   type TakeoverPageState,
-  type UnmatchedReceiptIndexRow,
-  type WatchIndexRow,
 } from './takeover-page-view.js';
-import {
-  errandCockpit,
-  stripUnsafeChars,
-  TAKEOVER_ID_PATTERN,
-  TAKEOVER_ID_SOURCE,
-  takeoverSessions,
-} from './takeover-session.js';
-import {
-  getChallengeStopByTakeoverId,
-  listActiveTakeovers,
-  type ActiveTakeoverTerminalStatus,
-  type ChallengeStop,
-  type SettleTakeoverResult,
-} from './takeover-store.js';
+import { errandCockpit, stripUnsafeChars } from './errand-cockpit-session.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
 import type { WatchStatus } from './watch-state.js';
-
-const DASH_BYTE = 0x2d;
-const CR_BYTE = 0x0d;
-const LF_BYTE = 0x0a;
 
 const ERRAND_ID_SOURCE = '[A-Za-z0-9][A-Za-z0-9_-]{0,63}';
 const DETAIL_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})$`, 'u');
 const STATUS_ROUTE = new RegExp(`^\\/browser\\/(${ERRAND_ID_SOURCE})\\/status$`, 'u');
-const LEGACY_ACTION_ROUTE = new RegExp(`^\\/browser\\/(${TAKEOVER_ID_SOURCE})\\/(hand-back|cancel)$`, 'u');
 const ERRAND_ACTION_ROUTE = new RegExp(
   `^\\/browser\\/(${ERRAND_ID_SOURCE})\\/(claim|claim-confirm|claim-abort|claim-device|resume|handback|decide|open-principal|watch-action)$`,
   'u',
@@ -107,6 +84,40 @@ const RECEIPT_FORWARD_ROUTE = new RegExp(
   'u',
 );
 
+const CONTROLLER_LABELS: Record<BrowserErrandRow['controller'], string> = {
+  agent: 'Running',
+  awaiting_decision: 'Decision needed',
+  principal_claiming: 'Preparing takeover',
+  principal: 'In your control',
+  principal_frozen: 'Control paused',
+  principal_paused: 'Paused',
+  principal_interrupted: 'Interrupted',
+  reconciling: 'Checking changes',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
+};
+const STATIC_CONTROLLERS = new Set<BrowserErrandRow['controller']>([
+  'completed',
+  'cancelled',
+  'principal_paused',
+  'principal_frozen',
+  'principal_interrupted',
+]);
+const FORBIDDEN_UPLOAD_KEYS = ['path', 'paths', 'filePath', 'filePaths', 'hostPath'] as const;
+
+export const MAX_FILECHOOSER_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
+
+export interface TakeoverPageHandlerOptions {
+  readonly hostname: string;
+  readonly identity: WebIdentity;
+  readonly hasLiveErrand?: (errandId: string) => boolean;
+  readonly readShell?: () => Promise<Shell>;
+  readonly stagingDir?: string;
+  readonly receiptsRootDir?: string;
+  readonly forwardGmail?: GmailApi;
+}
+
 function refuseSandboxed(response: ServerResponse): void {
   response.shouldKeepAlive = false;
   response.writeHead(404, {
@@ -119,21 +130,6 @@ function refuseSandboxed(response: ServerResponse): void {
   response.end();
 }
 
-export const MAX_FILECHOOSER_UPLOAD_BYTES = 25 * 1024 * 1024;
-const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
-
-export interface TakeoverPageHandlerOptions {
-  readonly hostname: string;
-  readonly identity: WebIdentity;
-  readonly hasLiveSession?: (takeoverId: string) => boolean;
-  readonly hasLiveErrand?: (errandId: string) => boolean;
-  readonly settle?: (stopId: string, targetStatus: ActiveTakeoverTerminalStatus) => Promise<SettleTakeoverResult>;
-  readonly readShell?: () => Promise<Shell>;
-  readonly stagingDir?: string;
-  readonly receiptsRootDir?: string;
-  readonly forwardGmail?: GmailApi;
-}
-
 async function safePrincipalClock(): Promise<PrincipalClock> {
   /* eslint-disable no-catch-all/no-catch-all -- fall back to install timezone when whereabouts tables are absent */
   try {
@@ -144,10 +140,7 @@ async function safePrincipalClock(): Promise<PrincipalClock> {
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
-function formatPrincipalInstantWith(clock: PrincipalClock, isoInstant: string | null): string {
-  if (!isoInstant) return '';
-  return formatLocalTime(isoInstant, clock(isoInstant));
-}
+const fmtTime = (clock: PrincipalClock, iso: string | null): string => (iso ? formatLocalTime(iso, clock(iso)) : '');
 
 export function formatRemainingTime(isoInstant: string | null, nowMs: number): string {
   if (!isoInstant) return '';
@@ -155,33 +148,7 @@ export function formatRemainingTime(isoInstant: string | null, nowMs: number): s
   if (!Number.isFinite(targetMs)) return '';
   const remainingMs = targetMs - nowMs;
   if (remainingMs <= 0) return 'Expiring now';
-  if (remainingMs < 60_000) return '< 1m left';
-  return `${Math.ceil(remainingMs / 60_000)}m left`;
-}
-
-async function formatPrincipalInstant(isoInstant: string | null): Promise<string> {
-  if (!isoInstant) return '';
-  return formatPrincipalInstantWith(await safePrincipalClock(), isoInstant);
-}
-
-function parseSafeDisplayAddress(stop: ChallengeStop): {
-  readonly host: string;
-  readonly path: string;
-  readonly siteChanged: boolean;
-} {
-  const raw = stop.fallback_url || stop.url;
-  if (!URL.canParse(raw)) {
-    return { host: stripUnsafeChars(stop.site), path: '', siteChanged: false };
-  }
-  const parsed = new URL(raw);
-  const host = stripUnsafeChars(parsed.hostname);
-  const pathText = stripUnsafeChars(`${parsed.pathname}${parsed.search}`);
-  const currentSite = registrableSite(raw);
-  return {
-    host: host || stripUnsafeChars(stop.site),
-    path: pathText,
-    siteChanged: currentSite !== undefined && currentSite !== stop.site,
-  };
+  return remainingMs < 60_000 ? '< 1m left' : `${Math.ceil(remainingMs / 60_000)}m left`;
 }
 
 function parseUrlParts(rawUrl: string | null): { readonly site: string; readonly host: string; readonly path: string } {
@@ -194,49 +161,15 @@ function parseUrlParts(rawUrl: string | null): { readonly site: string; readonly
   };
 }
 
-async function loadActiveRows(hasLiveSession: (id: string) => boolean): Promise<ActiveTakeoverRow[]> {
-  const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_challenge_stops'))) return [];
-  const stops = await listActiveTakeovers(db);
-  const validStops = stops.filter(
-    (stop): stop is ChallengeStop & { readonly takeover_id: string } =>
-      stop.takeover_id !== null && TAKEOVER_ID_PATTERN.test(stop.takeover_id),
-  );
-  if (validStops.length === 0) return [];
-  const clock = validStops.some((stop) => stop.expires_at !== null) ? await safePrincipalClock() : undefined;
-  const nowMs = Date.now();
-  return validStops.map((stop) => ({
-    takeoverId: stop.takeover_id,
-    site: stripUnsafeChars(stop.site),
-    expiresLabel: clock ? formatPrincipalInstantWith(clock, stop.expires_at) : '',
-    remainingLabel: formatRemainingTime(stop.expires_at, nowMs),
-    live: hasLiveSession(stop.takeover_id),
-  }));
-}
-
-function errandControllerLabel(controller: BrowserErrandRow['controller']): string {
-  switch (controller) {
-    case 'agent':
-      return 'Running';
-    case 'awaiting_decision':
-      return 'Decision needed';
-    case 'principal_claiming':
-      return 'Preparing takeover';
-    case 'principal':
-      return 'In your control';
-    case 'principal_frozen':
-      return 'Control paused';
-    case 'principal_paused':
-      return 'Paused';
-    case 'principal_interrupted':
-      return 'Interrupted';
-    case 'reconciling':
-      return 'Checking changes';
-    case 'completed':
-      return 'Completed';
-    case 'cancelled':
-      return 'Cancelled';
+function parseJsonArray(raw: string): unknown[] {
+  /* eslint-disable no-catch-all/no-catch-all -- tolerate partial stored receipt JSON */
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
   }
+  /* eslint-enable no-catch-all/no-catch-all */
 }
 
 async function loadErrandReceipts(
@@ -261,176 +194,136 @@ async function loadErrandReceipts(
   const resolvedClock = clock ?? (await safePrincipalClock());
   const safeErrandId = encodeURIComponent(errandId);
   return rows.map((row) => {
-    let links: Array<{ readonly label: string; readonly href: string; readonly domain: string }> = [];
-    let attachments: Array<{ readonly id: string; readonly name: string; readonly href: string }> = [];
-    /* eslint-disable no-catch-all/no-catch-all -- tolerate legacy/partial receipt JSON safely */
-    try {
-      const parsedLinks = JSON.parse(row.links_json);
-      if (Array.isArray(parsedLinks)) {
-        links = parsedLinks
-          .filter(
-            (item): item is { label: string; href: string; domain: string } =>
-              isRecord(item) &&
-              typeof item.href === 'string' &&
-              item.href.startsWith('https://') &&
-              typeof item.label === 'string' &&
-              typeof item.domain === 'string',
-          )
-          .map((item) => ({ label: item.label, href: item.href, domain: item.domain }));
-      }
-    } catch {
-      links = [];
-    }
-    try {
-      const parsedAtts = JSON.parse(row.attachments_json);
-      if (Array.isArray(parsedAtts)) {
-        attachments = parsedAtts
-          .filter(
-            (item): item is { id: string; name: string } =>
-              isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string',
-          )
-          .map((item) => ({
-            id: item.id,
-            name: item.name,
-            href: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/files/${encodeURIComponent(item.id)}`,
-          }));
-      }
-    } catch {
-      attachments = [];
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
+    const safeReceiptId = encodeURIComponent(row.id);
+    const links = parseJsonArray(row.links_json)
+      .filter(
+        (item): item is { label: string; href: string; domain: string } =>
+          isRecord(item) &&
+          typeof item.href === 'string' &&
+          item.href.startsWith('https://') &&
+          typeof item.label === 'string' &&
+          typeof item.domain === 'string',
+      )
+      .map(({ label, href, domain }) => ({ label, href, domain }));
+    const attachments = parseJsonArray(row.attachments_json)
+      .filter(
+        (item): item is { id: string; name: string } =>
+          isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string',
+      )
+      .map(({ id, name }) => ({
+        id,
+        name,
+        href: `/browser/${safeErrandId}/receipts/${safeReceiptId}/files/${encodeURIComponent(id)}`,
+      }));
     return {
       id: row.id,
       subject: stripUnsafeChars(row.subject) || 'Receipt',
       senderDomain: stripUnsafeChars(row.merchant_domain),
-      receivedLabel: formatPrincipalInstantWith(resolvedClock, row.received_at),
-      ...(row.sanitized_html_path
-        ? { previewHref: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/preview` }
-        : {}),
-      forwardHref: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/forward`,
+      receivedLabel: fmtTime(resolvedClock, row.received_at),
+      ...(row.sanitized_html_path ? { previewHref: `/browser/${safeErrandId}/receipts/${safeReceiptId}/preview` } : {}),
+      forwardHref: `/browser/${safeErrandId}/receipts/${safeReceiptId}/forward`,
       links,
       attachments,
     };
   });
 }
 
+function toIndexRow(
+  errand: BrowserErrandRow,
+  receiptCounts: ReadonlyMap<string, number>,
+  detail: string,
+  urgent: boolean,
+): ErrandIndexRow {
+  const parts = parseUrlParts(errand.current_url);
+  return {
+    id: errand.id,
+    title: stripUnsafeChars(errand.title) || parts.site || 'Browser errand',
+    site: parts.site,
+    statusLabel: CONTROLLER_LABELS[errand.controller],
+    detail,
+    identityContext: errand.identity_context,
+    href: `/browser/${encodeURIComponent(errand.id)}`,
+    receiptCount: receiptCounts.get(errand.id) ?? 0,
+    urgent,
+  };
+}
+
 async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
   const coordinator = new ErrandControlCoordinator(db);
-  const [
-    activeErrands,
-    completedErrands,
-    hasReceiptsTable,
-    hasDecisionsTable,
-    hasWatchesTable,
-    hasPrincipalAddressesTable,
-    unmatchedRows,
-  ] = await Promise.all([
-    coordinator.listActiveErrands(50),
-    coordinator.listRecentCompletedErrands(20),
-    db.hasTable('gws_ea_browser_receipts'),
-    db.hasTable('gws_ea_browser_decisions'),
-    db.hasTable('gws_ea_browser_watches'),
-    db.hasTable('gws_ea_principal_addresses'),
-    listUnmatchedReceipts(),
-  ]);
-
-  const displayedErrandIds = [...activeErrands.map((e) => e.id), ...completedErrands.map((e) => e.id)];
+  const [activeErrands, completedErrands, hasReceipts, hasDecisions, hasWatches, hasEmails, unmatchedRows] =
+    await Promise.all([
+      coordinator.listActiveErrands(50),
+      coordinator.listRecentCompletedErrands(20),
+      db.hasTable('gws_ea_browser_receipts'),
+      db.hasTable('gws_ea_browser_decisions'),
+      db.hasTable('gws_ea_browser_watches'),
+      db.hasTable('gws_ea_principal_addresses'),
+      listUnmatchedReceipts(),
+    ]);
+  const ids = [...activeErrands, ...completedErrands].map((e) => e.id);
   const [counts, openDecisionRows, watchRows, principalEmailRows] = await Promise.all([
-    hasReceiptsTable && displayedErrandIds.length > 0
+    hasReceipts && ids.length > 0
       ? db.all<{ errand_id: string; count: number }>(
-          `SELECT errand_id, COUNT(*) AS count FROM gws_ea_browser_receipts WHERE errand_id IN (${displayedErrandIds.map(() => '?').join(', ')}) GROUP BY errand_id`,
-          ...displayedErrandIds,
+          `SELECT errand_id, COUNT(*) AS count FROM gws_ea_browser_receipts WHERE errand_id IN (${ids.map(() => '?').join(', ')}) GROUP BY errand_id`,
+          ...ids,
         )
       : Promise.resolve([]),
-    hasDecisionsTable
+    hasDecisions
       ? db.all<{ errand_id: string }>("SELECT DISTINCT errand_id FROM gws_ea_browser_decisions WHERE status = 'open'")
       : Promise.resolve([]),
-    hasWatchesTable
-      ? db.all<{
-          id: string;
-          job_id: string;
-          site: string;
-          status: WatchStatus;
-          next_check_at: string | null;
-        }>(
+    hasWatches
+      ? db.all<{ id: string; job_id: string; site: string; status: WatchStatus; next_check_at: string | null }>(
           "SELECT id, job_id, site, status, next_check_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','triggered','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
         )
       : Promise.resolve([]),
-    hasPrincipalAddressesTable ? listPrincipalAddresses(db) : Promise.resolve([]),
+    hasEmails ? listPrincipalAddresses(db) : Promise.resolve([]),
   ]);
 
-  const receiptCounts = new Map<string, number>();
-  for (const row of counts) receiptCounts.set(row.errand_id, row.count);
-  const openDecisionErrands = new Set<string>(openDecisionRows.map((row) => row.errand_id));
-
+  const receiptCounts = new Map(counts.map((r) => [r.errand_id, r.count]));
+  const openDecisionErrands = new Set(openDecisionRows.map((r) => r.errand_id));
   const nowMs = Date.now();
   const needsYou: ErrandIndexRow[] = [];
   const active: ErrandIndexRow[] = [];
-
   for (const errand of activeErrands) {
-    const parts = parseUrlParts(errand.current_url);
     const urgent =
       openDecisionErrands.has(errand.id) ||
       errand.controller === 'awaiting_decision' ||
       errand.controller === 'principal_frozen' ||
       errand.controller === 'principal_interrupted';
-    const row: ErrandIndexRow = {
-      id: errand.id,
-      title: stripUnsafeChars(errand.title) || parts.site || 'Browser errand',
-      site: parts.site,
-      statusLabel: errandControllerLabel(errand.controller),
-      detail: formatRemainingTime(errand.hold_expires_at, nowMs),
-      identityContext: errand.identity_context,
-      href: `/browser/${encodeURIComponent(errand.id)}`,
-      receiptCount: receiptCounts.get(errand.id) ?? 0,
-      urgent,
-    };
-    if (urgent) needsYou.push(row);
-    else active.push(row);
+    const row = toIndexRow(errand, receiptCounts, formatRemainingTime(errand.hold_expires_at, nowMs), urgent);
+    (urgent ? needsYou : active).push(row);
   }
-
-  const recentCompleted: ErrandIndexRow[] = completedErrands.map((errand) => {
-    const parts = parseUrlParts(errand.current_url);
-    return {
-      id: errand.id,
-      title: stripUnsafeChars(errand.title) || parts.site || 'Browser errand',
-      site: parts.site,
-      statusLabel: errandControllerLabel(errand.controller),
-      detail: '',
-      identityContext: errand.identity_context,
-      href: `/browser/${encodeURIComponent(errand.id)}`,
-      receiptCount: receiptCounts.get(errand.id) ?? 0,
-      urgent: false,
-    };
-  });
-
-  const needsClock = watchRows.some((w) => w.next_check_at !== null) || unmatchedRows.length > 0;
-  const clock = needsClock ? await safePrincipalClock() : undefined;
-
-  const watches: WatchIndexRow[] = watchRows.map((w) => ({
-    id: w.id,
-    title: stripUnsafeChars(w.site) || 'Watch',
-    site: stripUnsafeChars(w.site),
-    status: w.status,
-    nextCheckLabel: w.next_check_at && clock ? `Next ${formatPrincipalInstantWith(clock, w.next_check_at)}` : '',
-    boundsLabel: '',
-    href: `/browser/${encodeURIComponent(w.job_id)}`,
-  }));
-
-  const unmatchedReceipts: UnmatchedReceiptIndexRow[] = unmatchedRows.map((row) => ({
-    id: row.id,
-    subject: stripUnsafeChars(row.subject) || 'Automated message',
-    senderAddress: stripUnsafeChars(row.senderAddress),
-    senderDomain: stripUnsafeChars(row.merchantDomain),
-    receivedLabel: clock ? formatPrincipalInstantWith(clock, row.receivedAt) : '',
-    forwardHref: `/browser/unmatched/receipts/${encodeURIComponent(row.id)}/forward`,
-    forwarded: row.forwardedAt !== null,
-  }));
-  const principalEmails = principalEmailRows.map((row) => row.email);
-
-  return { needsYou, active, watches, recentCompleted, unmatchedReceipts, principalEmails };
+  const recentCompleted = completedErrands.map((e) => toIndexRow(e, receiptCounts, '', false));
+  const clock =
+    watchRows.some((w) => w.next_check_at !== null) || unmatchedRows.length > 0
+      ? await safePrincipalClock()
+      : undefined;
+  return {
+    needsYou,
+    active,
+    watches: watchRows.map((w) => ({
+      id: w.id,
+      title: stripUnsafeChars(w.site) || 'Watch',
+      site: stripUnsafeChars(w.site),
+      status: w.status,
+      nextCheckLabel: w.next_check_at && clock ? `Next ${fmtTime(clock, w.next_check_at)}` : '',
+      boundsLabel: '',
+      href: `/browser/${encodeURIComponent(w.job_id)}`,
+    })),
+    recentCompleted,
+    unmatchedReceipts: unmatchedRows.map((row) => ({
+      id: row.id,
+      subject: stripUnsafeChars(row.subject) || 'Automated message',
+      senderAddress: stripUnsafeChars(row.senderAddress),
+      senderDomain: stripUnsafeChars(row.merchantDomain),
+      receivedLabel: clock ? fmtTime(clock, row.receivedAt) : '',
+      forwardHref: `/browser/unmatched/receipts/${encodeURIComponent(row.id)}/forward`,
+      forwarded: row.forwardedAt !== null,
+    })),
+    principalEmails: principalEmailRows.map((r) => r.email),
+  };
 }
 
 function parseDecisionView(
@@ -450,9 +343,8 @@ function parseDecisionView(
       else if (typeof parsed.summary === 'string') question = stripUnsafeChars(parsed.summary);
       if (Array.isArray(parsed.options)) {
         for (const opt of parsed.options) {
-          if (typeof opt === 'string' && opt.trim()) {
-            options.push({ label: stripUnsafeChars(opt), value: opt });
-          } else if (isRecord(opt) && typeof opt.label === 'string' && opt.label.trim()) {
+          if (typeof opt === 'string' && opt.trim()) options.push({ label: stripUnsafeChars(opt), value: opt });
+          else if (isRecord(opt) && typeof opt.label === 'string' && opt.label.trim()) {
             options.push({
               label: stripUnsafeChars(opt.label),
               value: typeof opt.value === 'string' ? opt.value : opt.label,
@@ -471,18 +363,8 @@ function parseDecisionView(
     title,
     question,
     options,
-    expiresLabel: clock && decision.expires_at ? formatPrincipalInstantWith(clock, decision.expires_at) : '',
+    expiresLabel: clock && decision.expires_at ? fmtTime(clock, decision.expires_at) : '',
   };
-}
-
-interface ParsedMultipartFile {
-  readonly filename: string;
-  readonly data: Buffer;
-}
-
-interface ParsedMultipartUpload {
-  readonly fields: ReadonlyMap<string, string>;
-  readonly files: readonly ParsedMultipartFile[];
 }
 
 function extractMultipartBoundary(contentType: string): string | undefined {
@@ -491,46 +373,40 @@ function extractMultipartBoundary(contentType: string): string | undefined {
   return boundary && boundary.length <= 128 ? boundary : undefined;
 }
 
-function parseMultipartFormData(body: Buffer, boundary: string): ParsedMultipartUpload {
+function parseMultipartFormData(body: Buffer, boundary: string) {
   const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const headerSep = Buffer.from('\r\n\r\n', 'latin1');
   const fields = new Map<string, string>();
-  const files: ParsedMultipartFile[] = [];
-
+  const files: Array<{ readonly filename: string; readonly data: Buffer }> = [];
   let offset = body.indexOf(delimiter);
   if (offset === -1) throw new InvalidSubmission();
-
   while (offset !== -1) {
     const start = offset + delimiter.length;
-    if (body[start] === DASH_BYTE && body[start + 1] === DASH_BYTE) break;
-    const partStart = body[start] === CR_BYTE && body[start + 1] === LF_BYTE ? start + 2 : start;
+    if (body[start] === 0x2d && body[start + 1] === 0x2d) break;
+    const partStart = body[start] === 0x0d && body[start + 1] === 0x0a ? start + 2 : start;
     const nextOffset = body.indexOf(delimiter, partStart);
     if (nextOffset === -1) throw new InvalidSubmission();
-    let partEnd = nextOffset;
-    if (partEnd >= 2 && body[partEnd - 2] === CR_BYTE && body[partEnd - 1] === LF_BYTE) partEnd -= 2;
-
-    const headerEnd = body.indexOf(Buffer.from('\r\n\r\n', 'latin1'), partStart);
+    const partEnd =
+      nextOffset >= 2 && body[nextOffset - 2] === 0x0d && body[nextOffset - 1] === 0x0a ? nextOffset - 2 : nextOffset;
+    const headerEnd = body.indexOf(headerSep, partStart);
     if (headerEnd === -1 || headerEnd >= partEnd) throw new InvalidSubmission();
-    const headerText = body.subarray(partStart, headerEnd).toString('utf8');
+    const dispLine = body
+      .subarray(partStart, headerEnd)
+      .toString('utf8')
+      .split('\r\n')
+      .find((line) => line.toLowerCase().startsWith('content-disposition:'));
+    const nameMatch = dispLine ? /\bname="([^"]+)"/u.exec(dispLine) : null;
+    if (!dispLine || !nameMatch) throw new InvalidSubmission();
     const content = body.subarray(headerEnd + 4, partEnd);
-
-    const dispLine = headerText.split('\r\n').find((line) => line.toLowerCase().startsWith('content-disposition:'));
-    if (!dispLine) throw new InvalidSubmission();
-    const nameMatch = /\bname="([^"]+)"/u.exec(dispLine);
-    if (!nameMatch) throw new InvalidSubmission();
-    const fieldName = nameMatch[1];
     const filenameMatch = /\bfilename="([^"]*)"/u.exec(dispLine);
-
     if (filenameMatch) {
-      const filename = filenameMatch[1];
-      if (!isSafeAttachmentName(filename)) throw new InvalidSubmission();
-      files.push({ filename, data: content });
+      if (!isSafeAttachmentName(filenameMatch[1])) throw new InvalidSubmission();
+      files.push({ filename: filenameMatch[1], data: content });
     } else {
-      fields.set(fieldName, content.toString('utf8'));
+      fields.set(nameMatch[1], content.toString('utf8'));
     }
-
     offset = nextOffset;
   }
-
   return { fields, files };
 }
 
@@ -543,54 +419,244 @@ async function readBoundedMultipartBody(request: IncomingMessage): Promise<Buffe
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    const value: unknown = chunk;
-    if (!(value instanceof Uint8Array)) throw new InvalidSubmission();
-    total += value.byteLength;
+    if (!(chunk instanceof Uint8Array)) throw new InvalidSubmission();
+    total += chunk.byteLength;
     if (total > limit) throw new InvalidSubmission();
-    chunks.push(Buffer.from(value));
+    chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks, total);
 }
 
-function outcomeMessageForSettlement(
-  settled: SettleTakeoverResult,
-  current: ChallengeStop,
-  assistantFirstName: string,
-): string {
-  const status = settled.transitioned ? settled.outcome : current.status;
-  const site = stripUnsafeChars(current.site).replace(/^www\./u, '');
-  const subject = assistantFirstName === 'Your assistant' ? 'Your assistant' : assistantFirstName;
-  switch (status) {
-    case 'handed_back':
-      return `${subject} picked up where you left off on ${site}.`;
-    case 'cancelled':
-      return `${subject} stopped waiting on ${site}.`;
-    default:
-      return takeoverCardResolution(status);
+function parseEpoch(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && /^\d+$/u.test(raw)) return Number(raw);
+  throw new InvalidSubmission();
+}
+
+async function handleFileChooserUpload(
+  request: IncomingMessage,
+  response: ServerResponse,
+  errandId: string,
+  options: TakeoverPageHandlerOptions,
+): Promise<void> {
+  const origin = request.headers.origin;
+  const secFetchSite = request.headers['sec-fetch-site'];
+  const contentType = request.headers['content-type'];
+  if (origin !== `https://${options.hostname}` || (secFetchSite !== undefined && secFetchSite !== 'same-origin')) {
+    return refuse(response);
+  }
+  const boundary = typeof contentType === 'string' ? extractMultipartBoundary(contentType) : undefined;
+  if (!boundary) return refuse(response);
+  const upload = parseMultipartFormData(await readBoundedMultipartBody(request), boundary);
+  if (FORBIDDEN_UPLOAD_KEYS.some((key) => upload.fields.has(key))) return refuse(response);
+  const modalId = upload.fields.get('modalId') ?? '';
+  const epochRaw = upload.fields.get('epoch') ?? '';
+  const epoch = /^\d+$/u.test(epochRaw) ? Number(epochRaw) : NaN;
+  const totalBytes = upload.files.reduce((sum, f) => sum + f.data.byteLength, 0);
+  if (!modalId || !Number.isInteger(epoch) || upload.files.length === 0 || totalBytes > MAX_FILECHOOSER_UPLOAD_BYTES) {
+    return refuse(response);
+  }
+  const errand = await new ErrandControlCoordinator(getDb()).getErrand(errandId);
+  const pendingModal = errandCockpit.getPendingFileChooser(errandId, modalId);
+  const activePage = errandCockpit.getActivePage(errandId);
+  if (
+    !errand ||
+    errand.controller !== 'principal' ||
+    errand.control_epoch !== epoch ||
+    !pendingModal ||
+    !activePage ||
+    activePage.isClosed() ||
+    (!pendingModal.isMultiple && upload.files.length > 1)
+  ) {
+    return refuse(response);
+  }
+  const configuredRoot = browserRoot();
+  const stagingRoot =
+    options.stagingDir ??
+    (configuredRoot
+      ? profileBrowserPaths(configuredRoot, errand.identity_context === 'principal' ? 'principal' : 'assistant')
+          .stagingDir
+      : undefined);
+  if (!stagingRoot) return refuse(response);
+  await ensurePrivateDirectory(stagingRoot);
+  const batchDir = path.join(stagingRoot, `takeover-upload-${randomUUID()}`);
+  await ensurePrivateDirectory(batchDir);
+
+  const staged: Array<{ readonly path: string; readonly remove: () => Promise<void> }> = [];
+  try {
+    for (const file of upload.files) {
+      const targetPath = path.join(batchDir, file.filename);
+      const fd = await open(
+        targetPath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        await fd.writeFile(file.data);
+        await fd.sync();
+      } finally {
+        await fd.close();
+      }
+      staged.push({
+        path: targetPath,
+        remove: async () => {
+          await unlink(targetPath).catch(() => undefined);
+          await rmdir(batchDir).catch(() => undefined);
+        },
+      });
+    }
+    for (const entry of staged) retainBrowserUpload(activePage, entry);
+    const resolved = await errandCockpit.resolveFileChooser({
+      errandId,
+      modalId,
+      expectedEpoch: epoch,
+      filePaths: staged.map((e) => e.path),
+    });
+    if (!resolved.ok) {
+      await Promise.all(staged.map((e) => e.remove()));
+      return refuse(response);
+    }
+    sendJson(response, 200, { ok: true, count: staged.length });
+  } catch (error) {
+    await Promise.all(staged.map((e) => e.remove()));
+    throw error;
+  }
+}
+
+async function handleErrandAction(
+  response: ServerResponse,
+  errandId: string,
+  action: string,
+  data: Record<string, unknown>,
+): Promise<void> {
+  const replyOk = (
+    res: { ok: true; errand: BrowserErrandRow } | { ok: false; reason: string },
+    extra?: (e: BrowserErrandRow) => Record<string, unknown>,
+  ): void => {
+    if (res.ok)
+      sendJson(response, 200, {
+        ok: true,
+        controlEpoch: res.errand.control_epoch,
+        ...(extra ? extra(res.errand) : {}),
+      });
+    else sendJson(response, 409, { ok: false, error: res.reason });
+  };
+  switch (action) {
+    case 'claim': {
+      const r = await beginErrandTakeoverClaim({ errandId, expectedEpoch: parseEpoch(data.epoch) });
+      if (r.status === 'claimed') {
+        sendJson(response, 200, { status: 'claimed', controlEpoch: r.errand.control_epoch, scoped3ds: r.scoped3ds });
+      } else if (r.status === 'confirm_cancel_payment') {
+        sendJson(response, 200, {
+          status: 'confirm_cancel_payment',
+          controlEpoch: r.errand.control_epoch,
+          intentId: r.payment.intentId,
+          amountLabel: r.payment.amountLabel,
+          site: r.payment.site,
+        });
+      } else {
+        sendJson(response, 409, { status: 'rejected', error: r.reason });
+      }
+      return;
+    }
+    case 'claim-confirm': {
+      const r = await confirmErrandClaimWithPaymentCancel({ errandId, expectedEpoch: parseEpoch(data.epoch) });
+      sendJson(
+        response,
+        r.status === 'claimed' ? 200 : 409,
+        r.status === 'claimed'
+          ? { status: 'claimed', controlEpoch: r.errand.control_epoch, scoped3ds: r.scoped3ds }
+          : { status: 'failed', error: r.reason },
+      );
+      return;
+    }
+    case 'claim-abort':
+      return replyOk(await abortErrandTakeoverClaim({ errandId, expectedEpoch: parseEpoch(data.epoch) }), (e) => ({
+        controller: e.controller,
+      }));
+    case 'claim-device':
+      return replyOk(await claimErrandControlOnDevice({ errandId, expectedEpoch: parseEpoch(data.epoch) }));
+    case 'resume':
+      return replyOk(await resumeErrandControl({ errandId, expectedEpoch: parseEpoch(data.epoch) }));
+    case 'handback': {
+      const mode = data.mode;
+      if (mode !== 'continue' && mode !== 'finished' && mode !== 'keep_paused' && mode !== 'cancel') {
+        throw new InvalidSubmission();
+      }
+      return replyOk(
+        await handbackErrand({
+          errandId,
+          expectedEpoch: parseEpoch(data.epoch),
+          mode: mode as ErrandHandbackMode,
+          possibleSubmission: data.possibleSubmission === true,
+        }),
+        (e) => ({ controller: e.controller, effectState: e.effect_state }),
+      );
+    }
+    case 'decide': {
+      const decisionId = typeof data.decisionId === 'string' ? data.decisionId : '';
+      const choice = typeof data.choice === 'string' ? data.choice : '';
+      const customText = typeof data.customText === 'string' ? data.customText : undefined;
+      if (!decisionId || (!choice && !customText)) throw new InvalidSubmission();
+      return replyOk(
+        await answerErrandDecision({
+          errandId,
+          decisionId,
+          expectedEpoch: parseEpoch(data.epoch),
+          answer: { choice, ...(customText ? { customText } : {}) },
+          source: 'web',
+        }),
+        (e) => ({ controller: e.controller }),
+      );
+    }
+    case 'open-principal': {
+      const spawned = await spawnPrincipalErrandFromCurrent({
+        sourceErrandId: errandId,
+        currentUrl: typeof data.url === 'string' ? data.url : '',
+      });
+      sendJson(
+        response,
+        spawned.ok ? 200 : 400,
+        spawned.ok
+          ? { ok: true, errandId: spawned.errand.id, href: `/browser/${encodeURIComponent(spawned.errand.id)}` }
+          : { ok: false, error: spawned.reason },
+      );
+      return;
+    }
+    case 'watch-action': {
+      const watchId = typeof data.watchId === 'string' ? data.watchId : '';
+      const op = data.op;
+      if (!watchId || (op !== 'pause' && op !== 'cancel' && op !== 'rearm')) throw new InvalidSubmission();
+      const db = getDb();
+      if (!(await db.hasTable('gws_ea_browser_watches'))) return refuse(response);
+      const nextStatus = op === 'pause' ? 'blocked' : op === 'rearm' ? 'armed' : 'cancelled';
+      await db.run(
+        'UPDATE gws_ea_browser_watches SET status = ?, updated_at = ? WHERE id = ? AND job_id = ?',
+        nextStatus,
+        new Date().toISOString(),
+        watchId,
+        errandId,
+      );
+      sendJson(response, 200, { ok: true, watchId, status: nextStatus });
+    }
   }
 }
 
 /** Serves the principal-only `/browser` mount; re-checks verified principal identity on every request. */
 export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): RequestListener {
-  const hasLiveSession = options.hasLiveSession ?? ((id: string) => takeoverSessions.hasLiveSession(id));
   const hasLiveErrand = options.hasLiveErrand ?? ((id: string) => errandCockpit.hasLiveErrand(id));
-  const settle =
-    options.settle ?? ((stopId: string, target: ActiveTakeoverTerminalStatus) => settleActiveTakeover(stopId, target));
   const loadShell = options.readShell ?? readShell;
 
   return (request, response) => {
     const serve = async (): Promise<void> => {
       const route = (request.url ?? '').split('?', 1)[0];
       const method = request.method ?? '';
+      const isAuthed = (): Promise<boolean> => isPrincipalRequest(request, options.hostname, options.identity);
 
-      const receiptPreviewMatch = RECEIPT_PREVIEW_ROUTE.exec(route);
-      if (receiptPreviewMatch) {
-        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
-          return refuseSandboxed(response);
-        }
-        const [, scope, receiptId] = receiptPreviewMatch;
-        const html = await readReceiptPreviewHtml(scope, receiptId, options.receiptsRootDir);
+      const previewMatch = RECEIPT_PREVIEW_ROUTE.exec(route);
+      if (previewMatch) {
+        if ((method !== 'GET' && method !== 'HEAD') || !(await isAuthed())) return refuseSandboxed(response);
+        const html = await readReceiptPreviewHtml(previewMatch[1], previewMatch[2], options.receiptsRootDir);
         if (html === undefined) return refuseSandboxed(response);
         const body = Buffer.from(html, 'utf8');
         response.writeHead(200, {
@@ -606,20 +672,15 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      const receiptFileMatch = RECEIPT_FILE_ROUTE.exec(route);
-      if (receiptFileMatch) {
-        if (method !== 'GET' && method !== 'HEAD') return refuseSandboxed(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) {
-          return refuseSandboxed(response);
-        }
-        const [, scope, receiptId, attachmentId] = receiptFileMatch;
-        const file = await readReceiptAttachmentFile(scope, receiptId, attachmentId, options.receiptsRootDir);
+      const fileMatch = RECEIPT_FILE_ROUTE.exec(route);
+      if (fileMatch) {
+        if ((method !== 'GET' && method !== 'HEAD') || !(await isAuthed())) return refuseSandboxed(response);
+        const file = await readReceiptAttachmentFile(fileMatch[1], fileMatch[2], fileMatch[3], options.receiptsRootDir);
         if (!file) return refuseSandboxed(response);
-        const safeDispositionName = file.filename.replace(/["\\\r\n]/gu, '_');
         response.writeHead(200, {
           'cache-control': 'no-store, no-transform',
           'content-type': file.mimeType,
-          'content-disposition': `attachment; filename="${safeDispositionName}"`,
+          'content-disposition': `attachment; filename="${file.filename.replace(/["\\\r\n]/gu, '_')}"`,
           'content-length': String(file.bytes.byteLength),
           'content-security-policy': RECEIPT_FILE_CSP,
           'referrer-policy': 'no-referrer',
@@ -629,25 +690,22 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         return;
       }
 
-      const receiptForwardMatch = RECEIPT_FORWARD_ROUTE.exec(route);
-      if (receiptForwardMatch) {
-        if (method !== 'POST') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        if (!sameOriginJson(request, options.hostname)) return refuse(response);
-        const [, scope, receiptId] = receiptForwardMatch;
-        if (!(await hasReceiptInScope(scope, receiptId))) return refuse(response);
-
+      const forwardMatch = RECEIPT_FORWARD_ROUTE.exec(route);
+      if (forwardMatch) {
+        if (method !== 'POST' || !(await isAuthed()) || !sameOriginJson(request, options.hostname)) {
+          return refuse(response);
+        }
+        if (!(await hasReceiptInScope(forwardMatch[1], forwardMatch[2]))) return refuse(response);
         const data = await readSubmission(request);
         const to = typeof data.to === 'string' && data.to.trim() !== '' ? data.to.trim() : undefined;
         const forwarded = await forwardPrivateReceiptToPrincipal({
-          receiptId,
+          receiptId: forwardMatch[2],
           ...(to ? { to } : {}),
           ...(options.forwardGmail ? { gmail: options.forwardGmail } : {}),
           ...(options.receiptsRootDir ? { browserRootDir: options.receiptsRootDir } : {}),
         });
         if (!forwarded.ok) {
-          const status = forwarded.code === 'unverified_recipient' ? 403 : 400;
-          sendJson(response, status, {
+          sendJson(response, forwarded.code === 'unverified_recipient' ? 403 : 400, {
             ok: false,
             code: forwarded.code,
             error: forwarded.message,
@@ -668,414 +726,84 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
 
       const fileChooserMatch = FILECHOOSER_ROUTE.exec(route);
       if (fileChooserMatch) {
-        if (method !== 'POST') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        const origin = request.headers.origin;
-        const secFetchSite = request.headers['sec-fetch-site'];
-        if (origin !== `https://${options.hostname}`) return refuse(response);
-        if (secFetchSite !== undefined && secFetchSite !== 'same-origin') return refuse(response);
-        const contentType = request.headers['content-type'];
-        if (typeof contentType !== 'string') return refuse(response);
-        const boundary = extractMultipartBoundary(contentType);
-        if (!boundary) return refuse(response);
-
-        const errandId = fileChooserMatch[1];
-        const rawBody = await readBoundedMultipartBody(request);
-        const upload = parseMultipartFormData(rawBody, boundary);
-
-        // Explicitly reject host-path parameters; raw uploaded bytes only.
-        for (const forbiddenKey of ['path', 'paths', 'filePath', 'filePaths', 'hostPath']) {
-          if (upload.fields.has(forbiddenKey)) return refuse(response);
-        }
-
-        const modalId = upload.fields.get('modalId') ?? '';
-        const epochRaw = upload.fields.get('epoch') ?? '';
-        const epoch = /^\d+$/u.test(epochRaw) ? Number(epochRaw) : NaN;
-        if (!modalId || !Number.isInteger(epoch) || upload.files.length === 0) return refuse(response);
-
-        let totalFileBytes = 0;
-        for (const file of upload.files) totalFileBytes += file.data.byteLength;
-        if (totalFileBytes > MAX_FILECHOOSER_UPLOAD_BYTES) return refuse(response);
-
-        const coordinator = new ErrandControlCoordinator(getDb());
-        const errand = await coordinator.getErrand(errandId);
-        if (!errand || errand.controller !== 'principal' || errand.control_epoch !== epoch) return refuse(response);
-
-        const pendingModal = errandCockpit.getPendingFileChooser(errandId, modalId);
-        const activePage = errandCockpit.getActivePage(errandId);
-        if (!pendingModal || !activePage || activePage.isClosed()) return refuse(response);
-        if (!pendingModal.isMultiple && upload.files.length > 1) return refuse(response);
-
-        const configuredRoot = browserRoot();
-        const stagingRoot =
-          options.stagingDir ??
-          (configuredRoot
-            ? profileBrowserPaths(configuredRoot, errand.identity_context === 'principal' ? 'principal' : 'assistant')
-                .stagingDir
-            : undefined);
-        if (!stagingRoot) return refuse(response);
-        await ensurePrivateDirectory(stagingRoot);
-        const batchDir = path.join(stagingRoot, `takeover-upload-${randomUUID()}`);
-        await ensurePrivateDirectory(batchDir);
-
-        const stagedEntries: Array<{ readonly path: string; readonly remove: () => Promise<void> }> = [];
-        try {
-          for (const file of upload.files) {
-            const targetPath = path.join(batchDir, file.filename);
-            const handleFd = await open(
-              targetPath,
-              constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-              0o600,
-            );
-            try {
-              await handleFd.writeFile(file.data);
-              await handleFd.sync();
-            } finally {
-              await handleFd.close();
-            }
-            stagedEntries.push({
-              path: targetPath,
-              remove: async () => {
-                await unlink(targetPath).catch(() => undefined);
-                await rmdir(batchDir).catch(() => undefined);
-              },
-            });
-          }
-          for (const entry of stagedEntries) retainBrowserUpload(activePage, entry);
-          const resolved = await errandCockpit.resolveFileChooser({
-            errandId,
-            modalId,
-            expectedEpoch: epoch,
-            filePaths: stagedEntries.map((entry) => entry.path),
-          });
-          if (!resolved.ok) {
-            await Promise.all(stagedEntries.map((entry) => entry.remove()));
-            return refuse(response);
-          }
-          sendJson(response, 200, { ok: true, count: stagedEntries.length });
-          return;
-        } catch (error) {
-          await Promise.all(stagedEntries.map((entry) => entry.remove()));
-          throw error;
-        }
+        if (method !== 'POST' || !(await isAuthed())) return refuse(response);
+        return handleFileChooserUpload(request, response, fileChooserMatch[1], options);
       }
 
       const statusMatch = STATUS_ROUTE.exec(route);
       if (statusMatch) {
-        if (method !== 'GET') return refuse(response);
         const secFetchSite = request.headers['sec-fetch-site'];
-        if (secFetchSite !== undefined && secFetchSite !== 'same-origin') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        const id = statusMatch[1];
+        if (method !== 'GET' || (secFetchSite !== undefined && secFetchSite !== 'same-origin') || !(await isAuthed())) {
+          return refuse(response);
+        }
         const db = getDb();
         if (await db.hasTable('gws_ea_browser_errands')) {
           const coordinator = new ErrandControlCoordinator(db);
-          const errand = await coordinator.getErrand(id);
+          const errand = await coordinator.getErrand(statusMatch[1]);
           if (errand) {
-            const openDecision = await coordinator.getOpenDecision(id);
-            const payload = {
-              kind: 'errand',
-              errandId: errand.id,
-              controller: errand.controller,
-              controlEpoch: errand.control_epoch,
-              privateMode: errand.private_mode === 1,
-              effectState: errand.effect_state,
-              live: hasLiveErrand(id),
-              holdExpiresAt: errand.hold_expires_at,
-              openDecision: openDecision ? { id: openDecision.id, kind: openDecision.kind } : null,
-            };
+            const openDecision = await coordinator.getOpenDecision(errand.id);
             response.writeHead(200, {
               ...pageHeaders(),
               'content-type': 'application/json; charset=utf-8',
               'cross-origin-resource-policy': 'same-origin',
             });
-            response.end(JSON.stringify(payload));
+            response.end(
+              JSON.stringify({
+                kind: 'errand',
+                errandId: errand.id,
+                controller: errand.controller,
+                controlEpoch: errand.control_epoch,
+                privateMode: errand.private_mode === 1,
+                effectState: errand.effect_state,
+                live: hasLiveErrand(errand.id),
+                holdExpiresAt: errand.hold_expires_at,
+                openDecision: openDecision ? { id: openDecision.id, kind: openDecision.kind } : null,
+              }),
+            );
             return;
           }
-        }
-        if (TAKEOVER_ID_PATTERN.test(id)) {
-          const stop = await getChallengeStopByTakeoverId(db, id);
-          if (!stop) return refuse(response);
-          const live = stop.status === 'active' && hasLiveSession(id);
-          const payload = live
-            ? { state: 'active', status: 'active', expiresAt: stop.expires_at }
-            : { state: 'ended', status: stop.status === 'active' ? 'disconnected' : stop.status };
-          response.writeHead(200, {
-            ...pageHeaders(),
-            'content-type': 'application/json; charset=utf-8',
-            'cross-origin-resource-policy': 'same-origin',
-          });
-          response.end(JSON.stringify(payload));
-          return;
         }
         return refuse(response);
       }
 
-      const errandActionMatch = ERRAND_ACTION_ROUTE.exec(route);
-      if (errandActionMatch) {
-        if (method !== 'POST') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        if (!sameOriginJson(request, options.hostname)) return refuse(response);
-        const data = await readSubmission(request);
-        const errandId = errandActionMatch[1];
-        const action = errandActionMatch[2];
-        const parseEpoch = (): number => {
-          const raw = data.epoch;
-          if (typeof raw === 'number' && Number.isInteger(raw) && raw > 0) return raw;
-          if (typeof raw === 'string' && /^\d+$/u.test(raw)) return Number(raw);
-          throw new InvalidSubmission();
-        };
-
-        switch (action) {
-          case 'claim': {
-            const result = await beginErrandTakeoverClaim({ errandId, expectedEpoch: parseEpoch() });
-            if (result.status === 'claimed') {
-              sendJson(response, 200, {
-                status: 'claimed',
-                controlEpoch: result.errand.control_epoch,
-                scoped3ds: result.scoped3ds,
-              });
-              return;
-            }
-            if (result.status === 'confirm_cancel_payment') {
-              sendJson(response, 200, {
-                status: 'confirm_cancel_payment',
-                controlEpoch: result.errand.control_epoch,
-                intentId: result.payment.intentId,
-                amountLabel: result.payment.amountLabel,
-                site: result.payment.site,
-              });
-              return;
-            }
-            sendJson(response, 409, { status: 'rejected', error: result.reason });
-            return;
-          }
-          case 'claim-confirm': {
-            const result = await confirmErrandClaimWithPaymentCancel({ errandId, expectedEpoch: parseEpoch() });
-            if (result.status === 'claimed') {
-              sendJson(response, 200, {
-                status: 'claimed',
-                controlEpoch: result.errand.control_epoch,
-                scoped3ds: result.scoped3ds,
-              });
-              return;
-            }
-            sendJson(response, 409, { status: 'failed', error: result.reason });
-            return;
-          }
-          case 'claim-abort': {
-            const result = await abortErrandTakeoverClaim({ errandId, expectedEpoch: parseEpoch() });
-            if (result.ok) {
-              sendJson(response, 200, {
-                ok: true,
-                controller: result.errand.controller,
-                controlEpoch: result.errand.control_epoch,
-              });
-              return;
-            }
-            sendJson(response, 409, { ok: false, error: result.reason });
-            return;
-          }
-          case 'claim-device': {
-            const result = await claimErrandControlOnDevice({ errandId, expectedEpoch: parseEpoch() });
-            if (result.ok) {
-              sendJson(response, 200, { ok: true, controlEpoch: result.errand.control_epoch });
-              return;
-            }
-            sendJson(response, 409, { ok: false, error: result.reason });
-            return;
-          }
-          case 'resume': {
-            const result = await resumeErrandControl({ errandId, expectedEpoch: parseEpoch() });
-            if (result.ok) {
-              sendJson(response, 200, { ok: true, controlEpoch: result.errand.control_epoch });
-              return;
-            }
-            sendJson(response, 409, { ok: false, error: result.reason });
-            return;
-          }
-          case 'handback': {
-            const mode = data.mode;
-            if (mode !== 'continue' && mode !== 'finished' && mode !== 'keep_paused' && mode !== 'cancel') {
-              throw new InvalidSubmission();
-            }
-            const result = await handbackErrand({
-              errandId,
-              expectedEpoch: parseEpoch(),
-              mode: mode as ErrandHandbackMode,
-              possibleSubmission: data.possibleSubmission === true,
-            });
-            if (result.ok) {
-              sendJson(response, 200, {
-                ok: true,
-                controller: result.errand.controller,
-                controlEpoch: result.errand.control_epoch,
-                effectState: result.errand.effect_state,
-              });
-              return;
-            }
-            sendJson(response, 409, { ok: false, error: result.reason });
-            return;
-          }
-          case 'decide': {
-            const decisionId = typeof data.decisionId === 'string' ? data.decisionId : '';
-            const choice = typeof data.choice === 'string' ? data.choice : '';
-            const customText = typeof data.customText === 'string' ? data.customText : undefined;
-            if (!decisionId || (!choice && !customText)) throw new InvalidSubmission();
-            const result = await answerErrandDecision({
-              errandId,
-              decisionId,
-              expectedEpoch: parseEpoch(),
-              answer: { choice, ...(customText ? { customText } : {}) },
-              source: 'web',
-            });
-            if (result.ok) {
-              sendJson(response, 200, {
-                ok: true,
-                controller: result.errand.controller,
-                controlEpoch: result.errand.control_epoch,
-              });
-              return;
-            }
-            sendJson(response, 409, { ok: false, error: result.reason });
-            return;
-          }
-          case 'open-principal': {
-            const targetUrl = typeof data.url === 'string' ? data.url : '';
-            const spawned = await spawnPrincipalErrandFromCurrent({ sourceErrandId: errandId, currentUrl: targetUrl });
-            if (spawned.ok) {
-              sendJson(response, 200, {
-                ok: true,
-                errandId: spawned.errand.id,
-                href: `/browser/${encodeURIComponent(spawned.errand.id)}`,
-              });
-              return;
-            }
-            sendJson(response, 400, { ok: false, error: spawned.reason });
-            return;
-          }
-          case 'watch-action': {
-            const watchId = typeof data.watchId === 'string' ? data.watchId : '';
-            const op = data.op;
-            if (!watchId || (op !== 'pause' && op !== 'cancel' && op !== 'rearm')) throw new InvalidSubmission();
-            const db = getDb();
-            if (!(await db.hasTable('gws_ea_browser_watches'))) return refuse(response);
-            const nextStatus = op === 'pause' ? 'blocked' : op === 'rearm' ? 'armed' : 'cancelled';
-            await db.run(
-              'UPDATE gws_ea_browser_watches SET status = ?, updated_at = ? WHERE id = ? AND job_id = ?',
-              nextStatus,
-              new Date().toISOString(),
-              watchId,
-              errandId,
-            );
-            sendJson(response, 200, { ok: true, watchId, status: nextStatus });
-            return;
-          }
+      const actionMatch = ERRAND_ACTION_ROUTE.exec(route);
+      if (actionMatch) {
+        if (method !== 'POST' || !(await isAuthed()) || !sameOriginJson(request, options.hostname)) {
+          return refuse(response);
         }
+        return handleErrandAction(response, actionMatch[1], actionMatch[2], await readSubmission(request));
       }
 
-      const legacyActionMatch = LEGACY_ACTION_ROUTE.exec(route);
-      if (legacyActionMatch) {
-        if (method !== 'POST') return refuse(response);
-        if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-        if (!sameOriginJson(request, options.hostname)) return refuse(response);
-        const data = await readSubmission(request);
-        const keys = Object.keys(data);
-        if (keys.some((key) => key !== 'from')) throw new InvalidSubmission();
-        if (data.from !== undefined && data.from !== 'list' && data.from !== 'detail') throw new InvalidSubmission();
-
-        const takeoverId = legacyActionMatch[1];
-        const action = legacyActionMatch[2];
-        const stop = await getChallengeStopByTakeoverId(getDb(), takeoverId);
-        if (!stop) return refuse(response);
-
-        const shell = await loadShell();
-        const targetStatus: ActiveTakeoverTerminalStatus = action === 'hand-back' ? 'handed_back' : 'cancelled';
-        const settled = await settle(stop.id, targetStatus);
-        const fresh = (await getChallengeStopByTakeoverId(getDb(), takeoverId)) ?? stop;
-        const outcome = outcomeMessageForSettlement(settled, fresh, shell.assistantFirstName);
-        const nonce = pageNonce();
-
-        if (action === 'cancel' && data.from === 'list') {
-          const [active, sections] = await Promise.all([loadActiveRows(hasLiveSession), loadErrandSections()]);
-          const state: TakeoverPageState = { view: { kind: 'list', active, sections }, outcome, error: false };
-          sendPage(response, {
-            status: 200,
-            nonce,
-            location: '/browser',
-            saved: true,
-            body: renderTakeoverPage(state, shell, nonce),
-          });
-          return;
-        }
-
-        const endedLabel = await formatPrincipalInstant(fresh.ended_at ?? new Date().toISOString());
-        const state: TakeoverPageState = {
-          view: {
-            kind: 'ended',
-            item: {
-              takeoverId,
-              site: stripUnsafeChars(fresh.site),
-              status: fresh.status === 'active' ? targetStatus : fresh.status,
-              endedLabel,
-            },
-          },
-          outcome,
-          error: false,
-        };
-        sendPage(response, {
-          status: 200,
-          nonce,
-          location: `/browser/${takeoverId}`,
-          saved: true,
-          body: renderTakeoverPage(state, shell, nonce),
-        });
-        return;
+      if (
+        (method !== 'GET' && method !== 'HEAD') ||
+        (route !== '/browser' && !DETAIL_ROUTE.test(route)) ||
+        !(await isAuthed())
+      ) {
+        return refuse(response);
       }
-
-      if (method !== 'GET' && method !== 'HEAD') return refuse(response);
-      if (route !== '/browser' && !DETAIL_ROUTE.test(route)) return refuse(response);
-      if (!(await isPrincipalRequest(request, options.hostname, options.identity))) return refuse(response);
-
       const isHead = method === 'HEAD';
       const nonce = pageNonce();
 
       if (route === '/browser') {
-        if (isHead) {
-          sendPage(response, { status: 200, nonce, location: '/browser', body: undefined });
-          return;
-        }
-        const [shell, active, sections] = await Promise.all([
-          loadShell(),
-          loadActiveRows(hasLiveSession),
-          loadErrandSections(),
-        ]);
-        const state: TakeoverPageState = { view: { kind: 'list', active, sections }, outcome: '', error: false };
-        sendPage(response, {
+        if (isHead) return sendPage(response, { status: 200, nonce, location: '/browser', body: undefined });
+        const [shell, sections] = await Promise.all([loadShell(), loadErrandSections()]);
+        const state: TakeoverPageState = { view: { kind: 'list', sections }, outcome: '', error: false };
+        return sendPage(response, {
           status: 200,
           nonce,
           location: '/browser',
           body: renderTakeoverPage(state, shell, nonce),
         });
-        return;
       }
 
-      const detailMatch = DETAIL_ROUTE.exec(route);
-      if (!detailMatch) return refuse(response);
-      const id = detailMatch[1];
+      const id = DETAIL_ROUTE.exec(route)![1];
       const db = getDb();
-
       if (await db.hasTable('gws_ea_browser_errands')) {
         const coordinator = new ErrandControlCoordinator(db);
         const errand = await coordinator.getErrand(id);
         if (errand) {
           const liveTab = hasLiveErrand(id);
-          const isStaticState =
-            errand.controller === 'completed' ||
-            errand.controller === 'cancelled' ||
-            errand.controller === 'principal_paused' ||
-            errand.controller === 'principal_frozen' ||
-            errand.controller === 'principal_interrupted';
+          const isStatic = STATIC_CONTROLLERS.has(errand.controller);
           const clock = isHead ? undefined : await safePrincipalClock();
           const [shell, receipts, principalEmails, sleepingWatchRow] = isHead
             ? [undefined, [], [], undefined]
@@ -1084,98 +812,83 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 loadErrandReceipts(id, clock),
                 db
                   .hasTable('gws_ea_principal_addresses')
-                  .then((has) => (has ? listPrincipalAddresses(db).then((rows) => rows.map((row) => row.email)) : [])),
-                !liveTab && !isStaticState
-                  ? db.hasTable('gws_ea_browser_watches').then((has) =>
-                      has
-                        ? db.get<{
-                            id: string;
-                            status: WatchStatus;
-                            next_check_at: string | null;
-                            site: string;
-                          }>(
-                            "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','triggered','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
-                            id,
-                          )
-                        : undefined,
-                    )
+                  .then((has) => (has ? listPrincipalAddresses(db).then((rows) => rows.map((r) => r.email)) : [])),
+                !liveTab && !isStatic
+                  ? db
+                      .hasTable('gws_ea_browser_watches')
+                      .then((has) =>
+                        has
+                          ? db.get<{ id: string; status: WatchStatus; next_check_at: string | null; site: string }>(
+                              "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','triggered','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
+                              id,
+                            )
+                          : undefined,
+                      )
                   : Promise.resolve(undefined),
               ]);
           const urlParts = parseUrlParts(errand.current_url);
-
           const sleepingWatch = sleepingWatchRow
             ? {
                 watchId: sleepingWatchRow.id,
                 status: sleepingWatchRow.status,
                 boundsLabel: stripUnsafeChars(sleepingWatchRow.site),
-                nextCheckLabel: clock ? formatPrincipalInstantWith(clock, sleepingWatchRow.next_check_at) : '',
+                nextCheckLabel: clock ? fmtTime(clock, sleepingWatchRow.next_check_at) : '',
               }
             : undefined;
-
-          if (isStaticState || sleepingWatch) {
+          const common = {
+            errandId: errand.id,
+            title: stripUnsafeChars(errand.title) || urlParts.site || 'Browser errand',
+            goal: stripUnsafeChars(errand.goal),
+            site: urlParts.site,
+            currentUrl: errand.current_url ? stripUnsafeChars(errand.current_url) : '',
+            identityContext: errand.identity_context,
+            controller: errand.controller,
+            controlEpoch: errand.control_epoch,
+            effectState: errand.effect_state,
+            holdRemainingLabel: formatRemainingTime(errand.hold_expires_at, Date.now()),
+            receipts,
+            principalEmails,
+          };
+          if (isStatic || sleepingWatch) {
             const state: TakeoverPageState = {
               view: {
                 kind: 'errand-static',
                 item: {
-                  errandId: errand.id,
-                  title: stripUnsafeChars(errand.title) || urlParts.site || 'Browser errand',
-                  goal: stripUnsafeChars(errand.goal),
-                  site: urlParts.site,
-                  currentUrl: errand.current_url ? stripUnsafeChars(errand.current_url) : '',
-                  identityContext: errand.identity_context,
-                  controller: errand.controller,
-                  controlEpoch: errand.control_epoch,
-                  effectState: errand.effect_state,
-                  holdRemainingLabel: formatRemainingTime(errand.hold_expires_at, Date.now()),
-                  holdExpiresLabel: clock ? formatPrincipalInstantWith(clock, errand.hold_expires_at) : '',
-                  updatedLabel: clock ? formatPrincipalInstantWith(clock, errand.updated_at) : '',
-                  outcomeSummary: stripUnsafeChars(errand.goal),
-                  receipts,
-                  principalEmails,
+                  ...common,
+                  holdExpiresLabel: clock ? fmtTime(clock, errand.hold_expires_at) : '',
+                  updatedLabel: clock ? fmtTime(clock, errand.updated_at) : '',
+                  outcomeSummary: common.goal,
                   ...(sleepingWatch ? { watch: sleepingWatch } : {}),
                 },
               },
               outcome: '',
               error: false,
             };
-            sendPage(response, {
+            return sendPage(response, {
               status: 200,
               nonce,
               location: `/browser/${id}`,
               frameSrcSelf: receipts.length > 0,
               body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
             });
-            return;
           }
-
           const openDecision = isHead ? undefined : await coordinator.getOpenDecision(id);
           const state: TakeoverPageState = {
             view: {
               kind: 'errand-cockpit',
               item: {
-                errandId: errand.id,
-                title: stripUnsafeChars(errand.title) || urlParts.site || 'Browser errand',
-                goal: stripUnsafeChars(errand.goal),
-                site: urlParts.site,
+                ...common,
                 host: urlParts.host,
                 path: urlParts.path,
-                currentUrl: errand.current_url ? stripUnsafeChars(errand.current_url) : '',
-                identityContext: errand.identity_context,
-                controller: errand.controller,
-                controlEpoch: errand.control_epoch,
                 privateMode: errand.private_mode === 1,
-                effectState: errand.effect_state,
                 holdExpiresAt: errand.hold_expires_at ?? '',
-                holdRemainingLabel: formatRemainingTime(errand.hold_expires_at, Date.now()),
                 openDecision: parseDecisionView(openDecision, clock),
-                receipts,
-                principalEmails,
               },
             },
             outcome: '',
             error: false,
           };
-          sendPage(response, {
+          return sendPage(response, {
             status: 200,
             nonce,
             location: `/browser/${id}`,
@@ -1183,78 +896,17 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             frameSrcSelf: receipts.length > 0,
             body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
           });
-          return;
         }
       }
 
       const shell = isHead ? undefined : await loadShell();
-      const stop =
-        TAKEOVER_ID_PATTERN.test(id) && (await db.hasTable('gws_ea_browser_challenge_stops'))
-          ? await getChallengeStopByTakeoverId(db, id)
-          : undefined;
-
-      if (!stop) {
-        const state: TakeoverPageState = { view: { kind: 'not-found' }, outcome: '', error: false };
-        sendPage(response, {
-          status: 404,
-          nonce,
-          location: `/browser/${id}`,
-          body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
-        });
-        return;
-      }
-
-      if (stop.status === 'active' && hasLiveSession(id)) {
-        const addr = parseSafeDisplayAddress(stop);
-        const expiresLabel = shell ? await formatPrincipalInstant(stop.expires_at) : '';
-        const remainingLabel = shell ? formatRemainingTime(stop.expires_at, Date.now()) : '';
-        const state: TakeoverPageState = {
-          view: {
-            kind: 'takeover',
-            item: {
-              takeoverId: id,
-              site: stripUnsafeChars(stop.site),
-              host: addr.host,
-              path: addr.path,
-              siteChanged: addr.siteChanged,
-              expiresAt: stop.expires_at ?? '',
-              expiresLabel,
-              remainingLabel,
-            },
-          },
-          outcome: '',
-          error: false,
-        };
-        sendPage(response, {
-          status: 200,
-          nonce,
-          location: `/browser/${id}`,
-          connectWebsocketHost: options.hostname,
-          body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
-        });
-        return;
-      }
-
-      const effectiveStatus = stop.status === 'active' ? 'disconnected' : stop.status;
-      const endedLabel = shell ? await formatPrincipalInstant(stop.ended_at ?? stop.created_at) : '';
-      const state: TakeoverPageState = {
-        view: {
-          kind: 'ended',
-          item: {
-            takeoverId: id,
-            site: stripUnsafeChars(stop.site),
-            status: effectiveStatus,
-            endedLabel,
-          },
-        },
-        outcome: '',
-        error: false,
-      };
       sendPage(response, {
-        status: 200,
+        status: 404,
         nonce,
         location: `/browser/${id}`,
-        body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
+        body: shell
+          ? renderTakeoverPage({ view: { kind: 'not-found' }, outcome: '', error: false }, shell, nonce)
+          : undefined,
       });
     };
 

@@ -24,10 +24,10 @@ import {
   browserDelegateGuard,
   cancelBrowserJob,
   cancelBrowserJobInTransaction,
+  configureBrowserCancellation,
   finishBrowserJobCancellation,
   finishRequestedCancellation,
   readBrowserJob,
-  registerBrowserCancellationDelivery,
   sweepBrowserJobSessions,
 } from './cancel.js';
 import { getSession, updateSession } from '../../db/sessions.js';
@@ -62,7 +62,7 @@ beforeEach(async () => {
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,
   });
-  registerBrowserCancellationDelivery(() => queue);
+  configureBrowserCancellation(queue);
 });
 afterEach(async () => {
   delete process.env.GWS_EA_BROWSER_ROOT;
@@ -133,7 +133,6 @@ it('closes both idle and cancelled sessions at fourteen days while retaining the
     [cancelledJob.id, cancelledSession.id],
   ]) {
     await getDb().run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, jobId);
-    await getDb().run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, jobId);
     await getDb().run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, sessId);
   }
   await sweepBrowserJobSessions(new Date(now.getTime() - 1).toISOString());
@@ -151,7 +150,6 @@ it('keeps a session whose activity changed after inspection and never closes a p
   const store = new BrowserStore();
   const job = (await readBrowserJob(session.thread_id!))!.job;
   await store.db.run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
-  await store.db.run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
   await store.db.run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, session.id);
   const transaction = store.db.transaction.bind(store.db);
   const spy = vi.spyOn(store.db, 'transaction').mockImplementationOnce(async (operation) => {
@@ -162,7 +160,7 @@ it('keeps a session whose activity changed after inspection and never closes a p
   spy.mockRestore();
   expect((await getSession(session.id))?.status).toBe('active');
   await store.accept(job, session, 'queued', 'browser', {}, 90_000);
-  await store.db.run('UPDATE gws_ea_browser_jobs SET updated_at = ? WHERE id = ?', old, job.id);
+  await store.db.run('UPDATE gws_ea_browser_errands SET updated_at = ? WHERE id = ?', old, job.id);
   await updateSession(session.id, { last_active: old });
   await sweepBrowserJobSessions(new Date().toISOString(), store);
   expect((await getSession(session.id))?.status).toBe('active');
@@ -245,9 +243,8 @@ describe('cancelling a job with credential attempts', () => {
     await insert('disclosed', job.id, 'exposed');
     await insert('unused', job.id, 'saved');
     expect(await cancelBrowserJob(job.thread_id)).toMatchObject({ status: 'in_progress' });
-    expect(
-      await getDb().get('SELECT cancelled, cancel_requested FROM gws_ea_browser_jobs WHERE id = ?', job.id),
-    ).toEqual({ cancelled: 0, cancel_requested: 1 });
+    const store = new BrowserStore();
+    expect(await store.getJob(job.id)).toMatchObject({ cancelled: 0, cancel_requested: 1 });
     expect(await phases()).toEqual({ disclosed: 'exposed', unused: 'rejected' });
     expect(await readBrowserJob(job.thread_id)).toMatchObject({ state: 'working', held_sites: ['shop.example'] });
     const id = ids.get('disclosed')!;
@@ -263,15 +260,11 @@ describe('cancelling a job with credential attempts', () => {
     ]) {
       await advance();
       await finishRequestedCancellation(job.id, queue());
-      expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', job.id)).toEqual({
-        cancelled: 0,
-      });
+      expect((await store.getJob(job.id))?.cancelled).toBe(0);
     }
     await credentialAttempts.markRejected(id);
     await finishRequestedCancellation(job.id, queue());
-    expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', job.id)).toEqual({
-      cancelled: 1,
-    });
+    expect((await store.getJob(job.id))?.cancelled).toBe(1);
     expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases')).toEqual([]);
     expect(closed).toContain(job.id);
     expect(await cancelBrowserJob(job.thread_id)).toMatchObject({ status: 'already_cancelled' });
@@ -302,7 +295,6 @@ describe('cancelling a job with credential attempts', () => {
       old,
       job.id,
     );
-    await getDb().run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
     await getDb().run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, session.id);
     await sweepBrowserJobSessions(new Date().toISOString());
     expect((await getSession(session.id))?.status).toBe('active');
@@ -313,13 +305,6 @@ describe('cancelling a job with credential attempts', () => {
 });
 
 describe('an explicitly granted second agent group', () => {
-  const bounds = {
-    venue_id: 'bistro-ellery',
-    party_size: 2,
-    window_start: '2026-11-06T19:00:00-05:00',
-    window_end: '2026-11-06T21:00:00-05:00',
-  };
-
   let main: Session;
   let research: Session;
   let other: Session;
@@ -340,24 +325,22 @@ describe('an explicitly granted second agent group', () => {
   });
 
   it('isolates main and granted group jobs, manages its own jobs, and grants logins page access', async () => {
+    expect((await readBrowserJob(mainThread))?.job.source_agent_group_id).toBe('main');
     expect((await readBrowserJob(researchThread))?.job.source_agent_group_id).toBe('research');
     for (const [from, thread] of [
       [main, researchThread],
       [research, mainThread],
     ] as const) {
-      expect(refusal(await send(from, 'cancel_job', { thread }))).toBe(
-        'No delegated browser job exists for that thread.',
+      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: thread, operation: 'cancel' }))).toBe(
+        'You can manage only browser errands started by your own agent group.',
       );
-      expect(refusal(await send(from, 'reservation_bounds', { thread, ...bounds }))).toBe(
-        'No live browser job of yours exists for that thread.',
+      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: thread, operation: 'read' }))).toBe(
+        'You can manage only browser errands started by your own agent group.',
       );
     }
-    expect(await getDb().all('SELECT job_id FROM gws_ea_browser_reservation_bounds')).toEqual([]);
-    expect(await send(research, 'reservation_bounds', { thread: researchThread, ...bounds })).toMatchObject({
-      ok: true,
-      data: { status: 'recorded', thread: researchThread },
-    });
-    expect(await send(research, 'cancel_job', { thread: researchThread })).toMatchObject({
+    expect(
+      await send(research, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' }),
+    ).toMatchObject({
       ok: true,
       data: { status: 'cancelled' },
     });
@@ -394,25 +377,28 @@ describe('an explicitly granted second agent group', () => {
     });
     vi.mocked(browserAvailability).mockResolvedValue({ available: false, reason: 'chrome-missing' });
 
-    expect(refusal(await send(main, 'cancel_job', { thread: researchThread }))).toBe(
-      'No delegated browser job exists for that thread.',
+    expect(refusal(await send(main, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' }))).toBe(
+      'You can manage only browser errands started by your own agent group.',
     );
-    expect(refusal(await send(other, 'cancel_job', { thread: researchThread }))).toBe(
-      'Only an agent with browser access may manage browser jobs.',
-    );
-    expect(refusal(await send(session, 'cancel_job', { thread: researchThread }))).toBe(
-      'Only an agent with browser access may manage browser jobs.',
-    );
+    expect(
+      refusal(await send(other, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
+    ).toMatch(/browser access|errands/u);
+    expect(
+      refusal(await send(session, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
+    ).toMatch(/browser access|errands/u);
     await configureBrowserAccess(`${root}/browser`, []);
-    expect(refusal(await send(research, 'cancel_job', { thread: researchThread }))).toBe(
-      'Only an agent with browser access may manage browser jobs.',
-    );
+    expect(
+      refusal(await send(research, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
+    ).toMatch(/browser access|errands/u);
     await configureBrowserAccess(`${root}/browser`, ['research']);
-    const cancelled = await send(research, 'cancel_job', { thread: researchThread });
+    const cancelled = await send(research, 'manage_browser_errand', {
+      errand_id: researchThread,
+      operation: 'cancel',
+    });
     expect(refusal(cancelled)).toBeUndefined();
     expect(cancelled).toMatchObject({
       ok: true,
-      data: { status: 'cancelled', thread: researchThread },
+      data: { status: 'cancelled' },
     });
     expect(await readBrowserJob(mainThread)).toMatchObject({ state: 'idle' });
     expect(await readBrowserJob(researchThread)).toMatchObject({ state: 'cancelled' });

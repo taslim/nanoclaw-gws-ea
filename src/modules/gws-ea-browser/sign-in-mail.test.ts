@@ -39,7 +39,7 @@ import {
 } from './sign-in-mail.js';
 import { bindBrowserSecretFields, fillBoundBrowserSecrets, type BoundBrowserSecretFields } from './fill.js';
 import { observePage, type PinnedBrowserRef } from './observe.js';
-import { pageHasSecret } from './page-privacy.js';
+import { pageHasSecret, pageSecretHooks } from './page-privacy.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { getDeliveryAction } from '../../delivery.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
@@ -70,6 +70,7 @@ beforeEach(async () => {
   useAvailableBrowser();
   const logins = testLoginStore(`${root}/browser`);
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(logins.store);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
   vi.stubEnv('GWS_EA_BROWSER_ROOT', `${root}/missing-${randomUUID()}.json`);
   await runMigrations(await initTestDb());
   await getDb().run(
@@ -716,8 +717,4 @@ describe('a signup waiting for its email verification', () => {
   });
 });
 
-// These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.
-vi.mock('./control-facts.js', async (original) => ({
-  ...(await original<typeof import('./control-facts.js')>()),
-  readPageSecretValues: vi.fn(async () => []),
-}));
+// Isolated secret scans are stubbed in beforeEach because fake pages have no real DOM.

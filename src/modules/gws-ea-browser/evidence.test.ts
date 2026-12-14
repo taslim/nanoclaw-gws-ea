@@ -288,17 +288,15 @@ it('refuses unknown, unstarted, foreign and closed origins without creating jobs
   const before = fs.readdirSync(root, { recursive: true }).sort();
   for (const job of ['unknown', thread])
     await expect(readBrowserEvidence(job)).rejects.toThrow('Browser job not found');
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+  expect(await getDb().all('SELECT id FROM gws_ea_browser_errands')).toEqual([]);
   expect(fs.readdirSync(root, { recursive: true }).sort()).toEqual(before);
   await accept('one');
   await getDb().run('UPDATE gws_ea_browser_errands SET source_agent_group_id=? WHERE id=?', 'evidence-foreign', thread);
-  await getDb().run('UPDATE gws_ea_browser_jobs SET source_agent_group_id=? WHERE id=?', 'evidence-foreign', thread);
   await expect(readBrowserEvidence(thread)).rejects.toThrow('Browser job not found');
   await getDb().run('UPDATE gws_ea_browser_errands SET source_agent_group_id=? WHERE id=?', 'evidence-main', thread);
-  await getDb().run('UPDATE gws_ea_browser_jobs SET source_agent_group_id=? WHERE id=?', 'evidence-main', thread);
   await getDb().run("UPDATE sessions SET status='closed' WHERE id=?", session.id);
   await expect(readBrowserEvidence(thread)).rejects.toThrow('Browser job not found');
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([{ id: thread }]);
+  expect(await getDb().all('SELECT id FROM gws_ea_browser_errands')).toEqual([{ id: thread }]);
 });
 
 it('is a hidden host-only command and refuses a global agent through the real dispatcher', async () => {

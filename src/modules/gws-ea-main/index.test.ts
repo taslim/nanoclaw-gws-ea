@@ -64,7 +64,21 @@ const WELCOME = fs.readFileSync(path.resolve('templates', 'gws-ea', 'main', 'ski
 const EXTERNAL_ONLY_TOOLS = ['tell_main', 'free_time', 'book', 'change_booking', 'cancel_booking'];
 
 /** Backticked words the guidance uses that are not tools: main's own name, a preference's sources, and a handoff's fields. */
-const NOT_TOOLS = ['main', 'principal', 'learned', 'people', 'calendar', 'job', 'principal_message'];
+const NOT_TOOLS = [
+  'main',
+  'principal',
+  'learned',
+  'people',
+  'calendar',
+  'job',
+  'principal_message',
+  'matter_id',
+  'identity_context',
+  'mandate',
+  'disclosures',
+  'browser_url',
+  'receipt_id',
+];
 
 /** Words for controls a chat may not have: in Google Chat main asks in words, and the principal answers in the conversation. */
 const CONTROL_WORDS = /\b(?:cards?(?! details\b)|buttons?|click(?:s|ed|ing)?|tap(?:s|ped|ping)?)\b/giu;
@@ -286,16 +300,14 @@ describe("GWS-EA's guidance for main", () => {
     expect(GUIDANCE).toContain('Approval-pending means awaiting the principal, not an error');
   });
 
-  it('keeps the main-only browser handoff and uncertain-credential judgment with the work it tracks', () => {
-    expect(GUIDANCE).toContain('`--job` and its exact thread');
-    expect(GUIDANCE).toContain('host-derived state and last report without waking the job');
+  it('keeps the main-only browser handoff, disclosures, and receipt forwarding with the work it tracks', () => {
+    expect(GUIDANCE).toContain('`start_browser_errand`');
+    expect(GUIDANCE).toContain('`manage_browser_errand`');
+    expect(GUIDANCE).toContain('`settle_browser_hold`');
+    expect(GUIDANCE).toContain('`forward_to_principal`');
     expect(GUIDANCE).toContain('`ncl private-values list`');
-    expect(GUIDANCE).toContain('before `record_disclosure`');
-    expect(GUIDANCE).toContain('another delegating group asks you for the id');
-    expect(GUIDANCE).toContain('never a reason to request a password or token');
-    expect(GUIDANCE).toContain('where the host says the password remains');
-    expect(GUIDANCE).toContain('`credential_authority` release');
-    expect(GUIDANCE).toContain('only their approval ends the hold');
+    expect(GUIDANCE).toContain('`matter_id`');
+    expect(GUIDANCE).toContain('never a reason to request a password or card details');
   });
 
   it('tracks placed orders and deliveries to completion across apps, browser and email', () => {

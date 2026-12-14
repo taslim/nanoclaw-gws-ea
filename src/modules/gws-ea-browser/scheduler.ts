@@ -164,23 +164,13 @@ export class BrowserWatchScheduler {
   }
 
   private async loadArmedWatches(db: DbDriver): Promise<WatchRow[]> {
-    if (await db.hasTable('gws_ea_browser_errands')) {
-      return db.all<WatchRow>(
-        `SELECT w.* FROM gws_ea_browser_watches w
-         JOIN gws_ea_browser_errands e ON e.id = w.job_id
-         WHERE w.status = 'armed' AND e.controller NOT IN ('completed','cancelled')
-         ORDER BY w.next_check_at, w.created_at, w.id`,
-      );
-    }
-    if (await db.hasTable('gws_ea_browser_jobs')) {
-      return db.all<WatchRow>(
-        `SELECT w.* FROM gws_ea_browser_watches w
-         JOIN gws_ea_browser_jobs j ON j.id = w.job_id
-         WHERE w.status = 'armed' AND j.cancelled = 0 AND j.cancel_requested = 0
-         ORDER BY w.next_check_at, w.created_at, w.id`,
-      );
-    }
-    return [];
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
+    return db.all<WatchRow>(
+      `SELECT w.* FROM gws_ea_browser_watches w
+       JOIN gws_ea_browser_errands e ON e.id = w.job_id
+       WHERE w.status = 'armed' AND e.controller NOT IN ('completed','cancelled')
+       ORDER BY w.next_check_at, w.created_at, w.id`,
+    );
   }
 
   private async runTick(): Promise<void> {

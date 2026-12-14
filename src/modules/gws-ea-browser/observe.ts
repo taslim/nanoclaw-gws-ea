@@ -5,22 +5,13 @@ import { getDomain } from 'tldts';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { httpsOrigin } from './authentication-signatures.js';
-import { ControlFactsUnavailableError } from './control-facts.js';
 import type { BrowserIdentityContext } from './errands.js';
-import {
-  boxKey,
-  parseBox,
-  readScreen,
-  type CoverMark,
-  type ScreenBox,
-  type ScreenFrame,
-  type ScreenRead,
-} from './hit-test.js';
 import { compositeAnnotatedImageOnPage, type AnnotatedMarkBox } from './judge.js';
 import {
   browserDocumentIdentity,
   browserPageReplayUrl,
   collectSecretFields,
+  ControlFactsUnavailableError,
   mainDocumentLoader,
   pageMayShowSecret,
   pageTextRedactor,
@@ -30,16 +21,38 @@ import {
   type BrowserDocumentIdentity,
   type BrowserReplayUrl,
 } from './page-privacy.js';
-import type { CookieBannerReport } from './cookie-banners.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { withinTime } from './page-targets.js';
 
+interface ScreenBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+function parseBox(raw: unknown): ScreenBox | undefined {
+  if (!isRecord(raw)) return undefined;
+  const { x, y, width, height } = raw;
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return undefined;
+  }
+  return { x, y, width, height };
+}
+
 const PASSIVE_CAPTCHA_FOOTER =
   /\bprotected by (?:re)?captcha\b|\bprotected by hcaptcha\b|\brecaptcha\b[^.\n]{0,80}\b(?:privacy policy|terms of service)\b/giu;
-const INTERACTIVE_CHALLENGE_TEXT =
-  /(?:verify (?:that )?you(?: are|'re|’re) human|complete (?:the |this )?(?:security check|captcha|verification|challenge)|prove you(?: are|'re|’re) (?:not a robot|human)|i(?:'m|’m| am) not a robot|press (?:and|&) hold|checking your browser|slide (?:to|the) (?:verify|puzzle|complete)|drag the (?:slider|puzzle|tile)|solve (?:this |the )?(?:puzzle|captcha|challenge)|unusual traffic[^.\n]{0,160}(?:captcha|verify|human|robot|checkbox))/iu;
 
-/** A challenge is a blocked public read, including when it changed a recipe checkpoint. */
+/** True when a signed-out watch poll hits a challenge or access-denied page. */
 export function hasBrowserChallenge(snapshot: string): boolean {
   const cleaned = snapshot.replace(PASSIVE_CAPTCHA_FOOTER, '');
   return /(?:captcha|verify (?:that )?you(?: are|'re|’re) human|access denied|unusual traffic|checking your browser)/iu.test(
@@ -47,163 +60,15 @@ export function hasBrowserChallenge(snapshot: string): boolean {
   );
 }
 
-function isChallengeFrameUrl(rawUrl: string): boolean {
-  if (!URL.canParse(rawUrl)) return false;
-  const url = new URL(rawUrl);
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-  const host = url.hostname.toLowerCase();
-  const pathname = url.pathname.toLowerCase();
-  if (host === 'challenges.cloudflare.com') return true;
-  if (pathname.startsWith('/cdn-cgi/challenge-platform/')) return true;
-  if (host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com')) {
-    return pathname.includes('captcha') || pathname.includes('hcaptcha');
-  }
-  if (host === 'www.google.com' || host === 'google.com' || host === 'www.recaptcha.net' || host === 'recaptcha.net') {
-    if (/^\/recaptcha\/(?:api2|enterprise)\/bframe\b/u.test(pathname)) return true;
-    if (/^\/recaptcha\/(?:api2|enterprise)\/anchor\b/u.test(pathname)) {
-      return url.searchParams.get('size')?.toLowerCase() !== 'invisible';
-    }
-  }
-  if (
-    host === 'arkoselabs.com' ||
-    host.endsWith('.arkoselabs.com') ||
-    host === 'funcaptcha.com' ||
-    host.endsWith('.funcaptcha.com')
-  ) {
-    return true;
-  }
-  if (host === 'captcha-delivery.com' || host.endsWith('.captcha-delivery.com')) return true;
-  if (
-    host === 'perimeterx.net' ||
-    host.endsWith('.perimeterx.net') ||
-    host === 'px-cdn.net' ||
-    host.endsWith('.px-cdn.net') ||
-    host === 'px-cloud.net' ||
-    host.endsWith('.px-cloud.net')
-  ) {
-    return pathname.includes('captcha') || pathname.includes('px-captcha');
-  }
-  if (host === 'geetest.com' || host.endsWith('.geetest.com')) return pathname.includes('captcha');
-  return false;
-}
-
-const INTERACTIVE_CHALLENGE_WIDGET_EXPRESSION = `(() => {
-  const visible = (element) => {
-    const style = window.getComputedStyle(element);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-    const rect = element.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
-  };
-  const widgetSelector =
-    '.cf-turnstile, [data-turnstile-sitekey], .h-captcha, .g-recaptcha:not([data-size="invisible"]), #px-captcha, #arkose-enforcement, #FunCaptcha, [data-arkose-public-key], form#challenge-form, #cf-challenge-running, #challenge-stage';
-  for (const el of document.querySelectorAll(widgetSelector)) {
-    if (visible(el)) return true;
-  }
-  const iframePattern =
-    /(?:hcaptcha|turnstile|recaptcha|arkose|funcaptcha|datadome|px-captcha|perimeterx|security challenge|human verification|captcha)/iu;
-  for (const frame of document.querySelectorAll('iframe')) {
-    if (!visible(frame)) continue;
-    const src = frame.getAttribute('src') ?? '';
-    if (/[?&]size=invisible\\b/iu.test(src)) continue;
-    const label = [
-      frame.getAttribute('title') ?? '',
-      frame.getAttribute('name') ?? '',
-      frame.getAttribute('id') ?? '',
-      src,
-    ].join(' ');
-    if (iframePattern.test(label)) return true;
-  }
-  return false;
-})()`;
-
-async function isVisibleChallengeFrame(page: Page, frame: Frame): Promise<boolean> {
-  if (typeof page.mainFrame === 'function' && frame === page.mainFrame()) return true;
-  let current: Frame | null = frame;
-  while (current && (typeof page.mainFrame !== 'function' || current !== page.mainFrame())) {
-    if (typeof current.frameElement !== 'function') break;
-    let handle: ElementHandle | undefined;
-    /* eslint-disable no-catch-all/no-catch-all -- detached or transient frame handles must not abort observation */
-    try {
-      handle = await current.frameElement();
-      if (!handle) return false;
-      if (typeof handle.isVisible === 'function' && !(await handle.isVisible())) return false;
-      if (typeof handle.boundingBox === 'function') {
-        const box = await handle.boundingBox();
-        if (!box || box.width <= 0 || box.height <= 0) return false;
-      }
-      if (typeof handle.evaluate === 'function') {
-        const opaque = await handle.evaluate((element) => {
-          const doc = (
-            element as {
-              ownerDocument?: {
-                defaultView?: {
-                  getComputedStyle?: (el: unknown) => { display: string; visibility: string; opacity: string };
-                };
-              };
-            }
-          ).ownerDocument;
-          const style = doc?.defaultView?.getComputedStyle?.(element);
-          if (!style) return true;
-          return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
-        });
-        if (!opaque) return false;
-      }
-    } catch {
-      return false;
-    } finally {
-      if (handle && typeof handle.dispose === 'function') {
-        await handle.dispose().catch(() => undefined);
-      }
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
-    current = typeof current.parentFrame === 'function' ? current.parentFrame() : null;
-  }
-  return true;
-}
-
-/**
- * True only when the page presents a recognized interactive challenge widget/iframe (hCaptcha,
- * Cloudflare Turnstile, reCAPTCHA, Arkose, DataDome, PerimeterX) or an interactive verification
- * interstitial. Excludes static HTTP 403 "Access Denied" pages and passive "Protected by reCAPTCHA" footers.
- */
-export async function isInteractiveChallenge(page: Page, pageText: string): Promise<boolean> {
-  if (page.isClosed()) return false;
-  if (typeof page.frames === 'function') {
-    for (const frame of page.frames()) {
-      if (isChallengeFrameUrl(frame.url()) && (await isVisibleChallengeFrame(page, frame))) return true;
-    }
-  }
-  if (typeof page.evaluate === 'function') {
-    /* eslint-disable no-catch-all/no-catch-all -- detached or transient DOM context must not abort observation */
-    try {
-      const hasVisibleWidget = await page.evaluate<boolean>(INTERACTIVE_CHALLENGE_WIDGET_EXPRESSION);
-      if (hasVisibleWidget) return true;
-    } catch {
-      // ignore detached or transient evaluation errors
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
-  }
-  const cleaned = pageText.replace(PASSIVE_CAPTCHA_FOOTER, '');
-  return INTERACTIVE_CHALLENGE_TEXT.test(cleaned);
-}
-
 interface BrowserObservationBase {
   generation: number;
   url: string;
   site?: { origin: string; untrusted: true; [key: string]: unknown };
-  /** What the host did about a cookie banner just before this observation; absent when none showed. */
-  cookie_banner?: CookieBannerReport;
 }
 export interface BrowserSnapshotObservation extends BrowserObservationBase {
   snapshot: string;
-  delta?: never;
 }
-/** Lines added and removed since the agent's last whole-page snapshot; refs on unchanged lines stay current. */
-interface BrowserDeltaObservation extends BrowserObservationBase {
-  delta: { removed: string[]; added: string[] };
-  snapshot?: never;
-}
-export type BrowserObservation = BrowserSnapshotObservation | BrowserDeltaObservation;
+export type BrowserObservation = BrowserSnapshotObservation;
 export interface BrowserRef {
   ref: string;
   generation: number;
@@ -239,15 +104,8 @@ interface PageObservationState {
   generation: number;
   minValidGeneration: number;
   readonly frameMinValidGeneration: WeakMap<Frame, { navCount: number; minGen: number }>;
-  /** The agent's last whole-page snapshot and its address, which a delta is measured from. */
-  url: string;
-  presented: string;
-  /** What was on top of the screen in that snapshot. */
-  topKey: string;
   /** The latest page read uncut, for host checks. */
   text: string;
-  /** Where the latest read placed its refs, for naming a cover. */
-  located: Located;
   siteOriginsKey?: string;
   structure?: BrowserStructure;
   boxed?: unknown;
@@ -266,7 +124,6 @@ export const BROWSER_SNAPSHOT_BUDGET = 12_000;
 const CUT_LIST_ROOM = 2_000;
 const CUT_ENTRY_NAME_LENGTH = 60;
 const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
-const OWN_REF = /\[ref=(?:f\d+)?e\d+\]/u;
 
 type AriaNode = Record<string, unknown> & { role: string };
 function isAriaNode(value: unknown): value is AriaNode {
@@ -278,36 +135,15 @@ function ariaNodes(value: unknown): AriaNode[] {
 }
 
 interface NodeFacts {
-  /** The origin of the child frame the node is in, or that an iframe opens. */
-  readonly frameOrigin?: string;
-  /** A visible iframe whose document gave no snapshot. */
   readonly unreadable?: boolean;
-  /** Leads a part that is on top of the screen. */
-  readonly onTop?: boolean;
 }
 const NO_FACTS: NodeFacts = {};
-
-/** A ref a look placed, and the run of page order its node and everything in it take. */
-interface LocatedRef {
-  readonly ref: string;
-  readonly from: number;
-  readonly to: number;
-}
-/** Each frame's refs by box key, outermost first where boxes coincide, and every ref's place in page order. */
-interface Located {
-  readonly boxes: ReadonlyMap<string, ReadonlyMap<string, readonly LocatedRef[]>>;
-  readonly order: ReadonlyMap<string, number>;
-}
-const NOTHING_LOCATED: Located = { boxes: new Map(), order: new Map() };
 
 /** The page's nodes in the order the agent reads them. */
 interface RankedTree {
   readonly roots: readonly AriaNode[];
   children(node: AriaNode): readonly AriaNode[];
   facts(node: AriaNode): NodeFacts;
-  /** The refs that lead the parts on top; a change in them is a change in what is on top. */
-  readonly topKey: string;
-  readonly located: Located;
 }
 
 function pageOrder(roots: readonly AriaNode[]): RankedTree {
@@ -315,8 +151,6 @@ function pageOrder(roots: readonly AriaNode[]): RankedTree {
     roots,
     children: (node) => ariaNodes(node.children),
     facts: () => NO_FACTS,
-    topKey: '',
-    located: NOTHING_LOCATED,
   };
 }
 
@@ -329,141 +163,38 @@ function overlap(left: ScreenBox, right: ScreenBox): ScreenBox | undefined {
   return width > 0 && height > 0 ? { x, y, width, height } : undefined;
 }
 
-interface Placement {
-  readonly frameId?: string;
-  readonly box?: ScreenBox;
-  /** The box's key, when the box has an area. */
-  readonly areaKey?: string;
-  /** Where the node shows on the screen, when any of it does. */
-  readonly visibleAt?: readonly [number, number];
-}
-
 /**
- * Orders what the agent reads: the parts on top of the screen first, then what is visible, top to bottom and left
- * to right, then the rest in page order. Dialog roles only break ties between visible nodes in the same place.
- * A node without a box, such as text, keeps its place after the node before it. Child-frame boxes are placed on
- * the screen by their iframe's content box; without a screen read, by the iframe's own box.
+ * Orders what the agent reads: visible controls top to bottom and left to right, then off-screen nodes
+ * in document order. Dialog roles break ties between visible nodes in the same place.
  */
-function rankTree(
-  roots: readonly AriaNode[],
-  screen: ScreenRead | undefined,
-  viewport: { width: number; height: number } | null,
-): RankedTree {
-  const placements = new Map<AriaNode, Placement>();
+function rankTree(roots: readonly AriaNode[], viewport: { width: number; height: number } | null): RankedTree {
+  const placements = new Map<AriaNode, { readonly box?: ScreenBox; readonly visibleAt?: readonly [number, number] }>();
   const facts = new Map<AriaNode, NodeFacts>();
-  type Placed = { -readonly [Key in keyof LocatedRef]: LocatedRef[Key] };
-  const located = new Map<string, Map<string, Placed[]>>();
-  const refOrder = new Map<string, number>();
-  let position = 0;
-  const screenSize = screen?.viewport ?? viewport;
-  const place = (
-    nodes: readonly AriaNode[],
-    frameId: string | undefined,
-    offset: readonly [number, number],
-    clip: ScreenBox | undefined,
-    frameOrigin: string | undefined,
-  ): void => {
+  const place = (nodes: readonly AriaNode[], offset: readonly [number, number], clip: ScreenBox | undefined): void => {
     for (const node of nodes) {
       const box = parseBox(node.box);
-      const areaKey = box && hasArea(box) ? boxKey(box) : undefined;
-      const ref = typeof node.ref === 'string' ? node.ref : undefined;
-      const from = position++;
-      if (ref) refOrder.set(ref, from);
-      let entry: Placed | undefined;
-      if (frameId && areaKey && ref) {
-        entry = { ref, from, to: from + 1 };
-        const refs = located.get(frameId) ?? new Map<string, Placed[]>();
-        located.set(frameId, refs);
-        refs.set(areaKey, [...(refs.get(areaKey) ?? []), entry]);
-      }
       const onScreen = box && { x: box.x + offset[0], y: box.y + offset[1], width: box.width, height: box.height };
       const shown = onScreen && clip && overlap(onScreen, clip);
       placements.set(node, {
-        ...(frameId ? { frameId } : {}),
         ...(box ? { box } : {}),
-        ...(areaKey ? { areaKey } : {}),
         ...(shown ? { visibleAt: [shown.y, shown.x] as const } : {}),
       });
       const children = ariaNodes(node.children);
       if (node.role !== 'iframe') {
-        if (frameOrigin) facts.set(node, { frameOrigin });
-        place(children, frameId, offset, clip, frameOrigin);
-        if (entry) entry.to = position;
+        place(children, offset, clip);
         continue;
       }
-      const owned =
-        box && screen && frameId
-          ? [...screen.frames.values()].filter(
-              (frame) => frame.parentId === frameId && frame.ownerBox && boxKey(frame.ownerBox) === boxKey(box),
-            )
-          : [];
-      const frame = owned.length === 1 ? owned[0] : undefined;
-      const content = frame?.contentOrigin ?? (box ? { x: box.x, y: box.y } : { x: 0, y: 0 });
-      facts.set(node, {
-        ...(frame?.origin ? { frameOrigin: frame.origin } : {}),
-        ...(!children.length && box && hasArea(box) ? { unreadable: true } : {}),
-      });
-      // A frame the screen read found but could not place is turned, flipped or scaled: no offset carries its
-      // content onto the screen, so what is in it keeps its page order.
-      const placeable = !frame || frame.contentOrigin !== undefined;
+      if (!children.length && box && hasArea(box)) facts.set(node, { unreadable: true });
+      const content = box ? { x: box.x, y: box.y } : { x: 0, y: 0 };
       place(
         children,
-        frame?.id,
         [offset[0] + content.x, offset[1] + content.y],
-        placeable && onScreen && clip ? overlap(onScreen, clip) : undefined,
-        frame?.origin,
+        onScreen && clip ? overlap(onScreen, clip) : undefined,
       );
-      if (entry) entry.to = position;
     }
   };
-  place(
-    roots,
-    screen?.mainFrameId,
-    [0, 0],
-    screenSize ? { x: 0, y: 0, width: screenSize.width, height: screenSize.height } : undefined,
-    undefined,
-  );
+  place(roots, [0, 0], viewport ? { x: 0, y: 0, width: viewport.width, height: viewport.height } : undefined);
 
-  // A node is in a part on top when its box and every box in it, in its own frame, are the part's.
-  const partOf = new Map<AriaNode, number>();
-  (screen?.layers ?? []).forEach((layer, index) => {
-    const inside = new Map<AriaNode, boolean>();
-    const within = (node: AriaNode): boolean => {
-      const key = placements.get(node)?.areaKey;
-      let all = key === undefined || layer.boxes.has(key);
-      // An iframe's frame follows the iframe.
-      if (node.role !== 'iframe') for (const child of ariaNodes(node.children)) all = within(child) && all;
-      inside.set(node, all);
-      return all;
-    };
-    const mark = (node: AriaNode): void => {
-      const key = placements.get(node)?.areaKey;
-      if (inside.get(node) && key !== undefined && layer.boxes.has(key)) {
-        if (!partOf.has(node)) partOf.set(node, index);
-        return;
-      }
-      if (node.role !== 'iframe') for (const child of ariaNodes(node.children)) mark(child);
-    };
-    const visit = (nodes: readonly AriaNode[]): void => {
-      for (const node of nodes) {
-        if (placements.get(node)?.frameId === layer.frameId) {
-          within(node);
-          mark(node);
-        } else visit(ariaNodes(node.children));
-      }
-    };
-    visit(roots);
-  });
-
-  const topOf = new Map<AriaNode, number>();
-  const top = (node: AriaNode): number => {
-    let rank = topOf.get(node);
-    if (rank === undefined) {
-      rank = Math.min(partOf.get(node) ?? Infinity, ...ariaNodes(node.children).map(top));
-      topOf.set(node, rank);
-    }
-    return rank;
-  };
   const shownAt = new Map<AriaNode, readonly [number, number] | undefined>();
   const visibleAt = (node: AriaNode): readonly [number, number] | undefined => {
     if (!shownAt.has(node)) {
@@ -480,12 +211,10 @@ function rankTree(
   interface Keyed {
     readonly node: AriaNode;
     readonly index: number;
-    top: number;
     at: readonly [number, number] | undefined;
     dialog: boolean;
   }
   const compare = (left: Keyed, right: Keyed): number => {
-    if (left.top !== right.top) return left.top < right.top ? -1 : 1;
     if (Boolean(left.at) !== Boolean(right.at)) return left.at ? -1 : 1;
     if (left.at && right.at) {
       const position = left.at[0] - right.at[0] || left.at[1] - right.at[1];
@@ -494,16 +223,10 @@ function rankTree(
     }
     return left.index - right.index;
   };
-  const follow = (entry: Keyed, neighbour: Keyed): void => {
-    entry.top = Math.min(entry.top, neighbour.top);
-    entry.at ??= neighbour.at;
-    entry.dialog = neighbour.dialog;
-  };
   const order = (nodes: readonly AriaNode[]): AriaNode[] => {
     const keyed = nodes.map((node, index): Keyed => ({
       node,
       index,
-      top: top(node),
       at: visibleAt(node),
       dialog: DIALOG_ROLES.has(node.role),
     }));
@@ -511,35 +234,30 @@ function rankTree(
     const boxless: Keyed[] = [];
     for (const entry of keyed) {
       if (placements.get(entry.node)?.box) {
-        for (const before of boxless.splice(0)) follow(before, entry);
+        for (const before of boxless.splice(0)) {
+          before.at ??= entry.at;
+          before.dialog = entry.dialog;
+        }
         lead = entry;
-      } else if (lead) follow(entry, lead);
-      else boxless.push(entry);
+      } else if (lead) {
+        entry.at ??= lead.at;
+        entry.dialog = lead.dialog;
+      } else boxless.push(entry);
     }
     return keyed.sort(compare).map(({ node }) => node);
   };
   const ordered = new Map<AriaNode, AriaNode[]>();
-  const children = (node: AriaNode): readonly AriaNode[] => {
-    let list = ordered.get(node);
-    if (!list) {
-      list = order(ariaNodes(node.children));
-      ordered.set(node, list);
-    }
-    return list;
-  };
-  const leaders = [...partOf]
-    .sort((left, right) => left[1] - right[1])
-    .map(([node]) => (typeof node.ref === 'string' ? node.ref : ''));
   return {
     roots: order(roots),
-    children,
-    facts: (node) => {
-      const found = facts.get(node);
-      if (!partOf.has(node)) return found ?? NO_FACTS;
-      return { ...found, onTop: true };
+    children: (node) => {
+      let list = ordered.get(node);
+      if (!list) {
+        list = order(ariaNodes(node.children));
+        ordered.set(node, list);
+      }
+      return list;
     },
-    topKey: leaders.join(','),
-    located: { boxes: located, order: refOrder },
+    facts: (node) => facts.get(node) ?? NO_FACTS,
   };
 }
 
@@ -590,19 +308,6 @@ function redactAriaTree(page: Page, tree: unknown): unknown {
   };
   return visit(tree);
 }
-/** Cut parts name their frames' origins, which the agent reads as it reads the page's own text. */
-function redactFrameOrigins(page: Page, screen: ScreenRead): ScreenRead {
-  const redact = pageTextRedactor(page);
-  return {
-    ...screen,
-    frames: new Map(
-      [...screen.frames].map(([id, frame]): [string, ScreenFrame] => [
-        id,
-        frame.origin ? { ...frame, origin: redact(frame.origin) } : frame,
-      ]),
-    ),
-  };
-}
 /** Boxes rank a look; host readers of the stored snapshot see the tree without them. */
 function withoutBoxes(item: unknown): unknown {
   if (Array.isArray(item)) return item.map(withoutBoxes);
@@ -640,31 +345,25 @@ function unseenRefs(ranked: RankedTree, node: AriaNode): number {
     .reduce((total, child) => total + (typeof child.ref === 'string' ? 1 : 0) + unseenRefs(ranked, child), 0);
 }
 
-/** A cut part as the agent can read it: its frame's origin alone, never a path or query, and what it still holds. */
+/** A cut part as the agent can read it, and what it still holds. */
 function cutEntry(ranked: RankedTree, node: AriaNode): string {
   const name =
     typeof node.name === 'string' && node.name
       ? ` ${JSON.stringify(node.name.length > CUT_ENTRY_NAME_LENGTH ? `${node.name.slice(0, CUT_ENTRY_NAME_LENGTH)}…` : node.name)}`
       : '';
   const facts = ranked.facts(node);
-  const frame = facts.frameOrigin ? ` in ${facts.frameOrigin}` : '';
   const count = unseenRefs(ranked, node);
   const unseen = facts.unreadable ? 'unreadable' : `${count} unseen ref${count === 1 ? '' : 's'}`;
-  return `${node.role}${name} [ref=${String(node.ref)}]${frame}, ${unseen}`;
+  return `${node.role}${name} [ref=${String(node.ref)}], ${unseen}`;
 }
 
-/**
- * Top-level parts first, as nothing shown holds them, then frames, then parts on top, then the rest, shallow
- * before deep: whatever goes unlisted sits inside a part whose ref the snapshot shows. The part being read is
- * never listed as a part of itself.
- */
 function cutLines(
   ranked: RankedTree,
   cut: ReadonlyArray<{ node: AriaNode; depth: number }>,
   reading: readonly AriaNode[],
 ): string[] {
   const group = ({ node, depth }: { node: AriaNode; depth: number }): number =>
-    depth === 0 ? 0 : node.role === 'iframe' ? 1 : ranked.facts(node).onTop ? 2 : 3;
+    depth === 0 ? 0 : node.role === 'iframe' ? 1 : 2;
   const listed = cut
     .filter(({ node }) => typeof node.ref === 'string' && !reading.includes(node))
     .sort((left, right) => group(left) - group(right) || left.depth - right.depth);
@@ -732,16 +431,6 @@ function findRef(nodes: readonly AriaNode[], ref: string): AriaNode | undefined 
   return undefined;
 }
 
-/** Immutable safe facts from the most recent core observation; never refreshes refs or reads a page. */
-export function browserStructureFacts(page: Page): BrowserStructure | undefined {
-  const { structure, scope } = stateFor(page);
-  return structure?.replayUrl &&
-    scope &&
-    structure.replayUrl === browserPageReplayUrl(page) &&
-    navigationsFor(page).main === scope.mainNavigations
-    ? structuredClone(structure)
-    : undefined;
-}
 const pages = new WeakMap<Page, PageObservationState>();
 
 function stateFor(page: Page): PageObservationState {
@@ -751,11 +440,7 @@ function stateFor(page: Page): PageObservationState {
       generation: 0,
       minValidGeneration: 0,
       frameMinValidGeneration: new WeakMap(),
-      url: '',
-      presented: '',
-      topKey: '',
       text: '',
-      located: NOTHING_LOCATED,
     };
     pages.set(page, state);
   }
@@ -894,35 +579,11 @@ export function observedPageText(page: Page): string {
   return stateFor(page).text;
 }
 
-/**
- * The ref the latest read gives a cover: the outermost element that shows of the part it stacks in, else the
- * innermost element hit that shows. Undefined when none of it shows, as for an empty overlay. `aimed` is the ref
- * of the control the click was aimed at.
- */
-export function coverRef(page: Page, cover: CoverMark, aimed: string | undefined): string | undefined {
-  const { boxes, order } = stateFor(page).located;
-  const refs = boxes.get(cover.frameId);
-  const control = aimed === undefined ? undefined : order.get(aimed);
-  // An element around the control can share the cover's box, as a page root the size of the screen shares a
-  // backdrop's, and it is not the cover.
-  const at = (index: number): readonly string[] =>
-    (refs?.get(boxKey(cover.chain[index])) ?? [])
-      .filter((entry) => control === undefined || control < entry.from || control >= entry.to)
-      .map((entry) => entry.ref);
-  if (cover.part >= 0) {
-    for (let index = cover.part; index >= 0; index--) if (at(index).length) return at(index)[0];
-    return undefined;
-  }
-  for (let index = 0; index < cover.chain.length; index++) if (at(index).length) return at(index).at(-1);
-  return undefined;
-}
-
 export interface VaultSiteInfo {
   readonly info: Record<string, unknown>;
   readonly accounts: readonly { readonly name: string; readonly label: string }[];
 }
 interface BrowserSiteInfo {
-  recipes?(origin: string): Promise<Record<string, unknown>>;
   vault?(
     origins: readonly string[],
     assertActive: () => Promise<void>,
@@ -930,14 +591,12 @@ interface BrowserSiteInfo {
   ): Promise<VaultSiteInfo>;
 }
 let siteInfo: BrowserSiteInfo = {};
-/** Set by the composition; neither reader receives a Page or a native handle. */
+/** Set by the composition; reader receives no Page or native handle. */
 export function configureBrowserSiteInfo(readers: BrowserSiteInfo): void {
   siteInfo = readers;
 }
 
 export interface ObservePageOptions {
-  /** What the host did about a cookie banner just before this observation, for it to report. */
-  readonly cookieBanner?: CookieBannerReport | undefined;
   readonly remaining?: () => number;
   readonly signal?: AbortSignal;
   /** A ref from the latest observation: present only that part of the page. */
@@ -979,18 +638,6 @@ async function optionalSiteInfo<T>(
   }
 }
 
-/** The screen read is optional: up to a second and a half, leaving a second for the required answer. */
-function screenAllowance(options: ObservePageOptions): number {
-  return Math.min(1_500, Math.max(0, (options.remaining?.() ?? 2_500) - 1_000));
-}
-
-interface PageRead {
-  readonly observation: BrowserObservationBase;
-  readonly snapshot: string;
-  /** Against the agent's last whole-page snapshot of the same address, when the caller asked for changes. */
-  readonly delta?: { removed: string[]; added: string[] };
-}
-
 async function assertWithinCurrent(
   page: Page,
   state: PageObservationState,
@@ -1007,69 +654,47 @@ async function assertWithinCurrent(
   if (!findRef(ariaNodes(tree), within.ref)) throw new BrowserRefError('stale_ref', 'ref_not_found');
 }
 
-async function readPage(
+/** An explicit look: always the compact snapshot, of the whole page or of the part `within` names. */
+export async function observePage(
   page: Page,
-  assertActive: (() => Promise<void>) | undefined,
-  options: ObservePageOptions,
-  changes: boolean,
-): Promise<PageRead> {
+  assertActive?: () => Promise<void>,
+  options: ObservePageOptions = {},
+): Promise<BrowserSnapshotObservation> {
   const state = stateFor(page);
   if (options.within) {
     const staleCause = await refStalenessCause(page, [options.within], options.continuity ?? 'strict');
     if (staleCause) throw new BrowserRefError('stale_ref', staleCause);
   }
-  const { structure, boxed, document } = await takeSnapshot(page, {
+  const { structure, boxed } = await takeSnapshot(page, {
     remaining: options.remaining,
     signal: options.signal,
   });
-  // Before site metadata, which an observation reports once per set of origins.
   if (options.within) await assertWithinCurrent(page, state, structure.tree, options.within);
-  const screen = readScreen(page, screenAllowance(options), options.signal);
   let { url } = structure;
   let tree = boxed;
   let site: BrowserObservationBase['site'];
   try {
     const current = new URL(page.url());
     const domain = getDomain(current.hostname, { allowPrivateDomains: true });
-    // A login iframe attached after the page's first observation brings its own origin's vault items.
     const origins = new Set([current.origin]);
     for (const frame of page.frames()) {
       const origin = httpsOrigin(frame.url());
       if (origin) origins.add(origin.origin);
     }
     const originsKey = JSON.stringify([current.origin, [...origins].sort()]);
-    if (
-      current.protocol === 'https:' &&
-      domain &&
-      state.siteOriginsKey !== originsKey &&
-      (siteInfo.recipes || siteInfo.vault)
-    ) {
+    if (current.protocol === 'https:' && domain && state.siteOriginsKey !== originsKey && siteInfo.vault) {
       site = { origin: current.origin, untrusted: true };
-      const { recipes: readRecipes, vault: readVault } = siteInfo;
-      const [recipes, vault] = await Promise.all([
-        readRecipes
-          ? optionalSiteInfo(
-              () => readRecipes(current.origin),
-              { recipes_status: 'unavailable' },
-              assertActive,
-              options,
-            )
-          : Promise.resolve<Record<string, unknown>>({}),
-        readVault
-          ? optionalSiteInfo<VaultSiteInfo>(
-              (check) => readVault([...origins], check, options.identityContext),
-              { info: { vault_status: 'vault_unavailable' }, accounts: [] },
-              assertActive,
-              options,
-            )
-          : Promise.resolve<VaultSiteInfo>({ info: {}, accounts: [] }),
-      ]);
+      const { vault: readVault } = siteInfo;
+      const vault = await optionalSiteInfo<VaultSiteInfo>(
+        (check) => readVault([...origins], check, options.identityContext),
+        { info: { vault_status: 'vault_unavailable' }, accounts: [] },
+        assertActive,
+        options,
+      );
       for (const { name, label } of vault.accounts) registerPageAccount(page, name, label);
       if (vault.accounts.length) {
-        // The snapshot came before this site's saved usernames were known; later ones label them as they read.
         url = redactPageText(page, url);
         tree = redactAriaTree(page, tree);
-        // Host readers of the stored snapshot, such as step recording, see what the agent sees.
         const stored = state.structure;
         if (stored?.generation === structure.generation) {
           const replayUrl =
@@ -1084,9 +709,9 @@ async function readPage(
           };
         }
       }
-      Object.assign(site, recipes, vault.info);
+      Object.assign(site, vault.info);
       site = redactPageData(page, site) as BrowserObservationBase['site'];
-      if (!recipes.recipes_status && !vault.info.vault_status) state.siteOriginsKey = originsKey;
+      if (!vault.info.vault_status) state.siteOriginsKey = originsKey;
     }
     // eslint-disable-next-line no-catch-all/no-catch-all -- Optional site metadata cannot prevent a redacted observation.
   } catch {
@@ -1094,110 +719,21 @@ async function readPage(
   }
   const roots = ariaNodes(tree);
   state.text = presentNodes(pageOrder(roots), roots);
-  const read = await screen;
-  // A screen read across a navigation saw another document than the tree's: it can neither rank nor place it.
-  const shown = read && browserDocumentIdentity(page) === document ? redactFrameOrigins(page, read) : undefined;
-  const ranked = rankTree(roots, shown, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
-  state.located = ranked.located;
+  const ranked = rankTree(roots, typeof page.viewportSize === 'function' ? page.viewportSize() : null);
   let snapshot: string;
-  let delta: PageRead['delta'];
   if (options.within) {
     const part = findRef(roots, options.within.ref);
     if (!part) throw new BrowserRefError('stale_ref', 'ref_not_found');
     snapshot = compactSnapshot(ranked, [part]);
   } else {
     snapshot = compactSnapshot(ranked, ranked.roots);
-    // Whatever came on top is new to the agent, so it gets the whole page.
-    if (changes && state.url === url && state.presented && state.topKey === ranked.topKey) {
-      // Counted, not deduplicated: one of two identical lines going away is a change too.
-      const counts = new Map<string, number>();
-      for (const line of state.presented.split('\n')) counts.set(line, (counts.get(line) ?? 0) - 1);
-      for (const line of snapshot.split('\n')) counts.set(line, (counts.get(line) ?? 0) + 1);
-      const changed = [...counts].filter(([, count]) => count !== 0);
-      const removed = changed.filter(([, count]) => count < 0).map(([line]) => line);
-      const added = changed.filter(([, count]) => count > 0).map(([line]) => line);
-      // A changed line without its own ref cannot be placed, as text repeats across a page: show the snapshot.
-      if (changed.every(([line]) => OWN_REF.test(line))) delta = { removed, added };
-    }
-    state.url = url;
-    state.presented = snapshot;
-    state.topKey = ranked.topKey;
   }
   return {
-    observation: {
-      generation: structure.generation,
-      url,
-      ...(site ? { site } : {}),
-      ...(options.cookieBanner ? { cookie_banner: options.cookieBanner } : {}),
-    },
+    generation: structure.generation,
+    url,
     snapshot,
-    ...(delta ? { delta } : {}),
+    ...(site ? { site } : {}),
   };
-}
-
-/** An explicit look: always the compact snapshot, of the whole page or of the part `within` names. */
-export async function observePage(
-  page: Page,
-  assertActive?: () => Promise<void>,
-  options: ObservePageOptions = {},
-): Promise<BrowserSnapshotObservation> {
-  const { observation, snapshot } = await readPage(page, assertActive, options, false);
-  const { generation, url, ...rest } = observation;
-  return { generation, url, snapshot, ...rest };
-}
-
-/** The look after other actions: only what changed, when that is much shorter than the snapshot. */
-export async function observePageChanges(
-  page: Page,
-  assertActive?: () => Promise<void>,
-  options: Omit<ObservePageOptions, 'within'> = {},
-): Promise<BrowserObservation> {
-  const { observation, snapshot, delta } = await readPage(page, assertActive, options, true);
-  const { generation, url, ...rest } = observation;
-  return delta && JSON.stringify(delta).length * 2 < snapshot.length
-    ? { generation, url, delta, ...rest }
-    : { generation, url, snapshot, ...rest };
-}
-
-/** Map only structured native candidates to a real current public ref; display text never supplies identities. */
-export async function browserRefForElement(
-  page: Page,
-  element: ElementHandle,
-  target?: { role?: string; name?: string },
-): Promise<BrowserRef> {
-  const state = stateFor(page);
-  const scopeCause = await mainScopeStalenessCause(page, state);
-  if (scopeCause) throw new BrowserRefError('stale_ref', scopeCause);
-  const { structure, scope, generation } = state;
-  if (!structure || !scope) throw new BrowserRefError('stale_ref', 'document_changed');
-  const refs = (tree: unknown): string[] => {
-    if (Array.isArray(tree)) return tree.flatMap(refs);
-    if (!isRecord(tree)) return [];
-    const current =
-      (target?.role === undefined || tree.role === target.role) &&
-      (target?.name === undefined || tree.name === target.name) &&
-      typeof tree.ref === 'string' &&
-      BROWSER_REF_PATTERN.test(tree.ref)
-        ? [tree.ref]
-        : [];
-    return [...current, ...refs(tree.children)];
-  };
-  for (const ref of refs(structure.tree)) {
-    const candidate = page.getByRef(ref);
-    const sameElement = await candidate
-      .count()
-      .then((count) =>
-        count > 0 ? candidate.evaluate((node, other) => node === other, element, { timeout: 500 }) : false,
-      )
-      .catch(() => false);
-    if (sameElement) {
-      if (!(await mainDocumentCurrent(page, scope))) throw new BrowserRefError('stale_ref', 'document_changed');
-      if (state.generation !== generation || state.scope !== scope)
-        throw new BrowserRefError('stale_ref', 'observation_raced');
-      return { ref, generation };
-    }
-  }
-  throw new BrowserRefError('not_actionable', 'target_detached');
 }
 
 /** An ancillary native snapshot replaces Playwright's ref map even if its caller later fails. */
@@ -1209,15 +745,11 @@ export function invalidateBrowserRefs(page: Page): void {
   state.structure = undefined;
 }
 
-/** Clears refs, delta baseline, and cached site metadata so the next observation emits a full snapshot. */
+/** Clears refs and cached site metadata so the next observation emits a full snapshot. */
 export function resetPageObservation(page: Page): void {
   invalidateBrowserRefs(page);
   const state = stateFor(page);
-  state.url = '';
-  state.presented = '';
-  state.topKey = '';
   state.text = '';
-  state.located = NOTHING_LOCATED;
   state.siteOriginsKey = undefined;
 }
 
@@ -1241,14 +773,6 @@ async function waitSnapshotRetry(
   if (delay === undefined) return false;
   await sleep(delay, undefined, { signal: options?.signal }).catch(() => undefined);
   return !options?.signal?.aborted && (options?.remaining?.() ?? 1) > 0;
-}
-
-/** Structured host checkpoints replace native refs just like agent observations do. */
-export async function snapshotBrowserStructure(
-  page: Page,
-  options?: { readonly remaining?: () => number; readonly signal?: AbortSignal },
-): Promise<BrowserStructure> {
-  return (await takeSnapshot(page, options)).structure;
 }
 
 /**

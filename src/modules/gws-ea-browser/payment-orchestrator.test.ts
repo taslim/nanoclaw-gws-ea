@@ -202,7 +202,7 @@ describe('payment-orchestrator', () => {
     const created = await store.jobForSession(session, true);
     if (!created) throw new Error('expected job');
     job = created;
-    await new SiteLeaseStore(db).acquire(job.id, 'https://shop.example/');
+    await new SiteLeaseStore(db).acquire(job.id, 'https://shop.example/', 'assistant');
   });
 
   afterEach(async () => {
@@ -435,7 +435,7 @@ describe('payment-orchestrator', () => {
       merchant: site,
       items: Array.from({ length: 20 }, (_, i) => 'Item ' + i + ' ' + 'x'.repeat(110)),
     });
-    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://' + site + '/');
+    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://' + site + '/', 'assistant');
     await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
     const card = JSON.parse(sentCards[0].content) as { title: string; question: string };
     expect(card.title).toBe('Payment · $24.99 USD');
@@ -1262,7 +1262,7 @@ describe('payment-orchestrator', () => {
     const intentStore = new PaymentIntentStore(getDb());
 
     // 1. Crashed creating intent with active purchase lease & cancel_requested = 1 on job.
-    await new SiteLeaseStore(getDb()).holdForPurchase(job.id, 'shop.example');
+    await new SiteLeaseStore(getDb()).holdForPurchase(job.id, 'shop.example', 'assistant');
     await intentStore.claimCreating({
       id: 'intent-startup-create',
       jobId: job.id,
@@ -1274,7 +1274,11 @@ describe('payment-orchestrator', () => {
       boundsJson: '{}',
       surfaceJson: JSON.stringify(sampleSurface()),
     });
-    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.id);
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true }),
+      job.id,
+    );
 
     await sweepBrowserStartup(queue);
     expect((await intentStore.get('intent-startup-create'))?.state).toBe('revoking');
@@ -1282,15 +1286,14 @@ describe('payment-orchestrator', () => {
     expect((await intentStore.get('intent-startup-create'))?.state).toBe('aborted');
     const leaseAfter = await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id);
     expect(leaseAfter).toBeUndefined();
-    const jobAfter = await getDb().get<{ cancelled: number }>(
-      'SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?',
-      job.id,
-    );
+    const jobAfter = await new BrowserStore(getDb()).getJob(job.id);
     expect(jobAfter?.cancelled).toBe(1);
 
     // 2. Crashed committing intent -> transitions to unconfirmed and marks errand effect_state unknown without revoking provider.
-    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'agent' WHERE id = ?", job.id);
-    await getDb().run('UPDATE gws_ea_browser_jobs SET cancelled = 0, cancel_requested = 0 WHERE id = ?', job.id);
+    await getDb().run(
+      "UPDATE gws_ea_browser_errands SET controller = 'agent', latest_facts_json = '{}' WHERE id = ?",
+      job.id,
+    );
     await intentStore.claimCreating({
       id: 'intent-startup-committing',
       jobId: job.id,
@@ -1471,7 +1474,7 @@ describe('payment-orchestrator', () => {
     );
 
     // Per-intent throw does not prevent poller from finishing cleanly.
-    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://shop.example/');
+    await new SiteLeaseStore(getDb()).acquire(job.id, 'https://shop.example/', 'assistant');
     await startPaymentIntent(makeContext('req-iso'), sampleFacts(), {}, sampleSurface(), hooks);
     pollAuthorization.mockRejectedValueOnce(new Error('transient provider crash'));
     await expect(pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit)).resolves.toBeUndefined();

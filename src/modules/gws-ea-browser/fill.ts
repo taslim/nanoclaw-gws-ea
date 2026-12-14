@@ -38,7 +38,7 @@ import {
 } from './page-privacy.js';
 import { carriesSecret, holdOnSite } from './submission-hold.js';
 import { settleAfterAction } from './vendor/settling.js';
-import { browserOperationId, type BrowserExecutionContext, type BrowserQueuedAction } from './actions.js';
+import { browserOperationId, type BrowserExecutionContext } from './actions.js';
 
 export interface BrowserSignInField {
   readonly field: BrowserSecretField;
@@ -490,7 +490,6 @@ export async function executeFillSecret(
     }
   });
 }
-export const fillSecretAction: BrowserQueuedAction = { validate: validateFillSecret, execute: executeFillSecret };
 
 function savedUsernameLabel(handle: string, account: 'assistant' | 'principal'): string {
   return `[the ${account}'s saved username (${handle})]`;

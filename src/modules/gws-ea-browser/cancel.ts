@@ -1,9 +1,8 @@
 /** Browser errand reads, cancellation, and session retention backed by `gws_ea_browser_errands`. */
-import { answeredGuard, answeringAction, invalidArgs } from '../../cli/delivery-action.js';
+import { invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { getSession, updateSession } from '../../db/sessions.js';
-import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
@@ -15,12 +14,8 @@ import { browserAvailability } from './availability.js';
 import { credentialAttempts } from './credential-attempts.js';
 import { BrowserStore, type BrowserJob } from './db.js';
 import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
-import {
-  beginTakeoverSettlementLock,
-  heldCredentialSites,
-  SiteLeaseStore,
-  type TakeoverSettlementLock,
-} from './leases.js';
+import { registrableSite } from './navigation-guard.js';
+import { heldCredentialSites, SiteLeaseStore } from './leases.js';
 import {
   ACTIVE_PAYMENT_INTENT_STATES_SQL,
   IN_FLIGHT_PAYMENT_INTENT_STATES_SQL,
@@ -30,34 +25,10 @@ import {
 import { detachIntentStatusCard, revokeIntentInProvider } from './payment-orchestrator.js';
 import { currencyExponent, formatMoney, parseStoredPaymentFacts } from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
-import {
-  creatingTakeoverCards,
-  deferFailedTakeoverLeaseRelease,
-  deliverTakeoverOutcome,
-  finalizeTakeoverSideEffects,
-  isTakeoverLockRetained,
-  takeoverWaiterEventId,
-} from './takeover-approval.js';
-import {
-  cancelJobTakeoversInTransaction,
-  clearPendingTakeoverWaiters,
-  getActiveTakeoverForJob,
-  hasActiveTakeover,
-  parseLeasedSites,
-  releaseAllJobLeasesForStop,
-  type SettleTakeoverResult,
-} from './takeover-store.js';
 import { loadPrincipalClock } from './watch-policy.js';
 import { detachBrowserWatchCards } from './watch-state.js';
 
 export type BrowserJobState = 'idle' | 'working' | 'awaiting_principal' | 'watching' | 'cancelled';
-
-export interface BrowserJobCard {
-  readonly site: string;
-  readonly total?: string;
-  readonly due_now?: string;
-  readonly expires: string;
-}
 
 export interface BrowserJobTakeover {
   readonly site: string;
@@ -84,7 +55,6 @@ export interface BrowserJobView {
   readonly job: BrowserJob;
   readonly state: BrowserJobState;
   readonly held_sites: readonly string[];
-  readonly open_card?: BrowserJobCard;
   readonly open_payment?: BrowserJobPayment;
   readonly open_takeover?: BrowserJobTakeover;
   readonly unconfirmed?: readonly BrowserJobUnconfirmed[];
@@ -228,9 +198,6 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
         job.id,
       )
     : undefined;
-  const activeTakeover = (await store.db.hasTable('gws_ea_browser_challenge_stops'))
-    ? await getActiveTakeoverForJob(store.db, job.id)
-    : undefined;
   const nowIso = new Date().toISOString();
   const hasPaymentIntents = await store.db.hasTable('gws_ea_browser_payment_intents');
   const paymentWaiting = hasPaymentIntents
@@ -260,11 +227,17 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
       errand.controller === 'principal_interrupted');
 
   let openTakeover: BrowserJobTakeover | undefined;
-  if (activeTakeover?.expires_at) {
+  if (
+    errand &&
+    (errand.controller === 'principal' ||
+      errand.controller === 'principal_claiming' ||
+      errand.controller === 'principal_frozen') &&
+    errand.hold_expires_at
+  ) {
     const clock = await loadPrincipalClock();
     openTakeover = {
-      site: activeTakeover.site,
-      expires: formatLocalTimeWithZone(activeTakeover.expires_at, clock(activeTakeover.expires_at)),
+      site: (errand.current_url ? registrableSite(errand.current_url) : undefined) || errand.title || 'browser',
+      expires: formatLocalTimeWithZone(errand.hold_expires_at, clock(errand.hold_expires_at)),
     };
   }
   const report = job.browser_session_id
@@ -287,7 +260,7 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
     job,
     state: isCancelled
       ? 'cancelled'
-      : errandWaitingPrincipal || watchCard || activeTakeover || paymentWaiting
+      : errandWaitingPrincipal || watchCard || paymentWaiting
         ? 'awaiting_principal'
         : running || leases.length > 0 || paymentActive
           ? 'working'
@@ -308,9 +281,6 @@ export interface BrowserJobCancellation {
   readonly waitingJobs: readonly string[];
   readonly withdrawnCards?: readonly PendingApproval[];
   readonly revokingPaymentIntents?: readonly PaymentIntentRow[];
-  readonly settledTakeover?: Extract<SettleTakeoverResult, { readonly transitioned: true }>;
-  readonly settlementLock?: TakeoverSettlementLock;
-  readonly deferredLeaseRelease?: 'all' | 'takeover';
 }
 
 async function committing(db: DbDriver, jobId: string): Promise<boolean> {
@@ -357,27 +327,32 @@ export async function cancelBrowserJobInTransaction(
   if (await store.db.hasTable('gws_ea_browser_watches')) {
     withdrawnCards.push(...(await detachBrowserWatchCards(job.id, 'cancelled')));
   }
-  const takeovers = (await store.db.hasTable('gws_ea_browser_challenge_stops'))
-    ? await cancelJobTakeoversInTransaction(store.db, job.id, {
-        deferApprovalDetachFor: creatingTakeoverCards,
-        releaseLeases: false,
-      })
-    : { settled: undefined };
-  const settledTakeover = takeovers.settled?.transitioned ? takeovers.settled : undefined;
   await credentialAttempts.abandonForJob(job.id);
 
-  const at = new Date().toISOString();
   if (inProgress || (await heldCredentialSites(job.id)).size > 0) {
-    if (await store.db.hasTable('gws_ea_browser_jobs')) {
-      await store.db.run(
-        'UPDATE gws_ea_browser_jobs SET cancel_requested = 1, updated_at = ? WHERE id = ?',
-        at,
-        job.id,
-      );
+    if (await store.db.hasTable('gws_ea_browser_errands')) {
+      const existing = await new ErrandControlCoordinator(store.db).getErrand(job.id);
+      if (existing) {
+        let facts: Record<string, unknown> = {};
+        if (existing.latest_facts_json) {
+          try {
+            const parsed: unknown = JSON.parse(existing.latest_facts_json);
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+              facts = { ...(parsed as Record<string, unknown>) };
+            }
+          } catch (error) {
+            if (!(error instanceof SyntaxError)) throw error;
+          }
+        }
+        facts.cancel_requested = true;
+        await store.db.run(
+          'UPDATE gws_ea_browser_errands SET latest_facts_json = ?, updated_at = ? WHERE id = ?',
+          JSON.stringify(facts),
+          new Date().toISOString(),
+          job.id,
+        );
+      }
     }
-    const settlementLock = settledTakeover
-      ? beginTakeoverSettlementLock(job.id, parseLeasedSites(settledTakeover.stop.leased_sites_json))
-      : undefined;
     return {
       status: 'in_progress',
       thread,
@@ -385,7 +360,6 @@ export async function cancelBrowserJobInTransaction(
       waitingJobs: [],
       withdrawnCards,
       ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
-      ...(settledTakeover ? { settledTakeover, settlementLock, deferredLeaseRelease: 'takeover' as const } : {}),
     };
   }
 
@@ -399,26 +373,6 @@ export async function cancelBrowserJobInTransaction(
     if (cancelledErrand.ok) {
       releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
     }
-  }
-  if (await store.db.hasTable('gws_ea_browser_jobs')) {
-    await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, job.id);
-  }
-  if (settledTakeover) {
-    const settlementLock = beginTakeoverSettlementLock(
-      job.id,
-      parseLeasedSites(settledTakeover.stop.leased_sites_json),
-    );
-    return {
-      status: 'cancelled',
-      thread,
-      job,
-      waitingJobs: releasedErrandWaiters,
-      withdrawnCards,
-      ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
-      settledTakeover,
-      settlementLock,
-      deferredLeaseRelease: 'all',
-    };
   }
   const leaseWaitingJobs = await new SiteLeaseStore(store.db).release(job.id);
   return {
@@ -466,158 +420,11 @@ export async function finishBrowserJobCancellation(
       }
     })(),
     (async () => {
-      const stopId = result.settledTakeover?.stop.id;
-      let takeoverError: unknown;
-      type InterruptBarrier =
-        | { readonly state: 'running'; readonly done: Promise<void> }
-        | { readonly state: 'succeeded' }
-        | { readonly state: 'failed' };
-      let resolveInterruptAttempt!: () => void;
-      const initialInterruptDone = new Promise<void>((resolve) => {
-        resolveInterruptAttempt = resolve;
-      });
-      let interruptBarrier: InterruptBarrier = { state: 'running', done: initialInterruptDone };
-      const currentBarrier = (): InterruptBarrier => interruptBarrier;
-      const settleInterruptAttempt = (next: 'succeeded' | 'failed'): void => {
-        if (interruptBarrier.state === 'running') {
-          interruptBarrier = { state: next };
-          resolveInterruptAttempt();
-        }
-      };
-      const prepareBeforeRelease = async (): Promise<boolean> => {
-        const barrier = currentBarrier();
-        if (barrier.state === 'succeeded') return true;
-        if (barrier.state === 'running') {
-          await barrier.done;
-          return currentBarrier().state === 'succeeded';
-        }
-        if (!queue) {
-          interruptBarrier = { state: 'succeeded' };
-          return true;
-        }
-        try {
-          await queue.interruptJob(result.job.id, running);
-          await queue.runtime.closeJob(result.job.id).catch(() => undefined);
-          interruptBarrier = { state: 'succeeded' };
-          return true;
-        } catch (error) {
-          await queue.runtime.closeJob(result.job.id).catch(() => undefined);
-          throw error;
-        }
-      };
-      try {
-        if (result.settledTakeover) {
-          /* eslint-disable no-catch-all/no-catch-all -- card/notification failures after safe teardown must not skip job cancellation cleanup */
-          try {
-            await finalizeTakeoverSideEffects(result.settledTakeover, {
-              runtime: queue?.runtime,
-              wakeWaiters:
-                result.status === 'in_progress'
-                  ? queue
-                    ? (ids, eventId) => queue.wakeWaiters(ids, eventId)
-                    : undefined
-                  : false,
-              unsafeRetryWakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
-              notifyBrowser: result.status === 'in_progress',
-              unsafeRetryNotifyBrowser: true,
-              releaseLeasesAfterTeardown: result.status === 'in_progress',
-              releaseAllJobLeasesOnUnsafeRetry: result.status === 'cancelled',
-              deferLockRelease: result.status === 'cancelled',
-              settlementLock: result.settlementLock,
-              prepareBeforeRelease: result.status === 'cancelled' ? prepareBeforeRelease : undefined,
-            });
-          } catch (error) {
-            takeoverError = error;
-          }
-          /* eslint-enable no-catch-all/no-catch-all */
-        }
-        let lockRetained = stopId !== undefined && isTakeoverLockRetained(stopId, result.settlementLock);
-        if (result.status !== 'cancelled') {
-          settleInterruptAttempt('succeeded');
-          if (takeoverError !== undefined) throw takeoverError;
-          return;
-        }
-        let waitingJobs: readonly string[] = result.waitingJobs;
-        /* eslint-disable no-catch-all/no-catch-all -- keep the release barrier closed on interruption failure and defer lease release for sweep retry */
-        try {
-          if (queue) await queue.interruptJob(result.job.id, running);
-          settleInterruptAttempt('succeeded');
-        } catch (interruptError) {
-          settleInterruptAttempt('failed');
-          takeoverError ??= interruptError;
-        }
-        /* eslint-enable no-catch-all/no-catch-all */
-        if (queue) await queue.runtime.closeJob(result.job.id).catch(() => undefined);
-        if (!lockRetained) {
-          if (currentBarrier().state !== 'succeeded' && result.settledTakeover && result.settlementLock) {
-            deferFailedTakeoverLeaseRelease({
-              stop: result.settledTakeover.stop,
-              outcome: result.settledTakeover.outcome,
-              lock: result.settlementLock,
-              releaseAllJobLeases: true,
-              runtime: queue?.runtime,
-              wakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
-              waitingJobs,
-              notifyBrowser: true,
-              prepareBeforeRelease,
-            });
-            lockRetained = true;
-          } else {
-            let leaseFailed = false;
-            if (result.deferredLeaseRelease === 'all') {
-              result.settlementLock?.releaseSites();
-              /* eslint-disable no-catch-all/no-catch-all -- failed lease release retains the settlement lock for sweep retry */
-              try {
-                const released = await releaseAllJobLeasesForStop(getDb(), result.job.id, stopId);
-                waitingJobs = [...new Set([...waitingJobs, ...released])];
-              } catch (leaseError) {
-                leaseFailed = true;
-                takeoverError ??= leaseError;
-                if (result.settledTakeover && result.settlementLock) {
-                  deferFailedTakeoverLeaseRelease({
-                    stop: result.settledTakeover.stop,
-                    outcome: result.settledTakeover.outcome,
-                    lock: result.settlementLock,
-                    releaseAllJobLeases: true,
-                    runtime: queue?.runtime,
-                    wakeWaiters: queue ? (ids, eventId) => queue.wakeWaiters(ids, eventId) : undefined,
-                    waitingJobs,
-                    notifyBrowser: true,
-                  });
-                  lockRetained = true;
-                }
-              }
-              /* eslint-enable no-catch-all/no-catch-all */
-            }
-            if (!leaseFailed) {
-              result.settlementLock?.releaseAll();
-              if (queue) {
-                const wakeEventId = result.settledTakeover
-                  ? takeoverWaiterEventId(result.settledTakeover.stop.id, result.settledTakeover.outcome)
-                  : `cancel:${result.job.id}`;
-                await queue.wakeWaiters(waitingJobs, wakeEventId);
-                if (stopId) await clearPendingTakeoverWaiters(getDb(), stopId).catch(() => undefined);
-              } else if (waitingJobs.length === 0 && stopId) {
-                await clearPendingTakeoverWaiters(getDb(), stopId).catch(() => undefined);
-              }
-            }
-          }
-        }
-        if (result.settledTakeover && !lockRetained) {
-          /* eslint-disable no-catch-all/no-catch-all -- preserve first error while still delivering terminal takeover notice after cleanup */
-          try {
-            await deliverTakeoverOutcome(result.settledTakeover.stop, result.settledTakeover.outcome);
-          } catch (error) {
-            takeoverError ??= error;
-          }
-          /* eslint-enable no-catch-all/no-catch-all */
-        }
-        if (takeoverError !== undefined) throw takeoverError;
-      } finally {
-        settleInterruptAttempt('failed');
-        if (stopId === undefined || !isTakeoverLockRetained(stopId, result.settlementLock)) {
-          result.settlementLock?.releaseAll();
-        }
+      if (result.status !== 'cancelled') return;
+      if (queue) {
+        await queue.interruptJob(result.job.id, running);
+        await queue.runtime.closeJob(result.job.id).catch(() => undefined);
+        await queue.wakeWaiters(result.waitingJobs, `cancel:${result.job.id}`);
       }
     })(),
   ]);
@@ -630,16 +437,7 @@ export async function cancelBrowserJob(
   store = new BrowserStore(),
   owner?: string,
 ): Promise<BrowserJobCancellation> {
-  let result: BrowserJobCancellation | undefined;
-  try {
-    result = await store.db.transaction(async () => {
-      result = await cancelBrowserJobInTransaction(thread, store, owner);
-      return result;
-    });
-  } catch (error) {
-    result?.settlementLock?.releaseAll();
-    throw error;
-  }
+  const result = await store.db.transaction(async () => cancelBrowserJobInTransaction(thread, store, owner));
   await finishBrowserJobCancellation(result);
   return result;
 }
@@ -647,24 +445,31 @@ export async function cancelBrowserJob(
 export async function finishRequestedCancellation(jobId: string, queue: BrowserQueue): Promise<void> {
   const { db } = queue.store;
   const result = await db.transaction(async (): Promise<BrowserJobCancellation | undefined> => {
-    if (!(await db.hasTable('gws_ea_browser_jobs'))) return undefined;
-    const job = await db.get<BrowserJob & { cancel_requested: number }>(
-      'SELECT * FROM gws_ea_browser_jobs WHERE id = ?',
-      jobId,
-    );
-    if (!job || job.cancelled || !job.cancel_requested || (await unresolvedWork(db, jobId))) return undefined;
-    const at = new Date().toISOString();
-    await db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, jobId);
-    let releasedErrandWaiters: readonly string[] = [];
-    if (await db.hasTable('gws_ea_browser_errands')) {
-      const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
-        errandId: jobId,
-        callerAgentGroupId: job.source_agent_group_id,
-        isPrincipal: true,
-      });
-      if (cancelledErrand.ok) releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
+    const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
+    if (!errand || errand.controller === 'cancelled' || (await unresolvedWork(db, jobId))) return undefined;
+    let cancelRequested = false;
+    if (errand.latest_facts_json) {
+      try {
+        const parsed: unknown = JSON.parse(errand.latest_facts_json);
+        cancelRequested =
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          (parsed as Record<string, unknown>).cancel_requested === true;
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+      }
     }
+    if (!cancelRequested) return undefined;
+    const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
+      errandId: jobId,
+      callerAgentGroupId: errand.source_agent_group_id,
+      isPrincipal: true,
+    });
+    const releasedErrandWaiters = cancelledErrand.ok ? cancelledErrand.releasedWaitingErrandIds : [];
     const releasedLeases = await new SiteLeaseStore(db).release(jobId);
+    const job = errandAsBrowserJob(errand);
     return {
       status: 'cancelled',
       thread: job.thread_id,
@@ -682,19 +487,11 @@ export async function sweepBrowserJobSessions(
   store = new BrowserStore(),
 ): Promise<void> {
   const cutoff = Date.parse(at) - JOB_IDLE_RETENTION_MS;
+  if (!(await store.db.hasTable('gws_ea_browser_errands'))) return;
   const jobs: BrowserJob[] = [];
-  const seen = new Set<string>();
-  if (await store.db.hasTable('gws_ea_browser_errands')) {
-    for (const errand of await store.db.all<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands ORDER BY id')) {
-      if (!errand.browser_session_id) continue;
-      seen.add(errand.id);
-      jobs.push(errandAsBrowserJob(errand));
-    }
-  }
-  if (await store.db.hasTable('gws_ea_browser_jobs')) {
-    for (const job of await store.db.all<BrowserJob>('SELECT * FROM gws_ea_browser_jobs ORDER BY id')) {
-      if (!seen.has(job.id)) jobs.push(job);
-    }
+  for (const errand of await store.db.all<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands ORDER BY id')) {
+    if (!errand.browser_session_id) continue;
+    jobs.push(errandAsBrowserJob(errand));
   }
   for (const job of jobs) {
     const session = await getSession(job.browser_session_id);
@@ -758,10 +555,15 @@ export async function sweepBrowserJobSessions(
           job.id,
         ));
       const credential = (await heldCredentialSites(job.id)).size > 0;
-      const takeover =
-        ((await store.db.hasTable('gws_ea_browser_challenge_stops')) && (await hasActiveTakeover(store.db, job.id))) ||
-        (await store.hasTakeoverPageHold(job.id));
-      if (pending.length > 0 || lease || payment || watch || credential || takeover) return;
+      const errand = await new ErrandControlCoordinator(store.db).getErrand(job.id);
+      const errandHeld =
+        errand !== undefined &&
+        (errand.controller === 'principal' ||
+          errand.controller === 'principal_claiming' ||
+          errand.controller === 'principal_frozen' ||
+          errand.controller === 'principal_paused' ||
+          errand.controller === 'awaiting_decision');
+      if (pending.length > 0 || lease || payment || watch || credential || errandHeld) return;
       await updateSession(session.id, { status: 'closed' });
     });
   }
@@ -786,16 +588,3 @@ export const browserManagementGuard = defineGuardedAction({
     return ALLOW('An agent with browser access manages its own browser errands.');
   },
 });
-
-export function registerBrowserCancellationDelivery(queue: () => BrowserQueue): void {
-  registerDeliveryAction(
-    'cancel_job',
-    answeringAction('cancel_job', async (content, session) => {
-      if (typeof content.thread !== 'string' || !content.thread) throw invalidArgs('thread is required');
-      configureBrowserCancellation(queue());
-      const result = await cancelBrowserJob(content.thread, undefined, session.agent_group_id);
-      return { status: result.status, thread: result.thread };
-    }),
-    answeredGuard(browserManagementGuard),
-  );
-}

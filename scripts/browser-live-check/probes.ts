@@ -12,7 +12,7 @@ import {
   stopChrome,
   type OwnedChrome,
 } from '../../src/modules/gws-ea-browser/chrome.js';
-import { ensureBrowserNavigationGuard, registrableSite } from '../../src/modules/gws-ea-browser/commit-classifier.js';
+import { ensureLeanNavigationGuard, registrableSite } from '../../src/modules/gws-ea-browser/navigation-guard.js';
 import {
   connectChrome,
   createBackgroundPage,
@@ -329,15 +329,13 @@ export async function publicSiteProbes(
           try {
             const leasedSite = registrableSite(site.url);
             if (!leasedSite) throw new Error('Public probe site unavailable');
-            const guard = await ensureBrowserNavigationGuard(page);
+            const guard = await ensureLeanNavigationGuard(page);
             return await guard.runWithPolicy(
               {
                 readOnly: true,
                 leasedSite,
                 async beforeNavigate(url, document) {
-                  return !document.topLevel || registrableSite(url.href) === leasedSite
-                    ? 'ordinary'
-                    : 'blocked_address';
+                  return !document.topLevel || registrableSite(url.href) === leasedSite ? 'allow' : 'deny';
                 },
               },
               async () => {

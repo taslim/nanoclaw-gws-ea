@@ -85,6 +85,7 @@ export class ErrandTabManager {
   private readonly listeners = new Set<TabChangeListener>();
   private readonly context: BrowserContext;
   private opening: Promise<void> = Promise.resolve();
+  private creatingWindowPromise: Promise<void> | undefined;
   private readonly onContextPage: (page: Page) => void;
   private detached = false;
 
@@ -210,29 +211,38 @@ export class ErrandTabManager {
     try {
       const existing = this.existingPageForJob(jobId);
       if (existing) return existing;
-      const page = await createBackgroundPage(this.connection, this.context, this.browserContextId);
-      const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
-      const tabId = `tab-${randomUUID().slice(0, 8)}`;
-      const entry: ErrandTabInfo = {
-        tabId,
-        page,
-        openerTabId: null,
-        targetId,
-        createdAt: new Date().toISOString(),
-      };
-      const set: ErrandTabSet = {
-        errandId: jobId,
-        tabs: [entry],
-        agentActiveTabId: tabId,
-        viewerActiveTabId: tabId,
-        lastOpenedTabId: null,
-        windowId,
-      };
-      this.errands.set(jobId, set);
-      this.pageToErrand.set(page, { errandId: jobId, tabId });
-      this.bindTabClose(set, entry);
-      this.emitTabChange(set);
-      return page;
+      let finishCreating!: () => void;
+      this.creatingWindowPromise = new Promise<void>((resolve) => {
+        finishCreating = resolve;
+      });
+      try {
+        const page = await createBackgroundPage(this.connection, this.context, this.browserContextId);
+        const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+        const tabId = `tab-${randomUUID().slice(0, 8)}`;
+        const entry: ErrandTabInfo = {
+          tabId,
+          page,
+          openerTabId: null,
+          targetId,
+          createdAt: new Date().toISOString(),
+        };
+        const set: ErrandTabSet = {
+          errandId: jobId,
+          tabs: [entry],
+          agentActiveTabId: tabId,
+          viewerActiveTabId: tabId,
+          lastOpenedTabId: null,
+          windowId,
+        };
+        this.errands.set(jobId, set);
+        this.pageToErrand.set(page, { errandId: jobId, tabId });
+        this.bindTabClose(set, entry);
+        this.emitTabChange(set);
+        return page;
+      } finally {
+        this.creatingWindowPromise = undefined;
+        finishCreating();
+      }
     } finally {
       release();
     }
@@ -296,6 +306,9 @@ export class ErrandTabManager {
 
   private async handleUnrequestedPage(page: Page): Promise<void> {
     if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
+    while (this.creatingWindowPromise) {
+      await this.creatingWindowPromise;
+    }
     await Promise.resolve();
     if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
 

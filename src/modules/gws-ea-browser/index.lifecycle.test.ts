@@ -107,7 +107,8 @@ describe('Chrome follows browser work', () => {
   it('retires a prior host browser during reconciliation without starting a new one', async () => {
     const { spawn } = await ownedRuntime();
     await runtime.reconcile();
-    expect(chrome.retireChromeProfile).toHaveBeenCalledExactlyOnceWith(browserPaths(file), process.execPath);
+    expect(chrome.retireChromeProfile).toHaveBeenCalledWith(browserPaths(file), process.execPath);
+    expect(chrome.retireChromeProfile).toHaveBeenCalledTimes(3);
     expect(spawn).not.toHaveBeenCalled();
   });
 
@@ -296,7 +297,7 @@ describe('Chrome follows browser work', () => {
       await refused;
       await stopping;
     }
-    expect(events).toEqual(['preparation-finished', 'retire-started', 'proxy-close-started']);
+    expect(events).toEqual(['preparation-finished', 'retire-started', 'retire-started', 'proxy-close-started']);
     expect(chrome.spawnChrome).not.toHaveBeenCalled();
   });
 
@@ -585,24 +586,9 @@ describe('optional host browser lifecycle', () => {
     });
   });
   it('registers the exact native actions once and reads host-only health without initializing them again', async () => {
-    const names = [
-      'browser',
-      'fill_secret',
-      'credential_form',
-      'sign_in_code',
-      'save_recipe',
-      'run_recipe',
-      'request_consent',
-      'request_takeover',
-      'purchase',
-      'browser_purchase_commit',
-      'watch',
-      'list_watches',
-      'cancel_watch',
-      'browser_watch_book',
-    ];
+    const names = ['browser', 'fill_credentials', 'pay', 'watch_page', 'browser_purchase_commit'];
     expect(Object.keys(browserActions).sort()).toEqual([...names].sort());
-    const internal = new Set(['browser_purchase_commit', 'browser_watch_book']);
+    const internal = new Set(['browser_purchase_commit']);
     for (const name of names)
       if (internal.has(name)) expect(delivery.getDeliveryAction(name)).toBeUndefined();
       else expect(delivery.getDeliveryAction(name)).toBeTypeOf('function');

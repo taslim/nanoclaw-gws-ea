@@ -36,13 +36,12 @@ import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
 import { gwsEaInboxMigration } from '../gws-ea-inbox/migration.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
-import { ensureBrowserNavigationGuard } from './commit-classifier.js';
+import { ensureLeanNavigationGuard } from './navigation-guard.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
 import { connectChrome, type ChromeConnection } from './connection.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import { type CredentialAttempt } from './credential-types.js';
-import { executeCredentialForm, recoverCredentialAttempts } from './credential-operations.js';
-import { recordConsentGrant } from './consent.js';
+import { executeCredentialForm } from './credential-operations.js';
 import { executeBrowserBatch } from './executor.js';
 
 import './index.js';
@@ -53,7 +52,6 @@ import * as loginStores from './login-store.js';
 import { browserPaths } from './paths.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { answerSignInReply, openSignupVerification, recoverBrowserSignInMail } from './sign-in-mail.js';
-import { siteWordingPattern } from './testing/site-wording.js';
 
 registerMigration(gwsEaInboxMigration);
 
@@ -459,12 +457,21 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
       created_at: createdAt,
     });
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs(id,thread_id,browser_session_id,source_agent_group_id,created_at,updated_at)
-       VALUES(?,?,?,?,?,?)`,
+      `INSERT INTO gws_ea_browser_errands(
+         id,thread_id,browser_session_id,source_agent_group_id,title,goal,identity_context,
+         mandate_json,controller,control_epoch,effect_state,created_at,updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       JOB,
       JOB,
       'native-browser-session',
       'main',
+      'Credential test',
+      'Test credentials',
+      'assistant',
+      JSON.stringify({ spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] }),
+      'agent',
+      1,
+      'none',
       createdAt,
       createdAt,
     );
@@ -947,16 +954,32 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
       expect(await page.locator('#echo').textContent()).toContain(password);
       const observation = await observePage(page);
       expect(JSON.stringify(observation)).not.toContain(password);
-      const shot = await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false });
-      expect(shot).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+      const shot = await executeBrowserBatch(
+        context(),
+        { actions: [{ kind: 'observe', annotate: true }] },
+        { record: false },
+      );
+      expect(shot).toMatchObject({
+        status: 'completed',
+        observation: { screenshot_suppressed: 'secret_document' },
+      });
+      expect(shot.images).toBeUndefined();
       expect(JSON.stringify(shot)).not.toContain(password);
     }, 30_000);
 
-    it('treats prefilled and toggled credential fields as secret and blocks generic typing, form_input and keys', async () => {
+    it('treats prefilled and toggled credential fields as secret and blocks generic typing and keys', async () => {
       await page.goto(`${SITE}/prefilled`);
       expect(JSON.stringify(await observePage(page))).not.toContain('page-chosen-secret-value');
-      const shot = await executeBrowserBatch(context(), { actions: [{ kind: 'screenshot' }] }, { record: false });
-      expect(shot).toMatchObject({ status: 'stopped', reason: 'secret_field' });
+      const shot = await executeBrowserBatch(
+        context(),
+        { actions: [{ kind: 'observe', annotate: true }] },
+        { record: false },
+      );
+      expect(shot).toMatchObject({
+        status: 'completed',
+        observation: { screenshot_suppressed: 'secret_document' },
+      });
+      expect(shot.images).toBeUndefined();
 
       await page.goto(`${SITE}/masking`);
       await page.evaluate("document.querySelector('[name=password_confirmation]').type = 'text'");
@@ -970,107 +993,12 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
         });
         return (await executeBrowserBatch(context(), { actions: [action(chosen)] }, { record: false })).actions;
       };
-      const stopped = (reason: string) => [{ index: 0, status: 'stopped', reason }];
+      const stopped = () => [{ index: 0, status: 'stopped', reason: 'blocked_policy', cause: 'effect_forbidden' }];
       expect(
         await batch(({ confirmation }) => ({ kind: 'type', ...confirmation, text: 'model-chosen-password' })),
-      ).toEqual(stopped('secret_field'));
-      expect(
-        await batch(({ password }) => ({
-          kind: 'form_input',
-          fields: [{ ...password, value: 'model-chosen-password' }],
-        })),
-      ).toEqual(stopped('secret_field'));
-      expect(await batch(({ password }) => ({ kind: 'key', ...password, key: 'Enter' }))).toEqual(
-        stopped('secret_field'),
-      );
+      ).toEqual(stopped());
+      expect(await batch(({ password }) => ({ kind: 'key', ...password, key: 'Enter' }))).toEqual(stopped());
       expect(posts).toEqual([]);
-    }, 30_000);
-  });
-
-  describe('the consent engine during signup', () => {
-    const anyChecked = async (): Promise<unknown> =>
-      page.evaluate("Array.from(document.querySelectorAll('input[type=checkbox]')).some((box) => box.checked)");
-
-    it('ticks the terms box of the bound form and unticks its pre-ticked offers box before the activation', async () => {
-      const { result, password } = await signUp('/offers-signup', SIGNUP);
-      expect(result).toEqual({ status: 'account_created' });
-      expect(posts).toEqual([
-        {
-          host: 'accounts.shop.example',
-          path: '/signup',
-          body: new URLSearchParams({
-            email: USERNAME,
-            password: password!,
-            password_confirmation: password!,
-            terms: 'on',
-          }).toString(),
-        },
-      ]);
-    }, 30_000);
-
-    it('ticks it in a controlled JS form whose submit control waits for it, through the form’s own handlers', async () => {
-      const { result, password } = await signUp('/js-terms', SIGNUP);
-      expect(result).toEqual({ status: 'account_created' });
-      // The tick reached the controlled form's own state, which is what it posts; the stop test below proves the
-      // engine decides before anything is disclosed.
-      expect(posts.map(({ host, path, body }) => ({ host, path, body: JSON.parse(body) as unknown }))).toEqual([
-        {
-          host: 'accounts.shop.example',
-          path: '/api/signup',
-          body: { email: USERNAME, password, password_confirmation: password, terms: true },
-        },
-      ]);
-    }, 30_000);
-
-    // Which wordings stop is the consent engine's own decision (consent.test.ts); this is the signup's path to it.
-    it('stops for a terms box bundled with marketing with a stop for the principal, before any password is disclosed', async () => {
-      const label = 'I agree to the Terms and to receive marketing emails';
-      await page.goto(`${SITE}/marketing-terms`);
-      const authority = await signupAuthority();
-      const result = await fill(authority, await refs(SIGNUP));
-      const stops = await getDb().all<{ id: string; job_id: string; site: string; wording: string }>(
-        'SELECT id,job_id,site,wording FROM gws_ea_browser_consent_stops',
-      );
-      expect(stops).toEqual([{ id: expect.any(String), job_id: JOB, site: 'shop.example', wording: label }]);
-      expect(result).toEqual({
-        status: 'refused',
-        reason: 'consent_required',
-        consent: [
-          {
-            stop_id: stops[0].id,
-            site: 'shop.example',
-            wording: expect.stringMatching(siteWordingPattern(label, 'shop.example')),
-          },
-        ],
-      });
-      expect(posts).toEqual([]);
-      expect(await attempts.get(authority.id)).toMatchObject({ phase: 'saved', exposed_at: null });
-      expect(await anyChecked()).toBe(false);
-    }, 30_000);
-
-    // The control's name is the site's own: it is refused only for what it commits to, never for its wording, and
-    // agreeing words on the control itself ask no consent of the principal.
-    it('takes non-committing, money-adjacent, and outside-form signup controls as activation', async () => {
-      for (const [index, [path, activate]] of (
-        [
-          ['/ambiguous', 'Go'],
-          ['/agree-money', 'Agree and create account'],
-          ['/agree-outside', 'Agree and create account'],
-        ] as const
-      ).entries()) {
-        posts.length = 0;
-        await page.goto(`${SITE}${path}`);
-        const prepared = await attempts.prepareSignup({
-          jobId: JOB,
-          origin: SITE,
-          username: index === 0 ? USERNAME : `morgan.ellery+ctl${index}@example.com`,
-        });
-        if (prepared.status !== 'prepared') throw new Error(prepared.status);
-        expect(await fill(prepared.attempt, await refs({ ...SIGNUP, activate })), path).toEqual({
-          status: 'account_created',
-        });
-        expect(posts.map((post) => post.path)).toEqual(['/signup']);
-      }
     }, 30_000);
   });
 
@@ -1079,7 +1007,7 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
       if (index > 0) await freshPage();
       posts.length = 0;
       await page.goto(`${SITE}/native-signup`);
-      const guard = await ensureBrowserNavigationGuard(page);
+      const guard = await ensureLeanNavigationGuard(page);
       if (otherHeld) guard.holdSubmissions('other-authority');
       const authority = await signupAuthority();
       let changed = false;
@@ -1113,232 +1041,6 @@ describe.skipIf(!chromePath)('native authorized signup and password change', { t
       expect(posts.map((post) => [post.path, post.body])).toEqual([['/ordinary-save', 'safe=ordinary']]);
     }
   }, 30_000);
-
-  describe('a box only the principal can agree to, which the form resets on every fill', () => {
-    const stops = () =>
-      getDb().all<{ id: string; site: string; origin: string; wording: string }>(
-        'SELECT id,site,origin,wording FROM gws_ea_browser_consent_stops ORDER BY created_at',
-      );
-    /** The principal's yes on the card for the form's stop, as the consent card's approval records it. */
-    async function grant(): Promise<void> {
-      const [stop] = await stops();
-      await recordConsentGrant(getDb(), {
-        site: stop.site,
-        origin: stop.origin,
-        wording: stop.wording,
-        approvalId: 'approval-waiver',
-        principalUserId: 'gchat:users/principal',
-      });
-      await getDb().run("UPDATE gws_ea_browser_consent_stops SET status = 'approved' WHERE id = ?", stop.id);
-    }
-    /** What the page's fields hold and what an observation shows, where the password must not be. */
-    const pageText = async (): Promise<string> =>
-      `${JSON.stringify(await page.evaluate("Array.from(document.querySelectorAll('input'), (input) => input.value)"))}${(await observePage(page)).snapshot}`;
-
-    it('reconciles an existing socket submission without filling or submitting again after consent', async () => {
-      await page.goto(`${SITE}/waiver-on-fill`);
-      await page.evaluate(`(() => {
-        window.socketMessages = [];
-        window.socketReady = new Promise(resolve => {
-          const socket = new WebSocket('wss://accounts.shop.example/socket-signup');
-          socket.addEventListener('open', () => resolve());
-          socket.addEventListener('message', ({ data }) => {
-            window.socketMessages.push(data);
-            if (data === 'created') document.querySelector('h1').textContent = 'Account created';
-          });
-          document.querySelector('[name=password]').addEventListener('input', ({ target }) => {
-            if (target.value) socket.send('signup');
-          });
-        });
-      })()`);
-      await page.evaluate('window.socketReady');
-      const authority = await signupAuthority();
-      const controls = await refs(SIGNUP);
-      expect(await fill(authority, controls)).toMatchObject({ status: 'outcome_unknown', reason: 'consent_required' });
-      await page.waitForFunction("window.socketMessages.includes('recorded')");
-      expect(posts.map((post) => post.path)).toEqual(['/socket-signup']);
-      const uncertain = await attempts.get(authority.id);
-      expect(uncertain).toMatchObject({ phase: 'unknown' });
-      await grant();
-      expect(await fill(authority, controls)).toEqual({ status: 'outcome_unknown' });
-      expect(posts.map((post) => post.path)).toEqual(['/socket-signup']);
-      expect(fixture.hasPending(authority.id)).toBe(true);
-      // Queue history includes the consent card request and the refused no-op refill: neither interacted
-      // with the page, so the response remains attributable to this attempt's one disclosure.
-      for (const [id, action, payload] of [
-        ['socket-consent', 'request_consent', { stop_id: (await stops())[0].id }],
-        ['socket-no-refill', 'credential_form', { authority: authority.id, ...controls }],
-      ] as const)
-        await getDb().run(
-          `INSERT INTO gws_ea_browser_requests
-           (id,job_id,session_id,request_id,action,payload_json,budget_ms,accepted_at,started_at,answered_at)
-           VALUES(?,?,?,?,?,?,?,?,?,?)`,
-          id,
-          JOB,
-          'native-browser-session',
-          id,
-          action,
-          JSON.stringify(payload),
-          60_000,
-          new Date().toISOString(),
-          new Date().toISOString(),
-          new Date().toISOString(),
-        );
-      answerSlow();
-      await page.waitForFunction("window.socketMessages.includes('created')");
-      expect(
-        await executeCredentialForm(context(), { authority: authority.id, operation: 'reconcile' }, { attempts }),
-      ).toEqual({ status: 'account_created' });
-      expect(posts.map((post) => post.path)).toEqual(['/socket-signup']);
-      expect(await attempts.get(authority.id)).toMatchObject({ phase: 'finalized' });
-      await page.goto(`${SITE}/native-signup`);
-      expect(await page.locator('h1').textContent()).toBe('Join');
-    }, 30_000);
-
-    it('keeps a post-fill consent stop uncertain across grant and host restart without refilling or reconciling', async () => {
-      await page.goto(`${SITE}/waiver-on-fill`);
-      const authority = await signupAuthority();
-      const held = await fill(authority, await refs(SIGNUP));
-      const [stop] = await stops();
-      expect(held).toEqual({
-        status: 'outcome_unknown',
-        reason: 'consent_required',
-        consent: [
-          {
-            stop_id: stop.id,
-            site: 'shop.example',
-            wording: expect.stringMatching(siteWordingPattern(WAIVER, 'shop.example')),
-          },
-        ],
-      });
-      expect(posts).toEqual([]);
-      expect(await attempts.get(authority.id)).toMatchObject({
-        phase: 'unknown',
-        exposed_at: expect.any(String),
-      });
-      const password = await generatedPassword(authority.id);
-      expect(await pageText()).not.toContain(password);
-      const pending = await fill(authority, await refs(SIGNUP));
-      expect(pending).toEqual({ status: 'outcome_unknown' });
-      expect(posts).toEqual([]);
-      await grant();
-      const done = await fill(authority, await refs(SIGNUP));
-      expect(done).toEqual({ status: 'outcome_unknown' });
-      expect(posts).toEqual([]);
-      // One candidate, one disclosure's value, and no answer that carries it.
-      expect(JSON.stringify([held, pending, done])).not.toContain(password);
-
-      // Across a host restart the attempt remains unknown, never refills, and cannot reconcile from memory.
-      const restarted = new CredentialAttempts({ store: fixture.store });
-      await recoverCredentialAttempts(restarted);
-      expect(await restarted.get(authority.id)).toMatchObject({ phase: 'unknown' });
-      expect(
-        await executeCredentialForm(
-          context(),
-          { authority: authority.id, ...(await refs(SIGNUP)) },
-          { attempts: restarted },
-        ),
-      ).toEqual({ status: 'outcome_unknown' });
-      expect(posts).toEqual([]);
-      expect(
-        await executeCredentialForm(
-          context(),
-          { authority: authority.id, operation: 'reconcile' },
-          { attempts: restarted },
-        ),
-      ).toEqual({ status: 'inconclusive' });
-    }, 30_000);
-
-    it('blocks HTTP, GET, framed, and native-document callback submissions before consent and while uncertain', async () => {
-      for (const [index, address] of [
-        `${SITE}/waiver-and-submit-on-fill`,
-        `${SITE}/waiver-and-get-on-fill`,
-        'https://parent.example/waiver-submit',
-      ].entries()) {
-        if (index > 0) await freshPage();
-        posts.length = 0;
-        await getDb().run('DELETE FROM gws_ea_browser_consent_stops');
-        await getDb().run('DELETE FROM gws_ea_browser_consent_grants');
-        await page.goto(address);
-        const prepared = await attempts.prepareSignup({
-          jobId: JOB,
-          origin: SITE,
-          username: index === 0 ? USERNAME : `morgan.ellery+cb${index}@example.com`,
-        });
-        if (prepared.status !== 'prepared') throw new Error(prepared.status);
-        const authority = prepared.attempt;
-        expect(await fill(authority, await refs(SIGNUP)), address).toMatchObject({ reason: 'consent_required' });
-        expect(await attempts.get(authority.id)).toMatchObject({ phase: 'unknown' });
-        if (address === 'https://parent.example/waiver-submit') {
-          const [stop] = await stops();
-          expect(stop).toMatchObject({ site: 'parent.example', origin: SITE });
-          expect(await attempts.get(authority.id)).toMatchObject({ phase: 'unknown', site: 'shop.example' });
-        }
-        const formFrame = page.frames().find((frame) => frame.url().startsWith(SITE));
-        if (!formFrame) throw new Error('Missing credential frame');
-        await formFrame.evaluate('window.callbackSubmission');
-        expect(posts).toEqual([]);
-        await formFrame.evaluate('window.submitFilledForm()');
-        expect(posts).toEqual([]);
-        if (index === 2) {
-          const newFrame = page.waitForEvent('framenavigated', {
-            predicate: (frame) => frame.url() === 'about:srcdoc',
-          });
-          await formFrame.evaluate(`(() => {
-            const child = document.createElement('iframe');
-            child.srcdoc = "<body><script>setTimeout(() => { fetch('https://parent.example/callback-signup?data=frame').catch(() => {}).finally(() => { document.body.dataset.finished = 'yes'; }); }, 50);</script></body>";
-            document.body.append(child);
-          })()`);
-          const child = await newFrame;
-          await child.waitForFunction("document.body.dataset.finished === 'yes'", undefined, { polling: 50 });
-          expect(posts).toEqual([]);
-        }
-        await grant();
-        expect(await fill(authority, await refs(SIGNUP))).toEqual({ status: 'outcome_unknown' });
-        expect(posts).toEqual([]);
-      }
-
-      // Native document POST requested by an input callback is also blocked.
-      await freshPage();
-      posts.length = 0;
-      await page.goto(`${SITE}/waiver-document-submit-on-fill`);
-      const docAuth = await attempts.prepareSignup({
-        jobId: JOB,
-        origin: SITE,
-        username: 'morgan.ellery+doc@example.com',
-      });
-      if (docAuth.status !== 'prepared') throw new Error(docAuth.status);
-      const controls = await refs(SIGNUP);
-      expect(await fill(docAuth.attempt, controls)).toMatchObject({ status: 'outcome_unknown' });
-      expect(await attempts.get(docAuth.attempt.id)).toMatchObject({ phase: 'unknown' });
-      expect(posts).toEqual([]);
-      expect(await fill(docAuth.attempt, controls)).toMatchObject({ status: 'outcome_unknown' });
-      expect(posts).toEqual([]);
-    }, 30_000);
-
-    it('leaves the attempt unknown after post-fill choice reversal, route change, or added paid extra', async () => {
-      for (const [index, [path, outcome]] of (
-        [
-          ['/offers-on-fill', { status: 'outcome_unknown', reason: 'consent_required' }],
-          ['/waiver-and-route-on-fill', { status: 'outcome_unknown', reason: 'consent_required' }],
-          ['/donation-on-fill', { status: 'outcome_unknown', reason: 'purchase_control' }],
-        ] as const
-      ).entries()) {
-        if (index > 0) await freshPage();
-        posts.length = 0;
-        await page.goto(`${SITE}${path}`);
-        const prepared = await attempts.prepareSignup({
-          jobId: JOB,
-          origin: SITE,
-          username: index === 0 ? USERNAME : `morgan.ellery+post${index}@example.com`,
-        });
-        if (prepared.status !== 'prepared') throw new Error(prepared.status);
-        expect(await fill(prepared.attempt, await refs(SIGNUP)), path).toMatchObject(outcome);
-        expect(await attempts.get(prepared.attempt.id)).toMatchObject({ phase: 'unknown' });
-        expect(posts).toEqual([]);
-      }
-    }, 30_000);
-  });
 
   describe('recovering a cut-off disclosure', () => {
     it('reconciles a confirmed signup after a local save fails without submitting again', async () => {

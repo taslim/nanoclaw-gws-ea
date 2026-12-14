@@ -195,36 +195,10 @@ const POLICY: Policy = {
     'gws-ea-browser/judge.ts': {
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
     },
-    'gws-ea-browser/consent-approval.ts': {
-      request_consent: 'retired consent action slated for deletion after judge evaluation gate',
-      stop_id: 'retired consent stop field slated for deletion after judge evaluation gate',
-      consent_grants: 'retired consent grants action slated for deletion after judge evaluation gate',
-      grant_id: 'retired consent grant field slated for deletion after judge evaluation gate',
-    },
-    'gws-ea-browser/disclosures.ts': {
-      record_disclosure: 'retired standalone disclosure action superseded by start_browser_errand',
-    },
-    'gws-ea-browser/purchase-outcome.ts': {
-      record_purchase_outcome: 'retired outcome action superseded by settle_browser_hold',
-    },
-    'gws-ea-browser/recipes.ts': {
-      form_input: 'retired recipe action kind slated for deletion in final cleanup',
-    },
-    'gws-ea-browser/reservation-guarantee.ts': {
-      reservation_bounds: 'retired guarantee action slated for deletion in final cleanup',
-      venue_id: 'retired guarantee field slated for deletion in final cleanup',
-      reservation_guarantee: 'retired guarantee action slated for deletion in final cleanup',
-    },
-    'gws-ea-browser/takeover-approval.ts': {
-      stop_id: 'retired legacy challenge stop field retained until final cleanup removes takeover-store',
-    },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
       exp_month: 'an expiry select role checked inside the host-only page script',
       exp_year: 'an expiry select role checked inside the host-only page script',
-    },
-    'gws-ea-browser/purchase-wording.ts': {
-      authority_id: "a field of the commit the host queues itself; its refusal reaches the host's queue",
     },
     'gws-ea-chats/context.ts': {
       sender_id: 'an attribute of each message tag the chat agent reads, written by the runner formatter',
@@ -245,11 +219,7 @@ const POLICY: Policy = {
       session_mode: 'a wiring field, as `ncl wirings` names it, in the refusal of a wrong main wiring',
     },
   },
-  attributed: {
-    'gws-ea-browser/disclosures.ts': {
-      'ncl private-values list': 'it says main reads the ids there, and that another agent asks main',
-    },
-  },
+  attributed: {},
 };
 
 /** One prose literal, with the readers its tag names, if any. */
@@ -537,11 +507,8 @@ describe('the names in GWS-EA host text', () => {
       'gws-ea-privacy/index.ts',
       'gws-ea-profile/index.ts',
       'gws-ea-browser/watches.ts',
-      'gws-ea-browser/consent-approval.ts',
-      'gws-ea-browser/takeover-approval.ts',
       'gws-ea-browser/purchase.ts',
       'gws-ea-browser/credential-operations.ts',
-      'gws-ea-browser/reservation-guarantee.ts',
     ]) {
       expect(sources.get(file), file).toContain('DENY(noVerifiedPrincipalMessage())');
     }

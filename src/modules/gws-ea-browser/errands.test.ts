@@ -10,13 +10,17 @@ import {
   type CreateErrandInput,
 } from './errands.js';
 import {
+  browserDisclosuresMigration,
+  browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
   browserQueueMigration,
   browserSiteLeasesMigration,
   browserSiteLeasesProfileMigration,
   browserWatchAddressMigration,
+  browserWatchOverhaulMigration,
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserWatchesMigration,
@@ -88,12 +92,16 @@ beforeEach(async () => {
   await browserSiteLeasesProfileMigration.up(db);
   await browserQueueMigration.up(db);
   await browserPurchaseMigration.up(db);
+  await browserDisclosuresMigration.up(db);
   await browserWatchesMigration.up(db);
   await browserWatchReleaseMigration.up(db);
   await browserWatchRegionMigration.up(db);
   await browserWatchAddressMigration.up(db);
   await browserPaymentIntentsMigration.up(db);
   await browserErrandsMigration.up(db);
+  await browserErrandFkRepointMigration.up(db);
+  await browserWatchOverhaulMigration.up(db);
+  await browserLegacyCleanupMigration.up(db);
   coordinator = new ErrandControlCoordinator(db);
 });
 
@@ -453,17 +461,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     if (!created.ok) return;
     const errandId = created.errand.id;
 
-    // Seed matching job + active pre-press Link payment intent.
+    // Seed matching active pre-press Link payment intent.
     const now = new Date().toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      errandId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
     await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
@@ -522,15 +521,6 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     const now = new Date().toISOString();
 
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      errandId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
          cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
@@ -541,8 +531,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     );
     await db.run(
       `INSERT INTO gws_ea_browser_watches (
-         id, job_id, site, address, bounds_json, status, created_at, updated_at, next_check_at
-       ) VALUES ('watch-1', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'armed', ?, ?, ?)`,
+         id, job_id, site, address, bounds_json, on_match, status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-1', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'wake_to_book', 'armed', ?, ?, ?)`,
       errandId,
       now,
       now,
@@ -623,16 +613,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
 
   it('stamps control_epoch on queued browser requests in BrowserStore', async () => {
     const main = await seedGroupsAndSession('req-epoch', { groupId: 'main' });
-    const now = new Date().toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      main.threadId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
+    const created = await coordinator.createErrand(baseCreate(main, { id: main.threadId }));
+    expect(created.ok).toBe(true);
     const store = new BrowserStore(db);
     const job = await store.getJob(main.threadId);
     const session = await db.get<{

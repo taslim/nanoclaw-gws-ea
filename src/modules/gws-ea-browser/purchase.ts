@@ -28,6 +28,7 @@ import { captureElementSnapshot, type JudgeEvaluateFn } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import {
   ensureLeanNavigationGuard,
+  ErrandFramesUnreadyError,
   ErrandSiteBusyError,
   registrableSite,
   withErrandNavigationGuard,
@@ -70,7 +71,7 @@ import {
   type PaymentBounds,
   type PaymentFacts,
 } from './payment-types.js';
-import { type BrowserQueue, registerBrowserActionDelivery } from './queue.js';
+import type { BrowserQueue } from './queue.js';
 import { settleAfterAction } from './vendor/settling.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
 import {
@@ -114,14 +115,7 @@ export const browserPurchaseGuard = defineGuardedAction({
               jobId,
             )
           : undefined;
-        const jobOwner =
-          !errandOwner && (await db.hasTable('gws_ea_browser_jobs'))
-            ? await db.get<{ browser_session_id: string }>(
-                'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
-                jobId,
-              )
-            : undefined;
-        live = (errandOwner?.browser_session_id ?? jobOwner?.browser_session_id) === session.id;
+        live = errandOwner?.browser_session_id === session.id;
       }
     }
     if (!live) return DENY(PAY_MESSAGES.noLiveErrand);
@@ -376,10 +370,10 @@ export async function executeAuthorizedPurchase(
   const identityContext: BrowserIdentityContext = (await db.hasTable('gws_ea_browser_errands'))
     ? ((await new ErrandControlCoordinator(db).getErrand(context.job.id))?.identity_context ?? 'assistant')
     : 'assistant';
-  const page = context.runtime.pageForErrand
+  const page = context.runtime?.pageForErrand
     ? await context.runtime.pageForErrand(context.job.id, identityContext)
     : await context.page();
-  const windowId = context.runtime.tabManagerForErrand?.(context.job.id)?.windowIdForErrand(context.job.id);
+  const windowId = context.runtime?.tabManagerForErrand?.(context.job.id)?.windowIdForErrand(context.job.id);
   return withErrandNavigationGuard(
     {
       errandId: context.job.id,
@@ -644,10 +638,10 @@ export async function executeBrowserPurchase(
     }
   }
 
-  const page = context.runtime.pageForErrand
+  const page = context.runtime?.pageForErrand
     ? await context.runtime.pageForErrand(context.job.id, identityContext)
     : await context.page();
-  const windowId = context.runtime.tabManagerForErrand?.(context.job.id)?.windowIdForErrand(context.job.id);
+  const windowId = context.runtime?.tabManagerForErrand?.(context.job.id)?.windowIdForErrand(context.job.id);
 
   try {
     return await withErrandNavigationGuard(
@@ -926,6 +920,9 @@ export async function executeBrowserPurchase(
       },
     );
   } catch (error) {
+    if (error instanceof ErrandFramesUnreadyError) {
+      return { status: 'stopped', reason: 'blocked_address', cause: 'frames_unready', repeat_safe: true };
+    }
     if (error instanceof ErrandSiteBusyError) {
       return { status: 'site_purchase_blocked', reason: 'site_busy', repeat_safe: true };
     }
@@ -997,9 +994,8 @@ export const purchaseCommitAction: BrowserQueuedAction = {
   recover: recoverPurchaseRequest,
 };
 
-export function registerBrowserPurchaseDelivery(queue: () => BrowserQueue): void {
+export function configureBrowserPurchaseQueue(queue: () => BrowserQueue): void {
   getPurchaseQueue = queue;
-  registerBrowserActionDelivery('purchase', queue);
 }
 
 export async function enqueuePurchaseCommit(queue: BrowserQueue, intentId: string): Promise<void> {

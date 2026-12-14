@@ -7,7 +7,7 @@ import {
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
   paymentDestinationSitesForCardFrames,
-} from './control-facts.js';
+} from './payment-destinations.js';
 import type { HeldRequest } from './document-gate.js';
 import {
   formatPanVariants,

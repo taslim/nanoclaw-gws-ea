@@ -796,37 +796,32 @@ export async function closeMatter(input: CloseMatterInput): Promise<Matter> {
   const now = new Date().toISOString();
   const db = getDb();
   const cancellations: BrowserJobCancellation[] = [];
-  try {
-    await db.transaction(async () => {
-      const row = await requireMatterRow(id);
-      if (row.closed_at !== null) throw new Error(`${id} is already closed`);
-      const strands = await db.all<{ readonly id: string; readonly title: string }>(
-        'SELECT id, title FROM gws_ea_matters WHERE parent_id = ? AND closed_at IS NULL ORDER BY created_at, id',
-        id,
-      );
-      if (strands.length > 0) {
-        const named = strands.map((strand) => `${strand.id} (${JSON.stringify(strand.title)})`).join(', ');
-        throw new Error(`${id} has open strands: ${named}. A project closes after its strands`);
-      }
-      await db.run(
-        'UPDATE gws_ea_matters SET outcome = ?, closed_at = ?, updated_at = ? WHERE id = ?',
-        outcome,
-        now,
-        now,
-        id,
-      );
-      await db.run('UPDATE gws_ea_matter_links SET matter_open = 0 WHERE matter_id = ?', id);
-      for (const threadKey of await threadsOf(id)) await holdThread(threadKey);
-      const jobs = await db.all<{ reference: string }>(
-        "SELECT reference FROM gws_ea_matter_links WHERE matter_id = ? AND kind = 'job'",
-        id,
-      );
-      for (const job of jobs) cancellations.push(await cancelBrowserJobInTransaction(job.reference));
-    });
-  } catch (error) {
-    for (const cancellation of cancellations) cancellation.settlementLock?.releaseAll();
-    throw error;
-  }
+  await db.transaction(async () => {
+    const row = await requireMatterRow(id);
+    if (row.closed_at !== null) throw new Error(`${id} is already closed`);
+    const strands = await db.all<{ readonly id: string; readonly title: string }>(
+      'SELECT id, title FROM gws_ea_matters WHERE parent_id = ? AND closed_at IS NULL ORDER BY created_at, id',
+      id,
+    );
+    if (strands.length > 0) {
+      const named = strands.map((strand) => `${strand.id} (${JSON.stringify(strand.title)})`).join(', ');
+      throw new Error(`${id} has open strands: ${named}. A project closes after its strands`);
+    }
+    await db.run(
+      'UPDATE gws_ea_matters SET outcome = ?, closed_at = ?, updated_at = ? WHERE id = ?',
+      outcome,
+      now,
+      now,
+      id,
+    );
+    await db.run('UPDATE gws_ea_matter_links SET matter_open = 0 WHERE matter_id = ?', id);
+    for (const threadKey of await threadsOf(id)) await holdThread(threadKey);
+    const jobs = await db.all<{ reference: string }>(
+      "SELECT reference FROM gws_ea_matter_links WHERE matter_id = ? AND kind = 'job'",
+      id,
+    );
+    for (const job of jobs) cancellations.push(await cancelBrowserJobInTransaction(job.reference));
+  });
   let firstError: unknown;
   for (const cancellation of cancellations) {
     try {
@@ -843,7 +838,7 @@ export async function closeMatter(input: CloseMatterInput): Promise<Matter> {
 /** Startup closes the gap when the host was down as a linked matter closed. */
 export async function cancelClosedMatterJobs(): Promise<void> {
   const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_jobs'))) return;
+  if (!(await db.hasTable('gws_ea_browser_errands'))) return;
   const jobs = await db.all<{ reference: string }>(
     "SELECT DISTINCT links.reference FROM gws_ea_matter_links links JOIN gws_ea_matters matters ON matters.id = links.matter_id WHERE links.kind = 'job' AND matters.closed_at IS NOT NULL",
   );

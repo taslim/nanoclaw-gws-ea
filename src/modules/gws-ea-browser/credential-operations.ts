@@ -42,8 +42,7 @@ import {
 } from './cancel.js';
 import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import type { BrowserStopCause } from './operational-codes.js';
-import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
-import { ErrandControlCoordinator } from './errands.js';
+import { BrowserStore, type BrowserRequest } from './db.js';
 import {
   credentialAttempts,
   line,
@@ -70,6 +69,7 @@ import {
   withCredentialPageGuard,
 } from './fill.js';
 import { SiteLeaseStore } from './leases.js';
+import { isJobLive } from './payment-intent-store.js';
 import {
   BrowserRefError,
   disposeBrowserRefs,
@@ -191,13 +191,8 @@ export async function credentialAuthorityRequest(
   const domain = origin && registrableDomain(origin);
   if (!origin || !domain) throw invalidArgs(credentialAuthorityMessage('publicSite'));
   const job = await resolveBrowserJob(thread, undefined, session.agent_group_id);
-  const cancelling =
-    job &&
-    (await getDb().get<{ cancel_requested: number }>(
-      'SELECT cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-      job.id,
-    ));
-  if (!job || job.cancelled || cancelling?.cancel_requested) throw forbidden(credentialAuthorityMessage('liveJob'));
+  const live = job ? await isJobLive(getDb(), job.id) : false;
+  if (!job || job.cancelled || !live) throw forbidden(credentialAuthorityMessage('liveJob'));
   const kind: CredentialKind = operation === 'signup' ? 'signup' : 'rotation';
   const { attempts } = dependencies;
   const unresolved = await attempts.unresolved();
@@ -252,28 +247,8 @@ const agentActor = (session: Session): GuardActor => ({
  * decision, as an inconclusive purchase does: the delegator asks, and the
  * principal confirms on their own card, knowing what may have happened.
  */
-async function findExistingBrowserJob(idOrThread: string): Promise<BrowserJob | undefined> {
-  const db = getDb();
-  if (await db.hasTable('gws_ea_browser_errands')) {
-    const coordinator = new ErrandControlCoordinator(db);
-    const errand = (await coordinator.getErrand(idOrThread)) ?? (await coordinator.getErrandByThread(idOrThread));
-    if (errand) {
-      return {
-        id: errand.id,
-        thread_id: errand.thread_id,
-        browser_session_id: errand.browser_session_id ?? '',
-        source_agent_group_id: errand.source_agent_group_id,
-        cancelled: errand.controller === 'cancelled' ? 1 : 0,
-        created_at: errand.created_at,
-        updated_at: errand.updated_at,
-      };
-    }
-  }
-  return new BrowserStore(db).getJob(idOrThread);
-}
-
 async function credentialJobAvailable(attempt: CredentialAttempt): Promise<boolean> {
-  const job = await findExistingBrowserJob(attempt.job_id);
+  const job = await new BrowserStore(getDb()).getJob(attempt.job_id);
   const session = job && (await getSession(job.browser_session_id));
   const source = job?.source_agent_group_id ?? errandSource(attempt.job_id);
   return Boolean(
@@ -287,7 +262,7 @@ async function credentialJobAvailable(attempt: CredentialAttempt): Promise<boole
 }
 
 async function mayReleaseCredential(caller: string, attempt: CredentialAttempt): Promise<boolean> {
-  const job = await findExistingBrowserJob(attempt.job_id);
+  const job = await new BrowserStore(getDb()).getJob(attempt.job_id);
   const owner = job?.source_agent_group_id ?? errandSource(attempt.job_id);
   if (owner === caller) return true;
   return (await isMainAgentGroup(caller)) && !(await credentialJobAvailable(attempt));
@@ -328,7 +303,7 @@ async function credentialReleaseRequest(
   )
     throw invalidArgs(credentialAuthorityMessage('releaseFields'));
   const attempt = await attempts.get(authority);
-  const resolved = await findExistingBrowserJob(thread);
+  const resolved = await new BrowserStore(getDb()).getJob(thread);
   const matchesThread =
     attempt !== undefined && (attempt.job_id === thread || (resolved !== undefined && attempt.job_id === resolved.id));
   if (!attempt || !matchesThread || !RELEASABLE_PHASES.includes(attempt.phase)) return { status: 'not_releasable' };
@@ -608,6 +583,7 @@ type StepRefusal =
   | 'not_actionable'
   | 'origin_mismatch'
   | 'unsupported_form'
+  | 'unsupported_control'
   | 'form_changed'
   | 'purchase_control'
   | 'account_security'
@@ -650,12 +626,42 @@ interface CredentialGroup {
 const FINANCIAL_FIELD = /(?:cc-|credit.?card|card.?number|cvc|cvv|iban|routing)/iu;
 const SECURITY_FIELD =
   /(?:e-?mail|phone|mobile|(?:^|[^a-z])tel(?:[^a-z]|$)|2fa|two.?factor|totp|mfa|otp|one-time-code)/iu;
+const PASSWORD_CHANGE_PHRASE = /\b(?:change|update|set|save)\s+(?:(?:your|my)\s+)?(?:new\s+)?password\b/giu;
+const CREDENTIAL_SECURITY_PHRASE =
+  /\b(?:change|update|add|remove|manage|edit|replace|reset|delete)\s+(?:(?:your|my|sign.?in|login)\s+)?(?:e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile|two.?factor|2fa|mfa|totp|authenticator|passkeys?|security\s+(?:keys?|questions?)|payment(?:\s+methods?)?|billing|cards?)\b/iu;
+const CREDENTIAL_FINANCIAL_ROUTE =
+  /\b(?:checkout|cart|basket|billing|payments?|orders?|subscriptions?|subscribe|trials?|donate|donations?|purchase|upgrade|plans?|pricing)\b/iu;
+const CREDENTIAL_PURCHASE_LABEL =
+  /\b(?:trial|subscribe|subscription|checkout|buy|pay|purchase|donate|upgrade|place\s+order)\b/iu;
+const CREDENTIAL_TRANSACTION_CUE = /\b(?:order\s+total|total\s+due|due\s+today|charged\s+to\s+your)\b/iu;
 
-/** A destination this operation may submit to: its own registrable domain over public HTTPS. */
-function destination(action: string, _kind: CredentialKind, site: string): void {
+function decodeRouteEvidence(url: URL): string | undefined {
+  try {
+    return decodeURIComponent(`${url.pathname} ${url.search}`).replace(/[-_/+=&?]/gu, ' ');
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+}
+
+/** A destination this operation may submit to: HTTPS on its own site, outside financial and unrelated security routes. */
+function destination(action: string, kind: CredentialKind, site: string): void {
   const parsed = httpsOrigin(action);
-  if (!parsed) throw new StepStop('unsupported_form');
-  if (registrableDomain(parsed.origin) !== site) throw new StepStop('origin_mismatch');
+  if (!parsed) throw new StepStop('blocked_address');
+  if (registrableDomain(parsed.origin) !== site) throw new StepStop('unsupported_form');
+  const routeEvidence = decodeRouteEvidence(parsed);
+  if (routeEvidence === undefined) throw new StepStop('blocked_address');
+  const securityEvidence = kind === 'rotation' ? routeEvidence.replace(PASSWORD_CHANGE_PHRASE, ' ') : routeEvidence;
+  if (CREDENTIAL_SECURITY_PHRASE.test(securityEvidence)) throw new StepStop('account_security');
+  if (CREDENTIAL_FINANCIAL_ROUTE.test(routeEvidence)) throw new StepStop('purchase_control');
+}
+
+function checkCredentialControl(facts: NativeCredentialFacts, kind: CredentialKind): void {
+  const label = facts.label;
+  const securityEvidence = kind === 'rotation' ? label.replace(PASSWORD_CHANGE_PHRASE, ' ') : label;
+  if (CREDENTIAL_SECURITY_PHRASE.test(securityEvidence)) throw new StepStop('account_security');
+  if (CREDENTIAL_PURCHASE_LABEL.test(label)) throw new StepStop('purchase_control');
+  if (facts.tag === 'A' || Boolean(facts.href)) throw new StepStop('unsupported_control');
 }
 
 /** A field the site marks as an account's name: an email input, or one whose autocomplete names the account. */
@@ -766,8 +772,18 @@ async function bindGroup(
   if (controlBinding.formBackendNodeId !== null && controlBinding.formBackendNodeId !== form)
     throw new StepStop('unsupported_form');
   const group = { kind: attempt.kind, site: attempt.site, frame, fields };
+  if (scope.step === 'credentials') {
+    checkCredentialControl(controlBinding.facts, attempt.kind);
+  }
   checkForm(fields[0].binding.facts, group);
   checkForm(controlBinding.facts, group);
+  if (scope.step === 'credentials') {
+    const bodyText = await frame
+      .locator('body')
+      .innerText({ timeout: 2_000 })
+      .catch(() => '');
+    if (CREDENTIAL_TRANSACTION_CUE.test(bodyText)) throw new StepStop('unsupported_control');
+  }
   const others =
     form === null
       ? await checkDocument(
@@ -1257,19 +1273,11 @@ function watchResponse(
 }
 
 /** Browser actions that cannot change what a site shows: anything else since the activation makes its response unattributable. */
-const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set([
-  'observe',
-  'screenshot',
-  'wait',
-  'wait_for',
-  'scroll',
-  'hover',
-]);
+const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait', 'scroll', 'hover']);
 function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
   const payload: unknown = JSON.parse(request.payload_json);
   if (!isRecord(payload)) return false;
-  if (request.action === 'request_consent') return true;
-  if (request.action === 'credential_form' || request.action === 'fill_credentials')
+  if (request.action === 'fill_credentials')
     return payload.operation === 'reconcile' || (payload.authority === authority && payload.operation === undefined);
   return (
     request.action === 'browser' &&
@@ -1544,12 +1552,6 @@ export async function notifyOrphanCredentialAttempts(attempts: CredentialAttempt
     });
   }
 }
-
-export const credentialFormAction: BrowserQueuedAction = {
-  validate: validateCredentialForm,
-  execute: (context, payload) => executeCredentialForm(context, payload),
-  recover: (request) => recoverCredentialRequest(request),
-};
 
 export type FillCredentialsMode = 'saved_login' | 'email_code_or_link' | 'create_or_rotate';
 

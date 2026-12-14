@@ -106,12 +106,12 @@ beforeEach(async () => {
       try {
         const parsed = JSON.parse(content) as { title?: string; question?: string; text?: string };
         sentQuestions.push({ title: parsed.title, question: parsed.question ?? parsed.text ?? content });
-      } catch {
-        sentQuestions.push({ question: content });
+      } catch (error) {
+        if (error instanceof SyntaxError) sentQuestions.push({ question: content });
+        else throw error;
       }
       return `msg-${sentQuestions.length}`;
     },
-    editMessage: async () => undefined,
   });
 
   const db = await initTestDb();
@@ -139,7 +139,7 @@ beforeEach(async () => {
     platform_id: 'D_PRINCIPAL',
     name: 'Morgan DM',
     is_group: 0,
-    unknown_sender_policy: 'drop',
+    unknown_sender_policy: 'strict',
     created_at: new Date().toISOString(),
   });
   await upsertUserDm({
@@ -396,6 +396,7 @@ describe('wake_to_confirm and upfront-approved wake_to_book lifecycle', () => {
       userId: 'U_PRINCIPAL',
       channelType: 'slack',
       platformId: 'D_PRINCIPAL',
+      threadId: null,
     });
     expect((await getBrowserWatch(freeWatch.id))?.status).toBe('armed');
 
@@ -451,6 +452,7 @@ describe('wake_to_confirm and upfront-approved wake_to_book lifecycle', () => {
       userId: 'U_PRINCIPAL',
       channelType: 'slack',
       platformId: 'D_PRINCIPAL',
+      threadId: null,
     });
     expect((await getBrowserWatch(String(bookRes.watch_id)))?.status).toBe('armed');
 
@@ -569,6 +571,7 @@ describe('watch-bound pay enforcement', () => {
       userId: 'U_PRINCIPAL',
       channelType: 'slack',
       platformId: 'D_PRINCIPAL',
+      threadId: null,
     });
     expect(boundsOf((await getBrowserWatch(watchId))!).site).toBe('tickets.example');
 
@@ -645,7 +648,21 @@ describe('watch-bound pay enforcement', () => {
 
     // 3. Calendar conflict fails closed before booking commit.
     vi.spyOn(calendarFacts, 'findPrincipalCalendarConflicts').mockResolvedValueOnce({
-      conflicts: [{ title: 'Flight', start: '2026-10-16T19:00:00Z', end: '2026-10-16T21:00:00Z' }],
+      conflicts: [
+        {
+          calendars: ['primary'],
+          event_id: 'ev-1',
+          ical_uid: 'uid-1',
+          title: 'Flight',
+          start: '2026-10-16T19:00:00Z',
+          end: '2026-10-16T21:00:00Z',
+          when: 'Fri Oct 16, 7:00 PM - 9:00 PM',
+          all_day: false,
+          overlap_minutes: 120,
+          principal_response: 'accepted',
+          organizer: null,
+        },
+      ],
       conflicts_not_listed: 0,
       message: 'Busy',
     });

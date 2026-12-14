@@ -120,13 +120,13 @@ describe('ci-shard', () => {
       'src/a.test.ts',
       'src/modules/gws-ea-browser/fill-native.test.ts',
       'src/b.test.ts',
-      'src/modules/gws-ea-browser/open-web-native.test.ts',
+      'src/modules/gws-ea-browser/watch-runtime.test.ts',
     ];
     expect(splitShardFiles(sample)).toEqual({
       parallelFiles: ['src/a.test.ts', 'src/b.test.ts'],
       chromeFiles: [
         'src/modules/gws-ea-browser/fill-native.test.ts',
-        'src/modules/gws-ea-browser/open-web-native.test.ts',
+        'src/modules/gws-ea-browser/watch-runtime.test.ts',
       ],
     });
   });

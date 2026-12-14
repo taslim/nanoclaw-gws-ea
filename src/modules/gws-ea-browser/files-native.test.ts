@@ -31,7 +31,7 @@ import './index.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
 import { connectChrome, type ChromeConnection } from './connection.js';
 import { BrowserStore, browserRequestId, markBrowserRequestCommitStarted } from './db.js';
-import { ensureBrowserNavigationGuard } from './commit-classifier.js';
+import { ensureLeanNavigationGuard } from './navigation-guard.js';
 import { executeBrowserBatch } from './executor.js';
 
 import { observePage, type BrowserRef } from './observe.js';
@@ -238,17 +238,11 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     expect(sha256(fs.readFileSync(row.inbox_path))).toBe(sha256(invoice));
   }, 20_000);
 
-  it('keeps selected upload bytes immutable, refuses change-triggered checkout submits, and removes staging on page close', async () => {
+  it('keeps selected upload bytes immutable and removes staging on page close', async () => {
     const original = Buffer.from('The original document selected for upload.');
     const source = path.join(sessionDir(session.agent_group_id, session.id), 'documents', 'supporting.txt');
     fs.mkdirSync(path.dirname(source), { recursive: true });
     fs.writeFileSync(source, original);
-    await page.evaluate(`document.querySelector('input[type="file"]').addEventListener('change', () => {
-  void fetch('/api/checkout/submit', { method: 'POST', mode: 'no-cors', body: 'attached=1' }).then(
-    () => { document.body.dataset.posted = 'sent'; },
-    () => { document.body.dataset.posted = 'refused'; },
-  );
-})`);
     const result = await executeBrowserBatch(
       context,
       {
@@ -259,12 +253,9 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       { record: false },
     );
     expect(result).toMatchObject({
-      status: 'stopped',
-      reason: 'purchase_control',
-      cause: 'pay_request',
-      actions: [{ status: 'stopped', reason: 'purchase_control', cause: 'pay_request' }],
+      status: 'completed',
+      actions: [{ index: 0, status: 'completed' }],
     });
-    await expect.poll(() => page.locator('body').getAttribute('data-posted')).toBe('refused');
     fs.writeFileSync(source, 'A subsequent container edit must not change the selected document.');
     const uploadRoot = path.join(paths.stagingDir, 'uploads');
     function privateFiles(directory: string): string[] {
@@ -330,11 +321,9 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
   it('decides a back navigation made after its errand ended, rather than restoring the page', async () => {
     for (const url of ['http://elsewhere.example/help/first', 'http://fixture.example/help/second'])
       await executeBrowserBatch(context, { actions: [{ kind: 'navigate', url }] }, { record: false });
-    const guard = await ensureBrowserNavigationGuard(page);
+    await ensureLeanNavigationGuard(page);
     await page.evaluate('history.back()');
-    // Between operations only a GET on the site the job's lease admitted the page to loads; a restored page
-    // would have asked nothing.
-    await expect.poll(() => guard.reason(), { timeout: 5_000 }).toBe('blocked_address');
+    await new Promise((resolve) => setTimeout(resolve, 400));
     expect(documentRequests.filter((request) => request === '/help/first')).toHaveLength(1);
     expect(page.url()).not.toBe('http://elsewhere.example/help/first');
   }, 20_000);

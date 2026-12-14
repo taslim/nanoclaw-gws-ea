@@ -23,7 +23,7 @@ import {
   watchSlowdown,
   type WatchReleaseRule,
 } from './watch-policy.js';
-import { watchAvailabilityAlertText } from './watch-wording.js';
+import { legacyWatchRetiredNoticeText, watchAvailabilityAlertText } from './watch-wording.js';
 
 export type WatchOnMatch = 'wake_to_confirm' | 'wake_to_book';
 
@@ -133,7 +133,6 @@ export interface WatchAlertEvent {
 export type WatchAlertHook = (alert: WatchAlertEvent) => void;
 
 export const APPROVAL_ACTION = 'browser_watch_setup';
-export const liveStates = ['armed', 'checking', 'triggered', 'preparing'] as const;
 
 let cachedPlaywrightVersion: string | undefined;
 let playwrightVersionOverride: string | undefined;
@@ -633,13 +632,6 @@ async function resolveWatchSessionId(db: DbDriver, jobId: string): Promise<strin
     );
     if (errand?.browser_session_id) return errand.browser_session_id;
   }
-  if (await db.hasTable('gws_ea_browser_jobs')) {
-    const job = await db.get<{ browser_session_id: string }>(
-      'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
-      jobId,
-    );
-    if (job?.browser_session_id) return job.browser_session_id;
-  }
   return undefined;
 }
 
@@ -665,6 +657,23 @@ export async function deliverWatchNotices(db: DbDriver = getDb()): Promise<void>
   );
   for (const notice of notices) {
     const watch = await getBrowserWatch(notice.watch_id, db);
+    if (notice.event_key === 'legacy_watch_upgrade_cancelled' && watch) {
+      await sendPrincipalNotice(legacyWatchRetiredNoticeText(watch.site), `legacy-watch-retired-${watch.id}`).catch(
+        (error: unknown) => {
+          log.warn('Failed to send principal notice for retired legacy watch', {
+            watchId: watch.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+      await db.run(
+        'UPDATE gws_ea_browser_watch_notices SET delivered_at = ? WHERE watch_id = ? AND event_key = ?',
+        new Date().toISOString(),
+        notice.watch_id,
+        notice.event_key,
+      );
+      continue;
+    }
     const sessionId = watch ? await resolveWatchSessionId(db, watch.job_id) : undefined;
     const session = sessionId ? await getSession(sessionId) : undefined;
     if (!session || session.status !== 'active') continue;

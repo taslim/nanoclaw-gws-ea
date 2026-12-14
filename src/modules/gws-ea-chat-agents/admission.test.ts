@@ -265,8 +265,8 @@ it('composes browser guidance only for an explicitly granted active job and remo
   expect(await documentFor(external)).not.toContain('# Browser delegation');
   const withoutBrowser = await documentFor(job.agent_group_id);
   expect(withoutBrowser).not.toContain('# Browser delegation');
-  expect(withoutBrowser).not.toContain('shared signed-in profile');
-  expect(withoutBrowser).not.toContain('`record_disclosure`');
+  expect(withoutBrowser).not.toContain('`start_browser_errand`');
+  expect(withoutBrowser).not.toContain('`disclosures`');
   expect(withoutBrowser).not.toContain('yreva@example.test');
   await configureDelegation([job.agent_group_id]);
   expect(await documentFor(job.agent_group_id)).not.toContain('# Browser delegation');
@@ -282,17 +282,17 @@ it('composes browser guidance only for an explicitly granted active job and remo
     (section) => section.name === 'Assistant Identity',
   );
   expect(identity?.body).toContain("Avery's web address is `yreva@example.test`.");
-  expect(granted).toContain('shared signed-in profile');
-  expect(granted).toContain('`record_disclosure`');
-  expect(granted).toContain('principal approvals');
+  expect(granted).toContain('`start_browser_errand`');
+  expect(granted).toContain('`disclosures`');
+  expect(granted).toContain('`mandate`');
   expect(granted).not.toContain('# Executive Assistant');
   expect(granted).not.toContain('assistant@example.test');
   expect(await documentFor(external)).not.toContain('# Browser delegation');
   await configureDelegation([]);
   const revoked = await documentFor(job.agent_group_id);
   expect(revoked).not.toContain('# Browser delegation');
-  expect(revoked).not.toContain('shared signed-in profile');
-  expect(revoked).not.toContain('`record_disclosure`');
+  expect(revoked).not.toContain('`start_browser_errand`');
+  expect(revoked).not.toContain('`disclosures`');
   expect(revoked).not.toContain('yreva@example.test');
 });
 
@@ -547,10 +547,7 @@ it('retires one job through native browser cancellation without revoking an unre
   expect(await new BrowserStore().getJob(browserJob.id)).toMatchObject({ cancelled: 1 });
   expect(await hasBrowserAccess(first.agent_group_id)).toBe(false);
   expect(await getDestinationByName(first.agent_group_id, 'browser')).toBeUndefined();
-  expect(await getDestinationByName(second.agent_group_id, 'browser')).toMatchObject({
-    target_id: browser,
-    session_mode: 'per-thread',
-  });
+  expect(await getDestinationByName(second.agent_group_id, 'browser')).toBeUndefined();
   expect(await hasBrowserAccess(second.agent_group_id)).toBe(true);
   await retireJobAgent(first.agent_group_id);
   expect(agents.get(first.agent_group_id)?.secrets).toEqual([]);

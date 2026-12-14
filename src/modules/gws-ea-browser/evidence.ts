@@ -324,17 +324,6 @@ export async function readBrowserEvidence(thread: string): Promise<BrowserEviden
       };
     }
   }
-  if (!job && (await db.hasTable('gws_ea_browser_jobs'))) {
-    job = await db.get<EvidenceJob>(
-      `SELECT j.id,j.thread_id,j.browser_session_id,j.source_agent_group_id,j.created_at,j.cancelled,j.cancel_requested,
-              s.agent_group_id AS browser_agent_group_id
-         FROM gws_ea_browser_jobs j
-         JOIN sessions s ON s.id=j.browser_session_id AND s.thread_id=j.thread_id
-         JOIN gws_ea_profile p ON p.singleton=1 AND p.browser_agent_group_id=s.agent_group_id
-        WHERE j.id=? AND j.id=j.thread_id AND s.status='active' AND s.messaging_group_id IS NULL`,
-      thread,
-    );
-  }
   const hasLegacySource = job ? errandSource(job.thread_id) : undefined;
   if (
     !job ||

@@ -7,7 +7,6 @@ import type { PaymentRecurringTerms } from './payment-provider.js';
 
 export const PAYMENT_FLOW_ID = 'errand-payment-v1';
 export const PAYMENT_CARD_LIFE_MS = 10 * 60_000;
-export const MAX_PAYMENT_CHANGED_CARDS = 2;
 export const ERRAND_PAYMENT_ORIGIN_LINE = 'Opened from a browser errand you started.';
 
 export interface DeclaredPaymentSummary {

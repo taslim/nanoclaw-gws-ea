@@ -193,10 +193,6 @@ export async function readPaymentConfirmations(
   return (await observePayment(page, checkout)).confirmations;
 }
 
-export async function merchantPaymentProgress(page: Page, checkout: CheckoutScope): Promise<PaymentProgress> {
-  return (await observePayment(page, checkout)).progress;
-}
-
 export type PaymentWaitResult<T> =
   | { readonly kind: 'placed'; readonly placed: T }
   | { readonly kind: 'declined'; readonly wording: string }

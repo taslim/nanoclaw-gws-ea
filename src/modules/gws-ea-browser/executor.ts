@@ -52,7 +52,7 @@ import {
   type PinnedHandleWitness,
 } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
-import { ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
+import { ErrandFramesUnreadyError, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
 import {
   BrowserRefError,
   disposeBrowserRefs,
@@ -330,9 +330,6 @@ function defaultEffectForAction(action: BrowserAction): BrowserActionEffect {
     case 'scroll':
     case 'wait':
     case 'exit_reconciliation':
-    case 'screenshot':
-    case 'wait_for':
-    case 'form_input':
       return 'navigate';
   }
 }
@@ -340,11 +337,11 @@ function defaultEffectForAction(action: BrowserAction): BrowserActionEffect {
 function primitiveForAction(action: BrowserAction): BrowserActionPrimitive {
   switch (action.kind) {
     case 'observe':
+    case 'exit_reconciliation':
       return 'observe';
     case 'scroll':
       return 'scroll';
     case 'wait':
-    case 'wait_for':
       return 'wait';
     case 'hover':
       return 'hover';
@@ -364,10 +361,6 @@ function primitiveForAction(action: BrowserAction): BrowserActionPrimitive {
       return 'download';
     case 'click':
       return 'ref' in action ? 'click' : 'coordinate_click';
-    case 'screenshot':
-    case 'form_input':
-    case 'exit_reconciliation':
-      return 'observe';
   }
 }
 
@@ -612,7 +605,7 @@ export async function executeBrowserBatch(
 
   const page =
     options.page ??
-    (context.runtime.pageForErrand
+    (context.runtime?.pageForErrand
       ? await context.runtime.pageForErrand(context.job.id, identityContext)
       : await context.page());
 
@@ -633,6 +626,9 @@ export async function executeBrowserBatch(
       () => executeLeanBatch(context, actions, page, options, coordinator, errand, identityContext),
     );
   } catch (error) {
+    if (error instanceof ErrandFramesUnreadyError) {
+      return { status: 'stopped', reason: 'blocked_address', cause: 'frames_unready', repeat_safe: true };
+    }
     if (error instanceof ErrandSiteBusyError) {
       return { status: 'stopped', reason: 'waiting_for_profile', repeat_safe: true };
     }
@@ -1128,11 +1124,6 @@ async function executeLeanBatch(
             }
             break;
           }
-
-          case 'screenshot':
-          case 'wait_for':
-          case 'form_input':
-            throw invalidArgs(`Action kind ${action.kind} is retired; use observe, wait, and individual primitives.`);
         }
 
         results[index] = { index, status: 'completed', ...data };

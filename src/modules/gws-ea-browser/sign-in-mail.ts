@@ -37,7 +37,7 @@ import {
   type PinnedBrowserRef,
 } from './observe.js';
 import { bindPageSecretDocuments, registerPageSecret, releasePageSecret } from './page-privacy.js';
-import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
+import type { BrowserExecutionContext } from './actions.js';
 import { signInAddress } from './web-address.js';
 
 /** Starts a sign-in by filling the alias into `email_field`, or finishes it with the emailed answer. */
@@ -590,5 +590,3 @@ export async function cleanupBrowserSignInMail(jobId?: string): Promise<void> {
   }
   await cleanupSignInClaims();
 }
-
-export const signInCodeAction: BrowserQueuedAction = { validate: validateSignInCode, execute: executeSignInCode };

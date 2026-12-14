@@ -4,7 +4,7 @@ import { getDomain } from 'tldts';
 import { documentGate, type CapturedHold, type DocumentDecision, type PausedDocument } from './document-gate.js';
 import type { BrowserIdentityContext } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
-import { ensurePageTargets, pageTargetId } from './page-targets.js';
+import { ensurePageTargets, pageTargetId, pageTargetsReady } from './page-targets.js';
 import {
   createPlacedHold,
   headerTexts,
@@ -35,6 +35,7 @@ export interface LeanNavigationPolicy {
 
 export interface LeanNavigationGuard extends SubmissionHoldGuard {
   hasSubmissionHold(): boolean;
+  setTakeoverActive(active: boolean): void;
   runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   dispose(): void;
 }
@@ -51,6 +52,8 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
 
   const stack: LeanNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
+  let lastLeasedSite: string | undefined;
+  let takeoverActive = false;
   let disposed = false;
 
   const capturePlacedHolds = ():
@@ -83,9 +86,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
           readTexts([request.url, request.body ?? '', ...headerTexts(request.headers)]);
         for (const placed of holds) {
           if (holdRefusesRequest(placed, request, site, read)) {
-            return () => {
-              placed?.onSite.departed?.();
-            };
+            return () => undefined;
           }
         }
         return undefined;
@@ -116,8 +117,11 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
               return { allow: false };
             }
             if (!top) {
+              if (takeoverActive) return { allow: true };
               const site = registrableSite(document.topLevel ? document.url : page.url());
-              return document.method === 'GET' && site !== undefined ? { allow: true } : { allow: false };
+              return document.method.toUpperCase() === 'GET' && site !== undefined && site === lastLeasedSite
+                ? { allow: true }
+                : { allow: false };
             }
             if (top.readOnly && document.method.toUpperCase() !== 'GET' && document.method.toUpperCase() !== 'HEAD') {
               return { allow: false };
@@ -125,6 +129,10 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
               if (verdict !== 'allow') return { allow: false };
+            }
+            if (document.topLevel && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+              const allowedSite = registrableSite(parsed.href);
+              if (allowedSite) lastLeasedSite = allowedSite;
             }
             return { allow: true };
           },
@@ -155,9 +163,14 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
     hasSubmissionHold(): boolean {
       return submissionHolds.size > 0 || stack.some((entry) => entry.hold !== undefined);
     },
+    setTakeoverActive(active: boolean): void {
+      takeoverActive = active;
+    },
     async runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T> {
+      if (policy.leasedSite) lastLeasedSite = policy.leasedSite;
       stack.push(policy);
       try {
+        if (!(await pageTargetsReady(page))) throw new ErrandFramesUnreadyError();
         return await operation();
       } finally {
         const index = stack.lastIndexOf(policy);
@@ -187,10 +200,26 @@ export async function hasLeanSubmissionHold(page: Page): Promise<boolean> {
   return (await existing).hasSubmissionHold();
 }
 
+/** Lets principal live takeover navigate freely while preserving idle-document refusal when control returns. */
+export async function setPageTakeoverNavigation(page: Page, active: boolean): Promise<void> {
+  if (page.isClosed()) return;
+  const existing = leanGuards.get(page);
+  if (!existing) return;
+  (await existing).setTakeoverActive(active);
+}
+
 export class ErrandSiteBusyError extends Error {
   readonly reason = 'site_busy';
   constructor() {
     super('site_busy');
+  }
+}
+
+export class ErrandFramesUnreadyError extends Error {
+  readonly reason = 'blocked_address';
+  readonly cause = 'frames_unready';
+  constructor() {
+    super('frames_unready');
   }
 }
 

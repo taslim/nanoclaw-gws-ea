@@ -1,5 +1,136 @@
+import { randomUUID } from 'node:crypto';
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
-import { ControlFactsUnavailableError, readPageSecretValues } from './control-facts.js';
+
+/** The page could not be read in an isolated world, so nothing about its secret fields is known. */
+export class ControlFactsUnavailableError extends Error {
+  readonly cause = 'unreadable_control' as const;
+  constructor() {
+    super('The control could not be read in an isolated world');
+  }
+}
+
+interface PiercedDomNode {
+  backendNodeId: number;
+  localName?: string;
+  frameId?: string;
+  children?: PiercedDomNode[];
+  shadowRoots?: PiercedDomNode[];
+  contentDocument?: PiercedDomNode;
+}
+
+const SECRET_SCAN_TIMEOUT_MS = 4_000;
+const PAYMENT_FRAME_HOST =
+  /(?:stripe\.com|stripe\.network|braintreegateway\.com|adyen\.com|checkout\.com|paystack\.com|flutterwave\.com|paypal\.com|squareup\.com|authorize\.net|cybersource\.com|worldpay\.com|klarna\.com|affirm\.com)/iu;
+
+const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fields) {
+  const SECRET_AC = /(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)/i;
+  const SECRET_HINT = /(?:passw|pwd|cvv|cvc|csc|card[-_\\s]?num|security[-_\\s]?code|verification[-_\\s]?code|one[-_\\s]?time|totp|\\botp\\b|\\b2fa\\b|secret)/i;
+  const out = [];
+  for (const field of fields) {
+    if (!field || typeof field.value !== 'string' || !field.value) continue;
+    const tag = String(field.tagName || '').toLowerCase();
+    const type = String(field.type || '').toLowerCase();
+    const ac = String(field.getAttribute ? field.getAttribute('autocomplete') || '' : '');
+    const hint = [
+      field.name || '',
+      field.id || '',
+      field.getAttribute ? field.getAttribute('aria-label') || '' : '',
+      field.placeholder || '',
+    ].join(' ');
+    const sensitive =
+      type === 'password' ||
+      SECRET_AC.test(ac) ||
+      SECRET_HINT.test(hint) ||
+      (isTakeover && paymentFrame && (tag === 'input' || tag === 'textarea' || tag === 'select'));
+    if (sensitive) out.push(field.value);
+  }
+  return out;
+}`;
+
+export async function readPageSecretValues(
+  page: Page,
+  options?: { readonly takeover?: boolean },
+): Promise<readonly string[]> {
+  const takeover = options?.takeover === true;
+  const values = new Set<string>();
+  const objectGroup = `gws-ea-secret-scan-${randomUUID()}`;
+  const context = typeof page.context === 'function' ? page.context() : undefined;
+  if (!context || typeof context.newCDPSession !== 'function') return [];
+  let session: CDPSession | undefined;
+  const bounded = <T>(promise: Promise<T>): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        const timer = setTimeout(() => reject(new ControlFactsUnavailableError()), SECRET_SCAN_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]);
+  try {
+    session = await bounded(context.newCDPSession(page));
+    const [{ frameTree }, { root }] = await Promise.all([
+      bounded(session.send('Page.getFrameTree')),
+      bounded(session.send('DOM.getDocument', { depth: -1, pierce: true })),
+    ]);
+    const frameUrls = new Map<string, string>();
+    const collectFrames = (tree: {
+      frame: { id: string; url: string };
+      childFrames?: Array<{ frame: { id: string; url: string }; childFrames?: never }>;
+    }): void => {
+      frameUrls.set(tree.frame.id, tree.frame.url);
+      for (const child of tree.childFrames ?? []) collectFrames(child);
+    };
+    collectFrames(frameTree as unknown as Parameters<typeof collectFrames>[0]);
+
+    const fieldsByFrame = new Map<string, number[]>();
+    const visit = (node: PiercedDomNode, frameId: string): void => {
+      if (node.localName === 'input' || node.localName === 'textarea' || (takeover && node.localName === 'select')) {
+        const list = fieldsByFrame.get(frameId) ?? [];
+        list.push(node.backendNodeId);
+        fieldsByFrame.set(frameId, list);
+      }
+      for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) visit(child, frameId);
+      if (node.contentDocument && node.frameId) visit(node.contentDocument, node.frameId);
+    };
+    visit(root as unknown as PiercedDomNode, frameTree.frame.id);
+
+    for (const [frameId, backendNodeIds] of fieldsByFrame) {
+      if (backendNodeIds.length === 0) continue;
+      const world = await bounded(
+        session.send('Page.createIsolatedWorld', { frameId, worldName: 'gws-ea-secret-scan' }),
+      );
+      const handed: Array<{ objectId: string }> = [];
+      for (const backendNodeId of backendNodeIds) {
+        const { object } = await bounded(
+          session.send('DOM.resolveNode', { backendNodeId, executionContextId: world.executionContextId, objectGroup }),
+        );
+        if (!object.objectId) throw new ControlFactsUnavailableError();
+        handed.push({ objectId: object.objectId });
+      }
+      const inPaymentFrame = takeover && PAYMENT_FRAME_HOST.test(frameUrls.get(frameId) ?? '');
+      const result = await bounded(
+        session.send('Runtime.callFunctionOn', {
+          executionContextId: world.executionContextId,
+          functionDeclaration: READ_SECRET_FIELD_VALUES_FN,
+          arguments: [{ value: takeover }, { value: inPaymentFrame }, ...handed],
+          returnByValue: true,
+        }),
+      );
+      const read: unknown = result.result.value;
+      if (result.exceptionDetails || !Array.isArray(read) || read.some((v) => typeof v !== 'string')) {
+        throw new ControlFactsUnavailableError();
+      }
+      for (const v of read as string[]) if (v) values.add(v);
+    }
+    return [...values];
+  } catch {
+    throw new ControlFactsUnavailableError();
+  } finally {
+    if (session) {
+      await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+      await session.detach().catch(() => undefined);
+    }
+  }
+}
 
 interface SavedAccountName {
   /** Every spelling registered for the name; each matches in any case. */
@@ -538,10 +669,12 @@ export function browserPageReplayUrl(page: Page): BrowserReplayUrl | undefined {
   return new URL(raw).href as BrowserReplayUrl;
 }
 
+export const pageSecretHooks = { readPageSecretValues };
+
 /** Registers each secret field's value for redaction and taints the current documents; true when it found one. */
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
-  const values = await readPageSecretValues(page, options);
+  const values = await pageSecretHooks.readPageSecretValues(page, options);
   if (values.length === 0) return false;
   const state = stateFor(page);
   for (const value of values) {

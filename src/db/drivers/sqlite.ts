@@ -67,6 +67,7 @@ export class SqliteDriver implements DbDriver {
     return this.access((db) => {
       const statement = db.prepare(sql);
       const result = isNamedParams(params) ? statement.run(params[0]) : statement.run(...params);
+      if (/\b(?:DROP|ALTER)\s+TABLE\b/iu.test(sql)) this.tableCache.clear();
       return { changes: result.changes };
     });
   }
@@ -74,6 +75,7 @@ export class SqliteDriver implements DbDriver {
   async exec(sql: string): Promise<void> {
     await this.access((db) => {
       db.exec(sql);
+      if (/\b(?:DROP|ALTER)\s+TABLE\b/iu.test(sql)) this.tableCache.clear();
     });
   }
 

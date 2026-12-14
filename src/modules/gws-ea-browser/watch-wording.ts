@@ -119,3 +119,8 @@ export function watchCardWithdrawal(): string {
 export function watchAvailabilityAlertText(site: string, summary: string): string {
   return `Availability watch update on ${site}: ${summary}. Your live browser control was kept untouched — review it on your browser page when ready.`;
 }
+
+/** to: principal */
+export function legacyWatchRetiredNoticeText(site: string): string {
+  return `An older availability watch on ${site} was cancelled during the browser upgrade. Ask your assistant to recreate it if you still want that page monitored.`;
+}

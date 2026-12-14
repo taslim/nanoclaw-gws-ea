@@ -28,8 +28,7 @@ import { resolveSystemSession, writeSessionMessage } from '../../session-manager
 import '../gws-ea-profile/index.js';
 import './index.js';
 import { BrowserStore } from './db.js';
-import { notifyPurchaseOutcome } from './authority.js';
-import { notifyPurchaseCard } from './cards.js';
+import { ErrandControlCoordinator } from './errands.js';
 
 beforeEach(async () => {
   vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(`${root}/browser`).store);
@@ -50,33 +49,27 @@ afterEach(async () => {
 });
 
 /** The rows are produced by host emitters, then consumed by the actual Bun runner and formatter. */
-it('delivers purchase, card, watch and site notices to cold and active browser turns, while hiding tool responses', async () => {
+it('delivers watch and site notices to cold and active browser turns, while hiding tool responses', async () => {
   const session = (await resolveSystemSession('notice-browser', 'system:a2a:notice-main:notices')).session;
   const store = new BrowserStore();
+  await new ErrandControlCoordinator(getDb()).createErrand({
+    id: 'errand-notices',
+    threadId: 'system:a2a:notice-main:notices',
+    browserSessionId: session.id,
+    sourceAgentGroupId: 'notice-main',
+    isMainDelegator: true,
+    title: 'Notice errand',
+    goal: 'Check notices',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+  });
   const job = await store.jobForSession(session);
   if (!job) throw new Error('Expected browser job');
   const at = new Date().toISOString();
   await getDb().run(
-    `INSERT INTO gws_ea_browser_purchase_cards
-     (id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
-     VALUES('notice-card',?,'notice-card-request','rejected','{}','{}','[]',?,?)`,
-    job.id,
-    at,
-    at,
-  );
-  await getDb().run(
-    `INSERT INTO gws_ea_browser_authorities
-     (id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at,outcome_json)
-     VALUES('notice-authority',?,'checkout','committed','{}','{}','[]','notice-attempt',?,?,?)`,
-    job.id,
-    at,
-    at,
-    JSON.stringify({ status: 'placed', order_number: 'notice-order' }),
-  );
-  await getDb().run(
     `INSERT INTO gws_ea_browser_watches
      (id,job_id,site,address,bounds_json,status,created_at,updated_at,next_check_at)
-     VALUES('notice-watch',?,'resy.com','https://resy.com/venue','{}','armed',?,?,?)`,
+     VALUES('notice-watch',?,'tickets.example','https://tickets.example/show','{}','armed',?,?,?)`,
     job.id,
     at,
     at,
@@ -99,13 +92,9 @@ it('delivers purchase, card, watch and site notices to cold and active browser t
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,
   });
-  await notifyPurchaseOutcome('notice-authority');
-  await notifyPurchaseCard('notice-card', 'rejected');
   await deliverWatchNotices();
   await queue.wakeWaiters([job.id], 'site-notice');
   // Recovery repeats every emitter without creating another model-visible event.
-  await notifyPurchaseOutcome('notice-authority');
-  await notifyPurchaseCard('notice-card', 'rejected');
   await deliverWatchNotices();
   await queue.wakeWaiters([job.id], 'site-notice');
   await writeSessionMessage(session.agent_group_id, session.id, {
@@ -118,7 +107,7 @@ it('delivers purchase, card, watch and site notices to cold and active browser t
   const inbound = new Database(inboundDbPath(session.agent_group_id, session.id), { readonly: true });
   const rows = inbound.prepare('SELECT * FROM messages_in ORDER BY seq').all();
   inbound.close();
-  expect(rows).toHaveLength(5);
+  expect(rows).toHaveLength(3);
   const runner = new URL('../../../container/agent-runner/src/', import.meta.url).href;
   const script = `
     await import(${JSON.stringify(`${runner}modules/index.ts`)});
@@ -159,9 +148,6 @@ it('delivers purchase, card, watch and site notices to cold and active browser t
     }),
   ) as { cold: string; active: string };
   for (const prompt of [result.cold, result.active]) {
-    expect(prompt).toContain('browser_purchase_outcome');
-    expect(prompt).toContain('notice-order');
-    expect(prompt).toContain('The principal declined.');
     expect(prompt).toContain('browser_watch_outcome');
     expect(prompt).toContain('browser_site_available');
     expect(prompt).not.toContain('TOOL_RESPONSE_MUST_STAY_HIDDEN');

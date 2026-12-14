@@ -16,8 +16,12 @@ import Database from 'better-sqlite3';
 import { SqliteDriver } from '../db/drivers/sqlite.js';
 import type { Session } from '../types.js';
 import { BrowserStore, browserRequestId } from '../modules/gws-ea-browser/db.js';
-import { browserQueueMigration, browserRecipesMigration } from '../modules/gws-ea-browser/migration.js';
-import { loadRecipe } from '../modules/gws-ea-browser/recipe-store.js';
+import { ErrandControlCoordinator } from '../modules/gws-ea-browser/errands.js';
+import {
+  browserErrandFkRepointMigration,
+  browserErrandsMigration,
+  browserQueueMigration,
+} from '../modules/gws-ea-browser/migration.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WhatsAppAuthStore } from '../modules/gws-ea-whatsapp/auth-store.js';
 import { writeWhatsAppLink } from '../modules/gws-ea-whatsapp/paths.js';
@@ -1091,7 +1095,8 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
     const file = path.join(runtime.state_root, 'data', 'v2.db');
     const db = new SqliteDriver(new Database(file));
     await browserQueueMigration.up(db);
-    await browserRecipesMigration.up(db);
+    await browserErrandsMigration.up(db);
+    await browserErrandFkRepointMigration.up(db);
     const at = new Date().toISOString();
     const browserSession: Session = {
       id: 'browser-session',
@@ -1106,15 +1111,17 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
     };
     const jobId = browserSession.thread_id!;
     await db.run('INSERT INTO sessions VALUES (?,?,?,?,?,?)', browserSession.id, 'ag-main', null, jobId, 'active', at);
-    await db.run(
-      'INSERT INTO gws_ea_browser_jobs VALUES (?,?,?,?,0,?,?)',
-      jobId,
-      jobId,
-      browserSession.id,
-      'ag-main',
-      at,
-      at,
-    );
+    await new ErrandControlCoordinator(db).createErrand({
+      id: jobId,
+      threadId: jobId,
+      browserSessionId: browserSession.id,
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Rollback errand',
+      goal: 'Check rollback state',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+    });
     const store = new BrowserStore(db);
     const job = (await store.getJob(jobId))!;
     for (const requestId of ['completed-action', 'uncertain-press'])
@@ -1126,23 +1133,6 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
         { actions: [{ kind: 'click', ref: 'e1', generation: 1 }] },
         90_000,
       );
-    const savedSteps = [
-      {
-        action: { kind: 'observe' },
-        targets: [],
-        before: { url: 'https://fixture.example/' },
-        after: { url: 'https://fixture.example/' },
-        readOnly: true,
-      },
-    ];
-    await db.run(
-      "INSERT INTO gws_ea_browser_recipes VALUES (?,?,'Existing route',1,?,0,0,'[]',?,1,?)",
-      'saved-route',
-      'fixture.example',
-      jobId,
-      JSON.stringify(savedSteps),
-      at,
-    );
     await db.close();
     const next = await nextRelease(host);
     const state = world(runtime);
@@ -1163,20 +1153,9 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
           JSON.stringify({
             id: 'completed-action',
             ok: true,
-            data: { status: 'completed', recording: { status: 'unavailable', trace_indices: [0] } },
+            data: { status: 'completed' },
           }),
           'completed-action',
-        );
-        live.prepare('INSERT INTO gws_ea_browser_action_trace VALUES (?,0,?,?,?)').run(
-          jobId,
-          browserRequestId(browserSession.id, 'completed-action'),
-          JSON.stringify({
-            action: { kind: 'observe' },
-            targets: [],
-            readOnly: false,
-            saveError: 'Recording incomplete.',
-          }),
-          at,
         );
       } finally {
         live.close();
@@ -1201,7 +1180,7 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
       const completed = await resumed.request(browserRequestId(browserSession.id, 'completed-action'));
       expect(JSON.parse(completed?.answer_json ?? 'null')).toMatchObject({
         ok: true,
-        data: { status: 'completed', recording: { status: 'unavailable' } },
+        data: { status: 'completed' },
       });
       const uncertain = await resumed.request(browserRequestId(browserSession.id, 'uncertain-press'));
       expect(uncertain).toMatchObject({ started_at: at, commit_started_at: at, answered_at: null });
@@ -1209,21 +1188,6 @@ describe('an update that fails once its release started', GIT_HEAVY, () => {
         expect(await resumed.accept(job, browserSession, requestId, 'browser', {}, 90_000)).toBe(false);
         expect(await resumed.start(browserRequestId(browserSession.id, requestId))).toBeUndefined();
       }
-      expect(await loadRecipe('saved-route', resumedDb)).toMatchObject({
-        id: 'saved-route',
-        steps: savedSteps,
-        readOnly: true,
-      });
-      const incomplete = await resumedDb.get<{ step_json: string }>(
-        'SELECT step_json FROM gws_ea_browser_action_trace WHERE job_id=? AND action_index=0',
-        jobId,
-      );
-      expect(JSON.parse(incomplete?.step_json ?? 'null')).toEqual({
-        action: { kind: 'observe' },
-        targets: [],
-        readOnly: false,
-        saveError: 'Recording incomplete.',
-      });
     } finally {
       await resumedDb.close();
     }

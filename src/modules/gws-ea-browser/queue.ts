@@ -25,21 +25,15 @@ import {
 import { BrowserOperation } from './operation.js';
 import { BrowserStore, markBrowserRequestCommitStarted, type BrowserRequest } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
-import { SiteLeaseStore, isTakeoverSettlingForJob } from './leases.js';
+import { SiteLeaseStore } from './leases.js';
 import { browserAvailability } from './availability.js';
 
 import { reconcileBrowserRoutes } from './reconcile.js';
 import { writeBrowserNotice } from './notices.js';
 import { browserAdmissionReady } from './group.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
-import { clearTakeoverGrace, hasActiveTakeover } from './takeover-store.js';
 
-const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set([
-  'request_takeover',
-  'list_watches',
-  'cancel_watch',
-  'watch_page',
-]);
+const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['watch_page']);
 
 export const BROWSER_REQUEST_BUDGET_MS = 90_000;
 export const BROWSER_REQUEST_MAX_BUDGET_MS = 100_000;
@@ -360,14 +354,6 @@ export class BrowserQueue {
           }
         }
       }
-      if (
-        !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
-        (isTakeoverSettlingForJob(request.job_id) || (await hasActiveTakeover(this.store.db, request.job_id)))
-      ) {
-        await operation.finish();
-        await this.finish(started, stopped('takeover_active', true));
-        return;
-      }
       this.running.set(request.id, operation);
       const jobOps = this.runningByJob.get(request.job_id) ?? new Set<BrowserOperation>();
       jobOps.add(operation);
@@ -397,6 +383,7 @@ export class BrowserQueue {
               ? outcome.value
               : ((await action.recover?.(started)) ?? stopped(outcome.stopped, false)),
         );
+        // eslint-disable-next-line no-catch-all/no-catch-all -- top-level browser action fault boundary records diagnostics and answers safely
       } catch (error) {
         if (!(error instanceof ActionRefusal))
           diagnostics.record({
@@ -430,13 +417,6 @@ export class BrowserQueue {
         if (jobOps.size === 0) this.runningByJob.delete(request.job_id);
       }
       if (diagnostics) {
-        if (
-          !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
-          !isTakeoverSettlingForJob(request.job_id) &&
-          !(await hasActiveTakeover(this.store.db, request.job_id))
-        ) {
-          await clearTakeoverGrace(this.store.db, request.job_id);
-        }
         await this.releaseJobLeases(request.job_id, request.id);
       }
     }
@@ -536,6 +516,7 @@ export class BrowserQueue {
       const frame = JSON.parse(request.answer_json) as ResponseFrame;
       await writeActionResponse(session, request.request_id, frame);
       await this.action(request.action)?.deliverAnswer?.(request, frame);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- persisted answer stays queued for next mailbox delivery retry
     } catch (_error) {
       return;
     } // Persisted answer remains eligible for the next mailbox retry.

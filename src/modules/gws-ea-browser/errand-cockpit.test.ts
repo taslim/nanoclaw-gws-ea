@@ -35,7 +35,6 @@ import {
 } from './takeover-approval.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { createTakeoverPageHandler } from './takeover-page.js';
-import { takeoverSessions } from './takeover-session.js';
 import {
   buildEditingCommandParams,
   buildKeyEventParams,
@@ -284,7 +283,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
         ]),
     });
 
-    const upgradeHandler = takeoverSessions.createUpgradeHandler(webPolicy);
+    const upgradeHandler = errandCockpit.createUpgradeHandler(webPolicy);
     server = createServer(pageHandler);
     server.on('upgrade', (req, socket, head) => {
       upgradeHandler.handle(req, socket, head, {
@@ -303,7 +302,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     resetErrandControlHooks();
     configureTakeoverWebHost(undefined);
     await errandCockpit.closeAll();
-    await takeoverSessions.closeAll();
+    await errandCockpit.closeAll();
     if (server) {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server!.close(() => resolve()));
@@ -448,12 +447,6 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
       now,
     );
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES ('errand-pay-1', 'thread-pay-1', 'sess-pay-1', 'main', 0, ?, ?)`,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
@@ -594,12 +587,6 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
       now,
     );
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES ('errand-pay-3ds', 'thread-pay-3ds', 'sess-pay-3ds', 'main', 0, ?, ?)`,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
@@ -640,12 +627,6 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     await db.run(
       `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
        VALUES ('sess-pay-race', 'browser', NULL, 'thread-pay-race', 'claude', 'active', 'idle', ?, ?)`,
-      now,
-      now,
-    );
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES ('errand-pay-race', 'thread-pay-race', 'sess-pay-race', 'main', 0, ?, ?)`,
       now,
       now,
     );
@@ -951,12 +932,6 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     await db.run(
       `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
        VALUES ('sess-watch-ui', 'browser', NULL, 'thread-watch-ui', 'claude', 'active', 'idle', ?, ?)`,
-      now,
-      now,
-    );
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES ('errand-watch-ui', 'thread-watch-ui', 'sess-watch-ui', 'main', 0, ?, ?)`,
       now,
       now,
     );
