@@ -450,71 +450,78 @@ export async function executeFillSecret(
     };
   }
   const page = await context.page();
-  return withCredentialPageGuard(
-    context,
-    page,
-    async () => {
-      let refs = new Map<string, PinnedBrowserRef>();
-      try {
-        await context.assertActive();
-        const chosen = (['username', 'password'] as const).flatMap((field) =>
-          payload[field] ? [{ field, ref: payload[field] }] : [],
-        );
-        refs = await pinBrowserRefs(page, [
-          ...chosen.map(({ ref }) => ref),
-          ...(payload.submit ? [payload.submit] : []),
-        ]);
-        const store = await getLoginStore();
-        const login = await store.get(payload.item_handle);
-        const loginAccount = await credentialAttempts.accountForLogin(login);
-        if (identityContext !== loginAccount) {
-          return {
-            status: 'wrong_identity',
-            reason: `This saved login belongs to ${loginAccount}, but this errand runs in ${identityContext} context.`,
-          };
+  try {
+    return await withCredentialPageGuard(
+      context,
+      page,
+      async () => {
+        let refs = new Map<string, PinnedBrowserRef>();
+        try {
+          await context.assertActive();
+          const chosen = (['username', 'password'] as const).flatMap((field) =>
+            payload[field] ? [{ field, ref: payload[field] }] : [],
+          );
+          refs = await pinBrowserRefs(page, [
+            ...chosen.map(({ ref }) => ref),
+            ...(payload.submit ? [payload.submit] : []),
+          ]);
+          const store = await getLoginStore();
+          const login = await store.get(payload.item_handle);
+          const loginAccount = await credentialAttempts.accountForLogin(login);
+          if (identityContext !== loginAccount) {
+            return {
+              status: 'wrong_identity',
+              reason: `This saved login belongs to ${loginAccount}, but this errand runs in ${identityContext} context.`,
+            };
+          }
+          const pageSite = registrableDomain(refs.get(chosen[0].ref.ref)!.frame.url());
+          if (pageSite !== login.domain)
+            return { status: 'origin_mismatch', reason: siteMismatchReason(login.domain, pageSite) };
+          const binding = await bindBrowserSecretFields(
+            page,
+            chosen.map(({ field, ref }) => ({ field, target: refs.get(ref.ref)! })),
+            payload.submit && refs.get(payload.submit.ref),
+            login.domain,
+          );
+          const label = savedUsernameLabel(login.id, loginAccount);
+          return await fillBoundBrowserSecrets(
+            context,
+            binding,
+            async () => {
+              const values: string[] = [];
+              for (const { field } of chosen) {
+                await context.assertActive();
+                values.push(await store.secret(payload.item_handle, field, binding.origin));
+              }
+              if ((await store.get(payload.item_handle)).version !== login.version)
+                throw new LoginStoreError('origin_mismatch');
+              return values;
+            },
+            label,
+          );
+        } catch (error) {
+          if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+          if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+          if (error instanceof LoginStoreError) return { status: error.reason };
+          if (error instanceof ActionRefusal) throw error;
+          throw forbidden('Choose current sign-in fields and their submit control from a fresh observation.');
+        } finally {
+          await disposeBrowserRefs(refs);
         }
-        const pageSite = registrableDomain(refs.get(chosen[0].ref.ref)!.frame.url());
-        if (pageSite !== login.domain)
-          return { status: 'origin_mismatch', reason: siteMismatchReason(login.domain, pageSite) };
-        const binding = await bindBrowserSecretFields(
-          page,
-          chosen.map(({ field, ref }) => ({ field, target: refs.get(ref.ref)! })),
-          payload.submit && refs.get(payload.submit.ref),
-          login.domain,
-        );
-        const label = savedUsernameLabel(login.id, loginAccount);
-        return await fillBoundBrowserSecrets(
-          context,
-          binding,
-          async () => {
-            const values: string[] = [];
-            for (const { field } of chosen) {
-              await context.assertActive();
-              values.push(await store.secret(payload.item_handle, field, binding.origin));
-            }
-            if ((await store.get(payload.item_handle)).version !== login.version)
-              throw new LoginStoreError('origin_mismatch');
-            return values;
-          },
-          label,
-        );
-      } catch (error) {
-        if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
-        if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
-        if (error instanceof LoginStoreError) return { status: error.reason };
-        if (error instanceof ActionRefusal) throw error;
-        throw forbidden('Choose current sign-in fields and their submit control from a fresh observation.');
-      } finally {
-        await disposeBrowserRefs(refs);
-      }
-    },
-    identityContext,
-  );
+      },
+      identityContext,
+    );
+  } catch (error) {
+    if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+    throw error;
+  }
 }
 
 function savedUsernameLabel(handle: string, account: 'assistant' | 'principal'): string {
   return `[the ${account}'s saved username (${handle})]`;
 }
+
+const OTHER_ACCOUNT_USERNAME_LABEL = '[saved account username]';
 
 export async function readVaultSiteInfo(
   origins: readonly string[],
@@ -537,9 +544,13 @@ export async function readVaultSiteInfo(
         seenAccountIds.add(item.id);
         await assertActive();
         const account = await credentialAttempts.accountForLogin(item);
-        // Always collect username redactions for both account types so mixed-account pages cannot leak raw usernames.
+        // Always collect username redactions for both account types so mixed-account pages cannot leak raw usernames,
+        // without disclosing another profile's vault handle in observation text.
+        if (account !== identityContext) {
+          accounts.push({ name: item.username, label: OTHER_ACCOUNT_USERNAME_LABEL });
+          continue;
+        }
         accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
-        if (account !== identityContext) continue;
         items.set(item.id, { item_handle: item.id, title: item.title, account });
       }
     }

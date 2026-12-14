@@ -543,6 +543,9 @@ export async function executeSignInCode(
 ): Promise<Record<string, unknown>> {
   const payload = validateSignInCode(content);
   const identityContext = await resolveErrandIdentityContext(context);
+  if (identityContext === undefined) {
+    throw forbidden('Could not verify the errand account context; credential action refused.');
+  }
   if (identityContext === 'guest' || identityContext === 'principal') {
     return {
       status: 'wrong_identity',
@@ -553,24 +556,29 @@ export async function executeSignInCode(
   if (starting && !activeInbox()) throw forbidden('The assistant inbox is unavailable.');
   assertBrowserSecretDiagnosticsSafe();
   const page = await context.page();
-  return withCredentialPageGuard(
-    context,
-    page,
-    async () => {
-      try {
-        await context.assertActive();
-        return 'email_field' in payload
-          ? await startSignIn(context, page, payload.email_field)
-          : await finishSignIn(context, page, payload);
-      } catch (error) {
-        if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
-        if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
-        if (error instanceof ActionRefusal) throw error;
-        throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
-      }
-    },
-    'assistant',
-  );
+  try {
+    return await withCredentialPageGuard(
+      context,
+      page,
+      async () => {
+        try {
+          await context.assertActive();
+          return 'email_field' in payload
+            ? await startSignIn(context, page, payload.email_field)
+            : await finishSignIn(context, page, payload);
+        } catch (error) {
+          if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+          if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+          if (error instanceof ActionRefusal) throw error;
+          throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
+        }
+      },
+      identityContext,
+    );
+  } catch (error) {
+    if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+    throw error;
+  }
 }
 
 export function registerSignInMailDelivery(): void {

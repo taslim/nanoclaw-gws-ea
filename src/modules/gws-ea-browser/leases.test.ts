@@ -463,4 +463,48 @@ describe('persistent browser site leases', () => {
     expect(await db.all("SELECT * FROM gws_ea_browser_site_leases WHERE job_id = 'thread-guest'")).toEqual([]);
     expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'thread-guest'")).toEqual([]);
   });
+
+  it('releaseNonPurchaseLeases clears waiter rows without owned leases and atomically preserves concurrent purchase holds', async () => {
+    // Errand with NO owned leases still clears its own waiter registrations when closing.
+    await leases.acquire('holder', 'https://busy.example/', 'principal');
+    expect(await leases.acquire('closing-waiter', 'https://busy.example/', 'principal')).toMatchObject({
+      acquired: false,
+    });
+    expect(await db.all("SELECT job_id FROM gws_ea_browser_site_waiters WHERE job_id = 'closing-waiter'")).toEqual([
+      { job_id: 'closing-waiter' },
+    ]);
+    expect(await leases.releaseNonPurchaseLeases('closing-waiter')).toEqual([]);
+    expect(await db.all("SELECT job_id FROM gws_ea_browser_site_waiters WHERE job_id = 'closing-waiter'")).toEqual([]);
+    expect(await leases.owned('holder', 'busy.example', 'principal')).toBe(true);
+
+    // Concurrent promotion via holdForPurchase between SELECT and DELETE preserves the purchase hold and skips waking waiters.
+    await leases.acquire('errand-1', 'https://checkout.example/', 'principal');
+    await leases.acquire('errand-1', 'https://browse.example/', 'principal');
+    await leases.acquire('waiter-checkout', 'https://checkout.example/', 'principal');
+    await leases.acquire('waiter-browse', 'https://browse.example/', 'principal');
+    const origRun = db.run.bind(db);
+    let promoted = false;
+    vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+      if (
+        !promoted &&
+        sql.startsWith('DELETE FROM gws_ea_browser_site_leases') &&
+        params.includes('checkout.example')
+      ) {
+        promoted = true;
+        await leases.holdForPurchase('errand-1', 'checkout.example', 'principal');
+      }
+      return origRun(sql, ...params);
+    });
+
+    const woken = await leases.releaseNonPurchaseLeases('errand-1');
+    expect(promoted).toBe(true);
+    expect(woken).toEqual(['waiter-browse']);
+    expect(await leases.owned('errand-1', 'checkout.example', 'principal')).toBe(true);
+    expect(await leases.owned('errand-1', 'browse.example', 'principal')).toBe(false);
+    expect(
+      await db.get<{ state: string }>(
+        "SELECT state FROM gws_ea_browser_site_leases WHERE job_id = 'errand-1' AND site = 'checkout.example'",
+      ),
+    ).toEqual({ state: 'purchase' });
+  });
 });

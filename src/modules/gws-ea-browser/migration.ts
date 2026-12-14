@@ -696,8 +696,8 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
           }
           const matchingIntent = hasPaymentIntents
             ? await db.get<{ id: string }>(
-                'SELECT id FROM gws_ea_browser_payment_intents WHERE authority_id = ? LIMIT 1',
-                attempt.authority_id,
+                'SELECT id FROM gws_ea_browser_payment_intents WHERE id = ? LIMIT 1',
+                attempt.id,
               )
             : undefined;
           let paymentIntentId: string | null = matchingIntent?.id ?? null;
@@ -719,9 +719,8 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
               attempt.unconfirmed_at ?? at,
             );
             const createdIntent = await db.get<{ id: string }>(
-              'SELECT id FROM gws_ea_browser_payment_intents WHERE id = ? OR authority_id = ? LIMIT 1',
+              'SELECT id FROM gws_ea_browser_payment_intents WHERE id = ? LIMIT 1',
               attempt.id,
-              attempt.authority_id,
             );
             paymentIntentId = createdIntent?.id ?? null;
           }

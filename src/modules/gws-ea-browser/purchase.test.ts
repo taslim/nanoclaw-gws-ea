@@ -598,8 +598,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         confirmations: new Set(),
         progress: { kind: 'unreadable' },
         complete: false,
-        coveredSources: new Set(),
-        coveredFrames: new Set(),
+        coveredFrameDocuments: new Map(),
       });
       const incompleteOutcome = await executeBrowserPurchase(
         makeWatchCtx('req-watch-incomplete-base'),
@@ -680,6 +679,365 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       snapSpy.mockRestore();
       surfaceSpy.mockRestore();
       verifySpy.mockRestore();
+    }
+  });
+
+  it('marks a committing replacement payment intent unconfirmed during interrupted-request recovery even when the payload intent is revoking', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const coordinator = new ErrandControlCoordinator(db);
+    const now = new Date().toISOString();
+    const requestId = 'req-repl-commit-interrupted';
+
+    const facts = JSON.stringify({
+      site: 'books.example',
+      origin: 'https://books.example',
+      merchant: 'Books Club',
+      currency: 'USD',
+      totalMinor: 2500,
+      dueNowMinor: 2500,
+      items: ['Book'],
+      controlLabel: 'Pay $25.00',
+    });
+
+    // Original payload intent is already in 'revoking' state after being superseded.
+    await intentStore.claimCreating({
+      id: 'pi-original-revoking',
+      jobId: errandId,
+      requestId: 'req-orig-start',
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: facts,
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-original-revoking', {
+      outcome: 'created',
+      externalRequestId: 'sr_orig_1',
+      status: 'approved',
+    });
+    await intentStore.abortToRevokingOrAborted('pi-original-revoking', ['approved_ready'], 'superseded');
+    expect((await intentStore.get('pi-original-revoking'))?.state).toBe('revoking');
+
+    // Replacement intent created during the same commit request entered 'committing' before interruption.
+    await intentStore.claimCreating({
+      id: 'pi-replacement-committing',
+      jobId: errandId,
+      requestId,
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: facts,
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-replacement-committing', {
+      outcome: 'created',
+      externalRequestId: 'sr_repl_2',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-replacement-committing');
+    await intentStore.markCommitting('pi-replacement-committing');
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_requests (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at)
+       VALUES (?, ?, ?, ?, 'browser_purchase_commit', ?, 60000, ?)`,
+      requestId,
+      errandId,
+      browserSession.id,
+      requestId,
+      JSON.stringify({ intent_id: 'pi-original-revoking' }),
+      now,
+    );
+
+    await recordUnknownBrowserPurchaseRequest(requestId);
+
+    expect((await intentStore.get('pi-original-revoking'))?.state).toBe('revoking');
+    expect((await intentStore.get('pi-replacement-committing'))?.state).toBe('unconfirmed');
+    const errand = await coordinator.getErrand(errandId);
+    expect(errand?.effect_state).toBe('unknown');
+    expect(errand?.effect_attempt_id).toBe('pi-replacement-committing');
+  });
+
+  it('withdraws detached settle-hold approvals when reconcile records independent effect proof', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const coordinator = new ErrandControlCoordinator(db);
+    const now = new Date().toISOString();
+
+    await intentStore.claimCreating({
+      id: 'pi-reconcile-withdraw',
+      jobId: errandId,
+      requestId: 'req-reconcile-withdraw',
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify({
+        site: 'books.example',
+        origin: 'https://books.example',
+        merchant: 'Books Club',
+        currency: 'USD',
+        totalMinor: 2500,
+        dueNowMinor: 2500,
+        items: ['Book'],
+        controlLabel: 'Pay $25.00',
+      }),
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-reconcile-withdraw', {
+      outcome: 'created',
+      externalRequestId: 'sr_reconcile_withdraw_1',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-reconcile-withdraw');
+    await intentStore.markCommitting('pi-reconcile-withdraw');
+    await intentStore.markUnconfirmed('pi-reconcile-withdraw');
+    await coordinator.markEffectUnknown(errandId, 'payment_unconfirmed', { intentId: 'pi-reconcile-withdraw' });
+
+    // Seed an open settle-hold approval for this errand.
+    await db.run(
+      `INSERT INTO pending_approvals (
+         approval_id, request_id, action, payload, created_at, status, title, options_json, approver_user_id
+       ) VALUES ('appr-settle-hold-1', 'req-appr-sh-1', 'browser_settle_hold', ?, ?, 'pending', 'Settle hold?', '[]', ?)`,
+      JSON.stringify({ errandId }),
+      now,
+      PRINCIPAL,
+    );
+
+    const navMod = await import('./navigation-guard.js');
+    const approvalsLifecycle = await import('../approvals/lifecycle.js');
+    const navSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
+    const withdrawSpy = vi.spyOn(approvalsLifecycle, 'finishApprovalWithdrawal').mockResolvedValue(true);
+
+    try {
+      const frame = {
+        url: () => 'https://books.example/thanks',
+        isDetached: () => false,
+        evaluate: async () => ({
+          address: 'https://books.example/thanks',
+          text: 'Order confirmed\nOrder #ORD-W999 (sr_reconcile_withdraw_1)',
+          refs: [],
+          hasCompleteOrderButton: false,
+        }),
+        getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+      };
+      const receiptPage = {
+        url: () => 'https://books.example/thanks',
+        isClosed: () => false,
+        frames: () => [frame],
+      } as unknown as Page;
+
+      const reconciled = await executeBrowserPurchase(
+        makeContext(receiptPage),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-reconcile-withdraw' }),
+      );
+      expect(reconciled).toMatchObject({ status: 'confirmed_placed', order_number: 'ORD-W999' });
+      expect(withdrawSpy).toHaveBeenCalledTimes(1);
+      expect(withdrawSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ approval_id: 'appr-settle-hold-1' }),
+        'This browser hold has already been settled.',
+        'withdrawn',
+      );
+    } finally {
+      navSpy.mockRestore();
+      withdrawSpy.mockRestore();
+    }
+  });
+
+  it('requires attempt-token binding when a replacement child iframe with the same URL renders a watch-booking receipt', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.amendMandate({
+      errandId,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
+      },
+    });
+    const now = new Date().toISOString();
+    const until = new Date(Date.now() + 86_400_000).toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-repl-iframe', ?, 'books.example', 'https://books.example/trial', ?, 'wake_to_book', 'appr-wri-1', ?, 'armed', ?, ?, ?)`,
+      errandId,
+      JSON.stringify({
+        until,
+        windows: [],
+      }),
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const navMod = await import('./navigation-guard.js');
+    const observeMod = await import('./observe.js');
+    const destMod = await import('./payment-destinations.js');
+    const judgeMod = await import('./judge.js');
+    const submitMod = await import('./payment-submit.js');
+    const settlingMod = await import('./vendor/settling.js');
+
+    const fakeElement = {
+      click: vi.fn(async () => undefined),
+      dispose: vi.fn(async () => undefined),
+    };
+    const mainFrame = {
+      url: () => 'https://books.example/trial',
+      isDetached: () => false,
+      parentFrame: () => null,
+      evaluate: async () => ({
+        address: 'https://books.example/trial',
+        text: 'Checkout',
+        refs: [],
+        hasCompleteOrderButton: false,
+        documentToken: 'main-doc-token',
+      }),
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    };
+    const originalChild = {
+      url: () => 'https://books.example/widget',
+      isDetached: () => false,
+      parentFrame: () => mainFrame,
+      evaluate: async () => ({
+        address: 'https://books.example/widget',
+        text: 'Widget ready',
+        refs: [],
+        hasCompleteOrderButton: false,
+        documentToken: 'orig-child-token',
+      }),
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    };
+    // Replacement iframe has the EXACT SAME URL, but is a new Frame object without the baseline document token.
+    let replacementText = 'Order confirmed\nOrder #UNRELATED-77777';
+    const replacementChild = {
+      url: () => 'https://books.example/widget',
+      isDetached: () => false,
+      parentFrame: () => mainFrame,
+      evaluate: async () => ({
+        address: 'https://books.example/widget',
+        text: replacementText,
+        refs: [],
+        hasCompleteOrderButton: false,
+      }),
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    };
+    let clicked = false;
+    const fakePage = {
+      url: () => 'https://books.example/trial',
+      isClosed: () => false,
+      frames: () => [mainFrame, clicked ? replacementChild : originalChild],
+    } as unknown as Page;
+
+    const withNavSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
+    const guardSpy = vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => {
+        await fn();
+        clicked = true;
+      },
+    } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
+    const pinSpy = vi
+      .spyOn(observeMod, 'pinBrowserRefs')
+      .mockImplementation(
+        async () =>
+          new Map([['e1', { ref: 'e1', generation: 1, element: fakeElement, frame: mainFrame }]]) as unknown as Awaited<
+            ReturnType<typeof observeMod.pinBrowserRefs>
+          >,
+      );
+    const disposeSpy = vi.spyOn(observeMod, 'disposeBrowserRefs').mockResolvedValue(undefined);
+    const cardFrameSpy = vi.spyOn(destMod, 'hasUnallowlistedCardFrame').mockResolvedValue(false);
+    const snapSpy = vi.spyOn(judgeMod, 'captureElementSnapshot').mockResolvedValue({
+      navigationEpoch: 1,
+      documentLoaderId: 'loader-1',
+      frameUrl: 'https://books.example/trial',
+      tag: 'button',
+      role: 'button',
+      accessibleName: 'Confirm booking',
+      href: '',
+      formAction: '',
+      textContentHash: 'hash',
+      box: { x: 0, y: 0, width: 100, height: 40 },
+      digest: 'digest-1',
+    });
+    const surfaceSpy = vi.spyOn(submitMod, 'inspectPaymentSurface').mockResolvedValue(undefined);
+    const verifySpy = vi.spyOn(judgeMod, 'verifyBrowserActionAlignment').mockImplementation(async (input) => {
+      const errand = (await input.coordinator.getErrand(input.errandId))!;
+      return {
+        status: 'allow',
+        layer: 'layer2_verified',
+        errand,
+        mandate: JSON.parse(errand.mandate_json),
+        rpcOk: true,
+        verdict: {
+          observed_action: 'submit_order_or_booking',
+          visible_total: '$0.00',
+          visible_currency: 'USD',
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          recurring_terms_visible: false,
+          verdict: 'allow',
+          reason: 'Matches free booking.',
+        },
+      };
+    });
+    const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockResolvedValue(undefined as never);
+
+    try {
+      const makeWatchCtx = (reqId: string): BrowserExecutionContext => {
+        const base = makeContext(fakePage);
+        return {
+          ...base,
+          request: { ...base.request, id: reqId },
+          remaining: () => 2_000,
+        };
+      };
+
+      const outcome = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-repl-iframe'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          watch_id: 'watch-repl-iframe',
+          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
+        }),
+      );
+      expect(outcome).toEqual({ status: 'unconfirmed', watch_id: 'watch-repl-iframe', repeat_safe: false });
+
+      // Reset state and include the attempt token in the replacement iframe's receipt -> now accepted as booked.
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
+        errandId,
+      );
+      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-repl-iframe'");
+      clicked = false;
+      replacementText = 'Order confirmed\nOrder #BOUND-88888 (req-watch-repl-bound)';
+      const boundOutcome = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-repl-bound'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          watch_id: 'watch-repl-iframe',
+          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
+        }),
+      );
+      expect(boundOutcome).toMatchObject({
+        status: 'booked',
+        order_number: 'BOUND-88888',
+        watch_id: 'watch-repl-iframe',
+      });
+    } finally {
+      withNavSpy.mockRestore();
+      guardSpy.mockRestore();
+      pinSpy.mockRestore();
+      disposeSpy.mockRestore();
+      cardFrameSpy.mockRestore();
+      snapSpy.mockRestore();
+      surfaceSpy.mockRestore();
+      verifySpy.mockRestore();
+      settleSpy.mockRestore();
     }
   });
 });

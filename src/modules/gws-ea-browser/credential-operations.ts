@@ -355,9 +355,10 @@ async function credentialReleaseRequest(
   });
   if (approvalId === null) throw forbidden(credentialAuthorityMessage('cannotAsk'));
   const superseded = await db.all<{ approval_id: string }>(
-    "SELECT approval_id FROM pending_approvals WHERE action = ? AND payload = ? AND status = 'pending' AND approval_id <> ?",
+    "SELECT approval_id FROM pending_approvals WHERE action = ? AND payload = ? AND status = 'pending' AND approver_user_id <> ? AND approval_id <> ?",
     CREDENTIAL_RELEASE_APPROVAL,
     serializedPayload,
+    decision.approverUserId,
     approvalId,
   );
   for (const stale of superseded) {
@@ -579,7 +580,10 @@ export async function executeCredentialForm(
 ): Promise<Outcome> {
   const payload = validateCredentialForm(content);
   const identityContext = await resolveErrandIdentityContext(context);
-  if (identityContext === 'guest' || identityContext === 'principal') {
+  if (identityContext === undefined) {
+    throw forbidden(credentialFormMessage('unresolvedIdentity'));
+  }
+  if (identityContext !== 'assistant') {
     return {
       status: 'wrong_identity',
       reason: credentialFormMessage('wrongIdentity'),
@@ -588,10 +592,10 @@ export async function executeCredentialForm(
   const { attempts } = dependencies;
   const attempt = await attempts.get(payload.authority);
   if (!attempt || attempt.job_id !== context.job.id) return refused('no_authority');
-  if (payload.operation === 'reconcile') return reconcile(context, attempt, attempts);
+  if (payload.operation === 'reconcile') return reconcile(context, attempt, attempts, identityContext);
   if (payload.operation === 'verify') {
     if (attempt.kind !== 'signup') throw invalidArgs(credentialFormMessage('newAccountOnly'));
-    return verify(context, attempt, payload, attempts);
+    return verify(context, attempt, payload, attempts, identityContext);
   }
   if (attempt.kind === 'signup' && payload.current_password)
     throw invalidArgs(credentialFormMessage('noCurrentPassword'));
@@ -599,14 +603,18 @@ export async function executeCredentialForm(
     throw invalidArgs(credentialFormMessage('passwordFields'));
   const settled = await settledOutcome(attempt);
   if (settled) return settled;
-  return onSitePage(context, (page) => runStep(context, page, attempt, payload, attempts));
+  return onSitePage(context, (page) => runStep(context, page, attempt, payload, attempts), identityContext);
 }
 
 /** Every page step runs in the job's structural navigation scope; another job's site is a stop, safe to repeat. */
-async function onSitePage(context: BrowserExecutionContext, step: (page: Page) => Promise<Outcome>): Promise<Outcome> {
+async function onSitePage(
+  context: BrowserExecutionContext,
+  step: (page: Page) => Promise<Outcome>,
+  identityContext: 'assistant',
+): Promise<Outcome> {
   const page = await context.page();
   try {
-    return await withCredentialPageGuard(context, page, () => step(page), 'assistant');
+    return await withCredentialPageGuard(context, page, () => step(page), identityContext);
   } catch (error) {
     if (error instanceof ErrandSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
     throw error;
@@ -1593,6 +1601,7 @@ async function reconcile(
   context: BrowserExecutionContext,
   attempt: CredentialAttempt,
   attempts: CredentialAttempts,
+  identityContext: 'assistant',
 ): Promise<Outcome> {
   switch (attempt.phase) {
     case 'saved':
@@ -1600,7 +1609,7 @@ async function reconcile(
     case 'unknown': {
       const watched = watchedResponses.get(attempt.id);
       if (!watched || !(await attributable(context, watched, attempt.id))) return { status: 'inconclusive' };
-      return onSitePage(context, (page) => reconcileResponse(page, attempt, watched, attempts));
+      return onSitePage(context, (page) => reconcileResponse(page, attempt, watched, attempts), identityContext);
     }
     default:
       return (await settledOutcome(attempt)) ?? refused('not_disclosed');
@@ -1667,6 +1676,7 @@ async function verify(
   attempt: CredentialAttempt,
   payload: CredentialVerifyPayload,
   attempts: CredentialAttempts,
+  identityContext: 'assistant',
 ): Promise<Outcome> {
   if (attempt.phase !== 'awaiting_verification') return (await settledOutcome(attempt)) ?? refused('not_disclosed');
   const arrived = await takeSignupVerification(context, attempt.id, context.remaining() - VERIFY_MARGIN_MS);
@@ -1677,43 +1687,50 @@ async function verify(
   }
   const { reply, claim } = arrived;
   if (reply.kind === 'link')
-    return onSitePage(context, async (page) => {
-      const scope = { frame: page.mainFrame(), site: attempt.site };
-      const before = await readSite(page, scope);
-      let opened: Awaited<ReturnType<typeof openVerificationLink<'verified' | 'none'>>>;
-      try {
-        opened = await openVerificationLink(context, page, claim, reply.value, async () =>
-          verificationResult(before, await readSite(page, scope), false),
-        );
-      } catch (error) {
+    return onSitePage(
+      context,
+      async (page) => {
+        const scope = { frame: page.mainFrame(), site: attempt.site };
+        const before = await readSite(page, scope);
+        let opened: Awaited<ReturnType<typeof openVerificationLink<'verified' | 'none'>>>;
+        try {
+          opened = await openVerificationLink(context, page, claim, reply.value, async () =>
+            verificationResult(before, await readSite(page, scope), false),
+          );
+        } catch (error) {
+          await finishSignupVerification(attempt.id);
+          if (!(error instanceof ActionRefusal)) throw error;
+          // Opening began, so the site may have taken the link; its window is closed, leaving nothing to watch.
+          return interruptedOutcome(attempts, attempt, { signal: 'interrupted', via: 'link' });
+        }
+        if (typeof opened !== 'string') {
+          // Off the site, the link waits for a step on it.
+          if (opened.status === 'origin_mismatch') return refused('origin_mismatch');
+          await finishSignupVerification(attempt.id);
+          throw forbidden(credentialFormMessage('verificationLink'));
+        }
         await finishSignupVerification(attempt.id);
-        if (!(error instanceof ActionRefusal)) throw error;
-        // Opening began, so the site may have taken the link; its window is closed, leaving nothing to watch.
-        return interruptedOutcome(attempts, attempt, { signal: 'interrupted', via: 'link' });
-      }
-      if (typeof opened !== 'string') {
-        // Off the site, the link waits for a step on it.
-        if (opened.status === 'origin_mismatch') return refused('origin_mismatch');
-        await finishSignupVerification(attempt.id);
-        throw forbidden(credentialFormMessage('verificationLink'));
-      }
-      await finishSignupVerification(attempt.id);
-      // The link is spent: a landing without the site's confirmation leaves the signup unknown, the bearer page cleared.
-      return opened === 'verified'
-        ? confirmVerified(attempt, attempts, 'link')
-        : interruptedOutcome(attempts, attempt, { signal: 'none', via: 'link' });
-    });
+        // The link is spent: a landing without the site's confirmation leaves the signup unknown, the bearer page cleared.
+        return opened === 'verified'
+          ? confirmVerified(attempt, attempts, 'link')
+          : interruptedOutcome(attempts, attempt, { signal: 'none', via: 'link' });
+      },
+      identityContext,
+    );
   const { code_field: codeField, activate } = payload;
   // The code waits for a step that names its field.
   if (!codeField || !activate) return refused('code_field_needed');
-  return onSitePage(context, (page) =>
-    boundStep(page, [codeField, activate], async (refs) => {
-      const group = await bindGroup(page, attempt, [{ role: 'code', ref: codeField }], activate, refs, {
-        step: 'verification',
-      });
-      await leaseSite(context, group);
-      return enterCode(context, page, attempt, group, reply.value, attempts);
-    }),
+  return onSitePage(
+    context,
+    (page) =>
+      boundStep(page, [codeField, activate], async (refs) => {
+        const group = await bindGroup(page, attempt, [{ role: 'code', ref: codeField }], activate, refs, {
+          step: 'verification',
+        });
+        await leaseSite(context, group);
+        return enterCode(context, page, attempt, group, reply.value, attempts);
+      }),
+    identityContext,
   );
 }
 

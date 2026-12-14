@@ -57,7 +57,12 @@ import {
   type PaymentProviderFailure,
   type PaymentRecurringTerms,
 } from './payment-provider.js';
-import { readPaymentBaseline, waitForPaymentResult, type PaymentConfirmationEvidence } from './payment-result.js';
+import {
+  isBaselineCoveredConfirmation,
+  readPaymentBaseline,
+  waitForPaymentResult,
+  type PaymentConfirmationEvidence,
+} from './payment-result.js';
 import {
   assertPaymentDiagnosticsSafe,
   cleanErrandPaymentDomOnPage,
@@ -69,6 +74,7 @@ import {
   type PreExistingCvcNode,
 } from './payment-submit.js';
 import {
+  BROWSER_HOLD_SETTLED_LINE,
   checkPaymentVerdictAlignment,
   checkSpendMandateAllowance,
   ERRAND_PAYMENT_ORIGIN_LINE,
@@ -1818,21 +1824,19 @@ export async function executeProviderPaymentCommit(
     );
     await clearActiveSecrets();
 
+    const currentExternalRequestId = externalRequestId;
     const result = await waitForPaymentResult(context, page, approvedFacts, beforePayment, async (confirmations) => {
       if (!baseline.complete) return undefined;
       if (helpers.verifyPlaced)
         return helpers.verifyPlaced(page, intent, approvedFacts, beforeConfirmations, confirmations);
       const fresh = confirmations.find((entry) => {
         if (beforeConfirmations.has(entry.reference)) return false;
-        const fromCoveredFrame =
-          (entry.frame !== undefined && baseline.coveredFrames.has(entry.frame)) ||
-          entry.isMainFrame === true ||
-          baseline.coveredSources.has(entry.source);
-        if (fromCoveredFrame) return true;
-        const recordScope = `${entry.reference} ${entry.source} ${entry.recordText ?? entry.summary}`;
+        if (isBaselineCoveredConfirmation(baseline, entry)) return true;
+        const snippet = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
+        const recordScope = `${entry.reference} ${entry.source} ${snippet}`;
         return (
           recordScope.includes(intent.id) ||
-          (Boolean(intent.external_request_id) && recordScope.includes(intent.external_request_id!)) ||
+          (Boolean(currentExternalRequestId) && recordScope.includes(currentExternalRequestId)) ||
           recordScope.includes(intent.idempotency_key)
         );
       });
@@ -1857,7 +1861,7 @@ export async function executeProviderPaymentCommit(
       try {
         const committed = await intentStore.markCommitted(intent.id);
         if (await db.hasTable('gws_ea_browser_errands')) {
-          await new ErrandControlCoordinator(db)
+          const proofResult = await new ErrandControlCoordinator(db)
             .recordIndependentEffectProof(
               context.job.id,
               {
@@ -1869,13 +1873,19 @@ export async function executeProviderPaymentCommit(
               new Date(),
               { allowFromNone: true },
             )
-            .catch((err: unknown) =>
+            .catch((err: unknown) => {
               log.warn('Failed to record independent effect proof after payment commit', {
                 intentId: intent.id,
                 errandId: context.job.id,
                 error: errMsg(err),
-              }),
-            );
+              });
+              return undefined;
+            });
+          if (proofResult?.ok) {
+            for (const detached of proofResult.withdrawnSettleApprovals ?? []) {
+              await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn').catch(() => undefined);
+            }
+          }
         }
         if (committed) await editOrWithdrawStatusCard(committed, 'Order confirmed.');
         await context.wakeWaiters(

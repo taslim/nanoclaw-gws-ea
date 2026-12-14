@@ -377,6 +377,50 @@ export class SiteLeaseStore {
     );
   }
 
+  /**
+   * Atomically releases every non-purchase lease owned by `jobId` (while preserving `'purchase'`,
+   * credential, and active takeover holds) and clears all site-waiter registrations for `jobId`.
+   */
+  async releaseNonPurchaseLeases(jobId: string, identityContext?: BrowserIdentityContext): Promise<string[]> {
+    const contexts = releaseContextsFor(identityContext);
+    if (!contexts.length) return [];
+    return this.db.transaction(async () => {
+      const credentials = await heldCredentialSites(jobId);
+      const takeovers = await heldTakeoverSites(jobId, this.db);
+      const waiting = new Set<string>();
+      for (const context of contexts) {
+        await this.db.run(
+          'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ?',
+          context,
+          jobId,
+        );
+        const held = (
+          await this.db.all<{ site: string }>(
+            "SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ? AND state <> 'purchase'",
+            context,
+            jobId,
+          )
+        ).filter((row) => !credentials.has(row.site) && !takeovers.has(row.site));
+        for (const row of held) {
+          const released = await this.db.run(
+            "DELETE FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ? AND state <> 'purchase'",
+            context,
+            row.site,
+            jobId,
+          );
+          if (!released.changes) continue;
+          const waiters = await this.db.all<{ job_id: string }>(
+            'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
+            context,
+            row.site,
+          );
+          for (const waiter of waiters) waiting.add(waiter.job_id);
+        }
+      }
+      return [...waiting];
+    });
+  }
+
   /** Only active payment intents keep a site's purchase lease held. */
   async releaseUnheldPurchases(jobId: string, identityContext?: BrowserIdentityContext): Promise<string[]> {
     const contexts = releaseContextsFor(identityContext);

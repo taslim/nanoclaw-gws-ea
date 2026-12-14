@@ -99,6 +99,16 @@ beforeEach(async () => {
   await recordWebAlias(USERNAME);
   main = (await resolveSystemSession('main', 'system:task:principal')).session;
   job = (await resolveSystemSession('browser', 'system:a2a:main:credentials')).session;
+  const errandAt = new Date().toISOString();
+  await getDb().run(
+    `INSERT OR REPLACE INTO gws_ea_browser_errands
+     (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+     VALUES (?, ?, 'main', 'Credential errand', 'Manage assistant credential', 'assistant', '{"spend":{"mode":"none"},"effects":["navigate","fill"]}', ?, ?)`,
+    job.thread_id!,
+    job.thread_id!,
+    errandAt,
+    errandAt,
+  );
 });
 
 afterEach(async () => {
@@ -140,6 +150,7 @@ function context(): { context: BrowserExecutionContext; page: ReturnType<typeof 
     page,
     context: {
       job: { id: job.thread_id },
+      store: { db: getDb() },
       page,
       assertActive: async () => undefined,
       remaining: () => 60_000,
@@ -1591,6 +1602,73 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       threadId: null,
     });
     expect(await attempts.get(supersededId)).toMatchObject({ phase: 'rejected' });
+  });
+
+  it('does not withdraw pending release approvals belonging to the same approver during concurrent release requests', async () => {
+    const prepared = await attempts.prepareSignup({
+      jobId: 'errand-concurrent-release',
+      origin: ORIGIN,
+      username: 'v2_concurrent_release',
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    const attemptId = prepared.attempt.id;
+    await attempts.disclose(attemptId, { jobId: 'errand-concurrent-release', origin: ORIGIN });
+    await attempts.markUnknown(attemptId, { signal: 'interrupted' });
+
+    // Simulate two concurrent release requests both passing the open-approval check before either inserts.
+    const realDb = getDb();
+    const origGet = realDb.get.bind(realDb);
+    let releaseOpenChecks = 0;
+    const getSpy = vi.spyOn(realDb, 'get').mockImplementation(async (sql, ...params) => {
+      if (sql.includes('FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ?')) {
+        releaseOpenChecks += 1;
+        if (releaseOpenChecks <= 2) return undefined;
+      }
+      return origGet(sql, ...params);
+    });
+    try {
+      const [first, second] = await Promise.all([
+        credentialAuthorityRequest({ thread: '', operation: 'release', authority: attemptId }, main, { attempts }),
+        credentialAuthorityRequest({ thread: '', operation: 'release', authority: attemptId }, main, { attempts }),
+      ]);
+      expect(first).toEqual({ status: 'awaiting_principal' });
+      expect(second).toEqual({ status: 'awaiting_principal' });
+    } finally {
+      getSpy.mockRestore();
+    }
+
+    const surviving = (await pending()).filter(
+      (row) => row.payload.includes(attemptId) && row.approver_user_id === PRINCIPAL && row.status === 'pending',
+    );
+    expect(surviving.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('refuses executeCredentialForm with forbidden when errand identity cannot be resolved', async () => {
+    const jobId = job.thread_id!;
+    const prepared = await attempts.prepareSignup({
+      jobId,
+      origin: ORIGIN,
+      username: 'v2_unresolved_identity',
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', jobId);
+    const execution = {
+      job: { id: jobId },
+      request: { id: 'req-unresolved' },
+      store: new BrowserStore(getDb()),
+      runtime: {},
+      page: vi.fn(),
+      signal: new AbortController().signal,
+      remaining: () => 10_000,
+      assertActive: async () => undefined,
+      wakeWaiters: vi.fn(async () => undefined),
+    } as unknown as BrowserExecutionContext;
+    await expect(
+      executeCredentialForm(execution, { authority: prepared.attempt.id, operation: 'reconcile' }, { attempts }),
+    ).rejects.toMatchObject({
+      code: 'forbidden',
+      message: 'Could not verify the errand account context; credential action refused.',
+    });
   });
 });
 

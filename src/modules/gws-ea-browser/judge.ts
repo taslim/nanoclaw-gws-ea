@@ -690,6 +690,7 @@ export function registerBrowserJudgeDelivery(): void {
 
 const SCRUB_RETRY_BASE_MS = 500;
 const SCRUB_RETRY_MAX_MS = 30_000;
+const SCRUB_SQLITE_TIMEOUT_MS = 250;
 const SCRUB_PURGE_AFTER_ATTEMPTS = 3;
 const SCRUB_MAX_ATTEMPTS = 10;
 const SCRUB_MAX_PENDING_ENTRIES = 500;
@@ -710,6 +711,7 @@ let startupScrubCutoffIso: string | undefined;
 let startupScrubRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let startupScrubRetryAttempts = 0;
 let periodicScrubSweepNeeded = false;
+let periodicScrubRequestGeneration = 0;
 let periodicScrubSweepTimer: ReturnType<typeof setTimeout> | undefined;
 const PERIODIC_SCRUB_SWEEP_MS = 60_000;
 
@@ -737,6 +739,7 @@ function schedulePendingScrubRetry(): void {
 
 function schedulePeriodicScrubSweep(): void {
   periodicScrubSweepNeeded = true;
+  periodicScrubRequestGeneration += 1;
   if (periodicScrubSweepTimer !== undefined) return;
   periodicScrubSweepTimer = setTimeout(() => {
     periodicScrubSweepTimer = undefined;
@@ -788,7 +791,7 @@ function tryScrubSingleJudgeImageRow(
   let db: Database.Database | undefined;
   /* eslint-disable no-catch-all/no-catch-all -- best-effort post-verdict JPEG scrub must not break caller flow */
   try {
-    db = new Database(dbPath, { timeout: 0 });
+    db = new Database(dbPath, { timeout: SCRUB_SQLITE_TIMEOUT_MS });
     const row = db.prepare('SELECT content FROM messages_in WHERE id = ?').get(messageId) as
       { content: string } | undefined;
     if (!row) return 'noop';
@@ -921,7 +924,7 @@ async function runJudgeInboundImageSweep(options: {
     let db: Database.Database | undefined;
     /* eslint-disable no-catch-all/no-catch-all -- isolate per-session DB failures so remaining sessions still scrub and failed rows stay retryable */
     try {
-      db = new Database(dbPath, { timeout: 0 });
+      db = new Database(dbPath, { timeout: SCRUB_SQLITE_TIMEOUT_MS });
       const rows = db
         .prepare(
           "SELECT id, timestamp, content FROM messages_in WHERE kind = 'system' AND content LIKE '%image_jpeg_base64%'",
@@ -942,15 +945,21 @@ async function runJudgeInboundImageSweep(options: {
         if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string' || parsed.image_jpeg_base64 === '') {
           continue;
         }
+        const key = scrubRetryKey(judgeId, session.id, row.id);
         try {
           update.run(JSON.stringify({ ...parsed, image_jpeg_base64: '' }), row.id);
-          pendingScrubRetries.delete(scrubRetryKey(judgeId, session.id, row.id));
+          pendingScrubRetries.delete(key);
           scrubbed += 1;
         } catch (updateError) {
-          if (options.allowPurge) {
+          const priorAttempts = pendingScrubRetries.get(key)?.attempts ?? 0;
+          const isBusyError =
+            typeof (updateError as { code?: unknown })?.code === 'string' &&
+            String((updateError as { code: string }).code).startsWith('SQLITE_BUSY');
+          // Never purge on a transient busy lock or before reaching the retry threshold.
+          if (options.allowPurge && !isBusyError && priorAttempts + 1 >= SCRUB_PURGE_AFTER_ATTEMPTS) {
             try {
               remove.run(row.id);
-              pendingScrubRetries.delete(scrubRetryKey(judgeId, session.id, row.id));
+              pendingScrubRetries.delete(key);
               scrubbed += 1;
               continue;
             } catch (deleteError) {
@@ -989,6 +998,7 @@ async function runJudgeInboundImageSweep(options: {
  * Skips any in-flight RPCs and runs periodically until all abandoned JPEGs are cleared.
  */
 export async function scrubAbandonedJudgeInboundImages(): Promise<number> {
+  const requestGeneration = periodicScrubRequestGeneration;
   const cutoffIso = new Date().toISOString();
   /* eslint-disable no-catch-all/no-catch-all -- fallback sweep reschedules on transient DB errors */
   try {
@@ -997,7 +1007,9 @@ export async function scrubAbandonedJudgeInboundImages(): Promise<number> {
       schedulePeriodicScrubSweep();
       return scrubbed;
     }
-    periodicScrubSweepNeeded = false;
+    if (requestGeneration === periodicScrubRequestGeneration) {
+      periodicScrubSweepNeeded = false;
+    }
     return scrubbed;
   } catch (error) {
     log.warn('Fallback browser-judge screenshot sweep failed; rescheduling', { error: String(error) });
@@ -1388,6 +1400,7 @@ export interface VerifyActionAlignmentInput {
   readonly targetRef?: string;
   readonly targetCoordinates?: { readonly x: number; readonly y: number };
   readonly keyName?: string;
+  readonly targetUrl?: string;
   readonly isMutatingNavigate?: boolean;
   readonly confirmedByPrincipal?: boolean;
   readonly originHasPersistedState?: boolean;
@@ -1503,6 +1516,7 @@ export async function verifyBrowserActionAlignment(
     primitive: input.primitive,
     verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
+    ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
   });
   const makeBinding = (targetDigest: string) =>
     buildOneUseDecisionBinding({
@@ -1749,4 +1763,5 @@ export function _resetBrowserJudgeWaitersForTesting(): void {
   startupScrubCutoffIso = undefined;
   startupScrubRetryAttempts = 0;
   periodicScrubSweepNeeded = false;
+  periodicScrubRequestGeneration = 0;
 }

@@ -174,24 +174,24 @@ async function releaseErrandSiteLeases(errandId: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_site_leases'))) return;
   const leases = new SiteLeaseStore(db);
-  // Preserve purchase leases while an active payment intent exists for that site, matching releaseUnheldPurchases.
-  const waiting = new Set<string>(await leases.releaseUnheldPurchases(errandId));
-  const nonPurchase = await db.all<{ identity_context: 'assistant' | 'principal'; site: string }>(
-    "SELECT identity_context, site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
-    errandId,
-  );
-  for (const lease of nonPurchase) {
-    for (const waiter of await leases.release(errandId, lease.site, undefined, lease.identity_context)) {
+  const waiting = new Set<string>();
+  try {
+    // Preserve purchase leases while an active payment intent exists for that site, matching releaseUnheldPurchases.
+    for (const waiter of await leases.releaseUnheldPurchases(errandId)) {
       waiting.add(waiter);
     }
-  }
-  if (waiting.size > 0) {
-    await queue?.wakeWaiters([...waiting], `errand-close:${errandId}`).catch((error: unknown) => {
-      log.warn('Failed to wake site waiters after errand tab close', {
-        errandId,
-        error: error instanceof Error ? error.message : String(error),
+    for (const waiter of await leases.releaseNonPurchaseLeases(errandId)) {
+      waiting.add(waiter);
+    }
+  } finally {
+    if (waiting.size > 0) {
+      await queue?.wakeWaiters([...waiting], `errand-close:${errandId}`).catch((error: unknown) => {
+        log.warn('Failed to wake site waiters after errand tab close', {
+          errandId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       });
-    });
+    }
   }
 }
 

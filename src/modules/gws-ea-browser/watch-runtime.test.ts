@@ -638,6 +638,7 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
     expect(iframeResult.status).toBe('ready');
     if (iframeResult.status === 'ready') {
       expect(iframeResult.region?.locator.frameUrl).toBe('https://tickets.example/widget');
+      expect(iframeResult.region?.locator.mainFrame).toBe(false);
     }
 
     // Case 2: region lives in main frame and signed-out replay redirects -> persisted frameUrl is landed main URL.
@@ -664,7 +665,209 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
     expect(redirectResult.status).toBe('ready');
     if (redirectResult.status === 'ready') {
       expect(redirectResult.region?.locator.frameUrl).toBe('https://tickets.example/new-event');
+      expect(redirectResult.region?.locator.mainFrame).toBe(true);
     }
+  });
+
+  it('keeps AggregateOffer price when nested offers are unresolved @id references, resolves @graph @id refs, and inherits currency for concrete child offers', async () => {
+    const evalJsonLd = async (docs: readonly unknown[]) => {
+      const fakeDocument = {
+        querySelectorAll: (selector: string) =>
+          selector === 'script[type="application/ld+json"]'
+            ? docs.map((doc) => ({ textContent: JSON.stringify(doc) }))
+            : [],
+        querySelector: () => null,
+      };
+      const fakePage = {
+        url: () => 'https://shop.example/item',
+        frames: () => [],
+        evaluate: async (expr: string) => new Function('document', `return ${expr};`)(fakeDocument),
+      } as unknown as Page;
+      return extractStructuredAvailability(fakePage);
+    };
+
+    // Unresolved @id-only child must not inherit availability and suppress parent AggregateOffer lowPrice.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: 'Widget',
+          offers: {
+            '@type': 'AggregateOffer',
+            lowPrice: '25',
+            priceCurrency: 'USD',
+            availability: 'https://schema.org/InStock',
+            offers: [{ '@id': 'https://shop.example/#offer-1' }],
+          },
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '25',
+      currency: 'USD',
+      url: null,
+    });
+
+    // Concrete child offer with its own price still inherits parent currency and availability.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: 'Widget',
+          offers: {
+            '@type': 'AggregateOffer',
+            lowPrice: '25',
+            priceCurrency: 'USD',
+            availability: 'https://schema.org/InStock',
+            offers: [{ '@type': 'Offer', price: '30' }],
+          },
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '30',
+      currency: 'USD',
+      url: null,
+    });
+
+    // Resolvable @id child defined in @graph inherits parent currency/availability without duplicating the offer.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'Product',
+              name: 'Widget',
+              offers: {
+                '@type': 'AggregateOffer',
+                lowPrice: '25',
+                priceCurrency: 'USD',
+                availability: 'https://schema.org/InStock',
+                offers: [{ '@id': 'https://shop.example/#offer-1' }],
+              },
+            },
+            {
+              '@id': 'https://shop.example/#offer-1',
+              '@type': 'Offer',
+              price: '28',
+            },
+          ],
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '28',
+      currency: 'USD',
+      url: null,
+    });
+  });
+
+  it('resolves main-frame regions in page.mainFrame() before exact-URL matching can select an iframe, while preserving iframe and legacy locator matching', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(managementPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async <T>(_policy: unknown, op: () => Promise<T>): Promise<T> => op(),
+    } as unknown as Awaited<ReturnType<typeof navigationGuard.ensureLeanNavigationGuard>>);
+
+    const liveMain = makeFakeFrame('https://tickets.example/offers', '7:30 PM', 'live-main');
+    const livePage = makeFakePage('https://tickets.example/offers', [liveMain]);
+    const liveHandle = await liveMain.getByRole('region', { name: 'Dinner slots', exact: true }).elementHandle();
+
+    // Case 1: signed-out replay lands at /public-offers (main frame matches) with an /offers iframe also matching.
+    // Main frame must win so persisted frameUrl is /public-offers, not the /offers iframe.
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e1', { ref: 'e1', generation: 1, frame: liveMain, element: liveHandle! }]]),
+    );
+    const landedMainMatching = makeFakeFrame('https://tickets.example/public-offers', '7:30 PM', 'so-main-match');
+    const decoyIframeMatching = makeFakeFrame('https://tickets.example/offers', '7:30 PM', 'so-iframe-match');
+    const landedPageMatching = makeFakePage('https://tickets.example/public-offers', [
+      landedMainMatching,
+      decoyIframeMatching,
+    ]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementationOnce(async (_conn, op) =>
+      op(landedPageMatching),
+    );
+
+    const mainWins = await prepareGenericWatchSetup(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/offers',
+      region: { ref: 'e1', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(mainWins.status).toBe('ready');
+    if (mainWins.status === 'ready') {
+      expect(mainWins.region?.locator.frameUrl).toBe('https://tickets.example/public-offers');
+      expect(mainWins.region?.locator.mainFrame).toBe(true);
+    }
+
+    // Case 2: signed-out replay lands at /public-offers whose main frame has different content,
+    // while an /offers iframe has the same role/name/initial text -> must refuse instead of binding to the iframe.
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e2', { ref: 'e2', generation: 1, frame: liveMain, element: liveHandle! }]]),
+    );
+    const landedMainMismatch = makeFakeFrame(
+      'https://tickets.example/public-offers',
+      'Sign in to view offers',
+      'so-main-mismatch',
+    );
+    const decoyIframeSameText = makeFakeFrame('https://tickets.example/offers', '7:30 PM', 'so-iframe-decoy');
+    const landedPageMismatch = makeFakePage('https://tickets.example/public-offers', [
+      landedMainMismatch,
+      decoyIframeSameText,
+    ]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementationOnce(async (_conn, op) =>
+      op(landedPageMismatch),
+    );
+
+    const refusedDecoy = await prepareGenericWatchSetup(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/offers',
+      region: { ref: 'e2', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(refusedDecoy).toEqual({ status: 'refused', reason: 'not_at_address' });
+
+    // Case 3: direct replay behavior across mainFrame: true, mainFrame: false, and legacy mainFrame: undefined.
+    const replayPage = makeFakePage('https://tickets.example/public-offers', [
+      makeFakeFrame('https://tickets.example/public-offers', 'Main frame slots', 'replay-main'),
+      makeFakeFrame('https://tickets.example/offers', 'Iframe slots', 'replay-iframe'),
+    ]);
+    expect(
+      await readWatchRegionText(replayPage, {
+        frameUrl: 'https://tickets.example/offers',
+        mainFrame: true,
+        role: 'region',
+        name: 'Dinner slots',
+        nth: 0,
+        landmarks: [],
+      }),
+    ).toContain('Main frame slots');
+    expect(
+      await readWatchRegionText(replayPage, {
+        frameUrl: 'https://tickets.example/offers',
+        mainFrame: false,
+        role: 'region',
+        name: 'Dinner slots',
+        nth: 0,
+        landmarks: [],
+      }),
+    ).toContain('Iframe slots');
+    expect(
+      await readWatchRegionText(replayPage, {
+        frameUrl: 'https://tickets.example/offers',
+        role: 'region',
+        name: 'Dinner slots',
+        nth: 0,
+        landmarks: [],
+      }),
+    ).toContain('Iframe slots');
   });
 
   it('rejects region setup when signed-out replay text differs from live text, but allows baseline refresh without a new selection', async () => {

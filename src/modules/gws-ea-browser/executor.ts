@@ -1122,6 +1122,7 @@ async function executeLeanBatch(
               ...(targetRef ? { targetRef } : {}),
               ...(targetCoordinates ? { targetCoordinates } : {}),
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
+              ...(targetUrl ? { targetUrl } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
               ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),
               ...(hostSubmitKind === 'checkout_or_spend_commit' ? { isHostDetectedCheckout: true } : {}),

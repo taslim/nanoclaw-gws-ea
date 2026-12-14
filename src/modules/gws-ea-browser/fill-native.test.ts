@@ -30,7 +30,8 @@ import { parseErrandMandate } from './errands.js';
 import { executeBrowserBatch } from './executor.js';
 import * as judgeModule from './judge.js';
 
-import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets } from './fill.js';
+import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets, readVaultSiteInfo } from './fill.js';
+import { SiteLeaseStore } from './leases.js';
 import { browserErrandsMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
 import { answerSignInReply, executeSignInCode, recoverBrowserSignInMail } from './sign-in-mail.js';
@@ -879,6 +880,21 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
         agent_provider: null,
         created_at: new Date().toISOString(),
       });
+      const mailSeedAt = new Date().toISOString();
+      await createAgentGroup({
+        id: 'main',
+        name: 'Main',
+        folder: 'main',
+        agent_provider: null,
+        created_at: mailSeedAt,
+      });
+      await getDb().run(
+        `INSERT OR REPLACE INTO gws_ea_browser_errands
+         (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+         VALUES ('native-fill-job', 'system:browser:native-fill-job', 'main', 'Assistant mail sign-in', 'Sign in with code', 'assistant', '{"spend":{"mode":"confirm_all"},"effects":["navigate","fill","choose","submit_unpaid"]}', ?, ?)`,
+        mailSeedAt,
+        mailSeedAt,
+      );
       await getDb().run(
         'UPDATE gws_ea_profile SET external_email_agent_group_id = ?, assistant_workspace_email = ? WHERE singleton = 1',
         'external-email',
@@ -923,9 +939,22 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
         status: 'filled',
       });
       const { send } = await refsFor({ send: 'Send code' });
-      expect(
-        await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...send }] }, { record: false }),
-      ).toMatchObject({ status: 'completed' });
+      const judgeSpy = vi.spyOn(judgeModule, 'verifyBrowserActionAlignment').mockImplementationOnce(async (input) => {
+        const errand = (await input.coordinator.getErrand(input.errandId))!;
+        return {
+          status: 'allow',
+          layer: 'layer2_verified',
+          errand,
+          mandate: parseErrandMandate(errand.mandate_json),
+        };
+      });
+      try {
+        expect(
+          await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...send }] }, { record: false }),
+        ).toMatchObject({ status: 'completed' });
+      } finally {
+        judgeSpy.mockRestore();
+      }
       await expect.poll(() => page.locator('h1').textContent()).toBe('Check your email');
       await deliver('482913');
       // The code waits for a step that names its field.
@@ -970,5 +999,123 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
       });
       expect(posts).toEqual([{ host: 'auth.example', body: 'code=482913' }]);
     });
+  });
+});
+
+describe('executeFillSecret and readVaultSiteInfo safeguards', () => {
+  let unitRoot: string;
+  let storeFixture: ReturnType<typeof testLoginStore>;
+
+  beforeEach(async () => {
+    unitRoot = await mkdtemp(join(tmpdir(), 'browser-fill-unit-'));
+    await runMigrations(await initTestDb());
+    await recordWebAlias(ALIAS);
+    storeFixture = testLoginStore(join(unitRoot, 'browser'));
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(storeFixture.store);
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await closeDb();
+    await rm(unitRoot, { recursive: true, force: true });
+  });
+
+  it('redacts another profile username without exposing its vault handle in readVaultSiteInfo', async () => {
+    const assistant = await storeFixture.store.create({
+      site: 'shop.example',
+      title: 'Assistant login',
+      username: ALIAS,
+      password: secret,
+    });
+    const principal = await storeFixture.store.create({
+      site: 'shop.example',
+      title: 'Principal login',
+      username: 'principal@example.test',
+      password: secret,
+    });
+
+    const assistantView = await readVaultSiteInfo(['https://shop.example'], async () => undefined, 'assistant');
+    expect(assistantView.info.vault_items).toEqual([
+      { item_handle: assistant.id, title: 'Assistant login', account: 'assistant' },
+    ]);
+    expect(assistantView.accounts).toEqual(
+      expect.arrayContaining([
+        { name: ALIAS, label: `[the assistant's saved username (${assistant.id})]` },
+        { name: 'principal@example.test', label: '[saved account username]' },
+      ]),
+    );
+    expect(JSON.stringify(assistantView)).not.toContain(principal.id);
+
+    const principalView = await readVaultSiteInfo(['https://shop.example'], async () => undefined, 'principal');
+    expect(principalView.info.vault_items).toEqual([
+      { item_handle: principal.id, title: 'Principal login', account: 'principal' },
+    ]);
+    expect(principalView.accounts).toEqual(
+      expect.arrayContaining([
+        { name: 'principal@example.test', label: `[the principal's saved username (${principal.id})]` },
+        { name: ALIAS, label: '[saved account username]' },
+      ]),
+    );
+    expect(JSON.stringify(principalView)).not.toContain(assistant.id);
+  });
+
+  it('returns site_busy from executeFillSecret when initial withCredentialPageGuard lease acquisition is refused', async () => {
+    const at = new Date().toISOString();
+    await createAgentGroup({
+      id: 'main',
+      name: 'Main',
+      folder: 'main',
+      agent_provider: null,
+      created_at: at,
+    });
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_errands
+       (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+       VALUES ('errand-fill-busy', 'thread-fill-busy', 'main', 'Fill', 'Sign in', 'principal', '{}', ?, ?)`,
+      at,
+      at,
+    );
+    await new SiteLeaseStore(getDb()).acquire('other-principal-job', 'https://auth.example/', 'principal');
+
+    const cdp = {
+      once: () => undefined,
+      on: vi.fn(),
+      detach: async () => undefined,
+      send: vi.fn(async () => ({
+        frameTree: { frame: { id: 'target-busy', loaderId: 'loader-1' } },
+        targetInfo: { targetId: 'target-busy' },
+      })),
+    };
+    const gate = { on: vi.fn(), send: vi.fn(async () => undefined) };
+    const fakePage = {
+      url: () => 'https://auth.example/login',
+      isClosed: () => false,
+      on: vi.fn(),
+      off: vi.fn(),
+      once: vi.fn(),
+      frames: () => [],
+      mainFrame: () => ({ url: () => 'https://auth.example/login' }),
+      context: () => ({
+        newCDPSession: async () => cdp,
+        browser: () => ({ once: () => undefined, newBrowserCDPSession: async () => gate }),
+      }),
+    } as unknown as Page;
+    const ctx = {
+      job: { id: 'errand-fill-busy' },
+      request: { id: 'req-busy' },
+      store: { db: getDb() },
+      runtime: {},
+      page: async () => fakePage,
+      signal: new AbortController().signal,
+      remaining: () => 10_000,
+      assertActive: async () => undefined,
+      wakeWaiters: vi.fn(async () => undefined),
+    } as unknown as BrowserExecutionContext;
+
+    const result = await executeFillSecret(ctx, {
+      item_handle: 'vault_1',
+      username: { ref: 'e1', generation: 1 },
+    });
+    expect(result).toEqual({ status: 'site_busy' });
   });
 });

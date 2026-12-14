@@ -63,6 +63,7 @@ import {
   compositeJudgeImageOnPage,
   ConsecutiveVetoTracker,
   flushPendingJudgeImageScrubs,
+  hasPendingAbandonedJudgeScrub,
   invokeBrowserJudgeRpc,
   isPassiveActionPrimitive,
   isStartupJudgeImageScrubComplete,
@@ -70,6 +71,7 @@ import {
   OneUseDecisionRegistry,
   registerBrowserJudgeDelivery,
   resolveCoordinatePinnedHandle,
+  scrubAbandonedJudgeInboundImages,
   scrubJudgeInboundImage,
   scrubStaleJudgeInboundImages,
   shouldInvokeMultimodalJudge,
@@ -1203,6 +1205,76 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     // Now startup scrub completes cleanly with zero remaining screenshot rows.
     await expect(scrubStaleJudgeInboundImages()).resolves.toBe(0);
     expect(isStartupJudgeImageScrubComplete()).toBe(true);
+  });
+
+  it('keeps periodicScrubSweepNeeded set when a newer fallback scrub request arrives during an in-flight abandoned sweep', async () => {
+    await reconcileBrowserGroup(`${ROOT}/browser`);
+    const judgeId = (await getBrowserJudgeAgentGroupId())!;
+    const singleton = (await resolveSystemSession(judgeId, BROWSER_JUDGE_SINGLETON_THREAD)).session;
+    const dbPath = inboundDbPath(judgeId, singleton.id);
+
+    // Seed inbound.db with a row whose UPDATE fails so max retries triggers schedulePeriodicScrubSweep().
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS messages_in (
+          id TEXT PRIMARY KEY,
+          seq INTEGER,
+          kind TEXT,
+          timestamp TEXT,
+          status TEXT,
+          process_after TEXT,
+          recurrence TEXT,
+          series_id TEXT,
+          tries INTEGER,
+          trigger INTEGER,
+          platform_id TEXT,
+          channel_type TEXT,
+          thread_id TEXT,
+          content TEXT,
+          source_session_id TEXT,
+          on_wake INTEGER DEFAULT 0
+        );
+      `);
+      db.prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, tries, trigger, content)
+         VALUES (?, 2, 'system', ?, 'pending', 0, 1, ?)`,
+      ).run(
+        'judge-req-mid-sweep',
+        '2099-01-01T00:00:00.000Z',
+        JSON.stringify({ type: 'browser_judge_request', image_jpeg_base64: 'c2VjcmV0LWpwZWctZGF0YQ==' }),
+      );
+      db.exec(`
+        CREATE TRIGGER block_msg_update_mid BEFORE UPDATE ON messages_in
+        BEGIN
+          SELECT RAISE(FAIL, 'simulated_update_failure');
+        END;
+      `);
+    } finally {
+      db.close();
+    }
+
+    // Intercept the sweep's initial hasTable check to simulate a newer scrub exhausting retries mid-sweep.
+    const realDb = getDb();
+    const origHasTable = realDb.hasTable.bind(realDb);
+    let triggeredMidSweep = false;
+    vi.spyOn(realDb, 'hasTable').mockImplementation(async (name) => {
+      if (!triggeredMidSweep && name === 'gws_ea_profile') {
+        triggeredMidSweep = true;
+        // 10 consecutive failed direct scrubs exhaust SCRUB_MAX_ATTEMPTS and call schedulePeriodicScrubSweep().
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          scrubJudgeInboundImage(judgeId, singleton.id, 'judge-req-mid-sweep');
+        }
+        expect(hasPendingAbandonedJudgeScrub()).toBe(true);
+      }
+      return origHasTable(name);
+    });
+
+    // The in-flight sweep has cutoffIso < '2099-...', so it finds 0 rows and failedCount === 0,
+    // yet must NOT clear periodicScrubSweepNeeded because a newer request arrived while it ran.
+    await expect(scrubAbandonedJudgeInboundImages()).resolves.toBe(0);
+    expect(triggeredMidSweep).toBe(true);
+    expect(hasPendingAbandonedJudgeScrub()).toBe(true);
   });
 });
 

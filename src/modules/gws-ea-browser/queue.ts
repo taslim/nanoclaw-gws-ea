@@ -102,7 +102,9 @@ export class BrowserQueue {
 
   async accept(name: string, content: Record<string, unknown>, session: Session, requestId: string): Promise<void> {
     const job = await this.store.jobForSession(session);
-    if (!job) throw forbidden('Only a live browser job may use the host browser.');
+    if (!job || job.cancelled || job.cancel_requested) {
+      throw forbidden('Only a live browser job may use the host browser.');
+    }
     const existing = await this.store.db.get<BrowserRequest>(
       'SELECT * FROM gws_ea_browser_requests WHERE session_id = ? AND request_id = ?',
       session.id,
@@ -126,7 +128,10 @@ export class BrowserQueue {
     }
     try {
       if (await this.store.accept(job, session, requestId, name, payload, budget)) this.wake(job.id);
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Browser job is cancelled') {
+        throw forbidden('Only a live browser job may use the host browser.');
+      }
       // Filesystem/DB error messages may contain host paths or request material.
       throw invalidArgs('The host could not durably accept this browser request; it is safe to retry.');
     }

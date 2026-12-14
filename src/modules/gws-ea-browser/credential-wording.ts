@@ -37,6 +37,7 @@ const credentialFormMessages = {
   passwordFields: 'A password change fills the current and new password fields, never a username.',
   cannotBind: 'The host could not safely bind this form. Take a fresh observation.',
   verificationLink: 'The host refused an insecure or off-site verification link.',
+  unresolvedIdentity: 'Could not verify the errand account context; credential action refused.',
   wrongIdentity: 'Account signup and password rotation apply only to assistant errands.',
 } as const;
 

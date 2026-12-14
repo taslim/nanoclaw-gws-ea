@@ -897,7 +897,9 @@ export class BrowserRuntime {
     if (existingDisposal) {
       await existingDisposal;
     }
-    await Promise.resolve(this.errandPageHooks.onDetach?.(jobId)).catch(() => undefined);
+    await Promise.resolve()
+      .then(() => this.errandPageHooks.onDetach?.(jobId))
+      .catch(() => undefined);
     let closedGuest = false;
     const guest = this.guestContexts.get(jobId);
     if (guest) {

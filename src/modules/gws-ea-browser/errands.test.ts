@@ -1944,4 +1944,66 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       reason: 'effect_outcome_unknown',
     });
   });
+
+  it('refuses unfenced allowFromNone proof when a concurrent newer attempt has placed the errand in unknown', async () => {
+    const main = await seedGroupsAndSession('allow-from-none-fence', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-allow-from-none-fence',
+        threadId: 'thr-allow-from-none-fence',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    // A newer attempt transitions effect_state from 'none' -> 'unknown'.
+    const markedUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'newer_attempt_unconfirmed',
+      { intentId: 'intent-newer' },
+      new Date('2026-06-01T12:00:00.000Z'),
+    );
+    expect(markedUnknown.ok).toBe(true);
+    if (!markedUnknown.ok) return;
+    expect(markedUnknown.errand.effect_state).toBe('unknown');
+    expect(markedUnknown.errand.effect_attempt_id).toBe('intent-newer');
+
+    // A racing older proof initiated from 'none' ({ allowFromNone: true } without expectedEffectAttemptId) MUST be rejected.
+    const rejected = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-older', reference: 'ORD-OLD' },
+      new Date('2026-06-01T12:00:01.000Z'),
+      { allowFromNone: true },
+    );
+    expect(rejected).toEqual({ ok: false, reason: 'invalid_state' });
+
+    const stillUnknown = await coordinator.getErrand(errandId);
+    expect(stillUnknown?.effect_state).toBe('unknown');
+    expect(stillUnknown?.effect_attempt_id).toBe('intent-newer');
+
+    // Passing a mismatched expectedEffectAttemptId with allowFromNone also rejects as stale_attempt.
+    const stale = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-older', reference: 'ORD-OLD' },
+      new Date('2026-06-01T12:00:02.000Z'),
+      { allowFromNone: true, expectedEffectAttemptId: 'intent-older' },
+    );
+    expect(stale).toEqual({ ok: false, reason: 'stale_attempt' });
+
+    // Matching the active unknown attempt fence succeeds.
+    const confirmed = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-newer', reference: 'ORD-NEW' },
+      new Date('2026-06-01T12:00:03.000Z'),
+      { expectedEffectAttemptId: 'intent-newer' },
+    );
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) expect(confirmed.errand.effect_state).toBe('confirmed');
+  });
 });

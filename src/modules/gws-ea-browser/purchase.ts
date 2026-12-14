@@ -56,6 +56,7 @@ import {
   type StartPaymentIntentOptions,
 } from './payment-orchestrator.js';
 import {
+  isBaselineCoveredConfirmation,
   readPaymentBaseline,
   readPaymentConfirmations,
   waitForPaymentResult,
@@ -63,6 +64,7 @@ import {
 } from './payment-result.js';
 import { inspectPaymentSurface } from './payment-submit.js';
 import {
+  BROWSER_HOLD_SETTLED_LINE,
   checkSpendMandateAllowance,
   ERRAND_PAYMENT_ORIGIN_LINE,
   formatMoney,
@@ -463,13 +465,9 @@ async function executeWatchBoundBookingCommit(
       if (!baseline.complete) return undefined;
       const fresh = confirmations.find((entry) => {
         if (beforeConfirmations.has(entry.reference)) return false;
-        const fromCoveredFrame =
-          (entry.frame !== undefined && baseline.coveredFrames.has(entry.frame)) ||
-          entry.isMainFrame === true ||
-          baseline.coveredSources.has(entry.source);
-        if (fromCoveredFrame) return true;
-        // A late-loading iframe not present in the pre-click baseline must explicitly bind to this submission.
-        const recordScope = entry.recordText ?? entry.summary;
+        if (isBaselineCoveredConfirmation(baseline, entry)) return true;
+        // A late-loading, replaced, or navigated child iframe not bound to the pre-click baseline document must explicitly bind to this submission.
+        const recordScope = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
         return (
           textContainsAttemptToken(entry.reference, context.request.id) ||
           textContainsAttemptToken(entry.source, context.request.id) ||
@@ -493,7 +491,7 @@ async function executeWatchBoundBookingCommit(
     if (result.kind === 'placed') {
       await settleWatchClaim(db, watchId, context.request.id, 'booked');
       if (await db.hasTable('gws_ea_browser_errands')) {
-        await new ErrandControlCoordinator(db)
+        const proofResult = await new ErrandControlCoordinator(db)
           .recordIndependentEffectProof(
             context.job.id,
             {
@@ -511,7 +509,13 @@ async function executeWatchBoundBookingCommit(
               errandId: context.job.id,
               error: err instanceof Error ? err.message : String(err),
             });
+            return undefined;
           });
+        if (proofResult?.ok) {
+          for (const detached of proofResult.withdrawnSettleApprovals ?? []) {
+            await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn').catch(() => undefined);
+          }
+        }
       }
       return result.placed.outcome;
     }
@@ -612,8 +616,9 @@ async function finalizeReconciledPlacedPayment(
   if (await db.hasTable('gws_ea_browser_errands')) {
     const coordinator = new ErrandControlCoordinator(db);
     const errand = await coordinator.getErrand(errandId);
+    let proofResult: Awaited<ReturnType<ErrandControlCoordinator['recordIndependentEffectProof']>> | undefined;
     if (errand && errand.effect_state === 'none') {
-      await coordinator.recordIndependentEffectProof(
+      proofResult = await coordinator.recordIndependentEffectProof(
         errandId,
         {
           source: 'page',
@@ -629,7 +634,7 @@ async function finalizeReconciledPlacedPayment(
       (errand.effect_attempt_id === intent.id || errand.effect_attempt_id === intent.request_id)
     ) {
       // Fence the proof to the exact attempt so reconciling an older committed intent never clears a newer unknown attempt.
-      await coordinator.recordIndependentEffectProof(
+      proofResult = await coordinator.recordIndependentEffectProof(
         errandId,
         {
           source: 'page',
@@ -639,6 +644,11 @@ async function finalizeReconciledPlacedPayment(
         new Date(),
         { expectedEffectAttemptId: errand.effect_attempt_id },
       );
+    }
+    if (proofResult?.ok) {
+      for (const detached of proofResult.withdrawnSettleApprovals ?? []) {
+        await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn').catch(() => undefined);
+      }
     }
   }
 }
@@ -1252,21 +1262,27 @@ export async function recordUnknownBrowserPurchaseRequest(requestId: string): Pr
   /* eslint-enable no-catch-all/no-catch-all */
   if (await db.hasTable('gws_ea_browser_payment_intents')) {
     const intentStore = new PaymentIntentStore(db);
-    let targetIntent = payloadIntentId ? await intentStore.get(payloadIntentId) : undefined;
-    if (targetIntent && targetIntent.job_id !== req.job_id) targetIntent = undefined;
-    if (!targetIntent) {
-      const byRequest = await db.get<{ id: string }>(
-        "SELECT id FROM gws_ea_browser_payment_intents WHERE job_id = ? AND request_id = ? AND state = 'committing' ORDER BY created_at DESC LIMIT 1",
-        req.job_id,
-        requestId,
-      );
-      if (byRequest) targetIntent = await intentStore.get(byRequest.id);
+    const committingIds = new Set<string>();
+    if (payloadIntentId) {
+      const payloadIntent = await intentStore.get(payloadIntentId);
+      if (payloadIntent && payloadIntent.job_id === req.job_id && payloadIntent.state === 'committing') {
+        committingIds.add(payloadIntent.id);
+      }
     }
-    if (targetIntent?.state === 'committing') {
-      await intentStore.markUnconfirmed(targetIntent.id);
-      if (await db.hasTable('gws_ea_browser_errands')) {
-        await new ErrandControlCoordinator(db)
-          .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId: targetIntent.id })
+    const byRequest = await db.all<{ id: string }>(
+      "SELECT id FROM gws_ea_browser_payment_intents WHERE job_id = ? AND request_id = ? AND state = 'committing' ORDER BY created_at ASC",
+      req.job_id,
+      requestId,
+    );
+    for (const row of byRequest) committingIds.add(row.id);
+
+    const hasErrandsTable = committingIds.size > 0 && (await db.hasTable('gws_ea_browser_errands'));
+    const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
+    for (const intentId of committingIds) {
+      await intentStore.markUnconfirmed(intentId);
+      if (coordinator) {
+        await coordinator
+          .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId })
           .catch(() => undefined);
       }
     }

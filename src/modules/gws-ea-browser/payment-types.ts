@@ -8,6 +8,8 @@ import type { PaymentRecurringTerms } from './payment-provider.js';
 export const PAYMENT_FLOW_ID = 'errand-payment-v1';
 export const PAYMENT_CARD_LIFE_MS = 10 * 60_000;
 export const ERRAND_PAYMENT_ORIGIN_LINE = 'Opened from a browser errand you started.';
+/** to: principal */
+export const BROWSER_HOLD_SETTLED_LINE = 'This browser hold has already been settled.';
 
 export interface DeclaredPaymentSummary {
   readonly merchant: string;
@@ -421,17 +423,26 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
     }
   } else if (commaIdx !== -1) {
     const parts = token.split(',');
+    const head = parts[0] ?? '';
     const tail = parts[parts.length - 1] ?? '';
-    const isThousandsGrouping = parts.length > 2 || (tail.length === 3 && precision !== 3);
+    const looksLikeSingleGroupThousands = parts.length === 2 && tail.length === 3 && /^[1-9]\d{0,2}$/u.test(head);
+    // Reject ambiguous single-comma 3-digit totals (e.g. "1,234 KWD") on 3-decimal currencies.
+    if (precision === 3 && looksLikeSingleGroupThousands) {
+      return undefined;
+    }
+    const isThousandsGrouping = parts.length > 2 || (looksLikeSingleGroupThousands && precision !== 3);
     normalized = isThousandsGrouping ? parts.join('') : `${parts.slice(0, -1).join('')}.${tail}`;
   } else if (dotIdx !== -1) {
     const parts = token.split('.');
+    const head = parts[0] ?? '';
     const tail = parts[parts.length - 1] ?? '';
-    // Reject ambiguous 3-digit single-dot totals (e.g. "1.000 EUR") on non-3-decimal currencies rather than reading as 1.00.
-    if (parts.length === 2 && tail.length === 3 && precision !== 0 && precision !== 3) {
+    const looksLikeSingleGroupThousands = parts.length === 2 && tail.length === 3 && /^[1-9]\d{0,2}$/u.test(head);
+    // Reject ambiguous single-dot 3-digit totals (e.g. "1.000 EUR", "1.234 KWD") on decimal currencies,
+    // while allowing unambiguous values like "1234.500 EUR" or "0.234 KWD".
+    if (precision !== 0 && looksLikeSingleGroupThousands) {
       return undefined;
     }
-    const isThousandsGrouping = parts.length > 2 || (precision === 0 && tail.length === 3);
+    const isThousandsGrouping = parts.length > 2 || (precision === 0 && looksLikeSingleGroupThousands);
     normalized = isThousandsGrouping ? parts.join('') : `${parts.slice(0, -1).join('')}.${tail}`;
   } else {
     normalized = token;

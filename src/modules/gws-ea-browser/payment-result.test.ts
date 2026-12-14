@@ -1,7 +1,12 @@
 import type { Frame, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
-import { readPaymentBaseline, readPaymentConfirmations, waitForPaymentResult } from './payment-result.js';
+import {
+  isBaselineCoveredConfirmation,
+  readPaymentBaseline,
+  readPaymentConfirmations,
+  waitForPaymentResult,
+} from './payment-result.js';
 
 function fakeFrame(url: string, text: string, references: readonly string[] = []): Frame {
   return {
@@ -193,5 +198,117 @@ describe('payment-result checkout frame scoping', () => {
     const recovered = await readPaymentBaseline(fakePage([recoveringFrame]), checkout);
     expect(recovered.complete).toBe(true);
     expect(recovered.confirmations.has('OLD-55555')).toBe(true);
+  });
+
+  it('keeps recordText within each receipt boundary so an adjacent receipt attempt ID does not leak across records', async () => {
+    const checkout = {
+      site: 'atelier.example',
+      origin: 'https://shop.atelier.example',
+    };
+
+    // Adjacent lines without blank-line separator: attempt ID on second receipt must NOT leak into first receipt.
+    const adjacentPage = fakePage([
+      fakeFrame(
+        'https://shop.atelier.example/orders',
+        'Order confirmed\nOrder #ORD-11111\nOrder #ORD-22222 (attempt-2)',
+      ),
+    ]);
+    const adjacent = await readPaymentConfirmations(adjacentPage, checkout);
+    const firstAdjacent = adjacent.find((entry) => entry.reference === 'ORD-11111');
+    const secondAdjacent = adjacent.find((entry) => entry.reference === 'ORD-22222');
+    expect(firstAdjacent?.recordText).toBe('Order #ORD-11111');
+    expect(firstAdjacent?.recordText).not.toContain('attempt-2');
+    expect(secondAdjacent?.recordText).toContain('ORD-22222');
+    expect(secondAdjacent?.recordText).toContain('attempt-2');
+
+    // Blank-line separated multi-line receipts keep each receipt's own metadata isolated.
+    const sectionedPage = fakePage([
+      fakeFrame(
+        'https://shop.atelier.example/orders',
+        'Order confirmed\n\nOrder #ORD-33333\nTotal: $10.00\n\nOrder #ORD-44444\nAttempt: attempt-4',
+      ),
+    ]);
+    const sectioned = await readPaymentConfirmations(sectionedPage, checkout);
+    const firstSectioned = sectioned.find((entry) => entry.reference === 'ORD-33333');
+    const secondSectioned = sectioned.find((entry) => entry.reference === 'ORD-44444');
+    expect(firstSectioned?.recordText).toBe('Order #ORD-33333\nTotal: $10.00');
+    expect(firstSectioned?.recordText).not.toContain('attempt-4');
+    expect(secondSectioned?.recordText).toBe('Order #ORD-44444\nAttempt: attempt-4');
+
+    // Two references on the same line fail closed rather than leaking the second receipt's attempt token.
+    const sameLinePage = fakePage([
+      fakeFrame(
+        'https://shop.atelier.example/orders',
+        'Order confirmed\nOrder #ORD-55555 | Order #ORD-66666 (attempt-6)',
+      ),
+    ]);
+    const sameLine = await readPaymentConfirmations(sameLinePage, checkout);
+    expect(sameLine.find((entry) => entry.reference === 'ORD-55555')?.recordText).toBe('');
+  });
+
+  it('binds child-frame baseline coverage to both Frame object identity and stamped document identity', async () => {
+    const checkout = {
+      site: 'atelier.example',
+      origin: 'https://shop.atelier.example',
+    };
+    const parentFrame = fakeFrame('https://shop.atelier.example/checkout', 'Checkout');
+    let childDocToken: string | undefined;
+    let childText = 'Checkout form';
+    const childFrame = {
+      url: () => 'https://shop.atelier.example/embed',
+      isDetached: () => false,
+      parentFrame: () => parentFrame,
+      evaluate: async (script: string) => {
+        const match = /const stampToken = ("[^"]+"|null);/u.exec(script);
+        const stamped = match && match[1] !== 'null' ? (JSON.parse(match[1]) as string) : null;
+        if (stamped) childDocToken = stamped;
+        return {
+          address: 'https://shop.atelier.example/embed',
+          text: childText,
+          refs: [],
+          hasCompleteOrderButton: false,
+          documentToken: childDocToken,
+        };
+      },
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    } as unknown as Frame;
+
+    const baseline = await readPaymentBaseline(fakePage([parentFrame, childFrame]), checkout);
+    expect(baseline.complete).toBe(true);
+    expect(childDocToken).toBeTruthy();
+
+    // 1. Same child Frame + same stamped document (in-place SPA update) -> covered by baseline.
+    childText = 'Order confirmed\nOrder #SPA-10001';
+    const sameDocConfirmations = await readPaymentConfirmations(fakePage([parentFrame, childFrame]), checkout);
+    expect(sameDocConfirmations).toHaveLength(1);
+    expect(isBaselineCoveredConfirmation(baseline, sameDocConfirmations[0]!)).toBe(true);
+
+    // 2. Same child Frame object navigated to a different document (document token cleared) -> NOT covered.
+    childDocToken = undefined;
+    childText = 'Order confirmed\nOrder #NAV-20002';
+    const navigatedConfirmations = await readPaymentConfirmations(fakePage([parentFrame, childFrame]), checkout);
+    expect(navigatedConfirmations).toHaveLength(1);
+    expect(isBaselineCoveredConfirmation(baseline, navigatedConfirmations[0]!)).toBe(false);
+
+    // 3. Replacement child iframe with the exact same URL -> NOT covered even if a different token exists.
+    const replacementFrame = {
+      url: () => 'https://shop.atelier.example/embed',
+      isDetached: () => false,
+      parentFrame: () => parentFrame,
+      evaluate: async () => ({
+        address: 'https://shop.atelier.example/embed',
+        text: 'Order confirmed\nOrder #REP-30003',
+        refs: [],
+        hasCompleteOrderButton: false,
+        documentToken: 'different-token',
+      }),
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    } as unknown as Frame;
+    const replacementConfirmations = await readPaymentConfirmations(
+      fakePage([parentFrame, replacementFrame]),
+      checkout,
+    );
+    expect(replacementConfirmations).toHaveLength(1);
+    expect(isBaselineCoveredConfirmation(baseline, replacementConfirmations[0]!)).toBe(false);
   });
 });

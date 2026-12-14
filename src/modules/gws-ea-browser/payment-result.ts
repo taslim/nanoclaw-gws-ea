@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page } from 'playwright-core';
 
@@ -18,6 +19,7 @@ export interface PaymentConfirmationEvidence {
   readonly recordText?: string;
   readonly documentText?: string;
   readonly frame?: Frame;
+  readonly documentToken?: string;
   readonly isMainFrame?: boolean;
 }
 
@@ -25,8 +27,17 @@ export interface PaymentBaseline {
   readonly confirmations: Set<string>;
   readonly progress: PaymentProgress;
   readonly complete: boolean;
-  readonly coveredSources: ReadonlySet<string>;
-  readonly coveredFrames: ReadonlySet<Frame>;
+  readonly coveredFrameDocuments: ReadonlyMap<Frame, string>;
+}
+
+/**
+ * Returns true only when `entry` came from the main frame or from the exact same child `Frame`
+ * AND the exact same `Document` instance stamped during `readPaymentBaseline`.
+ */
+export function isBaselineCoveredConfirmation(baseline: PaymentBaseline, entry: PaymentConfirmationEvidence): boolean {
+  if (entry.isMainFrame === true) return true;
+  if (!entry.frame || !entry.documentToken) return false;
+  return baseline.coveredFrameDocuments.get(entry.frame) === entry.documentToken;
 }
 
 type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
@@ -39,14 +50,15 @@ interface FrameDocumentRead {
   readonly text: string;
   readonly references: readonly string[];
   readonly hasCompleteOrderButton?: boolean;
+  readonly documentToken?: string;
+  readonly recordTexts?: Readonly<Record<string, string>>;
 }
 
 interface FrameObservation {
   readonly progress: PaymentProgress;
   readonly confirmations: readonly PaymentConfirmationEvidence[];
   readonly confirmationReadable: boolean;
-  readonly coveredSource?: string;
-  readonly coveredFrame?: Frame;
+  readonly coveredFrameDocument?: readonly [Frame, string];
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -85,12 +97,27 @@ function isRelevantCheckoutFrame(
   return { relevant: false, merchant: false, confirmationAllowed: false };
 }
 
-async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | undefined> {
+async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Promise<FrameDocumentRead | undefined> {
   if (frame.isDetached()) return undefined;
   const address = frame.url();
   if (!address.startsWith('https://')) return undefined;
   try {
     const raw = (await frame.evaluate(`(() => {
+      const docTokenSym = Symbol.for('gws-ea-payment-baseline-doc');
+      const stampToken = ${stampDocumentToken ? JSON.stringify(stampDocumentToken) : 'null'};
+      let documentToken;
+      try {
+        if (stampToken) {
+          Object.defineProperty(document, docTokenSym, {
+            value: stampToken,
+            configurable: true,
+            writable: true,
+          });
+        }
+        if (typeof document[docTokenSym] === 'string') {
+          documentToken = document[docTokenSym];
+        }
+      } catch {}
       const text = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 32000);
       const refs = [];
       for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
@@ -173,12 +200,115 @@ async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | unde
         }
         if (hasCompleteOrderButton) break;
       }
-      return { address: location.href, text, refs, hasCompleteOrderButton };
-    })()`)) as { address?: string; text?: string; refs?: unknown; hasCompleteOrderButton?: unknown };
+      const allRefSet = new Set(refs);
+      const signalRe = /\\b(?:order\\s+(?:confirmed|placed|complete)|thank\\s+you\\s+for\\s+your\\s+(?:order|purchase|booking|reservation)|booking\\s+confirmed|reservation\\s+confirmed|payment\\s+(?:confirmed|succeeded|received))\\b/iu;
+      const refRe = /\\b(?:order|confirmation|booking|reservation|reference|receipt|ticket)\\s*(?:#|no\\.?|number|id|code)?\\s*[:#]?\\s*([A-Z0-9][A-Z0-9-]{4,31})\\b/giu;
+      if (signalRe.test(text) || refs.length > 0) {
+        for (const m of text.matchAll(refRe)) {
+          const candidate = m[1] ? m[1].trim() : '';
+          if (candidate && /\\d/u.test(candidate)) allRefSet.add(candidate);
+        }
+      }
+      const allRefs = [...allRefSet];
+      const recordTexts = {};
+      if (allRefs.length > 0 && document.body) {
+        const escapeRe = (s) => s.replace(/[.*+?^$()|[\\]\\\\{}]/gu, '\\\\$&');
+        const refPatterns = new Map(
+          allRefs.map((r) => [r, new RegExp('(?:^|[^A-Za-z0-9_-])' + escapeRe(r) + '(?:$|[^A-Za-z0-9_-])', 'u')]),
+        );
+        const hasRef = (str, r) => {
+          const pat = refPatterns.get(r);
+          return pat ? pat.test(str) : false;
+        };
+        const isSemanticRecord = (el) => {
+          const tag = el.tagName;
+          if (tag === 'LI' || tag === 'TR' || tag === 'ARTICLE' || tag === 'DD') return true;
+          const role = (el.getAttribute('role') || '').toLowerCase();
+          return role === 'listitem' || role === 'row' || role === 'article';
+        };
+        const refElements = new Map();
+        for (const root of roots) {
+          const rootNode = root === document ? document.body : root;
+          if (!rootNode) continue;
+          const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
+          let node = walker.nextNode();
+          while (node) {
+            const val = node.nodeValue || '';
+            if (val.trim()) {
+              for (const r of allRefs) {
+                if (!refElements.has(r) && hasRef(val, r) && node.parentElement) {
+                  refElements.set(r, node.parentElement);
+                }
+              }
+              if (refElements.size === allRefs.length) break;
+            }
+            node = walker.nextNode();
+          }
+          if (refElements.size === allRefs.length) break;
+        }
+        for (const r of allRefs) {
+          const startEl = refElements.get(r);
+          if (!startEl) continue;
+          const others = allRefs.filter((o) => o !== r);
+          const containsOther = (str) => others.some((o) => hasRef(str, o));
+          const startText = (startEl.innerText || startEl.textContent || '').trim();
+          if (!startText || containsOther(startText)) continue;
+          let cur = startEl;
+          if (others.length > 0) {
+            while (
+              !isSemanticRecord(cur) &&
+              cur.parentElement &&
+              cur.parentElement !== document.body &&
+              cur.parentElement !== document.documentElement
+            ) {
+              const parentText = (cur.parentElement.innerText || '').trim();
+              if (!parentText || parentText.length > 2000 || containsOther(parentText)) break;
+              cur = cur.parentElement;
+            }
+            const curText = (cur.innerText || '').trim();
+            if (curText && curText.length <= 2000 && !containsOther(curText)) {
+              recordTexts[r] = curText;
+            }
+          } else {
+            let semantic = isSemanticRecord(cur) ? cur : null;
+            while (
+              !semantic &&
+              cur.parentElement &&
+              cur.parentElement !== document.body &&
+              cur.parentElement !== document.documentElement
+            ) {
+              cur = cur.parentElement;
+              if (isSemanticRecord(cur)) {
+                semantic = cur;
+                break;
+              }
+            }
+            if (semantic) {
+              const semText = (semantic.innerText || '').trim();
+              if (semText && semText.length <= 2000) recordTexts[r] = semText;
+            }
+          }
+        }
+      }
+      return { address: location.href, text, refs, hasCompleteOrderButton, documentToken, recordTexts };
+    })()`)) as {
+      address?: string;
+      text?: string;
+      refs?: unknown;
+      hasCompleteOrderButton?: unknown;
+      documentToken?: unknown;
+      recordTexts?: unknown;
+    };
     if (!raw || typeof raw.address !== 'string' || typeof raw.text !== 'string') return undefined;
     const refs = Array.isArray(raw.refs)
       ? raw.refs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : [];
+    const recordTexts: Record<string, string> = {};
+    if (raw.recordTexts && typeof raw.recordTexts === 'object' && !Array.isArray(raw.recordTexts)) {
+      for (const [key, value] of Object.entries(raw.recordTexts as Record<string, unknown>)) {
+        if (typeof value === 'string' && value.trim().length > 0) recordTexts[key] = value.trim();
+      }
+    }
     return {
       address: raw.address,
       text: raw.text,
@@ -186,6 +316,10 @@ async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | unde
       ...(typeof raw.hasCompleteOrderButton === 'boolean'
         ? { hasCompleteOrderButton: raw.hasCompleteOrderButton }
         : {}),
+      ...(typeof raw.documentToken === 'string' && raw.documentToken.length > 0
+        ? { documentToken: raw.documentToken }
+        : {}),
+      ...(Object.keys(recordTexts).length > 0 ? { recordTexts } : {}),
     };
     // eslint-disable-next-line no-catch-all/no-catch-all -- cross-origin/navigating frame read fails closed as unreadable
   } catch {
@@ -201,10 +335,51 @@ function findDeclineLine(lines: readonly string[]): string | undefined {
   return undefined;
 }
 
-function extractRecordSnippet(lines: readonly string[], reference: string): string | undefined {
-  const idx = lines.findIndex((line) => line.includes(reference));
-  if (idx < 0) return undefined;
-  return lines.slice(Math.max(0, idx - 1), Math.min(lines.length, idx + 2)).join('\n');
+const RECORD_DELIMITER_RE = /^[-=_*•·]{3,}$/u;
+
+function textContainsReference(text: string, reference: string): boolean {
+  const escaped = reference.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  return new RegExp(`(?:^|[^A-Za-z0-9_-])${escaped}(?:$|[^A-Za-z0-9_-])`, 'u').test(text);
+}
+
+function splitTextRecordBlocks(text: string): string[][] {
+  const blocks: string[][] = [];
+  let current: string[] = [];
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || RECORD_DELIMITER_RE.test(trimmed)) {
+      if (current.length > 0) {
+        blocks.push(current);
+        current = [];
+      }
+    } else {
+      current.push(trimmed);
+    }
+  }
+  if (current.length > 0) blocks.push(current);
+  return blocks;
+}
+
+function extractRecordSnippet(text: string, reference: string, allRefs: readonly string[]): string | undefined {
+  const otherRefs = allRefs.filter((other) => other !== reference);
+  const containsOther = (sample: string): boolean => otherRefs.some((other) => textContainsReference(sample, other));
+  const blocks = splitTextRecordBlocks(text);
+  const matchingBlocks = blocks.filter((block) => block.some((line) => textContainsReference(line, reference)));
+  if (matchingBlocks.length === 0) return otherRefs.length > 0 ? '' : undefined;
+
+  // Prefer a blank-line/delimiter-isolated block that contains only this receipt's reference.
+  const isolatedBlock = matchingBlocks.find((block) => !block.some(containsOther));
+  if (isolatedBlock) {
+    const idx = isolatedBlock.findIndex((line) => textContainsReference(line, reference));
+    return isolatedBlock.slice(Math.max(0, idx - 1), Math.min(isolatedBlock.length, idx + 2)).join('\n');
+  }
+
+  // Multiple references share one unbroken block: keep only the receipt's own line, never borrowing neighbors.
+  for (const block of matchingBlocks) {
+    const ownLine = block.find((line) => textContainsReference(line, reference) && !containsOther(line));
+    if (ownLine !== undefined) return ownLine;
+  }
+  return '';
 }
 
 function extractConfirmations(url: string, doc: FrameDocumentRead, frame?: Frame): PaymentConfirmationEvidence[] {
@@ -216,14 +391,20 @@ function extractConfirmations(url: string, doc: FrameDocumentRead, frame?: Frame
       if (candidate && /\d/u.test(candidate)) refs.add(candidate);
     }
   }
+  const allRefs = [...refs];
   const nonEmptyLines = doc.text
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean);
   const summary = nonEmptyLines.slice(0, 6).join(' · ').slice(0, 300);
   const isMainFrame = frame && typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : undefined;
-  return [...refs].map((reference) => {
-    const recordText = extractRecordSnippet(nonEmptyLines, reference);
+  return allRefs.map((reference) => {
+    const otherRefs = allRefs.filter((other) => other !== reference);
+    const domRecord = doc.recordTexts?.[reference];
+    const recordText =
+      domRecord !== undefined && !otherRefs.some((other) => textContainsReference(domRecord, other))
+        ? domRecord
+        : extractRecordSnippet(doc.text, reference, allRefs);
     return {
       source: url,
       reference,
@@ -231,6 +412,7 @@ function extractConfirmations(url: string, doc: FrameDocumentRead, frame?: Frame
       ...(recordText !== undefined ? { recordText } : {}),
       documentText: doc.text,
       ...(frame ? { frame } : {}),
+      ...(doc.documentToken ? { documentToken: doc.documentToken } : {}),
       ...(isMainFrame !== undefined ? { isMainFrame } : {}),
     };
   });
@@ -260,7 +442,11 @@ async function readProgress(frame: Frame, merchant: boolean, doc: FrameDocumentR
   }
 }
 
-async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<FrameObservation> {
+async function observeFrame(
+  frame: Frame,
+  checkout: CheckoutScope,
+  options?: { readonly stampDocumentTokens?: boolean },
+): Promise<FrameObservation> {
   if (frame.isDetached()) {
     return { progress: { kind: 'quiet' }, confirmations: [], confirmationReadable: true };
   }
@@ -269,7 +455,8 @@ async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<Fram
   if (!scope.relevant) {
     return { progress: { kind: 'quiet' }, confirmations: [], confirmationReadable: true };
   }
-  const doc = await readFrameDocument(frame);
+  const stampToken = options?.stampDocumentTokens && scope.confirmationAllowed ? randomUUID() : undefined;
+  const doc = await readFrameDocument(frame, stampToken);
   if (!doc || doc.address !== url) {
     return {
       progress: { kind: 'unreadable' },
@@ -289,7 +476,9 @@ async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<Fram
     progress,
     confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
     confirmationReadable: true,
-    ...(scope.confirmationAllowed ? { coveredSource: url, coveredFrame: frame } : {}),
+    ...(scope.confirmationAllowed && doc.documentToken
+      ? { coveredFrameDocument: [frame, doc.documentToken] as const }
+      : {}),
   };
 }
 
@@ -304,31 +493,34 @@ function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {
   return relevant[0] ?? { kind: processor ? 'processor' : 'quiet' };
 }
 
-async function observePayment(page: Page, checkout: CheckoutScope) {
-  const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout)));
-  const coveredSources = new Set<string>();
-  const coveredFrames = new Set<Frame>();
+async function observePayment(
+  page: Page,
+  checkout: CheckoutScope,
+  options?: { readonly stampDocumentTokens?: boolean },
+) {
+  const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout, options)));
+  const coveredFrameDocuments = new Map<Frame, string>();
   for (const observation of observations) {
-    if (observation.coveredSource) coveredSources.add(observation.coveredSource);
-    if (observation.coveredFrame) coveredFrames.add(observation.coveredFrame);
+    if (observation.coveredFrameDocument) {
+      coveredFrameDocuments.set(observation.coveredFrameDocument[0], observation.coveredFrameDocument[1]);
+    }
   }
   return {
     progress: combineProgress(observations.map((observation) => observation.progress)),
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
-    coveredSources,
-    coveredFrames,
+    coveredFrameDocuments,
   };
 }
 
 export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): Promise<PaymentBaseline> {
-  const first = await observePayment(page, checkout);
+  const first = await observePayment(page, checkout, { stampDocumentTokens: true });
   const confirmations = new Set(first.confirmations.map((entry) => entry.reference));
   let latest = first;
   if (!first.complete && !page.isClosed()) {
     await delay(50);
     if (!page.isClosed()) {
-      latest = await observePayment(page, checkout);
+      latest = await observePayment(page, checkout, { stampDocumentTokens: true });
       for (const entry of latest.confirmations) confirmations.add(entry.reference);
     }
   }
@@ -336,8 +528,7 @@ export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): 
     confirmations,
     progress: latest.progress,
     complete: latest.complete,
-    coveredSources: latest.coveredSources,
-    coveredFrames: latest.coveredFrames,
+    coveredFrameDocuments: latest.coveredFrameDocuments,
   };
 }
 

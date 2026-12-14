@@ -2009,13 +2009,25 @@ export class ErrandControlCoordinator {
       if (options?.expectedEpoch !== undefined && errand.control_epoch !== options.expectedEpoch) {
         return { ok: false, reason: 'stale_epoch' };
       }
-      const allowedFromNone = options?.allowFromNone === true && errand.effect_state === 'none';
-      if (errand.effect_state !== 'unknown' && !allowedFromNone) return { ok: false, reason: 'invalid_state' };
-      if (
-        options?.expectedEffectAttemptId !== undefined &&
-        errand.effect_attempt_id !== options.expectedEffectAttemptId
-      ) {
-        return { ok: false, reason: 'stale_attempt' };
+      if (options?.allowFromNone === true) {
+        if (errand.effect_state === 'none') {
+          // Proof starting from 'none' is allowed without clearing any 'unknown' hold.
+        } else if (errand.effect_state === 'unknown' && options.expectedEffectAttemptId !== undefined) {
+          if (errand.effect_attempt_id !== options.expectedEffectAttemptId) {
+            return { ok: false, reason: 'stale_attempt' };
+          }
+        } else {
+          // Never allow an unfenced allowFromNone proof to clear a concurrent 'unknown' hold.
+          return { ok: false, reason: 'invalid_state' };
+        }
+      } else {
+        if (errand.effect_state !== 'unknown') return { ok: false, reason: 'invalid_state' };
+        if (
+          options?.expectedEffectAttemptId !== undefined &&
+          errand.effect_attempt_id !== options.expectedEffectAttemptId
+        ) {
+          return { ok: false, reason: 'stale_attempt' };
+        }
       }
 
       const openUnknown = await this.db.get<{ id: string }>(
@@ -2030,7 +2042,7 @@ export class ErrandControlCoordinator {
         whereClauses.push('control_epoch = ?');
         params.push(options.expectedEpoch);
       }
-      if (options?.expectedEffectAttemptId !== undefined) {
+      if (errand.effect_state === 'unknown' && options?.expectedEffectAttemptId !== undefined) {
         whereClauses.push('effect_attempt_id = ?');
         params.push(options.expectedEffectAttemptId);
       }
