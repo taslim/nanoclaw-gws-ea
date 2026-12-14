@@ -2,7 +2,7 @@ import { log } from '../../log.js';
 import { createHash } from 'node:crypto';
 import { forbidden, invalidArgs, type ActionAnswer } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
-import { mapConcurrentOrThrow } from '../../concurrency.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { stageInboxFile } from '../../session-manager.js';
 import { listOpenMatterDetails } from '../gws-ea-matters/db.js';
 import { findTasks } from '../gws-ea-matters/looks.js';

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import { mapConcurrentOrThrow } from '../../../concurrency.js';
+import { mapConcurrentOrThrow } from '../../../gws-ea/concurrency.js';
 import { getDb } from '../../../db/connection.js';
 import { log } from '../../../log.js';
 import { getMainAgentGroupId, getGwsEaProfile, principalRecognizer } from '../../gws-ea-profile/db.js';
