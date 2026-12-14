@@ -33,6 +33,7 @@ import { ErrandControlCoordinator } from './errands.js';
 import './index.js';
 import * as loginStoreModule from './login-store.js';
 import * as managementPolicy from './management-url-policy.js';
+import { ERRAND_PAYMENT_ORIGIN_LINE } from './payment-types.js';
 import { purchaseAction } from './purchase.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
@@ -43,6 +44,7 @@ import {
   getBrowserWatch,
   parseWatchBaseline,
   watchConsentCookies,
+  type WatchRow,
   watchIgnoreText,
   watchSubtractiveSelectors,
 } from './watch-state.js';
@@ -246,92 +248,65 @@ describe('watch_page validation and security URL gates', () => {
     expect(setupSpy).not.toHaveBeenCalled();
   });
 
-  it('compacts verbose watch venue and policy prose within the 2,000-character limit while keeping every arrival window and commitment', async () => {
+  it('keeps verbose venue labels within the 2,000-character card limit while retaining every window and financial cap', async () => {
     const { cardQuestionTooLong } = await import('../../channels/ask-question.js');
     const { watchCardTitle } = await import('./watch-wording.js');
     const longText = (label: string, n: number) => `${label} ${'X\u200BY'.repeat(Math.ceil(n / 3))}`;
     const verboseBounds = {
-      ...bounds,
+      site: 'reservations.example.test',
       venue: { id: 'v-big', name: longText('The Very Long Restaurant Name', 360) },
+      partySize: 4,
       windows: [
         { start: '2026-10-16T02:00:00.000Z', end: '2026-10-16T04:00:00.000Z' },
         { start: '2026-10-17T02:00:00.000Z', end: '2026-10-17T04:00:00.000Z' },
         { start: '2026-10-18T02:00:00.000Z', end: '2026-10-18T04:00:00.000Z' },
       ],
       financial: {
-        ...bounds.financial,
-        policy: {
-          currency: 'USD',
-          dueNowMinor: 10_000,
-          commitments: [
-            {
-              kind: 'conditional_fee' as const,
-              terms: longText('Watch no-show commitment', 1200),
-              amountMinor: 5_000,
-              perPerson: true,
-              trigger: longText('Late cancellation', 300),
-              cancellationTerms: longText('24h notice required', 300),
-              cancellationBeforeMs: 24 * 60 * 60 * 1000,
-            },
-            {
-              kind: 'deposit' as const,
-              terms: longText('Watch deposit commitment', 1200),
-              amountMinor: 7_500,
-              perPerson: false,
-            },
-          ],
-        },
+        freeOnly: false,
+        currency: 'USD',
+        maxTotalMinor: 25_000,
+        maxDueNowMinor: 10_000,
       },
+      until: '2026-10-18T18:00:00.000Z',
     };
     const card = renderWatchCard(
       { id: 'verbose', site: 'reservations.example.test', bounds_json: JSON.stringify(verboseBounds) } as WatchRow,
       'America/Los_Angeles',
       () => 'Asia/Tokyo',
     );
-    expect(cardQuestionTooLong(watchCardTitle(), `${card}\n\n${ERRAND_ORIGIN_LINE}`)).toBeUndefined();
+    expect(cardQuestionTooLong(watchCardTitle(false), `${card}\n\n${ERRAND_PAYMENT_ORIGIN_LINE}`)).toBeUndefined();
     expect(card).toContain('Site: "reservations.example.test"');
     expect(card).toContain('Party size: 4');
-    expect(card.match(/^Arrival window:/gmu)).toHaveLength(3);
-    expect(card).toContain('Amount: $50.00 per person × 4');
-    expect(card).toContain('Amount: $75.00 total');
-    expect(card).toContain('Cancellation deadline: 24 hours before arrival');
-    expect(card).toContain('I’ll check until');
+    expect(card.match(/^Window:/gmu)).toHaveLength(3);
+    expect(card).toContain('Maximum total: up to $250.00 (USD)');
+    expect(card).toContain('I will monitor until');
   });
 
-  it('never drops arrival windows or policy commitments when a watch exceeds the 2,000-character card limit', async () => {
+  it('never drops authorized windows when a watch exceeds the 2,000-character card limit', async () => {
     const { cardQuestionTooLong } = await import('../../channels/ask-question.js');
     const { watchCardTitle } = await import('./watch-wording.js');
     const hugeBounds = {
-      ...bounds,
-      windows: Array.from({ length: 12 }, (_, idx) => ({
-        start: `2026-10-${16 + idx}T02:00:00.000Z`,
-        end: `2026-10-${16 + idx}T04:00:00.000Z`,
+      site: 'reservations.example.test',
+      partySize: 4,
+      windows: Array.from({ length: 30 }, (_, idx) => ({
+        start: `2026-10-${String(1 + (idx % 28)).padStart(2, '0')}T02:00:00.000Z`,
+        end: `2026-10-${String(1 + (idx % 28)).padStart(2, '0')}T04:00:00.000Z`,
       })),
       financial: {
-        ...bounds.financial,
-        policy: {
-          currency: 'USD',
-          dueNowMinor: 10_000,
-          commitments: Array.from({ length: 6 }, (_, idx) => ({
-            kind: 'conditional_fee' as const,
-            terms: `Fee rule ${idx + 1}`,
-            amountMinor: (idx + 1) * 1_000,
-            perPerson: true,
-            cancellationBeforeMs: 12 * 60 * 60 * 1000,
-          })),
-        },
+        freeOnly: false,
+        currency: 'USD',
+        maxTotalMinor: 25_000,
+        maxDueNowMinor: 10_000,
       },
+      until: '2026-10-30T18:00:00.000Z',
     };
     const card = renderWatchCard(
       { id: 'huge', site: 'reservations.example.test', bounds_json: JSON.stringify(hugeBounds) } as WatchRow,
       'America/Los_Angeles',
       () => 'Asia/Tokyo',
     );
-    expect(card.match(/^Arrival window:/gmu)).toHaveLength(12);
-    for (let idx = 1; idx <= 6; idx++) {
-      expect(card).toContain(`Amount: $${idx}0.00 per person × 4`);
-    }
-    expect(cardQuestionTooLong(watchCardTitle(), `${card}\n\n${ERRAND_ORIGIN_LINE}`)).toBeDefined();
+    expect(card.match(/^Window:/gmu)).toHaveLength(30);
+    expect(cardQuestionTooLong(watchCardTitle(false), `${card}\n\n${ERRAND_PAYMENT_ORIGIN_LINE}`)).toBeDefined();
   });
 });
 
