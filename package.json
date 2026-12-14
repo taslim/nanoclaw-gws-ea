@@ -63,7 +63,7 @@
     "micromark-util-sanitize-uri": "2.0.1",
     "parse5": "8.0.1",
     "pino": "9.6.0",
-    "playwright-core": "1.64.0",
+    "playwright-core": "1.65.2",
     "rrule": "2.8.1",
     "tldts": "7.6.4",
     "undici": "7.30.1",
