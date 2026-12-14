@@ -335,6 +335,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'a table keyed by where an address came from, one source named message',
   },
+  'gws-ea-inbox/adapter.ts reads: id': {
+    kind: 'host-only',
+    reason: 'the inbox router pairs each Gmail message with its requested id to settle missing mail in order',
+  },
   'gws-ea-inbox/gmail-api.ts labelsAdded: labelIds': {
     kind: 'host-only',
     reason: "a Gmail history entry read by host code; `message` is Gmail's message reference",
@@ -351,7 +355,7 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'one line per conflict in words, then how many more are not listed; the fields serve browser watches',
   },
-  'gws-ea-meetings/calendar-facts.ts peopleStats: events, people, people_not_listed, since': {
+  'gws-ea-meetings/calendar-facts.ts readHistory: events, people, people_not_listed, since': {
     kind: 'rendered',
     reason: 'the summary line, then one line per person, then how many more are not listed',
   },
