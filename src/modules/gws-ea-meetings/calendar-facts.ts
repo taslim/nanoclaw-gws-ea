@@ -198,6 +198,7 @@ interface FactsView {
   readonly timeline: Timeline;
   readonly timezone: string;
   readonly addresses: PrincipalRecognizer;
+  readonly principalEmails: readonly string[];
   readonly calendars: readonly string[];
   readonly names: ReadonlyMap<string, CalendarName>;
 }
@@ -315,6 +316,7 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
       timeline,
       timezone: zoneAt(timeline, at) ?? 'UTC',
       addresses,
+      principalEmails: [...new Set(profile.principal_emails.map(mailbox))].sort(),
       calendars,
       names: calendarNames(principal, addresses),
     };
@@ -545,7 +547,13 @@ export function createCalendarFactTools(deps: CalendarFactsDeps) {
     const assistant = new Set([...(await assistantAddresses())].map(mailbox));
     const now = Date.now();
     const localDay = dayLabel(now, view.timezone);
-    const cacheKey = JSON.stringify([[...view.calendars].sort(), [...assistant].sort(), localDay]);
+    const cacheKey = JSON.stringify([
+      [...view.calendars].sort(),
+      view.principalEmails,
+      [...assistant].sort(),
+      view.timeline.version,
+      localDay,
+    ]);
     const cache = historyCacheForDb();
     const hit = cache.entries.get(cacheKey);
     let snapshot: HistorySnapshot;

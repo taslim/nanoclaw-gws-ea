@@ -1112,6 +1112,12 @@ describe('people_stats', () => {
     expect(historySpy).toHaveBeenCalledTimes(2);
     historySpy.mockClear();
 
+    // Adding a principal alias invalidates even when the visible calendar list does not change.
+    await addPrincipalAddress('alias@northwind.example');
+    await stats({ people: [ALICE] });
+    expect(historySpy).toHaveBeenCalledTimes(2);
+    historySpy.mockClear();
+
     // Calendar-access change alters the cache key immediately.
     const extraCal = 'extra@northwind.example';
     await addPrincipalAddress(extraCal);

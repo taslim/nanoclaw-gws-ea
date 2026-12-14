@@ -107,15 +107,23 @@ export function syncAppManifests(store: ConnectionsStore): Promise<void> {
     const dir = appManifestsDir(agentGroupId);
     const dirExists = fs.existsSync(dir);
     if (desired.size === 0 && !dirExists) return;
-    if (!dirExists) {
-      await fsp.mkdir(dir, { recursive: true, mode: 0o755 });
-    }
-
-    const existingEntries = await fsp.readdir(dir);
-    for (const entry of existingEntries) {
-      if (entry.endsWith('.json') && !desired.has(entry)) {
-        await fsp.rm(path.join(dir, entry), { force: true });
+    let existingEntries: string[];
+    try {
+      if (!dirExists) {
+        await fsp.mkdir(dir, { recursive: true, mode: 0o755 });
       }
+      existingEntries = await fsp.readdir(dir);
+      for (const entry of existingEntries) {
+        if (entry.endsWith('.json') && !desired.has(entry)) {
+          await fsp.rm(path.join(dir, entry), { force: true });
+        }
+      }
+      /* eslint-disable-next-line no-catch-all/no-catch-all -- manifest pre-materialization is best-effort; never block apply/restart/pin */
+    } catch (error) {
+      log.warn('Could not prepare app relay manifests directory', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
     }
 
     for (const [fileName, serialized] of desired) {
@@ -138,12 +146,21 @@ export function syncAppManifests(store: ConnectionsStore): Promise<void> {
       }
       try {
         await writeFileAtomic(targetPath, serialized);
-        /* eslint-disable-next-line no-catch-all/no-catch-all -- manifest pre-materialization is best-effort; app-relay falls back to live RPC */
+        /* eslint-disable-next-line no-catch-all/no-catch-all -- manifest pre-materialization is best-effort; invalidate stale file so app-relay falls back to live RPC */
       } catch (error) {
         log.warn('Could not write app relay manifest', {
           fileName,
           error: error instanceof Error ? error.message : String(error),
         });
+        try {
+          await fsp.rm(targetPath, { force: true });
+          /* eslint-disable-next-line no-catch-all/no-catch-all -- best-effort stale manifest invalidation */
+        } catch (rmError) {
+          log.warn('Could not remove stale app relay manifest after failed write', {
+            fileName,
+            error: rmError instanceof Error ? rmError.message : String(rmError),
+          });
+        }
       }
     }
   });

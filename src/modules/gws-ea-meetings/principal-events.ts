@@ -1442,7 +1442,12 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         if (split) recordOwnChange(owner, calendarId, eventId);
       }
       if (split?.following) {
-        const reason = await insertFollowing(calendarId, split, split.following, patch, sendUpdates, owner);
+        let reason: string | undefined;
+        try {
+          reason = await insertFollowing(calendarId, split, split.following, patch, sendUpdates, owner);
+        } finally {
+          invalidatePeopleStatsCache();
+        }
         if (reason !== undefined) {
           const message = unfinishedSplit(split, split.following, before, reason);
           await markCalendarWriteApplied(requestId, message);
