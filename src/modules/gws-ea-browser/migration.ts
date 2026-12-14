@@ -700,6 +700,7 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
                 attempt.authority_id,
               )
             : undefined;
+          let paymentIntentId: string | null = matchingIntent?.id ?? null;
           // Preserve every unresolved legacy attempt durably in gws_ea_browser_payment_intents so resolving only
           // the newest attempt cannot clear the errand's reconciliation barrier while older attempts remain unknown.
           if (hasPaymentIntents && !matchingIntent) {
@@ -717,6 +718,12 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
               attempt.attempted_at,
               attempt.unconfirmed_at ?? at,
             );
+            const createdIntent = await db.get<{ id: string }>(
+              'SELECT id FROM gws_ea_browser_payment_intents WHERE id = ? OR authority_id = ? LIMIT 1',
+              attempt.id,
+              attempt.authority_id,
+            );
+            paymentIntentId = createdIntent?.id ?? null;
           }
           if (hasErrandEvents) {
             await db.run(
@@ -736,7 +743,7 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
                 unconfirmed_at: attempt.unconfirmed_at,
                 platform: attempt.platform,
                 account_key: attempt.account_key,
-                payment_intent_id: matchingIntent?.id ?? null,
+                payment_intent_id: paymentIntentId,
               }),
               at,
             );
@@ -757,7 +764,7 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
               at,
               errand.id,
             );
-            if (errand.controller === 'agent' && hasDecisions) {
+            if (errand.controller === 'agent' && errand.effect_state !== 'confirmed' && hasDecisions) {
               const existingOpen = await db.get<{ id: string }>(
                 "SELECT id FROM gws_ea_browser_decisions WHERE errand_id = ? AND status = 'open' LIMIT 1",
                 errand.id,

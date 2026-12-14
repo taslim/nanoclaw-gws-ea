@@ -612,7 +612,7 @@ async function finalizeReconciledPlacedPayment(
   if (await db.hasTable('gws_ea_browser_errands')) {
     const coordinator = new ErrandControlCoordinator(db);
     const errand = await coordinator.getErrand(errandId);
-    if (errand && errand.effect_state !== 'confirmed') {
+    if (errand && errand.effect_state === 'none') {
       await coordinator.recordIndependentEffectProof(
         errandId,
         {
@@ -622,6 +622,22 @@ async function finalizeReconciledPlacedPayment(
         },
         new Date(),
         { allowFromNone: true },
+      );
+    } else if (
+      errand &&
+      errand.effect_state === 'unknown' &&
+      (errand.effect_attempt_id === intent.id || errand.effect_attempt_id === intent.request_id)
+    ) {
+      // Fence the proof to the exact attempt so reconciling an older committed intent never clears a newer unknown attempt.
+      await coordinator.recordIndependentEffectProof(
+        errandId,
+        {
+          source: 'page',
+          intentId: intent.id,
+          ...(reference ? { reference } : {}),
+        },
+        new Date(),
+        { expectedEffectAttemptId: errand.effect_attempt_id },
       );
     }
   }
@@ -1216,15 +1232,41 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
 export async function recordUnknownBrowserPurchaseRequest(requestId: string): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_requests'))) return;
-  const req = await db.get<{ job_id: string }>('SELECT job_id FROM gws_ea_browser_requests WHERE id = ?', requestId);
+  const req = await db.get<{ job_id: string; payload_json: string }>(
+    'SELECT job_id, payload_json FROM gws_ea_browser_requests WHERE id = ?',
+    requestId,
+  );
   if (!req) return;
+  let payloadIntentId: string | undefined;
+  /* eslint-disable no-catch-all/no-catch-all -- ignore malformed payload JSON and fall back to request_id lookup */
+  try {
+    const parsed: unknown = JSON.parse(req.payload_json);
+    if (isRecord(parsed)) {
+      if (typeof parsed.intent_id === 'string' && parsed.intent_id.trim()) payloadIntentId = parsed.intent_id.trim();
+      else if (typeof parsed.authority_id === 'string' && parsed.authority_id.trim())
+        payloadIntentId = parsed.authority_id.trim();
+    }
+  } catch {
+    payloadIntentId = undefined;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
   if (await db.hasTable('gws_ea_browser_payment_intents')) {
-    const active = await new PaymentIntentStore(db).activeForJob(req.job_id);
-    if (active?.state === 'committing') {
-      await new PaymentIntentStore(db).markUnconfirmed(active.id);
+    const intentStore = new PaymentIntentStore(db);
+    let targetIntent = payloadIntentId ? await intentStore.get(payloadIntentId) : undefined;
+    if (targetIntent && targetIntent.job_id !== req.job_id) targetIntent = undefined;
+    if (!targetIntent) {
+      const byRequest = await db.get<{ id: string }>(
+        "SELECT id FROM gws_ea_browser_payment_intents WHERE job_id = ? AND request_id = ? AND state = 'committing' ORDER BY created_at DESC LIMIT 1",
+        req.job_id,
+        requestId,
+      );
+      if (byRequest) targetIntent = await intentStore.get(byRequest.id);
+    }
+    if (targetIntent?.state === 'committing') {
+      await intentStore.markUnconfirmed(targetIntent.id);
       if (await db.hasTable('gws_ea_browser_errands')) {
         await new ErrandControlCoordinator(db)
-          .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId: active.id })
+          .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId: targetIntent.id })
           .catch(() => undefined);
       }
     }

@@ -590,7 +590,7 @@ async function settleUnknownWatchClaimInTx(
   await db.run(
     `UPDATE gws_ea_browser_watch_claims
      SET state = ?, updated_at = ?
-     WHERE errand_id IN (${placeholders}) AND state = 'unknown' AND (${matchClauses.join(' OR ')})`,
+     WHERE errand_id IN (${placeholders}) AND state = 'unknown' AND (${matchClauses.join(' AND ')})`,
     nextState,
     at,
     ...jobIds,
@@ -2107,7 +2107,69 @@ export class ErrandControlCoordinator {
         whereClauses.push('effect_attempt_id = ?');
         whereParams.push(options.expectedAttemptId);
       }
-      if (disposition === 'did_not_submit') {
+      let remainingUnconfirmedIntent: { id: string; site: string } | undefined;
+      if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
+        const jobIds = await resolveErrandJobIds(this.db, errand);
+        const placeholders = jobIds.map(() => '?').join(', ');
+        remainingUnconfirmedIntent = await this.db.get<{ id: string; site: string }>(
+          `SELECT id, site FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders}) AND state = 'unconfirmed' AND id <> ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+          ...jobIds,
+          errand.effect_attempt_id ?? '',
+        );
+      }
+      if (remainingUnconfirmedIntent) {
+        // Keep the unknown barrier active and advance to the next unresolved attempt until every unconfirmed intent is settled.
+        const nextController: BrowserErrandController =
+          errand.controller === 'cancelled'
+            ? 'cancelled'
+            : errand.controller === 'agent'
+              ? 'awaiting_decision'
+              : errand.controller;
+        const update = await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET effect_state = 'unknown',
+               effect_attempt_id = ?,
+               effect_proof_json = ?,
+               reconciliation_required = 1,
+               controller = ?,
+               updated_at = ?
+           WHERE ${whereClauses.join(' AND ')}`,
+          remainingUnconfirmedIntent.id,
+          disposition === 'already_submitted' ? JSON.stringify(proof ?? { source: 'principal_disposition', at }) : null,
+          nextController,
+          at,
+          ...whereParams,
+        );
+        if (update.changes === 0) {
+          return { ok: false, reason: options?.expectedAttemptId !== undefined ? 'stale_attempt' : 'invalid_state' };
+        }
+        await closeOpenDecisions(this.db, errand.id, 'superseded', at);
+        if (nextController === 'awaiting_decision') {
+          await this.db.run(
+            `INSERT INTO gws_ea_browser_decisions
+             (id, errand_id, control_epoch, mandate_revision, kind, status, prompt_json, created_at)
+             VALUES (?, ?, ?, ?, 'unknown_disposition', 'open', ?, ?)`,
+            `dec-unknown-${randomUUID()}`,
+            errand.id,
+            errand.control_epoch,
+            errand.mandate_revision,
+            JSON.stringify({
+              title: 'Confirm previous purchase outcome',
+              summary: `Another purchase attempt on ${remainingUnconfirmedIntent.site} is still unresolved. Confirm whether it completed before continuing.`,
+              site: remainingUnconfirmedIntent.site,
+              attempt_id: remainingUnconfirmedIntent.id,
+              options: [
+                { label: 'Already submitted', value: 'already_submitted' },
+                { label: 'Did not submit', value: 'did_not_submit' },
+              ],
+            }),
+            at,
+          );
+        }
+      } else if (disposition === 'did_not_submit') {
         const openUnknown = await this.db.get<{ id: string }>(
           "SELECT id FROM gws_ea_browser_decisions WHERE errand_id = ? AND status = 'open' AND kind = 'unknown_disposition' LIMIT 1",
           errand.id,

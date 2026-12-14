@@ -427,6 +427,10 @@ function parseVisibleTotalMinor(visibleTotal: string, currency: string): number 
   } else if (dotIdx !== -1) {
     const parts = token.split('.');
     const tail = parts[parts.length - 1] ?? '';
+    // Reject ambiguous 3-digit single-dot totals (e.g. "1.000 EUR") on non-3-decimal currencies rather than reading as 1.00.
+    if (parts.length === 2 && tail.length === 3 && precision !== 0 && precision !== 3) {
+      return undefined;
+    }
     const isThousandsGrouping = parts.length > 2 || (precision === 0 && tail.length === 3);
     normalized = isThousandsGrouping ? parts.join('') : `${parts.slice(0, -1).join('')}.${tail}`;
   } else {

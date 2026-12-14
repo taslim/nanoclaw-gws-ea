@@ -606,7 +606,7 @@ export async function executeCredentialForm(
 async function onSitePage(context: BrowserExecutionContext, step: (page: Page) => Promise<Outcome>): Promise<Outcome> {
   const page = await context.page();
   try {
-    return await withCredentialPageGuard(context, page, () => step(page));
+    return await withCredentialPageGuard(context, page, () => step(page), 'assistant');
   } catch (error) {
     if (error instanceof ErrandSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
     throw error;

@@ -485,6 +485,9 @@ function scheduleCancellationCleanupRetry(
           attempt: attempt + 1,
           error: error instanceof Error ? error.message : String(error),
         });
+        if (configEpoch === cancellationConfigEpoch && pendingCancellationCleanup.has(jobId)) {
+          scheduleCancellationCleanupRetry(jobId, retryQueue, retryDb, attempt + 1);
+        }
       })
       .finally(() => {
         inFlightCancellationCleanupRetries.delete(jobId);

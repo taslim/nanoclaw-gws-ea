@@ -553,19 +553,24 @@ export async function executeSignInCode(
   if (starting && !activeInbox()) throw forbidden('The assistant inbox is unavailable.');
   assertBrowserSecretDiagnosticsSafe();
   const page = await context.page();
-  return withCredentialPageGuard(context, page, async () => {
-    try {
-      await context.assertActive();
-      return 'email_field' in payload
-        ? await startSignIn(context, page, payload.email_field)
-        : await finishSignIn(context, page, payload);
-    } catch (error) {
-      if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
-      if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
-      if (error instanceof ActionRefusal) throw error;
-      throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
-    }
-  });
+  return withCredentialPageGuard(
+    context,
+    page,
+    async () => {
+      try {
+        await context.assertActive();
+        return 'email_field' in payload
+          ? await startSignIn(context, page, payload.email_field)
+          : await finishSignIn(context, page, payload);
+      } catch (error) {
+        if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+        if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+        if (error instanceof ActionRefusal) throw error;
+        throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
+      }
+    },
+    'assistant',
+  );
 }
 
 export function registerSignInMailDelivery(): void {

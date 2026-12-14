@@ -504,25 +504,36 @@ export async function captureWatchRegionLocator(
   }
 }
 
-function findWatchFrame(page: Page, frameUrl: string): Frame {
+function findWatchFrame(
+  page: Page,
+  frameUrl: string,
+  options: { readonly allowMainFrameFallback?: boolean } = {},
+): Frame | undefined {
   const frames = page.frames();
   const exact = frames.find((frame) => !frame.isDetached() && canonicalWatchFrameUrl(frame.url()) === frameUrl);
-  return exact ?? page.mainFrame();
+  if (exact) return exact;
+  if (options.allowMainFrameFallback) {
+    const main = page.mainFrame();
+    if (!main.isDetached()) return main;
+  }
+  return undefined;
 }
 
 async function locateWatchRegionInFrame(
   page: Page,
   locator: WatchRegionLocator,
+  options: { readonly allowMainFrameFallback?: boolean } = {},
 ): Promise<{ readonly target: Locator; readonly frame: Frame } | undefined> {
-  const frame = findWatchFrame(page, locator.frameUrl);
-  if (frame.isDetached()) return undefined;
+  const frame = findWatchFrame(page, locator.frameUrl, options);
+  if (!frame || frame.isDetached()) return undefined;
   let scope: Frame | Locator = frame;
   for (const step of locator.landmarks) {
     const next = scope
       .getByRole(step.role as PlaywrightAriaRole, step.name ? { name: step.name, exact: true } : undefined)
       .nth(step.nth);
     const count = await next.count().catch(() => 0);
-    if (count > 0) scope = next;
+    if (count === 0) return undefined;
+    scope = next;
   }
   const target = scope
     .getByRole(locator.role as PlaywrightAriaRole, locator.name ? { name: locator.name, exact: true } : undefined)
@@ -541,10 +552,13 @@ async function readWatchRegionWithFrame(
   options: {
     readonly ignoreText?: readonly string[];
     readonly subtractiveSelectors?: readonly string[];
+    readonly allowMainFrameFallback?: boolean;
   } = {},
 ): Promise<{ readonly text: string; readonly frameUrl: string } | undefined> {
   await collectSecretFields(page);
-  const located = await locateWatchRegionInFrame(page, locator);
+  const located = await locateWatchRegionInFrame(page, locator, {
+    allowMainFrameFallback: options.allowMainFrameFallback,
+  });
   if (!located) return undefined;
   const { target, frame } = located;
 
@@ -752,7 +766,9 @@ async function readSignedOutWatchBaseline(
   input: {
     readonly site: string;
     readonly address: string;
+    readonly pinnedAddress?: string;
     readonly region?: WatchRegionLocator;
+    readonly regionFromMainFrame?: boolean;
     readonly expectedRegionText?: string;
     readonly consentCookies: readonly WatchConsentCookie[];
     readonly ignoreText: readonly string[];
@@ -778,11 +794,15 @@ async function readSignedOutWatchBaseline(
         reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
       };
     }
+    if (input.pinnedAddress && !sameWatchAddress(input.pinnedAddress, signedOut.url())) {
+      return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
+    }
     const schemaOffer = await extractStructuredAvailability(signedOut);
     if (input.region) {
       const signedOutRead = await readWatchRegionWithFrame(signedOut, input.region, {
         ignoreText: input.ignoreText,
         subtractiveSelectors: input.subtractiveSelectors,
+        allowMainFrameFallback: input.regionFromMainFrame === true,
       });
       await context.assertActive();
       if (signedOutRead === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
@@ -907,7 +927,9 @@ export async function prepareGenericWatchSetup(
   return readSignedOutWatchBaseline(context, {
     site: input.site,
     address,
+    ...(input.pinnedAddress ? { pinnedAddress: input.pinnedAddress } : {}),
     ...(capturedLocator ? { region: capturedLocator } : {}),
+    ...(capturedLocator ? { regionFromMainFrame: capturedLocator.frameUrl === canonicalWatchFrameUrl(address) } : {}),
     ...(liveSeenText !== undefined ? { expectedRegionText: liveSeenText } : {}),
     consentCookies,
     ignoreText: input.ignoreText,

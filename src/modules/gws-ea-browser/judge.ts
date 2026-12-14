@@ -788,7 +788,7 @@ function tryScrubSingleJudgeImageRow(
   let db: Database.Database | undefined;
   /* eslint-disable no-catch-all/no-catch-all -- best-effort post-verdict JPEG scrub must not break caller flow */
   try {
-    db = new Database(dbPath);
+    db = new Database(dbPath, { timeout: 0 });
     const row = db.prepare('SELECT content FROM messages_in WHERE id = ?').get(messageId) as
       { content: string } | undefined;
     if (!row) return 'noop';
@@ -921,7 +921,7 @@ async function runJudgeInboundImageSweep(options: {
     let db: Database.Database | undefined;
     /* eslint-disable no-catch-all/no-catch-all -- isolate per-session DB failures so remaining sessions still scrub and failed rows stay retryable */
     try {
-      db = new Database(dbPath);
+      db = new Database(dbPath, { timeout: 0 });
       const rows = db
         .prepare(
           "SELECT id, timestamp, content FROM messages_in WHERE kind = 'system' AND content LIKE '%image_jpeg_base64%'",
@@ -1167,12 +1167,14 @@ export function buildActionMaterialFacts(input: {
   readonly primitive: BrowserActionPrimitive;
   readonly verifiedUrl: string;
   readonly keyName?: string;
+  readonly targetUrl?: string;
 }): Record<string, unknown> {
   return {
     declaredEffect: input.declaredEffect,
     primitive: input.primitive,
     verifiedUrl: input.verifiedUrl,
     ...(input.keyName ? { keyName: input.keyName } : {}),
+    ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
   };
 }
 
@@ -1181,6 +1183,7 @@ export function computeActionMaterialFactsDigest(input: {
   readonly primitive: BrowserActionPrimitive;
   readonly verifiedUrl: string;
   readonly keyName?: string;
+  readonly targetUrl?: string;
 }): string {
   return sha256Hex(JSON.stringify(buildActionMaterialFacts(input)));
 }

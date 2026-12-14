@@ -272,6 +272,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',
   },
+  'gws-ea-browser/watch-runtime.ts readSignedOutWatchBaseline: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
   'gws-ea-browser/watch-runtime.ts prepareGenericWatchSetup: reason, status': {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',

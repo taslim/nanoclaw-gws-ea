@@ -26,10 +26,12 @@ import { closeDb, getDb, initSqliteTestDb } from '../../db/connection.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { prepareChromeProfile, spawnChrome } from './chrome.js';
 import { connectChrome, type ChromeConnection } from './connection.js';
+import { parseErrandMandate } from './errands.js';
 import { executeBrowserBatch } from './executor.js';
+import * as judgeModule from './judge.js';
 
 import { bindBrowserSecretFields, executeFillSecret, fillBoundBrowserSecrets } from './fill.js';
-import { browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
+import { browserErrandsMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { browserSignInAssistantOnlyMigration, browserSignInMigration } from './sign-in-migration.js';
 import { answerSignInReply, executeSignInCode, recoverBrowserSignInMail } from './sign-in-mail.js';
 import { createAgentGroup, initTestDb, runMigrations } from '../../db/index.js';
@@ -342,10 +344,23 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     useAvailableBrowser();
     vi.stubEnv('GWS_EA_BROWSER_ROOT', join(root, 'browser'));
     const initDb = await initSqliteTestDb();
+    await initDb.exec(
+      'CREATE TABLE IF NOT EXISTS agent_groups (id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY);',
+    );
     await browserSiteLeasesMigration.up(initDb);
     await browserSiteLeasesProfileMigration.up(initDb);
+    await browserErrandsMigration.up(initDb);
     await browserSignInMigration.up(getDb());
     await browserSignInAssistantOnlyMigration.up(getDb());
+    const seededAt = new Date().toISOString();
+    await initDb.run("INSERT OR IGNORE INTO agent_groups (id) VALUES ('main')");
+    await initDb.run(
+      `INSERT OR REPLACE INTO gws_ea_browser_errands
+       (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+       VALUES ('native-fill-job', 'system:browser:native-fill-job', 'main', 'Native fill test', 'Sign in', 'principal', '{"spend":{"mode":"confirm_all"},"effects":["navigate","fill","choose","submit_unpaid"]}', ?, ?)`,
+      seededAt,
+      seededAt,
+    );
     posts.length = 0;
     assetReads.length = 0;
     parentDocuments.length = 0;
@@ -448,7 +463,7 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     ).toEqual({ status: 'filled' });
     expect(posts).toEqual([]);
     expect(await page.locator('input[name=username]').inputValue()).toBe('principal@example.test');
-    const filled = JSON.stringify(await observePage(page));
+    const filled = JSON.stringify(await observePage(page, undefined, { identityContext: 'principal' }));
     expect(filled).not.toContain('principal@example.test');
     expect(filled).toContain(`[the principal's saved username (${item.id})]`);
     if (timing === 'delayed') {
@@ -460,9 +475,22 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     }
     // The account is no host secret: the agent's own press goes ahead.
     const { next } = await refsFor({ next: 'Continue' });
-    expect(
-      await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...next }] }, { record: false }),
-    ).toMatchObject({ status: 'completed' });
+    const judgeSpy = vi.spyOn(judgeModule, 'verifyBrowserActionAlignment').mockImplementationOnce(async (input) => {
+      const errand = (await input.coordinator.getErrand(input.errandId))!;
+      return {
+        status: 'allow',
+        layer: 'layer2_verified',
+        errand,
+        mandate: parseErrandMandate(errand.mandate_json),
+      };
+    });
+    try {
+      expect(
+        await executeBrowserBatch(context(), { actions: [{ kind: 'click', ...next }] }, { record: false }),
+      ).toMatchObject({ status: 'completed' });
+    } finally {
+      judgeSpy.mockRestore();
+    }
     await expect.poll(() => page.locator('h1').textContent()).toBe('Enter your password');
     expect(
       await executeFillSecret(context(), {
@@ -481,9 +509,9 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
     const item = await saved('auth.example');
     await page.goto('https://login.auth.example/account');
     const label = `[the principal's saved username (${item.id})]`;
-    const first = await observePage(page);
+    const first = await observePage(page, undefined, { identityContext: 'principal' });
     expect(first.snapshot).toContain(`Signed in as ${label}`);
-    const again = await observePage(page);
+    const again = await observePage(page, undefined, { identityContext: 'principal' });
     expect(again.snapshot).toContain(`Signed in as ${label}`);
     expect(JSON.stringify([first, again])).not.toContain('principal@example.test');
   });
@@ -575,7 +603,9 @@ describe.skipIf(!chromePath)('native host secret fill', { timeout: 30_000 }, () 
         status: transition === 'navigation' ? 'submitted' : 'cleared_after_submit',
       });
       await expect.poll(() => page.locator('h1').textContent()).toBe('Password step');
-      expect(JSON.stringify(await observePage(page))).not.toContain('principal@example.test');
+      expect(JSON.stringify(await observePage(page, undefined, { identityContext: 'principal' }))).not.toContain(
+        'principal@example.test',
+      );
       expect(await savedFill(item.id, ['password']), transition).toMatchObject({ status: 'submitted' });
       expect(
         posts.map((post) => Object.fromEntries(new URLSearchParams(post.body))),

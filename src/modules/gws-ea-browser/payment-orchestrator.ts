@@ -1822,7 +1822,20 @@ export async function executeProviderPaymentCommit(
       if (!baseline.complete) return undefined;
       if (helpers.verifyPlaced)
         return helpers.verifyPlaced(page, intent, approvedFacts, beforeConfirmations, confirmations);
-      const fresh = confirmations.find((entry) => !beforeConfirmations.has(entry.reference));
+      const fresh = confirmations.find((entry) => {
+        if (beforeConfirmations.has(entry.reference)) return false;
+        const fromCoveredFrame =
+          (entry.frame !== undefined && baseline.coveredFrames.has(entry.frame)) ||
+          entry.isMainFrame === true ||
+          baseline.coveredSources.has(entry.source);
+        if (fromCoveredFrame) return true;
+        const recordScope = `${entry.reference} ${entry.source} ${entry.recordText ?? entry.summary}`;
+        return (
+          recordScope.includes(intent.id) ||
+          (Boolean(intent.external_request_id) && recordScope.includes(intent.external_request_id!)) ||
+          recordScope.includes(intent.idempotency_key)
+        );
+      });
       return fresh
         ? {
             reference: fresh.reference,

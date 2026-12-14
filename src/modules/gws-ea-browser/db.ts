@@ -192,7 +192,7 @@ export class BrowserStore {
   ): Promise<boolean> {
     return this.db.transaction(async () => {
       const current = await this.getJob(job.id);
-      if (!current || current.cancelled) throw new Error('Browser job is cancelled');
+      if (!current || current.cancelled || current.cancel_requested) throw new Error('Browser job is cancelled');
       const at = new Date().toISOString();
       const result =
         controlEpoch === undefined

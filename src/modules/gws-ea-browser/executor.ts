@@ -1021,17 +1021,20 @@ async function executeLeanBatch(
           const currentTabId = activeTabId();
           const primitive = primitiveForAction(action);
           const keyName = action.kind === 'key' ? action.key : undefined;
+          const targetUrl = action.kind === 'navigate' ? action.url : undefined;
           const liveMaterialFacts = buildActionMaterialFacts({
             declaredEffect,
             primitive,
             verifiedUrl,
             ...(keyName ? { keyName } : {}),
+            ...(targetUrl ? { targetUrl } : {}),
           });
           const liveMaterialFactsDigest = computeActionMaterialFactsDigest({
             declaredEffect,
             primitive,
             verifiedUrl,
             ...(keyName ? { keyName } : {}),
+            ...(targetUrl ? { targetUrl } : {}),
           });
           const liveTargetDigest = !isPassiveAction(action)
             ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
