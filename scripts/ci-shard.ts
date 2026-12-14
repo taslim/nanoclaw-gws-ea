@@ -26,6 +26,7 @@ export const LINK_CLI_TEST_FILES = new Set<string>([
  */
 export const CHROME_HEAVY_FILES = new Set<string>([
   'src/modules/gws-ea-browser/payment-submit.test.ts',
+  'src/modules/gws-ea-browser/e2e-flows.test.ts',
   'src/modules/gws-ea-browser/purchase.test.ts',
   'src/modules/gws-ea-browser/document-gate-native.test.ts',
   'src/modules/gws-ea-browser/credential-native.test.ts',
