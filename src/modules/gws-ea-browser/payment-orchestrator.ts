@@ -1858,9 +1858,10 @@ export async function executeProviderPaymentCommit(
         if (beforeConfirmations.has(entry.reference)) return false;
         if (isBaselineCoveredConfirmation(baseline, entry, confirmations)) return true;
         const sameFrameCount = confirmations.filter((candidate) => isSameConfirmationFrame(candidate, entry)).length;
+        const sameSourceCount = confirmations.filter((candidate) => candidate.source === entry.source).length;
         const snippet = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
         const recordScope =
-          sameFrameCount === 1
+          sameFrameCount === 1 && sameSourceCount === 1
             ? `${entry.reference} ${entry.source} ${snippet}`
             : `${entry.reference} ${entry.recordText ?? ''}`;
         return (

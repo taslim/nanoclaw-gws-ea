@@ -373,16 +373,18 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           offers.push({ availability, price, currency, url, parentUrl, id, name, starts, ends, category });
         };
         const visitedNodeIds = new Set();
-        const visit = (node, depth) => {
+        const visit = (node, depth, ignoreReferenced) => {
           if (!node || depth > 8) return;
           if (Array.isArray(node)) {
-            for (const item of node) visit(item, depth + 1);
+            for (const item of node) visit(item, depth + 1, ignoreReferenced);
             return;
           }
           if (typeof node !== 'object') return;
-          if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1);
+          if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1, ignoreReferenced);
           const nodeId = asText(node['@id']);
-          if (referencedOfferNodes.has(node) || (nodeId && referencedOfferIds.has(nodeId))) return;
+          if (!ignoreReferenced && (referencedOfferNodes.has(node) || (nodeId && referencedOfferIds.has(nodeId)))) {
+            return;
+          }
           const target = nodeId && nodesById.has(nodeId) ? nodesById.get(nodeId) : node;
           if (nodeId && nodesById.has(nodeId)) {
             if (visitedNodeIds.has(nodeId)) return;
@@ -395,7 +397,10 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
             collectOffer(target, null, depth + 1, new Set());
           }
         };
-        for (const doc of parsedDocs) visit(doc, 0);
+        for (const doc of parsedDocs) visit(doc, 0, false);
+        if (offers.length === 0) {
+          for (const doc of parsedDocs) visit(doc, 0, true);
+        }
         if (offers.length > 0) return { kind: 'ld', offers };
         const meta = (prop) => {
           const el =
@@ -741,9 +746,17 @@ async function readWatchRegionWithFrame(
     }
     invalidateBrowserRefs(page);
     const rawSnapshot = await target.ariaSnapshot({ timeout: 2_000 });
+    const resolvedFrameUrl = canonicalWatchFrameUrl(frame.url());
+    if (
+      !options.allowMainFrameFallback &&
+      watchLocatorMainFrame(locator) === true &&
+      resolvedFrameUrl !== locator.frameUrl
+    ) {
+      return undefined;
+    }
     return {
       text: normalizeWatchRegion(redactPageText(page, rawSnapshot), options.ignoreText),
-      frameUrl: canonicalWatchFrameUrl(frame.url()),
+      frameUrl: resolvedFrameUrl,
     };
   } catch (error) {
     if (error instanceof Error) return undefined;
@@ -965,14 +978,27 @@ async function readSignedOutWatchBaseline(
       return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
     }
     const schemaOffer = await extractStructuredAvailability(signedOut);
+    if (input.pinnedAddress && !sameWatchAddress(input.pinnedAddress, signedOut.url())) {
+      return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
+    }
     if (input.region) {
       const signedOutRead = await readWatchRegionWithFrame(signedOut, input.region, {
         ignoreText: input.ignoreText,
         subtractiveSelectors: input.subtractiveSelectors,
-        allowMainFrameFallback: true,
+        allowMainFrameFallback: !input.pinnedAddress,
       });
       await context.assertActive();
+      if (input.pinnedAddress && !sameWatchAddress(input.pinnedAddress, signedOut.url())) {
+        return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
+      }
       if (signedOutRead === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
+      if (
+        input.pinnedAddress &&
+        watchLocatorMainFrame(input.region) === true &&
+        !sameWatchAddress(input.pinnedAddress, signedOutRead.frameUrl)
+      ) {
+        return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
+      }
       if (input.expectedRegionText !== undefined && signedOutRead.text !== input.expectedRegionText) {
         return { status: 'refused' as const, reason: 'not_at_address' };
       }

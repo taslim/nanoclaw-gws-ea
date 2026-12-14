@@ -469,7 +469,8 @@ async function executeWatchBoundBookingCommit(
         if (isBaselineCoveredConfirmation(baseline, entry, confirmations)) return true;
         // A late-loading, replaced, or navigated child iframe not bound to the pre-click baseline document must explicitly bind to this submission.
         const sameFrameCount = confirmations.filter((candidate) => isSameConfirmationFrame(candidate, entry)).length;
-        const matchSource = sameFrameCount === 1;
+        const sameSourceCount = confirmations.filter((candidate) => candidate.source === entry.source).length;
+        const matchSource = sameFrameCount === 1 && sameSourceCount === 1;
         const recordScope = matchSource
           ? (entry.recordText ?? (confirmations.length === 1 ? entry.summary : ''))
           : (entry.recordText ?? '');
@@ -669,12 +670,13 @@ async function finalizeReconciledPlacedPayment(
         ...(reference ? { reference } : {}),
       },
       new Date(),
-      { allowFromNone: true, expectedEffectAttemptIds },
+      {
+        allowFromNone: true,
+        expectedEffectAttemptIds,
+        ...(watchClaimOwnedByRequest && facts?.watchId ? { settleWatchClaimAttemptId: intent.request_id } : {}),
+      },
     );
     if (proofResult.ok) {
-      if (watchClaimOwnedByRequest && facts?.watchId) {
-        await settleWatchClaim(db, facts.watchId, intent.request_id, 'booked');
-      }
       await withdrawSettleHoldApprovals(proofResult.withdrawnSettleApprovals ?? []);
     } else if (proofResult.reason !== 'stale_attempt') {
       log.warn('reconcile-effect-proof-not-recorded', {
@@ -1269,6 +1271,23 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
   const store = new PaymentIntentStore(db);
   for (const revoking of await store.listRevoking()) {
     await revokeIntentInProvider(db, revoking, { queue }).catch(() => undefined);
+  }
+  if (await db.hasTable('gws_ea_browser_requests')) {
+    const staleCommitting = await db.all<{ request_id: string }>(
+      `SELECT DISTINCT pi.request_id
+       FROM gws_ea_browser_payment_intents pi
+       INNER JOIN gws_ea_browser_requests r ON r.id = pi.request_id
+       WHERE pi.state = 'committing'
+         AND r.status NOT IN ('pending', 'running')`,
+    );
+    for (const row of staleCommitting) {
+      await recordUnknownBrowserPurchaseRequest(row.request_id).catch((err: unknown) => {
+        log.warn('sweep-committing-intent-recovery-failed', {
+          requestId: row.request_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
   }
 }
 

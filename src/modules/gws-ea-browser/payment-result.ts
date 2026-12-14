@@ -47,7 +47,7 @@ const ORDER_HISTORY_HEADING_RE =
   /^(?:(?:account|my\s+account)\s*[-·:|—]\s*)?(?:order\s+history|past\s+orders|your\s+orders|my\s+orders|all\s+orders|recent\s+orders|previous\s+orders|purchase\s+history|past\s+purchases|your\s+purchases|booking\s+history|past\s+bookings|your\s+bookings|my\s+bookings|reservation\s+history|past\s+reservations|your\s+reservations|my\s+reservations)(?:\s*\(\d+\)|\s*[-·:|—].*)?$/iu;
 
 const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
-  /\b(?:thank\s+you|thanks\s+for\s+your\s+(?:order|purchase|booking|reservation)|order\s+(?:confirmed|placed|complete|completed|received|confirmation)|booking\s+(?:confirmed|complete|completed|received|confirmation)|reservation\s+(?:confirmed|complete|completed|received|confirmation)|payment\s+(?:confirmed|succeeded|received|complete|completed|receipt)|(?:order|purchase|booking)\s+receipt)\b/iu;
+  /\b(?:(?:thank\s+you|thanks)\s+for\s+(?:your\s+)?(?:order|purchase|booking|reservation|payment)|order\s+(?:confirmed|placed|complete|completed|received|confirmation)|booking\s+(?:confirmed|complete|completed|received|confirmation)|reservation\s+(?:confirmed|complete|completed|received|confirmation)|payment\s+(?:confirmed|succeeded|received|complete|completed|receipt)|(?:order|purchase|booking)\s+receipt)\b/iu;
 
 export function isSameConfirmationFrame(
   a: Pick<PaymentConfirmationEvidence, 'frame' | 'source'>,
@@ -250,7 +250,7 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
         renderedCache.set(el, rendered);
         return rendered;
       };
-      const INLINE_DISPLAY_RE = /^(?:inline|contents|ruby(?:-[a-z-]+)?)$/i;
+      const INLINE_DISPLAY_RE = /^(?:inline(?:-[a-z-]+)?|contents|ruby(?:-[a-z-]+)?)$/i;
       const isBlockLike = (el) => {
         if (!el || el === document.body || el === document.documentElement) return true;
         if (el.tagName === 'TD' || el.tagName === 'TH') return false;
@@ -804,10 +804,16 @@ export async function waitForPaymentResult<T>(
   while (!page.isClosed() && !context.signal.aborted && context.remaining() > 0) {
     await context.assertActive();
     const { progress, confirmations } = await observePayment(page, checkout);
-    await context.assertActive();
+    if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
+      await context.assertActive();
+    }
     const placed = await receipt(confirmations);
-    await context.assertActive();
-    if (placed) return { kind: 'placed', placed };
+    if (placed) {
+      if (context.remaining() > 0 || (context.signal.aborted && context.signal.reason !== 'timeout')) {
+        await context.assertActive();
+      }
+      return { kind: 'placed', placed };
+    }
     if (progress.kind === 'declined') {
       if (before.kind !== 'quiet' || seen !== 'unsettled') return { kind: 'unconfirmed' };
       return progress;

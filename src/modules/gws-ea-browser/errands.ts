@@ -2001,6 +2001,7 @@ export class ErrandControlCoordinator {
       readonly expectedEffectAttemptId?: string;
       readonly expectedEffectAttemptIds?: readonly string[];
       readonly allowFromNone?: boolean;
+      readonly settleWatchClaimAttemptId?: string;
     },
   ): Promise<RecordIndependentEffectProofResult> {
     const at = now.toISOString();
@@ -2074,7 +2075,7 @@ export class ErrandControlCoordinator {
         typeof proof.attemptId === 'string' && proof.attemptId.trim() ? proof.attemptId.trim() : undefined;
       const proofWatchId = typeof proof.watchId === 'string' && proof.watchId.trim() ? proof.watchId.trim() : undefined;
       await settleUnknownWatchClaimInTx(this.db, errand, 'booked', at, {
-        attemptId: proofIntentId ?? proofAttemptId ?? errand.effect_attempt_id,
+        attemptId: options?.settleWatchClaimAttemptId ?? proofIntentId ?? proofAttemptId ?? errand.effect_attempt_id,
         watchId: proofWatchId,
       });
       const withdrawnSettleApprovals = await detachSettleHoldApprovalsInTx(this.db, errand.id);
