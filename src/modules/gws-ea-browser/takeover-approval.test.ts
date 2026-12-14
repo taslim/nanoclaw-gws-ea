@@ -2560,4 +2560,204 @@ describe('errand takeover control, payment revocation, fenced handback, decision
     expect(scrubbed).not.toHaveBeenCalled();
     expect(reset).not.toHaveBeenCalled();
   });
+
+  it('retries failed profile waiter wakes on subsequent sweepBrowserErrandHolds sweeps until acknowledged', async () => {
+    const coordinator = await seedErrand('errand-wake-holder', 'principal');
+    await seedErrand('errand-wake-waiter', 'principal');
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const tExpired = new Date('2026-12-14T13:00:00.000Z');
+
+    await coordinator.requestTakeControl('errand-wake-holder', 1, t0);
+    await coordinator.markInputDrained('errand-wake-holder', t0, 2);
+    await coordinator.confirmPrincipalControl('errand-wake-holder', 2, { now: t0, holdTtlMs: 60_000 });
+    await coordinator.pausePrincipalControl('errand-wake-holder', 2, t0);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-wake-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: 'errand-wake-holder' });
+
+    const wakeSpy = vi.fn().mockRejectedValueOnce(new Error('mailbox down')).mockResolvedValue(undefined);
+    configureErrandControlHooks({ onWakeWaitingErrands: wakeSpy });
+
+    // First sweep releases the lease and fails to wake the waiter; waiting_for_profile stays set for recovery.
+    await sweepBrowserErrandHolds(tExpired);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+    expect(wakeSpy).toHaveBeenNthCalledWith(1, ['errand-wake-waiter']);
+    expect((await coordinator.getErrand('errand-wake-holder'))?.principal_profile_lease).toBeNull();
+    expect((await coordinator.getErrand('errand-wake-waiter'))?.waiting_for_profile).toBe(1);
+
+    // Second sweep retries waking the unblocked waiter and clears waiting_for_profile on success.
+    await sweepBrowserErrandHolds(tExpired);
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+    expect(wakeSpy).toHaveBeenNthCalledWith(2, ['errand-wake-waiter']);
+    expect((await coordinator.getErrand('errand-wake-waiter'))?.waiting_for_profile).toBe(0);
+
+    // Third sweep does not re-wake an already acknowledged waiter.
+    await sweepBrowserErrandHolds(tExpired);
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('pages past 50 persistently failing pending teardowns in sweepBrowserErrandHolds so later rows still finalize', async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const failingIds = new Set<string>();
+    const succeedingIds: string[] = [];
+    for (let i = 0; i < 52; i += 1) {
+      const id = `errand-td-page-${String(i).padStart(2, '0')}`;
+      const at = new Date(Date.UTC(2026, 11, 14, 10, 0, i));
+      await seedErrand(id, 'guest');
+      const seeded = await coordinator.getErrand(id);
+      if (!seeded) throw new Error('missing seeded errand');
+      const cancelled = await coordinator.cancelErrand({
+        errandId: id,
+        callerAgentGroupId: seeded.source_agent_group_id,
+        isPrincipal: true,
+        deferTeardown: true,
+        now: at,
+      });
+      if (!cancelled.ok) throw new Error(cancelled.message);
+      if (i < 50) failingIds.add(id);
+      else succeedingIds.push(id);
+    }
+
+    configureErrandControlHooks({
+      onCloseErrandTabs: async (errandId) => {
+        if (failingIds.has(errandId)) throw new Error('persistent tab close failure');
+      },
+    });
+
+    await sweepBrowserErrandHolds(new Date('2026-12-14T11:00:00.000Z'));
+
+    for (const id of succeedingIds) {
+      expect((await coordinator.getErrand(id))?.input_draining).toBe(0);
+    }
+    expect(await coordinator.listPendingTerminalTeardowns(100)).toHaveLength(50);
+  });
+
+  it('resumes and completes beginErrandTakeoverClaim at the claiming epoch after a failed input drain', async () => {
+    const coordinator = await seedErrand('errand-drain-retry', 'principal');
+    let failDrain = true;
+    const drainCalls = vi.fn(async () => {
+      if (failDrain) throw new Error('transient drain error');
+    });
+    const yieldCalls = vi.fn();
+    configureErrandControlHooks({
+      onYieldAgent: yieldCalls,
+      onDrainInput: drainCalls,
+    });
+
+    await expect(beginErrandTakeoverClaim({ errandId: 'errand-drain-retry', expectedEpoch: 1 })).rejects.toThrow(
+      'transient drain error',
+    );
+    expect(await coordinator.getErrand('errand-drain-retry')).toMatchObject({
+      controller: 'principal_claiming',
+      control_epoch: 2,
+      input_draining: 1,
+    });
+    // Control still cannot be confirmed while input_draining === 1.
+    expect(await coordinator.confirmPrincipalControl('errand-drain-retry', 2)).toMatchObject({
+      ok: false,
+      reason: 'input_draining',
+    });
+
+    // Retrying at the claiming epoch re-runs drain, clears input_draining, and grants principal control.
+    failDrain = false;
+    const retried = await beginErrandTakeoverClaim({ errandId: 'errand-drain-retry', expectedEpoch: 2 });
+    expect(retried.status).toBe('claimed');
+    if (retried.status === 'claimed') {
+      expect(retried.errand).toMatchObject({
+        controller: 'principal',
+        control_epoch: 2,
+        input_draining: 0,
+        principal_profile_lease: 'principal',
+      });
+    }
+    expect(drainCalls).toHaveBeenCalledTimes(2);
+    expect(yieldCalls).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the profile lease held if a snapshotted page remains open after onCloseErrandTabs unregisters it', async () => {
+    const coordinator = await seedErrand('errand-stuck-tab', 'principal');
+    await seedErrand('errand-stuck-waiter', 'principal');
+    await coordinator.requestTakeControl('errand-stuck-tab', 1);
+    await coordinator.markInputDrained('errand-stuck-tab', undefined, 2);
+    await coordinator.confirmPrincipalControl('errand-stuck-tab', 2);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-stuck-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: 'errand-stuck-tab' });
+
+    let allowClose = false;
+    const stubbornPage = makeFakePage({ url: 'https://shop.example/checkout' });
+    const realClose = stubbornPage.close.bind(stubbornPage);
+    vi.spyOn(stubbornPage, 'close').mockImplementation(async () => {
+      if (!allowClose) throw new Error('tab refused to close');
+      await realClose();
+    });
+
+    const tracked = new Map<string, Page[]>([['errand-stuck-tab', [stubbornPage]]]);
+    const runtimeWithMulti = queue.runtime as unknown as {
+      existingPagesForErrand?: (errandId: string) => readonly Page[];
+    };
+    runtimeWithMulti.existingPagesForErrand = (id) => tracked.get(id) ?? [];
+    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockImplementation(async (id: string) => {
+      // Simulate runtime.closeJob / ErrandTabManager.closeJob deleting tracking BEFORE page.close() fails and is swallowed.
+      const pages = tracked.get(id) ?? [];
+      tracked.delete(id);
+      for (const page of pages) {
+        await page.close().catch(() => undefined);
+      }
+    });
+
+    const woken: string[] = [];
+    configureErrandControlHooks({
+      onCloseErrandTabs: async (id) => {
+        await queue.runtime.closeJob(id);
+      },
+      onWakeWaitingErrands: async (ids) => {
+        woken.push(...ids);
+      },
+    });
+
+    try {
+      // First Finish attempt: runtime unregistered the tab, but the page stayed open -> teardown fails closed and keeps lease.
+      await expect(
+        handbackErrand({ errandId: 'errand-stuck-tab', expectedEpoch: 2, mode: 'finished' }),
+      ).rejects.toThrow('Unable to close remaining browser tabs during teardown');
+      expect(await coordinator.getErrand('errand-stuck-tab')).toMatchObject({
+        controller: 'completed',
+        input_draining: 1,
+        principal_profile_lease: 'principal',
+      });
+      expect(woken).toEqual([]);
+
+      // Subsequent sweep while the orphaned page STILL refuses to close must ALSO retain the lease.
+      await sweepBrowserErrandHolds();
+      expect(await coordinator.getErrand('errand-stuck-tab')).toMatchObject({
+        input_draining: 1,
+        principal_profile_lease: 'principal',
+      });
+      expect(woken).toEqual([]);
+
+      // Once the page actually closes, the next sweep finalizes teardown, releases the lease, and wakes the waiter.
+      allowClose = true;
+      await sweepBrowserErrandHolds();
+      expect(await coordinator.getErrand('errand-stuck-tab')).toMatchObject({
+        input_draining: 0,
+        principal_profile_lease: null,
+      });
+      expect(stubbornPage.isClosed()).toBe(true);
+      expect(woken).toEqual(['errand-stuck-waiter']);
+    } finally {
+      delete runtimeWithMulti.existingPagesForErrand;
+      closeSpy.mockRestore();
+    }
+  });
 });

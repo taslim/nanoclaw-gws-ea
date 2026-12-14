@@ -1347,8 +1347,55 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(finalized.errand.principal_profile_lease).toBeNull();
     expect(finalized.releasedWaitingErrandIds).toEqual([e2.errand.id]);
     expect(await coordinator.listPendingTerminalTeardowns()).toEqual([]);
+    // Waiter stays durably recoverable until wake delivery is acknowledged.
+    expect((await coordinator.getErrand(e2.errand.id))?.waiting_for_profile).toBe(1);
+    expect((await coordinator.listUnblockedProfileWaiters()).map((r) => r.id)).toEqual([e2.errand.id]);
+    await coordinator.acknowledgeProfileWaitersWoken([e2.errand.id], tLater);
+    expect((await coordinator.getErrand(e2.errand.id))?.waiting_for_profile).toBe(0);
+    expect(await coordinator.listUnblockedProfileWaiters()).toEqual([]);
     expect(
       await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
     ).toMatchObject({ admitted: true });
+  });
+
+  it('preserves waiting_for_profile on acknowledge if another errand re-leased the profile, and fences epoch-scoped markInputDrained', async () => {
+    const main = await seedGroupsAndSession('ack-wait-fence', { groupId: 'main' });
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const e1 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-wait-holder',
+        threadId: 'thr-wait-holder',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    const e2 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-wait-sibling',
+        threadId: 'thr-wait-sibling',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    if (!e1.ok || !e2.ok) throw new Error('create failed');
+
+    // Epoch-fenced markInputDrained ignores stale epochs.
+    await coordinator.requestTakeControl(e1.errand.id, 1, t0);
+    await coordinator.markInputDrained(e1.errand.id, t0, 1);
+    expect((await coordinator.getErrand(e1.errand.id))?.input_draining).toBe(1);
+    await coordinator.markInputDrained(e1.errand.id, t0, 2);
+    expect((await coordinator.getErrand(e1.errand.id))?.input_draining).toBe(0);
+
+    await coordinator.confirmPrincipalControl(e1.errand.id, 2, { now: t0 });
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    // While e1 still holds the principal lease, e2 is not unblocked and acknowledge must not clear its waiting flag.
+    expect(await coordinator.listUnblockedProfileWaiters()).toEqual([]);
+    await coordinator.acknowledgeProfileWaitersWoken([e2.errand.id], t0);
+    expect((await coordinator.getErrand(e2.errand.id))?.waiting_for_profile).toBe(1);
   });
 });

@@ -421,6 +421,11 @@ export interface DecisionWakeCursor {
   readonly id: string;
 }
 
+export interface ErrandSweepCursor {
+  readonly updatedAt: string;
+  readonly id: string;
+}
+
 export interface ExpiredDecisionResult {
   readonly errand: BrowserErrandRow;
   readonly decision: BrowserDecisionRow;
@@ -442,25 +447,26 @@ export async function resolveErrandJobIds(
   return [...ids];
 }
 
-async function releaseWaitingErrandsForProfile(
+async function findWaitingErrandsForProfile(
   db: DbDriver,
   context: PersistentIdentityContext | null,
   at: string,
 ): Promise<string[]> {
   if (context === null) return [];
+  // Clear stale waiting flags on already-terminal errands while preserving active waiters until wake delivery is acknowledged.
+  await db.run(
+    `UPDATE gws_ea_browser_errands
+     SET waiting_for_profile = 0, updated_at = ?
+     WHERE identity_context = ? AND waiting_for_profile = 1
+       AND controller IN ('completed','cancelled')`,
+    at,
+    context,
+  );
   const waiting = await db.all<{ id: string }>(
     `SELECT id FROM gws_ea_browser_errands
      WHERE identity_context = ? AND waiting_for_profile = 1
        AND controller NOT IN ('completed','cancelled')
      ORDER BY updated_at ASC, id ASC`,
-    context,
-  );
-  if (waiting.length === 0) return [];
-  await db.run(
-    `UPDATE gws_ea_browser_errands
-     SET waiting_for_profile = 0, updated_at = ?
-     WHERE identity_context = ? AND waiting_for_profile = 1`,
-    at,
     context,
   );
   return waiting.map((row) => row.id);
@@ -508,13 +514,82 @@ export class ErrandControlCoordinator {
     );
   }
 
-  listPendingTerminalTeardowns(limit = 50): Promise<BrowserErrandRow[]> {
+  listPendingTerminalTeardowns(limit = 50, after?: ErrandSweepCursor): Promise<BrowserErrandRow[]> {
+    if (after) {
+      return this.db.all<BrowserErrandRow>(
+        `SELECT * FROM gws_ea_browser_errands
+         WHERE controller IN ('completed', 'cancelled') AND input_draining = 1
+           AND (updated_at > ? OR (updated_at = ? AND id > ?))
+         ORDER BY updated_at ASC, id ASC
+         LIMIT ?`,
+        after.updatedAt,
+        after.updatedAt,
+        after.id,
+        limit,
+      );
+    }
     return this.db.all<BrowserErrandRow>(
       `SELECT * FROM gws_ea_browser_errands
        WHERE controller IN ('completed', 'cancelled') AND input_draining = 1
        ORDER BY updated_at ASC, id ASC
        LIMIT ?`,
       limit,
+    );
+  }
+
+  /** Lists non-terminal errands still marked waiting_for_profile whose profile currently has no active lease holder. */
+  listUnblockedProfileWaiters(limit = 50, after?: ErrandSweepCursor): Promise<BrowserErrandRow[]> {
+    if (after) {
+      return this.db.all<BrowserErrandRow>(
+        `SELECT e.* FROM gws_ea_browser_errands AS e
+         WHERE e.waiting_for_profile = 1
+           AND e.controller NOT IN ('completed', 'cancelled')
+           AND NOT EXISTS (
+             SELECT 1 FROM gws_ea_browser_errands AS holder
+             WHERE holder.principal_profile_lease = e.identity_context
+               AND holder.id <> e.id
+           )
+           AND (e.updated_at > ? OR (e.updated_at = ? AND e.id > ?))
+         ORDER BY e.updated_at ASC, e.id ASC
+         LIMIT ?`,
+        after.updatedAt,
+        after.updatedAt,
+        after.id,
+        limit,
+      );
+    }
+    return this.db.all<BrowserErrandRow>(
+      `SELECT e.* FROM gws_ea_browser_errands AS e
+       WHERE e.waiting_for_profile = 1
+         AND e.controller NOT IN ('completed', 'cancelled')
+         AND NOT EXISTS (
+           SELECT 1 FROM gws_ea_browser_errands AS holder
+           WHERE holder.principal_profile_lease = e.identity_context
+             AND holder.id <> e.id
+         )
+       ORDER BY e.updated_at ASC, e.id ASC
+       LIMIT ?`,
+      limit,
+    );
+  }
+
+  /** Clears waiting_for_profile after wake delivery succeeds, preserving the flag if another errand has re-leased the profile. */
+  async acknowledgeProfileWaitersWoken(errandIds: readonly string[], now: Date = new Date()): Promise<void> {
+    if (errandIds.length === 0) return;
+    const uniqueIds = [...new Set(errandIds)];
+    const placeholders = uniqueIds.map(() => '?').join(', ');
+    await this.db.run(
+      `UPDATE gws_ea_browser_errands
+       SET waiting_for_profile = 0, updated_at = ?
+       WHERE id IN (${placeholders})
+         AND waiting_for_profile = 1
+         AND NOT EXISTS (
+           SELECT 1 FROM gws_ea_browser_errands AS holder
+           WHERE holder.principal_profile_lease = gws_ea_browser_errands.identity_context
+             AND holder.id <> gws_ea_browser_errands.id
+         )`,
+      now.toISOString(),
+      ...uniqueIds,
     );
   }
 
@@ -1003,7 +1078,18 @@ export class ErrandControlCoordinator {
     );
   }
 
-  async markInputDrained(errandId: string, now: Date = new Date()): Promise<void> {
+  async markInputDrained(errandId: string, now: Date = new Date(), expectedEpoch?: number): Promise<void> {
+    if (expectedEpoch !== undefined) {
+      await this.db.run(
+        `UPDATE gws_ea_browser_errands
+         SET input_draining = 0, updated_at = ?
+         WHERE id = ? AND control_epoch = ? AND controller = 'principal_claiming'`,
+        now.toISOString(),
+        errandId,
+        expectedEpoch,
+      );
+      return;
+    }
     await this.db.run(
       'UPDATE gws_ea_browser_errands SET input_draining = 0, updated_at = ? WHERE id = ?',
       now.toISOString(),
@@ -1455,7 +1541,7 @@ export class ErrandControlCoordinator {
       );
       for (const row of affected) {
         await appendEvent(this.db, row.id, row.control_epoch, 'takeover_interrupted', 'host', {}, at);
-        await releaseWaitingErrandsForProfile(this.db, row.principal_profile_lease, at);
+        await findWaitingErrandsForProfile(this.db, row.principal_profile_lease, at);
       }
       return affected.map((row) => row.id);
     });
@@ -1509,11 +1595,7 @@ export class ErrandControlCoordinator {
         expectedEpoch,
       );
       if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
-      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
-        this.db,
-        errand.principal_profile_lease,
-        at,
-      );
+      const releasedWaitingErrandIds = await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(
         this.db,
         errand.id,
@@ -1554,6 +1636,7 @@ export class ErrandControlCoordinator {
            SET controller = 'completed',
                principal_touched = 0,
                reconciliation_required = 0,
+               waiting_for_profile = 0,
                effect_state = 'confirmed',
                effect_proof_json = ?,
                updated_at = ?
@@ -1676,6 +1759,7 @@ export class ErrandControlCoordinator {
                effect_proof_json = ?,
                controller = 'completed',
                principal_profile_lease = NULL,
+               waiting_for_profile = 0,
                updated_at = ?
            WHERE id = ? AND control_epoch = ? AND effect_state = 'unknown'`,
           JSON.stringify({ source: 'principal_disposition', at }),
@@ -1683,7 +1767,7 @@ export class ErrandControlCoordinator {
           errand.id,
           expectedEpoch,
         );
-        await releaseWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
+        await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       }
 
       await appendEvent(this.db, errand.id, expectedEpoch, 'unknown_effect_disposed', 'principal', { disposition }, at);
@@ -1728,6 +1812,7 @@ export class ErrandControlCoordinator {
              effect_attempt_id = ?,
              effect_proof_json = ?,
              principal_profile_lease = ?,
+             waiting_for_profile = 0,
              hold_expires_at = NULL,
              updated_at = ?
          WHERE id = ? AND control_epoch = ? AND controller = ?`,
@@ -1745,7 +1830,7 @@ export class ErrandControlCoordinator {
       if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
       const releasedWaitingErrandIds = deferTeardown
         ? []
-        : await releaseWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
+        : await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(
         this.db,
         errand.id,
@@ -1783,11 +1868,7 @@ export class ErrandControlCoordinator {
         at,
         errand.id,
       );
-      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
-        this.db,
-        errand.principal_profile_lease,
-        at,
-      );
+      const releasedWaitingErrandIds = await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(this.db, errand.id, errand.control_epoch, 'terminal_teardown_completed', 'host', {}, at);
       const updated = await this.getErrand(errand.id);
       if (!updated) throw new Error(`Errand ${errand.id} missing after completeTerminalTeardown`);
@@ -2021,6 +2102,7 @@ export class ErrandControlCoordinator {
              effect_attempt_id = ?,
              effect_proof_json = ?,
              principal_profile_lease = ?,
+             waiting_for_profile = 0,
              hold_expires_at = NULL,
              updated_at = ?
          WHERE ${whereClauses.join(' AND ')}`,
@@ -2063,7 +2145,7 @@ export class ErrandControlCoordinator {
       }
       const releasedWaitingErrandIds = deferTeardown
         ? []
-        : await releaseWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
+        : await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(
         this.db,
         errand.id,

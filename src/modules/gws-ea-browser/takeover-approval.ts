@@ -35,6 +35,7 @@ import {
   type BrowserErrandController,
   type BrowserErrandRow,
   type DecisionWakeCursor,
+  type ErrandSweepCursor,
   type HandbackResult,
   type TransitionResult,
 } from './errands.js';
@@ -1259,6 +1260,7 @@ export interface ErrandControlHooks {
 
 let errandControlHooks: ErrandControlHooks = {};
 const errandControlLocks = new Map<string, Promise<void>>();
+const orphanedOpenErrandPages = new Map<string, Set<Page>>();
 
 /** Serializes errand control transitions and side-effecting teardown hooks per errand. */
 async function withErrandControlLock<T>(errandId: string, fn: () => Promise<T>): Promise<T> {
@@ -1286,6 +1288,7 @@ export function configureErrandControlHooks(hooks: ErrandControlHooks): void {
 
 export function resetErrandControlHooks(): void {
   errandControlHooks = {};
+  orphanedOpenErrandPages.clear();
 }
 
 /** Returns the canonical principal `/browser/<errandId>` link when web is available, or undefined (`web_unavailable`). */
@@ -1341,21 +1344,70 @@ export async function getPendingPrePressPayment(
   };
 }
 
+function rememberOpenErrandPages(errandId: string, pages: readonly Page[]): void {
+  let bucket = orphanedOpenErrandPages.get(errandId);
+  for (const page of pages) {
+    if (page.isClosed()) {
+      bucket?.delete(page);
+      continue;
+    }
+    if (!bucket) {
+      bucket = new Set<Page>();
+      orphanedOpenErrandPages.set(errandId, bucket);
+    }
+    bucket.add(page);
+  }
+  if (bucket && bucket.size === 0) {
+    orphanedOpenErrandPages.delete(errandId);
+  }
+}
+
+function pruneClosedOrphanedPages(errandId: string): Page[] {
+  const bucket = orphanedOpenErrandPages.get(errandId);
+  if (!bucket) return [];
+  const open: Page[] = [];
+  for (const page of bucket) {
+    if (page.isClosed()) bucket.delete(page);
+    else open.push(page);
+  }
+  if (bucket.size === 0) orphanedOpenErrandPages.delete(errandId);
+  return open;
+}
+
 function listLiveErrandPages(errandId: string, runtime?: BrowserExecutionContext['runtime']): Page[] {
   const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
   const multiTabRuntime = activeRuntime as
     { readonly existingPagesForErrand?: (id: string) => readonly Page[] } | undefined;
   const listed = multiTabRuntime?.existingPagesForErrand?.(errandId);
+  const seen = new Set<Page>();
   const pages: Page[] = [];
+  const pushOpen = (candidate: Page | undefined): void => {
+    if (!candidate || seen.has(candidate) || candidate.isClosed()) return;
+    seen.add(candidate);
+    pages.push(candidate);
+  };
   if (listed && listed.length > 0) {
-    for (const candidate of listed) {
-      if (!candidate.isClosed()) pages.push(candidate);
-    }
-    return pages;
+    for (const candidate of listed) pushOpen(candidate);
+  } else {
+    pushOpen(activeRuntime?.existingPageForJob?.(errandId));
   }
-  const single = activeRuntime?.existingPageForJob?.(errandId);
-  if (single && !single.isClosed()) pages.push(single);
+  for (const candidate of pruneClosedOrphanedPages(errandId)) pushOpen(candidate);
   return pages;
+}
+
+function collectOpenErrandPages(
+  errandId: string,
+  priorPages: readonly Page[],
+  runtime?: BrowserExecutionContext['runtime'],
+): Page[] {
+  const seen = new Set<Page>();
+  const open: Page[] = [];
+  for (const candidate of [...priorPages, ...listLiveErrandPages(errandId, runtime)]) {
+    if (seen.has(candidate) || candidate.isClosed()) continue;
+    seen.add(candidate);
+    open.push(candidate);
+  }
+  return open;
 }
 
 async function closeAndVerifyErrandTabs(
@@ -1370,23 +1422,28 @@ async function closeAndVerifyErrandTabs(
       await activeRuntime.closeJob(errandId);
     } else if (errandControlHooks.onCloseErrandTabs) {
       await errandControlHooks.onCloseErrandTabs(errandId);
-    } else if (trackedPages.length > 0) {
-      for (const page of trackedPages) {
-        if (!page.isClosed()) await page.close();
-      }
-    } else {
+    } else if (trackedPages.length === 0) {
       return false;
+    }
+    for (const page of trackedPages) {
+      if (!page.isClosed()) await page.close();
     }
   } catch (error) {
     log.warn('Failed to close browser errand tabs after unreadable frame', {
       errandId,
       error: error instanceof Error ? error.message : String(error),
     });
+    rememberOpenErrandPages(errandId, collectOpenErrandPages(errandId, trackedPages, runtime));
     return false;
   }
   /* eslint-enable no-catch-all/no-catch-all */
-  if (trackedPages.some((page) => !page.isClosed())) return false;
-  return listLiveErrandPages(errandId, runtime).length === 0;
+  const stillOpen = collectOpenErrandPages(errandId, trackedPages, runtime);
+  if (stillOpen.length > 0) {
+    rememberOpenErrandPages(errandId, stillOpen);
+    return false;
+  }
+  orphanedOpenErrandPages.delete(errandId);
+  return true;
 }
 
 async function scrubLiveErrandTabs(
@@ -1439,13 +1496,14 @@ export async function beginErrandTakeoverClaim(input: {
     const coordinator = new ErrandControlCoordinator(getDb());
     const existing = await coordinator.getErrand(input.errandId);
     let claimedErrand: BrowserErrandRow;
-    if (
-      existing &&
-      existing.controller === 'principal_claiming' &&
-      existing.control_epoch === input.expectedEpoch &&
-      existing.input_draining === 0
-    ) {
+    if (existing && existing.controller === 'principal_claiming' && existing.control_epoch === input.expectedEpoch) {
       claimedErrand = existing;
+      if (existing.input_draining === 1) {
+        await errandControlHooks.onYieldAgent?.(input.errandId);
+        await errandControlHooks.onDrainInput?.(input.errandId);
+        await errandControlHooks.onClearWatchOverlay?.(input.errandId);
+        await coordinator.markInputDrained(input.errandId, input.now, claimedErrand.control_epoch);
+      }
     } else {
       const claimed = await coordinator.requestTakeControl(input.errandId, input.expectedEpoch, input.now);
       if (!claimed.ok) {
@@ -1463,7 +1521,7 @@ export async function beginErrandTakeoverClaim(input: {
       await errandControlHooks.onYieldAgent?.(input.errandId);
       await errandControlHooks.onDrainInput?.(input.errandId);
       await errandControlHooks.onClearWatchOverlay?.(input.errandId);
-      await coordinator.markInputDrained(input.errandId, input.now);
+      await coordinator.markInputDrained(input.errandId, input.now, claimedErrand.control_epoch);
     }
 
     const afterDrain = await coordinator.getErrand(input.errandId);
@@ -1841,7 +1899,12 @@ export async function resumeErrandControl(input: {
 async function finishTerminalErrandTeardown(
   coordinator: ErrandControlCoordinator,
   errandId: string,
-  options: { readonly scrubAndReset: boolean; readonly isolateWakeError?: boolean; readonly now?: Date },
+  options: {
+    readonly scrubAndReset: boolean;
+    readonly isolateWakeError?: boolean;
+    readonly now?: Date;
+    readonly attemptedWaiterIds?: Set<string>;
+  },
 ): Promise<Extract<HandbackResult, { readonly ok: true }>> {
   if (options.scrubAndReset) {
     await errandControlHooks.onDrainInput?.(errandId);
@@ -1851,8 +1914,14 @@ async function finishTerminalErrandTeardown(
     }
     await errandControlHooks.onResetErrandRefs?.(errandId);
   }
-  await errandControlHooks.onCloseErrandTabs?.(errandId);
-  const remainingPages = listLiveErrandPages(errandId);
+  const trackedPagesBeforeClose = listLiveErrandPages(errandId);
+  try {
+    await errandControlHooks.onCloseErrandTabs?.(errandId);
+  } catch (error) {
+    rememberOpenErrandPages(errandId, trackedPagesBeforeClose);
+    throw error;
+  }
+  const remainingPages = collectOpenErrandPages(errandId, trackedPagesBeforeClose);
   if (remainingPages.length > 0) {
     const closed = await closeAndVerifyErrandTabs(errandId, remainingPages);
     if (!closed) {
@@ -1865,10 +1934,14 @@ async function finishTerminalErrandTeardown(
   }
   errandControlHooks.onStateChange?.(completed.errand);
   if (completed.releasedWaitingErrandIds.length > 0 && errandControlHooks.onWakeWaitingErrands) {
+    if (options.attemptedWaiterIds) {
+      for (const id of completed.releasedWaitingErrandIds) options.attemptedWaiterIds.add(id);
+    }
     if (options.isolateWakeError) {
-      /* eslint-disable no-catch-all/no-catch-all -- isolate waiter wake failure during periodic sweeps */
+      /* eslint-disable no-catch-all/no-catch-all -- isolate waiter wake failure during periodic sweeps; waiting_for_profile stays set for retry */
       try {
         await errandControlHooks.onWakeWaitingErrands(completed.releasedWaitingErrandIds);
+        await coordinator.acknowledgeProfileWaitersWoken(completed.releasedWaitingErrandIds, options.now);
       } catch (error) {
         log.warn('Failed to wake waiting errands after terminal errand teardown', {
           errandId,
@@ -1878,6 +1951,7 @@ async function finishTerminalErrandTeardown(
       /* eslint-enable no-catch-all/no-catch-all */
     } else {
       await errandControlHooks.onWakeWaitingErrands(completed.releasedWaitingErrandIds);
+      await coordinator.acknowledgeProfileWaitersWoken(completed.releasedWaitingErrandIds, options.now);
     }
   }
   return completed;
@@ -1983,8 +2057,9 @@ export async function handbackErrand(input: {
     });
     if (result.ok) {
       errandControlHooks.onStateChange?.(result.errand);
-      if (result.releasedWaitingErrandIds.length > 0) {
-        await errandControlHooks.onWakeWaitingErrands?.(result.releasedWaitingErrandIds);
+      if (result.releasedWaitingErrandIds.length > 0 && errandControlHooks.onWakeWaitingErrands) {
+        await errandControlHooks.onWakeWaitingErrands(result.releasedWaitingErrandIds);
+        await coordinator.acknowledgeProfileWaitersWoken(result.releasedWaitingErrandIds, input.now);
       }
       await errandControlHooks.onWakeErrandAgent?.(result.errand, 'principal_handback_reconcile', {
         effect_state: result.errand.effect_state,
@@ -2244,32 +2319,48 @@ const EXPIRED_HOLD_CONTROLLERS: ReadonlySet<BrowserErrandController> = new Set<B
   'principal_frozen',
   'principal_paused',
 ]);
+const PENDING_TEARDOWN_SWEEP_PAGE_SIZE = 50;
+const PROFILE_WAITER_RECOVERY_PAGE_SIZE = 50;
 
-/** Periodic sweep: retries pending terminal teardowns and expires principal_frozen / principal_paused holds past their 2-hour TTL without returning control to agent. */
+/** Periodic sweep: retries pending terminal teardowns, expires principal_frozen / principal_paused holds past their 2-hour TTL, and retries unblocked profile waiter wakes. */
 export async function sweepBrowserErrandHolds(now: Date = new Date()): Promise<readonly string[]> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
   const coordinator = new ErrandControlCoordinator(db);
-  const pendingTeardowns = await coordinator.listPendingTerminalTeardowns();
-  for (const pending of pendingTeardowns) {
-    /* eslint-disable no-catch-all/no-catch-all -- isolate per-errand teardown retries so remaining errands still complete */
-    try {
-      await withErrandControlLock(pending.id, async () => {
-        const fresh = await coordinator.getErrand(pending.id);
-        if (!fresh || fresh.input_draining !== 1) return;
-        await finishTerminalErrandTeardown(coordinator, pending.id, {
-          scrubAndReset: true,
-          isolateWakeError: true,
-          now,
+  const attemptedWaiterIds = new Set<string>();
+
+  let teardownCursor: ErrandSweepCursor | undefined;
+  for (;;) {
+    const pendingTeardowns = await coordinator.listPendingTerminalTeardowns(
+      PENDING_TEARDOWN_SWEEP_PAGE_SIZE,
+      teardownCursor,
+    );
+    if (pendingTeardowns.length === 0) break;
+    for (const pending of pendingTeardowns) {
+      /* eslint-disable no-catch-all/no-catch-all -- isolate per-errand teardown retries so remaining errands still complete */
+      try {
+        await withErrandControlLock(pending.id, async () => {
+          const fresh = await coordinator.getErrand(pending.id);
+          if (!fresh || fresh.input_draining !== 1) return;
+          await finishTerminalErrandTeardown(coordinator, pending.id, {
+            scrubAndReset: true,
+            isolateWakeError: true,
+            now,
+            attemptedWaiterIds,
+          });
         });
-      });
-    } catch (error) {
-      log.warn('Failed to retry pending browser errand teardown', {
-        errandId: pending.id,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      } catch (error) {
+        log.warn('Failed to retry pending browser errand teardown', {
+          errandId: pending.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      /* eslint-enable no-catch-all/no-catch-all */
     }
-    /* eslint-enable no-catch-all/no-catch-all */
+    if (pendingTeardowns.length < PENDING_TEARDOWN_SWEEP_PAGE_SIZE) break;
+    const last = pendingTeardowns.at(-1);
+    if (!last) break;
+    teardownCursor = { updatedAt: last.updated_at, id: last.id };
   }
 
   const expired = await coordinator.listExpiredPrincipalHolds(now);
@@ -2294,6 +2385,7 @@ export async function sweepBrowserErrandHolds(now: Date = new Date()): Promise<r
           scrubAndReset: false,
           isolateWakeError: true,
           now,
+          attemptedWaiterIds,
         });
       } catch (error) {
         log.warn('Failed to close tabs for expired browser errand hold', {
@@ -2304,5 +2396,36 @@ export async function sweepBrowserErrandHolds(now: Date = new Date()): Promise<r
       /* eslint-enable no-catch-all/no-catch-all */
     });
   }
+
+  if (errandControlHooks.onWakeWaitingErrands) {
+    let waiterCursor: ErrandSweepCursor | undefined;
+    for (;;) {
+      const unblockedWaiters = await coordinator.listUnblockedProfileWaiters(
+        PROFILE_WAITER_RECOVERY_PAGE_SIZE,
+        waiterCursor,
+      );
+      if (unblockedWaiters.length === 0) break;
+      for (const waiter of unblockedWaiters) {
+        if (attemptedWaiterIds.has(waiter.id)) continue;
+        attemptedWaiterIds.add(waiter.id);
+        /* eslint-disable no-catch-all/no-catch-all -- isolate per-waiter wake failures so remaining waiters still wake and failed ones stay retryable */
+        try {
+          await errandControlHooks.onWakeWaitingErrands([waiter.id]);
+          await coordinator.acknowledgeProfileWaitersWoken([waiter.id], now);
+        } catch (error) {
+          log.warn('Failed to retry waking profile-waiting browser errand', {
+            errandId: waiter.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
+      }
+      if (unblockedWaiters.length < PROFILE_WAITER_RECOVERY_PAGE_SIZE) break;
+      const last = unblockedWaiters.at(-1);
+      if (!last) break;
+      waiterCursor = { updatedAt: last.updated_at, id: last.id };
+    }
+  }
+
   return closed;
 }
