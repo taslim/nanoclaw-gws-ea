@@ -27,7 +27,7 @@ import '../../gws-ea-profile/index.js';
 import '../../gws-ea-manual/index.js';
 import '../../gws-ea-matters/index.js';
 import '../index.js';
-import { addPrincipalAddress, bindVerifiedPrincipalUser } from '../../gws-ea-profile/db.js';
+import { addPrincipalAddress, bindVerifiedPrincipalUser, removePrincipalAddress } from '../../gws-ea-profile/db.js';
 import * as mainNotes from '../../gws-ea-profile/main-note.js';
 import { upsertUser } from '../../permissions/db/users.js';
 import { addStay } from '../../gws-ea-whereabouts/db.js';
@@ -283,6 +283,34 @@ describe('the independent week refresher', () => {
     await addPrincipalAddress(second);
     await refresher.refresh();
     expect(JSON.stringify(readView())).toContain('On second calendar');
+  });
+
+  it.each(['removed', 'replaced'])('never records a stay from a calendar %s during its read', async (change) => {
+    const removed = 'previous@ellery.example';
+    await addPrincipalAddress(removed);
+    calendar.calendars.set(removed, { id: removed, accessRole: 'reader' });
+    calendar.put({
+      calendarId: removed,
+      id: 'flight',
+      location: 'Brussels',
+      start: { dateTime: '2026-11-14T19:00:00Z', timeZone: 'America/Los_Angeles' },
+      end: { dateTime: '2026-11-15T07:00:00Z', timeZone: 'Europe/Brussels' },
+    });
+    const list = calendar.listEventDetails.bind(calendar);
+    const reads = vi.spyOn(calendar, 'listEventDetails').mockImplementation(async (...args) => {
+      if (args[0] === removed) {
+        await removePrincipalAddress(removed);
+        if (change === 'replaced') await addPrincipalAddress('new@ellery.example');
+      }
+      return list(...args);
+    });
+    await expect(refresher.refresh()).rejects.toThrow('Principal calendars changed');
+    expect(fs.existsSync(file())).toBe(false);
+    expect((await loadTimeline()).legs).toEqual([]);
+    reads.mockClear();
+    await refresher.refresh();
+    expect(reads.mock.calls.map(([calendarId]) => calendarId)).toEqual([principal]);
+    expect(readView().days).toHaveLength(8);
   });
 
   it('preserves a placement change queued in the middle of another calendar read', async () => {

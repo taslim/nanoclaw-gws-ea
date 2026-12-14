@@ -292,6 +292,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
   async function read(at: Date, reason: RefreshReason): Promise<CalendarChangeContext> {
     let timeline = await loadTimeline();
     const profile = await getGwsEaProfile();
+    const principal = principalRecognizer(profile.principal_emails);
     const owners = digest(profile.principal_emails);
     const today = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
     const full =
@@ -320,7 +321,6 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       windows.push(windowFor(first, Math.round((Date.parse(last) - Date.parse(first)) / DAY) + 1, timeline));
     };
     if (full) {
-      const principal = principalRecognizer(profile.principal_emails);
       calendars = (await deps.calendar().listCalendars()).filter((calendar) =>
         isPrincipalCalendar(calendar, principal),
       );
@@ -372,7 +372,6 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
         return bounds !== undefined && inWindow(bounds, windows[0]);
       });
     if (reads.length) {
-      const principal = principalRecognizer((await getGwsEaProfile()).principal_emails);
       const sourceWeek = await loadCalendarWeek(deps.calendar(), {
         start: Math.min(...reads.map((window) => window.start)),
         end: Math.max(...reads.map((window) => window.end)),
@@ -390,6 +389,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       );
       for (const window of reads)
         await syncDerivedStays(
+          profile.principal_emails,
           legs.filter((leg) => leg.departure < window.end && leg.arrival > window.start),
           window,
         );

@@ -192,7 +192,7 @@ describe('outward availability in the principal’s days', () => {
       end: { dateTime: '2026-11-10T09:00:00Z', timeZone: 'Europe/Brussels' },
     };
     const legs = deriveLegs([flight]);
-    await syncDerivedStays(legs, {
+    await syncDerivedStays([PRINCIPAL], legs, {
       start: Date.parse('2026-11-01T00:00:00Z'),
       end: Date.parse('2026-11-30T00:00:00Z'),
     });
@@ -419,7 +419,7 @@ describe('outward availability in the principal’s days', () => {
       start: { dateTime: '2026-11-09T23:00:00Z', timeZone: 'America/Los_Angeles' },
       end: { dateTime: '2026-11-10T09:00:00Z', timeZone: 'Europe/Brussels' },
     };
-    await syncDerivedStays(deriveLegs([flight]), {
+    await syncDerivedStays([PRINCIPAL], deriveLegs([flight]), {
       start: Date.parse('2026-11-01T00:00:00Z'),
       end: Date.parse('2026-11-30T00:00:00Z'),
     });

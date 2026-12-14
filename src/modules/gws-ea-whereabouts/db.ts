@@ -4,6 +4,7 @@ import { getDb } from '../../db/connection.js';
 import { parseLine } from '../../gws-ea/validation.js';
 import { ianaTimezone } from '../../timezone.js';
 import { getPrivateValue } from '../gws-ea-privacy/db.js';
+import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
 import { boundary, dateString, iso, wallClock } from './clock.js';
 import { signalWhereaboutsChange } from './changes.js';
 import type { DerivedLeg } from './derive.js';
@@ -378,12 +379,18 @@ async function linkDerivedEnds(): Promise<boolean> {
   return changed;
 }
 export async function syncDerivedStays(
+  calendarOwners: readonly string[],
   legs: readonly DerivedLeg[],
   window: DerivationWindow,
 ): Promise<{ readonly changed: boolean }> {
   if (!Number.isFinite(window.start) || !Number.isFinite(window.end) || window.end <= window.start)
     throw new Error('A derivation window must have ordered instant bounds');
   const changed = await getDb().transaction(async () => {
+    // A calendar read can outlive an address change. Check its authority in the
+    // same transaction as both the removals and the inserts it would cause.
+    const current = await listPrincipalAddresses();
+    if (current.length !== calendarOwners.length || current.some(({ email }, i) => email !== calendarOwners[i]))
+      throw new Error('Principal calendars changed during refresh');
     const raw = await getWhereabouts();
     const { homeZone } = await loadTimeline();
     const dismissed = new Set(raw.dismissed_events.map((event) => event.source_event_id));
