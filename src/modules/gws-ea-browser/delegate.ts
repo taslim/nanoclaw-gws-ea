@@ -1123,6 +1123,12 @@ export function registerBrowserDelegateDelivery(): void {
         },
       });
     },
-    { restartSafe: true },
+    {
+      restartSafe: true,
+      rejectionNote: (_approval, reason) =>
+        reason
+          ? `The principal declined to settle the uncertain browser hold ("${reason}"). The hold stays locked until confirmed.`
+          : 'The principal declined to settle the uncertain browser hold. The hold stays locked until confirmed.',
+    },
   );
 }

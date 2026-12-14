@@ -30,6 +30,7 @@ const WORDED = [
   'app_tool_call',
   'delete_app',
   'browser_credential_release',
+  'browser_settle_hold',
   'principal_address_add',
   'private_value_remove',
 ];

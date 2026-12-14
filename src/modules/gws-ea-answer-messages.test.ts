@@ -205,6 +205,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'a WebSocket UI error frame for the principal browser cockpit, not a tool answer',
   },
+  'gws-ea-browser/errand-cockpit-session.ts recheckClick: code, type': {
+    kind: 'host-only',
+    reason: 'a WebSocket UI toast frame for stale clicks in the principal browser cockpit, not a tool answer',
+  },
   'gws-ea-browser/errands.ts validateBrowserErrandMandate: ok': {
     kind: 'host-only',
     reason: 'an internal mandate-validation result consumed by host handlers; message explains the violation',
@@ -259,6 +263,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
   'gws-ea-browser/watches.ts createBrowserWatch: reason, status': {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-inbox/receipt-forward.ts executeReceiptForward: code, ok': {
+    kind: 'host-only',
+    reason: 'internal receipt-forward execution result consumed by host callers; message explains the failure',
   },
   'gws-ea-inbox/receipt-forward.ts forwardPrivateReceiptToPrincipal: code, ok': {
     kind: 'host-only',
