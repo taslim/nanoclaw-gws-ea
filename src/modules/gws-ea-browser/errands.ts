@@ -1999,10 +1999,17 @@ export class ErrandControlCoordinator {
     options?: {
       readonly expectedEpoch?: number;
       readonly expectedEffectAttemptId?: string;
+      readonly expectedEffectAttemptIds?: readonly string[];
       readonly allowFromNone?: boolean;
     },
   ): Promise<RecordIndependentEffectProofResult> {
     const at = now.toISOString();
+    const allowedAttemptIds =
+      options?.expectedEffectAttemptIds !== undefined
+        ? options.expectedEffectAttemptIds
+        : options?.expectedEffectAttemptId !== undefined
+          ? [options.expectedEffectAttemptId]
+          : undefined;
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
@@ -2012,8 +2019,8 @@ export class ErrandControlCoordinator {
       if (options?.allowFromNone === true) {
         if (errand.effect_state === 'none') {
           // Proof starting from 'none' is allowed without clearing any 'unknown' hold.
-        } else if (errand.effect_state === 'unknown' && options.expectedEffectAttemptId !== undefined) {
-          if (errand.effect_attempt_id !== options.expectedEffectAttemptId) {
+        } else if (errand.effect_state === 'unknown' && allowedAttemptIds !== undefined) {
+          if (errand.effect_attempt_id === null || !allowedAttemptIds.includes(errand.effect_attempt_id)) {
             return { ok: false, reason: 'stale_attempt' };
           }
         } else {
@@ -2023,8 +2030,8 @@ export class ErrandControlCoordinator {
       } else {
         if (errand.effect_state !== 'unknown') return { ok: false, reason: 'invalid_state' };
         if (
-          options?.expectedEffectAttemptId !== undefined &&
-          errand.effect_attempt_id !== options.expectedEffectAttemptId
+          allowedAttemptIds !== undefined &&
+          (errand.effect_attempt_id === null || !allowedAttemptIds.includes(errand.effect_attempt_id))
         ) {
           return { ok: false, reason: 'stale_attempt' };
         }
@@ -2042,9 +2049,9 @@ export class ErrandControlCoordinator {
         whereClauses.push('control_epoch = ?');
         params.push(options.expectedEpoch);
       }
-      if (errand.effect_state === 'unknown' && options?.expectedEffectAttemptId !== undefined) {
+      if (errand.effect_state === 'unknown' && allowedAttemptIds !== undefined && errand.effect_attempt_id !== null) {
         whereClauses.push('effect_attempt_id = ?');
-        params.push(options.expectedEffectAttemptId);
+        params.push(errand.effect_attempt_id);
       }
 
       const update = await this.db.run(

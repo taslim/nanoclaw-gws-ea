@@ -194,6 +194,10 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
             parsedDocs.push(JSON.parse(text));
           } catch {}
         }
+        const hasSubstantiveOfferData = (node) =>
+          Boolean(node.offers) ||
+          normalizeAvailability(node.availability) !== null ||
+          asText(node.price ?? node.lowPrice ?? node.highPrice) !== null;
         const nodesById = new Map();
         const indexIds = (node, depth) => {
           if (!node || depth > 8) return;
@@ -203,8 +207,11 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           }
           if (typeof node !== 'object') return;
           const id = asText(node['@id']);
-          if (id && !nodesById.has(id) && Object.keys(node).some((key) => key !== '@id')) {
-            nodesById.set(id, node);
+          if (id && Object.keys(node).some((key) => key !== '@id')) {
+            const existing = nodesById.get(id);
+            if (!existing || (!hasSubstantiveOfferData(existing) && hasSubstantiveOfferData(node))) {
+              nodesById.set(id, node);
+            }
           }
           if (Array.isArray(node['@graph'])) indexIds(node['@graph'], depth + 1);
           if (node.offers) indexIds(node.offers, depth + 1);
@@ -300,14 +307,11 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           }
           if (typeof node !== 'object') return;
           if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1);
+          if (referencedOfferNodes.has(node)) return;
           if (node.offers) {
             const list = Array.isArray(node.offers) ? node.offers : [node.offers];
             for (const entry of list) collectOffer(entry, node, depth + 1, new Set());
-          } else if (
-            !referencedOfferNodes.has(node) &&
-            hasInterestingType(node) &&
-            (node.availability !== undefined || node.price !== undefined)
-          ) {
+          } else if (hasInterestingType(node) && (node.availability !== undefined || node.price !== undefined)) {
             collectOffer(node, null, depth + 1, new Set());
           }
         };

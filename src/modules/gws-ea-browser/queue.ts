@@ -101,18 +101,18 @@ export class BrowserQueue {
   }
 
   async accept(name: string, content: Record<string, unknown>, session: Session, requestId: string): Promise<void> {
-    const job = await this.store.jobForSession(session);
-    if (!job || job.cancelled || job.cancel_requested) {
-      throw forbidden('Only a live browser job may use the host browser.');
-    }
     const existing = await this.store.db.get<BrowserRequest>(
       'SELECT * FROM gws_ea_browser_requests WHERE session_id = ? AND request_id = ?',
       session.id,
       requestId,
     );
     if (existing) {
-      this.wake(job.id);
+      this.wake(existing.job_id);
       return;
+    }
+    const job = await this.store.jobForSession(session);
+    if (!job || job.cancelled || job.cancel_requested) {
+      throw forbidden('Only a live browser job may use the host browser.');
     }
     const action = this.action(name);
     if (!action) throw invalidArgs('Unknown browser action.');

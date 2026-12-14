@@ -226,6 +226,24 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           const role = (el.getAttribute('role') || '').toLowerCase();
           return role === 'listitem' || role === 'row' || role === 'article';
         };
+        const isRenderedElement = (el) => {
+          if (!el || !el.isConnected) return false;
+          for (let ancestor = el; ancestor && ancestor.nodeType === 1; ancestor = ancestor.parentElement) {
+            if (ancestor.hidden) return false;
+            if ((ancestor.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return false;
+            const style = window.getComputedStyle(ancestor);
+            if (
+              style.display === 'none' ||
+              style.visibility === 'hidden' ||
+              style.visibility === 'collapse' ||
+              Number(style.opacity) === 0
+            ) {
+              return false;
+            }
+          }
+          if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+          return true;
+        };
         const refElements = new Map();
         for (const root of roots) {
           const rootNode = root === document ? document.body : root;
@@ -234,9 +252,9 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           let node = walker.nextNode();
           while (node) {
             const val = node.nodeValue || '';
-            if (val.trim()) {
+            if (val.trim() && node.parentElement && isRenderedElement(node.parentElement)) {
               for (const r of allRefs) {
-                if (!refElements.has(r) && hasRef(val, r) && node.parentElement) {
+                if (!refElements.has(r) && hasRef(val, r)) {
                   refElements.set(r, node.parentElement);
                 }
               }
@@ -248,7 +266,7 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
         }
         for (const r of allRefs) {
           const startEl = refElements.get(r);
-          if (!startEl) continue;
+          if (!startEl || !isRenderedElement(startEl)) continue;
           const others = allRefs.filter((o) => o !== r);
           const containsOther = (str) => others.some((o) => hasRef(str, o));
           const startText = (startEl.innerText || startEl.textContent || '').trim();
@@ -259,12 +277,14 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
               !isSemanticRecord(cur) &&
               cur.parentElement &&
               cur.parentElement !== document.body &&
-              cur.parentElement !== document.documentElement
+              cur.parentElement !== document.documentElement &&
+              isRenderedElement(cur.parentElement)
             ) {
               const parentText = (cur.parentElement.innerText || '').trim();
               if (!parentText || parentText.length > 2000 || containsOther(parentText)) break;
               cur = cur.parentElement;
             }
+            if (!isRenderedElement(cur)) continue;
             const curText = (cur.innerText || '').trim();
             if (curText && curText.length <= 2000 && !containsOther(curText)) {
               recordTexts[r] = curText;
@@ -278,12 +298,12 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
               cur.parentElement !== document.documentElement
             ) {
               cur = cur.parentElement;
-              if (isSemanticRecord(cur)) {
+              if (isSemanticRecord(cur) && isRenderedElement(cur)) {
                 semantic = cur;
                 break;
               }
             }
-            if (semantic) {
+            if (semantic && isRenderedElement(semantic)) {
               const semText = (semantic.innerText || '').trim();
               if (semText && semText.length <= 2000) recordTexts[r] = semText;
             }
@@ -370,8 +390,27 @@ function extractRecordSnippet(text: string, reference: string, allRefs: readonly
   // Prefer a blank-line/delimiter-isolated block that contains only this receipt's reference.
   const isolatedBlock = matchingBlocks.find((block) => !block.some(containsOther));
   if (isolatedBlock) {
+    const fullBlock = isolatedBlock.join('\n');
+    if (fullBlock.length <= 2000) return fullBlock;
     const idx = isolatedBlock.findIndex((line) => textContainsReference(line, reference));
-    return isolatedBlock.slice(Math.max(0, idx - 1), Math.min(isolatedBlock.length, idx + 2)).join('\n');
+    let start = idx;
+    let end = idx + 1;
+    let size = isolatedBlock[idx]?.length ?? 0;
+    while (start > 0 || end < isolatedBlock.length) {
+      let grew = false;
+      if (end < isolatedBlock.length && size + 1 + isolatedBlock[end]!.length <= 2000) {
+        size += 1 + isolatedBlock[end]!.length;
+        end += 1;
+        grew = true;
+      }
+      if (start > 0 && size + 1 + isolatedBlock[start - 1]!.length <= 2000) {
+        size += 1 + isolatedBlock[start - 1]!.length;
+        start -= 1;
+        grew = true;
+      }
+      if (!grew) break;
+    }
+    return isolatedBlock.slice(start, end).join('\n');
   }
 
   // Multiple references share one unbroken block: keep only the receipt's own line, never borrowing neighbors.

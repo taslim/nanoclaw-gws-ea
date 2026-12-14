@@ -615,40 +615,32 @@ async function finalizeReconciledPlacedPayment(
   }
   if (await db.hasTable('gws_ea_browser_errands')) {
     const coordinator = new ErrandControlCoordinator(db);
-    const errand = await coordinator.getErrand(errandId);
-    let proofResult: Awaited<ReturnType<ErrandControlCoordinator['recordIndependentEffectProof']>> | undefined;
-    if (errand && errand.effect_state === 'none') {
-      proofResult = await coordinator.recordIndependentEffectProof(
-        errandId,
-        {
-          source: 'page',
-          intentId: intent.id,
-          ...(reference ? { reference } : {}),
-        },
-        new Date(),
-        { allowFromNone: true },
-      );
-    } else if (
-      errand &&
-      errand.effect_state === 'unknown' &&
-      (errand.effect_attempt_id === intent.id || errand.effect_attempt_id === intent.request_id)
-    ) {
-      // Fence the proof to the exact attempt so reconciling an older committed intent never clears a newer unknown attempt.
-      proofResult = await coordinator.recordIndependentEffectProof(
-        errandId,
-        {
-          source: 'page',
-          intentId: intent.id,
-          ...(reference ? { reference } : {}),
-        },
-        new Date(),
-        { expectedEffectAttemptId: errand.effect_attempt_id },
-      );
-    }
-    if (proofResult?.ok) {
+    // Atomically allow transition from 'none' OR from 'unknown' fenced strictly to this intent's own attempt IDs,
+    // so a same-attempt recovery race succeeds while a newer attempt's 'unknown' hold stays protected.
+    const expectedEffectAttemptIds = [
+      intent.id,
+      ...(intent.request_id && intent.request_id !== intent.id ? [intent.request_id] : []),
+    ];
+    const proofResult = await coordinator.recordIndependentEffectProof(
+      errandId,
+      {
+        source: 'page',
+        intentId: intent.id,
+        ...(reference ? { reference } : {}),
+      },
+      new Date(),
+      { allowFromNone: true, expectedEffectAttemptIds },
+    );
+    if (proofResult.ok) {
       for (const detached of proofResult.withdrawnSettleApprovals ?? []) {
         await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn').catch(() => undefined);
       }
+    } else if (proofResult.reason !== 'stale_attempt') {
+      log.warn('reconcile-effect-proof-not-recorded', {
+        errandId,
+        intentId: intent.id,
+        reason: proofResult.reason,
+      });
     }
   }
 }
