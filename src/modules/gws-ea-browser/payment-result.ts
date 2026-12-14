@@ -227,21 +227,23 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           return role === 'listitem' || role === 'row' || role === 'article';
         };
         const isRenderedElement = (el) => {
-          if (!el || !el.isConnected) return false;
-          for (let ancestor = el; ancestor && ancestor.nodeType === 1; ancestor = ancestor.parentElement) {
-            if (ancestor.hidden) return false;
-            if ((ancestor.getAttribute('aria-hidden') || '').toLowerCase() === 'true') return false;
-            const style = window.getComputedStyle(ancestor);
-            if (
-              style.display === 'none' ||
-              style.visibility === 'hidden' ||
-              style.visibility === 'collapse' ||
-              Number(style.opacity) === 0
-            ) {
-              return false;
+          if (!el || !el.isConnected || isHiddenOrInert(el)) return false;
+          const selfStyle = window.getComputedStyle(el);
+          if (selfStyle.visibility === 'hidden' || selfStyle.visibility === 'collapse') return false;
+          let ancestor = el;
+          while (ancestor) {
+            if (ancestor.nodeType === 1) {
+              const style = ancestor === el ? selfStyle : window.getComputedStyle(ancestor);
+              if (style.display === 'none' || Number(style.opacity) === 0) return false;
+              const root = ancestor.getRootNode ? ancestor.getRootNode() : null;
+              ancestor = ancestor.parentElement || (root && root.host) || null;
+            } else {
+              ancestor = ancestor.host || null;
             }
           }
-          if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0) return false;
+          if (selfStyle.display !== 'contents' && typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
+            return false;
+          }
           return true;
         };
         const refElements = new Map();
