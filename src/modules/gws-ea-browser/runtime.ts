@@ -30,6 +30,7 @@ import { ErrandTabManager } from './windows.js';
 
 const CHROME_IDLE_GRACE_MS = 30_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
+const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
 
 async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
@@ -63,6 +64,30 @@ async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promi
     void promise.catch(() => undefined);
     throw error;
   } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function listBrowserContextIds(
+  connection: ChromeConnection,
+  signal: AbortSignal,
+  timeoutMs = GUEST_CONTEXT_LIST_TIMEOUT_MS,
+): Promise<readonly string[]> {
+  if (signal.aborted) throw new GuestContextLostError();
+  const promise = connection.session.send('Target.getBrowserContexts');
+  void promise.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort!: () => void;
+  const bounded = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Target.getBrowserContexts timed out')), timeoutMs);
+    timer.unref();
+    onAbort = () => reject(new GuestContextLostError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return (await Promise.race([promise, bounded])).browserContextIds;
+  } finally {
+    if (timer) clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
   }
 }
@@ -468,10 +493,7 @@ export class BrowserRuntime {
         if (existing.status === 'lost') throw new GuestContextLostError();
         return existing;
       }
-      const beforePromise = connection.session.send('Target.getBrowserContexts');
-      pendingTailWait = beforePromise;
-      const before = new Set((await raceWithAbort(beforePromise, creation.abort.signal)).browserContextIds);
-      pendingTailWait = undefined;
+      const before = new Set(await listBrowserContextIds(connection, creation.abort.signal));
 
       let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
       let lateContextToClose: BrowserContext | undefined;
@@ -501,10 +523,7 @@ export class BrowserRuntime {
       }
       pendingTailWait = undefined;
 
-      const afterPromise = connection.session.send('Target.getBrowserContexts');
-      pendingTailWait = afterPromise;
-      const after = (await raceWithAbort(afterPromise, creation.abort.signal)).browserContextIds;
-      pendingTailWait = undefined;
+      const after = await listBrowserContextIds(connection, creation.abort.signal);
 
       const created = after.filter((id) => !before.has(id));
       if (created.length !== 1 || !created[0]) throw new Error('Guest browser context identity is ambiguous');
