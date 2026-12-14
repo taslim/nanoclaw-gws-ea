@@ -175,6 +175,8 @@ const POLICY: Policy = {
       keep_paused: 'a WebSocket hold-keepalive message type in the principal cockpit page script',
       modal_dialog_reply: 'a WebSocket modal-dialog reply message type in the principal cockpit page script',
       modal_filechooser_cancel: 'a WebSocket filechooser-cancel message type in the principal cockpit page script',
+      watch_only: 'a WebSocket toast error code in the principal cockpit page script',
+      dialog_record_failed: 'a WebSocket toast error code in the principal cockpit page script',
     },
     'gws-ea-browser/errands.ts': {
       up_to: 'a mandate spend-mode value named in a host-side errand validation message',
