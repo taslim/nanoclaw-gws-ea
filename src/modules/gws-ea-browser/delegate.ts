@@ -376,21 +376,43 @@ export async function handleStartBrowserErrand(
     try {
       await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
     } catch (error) {
-      await coordinator
-        .cancelErrand({
+      const cleanupFailures: string[] = [];
+      try {
+        const cancelled = await coordinator.cancelErrand({
           errandId,
           callerAgentGroupId: session.agent_group_id,
           isPrincipal: true,
-        })
-        .catch(() => undefined);
-      if (await db.hasTable('gws_ea_browser_jobs')) {
-        await db
-          .run(
+        });
+        if (!cancelled.ok) {
+          cleanupFailures.push(`cancelErrand returned ${cancelled.code}: ${cancelled.message}`);
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- preserve placement error while surfacing cleanup failure
+      } catch (cleanupError) {
+        cleanupFailures.push(`cancelErrand threw: ${String(cleanupError)}`);
+      }
+      try {
+        if (await db.hasTable('gws_ea_browser_jobs')) {
+          await db.run(
             'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
             new Date().toISOString(),
             errandId,
-          )
-          .catch(() => undefined);
+          );
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- preserve placement error while surfacing cleanup failure
+      } catch (cleanupError) {
+        cleanupFailures.push(`legacy job cleanup threw: ${String(cleanupError)}`);
+      }
+      if (cleanupFailures.length > 0) {
+        log.error('Failed to clean up browser errand after matter placement failed', {
+          errandId,
+          matterId,
+          cleanupFailures,
+        });
+        const placementMessage = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${placementMessage} (cleanup of errand ${errandId} also failed: ${cleanupFailures.join('; ')})`,
+          { cause: error },
+        );
       }
       throw error;
     }
