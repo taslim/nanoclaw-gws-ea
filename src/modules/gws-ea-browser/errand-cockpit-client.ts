@@ -587,6 +587,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         case 'toast':
           if (typeof msg.message === 'string') showToast(msg.message);
           break;
+        case 'watch_alert':
+          if (typeof msg.summary === 'string') {
+            if (statusBanner && statusBannerText) {
+              statusBannerText.textContent = msg.summary;
+              statusBanner.hidden = false;
+            }
+            showToast(msg.summary);
+          }
+          break;
         case 'replaced':
           role = 'watch';
           pausedForPrivacy = true;

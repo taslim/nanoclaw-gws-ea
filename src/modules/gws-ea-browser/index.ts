@@ -3,7 +3,6 @@ import '../gws-ea-whereabouts/index.js';
 /** Optional, host-owned Chrome runtime. Importing only registers; Chrome launches on first use, not at host start. */
 
 import { getDb } from '../../db/connection.js';
-import { invalidArgs } from '../../cli/delivery-action.js';
 import { register } from '../../cli/registry.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { onContainerStopped, onHostShutdown, onHostStart } from '../../host-lifecycle.js';
@@ -30,6 +29,7 @@ import {
   browserRecipesMigration,
   browserWatchesMigration,
   browserWatchAddressMigration,
+  browserWatchOverhaulMigration,
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserSiteLeasesMigration,
@@ -109,7 +109,8 @@ import { registerDisclosureDelivery } from './disclosures.js';
 import { loginsWebMount } from './web/mount.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
 import { registerWebMount } from '../gws-ea-web/mounts.js';
-import { watchAction, listWatchesAction, cancelWatchAction, watchBookAction } from './watches.js';
+import { watchAction, listWatchesAction, cancelWatchAction, watchPageAction } from './watches.js';
+import { configureWatchAlertHook } from './watch-state.js';
 
 import type { BrowserActions, BrowserExecutionContext } from './actions.js';
 import { sweepBrowserStartup } from './start-sweep.js';
@@ -144,6 +145,7 @@ registerMigration(browserPaymentIntentsMigration);
 registerMigration(browserErrandsMigration);
 registerMigration(browserSiteLeasesProfileMigration);
 registerMigration(browserErrandFkRepointMigration);
+registerMigration(browserWatchOverhaulMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -200,6 +202,7 @@ configureErrandControlHooks({
     await cleanErrandPaymentDom(errandId, runtime);
   },
 });
+configureWatchAlertHook((alert) => errandCockpit.broadcastWatchAlert(alert));
 export function getBrowserRuntime(): BrowserRuntime {
   return runtime;
 }
@@ -308,28 +311,6 @@ onHostStart(async ({ signal }) => {
   reconcileTimer.unref();
 });
 
-/** to: browser */
-const watchPageAction: BrowserActions['watch_page'] = {
-  validate(content) {
-    const operation = content.operation;
-    if (operation === 'list') return { operation: 'list' };
-    if (operation === 'cancel') return { operation: 'cancel', ...cancelWatchAction.validate(content) };
-    if (operation === 'create') {
-      const rest = { ...content };
-      delete rest.operation;
-      return { operation: 'create', ...watchAction.validate(rest) };
-    }
-    throw invalidArgs('watch_page requires operation: create, list, or cancel.');
-  },
-  execute(context, payload) {
-    if (payload.operation === 'list') return listWatchesAction.execute(context, {});
-    if (payload.operation === 'cancel') return cancelWatchAction.execute(context, payload);
-    const rest = { ...payload };
-    delete rest.operation;
-    return watchAction.execute(context, rest);
-  },
-};
-
 export const browserActions: BrowserActions = {
   browser: browserAction,
   fill_credentials: fillCredentialsAction,
@@ -347,7 +328,6 @@ export const browserActions: BrowserActions = {
   watch: watchAction,
   list_watches: listWatchesAction,
   cancel_watch: cancelWatchAction,
-  browser_watch_book: watchBookAction,
 };
 
 export const browserQueueFollowUps = {

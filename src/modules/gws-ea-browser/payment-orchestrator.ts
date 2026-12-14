@@ -1104,6 +1104,7 @@ export async function verifyPaymentCheckoutAlignment(input: {
   readonly targetRef?: string;
   readonly confirmedByPrincipal?: boolean;
   readonly declaredPayment: Record<string, unknown>;
+  readonly watchBounds?: Record<string, unknown>;
   readonly expectedTerms: {
     readonly currency: string;
     readonly totalMinor: number;
@@ -1124,6 +1125,7 @@ export async function verifyPaymentCheckoutAlignment(input: {
     tabId: 'primary',
     ...(input.targetRef ? { targetRef: input.targetRef } : {}),
     ...(input.confirmedByPrincipal ? { confirmedByPrincipal: true } : {}),
+    ...(input.watchBounds ? { isWakeToBook: true, watchBounds: input.watchBounds } : {}),
     isFormSubmitOrCheckout: true,
     declaredPayment: input.declaredPayment,
     skipTrialClick: true,

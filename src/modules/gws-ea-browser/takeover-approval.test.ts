@@ -509,8 +509,9 @@ describe('request_takeover card delivery, queue lock, and fallback', () => {
         jobId: job.id,
         site: 'tickets.example',
         address: 'https://tickets.example/checkout',
-        venueId: 'v1',
-        partySize: 2,
+        ignoreText: [],
+        subtractiveSelectors: [],
+        consentCookies: [],
       },
       new AbortController().signal,
     );

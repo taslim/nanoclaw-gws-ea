@@ -174,6 +174,7 @@ const POLICY: Policy = {
       principal_claiming: 'a client WebSocket controller state in the principal cockpit page script',
       awaiting_decision: 'a client WebSocket controller state in the principal cockpit page script',
       frame_ack: 'a WebSocket frame-acknowledgment message type in the principal cockpit page script',
+      watch_alert: 'a WebSocket availability-watch alert event type in the principal cockpit page script',
       switch_tab: 'a WebSocket tab-switch message type in the principal cockpit page script',
       frame_meta: 'a WebSocket frame-metadata message type in the principal cockpit page script',
       errand_state: 'a WebSocket errand-state message type in the principal cockpit page script',

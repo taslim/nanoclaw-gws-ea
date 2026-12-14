@@ -355,7 +355,7 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
           status: WatchStatus;
           next_check_at: string | null;
         }>(
-          "SELECT id, job_id, site, status, next_check_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
+          "SELECT id, job_id, site, status, next_check_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','triggered','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
         )
       : Promise.resolve([]),
     hasPrincipalAddressesTable ? listPrincipalAddresses(db) : Promise.resolve([]),
@@ -1094,7 +1094,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                             next_check_at: string | null;
                             site: string;
                           }>(
-                            "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
+                            "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','triggered','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
                             id,
                           )
                         : undefined,

@@ -1044,8 +1044,9 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
       jobId: job.id,
       site: 'resy.com',
       address: 'https://resy.com/venue?seats=2',
-      venueId: 'venue',
-      partySize: 2,
+      ignoreText: [],
+      subtractiveSelectors: [],
+      consentCookies: [],
     },
     new AbortController().signal,
   );
@@ -1257,8 +1258,9 @@ it('refuses signed-out watch checks before opening Chrome across active lease, h
     jobId: job.id,
     site: 'resy.com',
     address: 'https://resy.com/venue?seats=2',
-    venueId: 'venue',
-    partySize: 2,
+    ignoreText: [],
+    subtractiveSelectors: [],
+    consentCookies: [],
   };
 
   // 1. Ordinary active lease held by another job.

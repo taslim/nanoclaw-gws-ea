@@ -69,7 +69,6 @@ export const BROWSER_ACTION_NAMES = [
   'watch',
   'list_watches',
   'cancel_watch',
-  'browser_watch_book',
 ] as const;
 
 /** The 8 lean stop outcomes emitted by the site-agnostic errand browser executor. */

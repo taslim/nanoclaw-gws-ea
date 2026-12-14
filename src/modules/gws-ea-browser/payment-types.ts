@@ -536,6 +536,10 @@ export const PAY_MESSAGES = {
   noPaymentSurface:
     'No allowlisted card form or Link payment surface was found on this checkout. Ask the principal via request_principal (takeover or decide).',
   commitIdRequired: 'A payment intent identifier is required.',
+  watchSiteMismatch: 'Checkout page does not match the approved availability watch site or booking mode.',
+  watchTermsOverBounds:
+    'Discovered checkout terms exceed the approved availability watch bounds; ask the principal via request_principal.',
+  watchCalendarBlocked: 'Principal calendar has a conflict or is unavailable for the watched window.',
   spendCeilingExceeded(declaredTotal: string, declaredCurrency: string, capMinor: number, capCurrency: string): string {
     return `Declared total ${declaredTotal} ${declaredCurrency} exceeds the errand spend ceiling (${formatMoney(capMinor, capCurrency)} ${capCurrency}). Ask the principal via request_principal.`;
   },

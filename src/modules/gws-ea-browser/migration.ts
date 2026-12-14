@@ -1005,3 +1005,119 @@ export const browserErrandFkRepointMigration: PortableMigration & { name: Module
     `);
   },
 };
+
+/**
+ * Repoints `gws_ea_browser_watches` and `gws_ea_browser_watch_job_claims` foreign keys onto
+ * `gws_ea_browser_errands(id)` and adds site-agnostic watch columns (`on_match`, `playwright_version`,
+ * `ignore_text_json`, `subtractive_selectors_json`, `consent_cookies_json`, `rearm_count`).
+ */
+export const browserWatchOverhaulMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:watch-overhaul',
+  disableForeignKeys: true,
+  async up(db) {
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return;
+
+    if (await db.hasTable('gws_ea_browser_watches')) {
+      await db.exec(`
+        CREATE TABLE gws_ea_browser_watches_next (
+          id TEXT PRIMARY KEY,
+          job_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+          site TEXT NOT NULL,
+          address TEXT NOT NULL,
+          bounds_json TEXT NOT NULL,
+          on_match TEXT NOT NULL DEFAULT 'wake_to_confirm' CHECK(on_match IN ('wake_to_confirm','wake_to_book')),
+          playwright_version TEXT,
+          ignore_text_json TEXT NOT NULL DEFAULT '[]',
+          subtractive_selectors_json TEXT NOT NULL DEFAULT '[]',
+          consent_cookies_json TEXT NOT NULL DEFAULT '[]',
+          rearm_count INTEGER NOT NULL DEFAULT 0,
+          approval_id TEXT UNIQUE,
+          approval_json TEXT,
+          approval_finished_at TEXT,
+          authority_id TEXT,
+          status TEXT NOT NULL CHECK(status IN (
+            'awaiting_principal','armed','checking','triggered','preparing',
+            'booking','booked','expired','cancelled','blocked','outcome_unknown'
+          )),
+          pending_request_id TEXT,
+          booking_recipe_id TEXT,
+          booking_recipe_version INTEGER,
+          booking_parameters_json TEXT NOT NULL DEFAULT '{}',
+          release_json TEXT,
+          region_json TEXT,
+          region_baseline TEXT,
+          region_marked_at TEXT,
+          region_missing_since TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          next_check_at TEXT NOT NULL
+        );
+        INSERT INTO gws_ea_browser_watches_next (
+          id, job_id, site, address, bounds_json, on_match,
+          approval_id, approval_json, approval_finished_at, authority_id,
+          status, pending_request_id, booking_recipe_id, booking_recipe_version,
+          booking_parameters_json, release_json, region_json, region_baseline,
+          region_marked_at, region_missing_since, created_at, updated_at, next_check_at
+        )
+        SELECT
+          id, job_id, site, address, bounds_json, 'wake_to_book',
+          approval_id, approval_json, approval_finished_at, authority_id,
+          status, pending_request_id, booking_recipe_id, booking_recipe_version,
+          booking_parameters_json, release_json, region_json, region_baseline,
+          region_marked_at, region_missing_since, created_at, updated_at, next_check_at
+        FROM gws_ea_browser_watches
+        WHERE job_id IN (SELECT id FROM gws_ea_browser_errands);
+        DROP TABLE gws_ea_browser_watches;
+        ALTER TABLE gws_ea_browser_watches_next RENAME TO gws_ea_browser_watches;
+        CREATE INDEX gws_ea_browser_watch_due ON gws_ea_browser_watches(status, next_check_at);
+        CREATE INDEX gws_ea_browser_watch_job ON gws_ea_browser_watches(job_id, status);
+      `);
+
+      if (await db.hasTable('gws_ea_browser_watch_check_members')) {
+        await db.exec(
+          'DELETE FROM gws_ea_browser_watch_check_members WHERE watch_id NOT IN (SELECT id FROM gws_ea_browser_watches);',
+        );
+      }
+      if (await db.hasTable('gws_ea_browser_watch_notices')) {
+        await db.exec(
+          'DELETE FROM gws_ea_browser_watch_notices WHERE watch_id NOT IN (SELECT id FROM gws_ea_browser_watches);',
+        );
+      }
+      if (await db.hasTable('gws_ea_browser_watch_slot_claims')) {
+        await db.exec(
+          'DELETE FROM gws_ea_browser_watch_slot_claims WHERE watch_id NOT IN (SELECT id FROM gws_ea_browser_watches);',
+        );
+      }
+    }
+
+    if (await db.hasTable('gws_ea_browser_watch_job_claims')) {
+      await db.exec(`
+        CREATE TABLE gws_ea_browser_watch_job_claims_next (
+          job_id TEXT PRIMARY KEY REFERENCES gws_ea_browser_errands(id),
+          state TEXT NOT NULL CHECK(state IN ('available','committing','booked','unknown')),
+          watch_id TEXT REFERENCES gws_ea_browser_watches(id),
+          authority_id TEXT,
+          attempt_id TEXT,
+          request_id TEXT,
+          commit_started_at TEXT,
+          last_action_index INTEGER,
+          finished_at TEXT
+        );
+        INSERT INTO gws_ea_browser_watch_job_claims_next (
+          job_id, state, watch_id, authority_id, attempt_id, request_id,
+          commit_started_at, last_action_index, finished_at
+        )
+        SELECT
+          job_id, state,
+          CASE WHEN watch_id IN (SELECT id FROM gws_ea_browser_watches) THEN watch_id ELSE NULL END,
+          authority_id, attempt_id, request_id,
+          commit_started_at, last_action_index, finished_at
+        FROM gws_ea_browser_watch_job_claims
+        WHERE job_id IN (SELECT id FROM gws_ea_browser_errands);
+        DROP TABLE gws_ea_browser_watch_job_claims;
+        ALTER TABLE gws_ea_browser_watch_job_claims_next RENAME TO gws_ea_browser_watch_job_claims;
+      `);
+    }
+  },
+};

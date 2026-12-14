@@ -317,13 +317,13 @@ export const requestPrincipal = requestTool({
 export const watchPage = requestTool({
   name: 'watch_page',
   description:
-    'Create, list, or cancel a host-scheduled public-page availability watch for this errand. ' +
-    'The host monitors the public URL signed out without model polling and wakes this errand when availability changes (wake_to_confirm or wake_to_book within approved bounds and calendar availability). ' +
-    'Outcomes: armed, awaiting_principal, marked, cancelled, in_progress, refused (not_at_address, region_required, region_unmarkable, region_too_large, release_zone_unknown, venue_unavailable, terms_unavailable, terms_over_bounds). ' +
+    'Create, list, cancel, or rearm a host-scheduled public-page availability watch for this errand. ' +
+    'The host monitors the public URL signed out without model polling (checking Schema.org JSON-LD / OpenGraph availability first, then the targeted ARIA region with optional ignore_text / subtractive_selectors) and wakes this errand when availability changes (wake_to_confirm or upfront-approved wake_to_book within approved bounds and calendar availability). ' +
+    'Outcomes: armed, awaiting_principal, triggered, cancelled, in_progress, refused (not_at_address, region_required, region_unmarkable, region_too_large, release_zone_unknown, terms_over_bounds, spend_forbidden, off_site_redirect, blocked_address, personal_data). ' +
     NO_REPEAT,
   properties: {
-    operation: { type: 'string', enum: ['create', 'list', 'cancel'] },
-    watch_id: { type: 'string', description: 'Watch id for cancel or re-marking a missing region.' },
+    operation: { type: 'string', enum: ['create', 'list', 'cancel', 'rearm'] },
+    watch_id: { type: 'string', description: 'Watch id for cancel or rearm.' },
     site: { type: 'string', format: 'uri', description: 'Public URL to monitor.' },
     on_match: { type: 'string', enum: ['wake_to_confirm', 'wake_to_book'], default: 'wake_to_confirm' },
     venue: {

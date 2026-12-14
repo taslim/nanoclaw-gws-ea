@@ -26,14 +26,9 @@ const defaults: WatchSitePolicy = Object.freeze({
   principalQuietHours: [{ start: 3, end: 6 }],
   notifySenders: [],
 });
-const policies: Readonly<Record<string, WatchSitePolicy>> = Object.freeze({
-  'resy.com': { ...defaults },
-  'opentable.com': { ...defaults },
-  'exploretock.com': { ...defaults },
-});
-/** A site's `notifySenders` stay empty until its sender addresses are verified and reviewed as host policy. */
-export function watchSitePolicy(site: string): WatchSitePolicy {
-  return policies[site] ?? defaults;
+/** Every public site shares uniform politeness defaults; `notifySenders` stay empty until verified as host policy. */
+export function watchSitePolicy(_site: string): WatchSitePolicy {
+  return defaults;
 }
 function clockHour(at: number, timeZone: string): number {
   const parts = new Intl.DateTimeFormat('en-US', { timeZone, hour: '2-digit', hourCycle: 'h23' }).formatToParts(at);

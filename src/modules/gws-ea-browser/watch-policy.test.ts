@@ -219,3 +219,9 @@ it('never repeats an ordinary-cadence interval or drops below the site floor', (
     previous = interval;
   }
 });
+
+it('applies uniform site-agnostic politeness defaults across arbitrary domains', () => {
+  expect(watchSitePolicy('resy.com')).toEqual(watchSitePolicy('larder.example'));
+  expect(watchSitePolicy('opentable.com')).toEqual(watchSitePolicy('tickets.example'));
+  expect(watchSitePolicy('exploretock.com').notifySenders).toEqual([]);
+});

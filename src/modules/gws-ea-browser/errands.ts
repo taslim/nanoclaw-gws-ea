@@ -1472,21 +1472,53 @@ export class ErrandControlCoordinator {
           }
         }
 
-        if (validated.normalized.spend.mode === 'none' && (await this.db.hasTable('gws_ea_browser_watches'))) {
-          const armed = await this.db.all<{ id: string }>(
-            `SELECT id FROM gws_ea_browser_watches
-             WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','preparing')`,
+        if (await this.db.hasTable('gws_ea_browser_watches')) {
+          const nextSpend = validated.normalized.spend;
+          const activeWatches = await this.db.all<{
+            id: string;
+            bounds_json: string;
+            on_match?: string;
+          }>(
+            `SELECT * FROM gws_ea_browser_watches
+             WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','triggered','preparing')`,
             errand.id,
           );
-          for (const row of armed) cancelledWatchIds.push(row.id);
-          if (armed.length > 0) {
-            await this.db.run(
-              `UPDATE gws_ea_browser_watches
-               SET status = 'cancelled', updated_at = ?
-               WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','preparing')`,
-              at,
-              errand.id,
-            );
+          for (const row of activeWatches) {
+            // Confirm-only watches never commit spend or bookings.
+            if (row.on_match === 'wake_to_confirm') continue;
+            let cancelThis = nextSpend.mode === 'none';
+            if (!cancelThis && nextSpend.mode !== 'none') {
+              let maxTotalMinor = 0;
+              let watchCurrency = '';
+              try {
+                const parsed = JSON.parse(row.bounds_json) as {
+                  financial?: { maxTotalMinor?: number; currency?: string };
+                };
+                maxTotalMinor = parsed.financial?.maxTotalMinor ?? 0;
+                watchCurrency = (parsed.financial?.currency ?? '').toUpperCase();
+              } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+              }
+              if (nextSpend.mode === 'confirm_all' && maxTotalMinor > 0) {
+                cancelThis = true;
+              } else if (
+                nextSpend.mode === 'up_to' &&
+                maxTotalMinor > 0 &&
+                (watchCurrency !== nextSpend.currency.toUpperCase() || maxTotalMinor > nextSpend.maxMinor)
+              ) {
+                cancelThis = true;
+              }
+            }
+            if (cancelThis) {
+              cancelledWatchIds.push(row.id);
+              await this.db.run(
+                `UPDATE gws_ea_browser_watches
+                 SET status = 'cancelled', pending_request_id = NULL, updated_at = ?
+                 WHERE id = ?`,
+                at,
+                row.id,
+              );
+            }
           }
         }
       }

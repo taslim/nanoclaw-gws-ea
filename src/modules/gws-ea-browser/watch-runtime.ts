@@ -1,56 +1,42 @@
-import type { Page } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
+
 import { getSession } from '../../db/sessions.js';
-import { settleCookieBanners } from './cookie-banners.js';
+import type { BrowserExecutionContext } from './actions.js';
+import { browserAvailability } from './availability.js';
+import { credentialSiteHeldByOther, hasActiveTakeoverOnSite, SiteLeaseStore, type SiteLease } from './leases.js';
+import { registrableDomain } from './login-store.js';
+import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import {
   BrowserRefError,
-  invalidateBrowserRefs,
   disposeBrowserRefs,
   hasBrowserChallenge,
+  invalidateBrowserRefs,
   observedPageText,
   pinBrowserRefs,
-  snapshotBrowserStructure,
   type BrowserRef,
   type PinnedBrowserRef,
 } from './observe.js';
-import { browserPageReplayUrl, collectSecretFields, redactPageText } from './page-privacy.js';
-import {
-  credentialSiteHeldByOther,
-  hasActiveTakeoverOnSite,
-  browserSite,
-  SiteLeaseStore,
-  type SiteLease,
-} from './leases.js';
-import { merchantSignatureFor } from './merchant-read.js';
-import type { ReservationAvailability, ReservationPolicy } from './merchant-contract.js';
-import { browserAvailability } from './availability.js';
-import { registrableDomain } from './login-store.js';
-
-import type { BrowserQueue } from './queue.js';
-import type {
-  BrowserBatchResult,
-  BrowserExecutionContext,
-  BrowserOperationContext,
-  BrowserWatchExecutionContext,
-} from './actions.js';
-import type { BrowserSiteAccess } from './commit-classifier.js';
-import { executeBrowserBatch } from './executor.js';
 import { BrowserOperation } from './operation.js';
-import {
-  ariaNodes,
-  captureLocator,
-  checkpointUrl,
-  flatten,
-  locateStructured,
-  type StructuredBrowserLocator,
-} from './locators.js';
-import type { BrowserWatchCheckInput, BrowserWatchCheckResult } from './scheduler.js';
+import { browserPageReplayUrl, collectSecretFields, redactPageText } from './page-privacy.js';
+import type { BrowserQueue } from './queue.js';
+import type { BrowserWatchCheckInput } from './scheduler.js';
 import { withSignedOutBrowserPage } from './signed-out.js';
+import { waitForStableDom } from './vendor/settling.js';
 import { WATCH_REGION_TEXT_LIMIT } from './watch-policy.js';
+import {
+  currentPlaywrightVersion,
+  type GenericWatchCheckRead,
+  type StructuredOfferSnapshot,
+  type WatchConsentCookie,
+  type WatchRegionLocator,
+  type WatchRegionStep,
+} from './watch-state.js';
 
 const UNIT = String.raw`(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)`;
 const DURATION = String.raw`(?:\d{1,2}:\d{2}(?::\d{2})?|\d+\s*${UNIT}\b(?:\s*,?\s*(?:and\s+)?\d+\s*${UNIT}\b)*)`;
 const PEOPLE = String.raw`(?:people|persons?|others?|users?|guests?|diners?|visitors?|travell?ers?|shoppers?|customers?)`;
 const SINCE = String.raw`(?:today|this\s+week|(?:in\s+)?the\s+(?:last|past)\s+\d+\s+(?:hours?|days?))`;
+
 /**
  * Text in a region that changes on its own, never availability: stripped before the region is compared. A slot's own
  * time ("7:30 PM", "19:30") is availability and stays; a clock's is not.
@@ -82,24 +68,32 @@ const VOLATILE_REGION_TEXT: Readonly<Record<string, RegExp>> = {
     'giu',
   ),
 };
+
 const SEPARATOR = '[·•|,;–—]';
 const STRIPPED = '\u0000';
-/** Each volatile pattern with the separator before it, so "7:30 PM · 12 people viewing" leaves "7:30 PM". */
 const VOLATILE_SPANS = Object.values(VOLATILE_REGION_TEXT).map(
   (pattern) => new RegExp(`(?:\\s*${SEPARATOR})?\\s*(?:${pattern.source})`, pattern.flags),
 );
 
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
 /**
  * A region's accessibility snapshot as a watch compares it: its roles, names, states and text, without link addresses
- * (which carry sessions and cache keys) or volatile text. A line left with nothing but its role once its volatile text
- * is gone is dropped, so a counter that comes and goes changes nothing.
+ * (which carry sessions and cache keys), volatile text, or caller-supplied `ignoreText` literals.
  */
-export function normalizeWatchRegion(snapshot: string): string {
+export function normalizeWatchRegion(snapshot: string, ignoreText: readonly string[] = []): string {
+  const customSpans = ignoreText
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => new RegExp(`(?:\\s*${SEPARATOR})?\\s*(?:${escapeRegexLiteral(entry)})`, 'giu'));
+  const spans = customSpans.length > 0 ? [...VOLATILE_SPANS, ...customSpans] : VOLATILE_SPANS;
   const lines: string[] = [];
   for (const line of snapshot.split('\n')) {
     if (/^\s*- \/url:/u.test(line)) continue;
     let text = line;
-    for (const span of VOLATILE_SPANS) text = text.replace(span, STRIPPED);
+    for (const span of spans) text = text.replace(span, STRIPPED);
     if (text === line) {
       if (line.trim()) lines.push(line.trimEnd());
       continue;
@@ -117,353 +111,795 @@ export function normalizeWatchRegion(snapshot: string): string {
   return lines.join('\n');
 }
 
-/** Undefined when the page no longer shows the region where `region` locates it. */
-export async function readWatchRegion(
-  page: Page,
-  region: StructuredBrowserLocator,
-  checkMainUrl = true,
-): Promise<string | undefined> {
-  await collectSecretFields(page);
+export function canonicalWatchFrameUrl(rawUrl: string): string {
   try {
-    const target = await locateStructured(page, region, checkMainUrl);
-    // Default snapshots replace Playwright's ref map too; failures must leave earlier model refs stale.
-    invalidateBrowserRefs(page);
-    return normalizeWatchRegion(redactPageText(page, await target.ariaSnapshot({ timeout: 1_000 })));
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
   } catch (error) {
-    if (error instanceof Error) return undefined;
+    if (error instanceof TypeError) return rawUrl;
     throw error;
   }
 }
 
-/** Why arming refused an address: it does not show signed out what the agent saw, or the site is busy or refusing. */
-export type WatchAddressRefusal = { status: 'refused'; reason: 'not_at_address' | 'site_busy' | 'challenge' };
-
-export type WatchRegionMark =
-  | { status: 'marked'; region: StructuredBrowserLocator; text: string; address: string }
-  | { status: 'refused'; reason: 'stale_ref' | 'region_unmarkable' | 'region_too_large' }
-  | WatchAddressRefusal;
-
-/** Whether a watch's one batch reached its address: a check or an arming reads the page only then. */
-const loaded = (result: BrowserBatchResult): boolean => result.status === 'completed' || result.reason === 'navigated';
+type PlaywrightAriaRole = Parameters<Page['getByRole']>[0];
 
 /**
- * Loads a watch's address read-only in a signed-out page and reads it whole: the one batch arming and every check run,
- * with no recorded step and no click. Its observation ends the batch, so the page's full text is current.
+ * Extracts Schema.org JSON-LD (`offers.availability`, `price`, `priceCurrency`, `url`)
+ * and OpenGraph/product availability metadata before falling back to ARIA region diffing.
  */
-function loadWatchAddress(
-  context: BrowserOperationContext,
-  page: Page,
-  address: string,
-  siteAccess: BrowserSiteAccess,
-): Promise<BrowserBatchResult> {
-  return executeBrowserBatch(
-    context,
-    { actions: [{ kind: 'navigate', url: address }, { kind: 'observe' }] },
-    { page, readOnly: true, record: false, siteAccess },
-  );
+export async function extractStructuredAvailability(page: Page): Promise<StructuredOfferSnapshot | null> {
+  const raw = await page
+    .evaluate<StructuredOfferSnapshot | null>(
+      `(() => {
+        const normalizeAvailability = (value) => {
+          if (typeof value !== 'string') return null;
+          const trimmed = value.trim();
+          if (!trimmed) return null;
+          const schemaMatch = /^https?:\\/\\/schema\\.org\\/([A-Za-z0-9_]+)$/iu.exec(trimmed);
+          return schemaMatch ? schemaMatch[1] : trimmed;
+        };
+        const asText = (value) => {
+          if (typeof value === 'string') return value.trim() || null;
+          if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+          return null;
+        };
+        const INTERESTING_TYPES = new Set([
+          'product', 'offer', 'aggregateoffer', 'event', 'foodestablishment',
+          'restaurant', 'reservation', 'service', 'ticket', 'course', 'hotel', 'lodgingbusiness',
+        ]);
+        const hasInterestingType = (node) => {
+          const t = node['@type'];
+          if (typeof t === 'string') return INTERESTING_TYPES.has(t.toLowerCase());
+          if (Array.isArray(t)) return t.some((v) => typeof v === 'string' && INTERESTING_TYPES.has(v.toLowerCase()));
+          return false;
+        };
+        const offers = [];
+        const collectOffer = (offer) => {
+          if (!offer || typeof offer !== 'object' || Array.isArray(offer)) return;
+          const availability = normalizeAvailability(offer.availability);
+          const price = asText(offer.price ?? offer.lowPrice ?? offer.highPrice);
+          const currency = asText(offer.priceCurrency);
+          const url = asText(offer.url);
+          if (availability || price) {
+            offers.push({ availability, price, currency, url });
+          }
+        };
+        const visit = (node, depth) => {
+          if (!node || depth > 8) return;
+          if (Array.isArray(node)) {
+            for (const item of node) visit(item, depth + 1);
+            return;
+          }
+          if (typeof node !== 'object') return;
+          if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1);
+          if (node.offers) {
+            const list = Array.isArray(node.offers) ? node.offers : [node.offers];
+            for (const entry of list) collectOffer(entry);
+          } else if (hasInterestingType(node) && (node.availability !== undefined || node.price !== undefined)) {
+            collectOffer(node);
+          }
+        };
+        const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+        for (const script of scripts) {
+          const text = script.textContent;
+          if (!text || !text.trim()) continue;
+          try {
+            visit(JSON.parse(text), 0);
+          } catch {
+            // ignore malformed JSON-LD script blocks
+          }
+        }
+        if (offers.length === 1) return offers[0];
+        if (offers.length > 1) {
+          const availabilities = [...new Set(offers.map((o) => o.availability).filter(Boolean))].sort();
+          const firstWithPrice = offers.find((o) => o.price !== null) ?? offers[0];
+          return {
+            availability: availabilities.length > 0 ? availabilities.join(',') : null,
+            price: firstWithPrice.price,
+            currency: firstWithPrice.currency,
+            url: firstWithPrice.url,
+          };
+        }
+        const meta = (prop) => {
+          const el =
+            document.querySelector('meta[property="' + prop + '"]') ??
+            document.querySelector('meta[name="' + prop + '"]');
+          const content = el ? el.getAttribute('content') : null;
+          return content && content.trim() ? content.trim() : null;
+        };
+        const ogAvail = normalizeAvailability(meta('product:availability') ?? meta('og:availability'));
+        const ogPrice = meta('product:price:amount') ?? meta('og:price:amount');
+        const ogCurrency = meta('product:price:currency') ?? meta('og:price:currency');
+        const ogUrl = meta('og:url');
+        if (ogAvail || ogPrice) {
+          return { availability: ogAvail, price: ogPrice, currency: ogCurrency, url: ogUrl };
+        }
+        return null;
+      })()`,
+    )
+    .catch(() => null);
+
+  if (!raw) return null;
+  const redact = (value: string | null): string | null => (value === null ? null : redactPageText(page, value));
+  return {
+    availability: redact(raw.availability),
+    price: redact(raw.price),
+    currency: redact(raw.currency),
+    url: redact(raw.url),
+  };
 }
 
-/** The page's own address, query and fragment included, when it is on the watch's site and nothing in it is secret. */
+const CAPTURE_WATCH_REGION_EXPR = `(el) => {
+  if (!el || typeof el.tagName !== 'string') return null;
+  const LANDMARK_ROLES = new Set([
+    'main', 'region', 'dialog', 'article', 'complementary', 'navigation', 'form',
+  ]);
+  const SUPPORTED_ROLES = new Set([
+    ...LANDMARK_ROLES,
+    'list', 'listbox', 'listitem', 'table', 'grid', 'rowgroup',
+    'tablist', 'tabpanel', 'group', 'status', 'alert', 'button', 'link', 'heading',
+  ]);
+  const accessibleName = (node) => {
+    const labelledBy = node.getAttribute('aria-labelledby');
+    if (labelledBy) {
+      const text = labelledBy
+        .split(/\\s+/u)
+        .map((id) => node.ownerDocument.getElementById(id)?.textContent?.trim() ?? '')
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      if (text) return text.slice(0, 120);
+    }
+    const ariaLabel = node.getAttribute('aria-label')?.trim();
+    if (ariaLabel) return ariaLabel.slice(0, 120);
+    if (node.tagName === 'FIELDSET') {
+      const legend = node.querySelector(':scope > legend')?.textContent?.trim();
+      if (legend) return legend.slice(0, 120);
+    }
+    const title = node.getAttribute('title')?.trim();
+    if (title) return title.slice(0, 120);
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'button' || tag === 'a' || /^h[1-6]$/u.test(tag)) {
+      const text = node.textContent?.replace(/\\s+/gu, ' ').trim();
+      if (text && text.length <= 120) return text;
+    }
+    return undefined;
+  };
+  const implicitRole = (node, name) => {
+    const explicit = node.getAttribute('role')?.trim().split(/\\s+/u)[0]?.toLowerCase();
+    if (explicit && SUPPORTED_ROLES.has(explicit)) return explicit;
+    const tag = node.tagName.toLowerCase();
+    if (tag === 'main') return 'main';
+    if (tag === 'article') return 'article';
+    if (tag === 'aside') return 'complementary';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'form') return 'form';
+    if (tag === 'dialog') return 'dialog';
+    if (tag === 'section') return name ? 'region' : undefined;
+    if (tag === 'ul' || tag === 'ol') return 'list';
+    if (tag === 'li') return 'listitem';
+    if (tag === 'table') return 'table';
+    if (tag === 'button') return 'button';
+    if (tag === 'a' && node.hasAttribute('href')) return 'link';
+    if (/^h[1-6]$/u.test(tag)) return 'heading';
+    if (tag === 'fieldset') return 'group';
+    return undefined;
+  };
+  const nthInScope = (scope, candidate, role, name) => {
+    let index = 0;
+    const walker = candidate.ownerDocument.createTreeWalker(scope, 1);
+    let current = walker.nextNode();
+    while (current) {
+      const cName = accessibleName(current);
+      const cRole = implicitRole(current, cName);
+      if (cRole === role && (name === undefined || cName === name)) {
+        if (current === candidate) return index;
+        index += 1;
+      }
+      current = walker.nextNode();
+    }
+    return 0;
+  };
+
+  const targetName = accessibleName(el);
+  const targetRole = implicitRole(el, targetName);
+  if (!targetRole) return null;
+
+  const ancestorNodes = [];
+  let parent = el.parentElement;
+  while (parent) {
+    const pName = accessibleName(parent);
+    const pRole = implicitRole(parent, pName);
+    if (pRole && LANDMARK_ROLES.has(pRole)) {
+      ancestorNodes.unshift({ node: parent, role: pRole, ...(pName ? { name: pName } : {}) });
+    }
+    parent = parent.parentElement;
+  }
+
+  const landmarks = [];
+  let scope = el.ownerDocument;
+  for (const anc of ancestorNodes) {
+    const nth = nthInScope(scope, anc.node, anc.role, anc.name);
+    landmarks.push({ role: anc.role, ...(anc.name ? { name: anc.name } : {}), nth });
+    scope = anc.node;
+  }
+  const nth = nthInScope(scope, el, targetRole, targetName);
+  return { role: targetRole, ...(targetName ? { name: targetName } : {}), nth, landmarks };
+}`;
+
+const CAPTURE_WATCH_REGION_FN = new Function('el', `return (${CAPTURE_WATCH_REGION_EXPR})(el);`) as (
+  el: unknown,
+) => { role: string; name?: string; nth: number; landmarks: WatchRegionStep[] } | null;
+
+const APPLY_SUBTRACTIVE_FN = new Function(
+  'targetEl',
+  'selList',
+  `
+  const ATTR = 'data-gws-watch-prev-aria-hidden';
+  let changed = false;
+  for (const selector of selList) {
+    let matches;
+    try {
+      matches = targetEl.ownerDocument.querySelectorAll(selector);
+    } catch {
+      continue;
+    }
+    for (const node of matches) {
+      if (node === targetEl || node.contains(targetEl)) continue;
+      if (!node.hasAttribute(ATTR)) {
+        node.setAttribute(ATTR, node.getAttribute('aria-hidden') ?? '__NONE__');
+      }
+      node.setAttribute('aria-hidden', 'true');
+      changed = true;
+    }
+  }
+  return changed;
+`,
+) as (targetEl: unknown, selList: readonly string[]) => boolean;
+
+const RESTORE_SUBTRACTIVE_FN = new Function(
+  'targetEl',
+  `
+  const ATTR = 'data-gws-watch-prev-aria-hidden';
+  for (const node of targetEl.ownerDocument.querySelectorAll('[' + ATTR + ']')) {
+    const prev = node.getAttribute(ATTR);
+    node.removeAttribute(ATTR);
+    if (prev === '__NONE__' || prev === null) node.removeAttribute('aria-hidden');
+    else node.setAttribute('aria-hidden', prev);
+  }
+`,
+) as (targetEl: unknown) => void;
+
+/**
+ * Captures a minimal structural ARIA region locator (role, accessible name, nth, and ancestor landmark path)
+ * directly from a pinned DOM element handle without any legacy locator registry.
+ */
+export async function captureWatchRegionLocator(
+  page: Page,
+  target: PinnedBrowserRef,
+): Promise<WatchRegionLocator | undefined> {
+  const frameUrl = canonicalWatchFrameUrl(target.frame.url());
+  const extracted = await target.element.evaluate(CAPTURE_WATCH_REGION_FN).catch(() => null);
+
+  if (!extracted) return undefined;
+  const candidate: WatchRegionLocator = {
+    frameUrl,
+    role: extracted.role,
+    ...(extracted.name ? { name: extracted.name } : {}),
+    nth: extracted.nth,
+    landmarks: extracted.landmarks,
+  };
+  const verified = await locateWatchRegion(page, candidate);
+  return verified ? candidate : undefined;
+}
+
+function findWatchFrame(page: Page, frameUrl: string): Frame {
+  const frames = page.frames();
+  const exact = frames.find((frame) => !frame.isDetached() && canonicalWatchFrameUrl(frame.url()) === frameUrl);
+  return exact ?? page.mainFrame();
+}
+
+export async function locateWatchRegion(page: Page, locator: WatchRegionLocator): Promise<Locator | undefined> {
+  const frame = findWatchFrame(page, locator.frameUrl);
+  if (frame.isDetached()) return undefined;
+  let scope: Frame | Locator = frame;
+  for (const step of locator.landmarks) {
+    const next = scope
+      .getByRole(step.role as PlaywrightAriaRole, step.name ? { name: step.name, exact: true } : undefined)
+      .nth(step.nth);
+    const count = await next.count().catch(() => 0);
+    if (count > 0) scope = next;
+  }
+  const target = scope
+    .getByRole(locator.role as PlaywrightAriaRole, locator.name ? { name: locator.name, exact: true } : undefined)
+    .nth(locator.nth);
+  const count = await target.count().catch(() => 0);
+  return count > 0 ? target : undefined;
+}
+
+/**
+ * Reads a marked region's ARIA snapshot while reversibly applying optional `subtractiveSelectors`
+ * (`aria-hidden="true"` restored in `finally`), redacting secrets, and normalizing volatile + `ignoreText`.
+ */
+export async function readWatchRegionText(
+  page: Page,
+  locator: WatchRegionLocator,
+  options: {
+    readonly ignoreText?: readonly string[];
+    readonly subtractiveSelectors?: readonly string[];
+  } = {},
+): Promise<string | undefined> {
+  await collectSecretFields(page);
+  const target = await locateWatchRegion(page, locator);
+  if (!target) return undefined;
+
+  const selectors = (options.subtractiveSelectors ?? []).map((sel) => sel.trim()).filter(Boolean);
+  let targetHandle: ElementHandle | null = null;
+  let masked = false;
+  try {
+    if (selectors.length > 0) {
+      targetHandle = await target.elementHandle({ timeout: 1_500 }).catch(() => null);
+      if (targetHandle) {
+        masked = await targetHandle.evaluate(APPLY_SUBTRACTIVE_FN, selectors).catch(() => false);
+      }
+    }
+    invalidateBrowserRefs(page);
+    const rawSnapshot = await target.ariaSnapshot({ timeout: 2_000 });
+    return normalizeWatchRegion(redactPageText(page, rawSnapshot), options.ignoreText);
+  } catch (error) {
+    if (error instanceof Error) return undefined;
+    throw error;
+  } finally {
+    if (masked && targetHandle) {
+      await targetHandle.evaluate(RESTORE_SUBTRACTIVE_FN).catch(() => undefined);
+    }
+    await targetHandle?.dispose().catch(() => undefined);
+  }
+}
+
+const CONSENT_COOKIE_NAME =
+  /(?:consent|cookie|gdpr|ccpa|optanon|onetrust|cookiebot|cookieyes|cmplz|complianz|didomi|quantcast|euconsent|usprivacy|iubenda|borlabs|termly|civic|banner|notice|accept|dismiss|cmp)/iu;
+const AUTH_OR_SENSITIVE_COOKIE_NAME =
+  /(?:sess|session|auth|token|jwt|sid|csrf|xsrf|login|logged|user|account|uid|pass|secret|key|oauth|sso|id_token|access|refresh|cart|basket|checkout)/iu;
+
+/**
+ * Extracts strictly non-authenticated, non-HttpOnly consent/cookie-banner cookies for `site`
+ * so zero-LLM ephemeral guest polls do not get covered by a returning first-visit GDPR modal.
+ */
+export async function extractNonAuthConsentCookies(page: Page, site: string): Promise<WatchConsentCookie[]> {
+  const url = page.url();
+  if (!URL.canParse(url)) return [];
+  const cookies = await page
+    .context()
+    .cookies([url])
+    .catch(() => []);
+  const result: WatchConsentCookie[] = [];
+  for (const cookie of cookies) {
+    if (result.length >= 16) break;
+    if (cookie.httpOnly) continue;
+    if (!cookie.name || cookie.value.length > 2_048) continue;
+    if (!CONSENT_COOKIE_NAME.test(cookie.name) || AUTH_OR_SENSITIVE_COOKIE_NAME.test(cookie.name)) continue;
+    const host = cookie.domain.replace(/^\./u, '');
+    if (registrableDomain(`https://${host}`) !== site) continue;
+    result.push({
+      name: cookie.name,
+      value: cookie.value,
+      domain: cookie.domain,
+      path: cookie.path || '/',
+      expires: Number.isFinite(cookie.expires) ? cookie.expires : -1,
+      secure: cookie.secure,
+      sameSite: cookie.sameSite === 'Strict' || cookie.sameSite === 'None' ? cookie.sameSite : 'Lax',
+    });
+  }
+  return result;
+}
+
+const BLOCKING_STOPS: ReadonlySet<string> = new Set([
+  'challenge',
+  'blocked_address',
+  'sign_in_wall',
+  'off_site_redirect',
+]);
+
+/** Maps an unsuccessful watch read stop reason + full-page challenge scan to site backoff classification. */
+export function watchCheckFailure(
+  result: { readonly reason?: string },
+  page: Page,
+): Extract<GenericWatchCheckRead, { readonly status: 'blocked' | 'failed' | 'site_busy' }> {
+  if (result.reason === 'site_busy') return { status: 'site_busy' };
+  const blocked =
+    (result.reason !== undefined && BLOCKING_STOPS.has(result.reason)) || hasBrowserChallenge(observedPageText(page));
+  return {
+    status: blocked ? 'blocked' : 'failed',
+    ...(result.reason === 'off_site_redirect' ? { reason: 'off_site_redirect' } : {}),
+  };
+}
+
 function watchAddress(page: Page, site: string): string | undefined {
   const address = browserPageReplayUrl(page);
   return address && registrableDomain(address) === site ? address : undefined;
 }
 
-/**
- * Reads `address` as a check will, signed out and read-only, with the site held for the agent's job: arming refuses an
- * address that does not reach the state the agent saw. A page the site serves only after sign-in or a click reads
- * as `not_at_address`.
- */
-async function readAtAddress<T>(
-  context: BrowserExecutionContext,
+async function navigateSignedOutPinned(
+  page: Page,
   site: string,
   address: string,
-  read: (page: Page) => Promise<T | undefined>,
-): Promise<{ status: 'read'; value: T | undefined } | WatchAddressRefusal> {
-  const siteAccess: BrowserSiteAccess = async (url) => {
-    await context.assertActive();
-    if (registrableDomain(url.href) !== site) return 'blocked_address';
-    if (await hasActiveTakeoverOnSite(site, context.store.db)) return 'site_busy';
-    if (await credentialSiteHeldByOther(context.job.id, site)) return 'site_busy';
-    // The job takes the site as its own navigation would, and gives it up with its other sites.
-    const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, url.href);
-    await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:watch-address`);
-    return lease.acquired ? 'ordinary' : 'site_busy';
-  };
+  consentCookies: readonly WatchConsentCookie[],
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<
+  { readonly ok: true } | { readonly ok: false; readonly reason: 'off_site_redirect' | 'challenge' | 'failed' }
+> {
+  if (consentCookies.length > 0) {
+    await page
+      .context()
+      .addCookies(consentCookies.map((cookie) => ({ ...cookie, httpOnly: false })))
+      .catch(() => undefined);
+  }
+  let offSiteBlocked = false;
+  const guard = await ensureLeanNavigationGuard(page);
+  try {
+    await guard.runWithPolicy(
+      {
+        async beforeNavigate(url) {
+          if (url.protocol !== 'https:' || registrableSite(url.href) !== site) {
+            offSiteBlocked = true;
+            return 'deny';
+          }
+          return 'allow';
+        },
+      },
+      async () => {
+        await page.goto(address, {
+          waitUntil: 'domcontentloaded',
+          timeout: Math.max(1_000, Math.min(20_000, timeoutMs)),
+        });
+      },
+    );
+  } catch (error) {
+    if (offSiteBlocked) return { ok: false, reason: 'off_site_redirect' };
+    if (error instanceof Error) return { ok: false, reason: 'failed' };
+    throw error;
+  }
+  await waitForStableDom(page, { quietMs: 100, capMs: 600, signal }).catch(() => undefined);
+  const landed = page.url();
+  if (!landed.startsWith('https://') || registrableSite(landed) !== site) {
+    return { ok: false, reason: 'off_site_redirect' };
+  }
+  const pageText = await page
+    .locator('body')
+    .innerText({ timeout: 1_500 })
+    .catch(() => observedPageText(page));
+  if (hasBrowserChallenge(pageText) || hasBrowserChallenge(observedPageText(page))) {
+    return { ok: false, reason: 'challenge' };
+  }
+  return { ok: true };
+}
+
+export type GenericWatchSetupResult =
+  | {
+      readonly status: 'ready';
+      readonly address: string;
+      readonly playwrightVersion: string;
+      readonly schemaOffer: StructuredOfferSnapshot | null;
+      readonly region?: { readonly locator: WatchRegionLocator; readonly text: string };
+      readonly consentCookies: readonly WatchConsentCookie[];
+    }
+  | {
+      readonly status: 'refused';
+      readonly reason:
+        | 'stale_ref'
+        | 'region_required'
+        | 'region_unmarkable'
+        | 'region_too_large'
+        | 'not_at_address'
+        | 'site_busy'
+        | 'challenge'
+        | 'off_site_redirect';
+    };
+
+/**
+ * Prepares a generic availability watch during `watch_page(create)` or `watch_page(rearm)`:
+ * - Captures structural ARIA region locator (if a `region` ref was passed) and non-auth consent cookies from the live page.
+ * - Verifies signed-out replay on an ephemeral `guest` page with consent cookies injected and strict site pinning.
+ * - Extracts Schema.org JSON-LD / OpenGraph availability + filtered region baseline + current Playwright version.
+ */
+export async function prepareGenericWatchSetup(
+  context: BrowserExecutionContext,
+  input: {
+    readonly site: string;
+    readonly requestedUrl: string;
+    readonly region?: BrowserRef;
+    readonly ignoreText: readonly string[];
+    readonly subtractiveSelectors: readonly string[];
+  },
+): Promise<GenericWatchSetupResult> {
+  await context.assertActive();
+  const db = context.store.db;
+  if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
+  if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
+
+  const livePage = await context.page().catch(() => undefined);
+  let capturedLocator: WatchRegionLocator | undefined;
+  let liveSeenText: string | undefined;
+  let consentCookies: WatchConsentCookie[] = [];
+  let address = input.requestedUrl;
+
+  if (livePage && !livePage.isClosed()) {
+    const liveAddress = watchAddress(livePage, input.site);
+    if (liveAddress) {
+      consentCookies = await extractNonAuthConsentCookies(livePage, input.site);
+      if (input.region) address = liveAddress;
+    }
+  }
+
+  if (input.region) {
+    if (!livePage || livePage.isClosed()) return { status: 'refused', reason: 'stale_ref' };
+    let pinned;
+    try {
+      pinned = await pinBrowserRefs(livePage, [input.region]);
+    } catch (error) {
+      if (error instanceof BrowserRefError) return { status: 'refused', reason: 'stale_ref' };
+      throw error;
+    }
+    try {
+      const target = pinned.get(input.region.ref);
+      capturedLocator = target ? await captureWatchRegionLocator(livePage, target) : undefined;
+      liveSeenText = capturedLocator
+        ? await readWatchRegionText(livePage, capturedLocator, {
+            ignoreText: input.ignoreText,
+            subtractiveSelectors: input.subtractiveSelectors,
+          })
+        : undefined;
+      await context.assertActive();
+    } finally {
+      await disposeBrowserRefs(pinned);
+    }
+    if (!capturedLocator || liveSeenText === undefined) {
+      return { status: 'refused', reason: 'region_unmarkable' };
+    }
+    if (liveSeenText.length > WATCH_REGION_TEXT_LIMIT) {
+      return { status: 'refused', reason: 'region_too_large' };
+    }
+    const replay = watchAddress(livePage, input.site);
+    if (!replay) return { status: 'refused', reason: 'not_at_address' };
+    address = replay;
+  }
+
+  const lease = await new SiteLeaseStore(db).acquire(context.job.id, address);
+  await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:watch-setup`);
+  if (!lease.acquired) return { status: 'refused', reason: 'site_busy' };
+
+  const playwrightVersion = currentPlaywrightVersion();
   return withSignedOutBrowserPage(await context.runtime.connection(), async (signedOut) => {
     await context.assertActive();
-    const result = await loadWatchAddress(context, signedOut, address, siteAccess);
-    if (!loaded(result))
+    const nav = await navigateSignedOutPinned(
+      signedOut,
+      input.site,
+      address,
+      consentCookies,
+      context.remaining(),
+      context.signal,
+    );
+    if (!nav.ok) {
       return {
         status: 'refused' as const,
-        reason: result.reason === 'site_busy' || result.reason === 'challenge' ? result.reason : 'not_at_address',
+        reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
       };
-    const value = await read(signedOut);
-    await context.assertActive();
-    return { status: 'read' as const, value };
+    }
+    const schemaOffer = await extractStructuredAvailability(signedOut);
+    if (capturedLocator) {
+      const signedOutText = await readWatchRegionText(signedOut, capturedLocator, {
+        ignoreText: input.ignoreText,
+        subtractiveSelectors: input.subtractiveSelectors,
+      });
+      await context.assertActive();
+      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
+      if (signedOutText.length > WATCH_REGION_TEXT_LIMIT) {
+        return { status: 'refused' as const, reason: 'region_too_large' };
+      }
+      return {
+        status: 'ready' as const,
+        address,
+        playwrightVersion,
+        schemaOffer,
+        region: {
+          locator: { ...capturedLocator, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
+          text: signedOutText,
+        },
+        consentCookies,
+      };
+    }
+    if (!schemaOffer) {
+      return { status: 'refused' as const, reason: 'region_required' };
+    }
+    return {
+      status: 'ready' as const,
+      address,
+      playwrightVersion,
+      schemaOffer,
+      consentCookies,
+    };
   });
-}
-
-/** The marked element's structured locator, found again by its accessible role and name; undefined when none does. */
-async function captureWatchRegion(page: Page, target: PinnedBrowserRef): Promise<StructuredBrowserLocator | undefined> {
-  const snapshot = await snapshotBrowserStructure(page);
-  try {
-    return await captureLocator(target, flatten(ariaNodes(snapshot.tree)));
-  } catch (error) {
-    if (error instanceof Error) return undefined;
-    throw error;
-  }
 }
 
 /**
- * The region the agent marked from an observation ref, with the page's address: its structured locator, and its
- * normalized text as the address shows it signed out, which becomes the watch's baseline. The address must show the
- * region as the agent sees it; nothing on either page is pressed.
+ * Refreshes a watch's baseline during `watch_page(rearm)` when no new region ref is provided,
+ * loading the watch's pinned public URL signed out with its stored consent cookies and existing region locator.
  */
-export async function markWatchRegion(
+export async function refreshWatchBaseline(
   context: BrowserExecutionContext,
-  ref: BrowserRef,
-  site: string,
-): Promise<WatchRegionMark> {
-  await context.assertActive();
-  const page = await context.page();
-  let pinned;
-  try {
-    pinned = await pinBrowserRefs(page, [ref]);
-  } catch (error) {
-    if (error instanceof BrowserRefError) return { status: 'refused', reason: 'stale_ref' };
-    throw error;
-  }
-  let marked: { readonly region: StructuredBrowserLocator; readonly seen: string } | undefined;
-  try {
-    const target = pinned.get(ref.ref);
-    const region = target ? await captureWatchRegion(page, target) : undefined;
-    const seen = region ? await readWatchRegion(page, region) : undefined;
-    await context.assertActive();
-    if (region && seen) marked = { region, seen };
-  } finally {
-    await disposeBrowserRefs(pinned);
-  }
-  if (!marked) return { status: 'refused', reason: 'region_unmarkable' };
-  const { region, seen } = marked;
-  if (seen.length > WATCH_REGION_TEXT_LIMIT) return { status: 'refused', reason: 'region_too_large' };
-  const address = watchAddress(page, site);
-  if (!address) return { status: 'refused', reason: 'not_at_address' };
-  // A check finds the region on the page the address lands on, so that page, not the agent's, is where it is.
-  const read = await readAtAddress(context, site, address, async (signedOut) => {
-    const text = await readWatchRegion(signedOut, region, false);
-    return text === undefined ? undefined : { text, landed: checkpointUrl(signedOut.url()) };
-  });
-  if (read.status === 'refused') return read;
-  if (read.value?.text !== seen) return { status: 'refused', reason: 'not_at_address' };
-  return {
-    status: 'marked',
-    region: { ...region, frameUrls: [read.value.landed, ...region.frameUrls.slice(1)] },
-    text: read.value.text,
-    address,
-  };
-}
-
-/** A reader watch's venue as the host reads it on the agent's page, and the address that shows it signed out. */
-export interface BrowserWatchSetup {
-  status: 'ready';
-  availability: Extract<ReservationAvailability, { status: 'ready' }>;
-  policy?: ReservationPolicy;
-  address: string;
-}
-
-export async function readBrowserWatchSetup(
-  context: BrowserExecutionContext,
-  expected: {
-    site: string;
-    venue: { id: string; name: string };
-    partySize: number;
+  input: {
+    readonly site: string;
+    readonly address: string;
+    readonly region?: WatchRegionLocator;
+    readonly consentCookies: readonly WatchConsentCookie[];
+    readonly ignoreText: readonly string[];
+    readonly subtractiveSelectors: readonly string[];
   },
-): Promise<BrowserWatchSetup | WatchAddressRefusal | undefined> {
+): Promise<GenericWatchSetupResult> {
   await context.assertActive();
-  const page = await context.page();
-  if (browserSite(page.url()) !== expected.site) return undefined;
-  const signature = merchantSignatureFor(page);
-  const availability = await signature?.readAvailability?.(page, {
-    venueId: expected.venue.id,
-    partySize: expected.partySize,
-  });
-  const policy = await signature?.readReservationPolicy?.(page, expected.venue.id);
-  await context.assertActive();
-  if (availability?.status !== 'ready') return undefined;
-  const address = watchAddress(page, expected.site);
-  if (!address) return { status: 'refused', reason: 'not_at_address' };
-  const read = await readAtAddress(context, expected.site, address, async (signedOut) =>
-    merchantSignatureFor(signedOut)?.readAvailability?.(signedOut, {
-      venueId: expected.venue.id,
-      partySize: expected.partySize,
-    }),
-  );
-  if (read.status === 'refused') return read;
-  if (read.value?.status !== 'ready' || read.value.venue.id !== availability.venue.id)
-    return { status: 'refused', reason: 'not_at_address' };
-  return { status: 'ready', availability, ...(policy ? { policy } : {}), address };
-}
+  const db = context.store.db;
+  if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
+  if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
 
-/** Only a real pending checkout permits a second, signed-out read on this exact site. */
-async function pendingCheckout(queue: BrowserQueue, lease: SiteLease): Promise<boolean> {
-  if (lease.state !== 'purchase') return false;
-  const cards = await queue.store.db.all<{ facts_json: string }>(
-    "SELECT facts_json FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' AND expires_at > ?",
-    lease.job_id,
-    new Date().toISOString(),
-  );
-  return cards.some((card) => {
-    const facts: unknown = JSON.parse(card.facts_json);
-    return typeof facts === 'object' && facts !== null && 'site' in facts && facts.site === lease.site;
+  const playwrightVersion = currentPlaywrightVersion();
+  return withSignedOutBrowserPage(await context.runtime.connection(), async (signedOut) => {
+    await context.assertActive();
+    const nav = await navigateSignedOutPinned(
+      signedOut,
+      input.site,
+      input.address,
+      input.consentCookies,
+      context.remaining(),
+      context.signal,
+    );
+    if (!nav.ok) {
+      return {
+        status: 'refused' as const,
+        reason: nav.reason === 'challenge' || nav.reason === 'off_site_redirect' ? nav.reason : 'not_at_address',
+      };
+    }
+    const schemaOffer = await extractStructuredAvailability(signedOut);
+    if (input.region) {
+      const signedOutText = await readWatchRegionText(signedOut, input.region, {
+        ignoreText: input.ignoreText,
+        subtractiveSelectors: input.subtractiveSelectors,
+      });
+      await context.assertActive();
+      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
+      return {
+        status: 'ready' as const,
+        address: input.address,
+        playwrightVersion,
+        schemaOffer,
+        region: {
+          locator: { ...input.region, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
+          text: signedOutText,
+        },
+        consentCookies: input.consentCookies,
+      };
+    }
+    return {
+      status: 'ready' as const,
+      address: input.address,
+      playwrightVersion,
+      schemaOffer,
+      consentCookies: input.consentCookies,
+    };
   });
-}
-
-const BLOCKING_STOPS: ReadonlySet<string> = new Set(['challenge', 'blocked_address', 'sign_in_wall']);
-/**
- * A check that did not read its page: the site busy, refusing it, or otherwise failed. The whole page read decides
- * whether the site showed a challenge; the agent's cut of it may leave one out.
- */
-export function watchCheckFailure(
-  result: { readonly reason?: string },
-  page: Page,
-): Exclude<BrowserWatchCheckResult, { status: 'ready' }> {
-  if (result.reason === 'site_busy') return { status: 'site_busy' };
-  return {
-    status:
-      (result.reason !== undefined && BLOCKING_STOPS.has(result.reason)) || hasBrowserChallenge(observedPageText(page))
-        ? 'blocked'
-        : 'failed',
-  };
 }
 
 /**
- * A region check after its address loaded: the region's normalized text, or that the page or the region is gone. A
- * cookie banner left on the page, a challenge or an operational stop fails or blocks the check instead, so nothing the
- * site shows over the page asks the agent to mark it again.
+ * Zero-LLM steady-state watch check executed in an ephemeral signed-out `guest` page:
+ * injects isolated non-auth consent cookies, enforces site pinning, checks Schema.org JSON-LD / OpenGraph first,
+ * then diffs the targeted structural ARIA region with `ignoreText` and `subtractiveSelectors`.
  */
-async function readRegionCheck(
-  context: BrowserWatchExecutionContext,
-  page: Page,
-  region: StructuredBrowserLocator,
-  result: BrowserBatchResult,
-): Promise<BrowserWatchCheckResult> {
-  if (!loaded(result)) return watchCheckFailure(result, page);
-  if (hasBrowserChallenge(observedPageText(page))) return { status: 'blocked' };
-  const banner = await settleCookieBanners(page, {
-    scope: { jobId: context.job.id, db: context.store.db },
-    assertActive: context.assertActive,
-    remaining: context.remaining,
-  });
-  const covered = banner !== undefined && banner.status !== 'rejected';
-  const text = await readWatchRegion(page, region);
-  await context.assertActive();
-  if (text !== undefined) return { status: 'region_read', text };
-  if (covered) return { status: 'failed' };
-  // The address now lands elsewhere, such as a redirect, or the page it lands on no longer shows the region.
-  return {
-    status: 'region_missing',
-    reason: checkpointUrl(page.url()) === region.frameUrls[0] ? 'region_not_found' : 'route_changed',
-  };
-}
-
-/** Model-free: the check runs under its watch-check id and inserts no tool request of its own. */
 export async function runBrowserWatchCheck(
   queue: BrowserQueue,
   input: BrowserWatchCheckInput,
   signal: AbortSignal,
-): Promise<BrowserWatchCheckResult> {
+): Promise<GenericWatchCheckRead> {
   const db = queue.store.db;
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'site_busy' };
   if (await credentialSiteHeldByOther(input.jobId, input.site)) return { status: 'site_busy' };
   const initial = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
-  if (initial && initial.job_id !== input.jobId && !(await pendingCheckout(queue, initial)))
-    return { status: 'site_busy' };
-  const locked = await queue.tryWithJobLocks([input.jobId, ...(initial ? [initial.job_id] : [])], () =>
-    queue.runtime.withActivity(async (): Promise<BrowserWatchCheckResult> => {
-      const job = await queue.store.getJob(input.jobId);
-      const session = job ? await getSession(job.browser_session_id) : undefined;
-      if (!job || !session || session.status !== 'active') return { status: 'failed' };
+  if (initial && initial.job_id !== input.jobId) return { status: 'site_busy' };
+
+  const locked = await queue.tryWithJobLocks([input.jobId], () =>
+    queue.runtime.withActivity(async (): Promise<GenericWatchCheckRead> => {
+      const errand = (await db.hasTable('gws_ea_browser_errands'))
+        ? await db.get<{ id: string; browser_session_id: string | null; controller: string }>(
+            'SELECT id, browser_session_id, controller FROM gws_ea_browser_errands WHERE id = ?',
+            input.jobId,
+          )
+        : undefined;
+      const job = !errand ? await queue.store.getJob(input.jobId) : undefined;
+      const sessionId = errand?.browser_session_id ?? job?.browser_session_id ?? undefined;
+      const session = sessionId ? await getSession(sessionId) : undefined;
+      const liveErrand = errand
+        ? errand.controller !== 'completed' && errand.controller !== 'cancelled'
+        : Boolean(job && !job.cancelled);
+      if (!liveErrand || !session || session.status !== 'active') return { status: 'failed' };
+
       const operation = new BrowserOperation(Date.now() + 90_000, undefined, signal);
       let temporaryLease = false;
       const assertActive = async (): Promise<void> => {
         operation.assertActive();
-        const current = await db.get<{ cancelled: number; cancel_requested: number }>(
-          'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-          job.id,
-        );
         const check = await db.get<{ finished_at: string | null }>(
           'SELECT finished_at FROM gws_ea_browser_watch_checks WHERE id = ?',
           input.id,
         );
-        if (
-          !current ||
-          current.cancelled ||
-          current.cancel_requested ||
-          !check ||
-          check.finished_at ||
-          !(await browserAvailability()).available
-        )
+        if (!check || check.finished_at || !(await browserAvailability()).available) {
           throw new Error('Watch check is no longer active');
+        }
         operation.assertActive();
       };
-      const siteAccess = async (url: URL): Promise<'ordinary' | 'site_busy' | 'blocked_address'> => {
-        await assertActive();
-        if (registrableDomain(url.href) !== input.site) return 'blocked_address';
-        if (await hasActiveTakeoverOnSite(input.site, db)) return 'site_busy';
-        if (await credentialSiteHeldByOther(input.jobId, input.site)) return 'site_busy';
-        const lease = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
-        if (lease) {
-          if (lease.job_id === input.jobId) return 'ordinary';
-          return initial?.job_id === lease.job_id && (await pendingCheckout(queue, lease)) ? 'ordinary' : 'site_busy';
-        }
-        const acquired = await queue.leases.acquire(input.jobId, url.href);
-        temporaryLease ||= acquired.acquired;
-        return acquired.acquired ? 'ordinary' : 'site_busy';
-      };
+
       try {
         await assertActive();
-        const outcome = await operation.run<BrowserWatchCheckResult>(async () =>
+        const lease = await db.get<SiteLease>('SELECT * FROM gws_ea_browser_site_leases WHERE site = ?', input.site);
+        if (!lease) {
+          const acquired = await queue.leases.acquire(input.jobId, input.address);
+          if (!acquired.acquired) return { status: 'site_busy' };
+          temporaryLease = true;
+        } else if (lease.job_id !== input.jobId) {
+          return { status: 'site_busy' };
+        }
+
+        const outcome = await operation.run<GenericWatchCheckRead>(async () =>
           withSignedOutBrowserPage(await queue.runtime.connection(), async (signedOut) => {
             operation.ownPage(signedOut);
             await assertActive();
-            const context: BrowserWatchExecutionContext = {
-              kind: 'watch_check',
-              job,
-              session,
-              check: { id: input.id },
-              store: queue.store,
-              runtime: queue.runtime,
-              signal: operation.signal,
-              deadline: operation.deadline,
-              page: async () => {
-                await assertActive();
-                return signedOut;
-              },
-              assertActive,
-              remaining: operation.remaining,
-              wakeWaiters: (ids, eventId) => queue.wakeWaiters(ids, eventId),
-            };
-            const result = await loadWatchAddress(context, signedOut, input.address, siteAccess);
-            if (input.region) return readRegionCheck(context, signedOut, input.region, result);
-            if (!loaded(result)) return watchCheckFailure(result, signedOut);
-            const availability = await merchantSignatureFor(signedOut)?.readAvailability?.(signedOut, {
-              venueId: input.venueId,
-              partySize: input.partySize,
-            });
+            const nav = await navigateSignedOutPinned(
+              signedOut,
+              input.site,
+              input.address,
+              input.consentCookies,
+              operation.remaining(),
+              operation.signal,
+            );
+            if (!nav.ok) {
+              if (nav.reason === 'off_site_redirect') return { status: 'blocked', reason: 'off_site_redirect' };
+              if (nav.reason === 'challenge') return { status: 'blocked', reason: 'challenge' };
+              return { status: 'failed' };
+            }
+            const schemaOffer = await extractStructuredAvailability(signedOut);
+            let regionText: string | null = null;
+            let regionMissingReason: 'region_not_found' | 'route_changed' | undefined;
+            if (input.region) {
+              const read = await readWatchRegionText(signedOut, input.region, {
+                ignoreText: input.ignoreText,
+                subtractiveSelectors: input.subtractiveSelectors,
+              });
+              if (read !== undefined) {
+                regionText = read;
+              } else {
+                regionMissingReason =
+                  canonicalWatchFrameUrl(signedOut.url()) === input.region.frameUrl
+                    ? 'region_not_found'
+                    : 'route_changed';
+              }
+            }
             await assertActive();
-            return availability?.status === 'ready'
-              ? { status: 'ready', availability }
-              : { status: availability?.status === 'blocked' ? 'blocked' : 'failed' };
+            return {
+              status: 'checked',
+              playwrightVersion: currentPlaywrightVersion(),
+              schemaOffer,
+              regionText,
+              ...(regionMissingReason ? { regionMissingReason } : {}),
+            };
           }),
         );
         return 'value' in outcome ? outcome.value : { status: 'failed' };
+        // eslint-disable-next-line no-catch-all/no-catch-all -- every unexpected check failure maps to failed for site backoff
       } catch {
         return { status: 'failed' };
       } finally {
         await operation.finish();
-        if (temporaryLease)
+        if (temporaryLease) {
           await queue.wakeWaiters(await queue.leases.release(input.jobId, input.site), `watch-check-${input.id}`);
+        }
       }
     }),
   );

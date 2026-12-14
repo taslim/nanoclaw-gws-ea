@@ -73,6 +73,13 @@ import {
 import { type BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { settleAfterAction } from './vendor/settling.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
+import {
+  boundsOf,
+  checkWatchWindowsCalendar,
+  getBrowserWatch,
+  type WatchBounds,
+  type WatchRow,
+} from './watch-state.js';
 
 export const PURCHASE_APPROVAL = 'browser_purchase';
 
@@ -717,6 +724,54 @@ export async function executeBrowserPurchase(
             return { status: 'stopped', reason: 'not_actionable', cause: 'ref_not_found', repeat_safe: true };
           }
 
+          const watchId = typeof payload.watch_id === 'string' ? payload.watch_id : undefined;
+          let matchedWatch: WatchRow | undefined;
+          let matchedWatchBounds: WatchBounds | undefined;
+          if (watchId && (await db.hasTable('gws_ea_browser_watches'))) {
+            matchedWatch = await getBrowserWatch(watchId, db);
+            if (matchedWatch) {
+              if (
+                matchedWatch.job_id !== context.job.id ||
+                matchedWatch.site.toLowerCase() !== checkoutSite.toLowerCase() ||
+                matchedWatch.on_match !== 'wake_to_book'
+              ) {
+                return {
+                  status: 'stopped',
+                  reason: 'blocked_policy',
+                  cause: 'watch_site_mismatch',
+                  detail: PAY_MESSAGES.watchSiteMismatch,
+                  repeat_safe: false,
+                };
+              }
+              matchedWatchBounds = boundsOf(matchedWatch);
+              if (
+                matchedWatchBounds.financial &&
+                (declared.currency.toUpperCase() !== matchedWatchBounds.financial.currency.toUpperCase() ||
+                  declared.totalMinor > matchedWatchBounds.financial.maxTotalMinor)
+              ) {
+                return {
+                  status: 'stopped',
+                  reason: 'needs_principal',
+                  cause: 'terms_over_bounds',
+                  detail: PAY_MESSAGES.watchTermsOverBounds,
+                  repeat_safe: false,
+                };
+              }
+              if (matchedWatchBounds.windows.length > 0) {
+                const calStatus = await checkWatchWindowsCalendar(matchedWatchBounds);
+                if (calStatus !== 'free') {
+                  return {
+                    status: 'stopped',
+                    reason: 'blocked_policy',
+                    cause: calStatus,
+                    detail: PAY_MESSAGES.watchCalendarBlocked,
+                    repeat_safe: false,
+                  };
+                }
+              }
+            }
+          }
+
           // Pre-approval visual alignment verification via judge.ts before contacting Link.
           const formatted = `${formatMoney(declared.totalMinor, declared.currency)} ${declared.currency}`;
           const declaredPaymentPayload: Record<string, unknown> = {
@@ -741,6 +796,7 @@ export async function executeBrowserPurchase(
               page,
               targetRef: targetRef.ref,
               declaredPayment: declaredPaymentPayload,
+              ...(matchedWatchBounds ? { watchBounds: matchedWatchBounds as unknown as Record<string, unknown> } : {}),
               expectedTerms: {
                 currency: declared.currency,
                 totalMinor: declared.totalMinor,
@@ -804,7 +860,6 @@ export async function executeBrowserPurchase(
             }
           }
 
-          const watchId = typeof payload.watch_id === 'string' ? payload.watch_id : undefined;
           const surface = await inspectPaymentSurface(page, target.element, {
             checkoutSite,
             allowSteeringToken: true,
@@ -832,8 +887,13 @@ export async function executeBrowserPurchase(
             },
           };
 
-          // Watch-bound $0 or merchant-saved-card wake_to_book commit with upfront watch approval.
-          if (!surface && watchId && declared.totalMinor === 0) {
+          // Watch-bound $0 or upfront-approved merchant-saved-card wake_to_book commit.
+          const watchCoversSavedCard =
+            matchedWatch !== undefined &&
+            matchedWatch.approval_id !== null &&
+            matchedWatchBounds?.financial !== undefined &&
+            declared.totalMinor <= matchedWatchBounds.financial.maxTotalMinor;
+          if (!surface && watchId && (declared.totalMinor === 0 || watchCoversSavedCard)) {
             return await executeWatchBoundBookingCommit(context, page, target, facts, watchId);
           }
 

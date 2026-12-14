@@ -681,6 +681,28 @@ export class ErrandCockpitManager {
     }
   }
 
+  /** Pushes an inline watch availability alert to connected clients without disturbing live control. */
+  broadcastWatchAlert(alert: {
+    readonly errandId: string;
+    readonly watchId: string;
+    readonly site: string;
+    readonly summary: string;
+    readonly detectedAt: string;
+  }): void {
+    const cockpit = this.cockpits.get(alert.errandId);
+    if (!cockpit) return;
+    const payload = {
+      type: 'watch_alert',
+      watchId: alert.watchId,
+      site: alert.site,
+      summary: alert.summary,
+      detectedAt: alert.detectedAt,
+    };
+    for (const client of cockpit.clients.values()) {
+      sendJson(client.ws, payload);
+    }
+  }
+
   /** Resolves a pending native filechooser on the live errand page with host-staged files. */
   async resolveFileChooser(input: {
     readonly errandId: string;
