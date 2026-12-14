@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { parseIsoTimestamp } from '../model.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
@@ -33,6 +33,39 @@ describe('SQLite mailbox canonical serialization', () => {
       content: '{"action":"relay_code","code":"123456"}',
     });
     expect(outbound.getOutboundMessage('missing')).toBeUndefined();
+  });
+
+  it('reopens a settled mailbox at its delivery boundary without reloading either history', async () => {
+    const mailbox = new SqliteAgentMailbox();
+    const key = { agentGroupId: 'mailbox-settled-test', sessionId: 'job' };
+    mailbox.prepare(key);
+    try {
+      await mailbox.session(key, async (session) => {
+        await session.writeDirect({
+          id: 'sent',
+          kind: 'chat',
+          channelType: 'test',
+          platformId: 'room',
+          threadId: null,
+          content: '{}',
+        });
+        session.markDelivered('sent', null);
+        expect(session.getPendingDeliveries()).toEqual({ pending: [], firstDelivery: false });
+      });
+      const prepared = vi.spyOn(Database.prototype, 'prepare');
+      try {
+        await mailbox.session(key, (session) => {
+          expect(session.getPendingDeliveries()).toEqual({ pending: [], firstDelivery: false });
+        });
+        const queries = prepared.mock.calls.map(([sql]) => sql);
+        expect(queries).toContainEqual(expect.stringMatching(/FROM messages_out WHERE seq > \?/));
+        expect(queries).not.toContainEqual(expect.stringMatching(/SELECT message_out_id FROM delivered\s*$/));
+      } finally {
+        prepared.mockRestore();
+      }
+    } finally {
+      await mailbox.destroy(key);
+    }
   });
 
   it('reads the latest delivered chat to the requested agent', async () => {

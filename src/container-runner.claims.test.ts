@@ -23,9 +23,11 @@ vi.mock('./drivers/index.js', () => ({
 import {
   abortGatewaySessionObservers,
   adoptRunningSessions,
+  _resetAdoptionRetryStateForTesting,
   _setFinishFenceScheduleForTesting,
   isContainerRunning,
   killContainer,
+  retryPendingAdoptions,
 } from './container-runner.js';
 import { type GatewaySessionInput, resetGatewayProvider } from './gateway-providers/index.js';
 const release = vi.fn(async () => {});
@@ -36,7 +38,7 @@ const ensure = vi.fn(async (_input: GatewaySessionInput) => ({
   release,
 }));
 const reapOrphans = vi.fn(async () => {});
-import { getSessionClaim } from './db/coordination.js';
+import { getSessionClaim, registerHostInstance, tryClaimSession } from './db/coordination.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession } from './db/index.js';
 import { createPendingQuestion, getPendingQuestion } from './db/sessions.js';
 import { onContainerStopped } from './host-lifecycle.js';
@@ -107,6 +109,7 @@ class AutoRemovingCli extends FakeCli {
 }
 
 beforeEach(async () => {
+  _resetAdoptionRetryStateForTesting();
   snapshots.length = 0;
   stopped.mockClear();
   release.mockClear();
@@ -141,6 +144,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   // Drain any runtime left registered so cross-test state cannot leak.
   if (isContainerRunning('sess-1')) {
     killContainer('sess-1', 'test-teardown');
@@ -151,6 +155,61 @@ afterEach(async () => {
 });
 
 describe('session claim lifecycle', () => {
+  it('does not retry an unfinished stop after a live peer claims the session', async () => {
+    const handle = fakeHandle('sess-1', 'container-a');
+    const stop = vi.spyOn(handle, 'stop').mockRejectedValueOnce(new Error('offline'));
+    snapshots.push({ handle, phase: 'running' });
+    ensure.mockRejectedValueOnce(new Error('cannot adopt'));
+    expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 0 });
+    await registerHostInstance({
+      instanceId: 'peer',
+      installId: 'test-install',
+      now: now(),
+      leaseExpiresAt: '2999-01-01T00:00:00.000Z',
+    });
+    expect(await tryClaimSession({ sessionId: 'sess-1', instanceId: 'peer', expectedIncarnation: 1, now: now() })).toBe(
+      2,
+    );
+    await retryPendingAdoptions();
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect((await getSessionClaim('sess-1'))?.claimed_by).toBe('peer');
+  });
+
+  it.each(['startup', 'retry'])(
+    'retains an incomplete gateway teardown after the agent disappears during %s',
+    async (when) => {
+      const cli = new FakeCli('docker');
+      const agent = 'a'.repeat(64);
+      const proxy = 'b'.repeat(64);
+      const network = 'c'.repeat(64);
+      cli.responses = [
+        {
+          match: /^ps -a/,
+          output: `agent|running|ag-1|sess-1|agent|${agent}\nproxy|running|ag-1|sess-1|proxy|${proxy}`,
+        },
+        { match: /^network inspect /, throws: 'Cannot connect to the Docker daemon', once: true },
+        { match: /^network inspect /, output: `${network}|${proxy}` },
+      ];
+      const driver = withSessionEvents(new DockerSessionDriver({ ...FIXTURE_POLICY, cli }));
+      snapshots.push(...(await driver.listSessions('test-install')));
+      if (when === 'retry') {
+        const coordination = await import('./db/coordination.js');
+        vi.spyOn(coordination, 'tryClaimSession').mockRejectedValueOnce(new Error('store unavailable'));
+      }
+      ensure.mockRejectedValueOnce(new Error('gateway unavailable'));
+      expect(await adoptRunningSessions()).toEqual({ adopted: 0, stopped: 0 });
+      if (when === 'retry') await retryPendingAdoptions();
+      expect(cli.joined()).toContain(`rm --force ${agent}`);
+      expect(cli.joined()).not.toContain(`rm --force ${proxy}`);
+      snapshots.length = 0;
+      await retryPendingAdoptions();
+      expect(cli.joined().slice(-2)).toEqual([`rm --force ${proxy}`, `network rm ${network}`]);
+      expect(cli.joined().filter((call) => call === `rm --force ${agent}`)).toHaveLength(1);
+      expect((await getSessionClaim('sess-1'))?.claimed_by).toBeNull();
+      expect(ensure).toHaveBeenCalledOnce();
+    },
+  );
+
   it('adoption shadow-claims the session and finalization releases it', async () => {
     snapshots.push({ handle: fakeHandle('sess-1', 'container-a'), phase: 'running' } as SupervisedSnapshot);
     const { adopted } = await adoptRunningSessions();

@@ -22,11 +22,16 @@ vi.mock('./log.js', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() },
 }));
 
-import { isContainerRunning, wakeContainer } from './container-runner.js';
+import { restartAgentGroupContainers } from './container-restart.js';
+import { isContainerRunning, killContainer, wakeContainer } from './container-runner.js';
 import { getSessionClaim } from './db/coordination.js';
 import { ensureContainerConfig } from './db/container-configs.js';
 import { initTestDb, closeDb, runMigrations, createAgentGroup, createSession } from './db/index.js';
 import { updateSession } from './db/sessions.js';
+import { DockerSessionDriver } from './drivers/docker-driver.js';
+import { FakeCli } from './drivers/fake-cli.js';
+import { withSessionEvents } from './drivers/session-events.js';
+import { FIXTURE_POLICY, fixtureSpecWithAux } from './drivers/spec-fixture.js';
 import { asFailureError, deniedByPolicy } from './drivers/types.js';
 import { resetGatewayProvider } from './gateway-providers/index.js';
 import { log } from './log.js';
@@ -79,6 +84,43 @@ afterEach(async () => {
 });
 
 const RETRY_WARNING = 'wakeContainer failed — host-sweep will retry';
+
+it('starts a fresh agent for a restart message received during auxiliary startup', async () => {
+  const cli = new FakeCli();
+  cli.responses = [
+    { match: /^inspect /, throws: 'No such object' },
+    { match: /^network create /, output: 'a'.repeat(64) },
+    { match: /^create .*egress-proxy /, output: 'b'.repeat(64) },
+    { match: /^create /, output: 'c'.repeat(64), once: true },
+    { match: /^create /, output: 'd'.repeat(64) },
+  ];
+  const spec = fixtureSpecWithAux();
+  for (const container of spec.containers) container.mounts = [];
+  const driver = withSessionEvents(new DockerSessionDriver({ ...FIXTURE_POLICY, cli }));
+  prepare.mockImplementation(() => driver.prepare(spec));
+  let resume!: () => void;
+  const barrier = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  cli.beforeRun = ([command]) => (command === 'start' ? barrier : undefined);
+  const waking = wakeContainer(session());
+  try {
+    await vi.waitFor(() => expect(cli.callMatching(/^start /)).toBeDefined());
+    expect(await restartAgentGroupContainers('ag-1', 'restart', 'Resume here.')).toBe(1);
+    resume();
+    expect(await waking).toBe(false);
+    await vi.waitFor(() =>
+      expect(cli.started.filter(({ args }) => args[0] === 'start').map(({ args }) => args.at(-1))).toEqual([
+        'd'.repeat(64),
+      ]),
+    );
+    expect(prepare).toHaveBeenCalledTimes(2);
+  } finally {
+    resume();
+    killContainer('sess-1', 'cleanup');
+    await vi.waitFor(() => expect(isContainerRunning('sess-1')).toBe(false));
+  }
+});
 
 describe('wakeContainer when the driver refuses the start', () => {
   it('adds an error naming the cause of a policy refusal, after the unchanged retry warning', async () => {

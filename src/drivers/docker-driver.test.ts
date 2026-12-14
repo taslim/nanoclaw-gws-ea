@@ -292,6 +292,21 @@ describe('spec realization', () => {
     await expect(driver().prepare(fixtureSpec())).rejects.toMatchObject({ kind: 'spec-invalid', retryable: false });
     expect(cli.callMatching(/^create /)).toBeUndefined();
   });
+
+  it('retains the mount diagnostic when a source disappears during private network setup', async () => {
+    const spec = fixtureSpecWithAux();
+    const missing = spec.containers[1].mounts[0].hostPath;
+    cli.beforeRun = ([command, action]) => {
+      if (command === 'network' && action === 'create') vi.mocked(fs.existsSync).mockReturnValueOnce(false);
+    };
+    await expect(driver().prepare(spec)).rejects.toMatchObject({
+      kind: 'spec-invalid',
+      retryable: false,
+      detail: `mount source missing: ${missing}`,
+    });
+    expect(cli.callMatching(/^create /)).toBeUndefined();
+    expect(cli.joined().at(-1)).toBe(`network rm ${networkId}`);
+  });
 });
 
 describe('spec validation', () => {
@@ -399,24 +414,90 @@ describe('failure normalization', () => {
     await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
     expect(cli.joined().slice(-2)).toEqual([`rm --force ${auxiliaryId}`, `network rm ${networkId}`]);
   });
+
+  it.each([
+    ['spike|g1|s1|session-network', 'nanoclaw-v2-agent-one-1700000000000', 0, true],
+    ['spike|g1|s1|session-network', 'another-attempt', 0, false],
+    ['spike|g1|s1|session-network', 'nanoclaw-v2-agent-one-1700000000000', 1, false],
+    ['spike|g1|s2|session-network', 'nanoclaw-v2-agent-one-1700000000000', 0, false],
+    ['spike|g1|s1|gateway', 'nanoclaw-v2-agent-one-1700000000000', 0, false],
+  ] as const)(
+    'recovers only the empty network from a lost create (%s, %s, %d)',
+    async (labels, lineage, count, owned) => {
+      cli.responses.unshift(
+        { match: /^network create /, throws: 'timed out', once: true },
+        { match: /^network inspect /, output: `${labels}|${networkId}|${lineage}|${count}` },
+      );
+      const runtime = driver();
+      await expect(runtime.prepare(fixtureSpecWithAux())).rejects.toThrow();
+      expect(cli.joined().filter((call) => call.startsWith('network rm '))).toEqual(
+        owned ? [`network rm ${networkId}`] : [],
+      );
+      if (owned) await expect(runtime.prepare(fixtureSpecWithAux())).resolves.toMatchObject({ name: 'ncl-spike-s1' });
+    },
+  );
+
+  it('rechecks a lost allocation before the next wake if the daemon went offline', async () => {
+    const previous = fixtureSpecWithAux();
+    const next = fixtureSpecWithAux({ labels: { 'nanoclaw-container-name': 'new-attempt' } });
+    cli.responses.unshift(
+      { match: /^network create /, throws: 'timed out', once: true },
+      { match: /^network inspect /, throws: 'Cannot connect to the Docker daemon', once: true },
+      {
+        match: /^network inspect /,
+        output: `spike|g1|s1|session-network|${networkId}|${previous.labels['nanoclaw-container-name']}|0`,
+      },
+    );
+    const runtime = driver();
+    await expect(runtime.prepare(previous)).rejects.toThrow();
+    await runtime.prepare(next);
+    expect(cli.joined().filter((call) => /^network (create|rm) /.test(call))).toEqual([
+      expect.stringMatching(/^network create /),
+      `network rm ${networkId}`,
+      expect.stringMatching(/^network create /),
+    ]);
+  });
+
+  it.each(['missing gateway', 'failed create'])(
+    'retries an interrupted network removal before replacement after a %s',
+    async (failure) => {
+      cli.responses.unshift({ match: /^network rm /, throws: 'Cannot connect to the Docker daemon', once: true });
+      if (failure === 'missing gateway') {
+        cli.responses.unshift(
+          { match: /^inspect /, output: `spike|g1|s1|agent|${agentId}`, once: true },
+          { match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${agentId}` },
+          { match: /^network inspect /, output: `${networkId}|${agentId}` },
+        );
+      } else {
+        cli.responses.unshift({ match: /^create /, throws: 'Cannot connect to the Docker daemon', once: true });
+      }
+      const runtime = driver();
+      await expect(runtime.prepare(fixtureSpecWithAux())).rejects.toThrow();
+      const attempts = () => cli.joined().filter((call) => call === `network rm ${networkId}`);
+      expect(attempts()).toHaveLength(1);
+      cli.beforeRun = ([cmd, action]) => {
+        if (cmd === 'network' && action === 'create' && attempts().length < 2)
+          throw new Error('network already exists');
+      };
+      await expect(runtime.prepare(fixtureSpecWithAux())).resolves.toMatchObject({ name: 'ncl-spike-s1' });
+      expect(attempts()).toHaveLength(2);
+    },
+  );
 });
 
 describe('lifecycle', () => {
   it('lets timers run during a 500 ms create and stop', async () => {
     const node = realCli(process.execPath);
+    const progress: string[] = [];
     cli.beforeRun = async ([command]) => {
-      if (command === 'create' || command === 'stop') await node.run(['-e', 'setTimeout(() => {}, 500)']);
+      if (command !== 'create' && command !== 'stop') return;
+      setTimeout(() => progress.push(`during ${command}`), 1);
+      await node.run(['-e', 'setTimeout(() => {}, 500)']);
+      progress.push(`finished ${command}`);
     };
-    async function measure<T>(task: () => Promise<T>): Promise<T> {
-      const started = performance.now();
-      const ping = new Promise<number>((resolve) => setTimeout(() => resolve(performance.now() - started), 1));
-      const result = await task();
-      expect(performance.now() - started).toBeGreaterThanOrEqual(500);
-      expect(await ping).toBeLessThan(20);
-      return result;
-    }
-    const handle = await measure(() => driver().prepare(fixtureSpec()));
-    await measure(() => handle.stop('test'));
+    const handle = await driver().prepare(fixtureSpec());
+    await handle.stop('test');
+    expect(progress).toEqual(['during create', 'finished create', 'during stop', 'finished stop']);
     expect(cli.joined()).toContain(`stop -t 1 ${agentId}`);
   });
 
@@ -1157,14 +1238,29 @@ describe('idempotency and adoption', () => {
     expect(handle.execSpec(['true']).argsPlain).toContain(nextAgentId);
   });
 
-  it('refuses to start a surviving private agent when its required gateway is gone', async () => {
-    cli.responses = [
-      { match: /^inspect /, output: `spike|g1|s1|agent|${agentId}` },
-      { match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${agentId}` },
-    ];
-    await expect(driver().prepare(fixtureSpecWithAux())).rejects.toThrow();
-    expect(cli.started).toHaveLength(0);
-  });
+  it.each([true, false])(
+    'reclaims the surviving agent and only its own private network after gateway loss (attached=%s)',
+    async (attached) => {
+      cli.responses = [
+        { match: /^inspect /, output: `spike|g1|s1|agent|${agentId}`, once: true },
+        { match: /^inspect /, throws: 'No such object' },
+        { match: /^ps -a/, output: `ncl-spike-s1|running|g1|s1|agent|${agentId}` },
+        { match: /^network inspect /, output: `${networkId}|${attached ? agentId : 'e'.repeat(64)}` },
+      ];
+      const runtime = driver();
+      await expect(runtime.prepare(fixtureSpecWithAux())).rejects.toMatchObject({
+        kind: 'runtime-unavailable',
+        retryable: true,
+      });
+      expect(cli.started).toHaveLength(0);
+      expect(cli.joined()).toContain(`rm --force ${agentId}`);
+      expect(cli.joined().includes(`network rm ${networkId}`)).toBe(attached);
+      if (attached) {
+        expect(cli.joined().at(-1)).toBe(`network rm ${networkId}`);
+        await expect(runtime.prepare(fixtureSpecWithAux())).resolves.toMatchObject({ name: 'ncl-spike-s1' });
+      }
+    },
+  );
 
   it('reuses an existing session the network policy keeps', async () => {
     conflict();
