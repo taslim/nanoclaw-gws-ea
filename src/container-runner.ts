@@ -1358,6 +1358,16 @@ export async function buildMounts(
     mountClass: 'group-state',
     scope,
   });
+  const appManifestsDir = path.join(DATA_DIR, 'v2-sessions', agentGroup.id, '.app-manifests');
+  if (fs.existsSync(appManifestsDir)) {
+    mounts.push({
+      hostPath: appManifestsDir,
+      containerPath: '/app/.app-manifests',
+      readonly: true,
+      mountClass: 'group-state',
+      scope,
+    });
+  }
 
   // Agent group folder at /workspace/agent (RW for working files + shared memory)
   mounts.push({

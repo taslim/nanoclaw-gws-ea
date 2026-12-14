@@ -55,6 +55,8 @@ export interface ConnectionsRefresherDependencies {
   readonly onRefused?: (app: RefusedApp) => void | Promise<void>;
   /** Best-effort cleanup when a grant is refused (e.g., closing cached relay client and withdrawing held cards). */
   readonly onDisconnected?: (appId: string) => void | Promise<void>;
+  /** Called right after an OAuth grant rotation is stored so in-memory bearer caches evict immediately. */
+  readonly onTokenRotated?: (appId: string) => void;
   /** Called at the end of each tick when not aborted (e.g. retrying unsettled tool sorts). */
   readonly onTick?: () => void | Promise<void>;
   /** The assistant's own web hostname, on which no sign-in endpoint may sit. */
@@ -146,6 +148,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
   const apply = dependencies.apply ?? applyMainServers;
   const onRefused = dependencies.onRefused ?? (() => undefined);
   const onDisconnected = dependencies.onDisconnected ?? (() => undefined);
+  const onTokenRotated = dependencies.onTokenRotated;
   const assistantHost = dependencies.assistantHost ?? webHostname;
   const now = dependencies.now ?? Date.now;
   const log = dependencies.log ?? hostLog;
@@ -200,6 +203,7 @@ export function createConnectionsRefresher(dependencies: ConnectionsRefresherDep
     const stored = await store.rotateGrant(app.id, renewal.generation, renewal.rotation);
     unstored.delete(app.id);
     if (!stored) return undefined;
+    onTokenRotated?.(app.id);
     log.info('Renewed app access', { appId: app.id });
     if (Date.parse(renewal.rotation.accessExpiresAt) <= now()) return undefined;
     return { generation: renewal.generation, token: renewal.rotation.accessToken };

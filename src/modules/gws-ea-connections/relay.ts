@@ -12,18 +12,17 @@ import {
 
 import { getDb } from '../../db/connection.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { log as hostLog } from '../../log.js';
 import type { PendingApproval, Session } from '../../types.js';
 import { EgressError, publicFetch, type EgressDependencies } from '../gws-ea-egress/fetch.js';
 import { resolveDestination } from '../gws-ea-egress/resolve.js';
-import { untrusted } from '../gws-ea-inbox/untrusted.js';
 import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import { notifyMainToolsChanged } from './apply.js';
 import {
   catalogEntryFor,
   catalogRulesMatch,
-  isConfirmedByApp,
   offeredDefinition,
   refusedArgumentIn,
   type CatalogEntry,
@@ -36,7 +35,6 @@ import {
   canonicalArgsHash,
   canonicalJson,
   normalizeToolDefinition,
-  sha256Hex,
   toolDefinitionHash,
   toolListHash,
   type ToolDefinition,
@@ -51,12 +49,23 @@ import {
   resolveHostCliLaunch,
 } from './host-process.js';
 import { withAppLock } from './locks.js';
+import { syncAppManifests } from './manifests.js';
 import {
   getConnectionsRefresher,
   readStoredUsableToken,
   type ConnectionsRefresher,
   type UsableToken,
 } from './refresher.js';
+import {
+  ASK_FIRST_DESCRIPTION_SUFFIX,
+  UNSORTED_DESCRIPTION_SUFFIX,
+  computeToolsVersion,
+  confirmedByAppDescriptionSuffix,
+  formatRelayedToolList,
+  withheldBy,
+  type RelayedTool,
+  type RelayedToolList,
+} from './relay-format.js';
 import { schemaAcceptsSummaryArg } from './sort-rules.js';
 import {
   ConnectionsStoreError,
@@ -65,7 +74,6 @@ import {
   type LiveGrant,
   type PinnedAppTool,
   type PinToolsResult,
-  type ToolLabel,
 } from './store.js';
 
 export const PIN_FRESHNESS_MS = 10 * 60_000;
@@ -74,27 +82,23 @@ export const RELAY_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const RELAY_SHUTDOWN_WAIT_MS = 15_000;
 const TERMINATE_SESSION_TIMEOUT_MS = 2_000;
 const MAX_LIST_PAGES = 50;
-const MAX_RELAYED_INSTRUCTIONS_CHARS = 2_000;
 const META_TOOL_PAGE_SIZE = 20;
+const META_TOOL_DETAILS_CONCURRENCY = 6;
 
-export const ASK_FIRST_DESCRIPTION_SUFFIX = 'Asks the principal first.';
-export const UNSORTED_DESCRIPTION_SUFFIX = 'Still being set up; try again shortly.';
+export {
+  ASK_FIRST_DESCRIPTION_SUFFIX,
+  UNSORTED_DESCRIPTION_SUFFIX,
+  confirmedByAppDescriptionSuffix,
+  type RelayedTool,
+  type RelayedToolList,
+};
 export const UNSORTED_TOOL_MESSAGE = 'This tool is still being set up, try again shortly.';
 export const TOO_LARGE_RESPONSE_MESSAGE = 'The app answered, but the result was too large to read.';
 export const UNKNOWN_OUTCOME_MESSAGE = 'The outcome of this call is unknown; check before retrying.';
 
-export interface RelayedTool {
-  readonly name: string;
-  readonly title?: string;
-  readonly description?: string;
-  readonly inputSchema: Record<string, unknown>;
-  readonly annotations?: ToolDefinition['annotations'];
-  readonly label: ToolLabel | null;
-}
-
-export interface RelayedToolList {
+export interface InitializedApp {
   readonly instructions: string | null;
-  readonly tools: readonly RelayedTool[];
+  readonly tools?: readonly RelayedTool[];
   readonly toolsVersion?: string;
 }
 
@@ -158,7 +162,8 @@ export interface RelayDependencies {
 export interface AppRelay {
   pinApp(appId: string): Promise<PinToolsResult>;
   pinUnpinnedApps(): Promise<void>;
-  initializeApp(serverKey: string): Promise<{ readonly instructions: string | null }>;
+  refreshPinnedApps(): Promise<void>;
+  initializeApp(serverKey: string): Promise<InitializedApp>;
   listToolsForSession(serverKey: string): Promise<RelayedToolList>;
   callTool(input: {
     readonly serverKey: string;
@@ -169,6 +174,7 @@ export interface AppRelay {
     readonly requestId: string;
   }): Promise<RelayCallOutcome>;
   executeApprovedCall(input: ExecuteApprovedCallInput): Promise<RelayCallOutcome>;
+  evictToken(appId: string): void;
   closeApp(appId: string): Promise<void>;
   closeAll(): Promise<void>;
   drain(waitMs?: number): Promise<void>;
@@ -314,50 +320,12 @@ type UpstreamCallResult =
   | { readonly status: 'unsent'; readonly reason: string }
   | { readonly status: 'unknown' };
 
-function appendDescriptionSuffix(description: string | undefined, suffix: string): string {
-  const trimmed = description?.trim();
-  if (!trimmed) return suffix;
-  if (trimmed.includes(suffix)) return trimmed;
-  return `${trimmed}\n\n${suffix}`;
-}
-
-function formatRelayedInstructions(instructions: string | null, host: string): string | null {
-  const trimmed = instructions?.trim();
-  if (!trimmed) return null;
-  return untrusted(trimmed, MAX_RELAYED_INSTRUCTIONS_CHARS, host);
-}
-
-function computeToolsVersion(listHash: string, tools: readonly PinnedAppTool[]): string {
-  const summary = tools.map((tool) => [tool.name, tool.definitionHash, tool.label]);
-  return sha256Hex(canonicalJson({ listHash, tools: summary })).slice(0, 16);
-}
-
-/**
- * Said where main calls the tool rather than in its standing guidance: the app's own approval is the decision, so a
- * second ask in chat would add a step and protect nothing.
- */
-export function confirmedByAppDescriptionSuffix(appName: string): string {
-  return `${appName} asks the principal to approve this itself; tell them once what is waiting, then check the outcome when they say they approved or its window passes, without asking again or adding your own approval.`;
-}
-
-function formatToolForMain(pinned: PinnedAppTool, entry: CatalogEntry | undefined): RelayedTool {
-  let suffix: string | undefined;
-  if (pinned.label === 'ask_first') suffix = ASK_FIRST_DESCRIPTION_SUFFIX;
-  else if (pinned.label === null) suffix = UNSORTED_DESCRIPTION_SUFFIX;
-  else if (entry && isConfirmedByApp(entry, pinned.definition.name))
-    suffix = confirmedByAppDescriptionSuffix(entry.name);
-  const description =
-    suffix === undefined
-      ? pinned.definition.description
-      : appendDescriptionSuffix(pinned.definition.description, suffix);
-  return {
-    name: pinned.definition.name,
-    ...(pinned.definition.title === undefined ? {} : { title: pinned.definition.title }),
-    ...(description === undefined ? {} : { description }),
-    inputSchema: pinned.definition.inputSchema,
-    ...(pinned.definition.annotations === undefined ? {} : { annotations: pinned.definition.annotations }),
-    label: pinned.label,
-  };
+interface CachedBearer {
+  readonly generation: number;
+  readonly kind: 'oauth' | 'token';
+  readonly issuedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly token: string;
 }
 
 /**
@@ -368,11 +336,6 @@ function formatToolForMain(pinned: PinnedAppTool, entry: CatalogEntry | undefine
 function offeredTools(entry: CatalogEntry | undefined, listing: readonly ToolDefinition[]): readonly ToolDefinition[] {
   if (!entry) return listing;
   return listing.filter((tool) => !entry.withheld.includes(tool.name)).map((tool) => offeredDefinition(entry, tool));
-}
-
-/** A command pinned before the app was known as the entry's, or before the entry withheld it, is not offered either. */
-function withheldBy(entry: CatalogEntry | undefined, toolName: string): boolean {
-  return entry?.withheld.includes(toolName) === true;
 }
 
 function refusalText(entry: CatalogEntry, toolName: string, rule: RefusedArgument): string {
@@ -441,11 +404,24 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
   const onToolsNeedSort = dependencies.onToolsNeedSort;
 
   const clients = new Map<string, ManagedClient>();
+  const tokenCache = new Map<string, CachedBearer>();
+  const tokenEpochs = new Map<string, number>();
   const relayQueues = new Map<string, Promise<unknown>>();
   const refreshing = new Map<string, Promise<void>>();
   const activeOps = new Set<Promise<unknown>>();
   let stopping = false;
   let closed = false;
+  let globalTokenEpoch = 0;
+
+  function evictToken(appId: string): void {
+    tokenCache.delete(appId);
+    tokenEpochs.set(appId, (tokenEpochs.get(appId) ?? 0) + 1);
+  }
+
+  function clearAllTokens(): void {
+    tokenCache.clear();
+    globalTokenEpoch += 1;
+  }
 
   /**
    * Serializes upstream MCP operations per app without acquiring the credential app lock,
@@ -568,14 +544,62 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     grant: LiveGrant,
     forceRenew = false,
   ): Promise<UsableToken | undefined> {
-    if (app.auth === 'none') return undefined;
+    if (app.auth === 'none' || grant.kind === 'none') return undefined;
+    if (forceRenew) {
+      evictToken(app.id);
+    } else {
+      const cached = tokenCache.get(app.id);
+      if (cached && cached.generation === grant.generation && cached.kind === grant.kind) {
+        if (grant.kind === 'token') {
+          return { generation: cached.generation, token: cached.token };
+        }
+        if (
+          grant.hasAccessToken &&
+          cached.issuedAt === grant.accessIssuedAt &&
+          cached.expiresAt === grant.accessExpiresAt &&
+          Date.parse(grant.accessExpiresAt) > now()
+        ) {
+          return { generation: cached.generation, token: cached.token };
+        }
+      }
+      tokenCache.delete(app.id);
+    }
+    const startGlobalEpoch = globalTokenEpoch;
+    const startAppEpoch = tokenEpochs.get(app.id) ?? 0;
     const refresher = readRefresher();
-    if (refresher) return refresher.ensureToken(app.id, { forceRenew });
-    return readStoredUsableToken(store, app.id, grant, now);
+    const usable = refresher
+      ? await refresher.ensureToken(app.id, { forceRenew })
+      : await readStoredUsableToken(store, app.id, grant, now);
+    if (!usable || closed || stopping) {
+      tokenCache.delete(app.id);
+      return usable;
+    }
+    const grantStale =
+      grant.kind === 'oauth' && (forceRenew || !grant.hasAccessToken || Date.parse(grant.accessExpiresAt) <= now());
+    const freshGrant = grantStale ? await store.currentGrant(app.id) : grant;
+    const unchanged = globalTokenEpoch === startGlobalEpoch && (tokenEpochs.get(app.id) ?? 0) === startAppEpoch;
+    if (
+      unchanged &&
+      freshGrant &&
+      freshGrant.generation === usable.generation &&
+      freshGrant.kind === grant.kind &&
+      (freshGrant.kind === 'token' ||
+        (freshGrant.kind === 'oauth' && freshGrant.hasAccessToken && Date.parse(freshGrant.accessExpiresAt) > now()))
+    ) {
+      tokenCache.set(app.id, {
+        generation: usable.generation,
+        kind: freshGrant.kind,
+        issuedAt: freshGrant.kind === 'oauth' ? freshGrant.accessIssuedAt : null,
+        expiresAt: freshGrant.kind === 'oauth' ? freshGrant.accessExpiresAt : null,
+        token: usable.token,
+      });
+    }
+    return usable;
   }
 
   async function closeClient(managed: ManagedClient): Promise<void> {
     if (clients.get(managed.appId) === managed) clients.delete(managed.appId);
+    evictToken(managed.appId);
     clearIdleClose(managed);
     try {
       if (managed.kind === 'remote' && managed.transport.sessionId) {
@@ -760,12 +784,11 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       }
       offset = listed.nextOffset;
     }
-    const definitions: ToolDefinition[] = [];
-    for (const name of names) {
+    const definitions = await mapConcurrentOrThrow(names, META_TOOL_DETAILS_CONCURRENCY, async (name) => {
       const definition = normalizeToolDefinition(await callMetaTool(managed, 'get_tool_details', { name }));
       if (definition.name !== name) throw new Error('The app described a different tool than asked');
-      definitions.push(definition);
-    }
+      return definition;
+    });
     return definitions;
   }
 
@@ -849,6 +872,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       at: new Date(now()).toISOString(),
     });
     if (result.changed) await notifyMainToolsChanged(store);
+    else await syncAppManifests(store);
     if (result.unsortedCount > 0) onToolsNeedSort?.(app.id, result.pin.listHash);
     return result;
   }
@@ -1164,11 +1188,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
   }
 
   async function closeApp(appId: string): Promise<void> {
+    evictToken(appId);
     const existing = clients.get(appId);
     if (existing) await closeClient(existing);
   }
 
   async function closeAll(): Promise<void> {
+    clearAllTokens();
     const all = [...clients.values()];
     clients.clear();
     await Promise.all(all.map((entry) => closeClient(entry)));
@@ -1210,15 +1236,36 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       );
     },
 
-    async initializeApp(serverKey: string): Promise<{ readonly instructions: string | null }> {
+    async refreshPinnedApps(): Promise<void> {
+      if (stopping || closed) return;
+      let apps: readonly ConnectionApp[];
+      let pins: readonly { readonly appId: string }[];
+      try {
+        [apps, pins] = await Promise.all([store.apps(), store.listPins()]);
+      } catch (error) {
+        if (error instanceof ConnectionsStoreError) return;
+        throw error;
+      }
+      const pinnedIds = new Set(pins.map((pin) => pin.appId));
+      for (const app of apps) {
+        if (app.status === 'connected' && pinnedIds.has(app.id)) {
+          triggerBackgroundRefresh(app.id);
+        }
+      }
+    },
+
+    async initializeApp(serverKey: string): Promise<InitializedApp> {
       if (stopping) throw new ConnectionsStoreError('store_unavailable');
       return trackOp(async () => {
         const { app, grant } = await requireConnectedApp(serverKey);
-        const pin = await store.getPin(app.id);
-        if (pin) return { instructions: formatRelayedInstructions(pin.instructions, app.host) };
+        const loaded = await store.readAppTools(app.id);
+        if (loaded?.pin) {
+          triggerBackgroundRefresh(app.id);
+          return formatRelayedToolList(app, loaded.pin, loaded.tools);
+        }
         try {
           const pinned = await pinConnectedApp(app, grant);
-          return { instructions: formatRelayedInstructions(pinned.pin.instructions, app.host) };
+          return formatRelayedToolList(app, pinned.pin, pinned.tools);
           /* eslint-disable-next-line no-catch-all/no-catch-all -- initialize succeeds even when the upstream app is temporarily unreachable */
         } catch {
           return { instructions: null };
@@ -1230,26 +1277,13 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       if (stopping) throw new ConnectionsStoreError('store_unavailable');
       return trackOp(async () => {
         const { app, grant } = await requireConnectedApp(serverKey);
-        const entry = catalogEntryFor(app);
-        // A host-run app's address is a placeholder, so its instructions are attributed to the app by name.
-        const source = app.transport === 'host_cli' && entry ? entry.name : app.host;
-        const format = (tools: readonly PinnedAppTool[]): RelayedTool[] =>
-          tools.filter((tool) => !withheldBy(entry, tool.name)).map((tool) => formatToolForMain(tool, entry));
         const loaded = await store.readAppTools(app.id);
         if (loaded?.pin) {
           triggerBackgroundRefresh(app.id);
-          return {
-            instructions: formatRelayedInstructions(loaded.pin.instructions, source),
-            tools: format(loaded.tools),
-            toolsVersion: computeToolsVersion(loaded.pin.listHash, loaded.tools),
-          };
+          return formatRelayedToolList(app, loaded.pin, loaded.tools);
         }
         const pinned = await pinConnectedApp(app, grant);
-        return {
-          instructions: formatRelayedInstructions(pinned.pin.instructions, source),
-          tools: format(pinned.tools),
-          toolsVersion: computeToolsVersion(pinned.pin.listHash, pinned.tools),
-        };
+        return formatRelayedToolList(app, pinned.pin, pinned.tools);
       });
     },
 
@@ -1784,6 +1818,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       });
     },
 
+    evictToken,
     closeApp,
     closeAll,
     drain,

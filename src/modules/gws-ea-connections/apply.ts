@@ -6,6 +6,7 @@ import { getContainerConfig, updateContainerConfigJson } from '../../db/containe
 import { readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { checkRestartSoon } from './idle-restart.js';
 import { withAppLock } from './locks.js';
+import { syncAppManifests } from './manifests.js';
 import type { ConnectionApp, ConnectionsStore } from './store.js';
 
 /** The key prefix the store gives every app; main's entries under it belong to the store alone. */
@@ -90,6 +91,7 @@ async function writeAndRequestRestart<T>(store: ConnectionsStore, write: () => P
 
 /** Schedules an idle restart of main's containers so live sessions pick up updated tool definitions or labels. */
 export async function notifyMainToolsChanged(store: ConnectionsStore): Promise<void> {
+  await syncAppManifests(store);
   await store.requestRestart(new Date().toISOString());
   checkRestartSoon();
 }
@@ -100,6 +102,7 @@ export async function notifyMainToolsChanged(store: ConnectionsStore): Promise<v
  */
 export function applyMainServers(store: ConnectionsStore): Promise<boolean> {
   return withAppLock(MAIN_SERVERS_LOCK, async () => {
+    await syncAppManifests(store);
     const desired = desiredAppEntries(await store.apps());
     const agentGroupId = await readMainAgentGroupId();
     if (!agentGroupId) return false;

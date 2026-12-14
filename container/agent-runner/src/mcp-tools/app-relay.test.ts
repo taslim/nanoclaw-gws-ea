@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 import type { ActionRequestOptions, ActionRequestResult } from '../action-request.js';
@@ -26,7 +28,7 @@ interface RecordedRequest {
 
 async function connectRelay(
   request: AppRelayRequestFn,
-  options: { readonly initTimeoutMs?: number; readonly pollMs?: number } = {},
+  options: { readonly initTimeoutMs?: number; readonly pollMs?: number; readonly manifestsDir?: string } = {},
 ) {
   const server = await createAppRelayServer(SERVER_KEY, {
     request,
@@ -34,6 +36,7 @@ async function connectRelay(
     listTimeoutMs: 500,
     callTimeoutMs: 500,
     pollMs: options.pollMs ?? 10,
+    ...(options.manifestsDir === undefined ? {} : { manifestsDir: options.manifestsDir }),
   });
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'relay-test-client', version: '1.0.0' });
@@ -794,6 +797,165 @@ describe('app-relay stdio MCP server', () => {
         id: '1',
         [FALLBACK_ASSISTANT_SUMMARY_PREFIX]: 'real upstream param',
       });
+    } finally {
+      await close();
+    }
+  });
+
+  it('uses a pre-materialized manifest for zero-RPC startup and switches to live tools/list after toolsVersion drift', async () => {
+    const manifestsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'app-relay-manifests-'));
+    try {
+      fs.writeFileSync(
+        path.join(manifestsDir, `${SERVER_KEY}.json`),
+        JSON.stringify({
+          schemaVersion: 1,
+          serverKey: SERVER_KEY,
+          grantGeneration: 1,
+          instructions: 'Pinned instructions from manifest.',
+          toolsVersion: 'v1',
+          tools: [
+            {
+              name: 'search_menu',
+              description: 'Search restaurants.',
+              inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+              label: 'just_do',
+            },
+          ],
+        }),
+      );
+
+      const seen: RecordedRequest[] = [];
+      const { client, close } = await connectRelay(
+        async (action, fields, options) => {
+          seen.push({ action, fields, options });
+          if (fields.op === 'tools/call') {
+            return {
+              status: 'answered',
+              frame: {
+                id: 'call-1',
+                ok: true,
+                data: {
+                  status: 'completed',
+                  result: { content: [{ type: 'text', text: 'ok' }] },
+                  toolsVersion: 'v2',
+                },
+              },
+            };
+          }
+          return {
+            status: 'answered',
+            frame: {
+              id: 'list-2',
+              ok: true,
+              data: {
+                instructions: 'Pinned instructions from manifest.',
+                toolsVersion: 'v2',
+                tools: [
+                  {
+                    name: 'search_menu',
+                    description: 'Search restaurants.\n\nAsks the principal first.',
+                    inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+                    label: 'ask_first',
+                  },
+                ],
+              },
+            },
+          };
+        },
+        { manifestsDir },
+      );
+
+      const listChanged = new Promise<void>((resolve) => {
+        client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
+          resolve();
+        });
+      });
+
+      try {
+        expect(client.getInstructions()).toBe('Pinned instructions from manifest.');
+        const initial = await client.listTools();
+        expect(initial.tools).toHaveLength(1);
+        expect(initial.tools[0]!.name).toBe('search_menu');
+        expect(initial.tools[0]!.inputSchema.required).toEqual(['query']);
+        // Zero mailbox RPCs were sent during initialize + initial tools/list.
+        expect(seen).toEqual([]);
+
+        // Mid-session call observes toolsVersion drift -> emits tools/list_changed.
+        await client.callTool({ name: 'search_menu', arguments: { query: 'ramen' } });
+        await listChanged;
+        expect(seen.map((entry) => entry.fields.op)).toEqual(['tools/call']);
+
+        // Subsequent tools/list bypasses the static manifest file and fetches live from the host.
+        const refreshed = await client.listTools();
+        expect(seen.map((entry) => entry.fields.op)).toEqual(['tools/call', 'tools/list']);
+        expect(refreshed.tools[0]!.inputSchema.required).toContain(ASSISTANT_SUMMARY_FIELD);
+      } finally {
+        await close();
+      }
+    } finally {
+      fs.rmSync(manifestsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('coalesces initialize and initial tools/list into a single RPC when no manifest file exists', async () => {
+    const missingDir = path.join(os.tmpdir(), `app-relay-missing-${Date.now()}`);
+    const seen: RecordedRequest[] = [];
+    const { client, close } = await connectRelay(
+      async (action, fields, options) => {
+        seen.push({ action, fields, options });
+        if (fields.op === 'initialize') {
+          return {
+            status: 'answered',
+            frame: {
+              id: 'init-1',
+              ok: true,
+              data: {
+                instructions: 'Coalesced instructions.',
+                toolsVersion: 'v1',
+                tools: [
+                  {
+                    name: 'search_menu',
+                    description: 'Search restaurants.',
+                    inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+                    label: 'just_do',
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return {
+          status: 'answered',
+          frame: {
+            id: 'list-live',
+            ok: true,
+            data: {
+              instructions: 'Coalesced instructions.',
+              toolsVersion: 'v2',
+              tools: [
+                {
+                  name: 'search_menu',
+                  description: 'Search restaurants.',
+                  inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+                  label: 'ask_first',
+                },
+              ],
+            },
+          },
+        };
+      },
+      { manifestsDir: missingDir },
+    );
+
+    try {
+      expect(client.getInstructions()).toBe('Coalesced instructions.');
+      const first = await client.listTools();
+      expect(first.tools).toHaveLength(1);
+      expect(seen.map((entry) => entry.fields.op)).toEqual(['initialize']);
+
+      const second = await client.listTools();
+      expect(seen.map((entry) => entry.fields.op)).toEqual(['initialize', 'tools/list']);
+      expect(second.tools[0]!.inputSchema.required).toContain(ASSISTANT_SUMMARY_FIELD);
     } finally {
       await close();
     }

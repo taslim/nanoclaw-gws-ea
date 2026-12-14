@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -21,6 +24,9 @@ export const DEFAULT_INIT_TIMEOUT_MS = 3_000;
 export const DEFAULT_LIST_TIMEOUT_MS = 30_000;
 export const DEFAULT_CALL_TIMEOUT_MS = 90_000;
 export const DEFAULT_POLL_MS = 100;
+export const DEFAULT_APP_MANIFESTS_DIR = '/app/.app-manifests';
+
+const SERVER_KEY_PATTERN = /^app_[A-Za-z0-9_-]+$/u;
 
 export type AppRelayRequestFn = (
   action: string,
@@ -35,6 +41,13 @@ export interface AppRelayDeps {
   readonly listTimeoutMs: number;
   readonly callTimeoutMs: number;
   readonly pollMs: number;
+  readonly manifestsDir: string;
+}
+
+interface InitialAppSnapshot {
+  readonly instructions: string | undefined;
+  readonly rawTools?: readonly unknown[];
+  readonly toolsVersion?: string;
 }
 
 function log(message: string): void {
@@ -495,7 +508,42 @@ function formatRelayedTool(
   return { tool, summaryField, declaredArgs };
 }
 
-export async function fetchAppInstructions(serverKey: string, deps: AppRelayDeps): Promise<string | undefined> {
+function readInitialManifest(serverKey: string, manifestsDir: string): InitialAppSnapshot | undefined {
+  if (!SERVER_KEY_PATTERN.test(serverKey)) return undefined;
+  const manifestPath = path.join(manifestsDir, `${serverKey}.json`);
+  let raw: string;
+  try {
+    raw = fs.readFileSync(manifestPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.schemaVersion !== 1 ||
+    parsed.serverKey !== serverKey ||
+    (parsed.instructions !== null && typeof parsed.instructions !== 'string') ||
+    !Array.isArray(parsed.tools) ||
+    typeof parsed.toolsVersion !== 'string' ||
+    parsed.toolsVersion.length === 0
+  ) {
+    return undefined;
+  }
+  const instructions =
+    typeof parsed.instructions === 'string' && parsed.instructions.length > 0 ? parsed.instructions : undefined;
+  return {
+    instructions,
+    rawTools: parsed.tools,
+    toolsVersion: parsed.toolsVersion,
+  };
+}
+
+async function fetchInitialAppSnapshot(serverKey: string, deps: AppRelayDeps): Promise<InitialAppSnapshot> {
   const result = await deps.run(() =>
     deps.request(
       APP_RELAY_ACTION,
@@ -503,9 +551,23 @@ export async function fetchAppInstructions(serverKey: string, deps: AppRelayDeps
       { timeoutMs: deps.initTimeoutMs, pollMs: deps.pollMs },
     ),
   );
-  if (result.status !== 'answered' || !result.frame.ok || !isRecord(result.frame.data)) return undefined;
-  const instructions = result.frame.data.instructions;
-  return typeof instructions === 'string' && instructions.length > 0 ? instructions : undefined;
+  if (result.status !== 'answered' || !result.frame.ok || !isRecord(result.frame.data)) {
+    return { instructions: undefined };
+  }
+  const data = result.frame.data;
+  const instructions =
+    typeof data.instructions === 'string' && data.instructions.length > 0 ? data.instructions : undefined;
+  const rawTools = Array.isArray(data.tools) ? data.tools : undefined;
+  const toolsVersion =
+    typeof data.toolsVersion === 'string' && data.toolsVersion.length > 0 ? data.toolsVersion : undefined;
+  return {
+    instructions,
+    ...(rawTools !== undefined && toolsVersion !== undefined ? { rawTools, toolsVersion } : {}),
+  };
+}
+
+export async function fetchAppInstructions(serverKey: string, deps: AppRelayDeps): Promise<string | undefined> {
+  return (await fetchInitialAppSnapshot(serverKey, deps)).instructions;
 }
 
 function mapAnsweredData(data: unknown): CallToolResult {
@@ -556,9 +618,11 @@ export async function createAppRelayServer(serverKey: string, overrides: Partial
     listTimeoutMs: overrides.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS,
     callTimeoutMs: overrides.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
     pollMs: overrides.pollMs ?? DEFAULT_POLL_MS,
+    manifestsDir: overrides.manifestsDir ?? DEFAULT_APP_MANIFESTS_DIR,
   };
 
-  const instructions = await fetchAppInstructions(serverKey, deps);
+  const initial = readInitialManifest(serverKey, deps.manifestsDir) ?? (await fetchInitialAppSnapshot(serverKey, deps));
+  const instructions = initial.instructions;
   const server = new Server(
     { name: serverKey, version: '1.0.0' },
     {
@@ -572,25 +636,10 @@ export async function createAppRelayServer(serverKey: string, overrides: Partial
   const toolDeclaredArgs = new Map<string, ReadonlySet<string>>();
   const previousSummaryFields = new Map<string, string | null>();
 
-  server.setRequestHandler(ListToolsRequestSchema, async (_request, context) => {
-    const result = await deps.run(() =>
-      deps.request(
-        APP_RELAY_ACTION,
-        { op: 'tools/list', serverKey },
-        { timeoutMs: deps.listTimeoutMs, pollMs: deps.pollMs, signal: context.signal },
-      ),
-    );
-    if (result.status !== 'answered') {
-      throw new Error('The host did not answer tools/list in time.');
+  function applyListedTools(rawTools: readonly unknown[], toolsVersion: string | undefined): Tool[] {
+    if (toolsVersion !== undefined) {
+      lastToolsVersion = toolsVersion;
     }
-    if (!result.frame.ok) {
-      throw new Error(result.frame.error.message);
-    }
-    if (isRecord(result.frame.data) && typeof result.frame.data.toolsVersion === 'string') {
-      lastToolsVersion = result.frame.data.toolsVersion;
-    }
-    const rawTools =
-      isRecord(result.frame.data) && Array.isArray(result.frame.data.tools) ? result.frame.data.tools : [];
     const nextSummaryFields = new Map<string, string | null>();
     const nextDeclaredArgs = new Map<string, ReadonlySet<string>>();
     const tools: Tool[] = [];
@@ -613,7 +662,40 @@ export async function createAppRelayServer(serverKey: string, overrides: Partial
     toolDeclaredArgs.clear();
     for (const [name, args] of nextDeclaredArgs) toolDeclaredArgs.set(name, args);
     hasListed = true;
-    return { tools };
+    return tools;
+  }
+
+  let pendingInitialTools: Tool[] | undefined;
+  if (initial.rawTools !== undefined && initial.toolsVersion !== undefined) {
+    pendingInitialTools = applyListedTools(initial.rawTools, initial.toolsVersion);
+  }
+
+  server.setRequestHandler(ListToolsRequestSchema, async (_request, context) => {
+    if (pendingInitialTools !== undefined) {
+      const cached = pendingInitialTools;
+      pendingInitialTools = undefined;
+      return { tools: cached };
+    }
+    const result = await deps.run(() =>
+      deps.request(
+        APP_RELAY_ACTION,
+        { op: 'tools/list', serverKey },
+        { timeoutMs: deps.listTimeoutMs, pollMs: deps.pollMs, signal: context.signal },
+      ),
+    );
+    if (result.status !== 'answered') {
+      throw new Error('The host did not answer tools/list in time.');
+    }
+    if (!result.frame.ok) {
+      throw new Error(result.frame.error.message);
+    }
+    const toolsVersion =
+      isRecord(result.frame.data) && typeof result.frame.data.toolsVersion === 'string'
+        ? result.frame.data.toolsVersion
+        : undefined;
+    const rawTools =
+      isRecord(result.frame.data) && Array.isArray(result.frame.data.tools) ? result.frame.data.tools : [];
+    return { tools: applyListedTools(rawTools, toolsVersion) };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, context) => {
@@ -666,6 +748,7 @@ export async function createAppRelayServer(serverKey: string, overrides: Partial
       lastToolsVersion !== undefined &&
       result.frame.data.toolsVersion !== lastToolsVersion
     ) {
+      pendingInitialTools = undefined;
       lastToolsVersion = result.frame.data.toolsVersion;
       void server.sendToolListChanged().catch(() => undefined);
     }

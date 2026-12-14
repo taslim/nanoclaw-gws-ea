@@ -4,19 +4,103 @@
  * on 443 and verifies TLS against the original hostname. Its own dispatcher
  * never consults global or environment proxies.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
+import diagnosticsChannel from 'node:diagnostics_channel';
 import type { IncomingHttpHeaders } from 'node:http';
 import tls from 'node:tls';
 
 import { Agent, type buildConnector, type Dispatcher } from 'undici';
 
+import { onHostShutdown } from '../../host-lifecycle.js';
 import { RefusedDestination, resolveDestination, type Destination } from './resolve.js';
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
+const KEEP_ALIVE_TIMEOUT_MS = 15_000;
+const KEEP_ALIVE_MAX_TIMEOUT_MS = 30_000;
+const POOL_CONNECTIONS = 4;
+const MAX_POOLS = 64;
 const REDIRECTS = new Set([300, 301, 302, 303, 307, 308]);
 const NULL_BODY = new Set([204, 205, 304]);
 const JSON_TYPE = /^application\/(?:[\w.-]+\+)?json\s*(?:;|$)/iu;
+
+const sentTracker = new AsyncLocalStorage<() => void>();
+const requestSentCallbacks = new WeakMap<object, () => void>();
+
+function extractChannelRequest(message: unknown): object | undefined {
+  if (typeof message !== 'object' || message === null || !('request' in message)) return undefined;
+  const req = (message as { readonly request?: unknown }).request;
+  return typeof req === 'object' && req !== null ? req : undefined;
+}
+
+diagnosticsChannel.subscribe('undici:request:create', (message) => {
+  const markSent = sentTracker.getStore();
+  if (!markSent) return;
+  const req = extractChannelRequest(message);
+  if (req) requestSentCallbacks.set(req, markSent);
+});
+
+diagnosticsChannel.subscribe('undici:client:sendHeaders', (message) => {
+  const req = extractChannelRequest(message);
+  if (!req) return;
+  const markSent = requestSentCallbacks.get(req);
+  if (markSent) {
+    requestSentCallbacks.delete(req);
+    markSent();
+  }
+});
+
+let nextConnectId = 1;
+const connectIds = new WeakMap<EgressDependencies['connect'], number>();
+const egressPools = new Map<string, Agent>();
+
+function connectId(connect: EgressDependencies['connect']): number {
+  let id = connectIds.get(connect);
+  if (id === undefined) {
+    id = nextConnectId;
+    nextConnectId += 1;
+    connectIds.set(connect, id);
+  }
+  return id;
+}
+
+function getPooledAgent(hostname: string, destination: Destination, dependencies: EgressDependencies): Agent {
+  const key = `${connectId(dependencies.connect)}\0${hostname}\0${destination.address}\0${destination.port}\0${dependencies.timeoutMs}`;
+  const existing = egressPools.get(key);
+  if (existing) {
+    egressPools.delete(key);
+    egressPools.set(key, existing);
+    return existing;
+  }
+  const agent = new Agent({
+    connect: pooledConnector(hostname, destination, dependencies),
+    connections: POOL_CONNECTIONS,
+    keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
+    keepAliveMaxTimeout: KEEP_ALIVE_MAX_TIMEOUT_MS,
+    headersTimeout: dependencies.timeoutMs,
+    bodyTimeout: dependencies.timeoutMs,
+  });
+  egressPools.set(key, agent);
+  while (egressPools.size > MAX_POOLS) {
+    const oldestKey = egressPools.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = egressPools.get(oldestKey);
+    egressPools.delete(oldestKey);
+    if (oldest) void oldest.close().catch(() => undefined);
+  }
+  return agent;
+}
+
+/** Destroys all pooled pinned-IP egress keep-alive agents. Called on host shutdown and test teardown. */
+export async function closeEgressPools(): Promise<void> {
+  if (egressPools.size === 0) return;
+  const agents = [...egressPools.values()];
+  egressPools.clear();
+  await Promise.allSettled(agents.map((agent) => agent.destroy(null)));
+}
+
+onHostShutdown(() => closeEgressPools());
 
 /** `refused`: the policy said no. `timeout`: the time cap ran out. `failed`: anything else on the way. */
 export type EgressFailure = 'refused' | 'timeout' | 'failed';
@@ -226,25 +310,23 @@ async function hopOnce(
   const destination = await dependencies.resolve(url);
   if (destination.port !== 443) throw new EgressError('refused', { sent: false });
   if (signal.aborted) throw signal.reason;
-  let connected = false;
-  const agent = new Agent({
-    connect: connector(url.hostname, destination, dependencies, signal, () => {
-      connected = true;
-      onConnect();
-    }),
-    connections: 1,
-    headersTimeout: dependencies.timeoutMs,
-    bodyTimeout: dependencies.timeoutMs,
-  });
+  let dispatched = false;
+  const markSent = (): void => {
+    dispatched = true;
+    onConnect();
+  };
+  const agent = getPooledAgent(url.hostname, destination, dependencies);
   try {
-    const response = await agent.request({
-      origin: url.origin,
-      path: `${url.pathname}${url.search}`,
-      method: request.method,
-      headers: request.headers,
-      body: request.body,
-      signal,
-    });
+    const response = await sentTracker.run(markSent, () =>
+      agent.request({
+        origin: url.origin,
+        path: `${url.pathname}${url.search}`,
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+        signal,
+      }),
+    );
     if (REDIRECTS.has(response.statusCode)) {
       discard(response.body);
       return { status: response.statusCode, statusText: '', headers: response.headers, body: null };
@@ -258,20 +340,16 @@ async function hopOnce(
   } catch (error) {
     if (error instanceof EgressError) throw error;
     if (signal.aborted && signal.reason instanceof EgressError) {
-      throw new EgressError(signal.reason.code, { sent: connected });
+      throw new EgressError(signal.reason.code, { sent: dispatched });
     }
-    throw new EgressError('failed', { sent: connected });
-  } finally {
-    await agent.destroy(null);
+    throw new EgressError('failed', { sent: dispatched });
   }
 }
 
-function connector(
+function pooledConnector(
   hostname: string,
   destination: Destination,
   dependencies: EgressDependencies,
-  signal: AbortSignal,
-  onConnect: () => void,
 ): buildConnector.connector {
   return (_options, callback) => {
     const socket = dependencies.connect({
@@ -283,8 +361,9 @@ function connector(
     const settle = (): boolean => {
       if (settled) return false;
       settled = true;
+      clearTimeout(timer);
       socket.removeListener('error', fail);
-      signal.removeEventListener('abort', aborted);
+      socket.removeListener('close', closedBeforeConnect);
       return true;
     };
     const fail = (error: Error): void => {
@@ -292,16 +371,14 @@ function connector(
       socket.destroy();
       callback(error, null);
     };
-    const aborted = (): void => fail(new EgressError('failed', { sent: false }));
+    const closedBeforeConnect = (): void => fail(new EgressError('failed', { sent: false }));
+    const timer = setTimeout(() => fail(new EgressError('timeout', { sent: false })), dependencies.timeoutMs);
+    timer.unref();
     socket.once('secureConnect', () => {
-      if (settle()) {
-        onConnect();
-        callback(null, socket);
-      }
+      if (settle()) callback(null, socket);
     });
     socket.once('error', fail);
-    signal.addEventListener('abort', aborted, { once: true });
-    if (signal.aborted) aborted();
+    socket.once('close', closedBeforeConnect);
   };
 }
 

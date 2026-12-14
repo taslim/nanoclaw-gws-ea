@@ -45,6 +45,7 @@ import {
 } from './host-process.js';
 import { checkRestartSoon } from './idle-restart.js';
 import { withAppLock } from './locks.js';
+import { syncAppManifests } from './manifests.js';
 import {
   listPendingHeldCallApprovals,
   withdrawHeldAppCalls,
@@ -942,7 +943,10 @@ export class ConnectionOperations {
         options?.expectedHash === undefined ? {} : { expectedHash: options.expectedHash },
       ),
     );
-    if (updated) checkRestartSoon();
+    if (updated) {
+      await syncAppManifests(this.store);
+      checkRestartSoon();
+    }
     return updated;
   }
 
