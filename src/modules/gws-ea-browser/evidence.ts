@@ -288,25 +288,63 @@ function mailboxMetadata(mailbox: MailboxSession, job: EvidenceJob, requests: Ev
   };
 }
 
-/** Inspect only an existing canonical, active job; this path never creates jobs or mailboxes. */
+/** Inspect only an existing canonical, active errand/job; this path never creates jobs or mailboxes. */
 export async function readBrowserEvidence(thread: string): Promise<BrowserEvidence> {
   const db = getDb();
-  const job = await db.get<EvidenceJob>(
-    `SELECT j.id,j.thread_id,j.browser_session_id,j.source_agent_group_id,j.created_at,j.cancelled,j.cancel_requested,
-            s.agent_group_id AS browser_agent_group_id
-       FROM gws_ea_browser_jobs j
-       JOIN sessions s ON s.id=j.browser_session_id AND s.thread_id=j.thread_id
-       JOIN gws_ea_profile p ON p.singleton=1 AND p.browser_agent_group_id=s.agent_group_id
-      WHERE j.id=? AND j.id=j.thread_id AND s.status='active' AND s.messaging_group_id IS NULL`,
-    thread,
-  );
+  let job: EvidenceJob | undefined;
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const errandRow = await db.get<{
+      id: string;
+      thread_id: string;
+      browser_session_id: string;
+      source_agent_group_id: string;
+      created_at: string;
+      controller: string;
+      browser_agent_group_id: string;
+    }>(
+      `SELECT e.id,e.thread_id,e.browser_session_id,e.source_agent_group_id,e.created_at,e.controller,
+              s.agent_group_id AS browser_agent_group_id
+         FROM gws_ea_browser_errands e
+         JOIN sessions s ON s.id=e.browser_session_id AND s.thread_id=e.thread_id
+         JOIN gws_ea_profile p ON p.singleton=1 AND p.browser_agent_group_id=s.agent_group_id
+        WHERE (e.id=? OR e.thread_id=?) AND s.status='active' AND s.messaging_group_id IS NULL`,
+      thread,
+      thread,
+    );
+    if (errandRow) {
+      job = {
+        id: errandRow.id,
+        thread_id: errandRow.thread_id,
+        browser_session_id: errandRow.browser_session_id,
+        browser_agent_group_id: errandRow.browser_agent_group_id,
+        source_agent_group_id: errandRow.source_agent_group_id,
+        created_at: errandRow.created_at,
+        cancelled: errandRow.controller === 'cancelled' ? 1 : 0,
+        cancel_requested: 0,
+      };
+    }
+  }
+  if (!job && (await db.hasTable('gws_ea_browser_jobs'))) {
+    job = await db.get<EvidenceJob>(
+      `SELECT j.id,j.thread_id,j.browser_session_id,j.source_agent_group_id,j.created_at,j.cancelled,j.cancel_requested,
+              s.agent_group_id AS browser_agent_group_id
+         FROM gws_ea_browser_jobs j
+         JOIN sessions s ON s.id=j.browser_session_id AND s.thread_id=j.thread_id
+         JOIN gws_ea_profile p ON p.singleton=1 AND p.browser_agent_group_id=s.agent_group_id
+        WHERE j.id=? AND j.id=j.thread_id AND s.status='active' AND s.messaging_group_id IS NULL`,
+      thread,
+    );
+  }
+  const hasLegacySource = job ? errandSource(job.thread_id) : undefined;
   if (
     !job ||
-    errandSource(job.thread_id) !== job.source_agent_group_id ||
+    (hasLegacySource !== undefined && hasLegacySource !== job.source_agent_group_id) ||
     !(await hasBrowserAccess(job.source_agent_group_id))
   )
     throw new Error('Browser job not found');
-  const [requests, downloads, watchChecks, openCards, attempts, nextWatch] = await Promise.all([
+  const hasIntents = await db.hasTable('gws_ea_browser_payment_intents');
+  const hasWatches = await db.hasTable('gws_ea_browser_watches');
+  const [requests, downloads, watchChecks, paymentCounts, nextWatch] = await Promise.all([
     db.all<EvidenceRequest>(
       `SELECT id,request_id,action,accepted_at,started_at,commit_started_at,answered_at,delivered_at,answer_json
          FROM gws_ea_browser_requests WHERE job_id=? AND session_id=? ORDER BY accepted_at,id LIMIT ?`,
@@ -319,27 +357,32 @@ export async function readBrowserEvidence(thread: string): Promise<BrowserEviden
       job.id,
       RECORD_LIMIT + 1,
     ),
-    db.all<EvidenceWatchCheck>(
-      `SELECT DISTINCT c.id,c.scheduled_at,c.started_at,c.finished_at,c.outcome,c.next_check_at
-         FROM gws_ea_browser_watch_checks c
-         JOIN gws_ea_browser_watch_check_members m ON m.check_id=c.id
-         JOIN gws_ea_browser_watches w ON w.id=m.watch_id
-        WHERE w.job_id=? ORDER BY c.started_at,c.id LIMIT ?`,
-      job.id,
-      RECORD_LIMIT + 1,
-    ),
-    db.get<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM gws_ea_browser_purchase_cards WHERE job_id=? AND status='open'",
-      job.id,
-    ),
-    db.get<{ committed: number | null; unresolved: number | null }>(
-      "SELECT SUM(CASE WHEN resolution='committed' THEN 1 ELSE 0 END) AS committed,SUM(CASE WHEN resolution IS NULL THEN 1 ELSE 0 END) AS unresolved FROM gws_ea_browser_purchase_attempts WHERE job_id=?",
-      job.id,
-    ),
-    db.get<{ due: string | null }>(
-      "SELECT MIN(next_check_at) AS due FROM gws_ea_browser_watches WHERE job_id=? AND status IN ('armed','checking')",
-      job.id,
-    ),
+    hasWatches
+      ? db.all<EvidenceWatchCheck>(
+          `SELECT DISTINCT c.id,c.scheduled_at,c.started_at,c.finished_at,c.outcome,c.next_check_at
+             FROM gws_ea_browser_watch_checks c
+             JOIN gws_ea_browser_watch_check_members m ON m.check_id=c.id
+             JOIN gws_ea_browser_watches w ON w.id=m.watch_id
+            WHERE w.job_id=? ORDER BY c.started_at,c.id LIMIT ?`,
+          job.id,
+          RECORD_LIMIT + 1,
+        )
+      : Promise.resolve([]),
+    hasIntents
+      ? db.get<{ openCards: number | null; committed: number | null; unresolved: number | null }>(
+          `SELECT SUM(CASE WHEN state IN ('awaiting_approval','requires_action') THEN 1 ELSE 0 END) AS openCards,
+                  SUM(CASE WHEN state = 'committed' THEN 1 ELSE 0 END) AS committed,
+                  SUM(CASE WHEN state = 'unconfirmed' THEN 1 ELSE 0 END) AS unresolved
+             FROM gws_ea_browser_payment_intents WHERE job_id=?`,
+          job.id,
+        )
+      : Promise.resolve(undefined),
+    hasWatches
+      ? db.get<{ due: string | null }>(
+          "SELECT MIN(next_check_at) AS due FROM gws_ea_browser_watches WHERE job_id=? AND status IN ('armed','checking')",
+          job.id,
+        )
+      : Promise.resolve(undefined),
   ]);
   if ([requests, downloads, watchChecks].some((rows) => rows.length > RECORD_LIMIT))
     throw new Error('Browser evidence exceeds the supported inspection size');
@@ -377,9 +420,9 @@ export async function readBrowserEvidence(thread: string): Promise<BrowserEviden
       handedOffAt: download.handed_off_at,
     })),
     purchase: {
-      openCards: openCards?.count ?? 0,
-      committedAttempts: attempts?.committed ?? 0,
-      unresolvedAttempts: attempts?.unresolved ?? 0,
+      openCards: paymentCounts?.openCards ?? 0,
+      committedAttempts: paymentCounts?.committed ?? 0,
+      unresolvedAttempts: paymentCounts?.unresolved ?? 0,
     },
     watchNextCheckAt: nextWatch?.due ?? null,
     watchChecks: watchChecks.map((check) => ({

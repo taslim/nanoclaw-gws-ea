@@ -10,7 +10,7 @@ import {
   isStripePaymentFrameUrl,
   paymentDestinationSitesForCardFrames,
   hostedCheckoutHost,
-} from './control-facts.js';
+} from './payment-destinations.js';
 import { extractPanDigits, pageFieldHoldsHostSecret, releasePagePaymentSecrets } from './page-privacy.js';
 import {
   bounded,
@@ -1494,4 +1494,12 @@ export async function settleFilledPaymentSecrets(
   }
   releasePagePaymentSecrets(page, secretValues);
   return true;
+}
+
+/**
+ * Sweeps any live payment/token fields across all frames before granting manual takeover or after
+ * mandate narrowing, closing the page fail-closed if any live frame is unreadable or uncleared.
+ */
+export async function cleanErrandPaymentDomOnPage(page: Page, closeJobPage: () => Promise<void>): Promise<boolean> {
+  return settleFilledPaymentSecrets(page, undefined, [], closeJobPage);
 }

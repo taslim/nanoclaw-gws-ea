@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { errors, type ElementHandle, type Page } from 'playwright-core';
+import { randomUUID } from 'node:crypto';
+import { errors, type ElementHandle, type Frame, type Page } from 'playwright-core';
 
 import {
   cardQuestionTooLong,
@@ -16,51 +16,25 @@ import { log } from '../../log.js';
 import { requestWake } from '../../request-wake.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
 import type { PendingApproval } from '../../types.js';
-import { finishApprovalWithdrawal, detachApproval } from '../approvals/lifecycle.js';
+import { detachApproval, finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { registerApprovalHandler, requestApproval, type RequestPicture } from '../approvals/index.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
 import { quoted } from '../approvals/request-text.js';
 import { sendPrincipalNotice } from '../gws-ea-notices/index.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import type { BrowserExecutionContext } from './actions.js';
-import { BrowserActivationError } from './activation.js';
-import {
-  PurchaseAuthorityError,
-  PurchaseAuthorityStore,
-  notifyPurchaseOutcome,
-  type SpendingAuthority,
-} from './authority.js';
-import {
-  choiceLines,
-  detachPurchaseCards,
-  ERRAND_ORIGIN_LINE,
-  finishPurchaseCardWithdrawals,
-  MAX_CHANGED_CARDS,
-  PURCHASE_CARD_LIFE_MS,
-  termLines,
-  siteCard,
-} from './cards.js';
-import { connectorCheckoutPicture } from './checkout-picture.js';
-import { activateControl, ensureBrowserNavigationGuard } from './commit-classifier.js';
-import type { ConfirmationEvidence } from './confirmation.js';
-import { connectorConsent, locateConnectorControl, rebindConnectorSurface } from './connector-checkout.js';
-import { consentStopsForAgent } from './consent.js';
 import { BrowserStore } from './db.js';
+import { ErrandControlCoordinator, parseErrandMandate, type BrowserErrandRow } from './errands.js';
 import {
-  currencyExponent,
-  declaredPaymentTerms,
-  formatMoney,
-  recurringCadence,
-  type PurchaseBounds,
-  type PurchaseFacts,
-  type ResolvedPaymentAuthorizationTerms,
-} from './fingerprint.js';
-import { checkoutMerchant, genericCheckoutSignature } from './generic-signature.js';
+  captureElementSnapshot,
+  verifyBrowserActionAlignment,
+  type JudgeEvaluateFn,
+  type PinnedHandleSnapshot,
+} from './judge.js';
 import { SiteLeaseStore } from './leases.js';
-import type { MerchantPurchaseEvidence } from './merchant-contract.js';
+import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import { writeBrowserNotice } from './notices.js';
-import { merchantPaymentProgress, waitForPaymentResult } from './payment-result.js';
-import { registerPagePaymentSecrets } from './page-privacy.js';
+import { pageMayShowSecret, registerPagePaymentSecrets } from './page-privacy.js';
 import {
   isInFlightPaymentIntentState,
   PaymentIntentStore,
@@ -81,7 +55,14 @@ import {
   type PaymentProviderFailure,
 } from './payment-provider.js';
 import {
+  merchantPaymentProgress,
+  readPaymentConfirmationBaseline,
+  waitForPaymentResult,
+  type PaymentConfirmationEvidence,
+} from './payment-result.js';
+import {
   assertPaymentDiagnosticsSafe,
+  cleanErrandPaymentDomOnPage,
   fillNativePaymentGroup,
   injectSteeringToken,
   inspectPaymentSurface,
@@ -89,23 +70,33 @@ import {
   type BoundPaymentSurface,
   type PreExistingCvcNode,
 } from './payment-submit.js';
+import {
+  checkPaymentVerdictAlignment,
+  ERRAND_PAYMENT_ORIGIN_LINE,
+  formatMoney,
+  parseStoredPaymentFacts,
+  PAYMENT_CARD_LIFE_MS,
+  recurringCadence,
+  resolvedPaymentTerms,
+  type PaymentBounds,
+  type PaymentFacts,
+  type ResolvedPaymentAuthorizationTerms,
+} from './payment-types.js';
 import type { BrowserQueue } from './queue.js';
 import { holdOnPaymentDestinations } from './submission-hold.js';
+import { settleAfterAction } from './vendor/settling.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
-import { claimRegionWatchCommit, releaseRegionWatchCommit, type RegionWatchClaim } from './watch-state.js';
 
 export const BROWSER_PAYMENT_STATUS_ACTION = 'browser_payment_status';
 export const PAYMENT_APPROVAL_TTL_MS = 30 * 60_000;
-export const MAX_PAYMENT_CHANGED_INTENTS = MAX_CHANGED_CARDS;
+export const MAX_PAYMENT_CHANGED_INTENTS = 3;
 
 const PAYMENT_POLL_INTERVAL_MS = 3_000;
-/** How long a filled card form gets to enable its press: a processor checks the card before it lets the press go. */
+/** How long a filled card form gets to enable its submit control while processor validation finishes. */
 const PRESS_ENABLE_TIMEOUT_MS = 10_000;
 const PAYMENT_CARD_TEXT_LIMIT = 300;
-// The provider only returns its link and next step after authorization. Allow for
-// the quoted instruction, 512 characters of link and host, and a localized deadline.
 const PROVIDER_STEP_RESERVE = PAYMENT_CARD_TEXT_LIMIT + 512 + 160;
-const PAYMENT_CARD_LIMIT = MAX_CARD_QUESTION_LENGTH - ERRAND_ORIGIN_LINE.length - 2;
+const PAYMENT_CARD_LIMIT = MAX_CARD_QUESTION_LENGTH - ERRAND_PAYMENT_ORIGIN_LINE.length - 2;
 const STRIPE_LPT_SITES: ReadonlySet<string> = new Set(['stripe.com', 'stripe.network']);
 
 let orchestratorQueue: (() => BrowserQueue) | undefined;
@@ -115,10 +106,6 @@ let pollerStopped = false;
 let activePollPromise: Promise<void> | undefined;
 let disconnectUnsubscribe: (() => void) | undefined;
 
-function stablePaymentId(prefix: string, seed: string): string {
-  return `${prefix}-${createHash('sha256').update(seed).digest('hex').slice(0, 24)}`;
-}
-
 /** Validates an HTTPS URL (no userinfo, whitespace, or control chars; rejects IP literals & private hosts). */
 export function validateActionHttpsUrl(
   raw: string | null | undefined,
@@ -126,68 +113,12 @@ export function validateActionHttpsUrl(
   return validatePublicHttpsUrl(raw);
 }
 
-function summarizeHostTermsForContext(facts: PurchaseFacts): string {
-  const parts: string[] = [];
-  const hasCurrency = currencyExponent(facts.currency) !== undefined;
-  for (const term of facts.commitments) {
-    const bits = [
-      `${term.kind}: ${term.terms
-        .replace(/[\r\n\t]+/gu, ' ')
-        .trim()
-        .slice(0, 120)}`,
-    ];
-    if (term.amountMinor !== undefined && hasCurrency) {
-      bits.push(`exposure ${formatMoney(term.amountMinor, facts.currency)}`);
-    }
-    if (term.conversionAt) bits.push(`converts ${term.conversionAt}`);
-    if (term.cancellationDeadline) bits.push(`cancel by ${term.cancellationDeadline}`);
-    if (term.cancellationTerms) {
-      bits.push(
-        `cancellation ${term.cancellationTerms
-          .replace(/[\r\n\t]+/gu, ' ')
-          .trim()
-          .slice(0, 100)}`,
-      );
-    }
-    parts.push(bits.join(', '));
-  }
-  if (facts.addOns?.length) {
-    parts.push(
-      `Add-ons: ${facts.addOns
-        .slice(0, 4)
-        .map((a) =>
-          a
-            .replace(/[\r\n\t]+/gu, ' ')
-            .trim()
-            .slice(0, 80),
-        )
-        .join('; ')}`,
-    );
-  }
-  if (facts.agreements?.length) {
-    parts.push(
-      `Agreements: ${facts.agreements
-        .slice(0, 3)
-        .map((a) =>
-          a.wording
-            .replace(/[\r\n\t]+/gu, ' ')
-            .trim()
-            .slice(0, 100),
-        )
-        .join('; ')}`,
-    );
-  }
-  return parts.length ? ` Terms: ${parts.join(' | ')}.` : '';
-}
-
 /**
- * The spend request's context, which the connector requires to run at least 100 characters: the merchant the host
- * bound and the site whose page takes the card, and the items and amount the browser agent declared, clipped and
- * stripped of line breaks.
+ * Synthesizes a ≥100-char payment authorization context string from declared checkout facts.
  */
-export function synthesizePaymentContext(facts: PurchaseFacts, terms: ResolvedPaymentAuthorizationTerms): string {
+export function synthesizePaymentContext(facts: PaymentFacts, terms: ResolvedPaymentAuthorizationTerms): string {
   const money = formatMoney(terms.amountMinor, terms.currency);
-  const itemSummary = (facts.generic?.items ?? facts.items.map((item) => item.title))
+  const itemSummary = facts.items
     .slice(0, 5)
     .map((item) =>
       item
@@ -200,35 +131,32 @@ export function synthesizePaymentContext(facts: PurchaseFacts, terms: ResolvedPa
   const recurringNote = terms.recurring
     ? ` Recurring ${recurringCadence(terms.recurring)} up to ${money} per period.`
     : ' One-time checkout payment.';
-  const extraTerms = summarizeHostTermsForContext(facts);
-  const platform = facts.generic?.platform;
+  const cancelNote = facts.cancellationTerms
+    ? ` Cancellation terms: ${facts.cancellationTerms
+        .replace(/[\r\n\t]+/gu, ' ')
+        .trim()
+        .slice(0, 140)}.`
+    : '';
+  const platform = facts.platform ? ` through ${facts.platform}` : '';
   const base =
-    `Assistant browser checkout on ${facts.site}${platform ? ` through ${platform}` : ''} for ${money} (${terms.currency.toUpperCase()}). ` +
-    `Items: ${itemSummary || 'checkout order'}.${recurringNote}${extraTerms}`;
+    `Assistant browser checkout on ${facts.site}${platform} (${facts.merchant}) for ${money} (${terms.currency.toUpperCase()}). ` +
+    `Items: ${itemSummary || 'checkout order'}.${recurringNote}${cancelNote}`;
   return base.length >= 100
     ? base
-    : `${base} The assistant read this amount from the checkout; the card is capped at it.`;
+    : `${base} The assistant read this amount from the checkout; the payment credential is capped at it.`;
 }
 
 export function buildAuthorizationRequest(
   intentId: string,
   idempotencyKey: string,
-  facts: PurchaseFacts,
+  facts: PaymentFacts,
   surface: BoundPaymentSurface,
   terms: ResolvedPaymentAuthorizationTerms,
 ): PaymentAuthorizationRequest {
-  const items = facts.generic?.items ?? facts.items.map((item) => item.title);
   const lineItems =
-    items.length > 0
-      ? items.slice(0, 20).map((name) => ({ name: name.slice(0, 120), quantity: 1 }))
+    facts.items.length > 0
+      ? facts.items.slice(0, 20).map((name) => ({ name: name.slice(0, 120), quantity: 1 }))
       : [{ name: `Checkout on ${facts.site}`, quantity: 1 }];
-  const totals = [
-    {
-      type: 'total' as const,
-      displayText: 'Total',
-      amountMinor: terms.amountMinor,
-    },
-  ];
   return {
     intentId,
     idempotencyKey,
@@ -237,14 +165,33 @@ export function buildAuthorizationRequest(
       ? { steeringProtocol: surface.protocol, merchantAccountId: surface.merchantAccountId }
       : {}),
     merchantName: facts.site,
-    // The page that takes the card, which may be a payment processor's: the merchant alone would hide it.
     merchantUrl: facts.origin,
     amountMinor: terms.amountMinor,
     currency: terms.currency.toLowerCase(),
     context: synthesizePaymentContext(facts, terms),
     lineItems,
-    totals,
+    totals: [{ type: 'total', displayText: 'Total', amountMinor: terms.amountMinor }],
     ...(terms.recurring ? { recurring: terms.recurring } : {}),
+  };
+}
+
+function siteCard(
+  site: string,
+  title: string,
+  shortTitle: string,
+  question: string,
+): { title: string; question: string } {
+  const safeSite = site.replace(/[\r\n]+/gu, ' ').trim();
+  const body = question.trim();
+  if (title.length <= 72) {
+    return {
+      title,
+      question: body || `Payment on ${safeSite}.`,
+    };
+  }
+  return {
+    title: shortTitle,
+    question: body ? `${safeSite}\n${body}` : `Payment on ${safeSite}.`,
   };
 }
 
@@ -254,32 +201,27 @@ function paymentCard(site: string, terms: ResolvedPaymentAuthorizationTerms, que
 }
 
 function paymentSummary(
-  facts: PurchaseFacts,
+  facts: PaymentFacts,
   terms: ResolvedPaymentAuthorizationTerms,
-  clock: PrincipalClock,
+  _clock: PrincipalClock,
   changeText?: string,
 ): string {
   const lines: string[] = [];
   if (changeText) lines.push(changeText);
-  const items = facts.generic?.items ?? facts.items.map((item) => item.title);
-  const shown = items.slice(0, 5);
+  const shown = facts.items.slice(0, 5);
   lines.push(...shown.map((item) => quoted(item, PAYMENT_CARD_TEXT_LIMIT)));
-  if (items.length > shown.length)
-    lines.push(`Plus ${items.length - shown.length} more (${items.length} items in all).`);
-  const via = facts.generic?.platform ? ` through ${facts.generic.platform}` : '';
+  if (facts.items.length > shown.length) {
+    lines.push(`Plus ${facts.items.length - shown.length} more (${facts.items.length} items in all).`);
+  }
+  const via = facts.platform ? ` through ${facts.platform}` : '';
   lines.push(
     terms.recurring
       ? `Repeats ${recurringCadence(terms.recurring)}${via}. Each payment is capped at the checkout total.`
       : `One-time payment${via}. The checkout total is the limit.`,
   );
-  const money =
-    currencyExponent(facts.currency) === undefined
-      ? undefined
-      : (amount: number) => formatMoney(amount, facts.currency);
-  lines.push(
-    ...termLines(facts, facts.reservation?.partySize ?? facts.generic?.booking?.partySize, money, clock),
-    ...choiceLines(facts),
-  );
+  if (facts.cancellationTerms) {
+    lines.push(`Cancellation terms: ${quoted(facts.cancellationTerms, MAX_CARD_QUESTION_LENGTH)}`);
+  }
   return lines.join('\n');
 }
 
@@ -287,14 +229,13 @@ type VerificationStep = PaymentNextAction | 'card_pending' | 'verification_pendi
 
 export function renderExternalStatusCard(input: {
   readonly providerName: string;
-  readonly facts: PurchaseFacts;
+  readonly facts: PaymentFacts;
   readonly terms: ResolvedPaymentAuthorizationTerms;
   readonly approvalUrl?: string;
   readonly nextAction?: VerificationStep;
   readonly expiresAt?: string | null;
   readonly changeText?: string;
   readonly clock?: PrincipalClock;
-  /** A verification request can also be the first card the principal sees. */
   readonly followUp?: boolean;
 }): string {
   const { providerName, facts, terms, nextAction, expiresAt } = input;
@@ -345,7 +286,6 @@ export async function detachIntentStatusCard(intent: PaymentIntentRow): Promise<
   }
 }
 
-// A receipt can arrive while the channel is editing the same message to say it is missing.
 const statusEdits = new Map<string, Promise<void>>();
 async function editOrWithdrawStatusCard(
   intent: PaymentIntentRow,
@@ -367,11 +307,23 @@ async function editOrWithdrawStatusCard(
   }
 }
 
+async function resolveErrandSessionId(db: DbDriver, jobId: string): Promise<string | undefined> {
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const errand = await db.get<{ browser_session_id: string | null }>(
+      'SELECT browser_session_id FROM gws_ea_browser_errands WHERE id = ?',
+      jobId,
+    );
+    if (errand?.browser_session_id) return errand.browser_session_id;
+  }
+  const job = await new BrowserStore(db).getJob(jobId);
+  return job?.browser_session_id;
+}
+
 async function postExternalStatusCard(
   sessionId: string,
   intent: PaymentIntentRow,
   provider: BrowserPaymentProvider,
-  facts: PurchaseFacts,
+  facts: PaymentFacts,
   terms: ResolvedPaymentAuthorizationTerms,
   options: {
     readonly approvalUrl?: string;
@@ -398,8 +350,6 @@ async function postExternalStatusCard(
     clock,
   };
   let card = paymentCard(facts.site, terms, renderExternalStatusCard(instructions));
-  // Keep the verification deadline, instructions and Cancel action together even if a signed URL is too long.
-  // Never shorten a provider URL or substitute the earlier authorization link.
   let separateLink: string | undefined;
   if (options.nextAction && cardQuestionTooLong(card.title, card.question, PAYMENT_CARD_LIMIT)) {
     const action = typeof options.nextAction === 'object' ? options.nextAction : undefined;
@@ -431,7 +381,7 @@ async function postExternalStatusCard(
     ...card,
     approverUserId,
     expiresAt: intent.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
-    originLine: ERRAND_ORIGIN_LINE,
+    originLine: ERRAND_PAYMENT_ORIGIN_LINE,
     options: [
       {
         label: 'Cancel payment',
@@ -473,7 +423,7 @@ async function notifyBrowserPaymentResult(
   data: Record<string, unknown>,
   sessionId?: string,
 ): Promise<void> {
-  const resolvedSessionId = sessionId ?? (await new BrowserStore(db).getJob(intent.job_id))?.browser_session_id;
+  const resolvedSessionId = sessionId ?? (await resolveErrandSessionId(db, intent.job_id));
   const session = resolvedSessionId ? await getSession(resolvedSessionId) : undefined;
   if (!session) return;
   const sanitized = { ...data };
@@ -487,6 +437,7 @@ async function notifyBrowserPaymentResult(
       JSON.stringify({
         type: 'browser_purchase_outcome',
         job: intent.job_id,
+        intent_id: intent.id,
         ...sanitized,
       }),
     );
@@ -506,8 +457,6 @@ function paymentStatusIntentId(payload: string): string | undefined {
   }
 }
 
-/** A rejection is durable before its finalizer marks the intent cancelled. A verification
- * card can replace the original in that interval, so check every rejected card for this intent. */
 async function hasPaymentRejection(db: DbDriver, intent: PaymentIntentRow): Promise<boolean> {
   if (intent.approval_mode !== 'external') return false;
   const rejected = await db.all<{ approval_id: string; payload: string }>(
@@ -523,15 +472,10 @@ async function promoteExternalIntentToCommit(
   db: DbDriver,
   queue: BrowserQueue | undefined,
   intent: PaymentIntentRow,
-  enqueueCommit: (queue: BrowserQueue, authorityId: string) => Promise<void>,
+  enqueueCommit: (queue: BrowserQueue, intentId: string) => Promise<void>,
 ): Promise<string | undefined> {
   const intentStore = new PaymentIntentStore(db);
-  const authorityStore = new PurchaseAuthorityStore(db);
-  const authorityId = stablePaymentId('authority', intent.id);
-  const attemptId = stablePaymentId('attempt', intent.id);
-  const facts = JSON.parse(intent.facts_json) as PurchaseFacts;
-  const bounds = JSON.parse(intent.bounds_json) as PurchaseBounds;
-  const created = await db.transaction(async () => {
+  const promotedId = await db.transaction(async () => {
     const fresh = await intentStore.get(intent.id);
     if (
       !fresh ||
@@ -545,44 +489,18 @@ async function promoteExternalIntentToCommit(
       return undefined;
     }
     if (fresh.state !== 'approved_ready') {
-      const promoted = await intentStore.promoteApproved(fresh.id, { authorityId });
+      const promoted = await intentStore.promoteApproved(fresh.id, { authorityId: fresh.id });
       if (!promoted) return undefined;
     } else if (!fresh.authority_id) {
-      await intentStore.bindAuthority(fresh.id, authorityId);
+      await intentStore.bindAuthority(fresh.id, fresh.id);
     }
-    const existing = await authorityStore.get(authorityId);
-    const authority =
-      existing ??
-      (await authorityStore.create({
-        id: authorityId,
-        jobId: fresh.job_id,
-        paymentIntentId: fresh.id,
-        kind: 'checkout',
-        facts,
-        bounds,
-        attemptId,
-        expiresAt: fresh.expires_at ?? new Date(Date.now() + PAYMENT_APPROVAL_TTL_MS).toISOString(),
-      }));
-    if (authority.state !== 'live') return undefined;
-    // A parked checkout has already consumed its queue request id. Only a fresh approval poll
-    // can advance its generation. The payment, authority and eventual attempt keep their ids.
-    if (fresh.state === 'requires_action' && fresh.authority_id) {
-      await db.run(
-        'UPDATE gws_ea_browser_pending_commits SET generation = generation + 1, queued_request_id = NULL WHERE authority_id = ?',
-        authority.id,
-      );
-    }
-    await db.run(
-      'INSERT INTO gws_ea_browser_pending_commits(authority_id,generation) VALUES(?,0) ON CONFLICT(authority_id) DO NOTHING',
-      authority.id,
-    );
-    return authority.id;
+    return fresh.id;
   });
 
-  if (created && queue) {
-    await enqueueCommit(queue, created);
+  if (promotedId && queue) {
+    await enqueueCommit(queue, promotedId);
   }
-  return created;
+  return promotedId;
 }
 
 async function resolveOrphanLookup(
@@ -604,7 +522,6 @@ async function resolveOrphanLookup(
   }
 }
 
-/** The provider returns failures without logging them, so each failed call is logged once, where it was made. */
 function logProviderFailure(
   message: string,
   intentId: string,
@@ -621,12 +538,166 @@ function logProviderFailure(
   });
 }
 
-/** Refused before anything reached the provider, so no request exists for a lookup to find. */
 const reachedNoRequest = (cause: PaymentProviderCause): boolean =>
   cause === 'unavailable' || cause === 'auth_refused' || cause === 'invalid_request';
 
-/** Polls repeat every few seconds, so a poll that keeps failing the same way is logged when it starts failing. */
+const ALREADY_SETTLED_RE = /already\s+(?:used|completed|settled|issued|captured|consumed|charged|finalized)/iu;
+
 const failingPolls = new Map<string, PaymentProviderCause>();
+
+export interface RemoteCancelReconciliationResult {
+  readonly cancelled: boolean;
+  readonly alreadySubmitted: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * Reconciles remote Link cancellation + orphan lookup for a pre-press or revoking intent.
+ * Used by `principal_claiming` ("Cancel Link payment & take control"), mandate narrowing,
+ * and cancellation sweeps so manual takeover never silently overlaps a live or already-settled authorization.
+ */
+export async function reconcileRemotePaymentCancellation(
+  db: DbDriver,
+  intent: PaymentIntentRow,
+  _errandId?: string,
+  options: {
+    readonly reason?: 'disconnect' | 'normal';
+    readonly queue?: BrowserQueue;
+    readonly skipStatusCardUpdate?: boolean;
+    readonly skipLeaseRelease?: boolean;
+  } = {},
+): Promise<RemoteCancelReconciliationResult> {
+  const intentStore = new PaymentIntentStore(db);
+  const current = (await intentStore.get(intent.id)) ?? intent;
+  if (current.state === 'committing' || current.state === 'unconfirmed' || current.state === 'committed') {
+    return { cancelled: false, alreadySubmitted: true, reason: 'payment_already_submitted' };
+  }
+  if (current.state === 'aborted') {
+    return { cancelled: true, alreadySubmitted: false };
+  }
+
+  let working = current;
+  if (working.state !== 'revoking') {
+    const moved = await intentStore.abortToRevokingOrAborted(
+      working.id,
+      [working.state],
+      options.reason === 'disconnect' ? 'provider_disconnected' : 'principal_takeover_or_narrowed',
+      {
+        forceRevoking:
+          working.external_request_id !== null || working.state === 'creating' || working.state === 'issuing',
+      },
+    );
+    if (!moved) {
+      const refreshed = await intentStore.get(working.id);
+      if (
+        refreshed &&
+        (refreshed.state === 'committing' || refreshed.state === 'unconfirmed' || refreshed.state === 'committed')
+      ) {
+        return { cancelled: false, alreadySubmitted: true, reason: 'payment_already_submitted' };
+      }
+      if (refreshed?.state === 'aborted') return { cancelled: true, alreadySubmitted: false };
+      return { cancelled: false, alreadySubmitted: false, reason: 'state_changed' };
+    }
+    if (moved.state === 'aborted') {
+      if (!options.skipStatusCardUpdate) await editOrWithdrawStatusCard(moved, 'Payment cancelled.');
+      if (!options.skipLeaseRelease) {
+        const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(moved.job_id);
+        if (options.queue && waiting.length) {
+          await options.queue.wakeWaiters(waiting, `payment-revoked-${moved.id}`);
+        }
+      }
+      return { cancelled: true, alreadySubmitted: false };
+    }
+    working = moved;
+  }
+
+  const provider = getBrowserPaymentProvider(working.provider_id);
+  let externalRequestId = working.external_request_id;
+
+  if (!externalRequestId) {
+    if (!provider) return { cancelled: false, alreadySubmitted: false, reason: 'provider_unavailable' };
+    if (provider.findOrphanAuthorization) {
+      const lookup = await resolveOrphanLookup(provider, working.id);
+      if (lookup.status === 'inconclusive') {
+        log.warn('Payment orphan lookup inconclusive during revocation; sweeper will retry', {
+          provider: working.provider_id,
+          intentId: working.id,
+          reason: lookup.reason,
+        });
+        return { cancelled: false, alreadySubmitted: false, reason: lookup.reason };
+      }
+      if (lookup.status === 'found') {
+        externalRequestId = lookup.externalRequestId;
+        await intentStore.recordExternalRequestIdInRevoking(working.id, externalRequestId);
+      }
+    }
+    if (!externalRequestId) {
+      const aborted = await intentStore.completeRevocation(working.id);
+      if (aborted) {
+        if (!options.skipStatusCardUpdate) await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
+        if (!options.skipLeaseRelease) {
+          const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id);
+          if (options.queue && waiting.length) {
+            await options.queue.wakeWaiters(waiting, `payment-revoked-${aborted.id}`);
+          }
+        }
+      }
+      return { cancelled: true, alreadySubmitted: false };
+    }
+  }
+
+  if (!provider) return { cancelled: false, alreadySubmitted: false, reason: 'provider_unavailable' };
+  const result = await provider.cancelAuthorization(externalRequestId, {
+    reason: options.reason ?? 'normal',
+  });
+  if (!result.ok) {
+    logProviderFailure('Payment authorization revocation failed', working.id, working.provider_id, result);
+    if (result.detail && ALREADY_SETTLED_RE.test(result.detail)) {
+      await intentStore.markUnconfirmed(working.id);
+      return { cancelled: false, alreadySubmitted: true, reason: 'orphan_already_settled' };
+    }
+    // Check whether the remote authorization was already consumed/settled rather than merely experiencing a transient error.
+    if (result.cause === 'invalid_request' || !result.retryable) {
+      const polled = await provider.pollAuthorization(externalRequestId).catch(() => undefined);
+      if (
+        polled?.ok &&
+        (polled.status === 'cancelled' || polled.status === 'declined' || polled.status === 'expired')
+      ) {
+        const aborted = await intentStore.completeRevocation(working.id);
+        if (aborted && !options.skipStatusCardUpdate) await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
+        return { cancelled: true, alreadySubmitted: false };
+      }
+      if (polled?.ok && polled.status === 'approved') {
+        await intentStore.markUnconfirmed(working.id);
+        return { cancelled: false, alreadySubmitted: true, reason: 'orphan_already_approved_or_issued' };
+      }
+    }
+    return { cancelled: false, alreadySubmitted: false, reason: result.cause };
+  }
+
+  if (result.status === 'already_terminal') {
+    const polled = await provider.pollAuthorization(externalRequestId).catch(() => undefined);
+    const safelyCancelled =
+      polled?.ok === true &&
+      (polled.status === 'cancelled' || polled.status === 'declined' || polled.status === 'expired');
+    if (!safelyCancelled) {
+      await intentStore.markUnconfirmed(working.id);
+      return { cancelled: false, alreadySubmitted: true, reason: 'already_terminal_possibly_settled' };
+    }
+  }
+
+  const aborted = await intentStore.completeRevocation(working.id);
+  if (aborted) {
+    if (!options.skipStatusCardUpdate) await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
+    if (!options.skipLeaseRelease) {
+      const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id);
+      if (options.queue && waiting.length) {
+        await options.queue.wakeWaiters(waiting, `payment-revoked-${aborted.id}`);
+      }
+    }
+  }
+  return { cancelled: true, alreadySubmitted: false };
+}
 
 export async function revokeIntentInProvider(
   db: DbDriver,
@@ -638,110 +709,57 @@ export async function revokeIntentInProvider(
     readonly skipLeaseRelease?: boolean;
   } = {},
 ): Promise<boolean> {
-  const intentStore = new PaymentIntentStore(db);
   if (intent.state !== 'revoking') return false;
-  const provider = getBrowserPaymentProvider(intent.provider_id);
-  let externalRequestId = intent.external_request_id;
+  const reconciled = await reconcileRemotePaymentCancellation(db, intent, intent.job_id, options);
+  return reconciled.cancelled;
+}
 
-  if (!externalRequestId) {
-    if (!provider) return false;
-    if (provider.findOrphanAuthorization) {
-      const lookup = await resolveOrphanLookup(provider, intent.id);
-      if (lookup.status === 'inconclusive') {
-        log.warn('Payment orphan lookup inconclusive during revocation; sweeper will retry', {
-          provider: intent.provider_id,
-          intentId: intent.id,
-          reason: lookup.reason,
-        });
-        return false;
-      }
-      if (lookup.status === 'found') {
-        externalRequestId = lookup.externalRequestId;
-        await intentStore.recordExternalRequestIdInRevoking(intent.id, externalRequestId);
-      }
-    }
-    if (!externalRequestId) {
-      const aborted = await intentStore.completeRevocation(intent.id);
-      if (aborted) {
-        if (!options.skipStatusCardUpdate) {
-          await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
-        }
-        if (!options.skipLeaseRelease) {
-          const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id);
-          if (options.queue && waiting.length) {
-            await options.queue.wakeWaiters(waiting, `payment-revoked-${aborted.id}`);
-          }
-        }
-      }
-      return true;
-    }
-  }
-
-  if (!provider) return false;
-  const result = await provider.cancelAuthorization(externalRequestId, {
-    reason: options.reason ?? 'normal',
-  });
-  if (!result.ok) {
-    logProviderFailure(
-      'Payment authorization revocation failed; sweeper will retry',
-      intent.id,
-      intent.provider_id,
-      result,
-    );
-    return false;
-  }
-  const aborted = await intentStore.completeRevocation(intent.id);
-  if (aborted) {
-    if (!options.skipStatusCardUpdate) {
-      await editOrWithdrawStatusCard(aborted, 'Payment cancelled.');
-    }
-    if (!options.skipLeaseRelease) {
-      const waiting = await new SiteLeaseStore(db).releaseUnheldPurchases(aborted.job_id);
-      if (options.queue && waiting.length) {
-        await options.queue.wakeWaiters(waiting, `payment-revoked-${aborted.id}`);
-      }
-    }
-  }
-  return true;
+/** Cleans any live payment/token DOM fields on an errand's open tab before principal takeover or after narrowing. */
+export async function cleanErrandPaymentDom(
+  errandId: string,
+  runtime?: Pick<BrowserExecutionContext['runtime'], 'existingPageForJob' | 'closeJob'>,
+): Promise<boolean> {
+  const activeRuntime = runtime ?? orchestratorQueue?.()?.runtime;
+  const page = activeRuntime?.existingPageForJob?.(errandId);
+  if (!page || page.isClosed()) return true;
+  return cleanErrandPaymentDomOnPage(page, () => activeRuntime?.closeJob?.(errandId) ?? Promise.resolve());
 }
 
 export interface StartPaymentIntentOptions {
-  /** The line the approval opens with when this payment replaces one that could not complete. */
   readonly changeText?: string;
-  /** A view of the checkout near its press, taken before any card detail is filled; it may not show the total. */
   readonly picture?: RequestPicture | null;
 }
 
 export interface StartPaymentIntentHooks {
   readonly requestHostCardApproval: (
     context: BrowserExecutionContext,
-    facts: PurchaseFacts,
-    bounds: PurchaseBounds,
+    facts: PaymentFacts,
+    bounds: PaymentBounds,
     paymentIntentId: string,
     options: StartPaymentIntentOptions,
   ) => Promise<Record<string, unknown>>;
   readonly executeAuthorizedPurchase: (
     context: BrowserExecutionContext,
-    authorityId: string,
+    intentId: string,
   ) => Promise<Record<string, unknown>>;
-  readonly enqueueCommit: (queue: BrowserQueue, authorityId: string) => Promise<void>;
+  readonly enqueueCommit: (queue: BrowserQueue, intentId: string) => Promise<void>;
 }
 
 /**
- * Starts a connector payment for a checkout's declared facts and asks the principal to approve it, in the connector
- * or on a host card. Never returns `approval_url`, `action_url`, or `next_action_json` to the `browser` container.
+ * Starts a payment intent for verified declared checkout facts and posts a status/approval card.
+ * Never returns `approval_url`, `action_url`, or `next_action_json` to the `browser` container.
  */
 export async function startPaymentIntent(
   context: BrowserExecutionContext,
-  facts: PurchaseFacts,
-  bounds: PurchaseBounds,
+  facts: PaymentFacts,
+  bounds: PaymentBounds,
   surface: BoundPaymentSurface,
   hooks: StartPaymentIntentHooks,
   options: StartPaymentIntentOptions = {},
 ): Promise<Record<string, unknown>> {
   const db = context.store.db;
-  const authorityStore = new PurchaseAuthorityStore(db);
-  if (await authorityStore.waitOnEarlier(context.job.id, facts.site)) {
+  const intentStore = new PaymentIntentStore(db);
+  if (await intentStore.hasUnconfirmedOnSite(facts.site)) {
     return { status: 'waiting_on_earlier', site: facts.site, repeat_safe: true };
   }
 
@@ -750,7 +768,7 @@ export async function startPaymentIntent(
     return { status: 'card_needed', site: facts.site, repeat_safe: true };
   }
   const provider = resolved.provider;
-  const terms = declaredPaymentTerms(facts);
+  const terms = resolvedPaymentTerms(facts);
   if (!terms) {
     return { status: 'card_needed', site: facts.site, repeat_safe: true };
   }
@@ -761,18 +779,23 @@ export async function startPaymentIntent(
       terms,
       paymentSummary(facts, terms, await loadPrincipalClock(), options.changeText),
     );
-    if (cardQuestionTooLong(preview.title, preview.question, PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE))
+    if (cardQuestionTooLong(preview.title, preview.question, PAYMENT_CARD_LIMIT - PROVIDER_STEP_RESERVE)) {
       return {
         status: 'facts_incomplete',
         missing: ['Checkout terms are too long to show in full.'],
         repeat_safe: false,
       };
+    }
   }
-  await new SiteLeaseStore(db).holdForPurchase(context.job.id, facts.site);
 
-  const intentStore = new PaymentIntentStore(db);
+  const identityContext = (await db.hasTable('gws_ea_browser_errands'))
+    ? (await new ErrandControlCoordinator(db).getErrand(context.job.id))?.identity_context
+    : undefined;
+  const leaseProfile = identityContext === 'assistant' ? 'assistant' : 'principal';
+  await new SiteLeaseStore(db).holdForPurchase(context.job.id, facts.site, leaseProfile);
+
   const intentId = `payintent-${randomUUID()}`;
-  const ttlMs = provider.approvalMode === 'host_card' ? PURCHASE_CARD_LIFE_MS : PAYMENT_APPROVAL_TTL_MS;
+  const ttlMs = provider.approvalMode === 'host_card' ? PAYMENT_CARD_LIFE_MS : PAYMENT_APPROVAL_TTL_MS;
   const expiresAt = new Date(Date.now() + ttlMs).toISOString();
   const claimInput = {
     id: intentId,
@@ -830,7 +853,6 @@ export async function startPaymentIntent(
           externalRequestId,
           forceRevoking,
         });
-        await authorityStore.settleRequestedCancellationForJob(context.job.id);
         if (moved?.state === 'revoking' && !lookupInconclusive) {
           await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
         }
@@ -840,7 +862,6 @@ export async function startPaymentIntent(
         );
       } else {
         await intentStore.finishCreate(claimed.intent.id, { outcome: 'failed', reason: created.cause });
-        await authorityStore.settleRequestedCancellationForJob(context.job.id);
         await context.wakeWaiters(
           await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
           `payment-create-failed-${claimed.intent.id}`,
@@ -868,7 +889,6 @@ export async function startPaymentIntent(
           ? verificationDeadline(claimed.intent, { providerExpiry: created.expiresAt, action: created.nextAction })
           : created.expiresAt,
     });
-    await authorityStore.settleRequestedCancellationForJob(context.job.id);
     if (!finished.ok) {
       return { status: 'withdrawn', reason: 'cancelled', repeat_safe: false };
     }
@@ -892,8 +912,8 @@ export async function startPaymentIntent(
       };
     }
     if (intent.state === 'approved_ready') {
-      const authorityId = await promoteExternalIntentToCommit(db, undefined, intent, hooks.enqueueCommit);
-      if (!authorityId) {
+      const promotedId = await promoteExternalIntentToCommit(db, undefined, intent, hooks.enqueueCommit);
+      if (!promotedId) {
         const revoking = await intentStore.abortToRevokingOrAborted(
           intent.id,
           ['approved_ready'],
@@ -902,7 +922,7 @@ export async function startPaymentIntent(
         if (revoking) await revokeIntentInProvider(db, revoking, { queue: orchestratorQueue?.() });
         return { status: 'withdrawn', reason: 'authority_unavailable', repeat_safe: false };
       }
-      return hooks.executeAuthorizedPurchase(context, authorityId);
+      return hooks.executeAuthorizedPurchase(context, promotedId);
     }
 
     const cardId = await postExternalStatusCard(
@@ -988,7 +1008,6 @@ export async function startPaymentIntent(
           { externalRequestId, forceRevoking },
         )
         .catch(() => undefined);
-      await authorityStore.settleRequestedCancellationForJob(context.job.id).catch(() => undefined);
       if (moved?.state === 'revoking') {
         await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() }).catch(() => undefined);
       }
@@ -1003,49 +1022,403 @@ export async function startPaymentIntent(
   }
 }
 
+export interface PostApprovalVerifyResult {
+  readonly ok: true;
+  readonly press: ElementHandle;
+  readonly surface: BoundPaymentSurface;
+  readonly digest: PinnedHandleSnapshot;
+}
+
+export interface PostApprovalVerifyFailure {
+  readonly ok: false;
+  readonly reason: string;
+  readonly status: 'checkout_lapsed' | 'checkout_changed' | 'withdrawn' | 'stopped';
+  readonly detail?: string;
+}
+
+export async function locatePaymentSubmitControl(
+  page: Page,
+  facts: PaymentFacts,
+): Promise<{ readonly element: ElementHandle; readonly frame: Frame } | undefined> {
+  if (facts.targetRef) {
+    try {
+      const handle = await page.getByRef(facts.targetRef.ref).elementHandle({ timeout: 500 });
+      if (handle) {
+        const frame = await handle.ownerFrame();
+        if (frame && !frame.isDetached()) return { element: handle, frame };
+        await handle.dispose().catch(() => undefined);
+      }
+      // eslint-disable-next-line no-catch-all/no-catch-all -- ref may have rotated across re-render; fall back to role/name lookup
+    } catch {
+      // fall through
+    }
+  }
+  const label = facts.controlLabel.trim();
+  if (!label) return undefined;
+  for (const frame of page.frames()) {
+    if (frame.isDetached()) continue;
+    const frameSite = registrableSite(frame.url());
+    if (frameSite !== facts.site.toLowerCase() && !frame.url().startsWith(facts.origin)) continue;
+    try {
+      const locator = frame.getByRole('button', { name: label, exact: true }).first();
+      const handle = await locator.elementHandle({ timeout: 500 });
+      if (handle) return { element: handle, frame };
+      // eslint-disable-next-line no-catch-all/no-catch-all -- try next frame
+    } catch {
+      // continue
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Re-verifies the live checkout immediately after principal/Link approval returns and BEFORE calling
+ * `provider.issueCredential()` or clicking Submit. Enforces `ErrandControlCoordinator.admit()`,
+ * URL/origin binding, pinned-handle digest integrity, `payment-destinations.ts` processor allowlist,
+ * and a fresh `judge.ts` visual re-check against the exact approved `{ merchant, total, currency,
+ * items, recurring, cancellationTerms }`.
+ */
+export async function verifyCheckoutBeforePaymentCommit(
+  context: BrowserExecutionContext,
+  page: Page,
+  intent: PaymentIntentRow,
+  approvedFacts: PaymentFacts,
+  options: {
+    readonly allowSteeringToken: boolean;
+    readonly judgeModel?: JudgeEvaluateFn;
+  },
+): Promise<PostApprovalVerifyResult | PostApprovalVerifyFailure> {
+  const db = context.store.db;
+  const hasErrands = await db.hasTable('gws_ea_browser_errands');
+  const coordinator = hasErrands ? new ErrandControlCoordinator(db) : undefined;
+  let errand: BrowserErrandRow | undefined;
+  if (coordinator) {
+    errand = await coordinator.getErrand(context.job.id);
+    if (errand) {
+      const admitted = await coordinator.admit({
+        errandId: errand.id,
+        expectedEpoch: approvedFacts.controlEpoch ?? errand.control_epoch,
+        actor: 'payment_commit',
+        effect: 'pay_via_pay_tool',
+        confirmedByPrincipal: true,
+      });
+      if (!admitted.admitted) {
+        return {
+          ok: false,
+          status:
+            admitted.reason === 'spend_forbidden' || admitted.reason === 'effect_outcome_unknown'
+              ? 'stopped'
+              : 'withdrawn',
+          reason: admitted.reason,
+          detail: `Errand admission refused pre-commit (${admitted.reason}).`,
+        };
+      }
+      const mandate = parseErrandMandate(errand.mandate_json);
+      if (mandate.spend.mode === 'none') {
+        return {
+          ok: false,
+          status: 'stopped',
+          reason: 'spend_forbidden',
+          detail: 'Errand mandate was narrowed to forbid spending before credential issuance.',
+        };
+      }
+      if (
+        mandate.spend.mode === 'up_to' &&
+        (mandate.spend.currency.toUpperCase() !== approvedFacts.currency.toUpperCase() ||
+          approvedFacts.totalMinor > mandate.spend.maxMinor)
+      ) {
+        return {
+          ok: false,
+          status: 'stopped',
+          reason: 'spend_forbidden',
+          detail: 'Approved total exceeds the current narrowed spend ceiling.',
+        };
+      }
+    }
+  }
+
+  const liveUrl = page.url();
+  if (!liveUrl.startsWith('https://') || registrableSite(liveUrl) !== approvedFacts.site.toLowerCase()) {
+    return {
+      ok: false,
+      status: 'checkout_lapsed',
+      reason: 'checkout_origin_changed',
+      detail: 'Checkout page navigated away from the approved merchant site.',
+    };
+  }
+
+  const located = await locatePaymentSubmitControl(page, approvedFacts);
+  if (!located) {
+    return {
+      ok: false,
+      status: 'checkout_lapsed',
+      reason: 'submit_control_missing',
+      detail: 'The approved payment submit control is no longer present.',
+    };
+  }
+
+  const digest = await captureElementSnapshot(page, located.element);
+  if (!digest) {
+    await located.element.dispose().catch(() => undefined);
+    return {
+      ok: false,
+      status: 'checkout_lapsed',
+      reason: 'submit_control_detached',
+      detail: 'The approved payment submit control detached before verification.',
+    };
+  }
+  if (approvedFacts.pinnedTargetDigest && approvedFacts.pinnedTargetDigest.digest !== digest.digest) {
+    await located.element.dispose().catch(() => undefined);
+    return {
+      ok: false,
+      status: 'checkout_changed',
+      reason: 'target_drifted',
+      detail: 'Submit control changed or navigated during approval wait.',
+    };
+  }
+
+  const surface = await inspectPaymentSurface(page, located.element, {
+    checkoutSite: approvedFacts.site,
+    allowSteeringToken: options.allowSteeringToken,
+  });
+  if (!surface) {
+    await located.element.dispose().catch(() => undefined);
+    return {
+      ok: false,
+      status: 'checkout_lapsed',
+      reason: 'payment_surface_unavailable',
+      detail: 'Payment surface is unavailable or moved to an unallowlisted frame.',
+    };
+  }
+
+  if (await pageMayShowSecret(page)) {
+    await located.element.dispose().catch(() => undefined);
+    return {
+      ok: false,
+      status: 'withdrawn',
+      reason: 'secret_document_tainted',
+      detail: 'Checkout page holds an active secret and cannot be safely verified.',
+    };
+  }
+
+  const terms = resolvedPaymentTerms(approvedFacts);
+  const formattedTotal = terms
+    ? `${formatMoney(terms.amountMinor, terms.currency)} ${terms.currency}`
+    : String(approvedFacts.totalMinor);
+  const declaredPaymentPayload: Record<string, unknown> = {
+    phase: 'post_approval_verify',
+    intent_id: intent.id,
+    merchant: approvedFacts.merchant,
+    site: approvedFacts.site,
+    total: formattedTotal,
+    total_minor: approvedFacts.totalMinor,
+    currency: approvedFacts.currency,
+    items: approvedFacts.items,
+    ...(terms?.recurring ? { recurring: recurringCadence(terms.recurring) } : {}),
+    ...(approvedFacts.cancellationTerms ? { cancellation_terms: approvedFacts.cancellationTerms } : {}),
+  };
+
+  if (coordinator && errand) {
+    const judged = await verifyBrowserActionAlignment({
+      coordinator,
+      errandId: errand.id,
+      expectedEpoch: approvedFacts.controlEpoch ?? errand.control_epoch,
+      actor: 'payment_commit',
+      primitive: 'click',
+      declaredEffect: 'pay_via_pay_tool',
+      page,
+      tabId: 'primary',
+      confirmedByPrincipal: true,
+      isFormSubmitOrCheckout: true,
+      declaredPayment: declaredPaymentPayload,
+      skipTrialClick: true,
+      ...(options.judgeModel ? { evaluateJudge: options.judgeModel } : {}),
+    });
+
+    if (judged.status === 'denied') {
+      await located.element.dispose().catch(() => undefined);
+      return {
+        ok: false,
+        status:
+          judged.reason === 'spend_forbidden' || judged.reason === 'effect_outcome_unknown' ? 'stopped' : 'withdrawn',
+        reason: judged.reason,
+        detail: judged.detail,
+      };
+    }
+    if (judged.status === 'cancelled_by_state_change') {
+      await located.element.dispose().catch(() => undefined);
+      return {
+        ok: false,
+        status: 'withdrawn',
+        reason: judged.reason,
+        detail: `Checkout verification stopped because errand state changed (${judged.reason}).`,
+      };
+    }
+    if (judged.status === 'not_actionable') {
+      await located.element.dispose().catch(() => undefined);
+      return {
+        ok: false,
+        status: 'checkout_lapsed',
+        reason: judged.reason,
+        detail: judged.detail,
+      };
+    }
+    if (judged.status === 'veto' || judged.status === 'halted_repeated_veto') {
+      await located.element.dispose().catch(() => undefined);
+      return {
+        ok: false,
+        status: 'checkout_changed',
+        reason: judged.reason || 'checkout_drift_detected',
+        detail: judged.reason || 'Live checkout no longer matches the approved payment summary.',
+      };
+    }
+    if (judged.status === 'escalate') {
+      const cleanPrincipalPostApproval =
+        judged.escalateOnlyForced &&
+        judged.verdict?.verdict === 'allow' &&
+        judged.verdict.aria_matches_visual &&
+        !judged.verdict.prompt_injection_detected;
+      if (!cleanPrincipalPostApproval) {
+        await located.element.dispose().catch(() => undefined);
+        return {
+          ok: false,
+          status: 'checkout_changed',
+          reason: judged.reason || 'checkout_drift_detected',
+          detail: judged.reason || 'Live checkout requires fresh principal confirmation before charging.',
+        };
+      }
+    }
+    const verdictDrift = checkPaymentVerdictAlignment(judged.verdict, {
+      currency: approvedFacts.currency,
+      totalMinor: approvedFacts.totalMinor,
+      recurring: terms?.recurring,
+    });
+    if (!verdictDrift.ok) {
+      await located.element.dispose().catch(() => undefined);
+      return {
+        ok: false,
+        status: 'checkout_changed',
+        reason: verdictDrift.reason,
+        detail: verdictDrift.detail,
+      };
+    }
+  }
+
+  return { ok: true, press: located.element, surface, digest };
+}
+
 export interface ExecuteProviderCommitHelpers {
-  readonly verifyPlaced: (
+  readonly verifyCheckout?: (
+    context: BrowserExecutionContext,
     page: Page,
-    authority: SpendingAuthority,
-    store: PurchaseAuthorityStore,
-    facts: PurchaseFacts,
-    beforeConfirmations: ReadonlySet<string> | undefined,
-    confirmations: readonly ConfirmationEvidence[],
+    intent: PaymentIntentRow,
+    approvedFacts: PaymentFacts,
+  ) => Promise<PostApprovalVerifyResult | PostApprovalVerifyFailure>;
+  readonly verifyPlaced?: (
+    page: Page,
+    intent: PaymentIntentRow,
+    facts: PaymentFacts,
+    beforeConfirmations: ReadonlySet<string>,
+    confirmations: readonly PaymentConfirmationEvidence[],
   ) => Promise<
     | {
-        readonly evidence: MerchantPurchaseEvidence;
-        readonly recordAccount: string | null;
+        readonly reference: string;
+        readonly evidence: Record<string, unknown>;
         readonly outcome: Record<string, unknown>;
       }
     | undefined
   >;
-  readonly readConfirmationBaseline: (page: Page, facts: PurchaseFacts) => Promise<Set<string> | undefined>;
-  readonly startReplacement: (
+  readonly startReplacement?: (
     context: BrowserExecutionContext,
-    facts: PurchaseFacts,
-    bounds: PurchaseBounds,
+    facts: PaymentFacts,
+    bounds: PaymentBounds,
     surface: BoundPaymentSurface,
     options: StartPaymentIntentOptions,
   ) => Promise<Record<string, unknown>>;
+  readonly judgeModel?: JudgeEvaluateFn;
+}
+
+class PaymentCommitAbortError extends Error {
+  constructor(
+    readonly reason: 'cancelled' | 'expired' | 'site_changed',
+    message?: string,
+  ) {
+    super(message ?? reason);
+  }
+}
+
+async function claimWatchBookingIfBound(
+  db: DbDriver,
+  errandId: string,
+  watchId: string | undefined,
+  intentId: string,
+): Promise<boolean> {
+  if (!watchId || !(await db.hasTable('gws_ea_browser_watch_claims'))) return true;
+  const now = new Date().toISOString();
+  const existing = await db.get<{ state: string; attempt_id: string | null }>(
+    'SELECT state, attempt_id FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+    watchId,
+  );
+  if (!existing) {
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, commit_started_at, updated_at)
+       VALUES (?, ?, 'committing', ?, ?, ?)`,
+      watchId,
+      errandId,
+      intentId,
+      now,
+      now,
+    );
+    return true;
+  }
+  if (existing.state !== 'available') return false;
+  const res = await db.run(
+    `UPDATE gws_ea_browser_watch_claims
+     SET state = 'committing', attempt_id = ?, updated_at = ?
+     WHERE watch_id = ? AND state = 'available'`,
+    intentId,
+    now,
+    watchId,
+  );
+  return res.changes > 0;
+}
+
+async function settleWatchClaim(
+  db: DbDriver,
+  watchId: string | undefined,
+  intentId: string,
+  nextState: 'available' | 'booked' | 'unknown',
+): Promise<void> {
+  if (!watchId || !(await db.hasTable('gws_ea_browser_watch_claims'))) return;
+  await db.run(
+    `UPDATE gws_ea_browser_watch_claims
+     SET state = ?, updated_at = ?
+     WHERE watch_id = ? AND attempt_id = ?`,
+    nextState,
+    new Date().toISOString(),
+    watchId,
+    intentId,
+  );
 }
 
 /**
- * Commits an approved connector payment. Nothing compares the checkout with the approved charge: the connector
- * declines a charge above it, and a retry is a new approval.
+ * Commits an approved payment intent:
+ * 1. Re-verifies live checkout (mandate, epoch, origin, pinned handle, allowlisted processor frame,
+ *    and visual `judge.ts` check) BEFORE calling `provider.issueCredential()` or clicking Submit.
+ * 2. Issues credential, fills card or LPT in isolated world under `holdOnPaymentDestinations`,
+ *    clicks Submit, sweeps all DOM secrets fail-closed, and waits for confirmation.
  */
 export async function executeProviderPaymentCommit(
   context: BrowserExecutionContext,
   page: Page,
-  authority: SpendingAuthority,
   intent: PaymentIntentRow,
-  helpers: ExecuteProviderCommitHelpers,
+  helpers: ExecuteProviderCommitHelpers = {},
 ): Promise<Record<string, unknown>> {
   const db = context.store.db;
   const intentStore = new PaymentIntentStore(db);
-  const authorityStore = new PurchaseAuthorityStore(db);
   const provider = getBrowserPaymentProvider(intent.provider_id);
-  const approvedFacts = JSON.parse(authority.facts_json) as PurchaseFacts;
-  const bounds = JSON.parse(authority.bounds_json) as PurchaseBounds;
+  const approvedFacts = parseStoredPaymentFacts(intent.facts_json);
+  const bounds = (JSON.parse(intent.bounds_json) as PaymentBounds) ?? {};
   const lapsed = (): Record<string, unknown> => ({ status: 'checkout_lapsed', repeat_safe: true });
 
   const abortPreCommit = async (
@@ -1055,7 +1428,6 @@ export async function executeProviderPaymentCommit(
     abortOptions: { readonly externalRequestId?: string; readonly forceRevoking?: boolean } = {},
   ): Promise<Record<string, unknown>> => {
     const moved = await intentStore.abortToRevokingOrAborted(intent.id, expectedStates, reason, abortOptions);
-    await authorityStore.settleRequestedCancellationForJob(context.job.id);
     if (moved?.state === 'revoking') {
       await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.() });
     } else if (moved) {
@@ -1068,36 +1440,7 @@ export async function executeProviderPaymentCommit(
     return outcome;
   };
 
-  const startReplacementSafely = async (
-    replacementFacts: PurchaseFacts,
-    replacementSurface: BoundPaymentSurface,
-    options: StartPaymentIntentOptions,
-  ): Promise<Record<string, unknown>> => {
-    try {
-      const replacementOutcome = await helpers.startReplacement(
-        context,
-        replacementFacts,
-        bounds,
-        replacementSurface,
-        options,
-      );
-      await context.wakeWaiters(
-        await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
-        `payment-replace-settled-${intent.id}`,
-      );
-      return replacementOutcome;
-    } catch (error) {
-      await context
-        .wakeWaiters(
-          await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
-          `payment-replace-failed-${intent.id}`,
-        )
-        .catch(() => undefined);
-      throw error;
-    }
-  };
-
-  if (!provider) {
+  if (!provider || !approvedFacts) {
     return abortPreCommit(['approved_ready'], 'provider_unavailable', {
       status: 'withdrawn',
       reason: 'provider_unavailable',
@@ -1118,7 +1461,7 @@ export async function executeProviderPaymentCommit(
   let beginCommitted = false;
   let pressAttempted = false;
   let settled = false;
-  let watchClaim: RegionWatchClaim | undefined;
+  let watchClaimed = false;
 
   const clearActiveSecrets = async (swallowErrors = false): Promise<boolean> => {
     let secretsSettled = true;
@@ -1153,33 +1496,37 @@ export async function executeProviderPaymentCommit(
     return secretsSettled;
   };
 
-  /**
-   * A begun attempt that never reached its press: nothing was placed, and the connector's approval is revoked. A
-   * stop's own answer is what the job hears, now or in the later notice; a repeat is safe only once the filled card is
-   * off the page.
-   */
-  const notPlaced = async (
-    reason: string,
-    evidence: Record<string, unknown>,
-    stop?: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> => {
+  const notPlaced = async (reason: string, stop?: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const cleared = await clearActiveSecrets(true);
-    // A press never made leaves the watch's one booking unspent, as a free press that never reached the page does.
-    const claim = watchClaim;
-    if (claim) await db.transaction(() => releaseRegionWatchCommit(db, context.job.id, claim));
+    if (watchClaimed) {
+      await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'available');
+      watchClaimed = false;
+    }
     const outcome = stop
       ? { ...stop, repeat_safe: cleared && stop.repeat_safe === true }
-      : { status: 'not_placed', reason, attempt_id: authority.attempt_id, repeat_safe: false };
-    await authorityStore.resolve(authority.attempt_id, { placed: false, source: 'step', evidence, outcome });
+      : { status: 'not_placed', reason, attempt_id: intent.id, repeat_safe: false };
     settled = true;
     return abortPreCommit(['committing'], reason, outcome);
   };
 
-  /** A press that may have landed with no page proof either way: its outcome comes from the merchant's email. */
   const settleUnconfirmed = async (status?: 'merchant_reported_paid'): Promise<Record<string, unknown>> => {
-    const unconfirmed = await authorityStore.unconfirm(authority.attempt_id, status);
+    await intentStore.markUnconfirmed(intent.id);
+    if (watchClaimed) {
+      await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'unknown');
+    }
+    if (await db.hasTable('gws_ea_browser_errands')) {
+      await new ErrandControlCoordinator(db)
+        .markEffectUnknown(
+          context.job.id,
+          status === 'merchant_reported_paid' ? 'merchant_reported_paid' : 'payment_unconfirmed',
+          {
+            intentId: intent.id,
+            site: approvedFacts.site,
+          },
+        )
+        .catch(() => undefined);
+    }
     try {
-      await authorityStore.settleRequestedCancellationForJob(context.job.id);
       await editOrWithdrawStatusCard(
         intent,
         status === 'merchant_reported_paid'
@@ -1187,47 +1534,56 @@ export async function executeProviderPaymentCommit(
           : 'I couldn’t confirm the order. I’ll check for a receipt. Don’t pay again.',
         intentStore,
       );
-      await notifyPurchaseOutcome(authority.id, authorityStore);
       await context.wakeWaiters(
         await new SiteLeaseStore(db).release(context.job.id, approvedFacts.site),
-        `payment-unconfirmed-${authority.id}`,
+        `payment-unconfirmed-${intent.id}`,
       );
-      // eslint-disable-next-line no-catch-all/no-catch-all -- post-unconfirm side effect never masks the unconfirmed outcome
+      // eslint-disable-next-line no-catch-all/no-catch-all -- cleanup never masks unconfirmed outcome
     } catch (cleanupError) {
       log.warn('Post-unconfirm payment cleanup failed', {
         intentId: intent.id,
-        authorityId: authority.id,
         error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
       });
     }
-    return unconfirmed;
-  };
-
-  /** The approved press, found again where a processor re-rendered it once it accepted the card. */
-  const refreshed = async (press: ElementHandle): Promise<ElementHandle | undefined> => {
-    if (await press.evaluate((node) => node.isConnected).catch(() => false)) return press;
-    await press.dispose().catch(() => undefined);
-    return locateConnectorControl(page, approvedFacts);
+    return {
+      status: status ?? 'unconfirmed',
+      attempt_id: intent.id,
+      site: approvedFacts.site,
+      repeat_safe: false,
+    };
   };
 
   try {
-    let press = await locateConnectorControl(page, approvedFacts);
-    element = press;
-    if (!press) return await abortPreCommit(['approved_ready'], 'checkout_left', lapsed());
-    const rebound = await rebindConnectorSurface(page, press, approvedFacts);
-    if (!rebound) return await abortPreCommit(['approved_ready'], 'checkout_left', lapsed());
-    activeSurface = rebound;
-    if (
-      authority.expires_at <= new Date().toISOString() ||
-      (intent.expires_at && intent.expires_at <= new Date().toISOString())
-    )
+    if (intent.expires_at && intent.expires_at <= new Date().toISOString()) {
       return await abortPreCommit(['approved_ready'], 'expired', { status: 'expired', repeat_safe: false });
+    }
+
+    // MANDATORY post-approval checkout re-verification BEFORE calling provider.issueCredential() or Submit.
+    const verified = helpers.verifyCheckout
+      ? await helpers.verifyCheckout(context, page, intent, approvedFacts)
+      : await verifyCheckoutBeforePaymentCommit(context, page, intent, approvedFacts, {
+          allowSteeringToken: intent.instrument_kind === 'steering_token',
+          ...(helpers.judgeModel ? { judgeModel: helpers.judgeModel } : {}),
+        });
+    if (!verified.ok) {
+      return await abortPreCommit(['approved_ready'], verified.reason, {
+        status: verified.status,
+        reason: verified.reason,
+        ...(verified.detail ? { detail: verified.detail } : {}),
+        repeat_safe: verified.status === 'checkout_lapsed',
+      });
+    }
+
+    let press = verified.press;
+    element = press;
+    activeSurface = verified.surface;
+
     const issuing = await intentStore.claimIssuing(intent.id);
     if (!issuing) return { status: 'withdrawn', reason: 'cancelled', repeat_safe: false };
     externalRequestId = issuing.external_request_id;
 
     if (externalRequestId === null) {
-      const terms = declaredPaymentTerms(approvedFacts);
+      const terms = resolvedPaymentTerms(approvedFacts);
       if (!terms) {
         return await abortPreCommit(['issuing'], 'terms_unavailable', {
           status: 'card_needed',
@@ -1268,18 +1624,22 @@ export async function executeProviderPaymentCommit(
 
     const assertIssuingActive = async (): Promise<void> => {
       const current = await intentStore.get(issuing.id);
-      if (current?.state !== 'issuing' || current.cancel_requested === 1 || (await hasPaymentRejection(db, current)))
-        throw new PurchaseAuthorityError('cancelled');
+      if (current?.state !== 'issuing' || current.cancel_requested === 1 || (await hasPaymentRejection(db, current))) {
+        throw new PaymentCommitAbortError('cancelled');
+      }
       const now = new Date().toISOString();
-      if (authority.expires_at <= now || (current.expires_at && current.expires_at <= now))
-        throw new PurchaseAuthorityError('expired');
+      if (current.expires_at && current.expires_at <= now) {
+        throw new PaymentCommitAbortError('expired');
+      }
     };
+
     const waitForCredential = async (step: VerificationStep, expiresAt?: string): Promise<Record<string, unknown>> => {
       const outcome = await waitForProviderStep(db, orchestratorQueue?.(), issuing, provider, step, expiresAt);
-      if (!outcome) throw new PurchaseAuthorityError('cancelled');
-      if (outcome.status === 'expired') throw new PurchaseAuthorityError('expired');
+      if (!outcome) throw new PaymentCommitAbortError('cancelled');
+      if (outcome.status === 'expired') throw new PaymentCommitAbortError('expired');
       return outcome;
     };
+
     const issued = await provider.issueCredential(externalRequestId, issuing.instrument_kind);
     await assertIssuingActive();
     if (!issued.ok) {
@@ -1293,13 +1653,14 @@ export async function executeProviderPaymentCommit(
           issued.expiresAt,
         );
       }
-      if (issued.cause === 'requires_action')
+      if (issued.cause === 'requires_action') {
         return await abortPreCommit(['issuing'], 'not_approved', {
           status: 'payment_declined',
           provider: provider.displayName,
           reason: 'not_approved',
           repeat_safe: false,
         });
+      }
       logProviderFailure('Payment credential issue failed', issuing.id, provider.id, issued);
       return await abortPreCommit(['issuing'], issued.cause, {
         status: 'payment_declined',
@@ -1309,22 +1670,21 @@ export async function executeProviderPaymentCommit(
       });
     }
 
-    const guard = await ensureBrowserNavigationGuard(page);
+    const guard = await ensureLeanNavigationGuard(page);
     let credential = issued.credential;
 
-    // LPT branch: inject token BEFORE store.begin() (so exchange failure never creates a purchase_attempt).
     if (credential.kind === 'steering_token' && activeSurface.kind === 'steering_token') {
       let exchanged = false;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
-          // Only a completed cleanup reaches this retry. A challenge can still arrive here.
           const retry = await provider.issueCredential(externalRequestId, 'steering_token');
           await assertIssuingActive();
           if (!retry.ok && retry.cause === 'requires_action' && issuing.approval_mode === 'external') {
             return await waitForCredential(retry.nextAction ?? 'verification_pending', retry.expiresAt);
           }
-          if (!retry.ok && retry.cause !== 'requires_action')
+          if (!retry.ok && retry.cause !== 'requires_action') {
             logProviderFailure('Payment credential issue failed', issuing.id, provider.id, retry);
+          }
           if (!retry.ok || retry.credential.kind !== 'steering_token') break;
           credential = retry.credential;
         }
@@ -1332,16 +1692,12 @@ export async function executeProviderPaymentCommit(
         releaseHold = holdOnPaymentDestinations(guard, STRIPE_LPT_SITES, registeredSecrets);
         let cleared = false;
         try {
-          // Guard setup and renderer lookups can each outlast the payment. The finally block
-          // always clears registered secrets and releases the destination hold before revocation.
           await assertIssuingActive();
           const injectRes = await injectSteeringToken(page, activeSurface, credential.token, async () => {
             await context.assertActive();
             await assertIssuingActive();
           });
-          if (injectRes.status === 'exchanged') {
-            exchanged = true;
-          }
+          if (injectRes.status === 'exchanged') exchanged = true;
         } finally {
           cleared = await clearActiveSecrets();
         }
@@ -1352,30 +1708,29 @@ export async function executeProviderPaymentCommit(
 
       if (!exchanged) {
         const moved = await intentStore.abortToRevokingOrAborted(issuing.id, ['issuing'], 'lpt_exchange_failed');
-        await authorityStore.settleRequestedCancellationForJob(context.job.id);
         let revoked = true;
         if (moved?.state === 'revoking') {
           revoked = await revokeIntentInProvider(db, moved, { queue: orchestratorQueue?.(), skipLeaseRelease: true });
         }
-        if (revoked) {
-          // The site's own card form takes a one-time card instead, under a new approval.
+        if (revoked && helpers.startReplacement) {
           const fallbackSurface = await inspectPaymentSurface(page, press, {
             checkoutSite: approvedFacts.site,
             allowSteeringToken: false,
           });
-          if (fallbackSurface?.kind === 'card_form' && approvedFacts.generic) {
-            const recurring = approvedFacts.generic.paymentEntry?.recurring;
-            const fallbackFacts: PurchaseFacts = {
+          if (fallbackSurface?.kind === 'card_form') {
+            const recurring = approvedFacts.paymentEntry?.recurring;
+            const fallbackFacts: PaymentFacts = {
               ...approvedFacts,
-              generic: {
-                ...approvedFacts.generic,
-                paymentEntry: { kind: 'card_form', providerId: provider.id, ...(recurring ? { recurring } : {}) },
-              },
+              paymentEntry: { kind: 'card_form', providerId: provider.id, ...(recurring ? { recurring } : {}) },
             };
-            return await startReplacementSafely(fallbackFacts, fallbackSurface, {
+            const replacement = await helpers.startReplacement(context, fallbackFacts, bounds, fallbackSurface, {
               changeText: `Instant checkout didn’t work. I cancelled the first request. This one uses a card from ${provider.displayName}.`,
-              picture: await connectorCheckoutPicture(context, press),
             });
+            await context.wakeWaiters(
+              await new SiteLeaseStore(db).releaseUnheldPurchases(context.job.id),
+              `payment-replace-settled-${intent.id}`,
+            );
+            return replacement;
           }
         }
         await context.wakeWaiters(
@@ -1386,39 +1741,33 @@ export async function executeProviderPaymentCommit(
       }
     }
 
-    // Keep the live Cancel button through token exchange and any retry that may need verification.
-    // The commit transaction rechecks cancellation and expiry after the card edit.
     if (issuing.approval_mode === 'external' && issuing.status_card_approval_id) {
       await editOrWithdrawStatusCard(issuing, `Approved in ${provider.displayName}. I’m checking out…`);
     }
+
     const [beforeConfirmations, beforePayment] = await Promise.all([
-      helpers.readConfirmationBaseline(page, approvedFacts),
+      readPaymentConfirmationBaseline(page, approvedFacts),
       merchantPaymentProgress(page, approvedFacts),
     ]);
 
-    let claimed: RegionWatchClaim | undefined;
-    await authorityStore.begin(context, authority.id, approvedFacts, async (txDb) => {
+    await db.transaction(async () => {
       if (
-        (await hasPaymentRejection(txDb, issuing)) ||
-        !(await new PaymentIntentStore(txDb).markCommittingInTx(issuing.id))
-      )
-        throw new PurchaseAuthorityError('cancelled');
-      // A paid purchase in a region watch's job on its site claims the watch's one booking, spent once its press may
-      // have landed. A declared charge names no slot to hold against the watch's bounds, so none narrows the claim.
-      claimed = await claimRegionWatchCommit(txDb, {
-        jobId: context.job.id,
-        site: approvedFacts.site,
-        attemptId: authority.attempt_id,
-        requestId: context.request.id,
-        at: new Date().toISOString(),
-      });
+        (await hasPaymentRejection(db, issuing)) ||
+        !(await new PaymentIntentStore(db).markCommittingInTx(issuing.id))
+      ) {
+        throw new PaymentCommitAbortError('cancelled');
+      }
+      if (approvedFacts.watchId) {
+        const claimedWatch = await claimWatchBookingIfBound(db, context.job.id, approvedFacts.watchId, issuing.id);
+        if (!claimedWatch) throw new PaymentCommitAbortError('cancelled', 'watch_spent');
+        watchClaimed = true;
+      }
     });
-    watchClaim = claimed;
     beginCommitted = true;
 
     const allowedPressSites = new Set<string>([approvedFacts.site]);
     if (credential.kind === 'card') {
-      if (activeSurface.kind !== 'card_form') return await notPlaced('fill_failed', { reason: 'surface_changed' });
+      if (activeSurface.kind !== 'card_form') return await notPlaced('surface_changed');
       for (const site of activeSurface.allowedDestinationSites) allowedPressSites.add(site);
       registeredSecrets = await registerPagePaymentSecrets(page, { pan: credential.pan });
       activeCvc = credential.cvc;
@@ -1426,9 +1775,7 @@ export async function executeProviderPaymentCommit(
         guard,
         new Set(activeSurface.allowedDestinationSites),
         registeredSecrets,
-        {
-          cvcValue: credential.cvc,
-        },
+        { cvcValue: credential.cvc },
       );
 
       preExistingCvcNodes = [];
@@ -1440,160 +1787,140 @@ export async function executeProviderPaymentCommit(
       });
       if (fillResult !== 'filled') {
         if (fillResult === 'focus_hijacked') await context.runtime.closeJob(context.job.id);
-        return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed', {
-          reason: fillResult,
-        });
+        return await notPlaced(fillResult === 'focus_hijacked' ? 'focus_hijacked' : 'fill_failed');
       }
     } else {
       for (const site of STRIPE_LPT_SITES) allowedPressSites.add(site);
     }
 
-    // The consent pass once the card is in, repeated until a pass over the enabled press changes nothing: entering a
-    // card can reveal choices of its own, a checkout can keep its press disabled until its terms are agreed, and a
-    // processor keeps it disabled until it accepts the card form, revealing wording of its own as it enables it. A
-    // press that never settles placed nothing.
+    // Wait for processor validation to enable the submit button before clicking.
     const settleBy = Date.now() + Math.min(PRESS_ENABLE_TIMEOUT_MS, context.remaining());
     for (;;) {
-      press = await refreshed(press);
-      element = press;
-      if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
-      const enabledBefore = await press.isEnabled().catch(() => false);
-      const consent = await connectorConsent(context, page, press);
-      if (consent.status === 'consent_required')
-        return await notPlaced(
-          'consent_required',
-          { reason: 'consent_required' },
-          {
-            status: 'stopped',
-            reason: 'consent_required',
-            consent: consentStopsForAgent(consent.stops),
-            attempt_id: authority.attempt_id,
-            repeat_safe: true,
-          },
-        );
-      if (consent.status !== 'ready') return await notPlaced('consent_unsettled', { reason: 'consent_unsettled' });
-      const consented = press;
-      press = await refreshed(press);
-      element = press;
-      if (!press) return await notPlaced('fill_failed', { reason: 'checkout_left' });
-      const enabled = await press.isEnabled().catch(() => false);
-      // Only a pass that read this very press already enabled, and changed nothing, settles it. A press the page
-      // replaced, or enabled during or after the pass, may carry wording no pass has read: the next pass reads it.
-      const replaced = press !== consented;
-      if (!replaced && enabledBefore && enabled && !consent.changed) break;
-      const unsettled = (): Promise<Record<string, unknown>> =>
-        consent.changed || replaced || enabled
-          ? notPlaced('consent_unsettled', { reason: 'consent_unsettled' })
-          : notPlaced('fill_failed', { reason: 'press_disabled' });
-      if (Date.now() >= settleBy) return await unsettled();
-      if (replaced || enabled) continue;
+      const connected = await press
+        .evaluate((node) => (node as unknown as { isConnected: boolean }).isConnected)
+        .catch(() => false);
+      if (!connected) {
+        await press.dispose().catch(() => undefined);
+        const reloc = await locatePaymentSubmitControl(page, approvedFacts);
+        if (!reloc) return await notPlaced('checkout_left');
+        press = reloc.element;
+        element = press;
+      }
+      if (await press.isEnabled().catch(() => false)) break;
+      if (Date.now() >= settleBy) return await notPlaced('press_disabled');
       try {
         await press.waitForElementState('enabled', { timeout: Math.max(1, settleBy - Date.now()) });
       } catch (error) {
-        const detached = !(await press.evaluate((node) => node.isConnected).catch(() => false));
-        if (!(error instanceof errors.TimeoutError) && !detached) throw error;
-        if (Date.now() >= settleBy) return await unsettled();
+        if (!(error instanceof errors.TimeoutError)) {
+          const stillConnected = await press
+            .evaluate((node) => (node as unknown as { isConnected: boolean }).isConnected)
+            .catch(() => false);
+          if (stillConnected) throw error;
+        }
+        if (Date.now() >= settleBy) return await notPlaced('press_disabled');
       }
     }
 
     const approvedControl = press;
-    await activateControl(
-      page,
-      approvedControl,
+    await guard.runWithPolicy(
+      {
+        async beforeNavigate(url) {
+          if (!url.href.startsWith('https://')) return 'deny';
+          const site = registrableSite(url.href);
+          return site && allowedPressSites.has(site) ? 'allow' : 'deny';
+        },
+      },
       async () => {
-        // An operation that has ended presses nothing: its deadline or abort refuses the press before it is made.
         await context.assertActive();
-        const arrived = genericCheckoutSignature
-          .waitForResult(page, Math.max(1, Math.min(10_000, context.remaining())))
-          .catch(() => undefined);
+        if (registrableSite(page.url()) !== approvedFacts.site.toLowerCase()) {
+          throw new PaymentCommitAbortError('site_changed');
+        }
         pressAttempted = true;
-        await approvedControl.click({ timeout: Math.max(1, Math.min(5_000, context.remaining())) });
-        await arrived;
-      },
-      {
-        commitAlreadyStarted: true,
-        verifyBeforePress: () => {
-          if (checkoutMerchant(page) !== approvedFacts.site) throw new BrowserActivationError('purchase_control');
-          return Promise.resolve();
-        },
-        checkout: {
-          origin: approvedFacts.origin,
-          allowedSites: [...allowedPressSites],
-        },
-      },
-      {
-        kind: 'click',
-        scope: { jobId: context.job.id, db },
-        assertActive: context.assertActive,
-        remaining: context.remaining,
+        await settleAfterAction(
+          page,
+          () => approvedControl.click({ timeout: Math.max(1, Math.min(5_000, context.remaining())) }),
+          {
+            settleMs: 300,
+            requestCapMs: Math.min(5_000, context.remaining()),
+            capMs: Math.min(2_500, context.remaining()),
+            signal: context.signal,
+          },
+        );
       },
     );
 
     await clearActiveSecrets();
 
-    const result = await waitForPaymentResult(
-      context,
-      page,
-      approvedFacts,
-      // Reviewed merchants verify placement independently, without a generic reference baseline.
-      approvedFacts.generic && !beforeConfirmations ? { kind: 'unreadable' } : beforePayment,
-      (confirmations) =>
-        helpers.verifyPlaced(page, authority, authorityStore, approvedFacts, beforeConfirmations, confirmations),
-    );
+    const result = await waitForPaymentResult(context, page, approvedFacts, beforePayment, async (confirmations) => {
+      if (helpers.verifyPlaced) {
+        return helpers.verifyPlaced(page, intent, approvedFacts, beforeConfirmations, confirmations);
+      }
+      const fresh = confirmations.find((entry) => !beforeConfirmations.has(entry.reference));
+      if (!fresh) return undefined;
+      return {
+        reference: fresh.reference,
+        evidence: { source: fresh.source, reference: fresh.reference, summary: fresh.summary },
+        outcome: {
+          status: 'placed',
+          order_number: fresh.reference,
+          evidence: { source: fresh.source, reference: fresh.reference },
+          repeat_safe: false,
+        },
+      };
+    });
+
     if (result.kind === 'placed') {
       const { placed } = result;
-      const resolved = await authorityStore.resolve(authority.attempt_id, {
-        placed: true,
-        source: 'page',
-        evidence: { ...placed.evidence },
-        record: { id: placed.evidence.recordId, account: placed.recordAccount },
-        outcome: placed.outcome,
-      });
-      if (resolved.status === 'resolved') {
-        settled = true;
-        try {
-          const committed = await intentStore.markCommitted(intent.id);
-          await authorityStore.settleRequestedCancellationForJob(context.job.id);
-          if (committed) await editOrWithdrawStatusCard(committed, 'Order confirmed.');
-          await notifyPurchaseOutcome(authority.id, authorityStore);
-          await context.wakeWaiters(
-            await new SiteLeaseStore(db).release(context.job.id, approvedFacts.site),
-            `payment-committed-${authority.id}`,
-          );
-          // eslint-disable-next-line no-catch-all/no-catch-all -- post-commit cleanup never reverses a recorded placed purchase
-        } catch (cleanupError) {
-          log.warn('Post-commit payment settlement side effect failed', {
-            intentId: intent.id,
-            authorityId: authority.id,
-            error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-          });
-        }
-        return placed.outcome;
+      settled = true;
+      if (watchClaimed) {
+        await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'booked');
       }
+      try {
+        const committed = await intentStore.markCommitted(intent.id);
+        if (await db.hasTable('gws_ea_browser_errands')) {
+          await new ErrandControlCoordinator(db)
+            .recordIndependentEffectProof(context.job.id, {
+              source: 'page',
+              intentId: intent.id,
+              reference: placed.reference,
+              ...placed.evidence,
+            })
+            .catch(() => undefined);
+        }
+        if (committed) await editOrWithdrawStatusCard(committed, 'Order confirmed.');
+        await context.wakeWaiters(
+          await new SiteLeaseStore(db).release(context.job.id, approvedFacts.site),
+          `payment-committed-${intent.id}`,
+        );
+        // eslint-disable-next-line no-catch-all/no-catch-all -- post-commit cleanup never reverses a recorded placed purchase
+      } catch (cleanupError) {
+        log.warn('Post-commit payment settlement side effect failed', {
+          intentId: intent.id,
+          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        });
+      }
+      return placed.outcome;
     }
 
     if (result.kind === 'declined') {
       const declineOutcome = {
         status: 'not_placed',
         reason: 'declined',
-        attempt_id: authority.attempt_id,
+        wording: result.wording,
+        attempt_id: intent.id,
         repeat_safe: false,
       };
-      await authorityStore.resolve(authority.attempt_id, {
-        placed: false,
-        source: 'step',
-        evidence: { source: page.url(), declined: result.wording },
-        outcome: declineOutcome,
-      });
+      if (watchClaimed) {
+        await settleWatchClaim(db, approvedFacts.watchId, intent.id, 'available');
+        watchClaimed = false;
+      }
       settled = true;
       try {
-        await notifyPurchaseOutcome(authority.id, authorityStore);
         return await abortPreCommit(['committing'], 'merchant_declined', declineOutcome);
         // eslint-disable-next-line no-catch-all/no-catch-all -- post-decline cleanup never misreports a declined attempt as unconfirmed
       } catch (cleanupError) {
         log.warn('Post-decline payment cleanup failed', {
           intentId: intent.id,
-          authorityId: authority.id,
           error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
         });
         return declineOutcome;
@@ -1610,22 +1937,23 @@ export async function executeProviderPaymentCommit(
       return await settleUnconfirmed();
     }
     if (!settled && beginCommitted && !pressAttempted) {
-      return await notPlaced('pre_press_error', {
-        reason: error instanceof BrowserActivationError ? error.reason : 'pre_press_error',
-      });
+      return await notPlaced(error instanceof PaymentCommitAbortError ? error.reason : 'pre_press_error');
     }
-    if (!beginCommitted && externalRequestId && error instanceof PurchaseAuthorityError) {
-      if (error.reason === 'expired')
+    if (!beginCommitted && error instanceof PaymentCommitAbortError) {
+      if (error.reason === 'expired') {
         return await abortPreCommit(['issuing', 'approved_ready'], 'expired', {
           status: 'expired',
           repeat_safe: false,
         });
-      if (error.reason === 'cancelled')
+      }
+      if (error.reason === 'cancelled') {
         return await abortPreCommit(['issuing', 'approved_ready'], 'cancelled', {
           status: 'withdrawn',
-          reason: 'cancelled',
+          reason: error.message === 'watch_spent' ? 'watch_spent' : 'cancelled',
           repeat_safe: false,
         });
+      }
+      return lapsed();
     }
     if (!settled) {
       let orphanId = externalRequestId ?? undefined;
@@ -1642,15 +1970,10 @@ export async function executeProviderPaymentCommit(
       await abortPreCommit(
         ['issuing', 'approved_ready'],
         'commit_error',
-        {
-          status: 'withdrawn',
-          reason: 'commit_error',
-          repeat_safe: false,
-        },
+        { status: 'withdrawn', reason: 'commit_error', repeat_safe: false },
         { externalRequestId: orphanId, forceRevoking },
       );
     }
-    if (error instanceof BrowserActivationError || error instanceof PurchaseAuthorityError) return lapsed();
     throw error;
   } finally {
     if (registeredSecrets.length === 0) {
@@ -1687,7 +2010,6 @@ type VerificationOutcome = { readonly provider: string; readonly site: string } 
     }
 );
 
-/** A resumable step releases the queue worker but keeps this checkout and authorization. */
 async function waitForProviderStep(
   db: DbDriver,
   queue: BrowserQueue | undefined,
@@ -1695,7 +2017,7 @@ async function waitForProviderStep(
   provider: BrowserPaymentProvider,
   step: VerificationStep,
   providerExpiry?: string,
-): Promise<VerificationOutcome | { status: 'expired'; repeat_safe: false } | undefined> {
+): Promise<VerificationOutcome | { readonly status: 'expired'; readonly repeat_safe: false } | undefined> {
   const store = new PaymentIntentStore(db);
   const transition = await store.applyVerificationStep(intent, {
     providerExpiry,
@@ -1709,7 +2031,6 @@ async function waitForProviderStep(
     const card = await detachIntentStatusCard(moved);
     const resolution = 'This request is closed. Once you’re ready, ask me to start a new payment.';
     if (!card || !(await finishApprovalWithdrawal(card, resolution, 'withdrawn', instructions))) {
-      // Missing or deleted cards cannot carry the link. Keep it in the principal's DM.
       await sendPrincipalNotice(
         [`${moved.site} · ${provider.displayName}`, instructions, resolution].join('\n'),
         'payment-verification-restart',
@@ -1743,7 +2064,6 @@ async function refreshVerificationCard(
 ): Promise<void> {
   if (!waiting.expires_at || waiting.expires_at <= new Date().toISOString()) return;
   const card = waiting.status_card_approval_id ? await getPendingApproval(waiting.status_card_approval_id) : undefined;
-  // A later card-pending response must not displace a verification link the principal still needs.
   const nextAction =
     typeof step === 'object' || !waiting.next_action_json
       ? step
@@ -1752,18 +2072,20 @@ async function refreshVerificationCard(
     card?.status === 'pending' &&
     card.expires_at === waiting.expires_at &&
     JSON.stringify(nextAction) === waiting.next_action_json
-  )
+  ) {
     return;
-  const job = await new BrowserStore(db).getJob(waiting.job_id);
-  const facts = JSON.parse(waiting.facts_json) as PurchaseFacts;
-  const terms = declaredPaymentTerms(facts);
-  if (job && terms)
-    await postExternalStatusCard(job.browser_session_id, waiting, provider, facts, terms, { nextAction }, db);
+  }
+  const sessionId = await resolveErrandSessionId(db, waiting.job_id);
+  const facts = parseStoredPaymentFacts(waiting.facts_json);
+  const terms = facts ? resolvedPaymentTerms(facts) : undefined;
+  if (sessionId && facts && terms) {
+    await postExternalStatusCard(sessionId, waiting, provider, facts, terms, { nextAction }, db);
+  }
 }
 
 export async function pollExternalPaymentIntentsOnce(
   queue: BrowserQueue,
-  enqueueCommit: (queue: BrowserQueue, authorityId: string) => Promise<void>,
+  enqueueCommit: (queue: BrowserQueue, intentId: string) => Promise<void>,
 ): Promise<void> {
   if (pollerStopped) return;
   const db = queue.store.db;
@@ -1781,30 +2103,6 @@ export async function pollExternalPaymentIntentsOnce(
         provider: readyIntent.provider_id,
         error: error instanceof Error ? error.message : String(error),
       });
-    }
-  }
-
-  if ((await db.hasTable('gws_ea_browser_pending_commits')) && (await db.hasTable('gws_ea_browser_authorities'))) {
-    const pendingCommits = await db.all<{ authority_id: string }>(
-      `SELECT pc.authority_id
-       FROM gws_ea_browser_pending_commits pc
-       JOIN gws_ea_browser_authorities a ON a.id = pc.authority_id
-       JOIN gws_ea_browser_payment_intents i ON i.id = a.payment_intent_id
-       WHERE pc.queued_request_id IS NULL
-         AND a.state = 'live'
-         AND i.state = 'approved_ready'`,
-    );
-    for (const pending of pendingCommits) {
-      if (pollerStopped) break;
-      try {
-        await enqueueCommit(queue, pending.authority_id);
-        // eslint-disable-next-line no-catch-all/no-catch-all -- one failing enqueue retry must not starve remaining commits
-      } catch (error) {
-        log.warn('Pending payment commit enqueue retry failed', {
-          authorityId: pending.authority_id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
     }
   }
 
@@ -1850,7 +2148,6 @@ export async function pollExternalPaymentIntentsOnce(
       }
       if (polled.status === 'approved') {
         if (pollerStopped) break;
-        // Approval may precede issuance. Keep Cancel available until the credential arrives.
         await promoteExternalIntentToCommit(db, queue, intent, enqueueCommit);
         continue;
       }
@@ -1865,13 +2162,12 @@ export async function pollExternalPaymentIntentsOnce(
           polled.expiresAt,
         );
         if (outcome?.status === 'requires_action_restart') {
-          // Notices are read as JSON. A direct tool result with a message would hide the other fields.
           await notifyBrowserPaymentResult(db, intent, {
             status: outcome.status,
             provider: outcome.provider,
             site: outcome.site,
             resolution: outcome.resolution,
-            message: `${outcome.provider} requires the principal to complete a verification step in the payment app before purchase can be retried.`,
+            message: `${outcome.provider} requires the principal to complete a verification step in the payment app before payment can be retried.`,
             repeat_safe: outcome.repeat_safe,
           });
         }
@@ -1894,7 +2190,7 @@ export async function pollExternalPaymentIntentsOnce(
           });
         }
       }
-      // eslint-disable-next-line no-catch-all/no-catch-all -- one failing intent must never starve other jobs' polls
+      // eslint-disable-next-line no-catch-all/no-catch-all -- one failing intent must never starve other errands' polls
     } catch (error) {
       log.warn('External payment intent poll failed', {
         intentId: intent.id,
@@ -1903,7 +2199,6 @@ export async function pollExternalPaymentIntentsOnce(
       });
     }
   }
-  // Expire on the polling cadence too, including when a slow provider returned after the cutoff.
   if (!pollerStopped) await expireWaitingPayments(queue, intentStore);
 }
 
@@ -1920,10 +2215,6 @@ async function expireWaitingPayments(queue: BrowserQueue, intentStore: PaymentIn
         { requireExpiredBefore: expiryCutoffIso, now: expiryCutoff },
       );
       if (moved) {
-        if (moved.approval_mode === 'host_card') {
-          const cards = await detachPurchaseCards(moved.job_id, 'expired');
-          await finishPurchaseCardWithdrawals(cards, 'Withdrawn: payment approval expired.');
-        }
         if (moved.state === 'revoking') {
           await revokeIntentInProvider(db, moved, { queue });
         } else {
@@ -1953,7 +2244,11 @@ export async function sweepBrowserPaymentIntents(queue: BrowserQueue): Promise<v
   await expireWaitingPayments(queue, intentStore);
   for (const revoking of await intentStore.listRevoking()) {
     try {
-      await revokeIntentInProvider(db, revoking, { queue });
+      const revoked = await revokeIntentInProvider(db, revoking, { queue });
+      if (revoked) {
+        const { finishRequestedCancellation } = await import('./cancel.js');
+        await finishRequestedCancellation(revoking.job_id, queue).catch(() => undefined);
+      }
       // eslint-disable-next-line no-catch-all/no-catch-all -- one failing revocation retry must not block remaining revocations
     } catch (error) {
       log.warn('Payment intent revocation sweep failed', {
@@ -1969,19 +2264,13 @@ export async function recoverBrowserPaymentIntents(queue: BrowserQueue): Promise
   const db = queue.store.db;
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return;
   const intentStore = new PaymentIntentStore(db);
-  const authorityStore = new PurchaseAuthorityStore(db);
 
   for (const row of await intentStore.listInFlightForRecovery()) {
     try {
       if (row.state === 'creating' || (row.state === 'issuing' && row.external_request_id === null)) {
-        // Keep startup non-blocking: move to durable `revoking` so the sweeper performs orphan lookup and revocation.
-        await intentStore.abortToRevokingOrAborted(row.id, [row.state], 'host_crashed', {
-          forceRevoking: true,
-        });
-        await authorityStore.settleRequestedCancellationForJob(row.job_id);
+        await intentStore.abortToRevokingOrAborted(row.id, [row.state], 'host_crashed', { forceRevoking: true });
       } else if (row.state === 'issuing') {
         const moved = await intentStore.abortToRevokingOrAborted(row.id, ['issuing'], 'host_crashed');
-        await authorityStore.settleRequestedCancellationForJob(row.job_id);
         if (moved?.state === 'aborted') {
           await queue.wakeWaiters(
             await queue.leases.releaseUnheldPurchases(row.job_id),
@@ -1989,36 +2278,18 @@ export async function recoverBrowserPaymentIntents(queue: BrowserQueue): Promise
           );
         }
       } else if (row.state === 'committing') {
-        const authority = row.authority_id ? await authorityStore.get(row.authority_id) : undefined;
-        if (authority?.state === 'committed') {
-          await intentStore.markCommitted(row.id);
-          await authorityStore.settleRequestedCancellationForJob(row.job_id);
-          await queue.wakeWaiters(
-            await queue.leases.releaseUnheldPurchases(row.job_id),
-            `payment-recovery-committed-${row.id}`,
-          );
-        } else if (authority?.state === 'revoked') {
-          const moved = await intentStore.abortToRevokingOrAborted(row.id, ['committing'], 'authority_revoked');
-          await authorityStore.settleRequestedCancellationForJob(row.job_id);
-          if (moved?.state === 'aborted') {
-            await queue.wakeWaiters(
-              await queue.leases.releaseUnheldPurchases(row.job_id),
-              `payment-recovery-revoked-${row.id}`,
-            );
-          }
-        } else {
-          if (authority?.state === 'committing') {
-            await authorityStore.unconfirm(authority.attempt_id);
-          }
-          await intentStore.markUnconfirmed(row.id);
-          await authorityStore.settleRequestedCancellationForJob(row.job_id);
-          await queue.wakeWaiters(
-            await queue.leases.releaseUnheldPurchases(row.job_id),
-            `payment-recovery-unconfirmed-${row.id}`,
-          );
+        await intentStore.markUnconfirmed(row.id);
+        if (await db.hasTable('gws_ea_browser_errands')) {
+          await new ErrandControlCoordinator(db)
+            .markEffectUnknown(row.job_id, 'payment_host_restarted_during_commit', { intentId: row.id })
+            .catch(() => undefined);
         }
+        await queue.wakeWaiters(
+          await queue.leases.releaseUnheldPurchases(row.job_id),
+          `payment-recovery-unconfirmed-${row.id}`,
+        );
       }
-      // eslint-disable-next-line no-catch-all/no-catch-all -- startup recovery must isolate per-intent errors so browser queue still starts
+      // eslint-disable-next-line no-catch-all/no-catch-all -- startup recovery isolates per-intent errors
     } catch (error) {
       log.warn('Payment intent startup recovery failed', {
         intentId: row.id,
@@ -2031,7 +2302,7 @@ export async function recoverBrowserPaymentIntents(queue: BrowserQueue): Promise
   for (const readyIntent of await intentStore.listApprovedReadyWithoutAuthority()) {
     try {
       await promoteExternalIntentToCommit(db, undefined, readyIntent, async () => undefined);
-      // eslint-disable-next-line no-catch-all/no-catch-all -- startup recovery must isolate per-intent errors so browser queue still starts
+      // eslint-disable-next-line no-catch-all/no-catch-all -- startup recovery isolates per-intent errors
     } catch (error) {
       log.warn('Payment intent approved-ready recovery failed', {
         intentId: readyIntent.id,
@@ -2044,7 +2315,7 @@ export async function recoverBrowserPaymentIntents(queue: BrowserQueue): Promise
 
 export function startPaymentPoller(
   queue: BrowserQueue,
-  enqueueCommit: (queue: BrowserQueue, authorityId: string) => Promise<void>,
+  enqueueCommit: (queue: BrowserQueue, intentId: string) => Promise<void>,
 ): void {
   orchestratorQueue = () => queue;
   if (pollerTimer) clearInterval(pollerTimer);
@@ -2091,7 +2362,6 @@ export function registerPaymentOrchestratorHandlers(queueGetter: () => BrowserQu
         if (row.state === 'revoking') {
           let revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
           if (!revoked) {
-            // Retry once while host credentials are still present before sign-out removes them.
             revoked = await revokeIntentInProvider(db, row, { reason: 'disconnect', queue });
           }
           if (!revoked) {
@@ -2116,7 +2386,7 @@ export function registerPaymentOrchestratorHandlers(queueGetter: () => BrowserQu
           reason: 'provider_disconnected',
           repeat_safe: false,
         });
-        // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-row disconnect failures so remaining intents still settle
+        // eslint-disable-next-line no-catch-all/no-catch-all -- isolate per-row disconnect failures
       } catch (error) {
         log.warn('Failed to settle payment intent during provider disconnect', {
           intentId: row.id,
@@ -2132,8 +2402,9 @@ async function settlePaymentStatusCardOutcome(event: ApprovalResolvedEvent): Pro
   if (
     event.approval.action !== BROWSER_PAYMENT_STATUS_ACTION ||
     (event.outcome !== 'reject' && event.outcome !== 'expired')
-  )
+  ) {
     return;
+  }
   if (
     event.outcome === 'reject' &&
     event.userId &&

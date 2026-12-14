@@ -2,53 +2,137 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Frame, Page } from 'playwright-core';
 
 import type { BrowserExecutionContext } from './actions.js';
-import type { PurchaseFacts } from './fingerprint.js';
-import { confirmationEvidence, readConfirmationDocument, type ConfirmationEvidence } from './confirmation.js';
-import { isGenericConfirmationOrigin, pressRefusalWording } from './generic-signature.js';
+import { registrableSite } from './navigation-guard.js';
+import { hostedCheckoutHost, isPaymentFrameUrl } from './payment-destinations.js';
+import type { PaymentFacts } from './payment-types.js';
 
 const RECEIPT_WAIT_MS = 8_000;
 const PROCESSING_WAIT_MS = 40_000;
 const POLL_MS = 500;
 const SETTLEMENT_RESERVE_MS = 2_000;
 
-type Checkout = Pick<PurchaseFacts, 'site' | 'origin' | 'generic'>;
-type Progress =
-  | { kind: 'unreadable' | 'processor' | 'quiet' | 'processing' | 'paid' | 'details' }
-  | { kind: 'declined'; wording: string };
+export interface PaymentConfirmationEvidence {
+  readonly source: string;
+  readonly reference: string;
+  readonly summary: string;
+}
+
+type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
+export type PaymentProgress =
+  | { readonly kind: 'unreadable' | 'processor' | 'quiet' | 'processing' | 'paid' | 'details' }
+  | { readonly kind: 'declined'; readonly wording: string };
+
+interface FrameDocumentRead {
+  readonly address: string;
+  readonly text: string;
+  readonly references: readonly string[];
+}
 
 interface FrameObservation {
-  progress: Progress;
-  confirmation?: ConfirmationEvidence;
+  readonly progress: PaymentProgress;
+  readonly confirmations: readonly PaymentConfirmationEvidence[];
 }
 
-async function observeFrame(frame: Frame, checkout: Checkout): Promise<FrameObservation> {
-  const url = frame.url();
-  if (!url.startsWith('https://')) return { progress: { kind: 'quiet' } };
-  const merchant = isGenericConfirmationOrigin(url, checkout.site);
-  if (
-    !merchant &&
-    new URL(url).origin !== checkout.origin &&
-    !isGenericConfirmationOrigin(url, checkout.site, checkout.generic?.platform)
-  )
-    return { progress: { kind: 'quiet' } };
-  const document = await readConfirmationDocument(frame);
-  if (!document || document.address !== url) return { progress: { kind: 'unreadable' } };
-  const progress = await readProgress(frame, merchant, document.text).catch((error: unknown) => {
-    // Playwright can reject isVisible when the checkout frame disappears between the two reads.
-    if (frame.isDetached() || frame.url() !== url) return { kind: 'unreadable' } as const;
-    throw error;
-  });
-  if (frame.url() !== url || frame.isDetached()) return { progress: { kind: 'unreadable' } };
-  return { progress, confirmation: confirmationEvidence(url, document.text, document.structured, 'order') };
+const DECLINE_PATTERNS: readonly RegExp[] = [
+  /\b(?:card|payment|transaction|charge)\s+(?:was\s+)?(?:declined|refused|rejected|failed|not\s+authorized)\b/iu,
+  /\b(?:your\s+)?(?:card|payment\s+method)\s+(?:could\s+not\s+be\s+(?:charged|processed|verified)|is\s+invalid)\b/iu,
+  /\binsufficient\s+funds\b/iu,
+  /\bunable\s+to\s+process\s+(?:your\s+)?payment\b/iu,
+  /\bpayment\s+could\s+not\s+be\s+processed\b/iu,
+  /\b(?:do\s+not\s+honor|security\s+code\s+is\s+incorrect|invalid\s+card\s+number)\b/iu,
+];
+
+const CONFIRMATION_REF_PATTERN =
+  /\b(?:order|confirmation|booking|reservation|reference|receipt|ticket)\s*(?:#|no\.?|number|id|code)?\s*[:#]?\s*([A-Z0-9][A-Z0-9-]{4,31})\b/giu;
+
+const CONFIRMATION_SIGNAL_PATTERN =
+  /\b(?:order\s+(?:confirmed|placed|complete)|thank\s+you\s+for\s+your\s+(?:order|purchase|booking|reservation)|booking\s+confirmed|reservation\s+confirmed|payment\s+(?:confirmed|succeeded|received))\b/iu;
+
+function isRelevantCheckoutFrame(
+  url: string,
+  checkout: CheckoutScope,
+): { readonly relevant: boolean; readonly merchant: boolean } {
+  if (!url.startsWith('https://') || !URL.canParse(url)) return { relevant: false, merchant: false };
+  const parsed = new URL(url);
+  const site = registrableSite(url);
+  const merchant = site !== undefined && site === checkout.site.toLowerCase();
+  if (merchant) return { relevant: true, merchant: true };
+  if (parsed.origin === checkout.origin) return { relevant: true, merchant: true };
+  if (checkout.platform && site === checkout.platform.toLowerCase()) return { relevant: true, merchant: false };
+  if (isPaymentFrameUrl(url) || hostedCheckoutHost(parsed.hostname)) return { relevant: true, merchant: false };
+  return { relevant: false, merchant: false };
 }
 
-/** A merchant can acknowledge payment before collecting attendee details or issuing a ticket.
- * Only its own page can report that progress. The approved processor may report a decline. */
-async function readProgress(frame: Frame, merchant: boolean, text: string): Promise<Progress> {
+async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | undefined> {
+  if (frame.isDetached()) return undefined;
+  const address = frame.url();
+  if (!address.startsWith('https://')) return undefined;
+  try {
+    const raw = (await frame.evaluate(`(() => {
+      const text = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 32000);
+      const refs = [];
+      for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+        try {
+          const parsed = JSON.parse(script.textContent || '');
+          const stack = Array.isArray(parsed) ? [...parsed] : [parsed];
+          while (stack.length > 0) {
+            const item = stack.pop();
+            if (!item || typeof item !== 'object') continue;
+            if (Array.isArray(item['@graph'])) stack.push(...item['@graph']);
+            const type = String(item['@type'] || '');
+            if (/Order|Reservation|Ticket/i.test(type)) {
+              for (const key of ['orderNumber', 'confirmationNumber', 'reservationId', 'ticketNumber']) {
+                if (typeof item[key] === 'string' && item[key].trim()) refs.push(item[key].trim());
+              }
+            }
+          }
+        } catch {}
+      }
+      return { address: location.href, text, refs };
+    })()`)) as { address?: string; text?: string; refs?: unknown };
+    if (!raw || typeof raw.address !== 'string' || typeof raw.text !== 'string') return undefined;
+    const refs = Array.isArray(raw.refs)
+      ? raw.refs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : [];
+    return { address: raw.address, text: raw.text, references: refs };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- cross-origin/navigating frame read fails closed as unreadable
+  } catch {
+    return undefined;
+  }
+}
+
+function findDeclineLine(lines: readonly string[]): string | undefined {
+  for (const line of lines) {
+    if (!line || line.length > 220) continue;
+    if (DECLINE_PATTERNS.some((pattern) => pattern.test(line))) return line;
+  }
+  return undefined;
+}
+
+function extractConfirmations(url: string, doc: FrameDocumentRead): PaymentConfirmationEvidence[] {
+  const refs = new Set<string>(doc.references);
+  const hasConfirmationText = CONFIRMATION_SIGNAL_PATTERN.test(doc.text) || doc.references.length > 0;
+  if (hasConfirmationText) {
+    for (const match of doc.text.matchAll(CONFIRMATION_REF_PATTERN)) {
+      const candidate = match[1]?.trim();
+      if (candidate && /\d/u.test(candidate)) refs.add(candidate);
+    }
+  }
+  const summary = doc.text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(0, 6)
+    .join(' · ')
+    .slice(0, 300);
+  return [...refs].map((reference) => ({ source: url, reference, summary }));
+}
+
+async function readProgress(frame: Frame, merchant: boolean, text: string): Promise<PaymentProgress> {
   const lines = text.split('\n').map((line) => line.trim());
-  const decline = pressRefusalWording(lines);
+  const decline = findDeclineLine(lines);
   const processing = lines.some((line) => /^processing (?:your )?payment[.…]*$/iu.test(line));
-  const paid = lines.some((line) => /^payment (?:was )?successful[.!]?$/iu.test(line));
+  const paid = lines.some((line) => /^payment (?:was )?(?:successful|succeeded|complete|received)[.!]?$/iu.test(line));
   if (decline) return paid || processing ? { kind: 'unreadable' } : { kind: 'declined', wording: decline };
   if (!merchant) return { kind: paid || processing ? 'processor' : 'quiet' };
   if (processing) return { kind: 'processing' };
@@ -56,11 +140,26 @@ async function readProgress(frame: Frame, merchant: boolean, text: string): Prom
   const more = await frame
     .getByRole('button', { name: /^complete (?:your )?order$/iu })
     .first()
-    .isVisible();
+    .isVisible()
+    .catch(() => false);
   return { kind: more ? 'details' : 'paid' };
 }
 
-function combineProgress(signals: readonly Progress[]): Progress {
+async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<FrameObservation> {
+  const url = frame.url();
+  const scope = isRelevantCheckoutFrame(url, checkout);
+  if (!scope.relevant) return { progress: { kind: 'quiet' }, confirmations: [] };
+  const doc = await readFrameDocument(frame);
+  if (!doc || doc.address !== url) return { progress: { kind: 'unreadable' }, confirmations: [] };
+  const progress = await readProgress(frame, scope.merchant, doc.text).catch((error: unknown) => {
+    if (frame.isDetached() || frame.url() !== url) return { kind: 'unreadable' } as const;
+    throw error;
+  });
+  if (frame.url() !== url || frame.isDetached()) return { progress: { kind: 'unreadable' }, confirmations: [] };
+  return { progress, confirmations: scope.merchant ? extractConfirmations(url, doc) : [] };
+}
+
+function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {
   const relevant = signals.filter((signal) => signal.kind !== 'quiet' && signal.kind !== 'processor');
   const processor = signals.some((signal) => signal.kind === 'processor');
   if (
@@ -71,33 +170,46 @@ function combineProgress(signals: readonly Progress[]): Progress {
   return relevant[0] ?? { kind: processor ? 'processor' : 'quiet' };
 }
 
-async function observePayment(page: Page, checkout: Checkout) {
+async function observePayment(page: Page, checkout: CheckoutScope) {
   const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout)));
   return {
     progress: combineProgress(observations.map((observation) => observation.progress)),
-    confirmations: observations.flatMap((observation) => (observation.confirmation ? [observation.confirmation] : [])),
+    confirmations: observations.flatMap((observation) => observation.confirmations),
   };
 }
 
-export async function merchantPaymentProgress(page: Page, checkout: Checkout): Promise<Progress> {
+export async function readPaymentConfirmationBaseline(page: Page, checkout: CheckoutScope): Promise<Set<string>> {
+  const { confirmations } = await observePayment(page, checkout);
+  return new Set(confirmations.map((entry) => entry.reference));
+}
+
+export async function readPaymentConfirmations(
+  page: Page,
+  checkout: CheckoutScope,
+): Promise<readonly PaymentConfirmationEvidence[]> {
+  return (await observePayment(page, checkout)).confirmations;
+}
+
+export async function merchantPaymentProgress(page: Page, checkout: CheckoutScope): Promise<PaymentProgress> {
   return (await observePayment(page, checkout)).progress;
 }
 
-type Result<T> =
-  | { kind: 'placed'; placed: T }
-  | { kind: 'declined'; wording: string }
-  | { kind: 'merchant_reported_paid' }
-  | { kind: 'unconfirmed' };
+export type PaymentWaitResult<T> =
+  | { readonly kind: 'placed'; readonly placed: T }
+  | { readonly kind: 'declined'; readonly wording: string }
+  | { readonly kind: 'merchant_reported_paid' }
+  | { readonly kind: 'unconfirmed' };
 
-/** A navigation settle can finish while a single-page checkout is still processing.
- * Observe only, outside the press admission, after the host has cleared the credential. */
+/**
+ * Observes post-submit page updates outside the payment press window after secrets have been cleared.
+ */
 export async function waitForPaymentResult<T>(
   context: Pick<BrowserExecutionContext, 'remaining' | 'signal' | 'assertActive'>,
   page: Page,
-  checkout: Checkout,
-  before: Progress,
-  receipt: (confirmations: readonly ConfirmationEvidence[]) => Promise<T | undefined>,
-): Promise<Result<T>> {
+  checkout: CheckoutScope,
+  before: PaymentProgress,
+  receipt: (confirmations: readonly PaymentConfirmationEvidence[]) => Promise<T | undefined>,
+): Promise<PaymentWaitResult<T>> {
   const start = Date.now();
   let until = start + RECEIPT_WAIT_MS;
   let seen: 'unsettled' | 'reported' | 'uncertain' = 'unsettled';

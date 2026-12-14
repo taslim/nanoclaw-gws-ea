@@ -35,10 +35,10 @@ import { upsertUserDm } from '../permissions/db/user-dms.js';
 import '../gws-ea-profile/index.js';
 import './index.js';
 import type { BrowserExecutionContext } from './actions.js';
-import { PurchaseAuthorityStore } from './authority.js';
 import { cancelBrowserJob, configureBrowserCancellation, readBrowserJob } from './cancel.js';
 import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
-import { GENERIC_FLOW_ID, type PurchaseFacts } from './fingerprint.js';
+import { handleManageBrowserErrand } from './delegate.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
 import * as loginStoreModule from './login-store.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
@@ -46,8 +46,10 @@ import {
   BROWSER_PAYMENT_STATUS_ACTION,
   MAX_PAYMENT_CHANGED_INTENTS,
   buildAuthorizationRequest,
+  executeProviderPaymentCommit,
   pollExternalPaymentIntentsOnce,
   reconcilePaymentIntentOutcome,
+  reconcileRemotePaymentCancellation,
   recoverBrowserPaymentIntents,
   registerPaymentOrchestratorHandlers,
   renderExternalStatusCard,
@@ -57,9 +59,10 @@ import {
   sweepBrowserPaymentIntents,
   synthesizePaymentContext,
   validateActionHttpsUrl,
+  verifyCheckoutBeforePaymentCommit,
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
-import { PURCHASE_CARD_LIFE_MS, detachPurchaseCards } from './cards.js';
+import { PAYMENT_CARD_LIFE_MS, PAYMENT_FLOW_ID, type PaymentFacts } from './payment-types.js';
 import * as noticesModule from './notices.js';
 import { sweepBrowserStartup } from './start-sweep.js';
 import { log } from '../../log.js';
@@ -81,37 +84,18 @@ import { testLoginStore } from './testing/login-store.js';
 
 const PRINCIPAL = 'gchat:users/principal';
 
-function sampleFacts(overrides: Partial<PurchaseFacts> = {}): PurchaseFacts {
+function sampleFacts(overrides: Partial<PaymentFacts> = {}): PaymentFacts {
   return {
     site: 'shop.example',
-    flowId: GENERIC_FLOW_ID,
+    flowId: PAYMENT_FLOW_ID,
     origin: 'https://shop.example',
-    account: 'guest',
-    control: {
-      label: 'Pay $24.99',
-      locator: {
-        role: 'button',
-        name: 'Pay $24.99',
-        ordinal: 0,
-        count: 1,
-        framePath: [],
-        frameUrls: ['https://shop.example'],
-      },
-    },
-    items: [],
+    merchant: 'Shop Example',
+    controlLabel: 'Pay $24.99',
+    items: ['Ceramic Coffee Mug'],
     currency: 'USD',
     totalMinor: 2499,
     dueNowMinor: 2499,
-    cardEnding: null,
-    address: null,
-    commitments: [{ kind: 'retail', terms: 'One-time purchase of $24.99', amountMinor: 2499 }],
-    generic: {
-      items: ['Ceramic Coffee Mug'],
-      guest: true,
-      contactEmail: 'buyer@example.com',
-      payment: 'Link',
-      paymentEntry: { kind: 'card_form', providerId: 'link' },
-    },
+    paymentEntry: { kind: 'card_form', providerId: 'link' },
     ...overrides,
   };
 }
@@ -393,23 +377,18 @@ describe('payment-orchestrator', () => {
       total: '$24.99',
     });
 
-    // External approval arrives via poll -> promotes to approved_ready, creates SpendingAuthority, enqueues commit.
+    // External approval arrives via poll -> promotes to approved_ready and enqueues commit directly by intent id.
     pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved' });
     await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
 
     const intentStore = new PaymentIntentStore(getDb());
-    const intents = await getDb().all<{ id: string; state: string; authority_id: string | null }>(
-      'SELECT id,state,authority_id FROM gws_ea_browser_payment_intents WHERE job_id = ?',
+    const intents = await getDb().all<{ id: string; state: string }>(
+      'SELECT id,state FROM gws_ea_browser_payment_intents WHERE job_id = ?',
       job.id,
     );
     expect(intents).toHaveLength(1);
     expect(intents[0].state).toBe('approved_ready');
-    expect(intents[0].authority_id).toBeTruthy();
-
-    const authority = await new PurchaseAuthorityStore(getDb()).get(intents[0].authority_id!);
-    expect(authority?.state).toBe('live');
-    expect(authority?.payment_intent_id).toBe(intents[0].id);
-    expect(enqueueCommit).toHaveBeenCalledWith(queue, intents[0].authority_id);
+    expect(enqueueCommit).toHaveBeenCalledWith(queue, intents[0].id);
     expect(await intentStore.listPollableExternalIntents()).toHaveLength(0);
   });
 
@@ -439,10 +418,8 @@ describe('payment-orchestrator', () => {
     const site = 'long'.repeat(13) + '.example';
     const facts = sampleFacts({
       site,
-      generic: {
-        ...sampleFacts().generic!,
-        items: Array.from({ length: 20 }, (_, i) => 'Item ' + i + ' ' + 'x'.repeat(110)),
-      },
+      merchant: site,
+      items: Array.from({ length: 20 }, (_, i) => 'Item ' + i + ' ' + 'x'.repeat(110)),
     });
     await new SiteLeaseStore(getDb()).acquire(job.id, 'https://' + site + '/');
     await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
@@ -457,7 +434,7 @@ describe('payment-orchestrator', () => {
     const { provider, createAuthorization } = makeExternalProvider();
     useProvider(provider);
     const facts = sampleFacts({
-      commitments: Array.from({ length: 5 }, () => ({ kind: 'subscription' as const, terms: 'x'.repeat(550) })),
+      cancellationTerms: 'x'.repeat(2600),
     });
     const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
     expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
@@ -468,7 +445,7 @@ describe('payment-orchestrator', () => {
     const { provider, createAuthorization } = makeExternalProvider();
     useProvider(provider);
     const facts = sampleFacts({
-      generic: { ...sampleFacts().generic!, items: Array.from({ length: 5 }, () => 'x'.repeat(260)) },
+      items: Array.from({ length: 5 }, () => 'x'.repeat(260)),
     });
     const result = await startPaymentIntent(makeContext(), facts, {}, sampleSurface(), makeHooks().hooks);
     expect(result).toMatchObject({ status: 'facts_incomplete', repeat_safe: false });
@@ -787,7 +764,7 @@ describe('payment-orchestrator', () => {
     releasePoll({ ok: true, status: 'approved' });
     await inFlightPoll;
     expect(enqueueCommit).not.toHaveBeenCalled();
-    expect(await new PurchaseAuthorityStore(getDb()).liveForJob(job.id)).toBeUndefined();
+    expect(await new PaymentIntentStore(getDb()).activeForJob(job.id)).toBeUndefined();
   });
 
   it('revoking outbox retries on sweeper until provider confirms cancellation', async () => {
@@ -916,46 +893,26 @@ describe('payment-orchestrator', () => {
     expect(after?.cancel_requested).toBe(1);
   });
 
-  it('discloses add-ons, commitments, trial conversion, and agreements on external status card and context', () => {
-    const facts: PurchaseFacts = {
+  it('discloses recurring cadence and cancellation terms on external status card and context', () => {
+    const facts: PaymentFacts = {
       ...sampleFacts(),
-      addOns: ['Priority shipping insurance ($4.99)'],
-      agreements: [
-        {
-          site: 'shop.example',
-          origin: 'https://shop.example',
-          wording: 'I accept the non-refundable booking policy.',
-        },
-      ],
-      commitments: [
-        {
-          kind: 'conditional_fee',
-          terms: 'Cancel within 24h incurs a $25 fee',
-          amountMinor: 2500,
-          cancellationDeadline: '2026-12-20T18:00:00.000Z',
-          cancellationTerms: 'Free cancellation until 24h before arrival',
-          conversionAt: '2026-12-27T18:00:00.000Z',
-        },
-      ],
+      cancellationTerms: 'Free cancellation until 24h before arrival; non-refundable after.',
+      paymentEntry: { kind: 'card_form', providerId: 'link', recurring: { interval: 'month', intervalCount: 1 } },
     };
-    const terms = { amountMinor: 2499, currency: 'USD' };
+    const terms = { amountMinor: 2499, currency: 'USD', recurring: { interval: 'month' as const, intervalCount: 1 } };
     const card = renderExternalStatusCard({
       providerName: 'Link',
       facts,
       terms,
       approvalUrl: 'https://app.link.com/approve/sr_terms',
     });
-    expect(card).toContain('Conditional fee:');
-    expect(card).toContain('Amount: $25.00 total');
-    expect(card).toContain('Cancellation deadline:');
-    expect(card).toContain('Trial ends:');
-    expect(card).toContain('Selected extra:');
-    expect(card).toContain('Agreement:');
+    expect(card).toContain('Repeats every month.');
+    expect(card).toContain('Cancellation terms:');
+    expect(card).toContain('Free cancellation until 24h before arrival');
 
     const ctx = synthesizePaymentContext(facts, terms);
-    expect(ctx).toContain('conditional_fee');
-    expect(ctx).toContain('Priority shipping insurance');
-    expect(ctx).toContain('non-refundable booking policy');
+    expect(ctx).toContain('every month');
+    expect(ctx).toContain('Free cancellation until 24h before arrival');
     expect(MAX_PAYMENT_CHANGED_INTENTS).toBe(3);
   });
 
@@ -1250,7 +1207,7 @@ describe('payment-orchestrator', () => {
     expect(writtenNotices.some((c) => c.includes('"status":"withdrawn"'))).toBe(false);
   });
 
-  it('host_card intents use PURCHASE_CARD_LIFE_MS, detachPurchaseCards preserves issuing, and sweeper withdraws expired cards', async () => {
+  it('host_card intents use PAYMENT_CARD_LIFE_MS and sweeper aborts expired intents cleanly', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     useProvider({
@@ -1271,88 +1228,24 @@ describe('payment-orchestrator', () => {
     const active = await new PaymentIntentStore(getDb()).activeForJob(job.id);
     expect(active).toBeDefined();
     const deltaMs = Date.parse(active!.expires_at!) - beforeMs;
-    expect(deltaMs).toBeGreaterThanOrEqual(PURCHASE_CARD_LIFE_MS - 5_000);
+    expect(deltaMs).toBeGreaterThanOrEqual(PAYMENT_CARD_LIFE_MS - 5_000);
 
-    // Seed an open purchase card and expire the host_card intent -> sweeper must withdraw the card & release lease.
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
-       VALUES('card-hc', ?, 'req-hc', 'open', ?, '{}', '[]', ?, ?)`,
-      job.id,
-      JSON.stringify(sampleFacts()),
-      new Date(Date.now() + 60_000).toISOString(),
-      new Date().toISOString(),
-    );
     await getDb().run(
       'UPDATE gws_ea_browser_payment_intents SET expires_at = ? WHERE id = ?',
       new Date(Date.now() - 60_000).toISOString(),
       active!.id,
     );
     await sweepBrowserPaymentIntents(queue);
-    const cardRow = await getDb().get<{ status: string }>(
-      "SELECT status FROM gws_ea_browser_purchase_cards WHERE id = 'card-hc'",
-    );
-    expect(cardRow?.status).toBe('expired');
     expect((await new PaymentIntentStore(getDb()).get(active!.id))?.state).toBe('aborted');
-
-    // Verify host_card authority validation (cardId + approvalId + paymentIntentId) and that detachPurchaseCards preserves issuing.
-    const intentStore = new PaymentIntentStore(getDb());
-    const authorityStore = new PurchaseAuthorityStore(getDb());
-    await intentStore.claimHostCardAwaitingApproval({
-      id: 'hc-issuing',
-      jobId: job.id,
-      requestId: 'req-hc-2',
-      site: 'shop.example',
-      providerId: 'corp-card',
-      instrumentKind: 'card',
-      factsJson: JSON.stringify(sampleFacts()),
-      boundsJson: '{}',
-      surfaceJson: JSON.stringify(sampleSurface()),
-    });
-    const hcExpiresAt = new Date(Date.now() + 60_000).toISOString();
-    await getDb().run(
-      `INSERT INTO pending_approvals(approval_id,session_id,agent_group_id,action,request_id,payload,question,approver_user_id,expires_at,created_at)
-       VALUES('appr-hc-2', ?, 'browser', 'browser_purchase', 'req-hc-2', ?, 'Approve CorpCard purchase', ?, ?, ?)`,
-      session.id,
-      JSON.stringify({ cardId: 'card-hc-2', jobId: job.id, paymentIntentId: 'hc-issuing' }),
-      PRINCIPAL,
-      hcExpiresAt,
-      new Date().toISOString(),
-    );
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,approval_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at)
-       VALUES('card-hc-2', ?, 'req-hc-2', 'appr-hc-2', 'open', ?, '{}', '[]', ?, ?)`,
-      job.id,
-      JSON.stringify(sampleFacts()),
-      hcExpiresAt,
-      new Date().toISOString(),
-    );
-    await intentStore.promoteApproved('hc-issuing');
-    const auth = await authorityStore.create({
-      id: 'auth-hc-issuing',
-      jobId: job.id,
-      cardId: 'card-hc-2',
-      approvalId: 'appr-hc-2',
-      paymentIntentId: 'hc-issuing',
-      kind: 'checkout',
-      facts: sampleFacts(),
-      bounds: {},
-      attemptId: 'att-hc-issuing',
-      expiresAt: hcExpiresAt,
-    });
-    await intentStore.bindAuthority('hc-issuing', auth.id);
-    await intentStore.claimIssuing('hc-issuing');
-    await detachPurchaseCards(job.id, 'superseded');
-    expect((await authorityStore.get(auth.id))?.state).toBe('live');
   });
 
-  it('sweepBrowserStartup orders payment recovery before purchase recovery, reconciles resolved authorities, and settles cancellations', async () => {
+  it('sweepBrowserStartup orders payment recovery cleanly and settles cancellations', async () => {
     const queue = makeFakeQueue();
     registerPaymentOrchestratorHandlers(() => queue);
     const { provider, cancelAuthorization } = makeExternalProvider();
     useProvider(provider);
 
     const intentStore = new PaymentIntentStore(getDb());
-    const authorityStore = new PurchaseAuthorityStore(getDb());
 
     // 1. Crashed creating intent with active purchase lease & cancel_requested = 1 on job.
     await new SiteLeaseStore(getDb()).holdForPurchase(job.id, 'shop.example');
@@ -1381,10 +1274,11 @@ describe('payment-orchestrator', () => {
     );
     expect(jobAfter?.cancelled).toBe(1);
 
-    // 2. Crashed committing intent whose authority already resolved as committed -> marks committed (not unconfirmed).
+    // 2. Crashed committing intent -> transitions to unconfirmed and marks errand effect_state unknown without revoking provider.
+    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'agent' WHERE id = ?", job.id);
     await getDb().run('UPDATE gws_ea_browser_jobs SET cancelled = 0, cancel_requested = 0 WHERE id = ?', job.id);
     await intentStore.claimCreating({
-      id: 'intent-startup-committed',
+      id: 'intent-startup-committing',
       jobId: job.id,
       requestId: 'req-startup-2',
       site: 'shop.example',
@@ -1394,35 +1288,140 @@ describe('payment-orchestrator', () => {
       boundsJson: '{}',
       surfaceJson: JSON.stringify(sampleSurface()),
     });
-    await intentStore.finishCreate('intent-startup-committed', {
+    await intentStore.finishCreate('intent-startup-committing', {
       outcome: 'created',
-      externalRequestId: 'sr_already_committed',
+      externalRequestId: 'sr_committing_crash',
       status: 'approved',
     });
-    const authCommitted = await authorityStore.create({
-      id: 'auth-startup-committed',
-      jobId: job.id,
-      paymentIntentId: 'intent-startup-committed',
-      kind: 'checkout',
-      facts: sampleFacts(),
-      bounds: {},
-      attemptId: 'att-startup-committed',
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    });
-    await intentStore.bindAuthority('intent-startup-committed', authCommitted.id);
-    await intentStore.claimIssuing('intent-startup-committed');
-    await intentStore.markCommitting('intent-startup-committed');
-    await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'committed' WHERE id = ?", authCommitted.id);
+    await intentStore.claimIssuing('intent-startup-committing');
+    await intentStore.markCommitting('intent-startup-committing');
 
     await sweepBrowserStartup(queue);
-    expect((await intentStore.get('intent-startup-committed'))?.state).toBe('committed');
+    expect((await intentStore.get('intent-startup-committing'))?.state).toBe('unconfirmed');
     expect(cancelAuthorization).not.toHaveBeenCalled();
+    const errandAfter = await new ErrandControlCoordinator(getDb()).getErrand(job.id);
+    expect(errandAfter?.effect_state).toBe('unknown');
+  });
 
-    // 3. Crashed committing intent whose authority already resolved as revoked -> enters revoking and cancels in provider.
+  it('post-approval verification aborts and revokes BEFORE issueCredential when checkout drifts or mandate narrows', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, issueCredential, cancelAuthorization } = makeExternalProvider();
+    useProvider(provider);
+
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.amendMandate({
+      errandId: job.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
+      },
+    });
+
+    const intentStore = new PaymentIntentStore(db);
+    const facts = sampleFacts({ totalMinor: 2499, dueNowMinor: 2499 });
     await intentStore.claimCreating({
-      id: 'intent-startup-revoked',
+      id: 'intent-drift',
       jobId: job.id,
-      requestId: 'req-startup-3',
+      requestId: 'req-drift',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(facts),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await intentStore.finishCreate('intent-drift', {
+      outcome: 'created',
+      externalRequestId: 'sr_drift_1',
+      status: 'approved',
+    });
+    const intent = (await intentStore.get('intent-drift'))!;
+
+    const fakePage = {
+      url: () => 'https://shop.example/checkout',
+      isClosed: () => false,
+      frames: () => [],
+      screenshot: vi.fn(async () => Buffer.from('fake-jpeg')),
+    } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
+
+    // 1. Cart total rise detected by judge -> aborts commit BEFORE calling provider.issueCredential() and revokes Link authorization!
+    const result = await executeProviderPaymentCommit(makeContext('req-drift'), fakePage, intent, {
+      verifyCheckout: async () => ({
+        ok: false,
+        status: 'checkout_changed',
+        reason: 'total_increased',
+        detail: 'Cart total rose from $24.99 to $39.99 during approval.',
+      }),
+    });
+    expect(result).toMatchObject({ status: 'checkout_changed', reason: 'total_increased', repeat_safe: false });
+    expect(issueCredential).not.toHaveBeenCalled();
+    expect(cancelAuthorization).toHaveBeenCalledWith('sr_drift_1', { reason: 'normal' });
+    expect((await intentStore.get('intent-drift'))?.state).toBe('aborted');
+
+    // 2. verifyCheckoutBeforePaymentCommit itself refuses spend: none deterministically before touching DOM or judge.
+    await coordinator.amendMandate({
+      errandId: job.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    const judgeSpy = vi.fn();
+    const denied = await verifyCheckoutBeforePaymentCommit(makeContext('req-drift-2'), fakePage, intent, facts, {
+      allowSteeringToken: false,
+      judgeModel: judgeSpy,
+    });
+    expect(denied).toMatchObject({ ok: false, status: 'stopped', reason: 'spend_forbidden' });
+    expect(judgeSpy).not.toHaveBeenCalled();
+  });
+
+  it('reconcileRemotePaymentCancellation and mandate narrowing cancel Link SpendRequests and surface settled orphans as effect unknown', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, cancelAuthorization, findOrphanAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.amendMandate({
+      errandId: job.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
+      },
+    });
+    const mainSession = (await resolveSession('main', 'dm-principal', null, 'agent-shared')).session;
+
+    // 1. Mandate narrowing to spend: none cancels pending Link SpendRequest remotely.
+    await startPaymentIntent(makeContext('req-narrow-1'), sampleFacts(), {}, sampleSurface(), hooks);
+    const amended = await handleManageBrowserErrand(
+      {
+        errand_id: job.id,
+        operation: 'amend',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      },
+      mainSession,
+    );
+    expect(amended).toMatchObject({
+      status: 'amended',
+      revoked_intent_ids: [expect.any(String)],
+    });
+    expect(cancelAuthorization).toHaveBeenCalledWith('sr_123', { reason: 'normal' });
+
+    // 2. Orphan lookup returning already_terminal (with non-cancelled status) surfaces alreadySubmitted=true and marks intent unconfirmed.
+    cancelAuthorization.mockResolvedValueOnce({ ok: true, status: 'already_terminal' });
+    findOrphanAuthorization.mockResolvedValueOnce({ status: 'found', externalRequestId: 'sr_already_paid' });
+    const intentStore = new PaymentIntentStore(db);
+    await intentStore.claimCreating({
+      id: 'intent-orphan-settled',
+      jobId: job.id,
+      requestId: 'req-orphan-settled',
       site: 'shop.example',
       providerId: 'link',
       instrumentKind: 'card',
@@ -1430,32 +1429,10 @@ describe('payment-orchestrator', () => {
       boundsJson: '{}',
       surfaceJson: JSON.stringify(sampleSurface()),
     });
-    await intentStore.finishCreate('intent-startup-revoked', {
-      outcome: 'created',
-      externalRequestId: 'sr_already_revoked',
-      status: 'approved',
-    });
-    const authRevoked = await authorityStore.create({
-      id: 'auth-startup-revoked',
-      jobId: job.id,
-      paymentIntentId: 'intent-startup-revoked',
-      kind: 'checkout',
-      facts: sampleFacts(),
-      bounds: {},
-      attemptId: 'att-startup-revoked',
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    });
-    await intentStore.bindAuthority('intent-startup-revoked', authRevoked.id);
-    await intentStore.claimIssuing('intent-startup-revoked');
-    await intentStore.markCommitting('intent-startup-revoked');
-    await getDb().run("UPDATE gws_ea_browser_authorities SET state = 'revoked' WHERE id = ?", authRevoked.id);
-
-    await sweepBrowserStartup(queue);
-    expect(cancelAuthorization).not.toHaveBeenCalled();
-    expect((await intentStore.get('intent-startup-revoked'))?.state).toBe('revoking');
-    await sweepBrowserPaymentIntents(queue);
-    expect(cancelAuthorization).toHaveBeenCalledWith('sr_already_revoked', { reason: 'normal' });
-    expect((await intentStore.get('intent-startup-revoked'))?.state).toBe('aborted');
+    const orphanRow = (await intentStore.get('intent-orphan-settled'))!;
+    const reconciled = await reconcileRemotePaymentCancellation(db, orphanRow, job.id);
+    expect(reconciled).toMatchObject({ cancelled: false, alreadySubmitted: true });
+    expect((await intentStore.get('intent-orphan-settled'))?.state).toBe('unconfirmed');
   });
 
   it('poller isolates per-intent throws, releases lease on not_found, notifies browser on disconnect, and stopPaymentPoller drains', async () => {

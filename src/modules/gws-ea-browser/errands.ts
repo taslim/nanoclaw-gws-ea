@@ -1241,6 +1241,40 @@ export class ErrandControlCoordinator {
     });
   }
 
+  async markEffectUnknown(
+    errandId: string,
+    reason: string,
+    details: Record<string, unknown> = {},
+    now: Date = new Date(),
+  ): Promise<TransitionResult> {
+    const at = now.toISOString();
+    return this.db.transaction(async () => {
+      const errand = await this.getErrand(errandId);
+      if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.effect_state !== 'confirmed') {
+        await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET effect_state = 'unknown', updated_at = ?
+           WHERE id = ? AND effect_state <> 'confirmed'`,
+          at,
+          errand.id,
+        );
+      }
+      await appendEvent(
+        this.db,
+        errand.id,
+        errand.control_epoch,
+        'effect_marked_unknown',
+        'host',
+        { reason, ...details },
+        at,
+      );
+      const updated = await this.getErrand(errand.id);
+      if (!updated) throw new Error(`Errand ${errand.id} missing after markEffectUnknown`);
+      return { ok: true, errand: updated };
+    });
+  }
+
   async recordIndependentEffectProof(
     errandId: string,
     proof: Record<string, unknown>,

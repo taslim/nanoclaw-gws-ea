@@ -36,6 +36,8 @@ import {
 import { ensureBrowserGroup } from './group.js';
 import { prewarmBrowserJudge } from './judge.js';
 import { registrableSite } from './navigation-guard.js';
+import { PaymentIntentStore } from './payment-intent-store.js';
+import { reconcileRemotePaymentCancellation } from './payment-orchestrator.js';
 import { answerErrandDecision, openErrandDecision } from './takeover-approval.js';
 
 export const START_BROWSER_ERRAND_ACTION = 'start_browser_errand';
@@ -167,6 +169,7 @@ async function resolveDelegatorReturnSession(sourceAgentGroupId: string): Promis
 export interface BrowserDelegateHooks {
   readonly wakeSession?: (session: Session) => Promise<boolean>;
   readonly closeErrandTabs?: (errandId: string) => Promise<void>;
+  readonly cleanPaymentDom?: (errandId: string) => Promise<void>;
   readonly resolveTakeoverUrl?: (
     errandId: string,
   ) => Promise<{ readonly takeoverAvailable: boolean; readonly browserUrl?: string }>;
@@ -491,6 +494,27 @@ export async function handleManageBrowserErrand(
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
     }
 
+    const alreadySubmittedIntentIds: string[] = [];
+    if (amended.revokedIntentIds.length > 0 && (await db.hasTable('gws_ea_browser_payment_intents'))) {
+      const intentStore = new PaymentIntentStore(db);
+      for (const intentId of amended.revokedIntentIds) {
+        const intent = await intentStore.get(intentId);
+        if (!intent) continue;
+        const reconciled = await reconcileRemotePaymentCancellation(db, intent, errand.id).catch(() => ({
+          cancelled: false,
+          alreadySubmitted: false,
+          reason: 'remote_cancel_error',
+        }));
+        if (reconciled.alreadySubmitted) {
+          alreadySubmittedIntentIds.push(intent.id);
+          await coordinator
+            .markEffectUnknown(errand.id, 'mandate_narrowed_after_provider_settlement', { intentId: intent.id })
+            .catch(() => undefined);
+        }
+      }
+      await delegateHooks.cleanPaymentDom?.(errand.id).catch(() => undefined);
+    }
+
     if (errand.browser_session_id) {
       const browserSession = await getSession(errand.browser_session_id);
       if (browserSession && browserSession.status === 'active') {
@@ -518,6 +542,7 @@ export async function handleManageBrowserErrand(
       mandate_revision: amended.errand.mandate_revision,
       mandate: nextMandate,
       revoked_intent_ids: amended.revokedIntentIds,
+      ...(alreadySubmittedIntentIds.length > 0 ? { already_submitted_intent_ids: alreadySubmittedIntentIds } : {}),
       superseded_decision_ids: amended.supersededDecisionIds,
       cancelled_watch_ids: amended.cancelledWatchIds,
     };
@@ -550,12 +575,34 @@ export async function handleManageBrowserErrand(
   }
 
   // cancel
+  const activeIntents = (await db.hasTable('gws_ea_browser_payment_intents'))
+    ? await new PaymentIntentStore(db).listActiveForJob(errand.id)
+    : [];
   const cancelled = await coordinator.cancelErrand({
     errandId: errand.id,
     callerAgentGroupId: session.agent_group_id,
     isPrincipal: isMain,
   });
   if (!cancelled.ok) throw forbidden(`Cannot cancel errand (${cancelled.message}).`);
+  const alreadySubmittedIntentIds: string[] = [];
+  if (activeIntents.length > 0) {
+    const intentStore = new PaymentIntentStore(db);
+    for (const staleIntent of activeIntents) {
+      const latest = (await intentStore.get(staleIntent.id)) ?? staleIntent;
+      const reconciled = await reconcileRemotePaymentCancellation(db, latest, errand.id).catch(() => ({
+        cancelled: false,
+        alreadySubmitted: false,
+        reason: 'remote_cancel_error',
+      }));
+      if (reconciled.alreadySubmitted) {
+        alreadySubmittedIntentIds.push(latest.id);
+        await coordinator
+          .markEffectUnknown(errand.id, 'errand_cancelled_after_provider_settlement', { intentId: latest.id })
+          .catch(() => undefined);
+      }
+    }
+    await delegateHooks.cleanPaymentDom?.(errand.id).catch(() => undefined);
+  }
   if (await db.hasTable('gws_ea_browser_jobs')) {
     await db.run(
       'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
@@ -568,6 +615,7 @@ export async function handleManageBrowserErrand(
     status: 'cancelled',
     errand_id: cancelled.errand.id,
     released_waiting_errand_ids: cancelled.releasedWaitingErrandIds,
+    ...(alreadySubmittedIntentIds.length > 0 ? { already_submitted_intent_ids: alreadySubmittedIntentIds } : {}),
   };
 }
 

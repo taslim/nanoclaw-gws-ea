@@ -116,38 +116,24 @@ it('uses each request’s own immutable outbound timestamp and projects metadata
     `/inbox/${canary}`,
     at(7),
   );
-  await getDb().run(
-    "INSERT INTO gws_ea_browser_purchase_cards(id,job_id,request_id,status,facts_json,bounds_json,exception_ids_json,expires_at,created_at) VALUES(?,?,?,'open',?,'{}','[]',?,?)",
-    'card-1',
-    thread,
-    'card-request',
-    JSON.stringify({ account: canary }),
-    at(59),
-    at(3),
-  );
-  for (const [authorityId, attemptId, resolution] of [
-    ['authority-committed', 'attempt-committed', 'committed'],
-    ['authority-unknown', 'attempt-unknown', null],
+  for (const [intentId, requestId, state] of [
+    ['intent-open', 'req-open', 'awaiting_approval'],
+    ['intent-committed', 'req-committed', 'committed'],
+    ['intent-unknown', 'req-unknown', 'unconfirmed'],
   ] as const) {
     await getDb().run(
-      "INSERT INTO gws_ea_browser_authorities(id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at) VALUES(?,?,'checkout',?,'{}','{}','[]',?,?,?)",
-      authorityId,
+      `INSERT INTO gws_ea_browser_payment_intents(
+         id, job_id, request_id, idempotency_key, site, provider_id, approval_mode, instrument_kind, state,
+         facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, 'example.com', 'link', 'external', 'card', ?, ?, '{}', '{}', ?, ?)`,
+      intentId,
       thread,
-      resolution === 'committed' ? 'committed' : 'unknown',
-      attemptId,
-      at(59),
-      at(3),
-    );
-    await getDb().run(
-      'INSERT INTO gws_ea_browser_purchase_attempts(id,authority_id,job_id,site,facts_json,attempted_at,resolution,evidence_json) VALUES(?,?,?,?,?,?,?,?)',
-      attemptId,
-      authorityId,
-      thread,
-      'example.com',
+      requestId,
+      `idem-${intentId}`,
+      state,
       JSON.stringify({ address: canary }),
+      at(3),
       at(5),
-      resolution,
-      JSON.stringify({ cookie: canary }),
     );
   }
   vi.setSystemTime(new Date(at(8)));
@@ -305,8 +291,10 @@ it('refuses unknown, unstarted, foreign and closed origins without creating jobs
   expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
   expect(fs.readdirSync(root, { recursive: true }).sort()).toEqual(before);
   await accept('one');
+  await getDb().run('UPDATE gws_ea_browser_errands SET source_agent_group_id=? WHERE id=?', 'evidence-foreign', thread);
   await getDb().run('UPDATE gws_ea_browser_jobs SET source_agent_group_id=? WHERE id=?', 'evidence-foreign', thread);
   await expect(readBrowserEvidence(thread)).rejects.toThrow('Browser job not found');
+  await getDb().run('UPDATE gws_ea_browser_errands SET source_agent_group_id=? WHERE id=?', 'evidence-main', thread);
   await getDb().run('UPDATE gws_ea_browser_jobs SET source_agent_group_id=? WHERE id=?', 'evidence-main', thread);
   await getDb().run("UPDATE sessions SET status='closed' WHERE id=?", session.id);
   await expect(readBrowserEvidence(thread)).rejects.toThrow('Browser job not found');

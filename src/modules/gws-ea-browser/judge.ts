@@ -333,6 +333,7 @@ export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean 
   }
 
   if (input.errand.identity_context === 'principal') return true;
+  if (input.declaredEffect === 'pay_via_pay_tool') return true;
   if (input.isWakeToBook) return true;
 
   if (
@@ -502,6 +503,11 @@ async function computeHandleSnapshot(page: Page, handle: ElementHandle): Promise
     box,
     digest: sha256Hex(canonical),
   };
+}
+
+/** Captures a TOCTOU digest snapshot for an already-pinned Playwright ElementHandle. */
+export function captureElementSnapshot(page: Page, handle: ElementHandle): Promise<PinnedHandleSnapshot | null> {
+  return computeHandleSnapshot(page, handle);
 }
 
 export type CapturePinnedHandleResult =

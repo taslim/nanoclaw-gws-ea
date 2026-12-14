@@ -91,7 +91,7 @@ it('admits canonical main alone and denies browser delegation while the operator
 it('creates the job on first reference and derives state freshly from held work', async () => {
   expect(await readBrowserJob(session.thread_id!)).toMatchObject({ state: 'idle' });
   await getDb().run(
-    "INSERT INTO gws_ea_browser_site_leases VALUES (?, ?, 'idle', ?)",
+    "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES (?, ?, 'idle', ?)",
     'merchant.example',
     session.thread_id,
     new Date().toISOString(),
@@ -106,7 +106,7 @@ it('cancels at the host, releases site leases and refuses later browser use', as
   const thread = session.thread_id!;
   await readBrowserJob(thread);
   await getDb().run(
-    "INSERT INTO gws_ea_browser_site_leases VALUES (?, ?, 'active', ?)",
+    "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES (?, ?, 'active', ?)",
     'merchant.example',
     thread,
     new Date().toISOString(),
@@ -130,6 +130,7 @@ it('closes both idle and cancelled sessions at fourteen days while retaining the
     [idleJob.id, session.id],
     [cancelledJob.id, cancelledSession.id],
   ]) {
+    await getDb().run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, jobId);
     await getDb().run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, jobId);
     await getDb().run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, sessId);
   }
@@ -147,6 +148,7 @@ it('keeps a session whose activity changed after inspection and never closes a p
   const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
   const store = new BrowserStore();
   const job = (await readBrowserJob(session.thread_id!))!.job;
+  await store.db.run('UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
   await store.db.run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
   await store.db.run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, session.id);
   const transaction = store.db.transaction.bind(store.db);
@@ -231,7 +233,7 @@ describe('cancelling a job with credential attempts', () => {
   it('answers in_progress across disclosed phases (exposed, awaiting_verification, unknown), keeps its site, and finishes once settled', async () => {
     const job = (await readBrowserJob(session.thread_id!))!.job;
     await getDb().run(
-      "INSERT INTO gws_ea_browser_site_leases VALUES ('shop.example', ?, 'active', ?)",
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES ('shop.example', ?, 'active', ?)",
       job.id,
       new Date().toISOString(),
     );
@@ -289,6 +291,12 @@ describe('cancelling a job with credential attempts', () => {
     const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
     const job = (await readBrowserJob(session.thread_id!))!.job;
     await insert('unresolved', job.id, 'unknown');
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET created_at = ?, updated_at = ? WHERE id = ?',
+      old,
+      old,
+      job.id,
+    );
     await getDb().run('UPDATE gws_ea_browser_jobs SET created_at = ?, updated_at = ? WHERE id = ?', old, old, job.id);
     await getDb().run('UPDATE sessions SET created_at = ?, last_active = ? WHERE id = ?', old, old, session.id);
     await sweepBrowserJobSessions(new Date().toISOString());

@@ -1,29 +1,26 @@
-/** Browser job reads as well as cancellation. */
-import { formatLocalTimeWithZone } from '../../timezone.js';
-import { detachBrowserWatchCards } from './watch-state.js';
+/** Browser errand reads, cancellation, and session retention backed by `gws_ea_browser_errands`. */
 import { answeredGuard, answeringAction, invalidArgs } from '../../cli/delivery-action.js';
-import { getSession, updateSession } from '../../db/sessions.js';
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
+import { getSession, updateSession } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
+import { formatLocalTimeWithZone } from '../../timezone.js';
 import type { PendingApproval, Session } from '../../types.js';
-import { attemptSummary } from './notices.js';
+import { finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
-import type { DbDriver } from '../../db/driver.js';
-import { browserAvailability } from './availability.js';
 import { errandSource, hasBrowserAccess } from './access.js';
-import { BrowserStore, type BrowserJob } from './db.js';
+import { browserAvailability } from './availability.js';
 import { credentialAttempts } from './credential-attempts.js';
+import { BrowserStore, type BrowserJob } from './db.js';
+import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
 import {
   beginTakeoverSettlementLock,
   heldCredentialSites,
   SiteLeaseStore,
   type TakeoverSettlementLock,
 } from './leases.js';
-import { PurchaseAuthorityStore } from './authority.js';
-import { detachPurchaseCards, finishPurchaseCardWithdrawals } from './cards.js';
-import { formatMoney, hasPurchaseDueNow, hasPurchaseTotal, type PurchaseFacts } from './fingerprint.js';
 import {
   ACTIVE_PAYMENT_INTENT_STATES_SQL,
   IN_FLIGHT_PAYMENT_INTENT_STATES_SQL,
@@ -31,7 +28,16 @@ import {
   type PaymentIntentRow,
 } from './payment-intent-store.js';
 import { detachIntentStatusCard, revokeIntentInProvider } from './payment-orchestrator.js';
-import { loadPrincipalClock } from './watch-policy.js';
+import { currencyExponent, formatMoney, parseStoredPaymentFacts } from './payment-types.js';
+import type { BrowserQueue } from './queue.js';
+import {
+  creatingTakeoverCards,
+  deferFailedTakeoverLeaseRelease,
+  deliverTakeoverOutcome,
+  finalizeTakeoverSideEffects,
+  isTakeoverLockRetained,
+  takeoverWaiterEventId,
+} from './takeover-approval.js';
 import {
   cancelJobTakeoversInTransaction,
   clearPendingTakeoverWaiters,
@@ -41,31 +47,23 @@ import {
   releaseAllJobLeasesForStop,
   type SettleTakeoverResult,
 } from './takeover-store.js';
-import {
-  creatingTakeoverCards,
-  deferFailedTakeoverLeaseRelease,
-  deliverTakeoverOutcome,
-  finalizeTakeoverSideEffects,
-  isTakeoverLockRetained,
-  takeoverWaiterEventId,
-} from './takeover-approval.js';
-
-import type { BrowserQueue } from './queue.js';
+import { loadPrincipalClock } from './watch-policy.js';
+import { detachBrowserWatchCards } from './watch-state.js';
 
 export type BrowserJobState = 'idle' | 'working' | 'awaiting_principal' | 'watching' | 'cancelled';
-/** An open purchase card; `expires` is on the principal's clock. */
+
 export interface BrowserJobCard {
   readonly site: string;
   readonly total?: string;
   readonly due_now?: string;
   readonly expires: string;
 }
-/** An active principal security-check handoff; `expires` is on the principal's clock. */
+
 export interface BrowserJobTakeover {
   readonly site: string;
   readonly expires: string;
 }
-/** An active external payment approval or step-up wait; `expires` is on the principal's clock. */
+
 export interface BrowserJobPayment {
   readonly site: string;
   readonly provider: string;
@@ -74,16 +72,14 @@ export interface BrowserJobPayment {
   readonly due_now?: string;
   readonly expires?: string;
 }
-/**
- * A purchase of the job's with no page proof. `attempt_id` is the one `record_purchase_outcome` takes, never one a
- * browser report gives; `pressed` is on the principal's clock.
- */
+
 export interface BrowserJobUnconfirmed {
   readonly attempt_id: string;
   readonly what: string;
   readonly total?: string;
   readonly pressed: string;
 }
+
 export interface BrowserJobView {
   readonly job: BrowserJob;
   readonly state: BrowserJobState;
@@ -92,71 +88,58 @@ export interface BrowserJobView {
   readonly open_payment?: BrowserJobPayment;
   readonly open_takeover?: BrowserJobTakeover;
   readonly unconfirmed?: readonly BrowserJobUnconfirmed[];
-  /** The delivered report's raw text; the rendering boundary frames it as untrusted. */
   readonly last_report?: { readonly at: string; readonly text: string };
 }
 
-/** The job's open card, waiting external payment, and unconfirmed purchases, with times on the principal's clock. */
-async function purchaseState(
+function errandAsBrowserJob(errand: BrowserErrandRow): BrowserJob {
+  return {
+    id: errand.id,
+    thread_id: errand.thread_id,
+    browser_session_id: errand.browser_session_id ?? '',
+    source_agent_group_id: errand.source_agent_group_id,
+    cancelled: errand.controller === 'cancelled' ? 1 : 0,
+    created_at: errand.created_at,
+    updated_at: errand.updated_at,
+  };
+}
+
+async function paymentStateForJob(
   store: BrowserStore,
   jobId: string,
   nowIso: string = new Date().toISOString(),
-): Promise<{ open_card?: BrowserJobCard; open_payment?: BrowserJobPayment; unconfirmed?: BrowserJobUnconfirmed[] }> {
-  const hasCards = await store.db.hasTable('gws_ea_browser_purchase_cards');
-  const hasPayments = await store.db.hasTable('gws_ea_browser_payment_intents');
-  if (!hasCards && !hasPayments) return {};
-  const card = hasCards
-    ? await store.db.get<{ facts_json: string; expires_at: string }>(
-        "SELECT facts_json,expires_at FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT 1",
-        jobId,
-      )
-    : undefined;
-  const payment = hasPayments
-    ? await store.db.get<{
-        site: string;
-        provider_id: string;
-        state: 'awaiting_approval' | 'requires_action';
-        facts_json: string;
-        expires_at: string | null;
-      }>(
-        "SELECT site,provider_id,state,facts_json,expires_at FROM gws_ea_browser_payment_intents WHERE job_id = ? AND approval_mode = 'external' AND state IN ('awaiting_approval','requires_action') AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
-        jobId,
-        nowIso,
-      )
-    : undefined;
-  const attempts = hasCards ? await new PurchaseAuthorityStore(store.db).unconfirmedOf(jobId) : [];
-  if (!card && !payment && !attempts.length) return {};
+): Promise<{ open_payment?: BrowserJobPayment; unconfirmed?: BrowserJobUnconfirmed[] }> {
+  if (!(await store.db.hasTable('gws_ea_browser_payment_intents'))) return {};
+  const payment = await store.db.get<{
+    site: string;
+    provider_id: string;
+    state: 'awaiting_approval' | 'requires_action';
+    facts_json: string;
+    expires_at: string | null;
+  }>(
+    `SELECT site,provider_id,state,facts_json,expires_at
+       FROM gws_ea_browser_payment_intents
+      WHERE job_id = ?
+        AND state IN ('awaiting_approval','requires_action')
+        AND (expires_at IS NULL OR expires_at > ?)
+      ORDER BY created_at DESC LIMIT 1`,
+    jobId,
+    nowIso,
+  );
+  const unconfirmedRows = await new PaymentIntentStore(store.db).listUnconfirmedForJob(jobId);
+  if (!payment && unconfirmedRows.length === 0) return {};
   const clock = await loadPrincipalClock();
-  const facts = card ? (JSON.parse(card.facts_json) as PurchaseFacts) : undefined;
-  let paymentFacts: PurchaseFacts | undefined;
-  if (payment) {
-    try {
-      paymentFacts = JSON.parse(payment.facts_json) as PurchaseFacts;
-    } catch {
-      paymentFacts = undefined;
-    }
-  }
+  const paymentFacts = payment ? parseStoredPaymentFacts(payment.facts_json) : undefined;
+  const hasMoney =
+    paymentFacts !== undefined && currencyExponent(paymentFacts.currency) !== undefined && paymentFacts.totalMinor > 0;
   return {
-    ...(card && facts
-      ? {
-          open_card: {
-            site: facts.site,
-            ...(hasPurchaseTotal(facts) ? { total: formatMoney(facts.totalMinor, facts.currency) } : {}),
-            ...(hasPurchaseDueNow(facts) ? { due_now: formatMoney(facts.dueNowMinor, facts.currency) } : {}),
-            expires: formatLocalTimeWithZone(card.expires_at, clock(card.expires_at)),
-          },
-        }
-      : {}),
     ...(payment
       ? {
           open_payment: {
             site: payment.site,
             provider: payment.provider_id,
             state: payment.state,
-            ...(paymentFacts && hasPurchaseTotal(paymentFacts)
-              ? { total: formatMoney(paymentFacts.totalMinor, paymentFacts.currency) }
-              : {}),
-            ...(paymentFacts && hasPurchaseDueNow(paymentFacts)
+            ...(paymentFacts && hasMoney ? { total: formatMoney(paymentFacts.totalMinor, paymentFacts.currency) } : {}),
+            ...(paymentFacts && hasMoney
               ? { due_now: formatMoney(paymentFacts.dueNowMinor, paymentFacts.currency) }
               : {}),
             ...(payment.expires_at
@@ -165,15 +148,19 @@ async function purchaseState(
           },
         }
       : {}),
-    ...(attempts.length
+    ...(unconfirmedRows.length > 0
       ? {
-          unconfirmed: attempts.map((attempt) => {
-            const { what, total } = attemptSummary(attempt);
+          unconfirmed: unconfirmedRows.map((row) => {
+            const facts = parseStoredPaymentFacts(row.facts_json);
+            const total =
+              facts && currencyExponent(facts.currency) !== undefined && facts.totalMinor > 0
+                ? formatMoney(facts.totalMinor, facts.currency)
+                : undefined;
             return {
-              attempt_id: attempt.id,
-              what,
+              attempt_id: row.id,
+              what: facts ? `${facts.merchant} (${facts.site})` : row.site,
               ...(total ? { total } : {}),
-              pressed: formatLocalTimeWithZone(attempt.attempted_at, clock(attempt.attempted_at)),
+              pressed: formatLocalTimeWithZone(row.updated_at, clock(row.updated_at)),
             };
           }),
         }
@@ -182,25 +169,31 @@ async function purchaseState(
 }
 
 /**
- * An existing native errand thread only; job rows are lazy, session ownership
- * is not. With `owner`, only an errand that group opened, created only while
- * it has browser access; without, the host's own reach to any errand, as
- * cancellation needs once a group's access ended.
+ * Resolves a browser errand or legacy job by errand id or thread id.
+ * With `owner`, restricts resolution to errands opened by that agent group.
  */
 export async function resolveBrowserJob(
-  thread: string,
+  threadOrId: string,
   store = new BrowserStore(),
   owner?: string,
 ): Promise<BrowserJob | undefined> {
-  const source = errandSource(thread);
+  if (await store.db.hasTable('gws_ea_browser_errands')) {
+    const coordinator = new ErrandControlCoordinator(store.db);
+    const errand = (await coordinator.getErrand(threadOrId)) ?? (await coordinator.getErrandByThread(threadOrId));
+    if (errand) {
+      if (owner !== undefined && errand.source_agent_group_id !== owner) return undefined;
+      return errandAsBrowserJob(errand);
+    }
+  }
+  const source = errandSource(threadOrId);
   const browser = await getBrowserAgentGroupId();
   if (source === undefined || browser === null || (owner !== undefined && source !== owner)) return undefined;
-  const existing = await store.getJob(thread);
+  const existing = await store.getJob(threadOrId);
   if (existing) return existing.source_agent_group_id === source ? existing : undefined;
   const session = await store.db.get<Session>(
     'SELECT * FROM sessions WHERE agent_group_id = ? AND messaging_group_id IS NULL AND thread_id = ?',
     browser,
-    thread,
+    threadOrId,
   );
   if (!session) return undefined;
   return owner === undefined ? store.errandJob(session) : store.jobForSession(session);
@@ -211,23 +204,13 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
   if (!job) return undefined;
   const browser = await getBrowserAgentGroupId();
   if (browser === null) return undefined;
+  const errand = (await store.db.hasTable('gws_ea_browser_errands'))
+    ? await new ErrandControlCoordinator(store.db).getErrand(job.id)
+    : undefined;
   const leases = await store.db.all<{ site: string }>(
     'SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ? ORDER BY site',
     job.id,
   );
-  const purchases = await store.db.hasTable('gws_ea_browser_purchase_cards');
-  const card = purchases
-    ? await store.db.get(
-        "SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1",
-        job.id,
-      )
-    : undefined;
-  const authority = purchases
-    ? await store.db.get(
-        "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
-        job.id,
-      )
-    : undefined;
   const running = await store.db.get(
     'SELECT 1 FROM gws_ea_browser_requests WHERE job_id = ? AND started_at IS NOT NULL AND answered_at IS NULL LIMIT 1',
     job.id,
@@ -245,7 +228,9 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
         job.id,
       )
     : undefined;
-  const activeTakeover = await getActiveTakeoverForJob(store.db, job.id);
+  const activeTakeover = (await store.db.hasTable('gws_ea_browser_challenge_stops'))
+    ? await getActiveTakeoverForJob(store.db, job.id)
+    : undefined;
   const nowIso = new Date().toISOString();
   const hasPaymentIntents = await store.db.hasTable('gws_ea_browser_payment_intents');
   const paymentWaiting = hasPaymentIntents
@@ -265,6 +250,15 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
         job.id,
       )
     : undefined;
+  const errandWaitingPrincipal =
+    errand !== undefined &&
+    (errand.controller === 'awaiting_decision' ||
+      errand.controller === 'principal' ||
+      errand.controller === 'principal_claiming' ||
+      errand.controller === 'principal_frozen' ||
+      errand.controller === 'principal_paused' ||
+      errand.controller === 'principal_interrupted');
+
   let openTakeover: BrowserJobTakeover | undefined;
   if (activeTakeover?.expires_at) {
     const clock = await loadPrincipalClock();
@@ -273,9 +267,11 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
       expires: formatLocalTimeWithZone(activeTakeover.expires_at, clock(activeTakeover.expires_at)),
     };
   }
-  const report = await withExistingMailboxSession(browser, job.browser_session_id, (mailbox) =>
-    mailbox.getLatestDeliveredAgentReport(job.source_agent_group_id),
-  );
+  const report = job.browser_session_id
+    ? await withExistingMailboxSession(browser, job.browser_session_id, (mailbox) =>
+        mailbox.getLatestDeliveredAgentReport(job.source_agent_group_id),
+      )
+    : undefined;
   let text: string | undefined;
   if (report) {
     try {
@@ -286,21 +282,20 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
       if (!(error instanceof SyntaxError)) throw error;
     }
   }
+  const isCancelled = job.cancelled === 1 || errand?.controller === 'cancelled';
   return {
     job,
-    state: job.cancelled
+    state: isCancelled
       ? 'cancelled'
-      : card || watchCard || activeTakeover || paymentWaiting
+      : errandWaitingPrincipal || watchCard || activeTakeover || paymentWaiting
         ? 'awaiting_principal'
         : running || leases.length > 0 || paymentActive
           ? 'working'
           : watch
             ? 'watching'
-            : authority
-              ? 'working'
-              : 'idle',
+            : 'idle',
     held_sites: leases.map((lease) => lease.site),
-    ...(await purchaseState(store, job.id, nowIso)),
+    ...(await paymentStateForJob(store, job.id, nowIso)),
     ...(openTakeover ? { open_takeover: openTakeover } : {}),
     ...(text === undefined || !report ? {} : { last_report: { at: report.timestamp, text } }),
   };
@@ -318,11 +313,7 @@ export interface BrowserJobCancellation {
   readonly deferredLeaseRelease?: 'all' | 'takeover';
 }
 
-/** A purchase commit, payment flight, or watch booking in progress, which finishes and reports before cancellation completes. */
 async function committing(db: DbDriver, jobId: string): Promise<boolean> {
-  const purchase =
-    (await db.hasTable('gws_ea_browser_authorities')) &&
-    (await db.get("SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state = 'committing' LIMIT 1", jobId));
   const payment =
     (await db.hasTable('gws_ea_browser_payment_intents')) &&
     (await db.get(
@@ -332,22 +323,13 @@ async function committing(db: DbDriver, jobId: string): Promise<boolean> {
   const booking =
     (await db.hasTable('gws_ea_browser_watches')) &&
     (await db.get("SELECT 1 FROM gws_ea_browser_watches WHERE job_id = ? AND status = 'booking' LIMIT 1", jobId));
-  return Boolean(purchase) || Boolean(payment) || Boolean(booking);
+  return Boolean(payment) || Boolean(booking);
 }
 
-/**
- * Work a cancellation waits for: a commit or booking in progress, or a
- * credential attempt the website may have taken that is not yet settled.
- * Each finishes or is reconciled through this still-live job.
- */
 async function unresolvedWork(db: DbDriver, jobId: string): Promise<boolean> {
   return (await committing(db, jobId)) || (await heldCredentialSites(jobId)).size > 0;
 }
 
-/**
- * DB-only half: callers may join authority/watch/card changes in this same
- * transaction. With `owner`, only an errand that group opened.
- */
 export async function cancelBrowserJobInTransaction(
   thread: string,
   store = new BrowserStore(),
@@ -356,9 +338,8 @@ export async function cancelBrowserJobInTransaction(
   const job = await resolveBrowserJob(thread, store, owner);
   if (!job) throw invalidArgs('No delegated browser job exists for that thread.');
   if (job.cancelled) return { status: 'already_cancelled', thread, job, waitingJobs: [] };
-  const purchases = await store.db.hasTable('gws_ea_browser_authorities');
   const revokingPaymentIntents: PaymentIntentRow[] = [];
-  const withdrawnCards = purchases ? await detachPurchaseCards(job.id, 'withdrawn') : [];
+  const withdrawnCards: PendingApproval[] = [];
   if (await store.db.hasTable('gws_ea_browser_payment_intents')) {
     const cancelledIntents = await new PaymentIntentStore(store.db).cancelActiveIntentsForJobInTx(
       job.id,
@@ -373,22 +354,27 @@ export async function cancelBrowserJobInTransaction(
     }
   }
   const inProgress = await committing(store.db, job.id);
-  if (await store.db.hasTable('gws_ea_browser_watches'))
+  if (await store.db.hasTable('gws_ea_browser_watches')) {
     withdrawnCards.push(...(await detachBrowserWatchCards(job.id, 'cancelled')));
-  const takeovers = await cancelJobTakeoversInTransaction(store.db, job.id, {
-    deferApprovalDetachFor: creatingTakeoverCards,
-    releaseLeases: false,
-  });
+  }
+  const takeovers = (await store.db.hasTable('gws_ea_browser_challenge_stops'))
+    ? await cancelJobTakeoversInTransaction(store.db, job.id, {
+        deferApprovalDetachFor: creatingTakeoverCards,
+        releaseLeases: false,
+      })
+    : { settled: undefined };
   const settledTakeover = takeovers.settled?.transitioned ? takeovers.settled : undefined;
-  // No authority the job has not used survives it: nothing was disclosed for these.
   await credentialAttempts.abandonForJob(job.id);
-  // Read after abandoning, so an attempt whose disclosure won the race keeps the job live.
+
+  const at = new Date().toISOString();
   if (inProgress || (await heldCredentialSites(job.id)).size > 0) {
-    await store.db.run(
-      'UPDATE gws_ea_browser_jobs SET cancel_requested = 1,updated_at = ? WHERE id = ?',
-      new Date().toISOString(),
-      job.id,
-    );
+    if (await store.db.hasTable('gws_ea_browser_jobs')) {
+      await store.db.run(
+        'UPDATE gws_ea_browser_jobs SET cancel_requested = 1, updated_at = ? WHERE id = ?',
+        at,
+        job.id,
+      );
+    }
     const settlementLock = settledTakeover
       ? beginTakeoverSettlementLock(job.id, parseLeasedSites(settledTakeover.stop.leased_sites_json))
       : undefined;
@@ -402,11 +388,19 @@ export async function cancelBrowserJobInTransaction(
       ...(settledTakeover ? { settledTakeover, settlementLock, deferredLeaseRelease: 'takeover' as const } : {}),
     };
   }
-  await store.db.run(
-    'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
-    new Date().toISOString(),
-    job.id,
-  );
+
+  if (await store.db.hasTable('gws_ea_browser_errands')) {
+    await store.db.run(
+      `UPDATE gws_ea_browser_errands
+       SET controller = 'cancelled', principal_profile_lease = NULL, waiting_for_profile = 0, hold_expires_at = NULL, updated_at = ?
+       WHERE id = ? AND controller NOT IN ('completed','cancelled')`,
+      at,
+      job.id,
+    );
+  }
+  if (await store.db.hasTable('gws_ea_browser_jobs')) {
+    await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, job.id);
+  }
   if (settledTakeover) {
     const settlementLock = beginTakeoverSettlementLock(
       job.id,
@@ -436,15 +430,10 @@ export async function cancelBrowserJobInTransaction(
 }
 
 let cancellationQueue: BrowserQueue | undefined;
-/** Composition supplies the running native queue, for cancellations started outside it. */
 export function configureBrowserCancellation(queue: BrowserQueue): void {
   cancellationQueue = queue;
 }
 
-/**
- * Side effects run only after the cancellation transaction commits. `running` names a request that stopped its
- * own job: it answers for itself, so it is never interrupted.
- */
 export async function finishBrowserJobCancellation(
   result: BrowserJobCancellation,
   queue = cancellationQueue,
@@ -458,15 +447,21 @@ export async function finishBrowserJobCancellation(
       }
     })(),
     (async () => {
-      if (!result.withdrawnCards) return;
-      await finishPurchaseCardWithdrawals(result.withdrawnCards, 'Withdrawn: this browser errand was cancelled.');
-      if (await getDb().hasTable('gws_ea_browser_watches'))
-        for (const card of result.withdrawnCards)
+      if (!result.withdrawnCards?.length) return;
+      for (const card of result.withdrawnCards) {
+        await finishApprovalWithdrawal(card, 'Withdrawn: this browser errand was cancelled.', 'withdrawn').catch(
+          () => undefined,
+        );
+      }
+      if (await getDb().hasTable('gws_ea_browser_watches')) {
+        for (const card of result.withdrawnCards) {
           await getDb().run(
             'UPDATE gws_ea_browser_watches SET approval_finished_at = ? WHERE approval_id = ?',
             new Date().toISOString(),
             card.approval_id,
           );
+        }
+      }
     })(),
     (async () => {
       const stopId = result.settledTakeover?.stop.id;
@@ -624,7 +619,7 @@ export async function finishBrowserJobCancellation(
       }
     })(),
   ]);
-  const failed = cleanup.find((result) => result.status === 'rejected');
+  const failed = cleanup.find((entry) => entry.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
 }
 
@@ -647,23 +642,24 @@ export async function cancelBrowserJob(
   return result;
 }
 
-/**
- * Completes a cancellation that answered in_progress once the work it waited
- * for has settled; until then the job stays live so it can settle it.
- */
 export async function finishRequestedCancellation(jobId: string, queue: BrowserQueue): Promise<void> {
   const { db } = queue.store;
   const result = await db.transaction(async (): Promise<BrowserJobCancellation | undefined> => {
+    if (!(await db.hasTable('gws_ea_browser_jobs'))) return undefined;
     const job = await db.get<BrowserJob & { cancel_requested: number }>(
       'SELECT * FROM gws_ea_browser_jobs WHERE id = ?',
       jobId,
     );
     if (!job || job.cancelled || !job.cancel_requested || (await unresolvedWork(db, jobId))) return undefined;
-    await db.run(
-      'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
-      new Date().toISOString(),
-      jobId,
-    );
+    const at = new Date().toISOString();
+    await db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, jobId);
+    if (await db.hasTable('gws_ea_browser_errands')) {
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET controller = 'cancelled', principal_profile_lease = NULL, waiting_for_profile = 0, updated_at = ? WHERE id = ?",
+        at,
+        jobId,
+      );
+    }
     return {
       status: 'cancelled',
       thread: job.thread_id,
@@ -676,13 +672,25 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
 
 const JOB_IDLE_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 
-/** Terminal sessions close conditionally; durable jobs and purchase uncertainty remain. */
 export async function sweepBrowserJobSessions(
   at = new Date().toISOString(),
   store = new BrowserStore(),
 ): Promise<void> {
   const cutoff = Date.parse(at) - JOB_IDLE_RETENTION_MS;
-  const jobs = await store.db.all<BrowserJob>('SELECT * FROM gws_ea_browser_jobs ORDER BY id');
+  const jobs: BrowserJob[] = [];
+  const seen = new Set<string>();
+  if (await store.db.hasTable('gws_ea_browser_errands')) {
+    for (const errand of await store.db.all<BrowserErrandRow>('SELECT * FROM gws_ea_browser_errands ORDER BY id')) {
+      if (!errand.browser_session_id) continue;
+      seen.add(errand.id);
+      jobs.push(errandAsBrowserJob(errand));
+    }
+  }
+  if (await store.db.hasTable('gws_ea_browser_jobs')) {
+    for (const job of await store.db.all<BrowserJob>('SELECT * FROM gws_ea_browser_jobs ORDER BY id')) {
+      if (!seen.has(job.id)) jobs.push(job);
+    }
+  }
   for (const job of jobs) {
     const session = await getSession(job.browser_session_id);
     if (!session || session.status !== 'active' || session.container_status === 'running') continue;
@@ -719,7 +727,7 @@ export async function sweepBrowserJobSessions(
     if (!(lastActivity <= cutoff)) continue;
     await store.db.transaction(async () => {
       const currentSession = await getSession(session.id);
-      const currentJob = await store.getJob(job.id);
+      const currentJob = await resolveBrowserJob(job.id, store);
       if (
         !currentSession ||
         !currentJob ||
@@ -730,36 +738,25 @@ export async function sweepBrowserJobSessions(
         currentJob.cancelled !== job.cancelled
       )
         return;
-      // Re-read host-owned work under the closing transaction; workers cannot race it.
       const pending = await store.pending(job.id);
       const lease = await store.db.get('SELECT 1 FROM gws_ea_browser_site_leases WHERE job_id = ? LIMIT 1', job.id);
-      const purchase =
-        ((await store.db.hasTable('gws_ea_browser_authorities')) &&
-          ((await store.db.get(
-            "SELECT 1 FROM gws_ea_browser_authorities WHERE job_id = ? AND state IN ('live','committing') LIMIT 1",
-            job.id,
-          )) ||
-            (await store.db.get(
-              "SELECT 1 FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open' LIMIT 1",
-              job.id,
-            )))) ||
-        ((await store.db.hasTable('gws_ea_browser_payment_intents')) &&
-          (await store.db.get(
-            `SELECT 1 FROM gws_ea_browser_payment_intents
-             WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
-             LIMIT 1`,
-            job.id,
-          )));
+      const payment =
+        (await store.db.hasTable('gws_ea_browser_payment_intents')) &&
+        (await store.db.get(
+          `SELECT 1 FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL}) LIMIT 1`,
+          job.id,
+        ));
       const watch =
         (await store.db.hasTable('gws_ea_browser_watches')) &&
         (await store.db.get(
           "SELECT 1 FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','preparing','booking') LIMIT 1",
           job.id,
         ));
-      // An unresolved credential attempt can be settled only through this job.
       const credential = (await heldCredentialSites(job.id)).size > 0;
-      const takeover = (await hasActiveTakeover(store.db, job.id)) || (await store.hasTakeoverPageHold(job.id));
-      if (pending.length > 0 || lease || purchase || watch || credential || takeover) return;
+      const takeover =
+        ((await store.db.hasTable('gws_ea_browser_challenge_stops')) && (await hasActiveTakeover(store.db, job.id))) ||
+        (await store.hasTakeoverPageHold(job.id));
+      if (pending.length > 0 || lease || payment || watch || credential || takeover) return;
       await updateSession(session.id, { status: 'closed' });
     });
   }
@@ -776,7 +773,6 @@ export const browserDelegateGuard = defineGuardedAction({
   },
 });
 
-/** Local job management remains available when the browser prerequisite is unavailable. */
 export const browserManagementGuard = defineGuardedAction({
   action: 'gws_ea_browser.manage',
   async decide({ actor }) {
@@ -792,7 +788,6 @@ export function registerBrowserCancellationDelivery(queue: () => BrowserQueue): 
     answeringAction('cancel_job', async (content, session) => {
       if (typeof content.thread !== 'string' || !content.thread) throw invalidArgs('thread is required');
       configureBrowserCancellation(queue());
-      // Each agent cancels only the errands it opened.
       const result = await cancelBrowserJob(content.thread, undefined, session.agent_group_id);
       return { status: result.status, thread: result.thread };
     }),

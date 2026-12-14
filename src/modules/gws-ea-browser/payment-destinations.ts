@@ -1,3 +1,4 @@
+import type { Page } from 'playwright-core';
 import { registrableSite } from './navigation-guard.js';
 
 /**
@@ -116,4 +117,29 @@ export function isPaymentFrameOriginBound(frameUrl: string, checkoutSite: string
   if (isPaymentFrameUrl(frameUrl) || hostedCheckoutHost(parsed.hostname)) return true;
   const site = registrableSite(frameUrl);
   return site !== undefined && site === checkoutSite.toLowerCase();
+}
+
+/** Detects whether any live frame outside the checkout site + processor allowlist renders card inputs. */
+export async function hasUnallowlistedCardFrame(page: Page, checkoutSite: string): Promise<boolean> {
+  for (const frame of page.frames()) {
+    if (frame.isDetached()) continue;
+    const url = frame.url();
+    if (!url || url === 'about:blank' || isPaymentFrameOriginBound(url, checkoutSite)) continue;
+    try {
+      const hasCard = (await frame.evaluate(`(() => {
+        const inputs = document.querySelectorAll('input, select');
+        for (const el of inputs) {
+          const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+          const name = ((el.getAttribute('name') || '') + ' ' + (el.getAttribute('id') || '') + ' ' + (el.getAttribute('placeholder') || '')).toLowerCase();
+          if (/cc-number|cc-csc|cc-exp/.test(ac) || /card\\s*number|cardnumber|cvc|cvv/.test(name)) return true;
+        }
+        return false;
+      })()`)) as boolean;
+      if (hasCard) return true;
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable cross-origin non-payment frame is ignored unless it exposes card inputs
+    } catch {
+      // skip
+    }
+  }
+  return false;
 }

@@ -2,6 +2,7 @@ import { configureBrowserSiteInfo } from './observe.js';
 import '../gws-ea-whereabouts/index.js';
 /** Optional, host-owned Chrome runtime. Importing only registers; Chrome launches on first use, not at host start. */
 
+import { getDb } from '../../db/connection.js';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { register } from '../../cli/registry.js';
 import { registerMigration } from '../../db/migrations/index.js';
@@ -81,6 +82,8 @@ import {
   sweepBrowserPurchaseState,
 } from './purchase.js';
 import {
+  cleanErrandPaymentDom,
+  reconcileRemotePaymentCancellation,
   registerPaymentOrchestratorHandlers,
   startPaymentPoller,
   stopPaymentPoller,
@@ -191,6 +194,10 @@ configureErrandControlHooks({
   onResetErrandRefs: async (errandId) => {
     const page = runtime.existingPageForJob(errandId);
     if (page && !page.isClosed()) resetPageObservation(page);
+  },
+  onCancelRemotePayment: (intent, errandId) => reconcileRemotePaymentCancellation(getDb(), intent, errandId, { queue }),
+  onCleanPaymentDom: async (errandId) => {
+    await cleanErrandPaymentDom(errandId, runtime);
   },
 });
 export function getBrowserRuntime(): BrowserRuntime {
@@ -382,6 +389,9 @@ configureBrowserDelegateHooks({
   closeErrandTabs: async (errandId) => {
     await errandCockpit.detachErrand(errandId, 'Errand cancelled');
     await runtime.closeJob(errandId);
+  },
+  cleanPaymentDom: async (errandId) => {
+    await cleanErrandPaymentDom(errandId, runtime);
   },
 });
 registerBrowserCancellationDelivery(getBrowserQueue);
