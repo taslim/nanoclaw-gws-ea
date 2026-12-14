@@ -132,7 +132,18 @@ export class ErrandTabManager {
   }
 
   jobs(): readonly string[] {
-    return [...this.errands.keys()];
+    const jobIds = new Set(this.errands.keys());
+    for (const [jobId, pages] of [...this.refusedOpenPages.entries()]) {
+      for (const page of [...pages]) {
+        if (page.isClosed()) pages.delete(page);
+      }
+      if (pages.size === 0) {
+        this.refusedOpenPages.delete(jobId);
+      } else {
+        jobIds.add(jobId);
+      }
+    }
+    return [...jobIds];
   }
 
   onTabChange(listener: TabChangeListener): () => void {

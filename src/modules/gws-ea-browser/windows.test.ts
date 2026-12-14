@@ -1018,6 +1018,7 @@ describe('quiet job windows', () => {
     expect(stubborn.isClosed()).toBe(false);
     expect(closeSpy).toHaveBeenCalledTimes(2);
     expect(windows.allPagesForErrand('errand-refused-retry')).toEqual([stubborn]);
+    expect(windows.jobs()).toEqual(['errand-refused-retry']);
 
     // Subsequent closeJob finds the retained refused popup and closes it cleanly.
     allowClose = true;
@@ -1025,6 +1026,7 @@ describe('quiet job windows', () => {
     expect(stubborn.isClosed()).toBe(true);
     expect(closeSpy).toHaveBeenCalledTimes(3);
     expect(windows.allPagesForErrand('errand-refused-retry')).toEqual([]);
+    expect(windows.jobs()).toEqual([]);
     await windows.close();
   });
 

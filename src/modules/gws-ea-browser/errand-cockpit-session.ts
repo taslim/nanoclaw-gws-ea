@@ -1920,7 +1920,7 @@ export class ErrandCockpitManager {
                   !this.isReleaseAllowed(cockpit, client, fence, cdp) ||
                   !this.isDispatchedTargetActive(cockpit, dispatched.target, cdp)
                 ) {
-                  if (client.dispatchedKeys.get(descriptor.code) === dispatched) {
+                  if (dispatched.target.page.isClosed() && client.dispatchedKeys.get(descriptor.code) === dispatched) {
                     client.dispatchedKeys.delete(descriptor.code);
                   }
                   return;
@@ -2025,19 +2025,34 @@ export class ErrandCockpitManager {
           const hasPendingDialog = controller
             .publicStates()
             .some((entry) => entry.kind === 'dialog' && entry.id === msg.id);
-          if (!hasPendingDialog) return;
+          if (!hasPendingDialog) {
+            sendJson(client.ws, { type: 'modal', modal: controller.publicStates()[0] ?? null });
+            return;
+          }
           if (msg.accept) {
             const recorded = await this.onPrincipalInteracted(cockpit.errandId, expectedEpoch, true);
-            if (recorded === false || !isStillOwner()) return;
+            if (!isStillOwner()) return;
+            if (recorded === false) {
+              sendJson(client.ws, {
+                type: 'toast',
+                code: 'dialog_record_failed',
+                message: 'Could not record dialog response — please try again.',
+              });
+              this.broadcastModalState(cockpit, controller.publicStates()[0] ?? null);
+              return;
+            }
             const stillPending = controller
               .publicStates()
               .some((entry) => entry.kind === 'dialog' && entry.id === msg.id);
-            if (!stillPending) return;
+            if (!stillPending) {
+              this.broadcastModalState(cockpit, controller.publicStates()[0] ?? null);
+              return;
+            }
           } else {
             void this.onPrincipalInteracted(cockpit.errandId, expectedEpoch, false);
           }
-          const handled = await controller.resolveDialog(msg.id, { accept: msg.accept, promptText: msg.promptText });
-          if (handled && isStillOwner()) this.broadcastModalState(cockpit, controller.publicStates()[0] ?? null);
+          await controller.resolveDialog(msg.id, { accept: msg.accept, promptText: msg.promptText });
+          if (isStillOwner()) this.broadcastModalState(cockpit, controller.publicStates()[0] ?? null);
         });
         break;
       }

@@ -95,6 +95,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let pausedForPrivacy = false;
   let secretMasked = false;
   let noLiveTab = false;
+  let unavailableStatus = 0;
   let pendingPaymentAmount = root.dataset.pendingPaymentAmount || '';
   let activeDecisionId = root.dataset.openDecisionId || '';
   let currentUrl = root.dataset.currentUrl || '';
@@ -435,12 +436,23 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         primaryActionBtn.dataset.action = 'claim';
         primaryActionBtn.disabled = controller === 'completed' || controller === 'cancelled';
       }
+      if (unavailableStatus) primaryActionBtn.disabled = true;
     }
 
     if (overlay && overlayTitle && overlayMessage && overlayAction) {
       if (controller === 'completed' || controller === 'cancelled') {
         overlayTitle.textContent = controller === 'completed' ? 'Errand complete' : 'Errand cancelled';
         overlayMessage.textContent = 'Reload to view the errand summary.';
+        overlayAction.textContent = 'Reload page';
+        overlayAction.hidden = false;
+        overlayActionKind = 'reload';
+        overlay.hidden = false;
+      } else if (unavailableStatus) {
+        const isNotFound = unavailableStatus === 404;
+        overlayTitle.textContent = isNotFound ? 'Session unavailable' : 'Access expired';
+        overlayMessage.textContent = isNotFound
+          ? 'This browser session is no longer available. Reload or open it from the principal page.'
+          : 'Your session access expired or was denied. Reload or open it from the principal page.';
         overlayAction.textContent = 'Reload page';
         overlayAction.hidden = false;
         overlayActionKind = 'reload';
@@ -747,9 +759,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       const { stale, data, status } = await refreshStatusFromServer();
       if (disposed || !statusPollActive || scheduledPollGen !== statusPollGeneration) return;
       if (!stale && (status === 401 || status === 403 || status === 404)) {
-        recoveryStopped = true;
-        stopStatusPoll();
-        invalidateStatusReads();
+        enterSessionUnavailableState(status);
         return;
       }
       if (recoveryStopped || isTerminalController()) {
@@ -768,7 +778,24 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     }, delayMs);
   }
 
+  function enterSessionUnavailableState(status) {
+    unavailableStatus = status;
+    noLiveTab = false;
+    recoveryStopped = true;
+    stopStatusPoll();
+    invalidateStatusReads();
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    if (connectingLabel) connectingLabel.hidden = true;
+    if (frame) frame.dataset.connection = 'ended';
+    if (statusBanner) statusBanner.hidden = true;
+    updateModeChrome();
+  }
+
   function enterNoLiveTabState() {
+    unavailableStatus = 0;
     noLiveTab = true;
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer);
@@ -785,6 +812,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function markLiveSignal() {
     reconnectAttempt = 0;
+    unavailableStatus = 0;
     noLiveTab = false;
     statusPollDelayMs = 2000;
     recoveryStopped = false;
@@ -796,6 +824,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   function connect(requestedMode) {
     if (disposed) return;
+    unavailableStatus = 0;
     recoveryStopped = false;
     stopStatusPoll();
     invalidateStatusReads();
@@ -903,12 +932,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           openSelectOverlay(msg);
           break;
         case 'toast':
+          if (msg.code === 'watch_only' || msg.code === 'dialog_record_failed') {
+            setDialogSubmitting(false);
+          }
           if (typeof msg.message === 'string') showToast(msg.message);
           break;
         case 'replaced':
           statusGeneration += 1;
           role = 'watch';
           pausedForPrivacy = true;
+          setDialogSubmitting(false);
           updateModeChrome();
           break;
         case 'ended':
@@ -921,6 +954,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           }
           controller = msg.status === 'cancelled' ? 'cancelled' : 'completed';
           pendingPaymentAmount = '';
+          setDialogSubmitting(false);
           syncPendingPaymentModal();
           updateModeChrome();
           break;
@@ -932,7 +966,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       currentWs = undefined;
       incomingFrameMeta = null;
       pendingFrame = null;
-      if (ev.code === 4401 || recoveryStopped || isTerminalController()) {
+      setDialogSubmitting(false);
+      if (ev.code === 4401) {
+        enterSessionUnavailableState(401);
+        return;
+      }
+      if (recoveryStopped || isTerminalController()) {
         recoveryStopped = true;
         stopStatusPoll();
         invalidateStatusReads();
@@ -951,9 +990,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
             return;
           }
           if (status === 401 || status === 403 || status === 404) {
-            recoveryStopped = true;
-            stopStatusPoll();
-            invalidateStatusReads();
+            enterSessionUnavailableState(status);
             return;
           }
           if (!data || data.live !== true) {
@@ -981,7 +1018,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     });
   }
 
+  function setDialogSubmitting(submitting) {
+    if (dialogAcceptBtn instanceof HTMLButtonElement) dialogAcceptBtn.disabled = submitting;
+    if (dialogDismissBtn instanceof HTMLButtonElement) dialogDismissBtn.disabled = submitting;
+    if (dialogPromptInput instanceof HTMLInputElement) dialogPromptInput.disabled = submitting;
+  }
+
   function handleModalEvent(modal) {
+    setDialogSubmitting(false);
     if (!modal) {
       if (dialogModal) dialogModal.dataset.modalId = '';
       if (fileModal) fileModal.dataset.modalId = '';
@@ -995,6 +1039,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         fileModal.dataset.modalId = '';
         closeModal(fileModal);
       }
+      const sameOpenDialog = Boolean(dialogModal && !dialogModal.hidden && dialogModal.dataset.modalId === nextId);
       if (dialogModal) dialogModal.dataset.modalId = nextId;
       if (dialogTitle) {
         dialogTitle.textContent =
@@ -1006,9 +1051,22 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       }
       if (dialogMessage) dialogMessage.textContent = modal.message || '';
       if (dialogPromptWrap) dialogPromptWrap.hidden = modal.dialogType !== 'prompt';
-      if (dialogPromptInput instanceof HTMLInputElement) dialogPromptInput.value = modal.defaultValue || '';
+      if (!sameOpenDialog && dialogPromptInput instanceof HTMLInputElement) {
+        dialogPromptInput.value = modal.defaultValue || '';
+      }
       if (dialogDismissBtn) dialogDismissBtn.hidden = modal.dialogType === 'alert';
-      openModal(dialogModal);
+      if (sameOpenDialog) {
+        const focusables = focusableInside(dialogModal);
+        if (
+          focusables.length > 0 &&
+          focusables[0] instanceof HTMLElement &&
+          !dialogModal.contains(document.activeElement)
+        ) {
+          focusables[0].focus();
+        }
+      } else {
+        openModal(dialogModal);
+      }
     } else if (modal.kind === 'filechooser') {
       if (dialogModal) {
         dialogModal.dataset.modalId = '';
@@ -1314,7 +1372,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   if (dialogAcceptBtn) {
     dialogAcceptBtn.addEventListener('click', () => {
       const modalId = dialogModal?.dataset.modalId || '';
-      if (!modalId) return;
+      if (!modalId || (dialogAcceptBtn instanceof HTMLButtonElement && dialogAcceptBtn.disabled)) return;
       const promptText = dialogPromptInput instanceof HTMLInputElement ? dialogPromptInput.value : undefined;
       if (
         sendWs({
@@ -1324,8 +1382,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           ...(promptText !== undefined ? { promptText } : {}),
         })
       ) {
-        if (dialogModal) dialogModal.dataset.modalId = '';
-        closeModal(dialogModal);
+        setDialogSubmitting(true);
       } else {
         showToast('Connection lost — response was not sent.');
       }
@@ -1334,10 +1391,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   if (dialogDismissBtn) {
     dialogDismissBtn.addEventListener('click', () => {
       const modalId = dialogModal?.dataset.modalId || '';
-      if (!modalId) return;
+      if (!modalId || (dialogDismissBtn instanceof HTMLButtonElement && dialogDismissBtn.disabled)) return;
       if (sendWs({ type: 'modal_dialog_reply', id: modalId, accept: false })) {
-        if (dialogModal) dialogModal.dataset.modalId = '';
-        closeModal(dialogModal);
+        setDialogSubmitting(true);
       } else {
         showToast('Connection lost — response was not sent.');
       }
