@@ -1304,7 +1304,7 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
       for (const row of staleClaims) staleRequestIds.add(row.request_id);
     }
     for (const staleRequestId of staleRequestIds) {
-      await recordUnknownBrowserPurchaseRequest(staleRequestId).catch((err: unknown) => {
+      await recordUnknownBrowserPurchaseRequest(staleRequestId, { onlyWhenIdle: true }).catch((err: unknown) => {
         log.warn('sweep-committing-intent-recovery-failed', {
           requestId: staleRequestId,
           error: err instanceof Error ? err.message : String(err),
@@ -1314,7 +1314,10 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
   }
 }
 
-export async function recordUnknownBrowserPurchaseRequest(requestId: string): Promise<void> {
+export async function recordUnknownBrowserPurchaseRequest(
+  requestId: string,
+  options?: { readonly onlyWhenIdle?: boolean },
+): Promise<void> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_requests'))) return;
   const req = await db.get<{ job_id: string; payload_json: string }>(
@@ -1342,6 +1345,13 @@ export async function recordUnknownBrowserPurchaseRequest(requestId: string): Pr
   const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
   const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
   await db.transaction(async () => {
+    if (options?.onlyWhenIdle) {
+      const active = await db.get<{ id: string }>(
+        "SELECT id FROM gws_ea_browser_requests WHERE job_id = ? AND status IN ('pending', 'running') LIMIT 1",
+        req.job_id,
+      );
+      if (active) return;
+    }
     if (intentStore) {
       const committingIds = new Set<string>();
       if (payloadIntentId) {
