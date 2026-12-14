@@ -8,6 +8,13 @@ import { getLoginStore } from './login-store.js';
 import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 const CHALLENGE_STOPS_TABLE = 'gws_ea_browser_challenge_stops';
+const PERSISTENT_IDENTITY_CONTEXTS: readonly PersistentIdentityContext[] = ['assistant', 'principal'];
+
+function releaseContextsFor(identityContext?: BrowserIdentityContext): readonly PersistentIdentityContext[] {
+  if (identityContext === 'guest') return [];
+  if (identityContext === undefined) return PERSISTENT_IDENTITY_CONTEXTS;
+  return [identityContext];
+}
 
 interface SettlementLockEntry {
   readonly jobId: string;
@@ -327,57 +334,60 @@ export class SiteLeaseStore {
   async releaseNonPurchaseSites(
     jobId: string,
     sites: readonly string[],
-    identityContext: BrowserIdentityContext = 'principal',
+    identityContext?: BrowserIdentityContext,
   ): Promise<string[]> {
-    if (identityContext === 'guest') return [];
+    const contexts = releaseContextsFor(identityContext);
+    if (!contexts.length) return [];
     const unique = [...new Set(sites.filter(Boolean))];
     if (!unique.length) return [];
     return this.db.transaction(async () => {
       const credentials = await heldCredentialSites(jobId);
       const takeovers = await heldTakeoverSites(jobId, this.db);
-      const owned = new Map(
-        (
-          await this.db.all<Pick<SiteLease, 'site' | 'state'>>(
-            'SELECT site, state FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ?',
-            identityContext,
-            jobId,
-          )
-        ).map((row) => [row.site, row.state]),
-      );
       const waiting = new Set<string>();
-      for (const site of unique) {
-        const state = owned.get(site);
-        if (state === 'purchase') continue;
-        let released = false;
-        if (state !== undefined && !credentials.has(site) && !takeovers.has(site)) {
-          const result = await this.db.run(
-            "DELETE FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ? AND state <> 'purchase'",
-            identityContext,
-            site,
-            jobId,
-          );
-          released = result.changes > 0;
-        }
-        const freeToWake =
-          released ||
-          (!credentials.has(site) &&
-            !takeovers.has(site) &&
-            !(await isSiteHeldByOther(this.db, jobId, site, identityContext)));
-        if (freeToWake) {
-          for (const waiter of await this.db.all<{ job_id: string }>(
-            'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
-            identityContext,
-            site,
-          )) {
-            waiting.add(waiter.job_id);
-          }
-        }
-        await this.db.run(
-          'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
-          identityContext,
-          jobId,
-          site,
+      for (const context of contexts) {
+        const owned = new Map(
+          (
+            await this.db.all<Pick<SiteLease, 'site' | 'state'>>(
+              'SELECT site, state FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ?',
+              context,
+              jobId,
+            )
+          ).map((row) => [row.site, row.state]),
         );
+        for (const site of unique) {
+          const state = owned.get(site);
+          if (state === 'purchase') continue;
+          let released = false;
+          if (state !== undefined && !credentials.has(site) && !takeovers.has(site)) {
+            const result = await this.db.run(
+              "DELETE FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ? AND state <> 'purchase'",
+              context,
+              site,
+              jobId,
+            );
+            released = result.changes > 0;
+          }
+          const freeToWake =
+            released ||
+            (!credentials.has(site) &&
+              !takeovers.has(site) &&
+              !(await isSiteHeldByOther(this.db, jobId, site, context)));
+          if (freeToWake) {
+            for (const waiter of await this.db.all<{ job_id: string }>(
+              'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
+              context,
+              site,
+            )) {
+              waiting.add(waiter.job_id);
+            }
+          }
+          await this.db.run(
+            'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
+            context,
+            jobId,
+            site,
+          );
+        }
       }
       return [...waiting];
     });
@@ -429,11 +439,9 @@ export class SiteLeaseStore {
   }
 
   /** Only a current card or unspent/in-progress authority keeps its own site's cart. */
-  async releaseUnheldPurchases(
-    jobId: string,
-    identityContext: BrowserIdentityContext = 'principal',
-  ): Promise<string[]> {
-    if (identityContext === 'guest') return [];
+  async releaseUnheldPurchases(jobId: string, identityContext?: BrowserIdentityContext): Promise<string[]> {
+    const contexts = releaseContextsFor(identityContext);
+    if (!contexts.length) return [];
     if (!(await this.db.hasTable('gws_ea_browser_authorities'))) return [];
     return this.db.transaction(async () => {
       const at = new Date().toISOString();
@@ -455,15 +463,17 @@ export class SiteLeaseStore {
         );
         for (const row of intentSites) held.add(row.site);
       }
-      const leases = await this.db.all<{ site: string }>(
-        "SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ? AND state = 'purchase'",
-        identityContext,
-        jobId,
-      );
       const waiting = new Set<string>();
-      for (const lease of leases)
-        if (!held.has(lease.site))
-          for (const job of await this.release(jobId, lease.site, undefined, identityContext)) waiting.add(job);
+      for (const context of contexts) {
+        const leases = await this.db.all<{ site: string }>(
+          "SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ? AND state = 'purchase'",
+          context,
+          jobId,
+        );
+        for (const lease of leases)
+          if (!held.has(lease.site))
+            for (const job of await this.release(jobId, lease.site, undefined, context)) waiting.add(job);
+      }
       return [...waiting];
     });
   }
@@ -477,93 +487,96 @@ export class SiteLeaseStore {
     jobId: string,
     site?: string,
     updatedBefore?: string,
-    identityContext: BrowserIdentityContext = 'principal',
+    identityContext?: BrowserIdentityContext,
   ): Promise<string[]> {
-    if (identityContext === 'guest') return [];
+    const contexts = releaseContextsFor(identityContext);
+    if (!contexts.length) return [];
     return this.db.transaction(async () => {
       const credentials = await heldCredentialSites(jobId);
       const takeovers = await heldTakeoverSites(jobId, this.db);
       const cutoff = updatedBefore ?? null;
-      const held = (
-        site === undefined
-          ? await this.db.all<{ site: string }>(
-              `SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ?
-                 AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
-              identityContext,
-              jobId,
-              cutoff,
-              cutoff,
-            )
-          : await this.db.all<{ site: string }>(
-              `SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ? AND site = ?
-                 AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
-              identityContext,
-              jobId,
-              site,
-              cutoff,
-              cutoff,
-            )
-      ).filter((row) => !credentials.has(row.site) && !takeovers.has(row.site));
       const waiting = new Set<string>();
-      for (const row of held) {
-        const released = await this.db.run(
-          `DELETE FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ?
-             AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
-          identityContext,
-          row.site,
-          jobId,
-          cutoff,
-          cutoff,
-        );
-        if (!released.changes) continue;
-        const waiters = await this.db.all<{ job_id: string }>(
-          'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
-          identityContext,
-          row.site,
-        );
-        for (const waiter of waiters) waiting.add(waiter.job_id);
-        if (updatedBefore !== undefined)
-          await this.db.run(
-            'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
-            identityContext,
+      for (const context of contexts) {
+        const held = (
+          site === undefined
+            ? await this.db.all<{ site: string }>(
+                `SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ?
+                   AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
+                context,
+                jobId,
+                cutoff,
+                cutoff,
+              )
+            : await this.db.all<{ site: string }>(
+                `SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND job_id = ? AND site = ?
+                   AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
+                context,
+                jobId,
+                site,
+                cutoff,
+                cutoff,
+              )
+        ).filter((row) => !credentials.has(row.site) && !takeovers.has(row.site));
+        for (const row of held) {
+          const released = await this.db.run(
+            `DELETE FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ?
+               AND (CAST(? AS TEXT) IS NULL OR (state <> 'purchase' AND updated_at < ?))`,
+            context,
+            row.site,
             jobId,
+            cutoff,
+            cutoff,
+          );
+          if (!released.changes) continue;
+          const waiters = await this.db.all<{ job_id: string }>(
+            'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
+            context,
             row.site,
           );
-      }
-      if (
-        site !== undefined &&
-        updatedBefore === undefined &&
-        !credentials.has(site) &&
-        !takeovers.has(site) &&
-        !(await credentialSiteHeldByOther(jobId, site)) &&
-        !(await takeoverSiteHeldByOther(jobId, site, this.db)) &&
-        !(await this.db.get(
-          'SELECT 1 FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ?',
-          identityContext,
-          site,
-        ))
-      ) {
-        for (const waiter of await this.db.all<{ job_id: string }>(
-          'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
-          identityContext,
-          site,
-        ))
-          waiting.add(waiter.job_id);
-      }
-      if (updatedBefore === undefined) {
-        if (site === undefined)
-          await this.db.run(
-            'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ?',
-            identityContext,
-            jobId,
-          );
-        else
-          await this.db.run(
-            'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
-            identityContext,
-            jobId,
+          for (const waiter of waiters) waiting.add(waiter.job_id);
+          if (updatedBefore !== undefined)
+            await this.db.run(
+              'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
+              context,
+              jobId,
+              row.site,
+            );
+        }
+        if (
+          site !== undefined &&
+          updatedBefore === undefined &&
+          !credentials.has(site) &&
+          !takeovers.has(site) &&
+          !(await credentialSiteHeldByOther(jobId, site)) &&
+          !(await takeoverSiteHeldByOther(jobId, site, this.db)) &&
+          !(await this.db.get(
+            'SELECT 1 FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ?',
+            context,
             site,
-          );
+          ))
+        ) {
+          for (const waiter of await this.db.all<{ job_id: string }>(
+            'SELECT job_id FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND site = ? ORDER BY requested_at, job_id',
+            context,
+            site,
+          ))
+            waiting.add(waiter.job_id);
+        }
+        if (updatedBefore === undefined) {
+          if (site === undefined)
+            await this.db.run(
+              'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ?',
+              context,
+              jobId,
+            );
+          else
+            await this.db.run(
+              'DELETE FROM gws_ea_browser_site_waiters WHERE identity_context = ? AND job_id = ? AND site = ?',
+              context,
+              jobId,
+              site,
+            );
+        }
       }
       return [...waiting];
     });

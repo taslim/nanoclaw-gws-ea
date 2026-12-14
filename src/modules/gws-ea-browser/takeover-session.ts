@@ -374,7 +374,7 @@ function parseClientMessage(rawText: string, viewportWidth: number, viewportHeig
     }
     case 'key': {
       if (typeof parsed.key !== 'string') return undefined;
-      const descriptor = KEY_DESCRIPTORS[parsed.key];
+      const descriptor = Object.hasOwn(KEY_DESCRIPTORS, parsed.key) ? KEY_DESCRIPTORS[parsed.key] : undefined;
       if (!descriptor) return undefined;
       const action = parsed.action ?? 'press';
       if (action !== 'press' && action !== 'down' && action !== 'up') return undefined;

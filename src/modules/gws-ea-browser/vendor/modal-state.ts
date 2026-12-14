@@ -73,12 +73,21 @@ export interface ModalControllerOptions {
   readonly autoDismissDialogs?: boolean;
 }
 
+function isModalGoneError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /target closed|page closed|context closed|browser has been closed|already handled|no dialog is showing|cannot find|not found|detached/iu.test(
+    error.message,
+  );
+}
+
 export class PageModalController {
   private readonly modals: ModalStateEntry[] = [];
+  private readonly inFlight = new Set<string>();
   private readonly waiters = new Set<ModalWaiter>();
   private readonly listeners = new Set<ModalChangeListener>();
   private autoDismissDialogs: boolean;
   private disposed = false;
+  private generation = 0;
 
   constructor(
     private readonly page: Page,
@@ -182,38 +191,85 @@ export class PageModalController {
     }
   }
 
+  private removeModalById(id: string): boolean {
+    const index = this.modals.findIndex((entry) => entry.id === id);
+    if (index === -1) return false;
+    this.modals.splice(index, 1);
+    return true;
+  }
+
   async resolveDialog(
     id: string,
     action: { readonly accept: boolean; readonly promptText?: string },
   ): Promise<boolean> {
-    const index = this.modals.findIndex((entry) => entry.kind === 'dialog' && entry.id === id);
-    if (index === -1) return false;
-    const [entry] = this.modals.splice(index, 1);
-    this.notifyChange();
+    if (this.disposed || this.inFlight.has(id)) return false;
+    const entry = this.modals.find((item) => item.kind === 'dialog' && item.id === id);
     if (!entry || entry.kind !== 'dialog') return false;
-    if (action.accept) {
-      await entry.dialog.accept(action.promptText);
-    } else {
-      await entry.dialog.dismiss();
+    const epoch = this.generation;
+    this.inFlight.add(id);
+    try {
+      if (action.accept) {
+        await entry.dialog.accept(action.promptText);
+      } else {
+        await entry.dialog.dismiss();
+      }
+      if (this.generation === epoch && this.removeModalById(id)) {
+        this.notifyChange();
+      }
+      return true;
+    } catch (error) {
+      const stale =
+        this.disposed ||
+        this.generation !== epoch ||
+        (typeof this.page.isClosed === 'function' && this.page.isClosed()) ||
+        isModalGoneError(error);
+      if (stale) {
+        if (this.removeModalById(id)) this.notifyChange();
+      } else {
+        this.notifyChange();
+      }
+      throw error;
+    } finally {
+      this.inFlight.delete(id);
     }
-    return true;
   }
 
   async resolveFileChooser(id: string, files: readonly string[]): Promise<boolean> {
-    const index = this.modals.findIndex((entry) => entry.kind === 'filechooser' && entry.id === id);
-    if (index === -1) return false;
-    const [entry] = this.modals.splice(index, 1);
-    this.notifyChange();
+    if (this.disposed || this.inFlight.has(id)) return false;
+    const entry = this.modals.find((item) => item.kind === 'filechooser' && item.id === id);
     if (!entry || entry.kind !== 'filechooser') return false;
-    await entry.chooser.setFiles([...files]);
-    return true;
+    const epoch = this.generation;
+    this.inFlight.add(id);
+    try {
+      await entry.chooser.setFiles([...files]);
+      if (this.generation === epoch && this.removeModalById(id)) {
+        this.notifyChange();
+      }
+      return true;
+    } catch (error) {
+      const stale =
+        this.disposed ||
+        this.generation !== epoch ||
+        (typeof this.page.isClosed === 'function' && this.page.isClosed()) ||
+        isModalGoneError(error);
+      if (stale) {
+        if (this.removeModalById(id)) this.notifyChange();
+      } else {
+        this.notifyChange();
+      }
+      throw error;
+    } finally {
+      this.inFlight.delete(id);
+    }
   }
 
   /** Clears pending modals cleanly on epoch rotation or handback (dismisses dialogs, sets empty file lists). */
   async clearAll(): Promise<void> {
+    this.generation += 1;
     const pending = this.modals.splice(0);
     if (pending.length > 0) this.notifyChange();
     for (const entry of pending) {
+      if (this.inFlight.has(entry.id)) continue;
       if (entry.kind === 'dialog') {
         await entry.dialog.dismiss().catch(() => undefined);
       } else {
@@ -225,6 +281,7 @@ export class PageModalController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.generation += 1;
     this.page.off('dialog', this.onDialog);
     this.page.off('filechooser', this.onFileChooser);
     this.page.off('close', this.onClose);

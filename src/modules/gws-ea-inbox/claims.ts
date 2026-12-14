@@ -75,19 +75,29 @@ function addressedTo(claim: SignInClaim, mail: ParsedMail): boolean {
   return [...mail.to, ...mail.cc].some((mailbox) => mailbox.address.toLowerCase() === account);
 }
 
+const RECEIPT_TEXT_CUE =
+  /\b(?:order\s+confirm(?:ed|ation)?|booking\s+confirm(?:ed|ation)?|reservation\s+confirm(?:ed|ation)?|your\s+tickets?|e-?ticket|receipt|invoice|itinerary|view\s+ticket|boarding\s+pass|thank\s+you\s+for\s+your\s+(?:order|purchase|booking))\b/iu;
+
+const RECEIPT_PDF_FILENAME_CUE = /(?:receipt|invoice|e-?ticket|ticket|itinerary|booking|order|boarding[-_ ]?pass)/iu;
+
 /** Prevents an active sign-in claim from swallowing a simultaneously arriving order/ticket receipt email. */
 function looksLikeReceiptWithoutSignIn(mail: ParsedMail): boolean {
-  const hasReceiptAttachment = mail.attachments.some((att) => /\.(?:pkpass|pdf|ics)$/iu.test(att.filename));
   const combined = `${mail.subject}\n${mail.text}`;
   const hasSignInCue =
-    /\b(?:otp|one[- ]time|verification\s+code|verify\s+your\s+email|sign[- ]?in|log[- ]?in\s+code|passcode|security\s+code|magic\s+link|confirm\s+your\s+email)\b/iu.test(
+    /\b(?:otp|one[- ]time|verification\s+(?:code|link)|verify\s+your\s+(?:email|account)|confirm\s+your\s+(?:email|account|registration)|activate\s+your\s+account|complete\s+your\s+(?:registration|sign[- ]?up)|sign[- ]?in|log[- ]?in\s+(?:code|link)|authentication\s+code|passcode|security\s+code|magic\s+link)\b/iu.test(
       combined,
     );
   if (hasSignInCue) return false;
+  const hasReceiptTextCue = RECEIPT_TEXT_CUE.test(combined);
+  const hasReceiptAttachment = mail.attachments.some((att) => {
+    if (/\.(?:pkpass|ics)$/iu.test(att.filename)) return true;
+    if (/\.pdf$/iu.test(att.filename)) {
+      return hasReceiptTextCue || RECEIPT_PDF_FILENAME_CUE.test(att.filename);
+    }
+    return false;
+  });
   if (hasReceiptAttachment) return true;
-  return /\b(?:order\s+confirmed|booking\s+confirmed|your\s+tickets?|e-?ticket|receipt|invoice|itinerary|view\s+ticket|boarding\s+pass)\b/iu.test(
-    combined,
-  );
+  return hasReceiptTextCue;
 }
 
 /** The inbox reserves the first verified fresh message, atomically. Replays return the same claim. */

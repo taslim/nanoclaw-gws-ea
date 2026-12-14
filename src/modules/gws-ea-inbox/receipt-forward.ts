@@ -1,10 +1,14 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 
+import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
+import { isUniqueViolation } from '../../db/errors.js';
+import { isRecord } from '../../gws-ea/validation.js';
 import { log } from '../../log.js';
+import { formatLocalTime } from '../../timezone.js';
 import { browserRoot } from '../gws-ea-browser/availability.js';
 import { browserReceiptsDir, readConfinedPrivateFile } from '../gws-ea-browser/paths.js';
-import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
+import { getGwsEaProfile, principalRecognizer, type GwsEaProfile } from '../gws-ea-profile/db.js';
 import { escapeHtml } from '../gws-ea-web/kit/html.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import { GoogleApiError, type GmailApi } from './gmail-api.js';
@@ -20,7 +24,7 @@ import {
   oneLine,
   type MailHeader,
 } from './mime.js';
-import { activeInbox } from './runtime.js';
+import { activeInbox, type InboxRuntime } from './runtime.js';
 import { carriesMessageId } from './send.js';
 
 /** Raw MIME body ceiling so base64/upload framing stays safely below Gmail's 25 MB limit. */
@@ -28,18 +32,104 @@ export const MAX_FORWARD_RAW_BODY_BYTES = 18 * 1024 * 1024;
 const FORWARD_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
 const RECENT_SENT_CHECKED = 10;
 const DASH_BYTE = 0x2d;
+const MAX_FORWARD_MIME_DEPTH = 6;
 
-const ALLOWED_FORWARD_EXTENSIONS: ReadonlyMap<string, string> = new Map([
+const PROCESS_ID = randomUUID();
+const inFlightForwards = new Map<string, Promise<ForwardReceiptResult>>();
+
+const ALLOWED_RECEIPT_EXTENSIONS: ReadonlyMap<string, string> = new Map([
   ['pdf', 'application/pdf'],
   ['pkpass', 'application/vnd.apple.pkpass'],
   ['ics', 'text/calendar'],
 ]);
 
-const ALLOWED_FORWARD_MIMES: ReadonlySet<string> = new Set([
+const ALLOWED_RECEIPT_MIMES: ReadonlySet<string> = new Set([
   'application/pdf',
   'application/vnd.apple.pkpass',
   'text/calendar',
 ]);
+
+const DETACHED_SIGNATURE_MIMES: ReadonlySet<string> = new Set([
+  'application/pgp-signature',
+  'application/pkcs7-signature',
+  'application/x-pkcs7-signature',
+]);
+
+const SAFE_INLINE_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set(['', 'png', 'jpg', 'jpeg', 'gif', 'webp']);
+
+export type SafeRasterImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+
+export function detectSafeRasterImageMime(bytes: Buffer): SafeRasterImageMime | undefined {
+  if (bytes.length < 12) return undefined;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  // GIF87a / GIF89a
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  // RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return undefined;
+}
+
+/**
+ * Classifies an allowlisted receipt attachment (`.pdf`, `.pkpass`, `.ics`) and
+ * returns its canonical MIME type, shared between receipt capture and forwarding.
+ */
+export function canonicalAllowedReceiptAttachmentMime(
+  filename: string,
+  mimeType: string,
+  options: { readonly requireExtension?: boolean } = {},
+): string | undefined {
+  const normalizedMime = mimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  const ext = /\.([A-Za-z0-9]+)$/u.exec(filename)?.[1]?.toLowerCase() ?? '';
+  if (ext !== '') {
+    const byExt = ALLOWED_RECEIPT_EXTENSIONS.get(ext);
+    if (byExt === undefined) return undefined;
+    const acceptable =
+      normalizedMime === byExt ||
+      normalizedMime === 'application/octet-stream' ||
+      (ext === 'pkpass' && normalizedMime === 'application/zip') ||
+      (ext === 'ics' && normalizedMime === 'application/ics');
+    return acceptable ? byExt : undefined;
+  }
+  if (options.requireExtension) return undefined;
+  if (normalizedMime === 'application/ics') return 'text/calendar';
+  return ALLOWED_RECEIPT_MIMES.has(normalizedMime) ? normalizedMime : undefined;
+}
 
 export interface RawMimePart {
   readonly rawBytes: Buffer;
@@ -68,16 +158,32 @@ export interface BrowserReceiptDbRow {
   readonly received_at: string;
   readonly raw_mime_path: string | null;
   readonly raw_mime_bytes: number;
+  readonly disk_bytes: number;
   readonly sanitized_html_path: string | null;
   readonly scrubbed_text: string;
   readonly links_json: string;
   readonly attachments_json: string;
+  readonly proof_attempt_id: string | null;
+  readonly proof_recorded_at: string | null;
+  readonly main_notified_at: string | null;
   readonly forward_target_email: string | null;
   readonly forward_rfc822_message_id: string | null;
   readonly forward_message_id: string | null;
   readonly forwarded_at: string | null;
   readonly created_at: string;
   readonly expires_at: string | null;
+}
+
+interface ReceiptForwardRow {
+  readonly receipt_id: string;
+  readonly target_email: string;
+  readonly rfc822_message_id: string;
+  readonly gmail_message_id: string | null;
+  readonly status: 'sending' | 'sent' | 'failed';
+  readonly claim_token: string;
+  readonly process_id: string;
+  readonly attempt_started_at: string;
+  readonly forwarded_at: string | null;
 }
 
 export type ForwardReceiptResult =
@@ -99,7 +205,8 @@ export type ForwardReceiptResult =
         | 'ambiguous_recipient'
         | 'unverified_recipient'
         | 'inbox_unavailable'
-        | 'raw_unavailable';
+        | 'raw_unavailable'
+        | 'forward_in_progress';
       readonly message: string;
       readonly principalEmails?: readonly string[];
     };
@@ -249,7 +356,7 @@ export function decodeRawMimePartBody(part: RawMimePart): Buffer {
   return part.bodyBytes;
 }
 
-export function extractRawMimeLeafParts(raw: Buffer, maxDepth = 6): RawMimePart[] {
+export function extractRawMimeLeafParts(raw: Buffer, maxDepth = MAX_FORWARD_MIME_DEPTH): RawMimePart[] {
   const root = splitRawMimeMessage(raw);
   if (!root) return [];
   const leaves: RawMimePart[] = [];
@@ -267,91 +374,359 @@ export function extractRawMimeLeafParts(raw: Buffer, maxDepth = 6): RawMimePart[
   return leaves;
 }
 
-function canonicalAllowedAttachmentMime(part: RawMimePart): string | undefined {
-  const ext = /\.([A-Za-z0-9]+)$/u.exec(part.filename)?.[1]?.toLowerCase() ?? '';
-  const byExt = ALLOWED_FORWARD_EXTENSIONS.get(ext);
-  if (byExt !== undefined) {
-    if (
-      part.mimeType === byExt ||
-      part.mimeType === 'application/octet-stream' ||
-      (ext === 'pkpass' && part.mimeType === 'application/zip')
-    ) {
-      return byExt;
-    }
-    return undefined;
+function isAttachmentDisposition(part: RawMimePart): boolean {
+  return part.contentDisposition.trim().toLowerCase().startsWith('attachment');
+}
+
+function isReadableBodyLeaf(part: RawMimePart): boolean {
+  if (isAttachmentDisposition(part)) return false;
+  return (part.mimeType === 'text/plain' || part.mimeType === 'text/html') && part.filename === '';
+}
+
+function entityBytes(part: RawMimePart, isRoot: boolean, overrideMimeType?: string): Buffer {
+  if (!isRoot) {
+    if (!overrideMimeType || overrideMimeType === part.mimeType) return part.rawBytes;
+    const split = findHeaderBodySplit(part.rawBytes);
+    if (!split) return part.rawBytes;
+    const lines = part.headerText.split(/\r?\n/u);
+    let replaced = false;
+    const updated = lines.map((line) => {
+      if (!replaced && /^content-type\s*:/iu.test(line)) {
+        replaced = true;
+        const semi = line.indexOf(';');
+        const params = semi >= 0 ? line.slice(semi) : '';
+        return `Content-Type: ${overrideMimeType}${params}`;
+      }
+      return line;
+    });
+    if (!replaced) updated.unshift(`Content-Type: ${overrideMimeType}`);
+    return Buffer.concat([Buffer.from(`${updated.join('\r\n')}\r\n\r\n`, 'latin1'), part.bodyBytes]);
   }
-  return ALLOWED_FORWARD_MIMES.has(part.mimeType) ? part.mimeType : undefined;
+
+  const semi = part.contentType.indexOf(';');
+  const params = semi >= 0 ? part.contentType.slice(semi) : '';
+  const effectiveContentType = overrideMimeType ? `${overrideMimeType}${params}` : oneLine(part.contentType);
+  const headers = [`Content-Type: ${oneLine(effectiveContentType)}`];
+  if (part.contentTransferEncoding && part.contentTransferEncoding !== '7bit') {
+    headers.push(`Content-Transfer-Encoding: ${oneLine(part.contentTransferEncoding)}`);
+  }
+  if (part.contentDisposition) {
+    headers.push(`Content-Disposition: ${oneLine(part.contentDisposition)}`);
+  }
+  if (part.contentId) {
+    headers.push(`Content-ID: <${oneLine(part.contentId)}>`);
+  }
+  return Buffer.concat([Buffer.from(`${headers.join('\r\n')}\r\n\r\n`, 'latin1'), part.bodyBytes]);
 }
 
-function isBodySubtreePart(part: RawMimePart): boolean {
-  const disp = part.contentDisposition.trim().toLowerCase();
-  if (disp.startsWith('attachment')) return false;
-  if (part.mimeType === 'text/plain' || part.mimeType === 'text/html') return part.filename === '';
-  return (
-    part.mimeType === 'multipart/alternative' ||
-    part.mimeType === 'multipart/related' ||
-    part.mimeType === 'multipart/signed'
-  );
+function rebuildMultipartEntity(subtype: string, childBuffers: readonly Buffer[]): Buffer {
+  const boundary = `=_safe_${randomBytes(10).toString('hex')}`;
+  const chunks: Buffer[] = [Buffer.from(`Content-Type: ${subtype}; boundary="${boundary}"\r\n\r\n`, 'latin1')];
+  for (const child of childBuffers) {
+    chunks.push(Buffer.from(`--${boundary}\r\n`, 'latin1'));
+    chunks.push(child);
+    chunks.push(Buffer.from('\r\n', 'latin1'));
+  }
+  chunks.push(Buffer.from(`--${boundary}--`, 'latin1'));
+  return Buffer.concat(chunks);
 }
 
-function rewritePartContentType(part: RawMimePart, nextMimeType: string): Buffer {
-  if (part.mimeType === nextMimeType) return part.rawBytes;
-  const split = findHeaderBodySplit(part.rawBytes);
-  if (!split) return part.rawBytes;
-  const lines = part.headerText.split(/\r?\n/u);
-  let replaced = false;
-  const updated = lines.map((line) => {
-    if (!replaced && /^content-type\s*:/iu.test(line)) {
-      replaced = true;
-      const semi = line.indexOf(';');
-      const params = semi >= 0 ? line.slice(semi) : '';
-      return `Content-Type: ${nextMimeType}${params}`;
+type FilteredMimeNode =
+  | {
+      readonly kind: 'kept';
+      readonly bytes: Buffer;
+      readonly hasBody: boolean;
+      readonly verbatim: boolean;
+      readonly droppedUnsafe: boolean;
+      readonly label?: string;
     }
-    return line;
-  });
-  return Buffer.concat([Buffer.from(`${updated.join('\r\n')}\r\n\r\n`, 'latin1'), part.bodyBytes]);
+  | {
+      readonly kind: 'dropped';
+      readonly droppedUnsafe: boolean;
+    };
+
+function isSafeInlineRasterPart(part: RawMimePart, insideRelated: boolean): SafeRasterImageMime | undefined {
+  if (isAttachmentDisposition(part)) return undefined;
+  if (!insideRelated && part.contentId === undefined) return undefined;
+  if (part.mimeType === 'image/svg+xml') return undefined;
+  if (!part.mimeType.startsWith('image/') && part.mimeType !== 'application/octet-stream') return undefined;
+  const ext = /\.([A-Za-z0-9]+)$/u.exec(part.filename)?.[1]?.toLowerCase() ?? '';
+  if (!SAFE_INLINE_IMAGE_EXTENSIONS.has(ext)) return undefined;
+  return detectSafeRasterImageMime(decodeRawMimePartBody(part));
+}
+
+function filterMimeNode(part: RawMimePart, depth: number, isRoot: boolean, insideRelated: boolean): FilteredMimeNode {
+  if (depth > MAX_FORWARD_MIME_DEPTH) {
+    return { kind: 'dropped', droppedUnsafe: true };
+  }
+
+  if (part.mimeType.startsWith('multipart/') && part.boundary) {
+    const children = splitMultipartParts(part.bodyBytes, part.boundary);
+    if (children.length === 0) {
+      return { kind: 'dropped', droppedUnsafe: false };
+    }
+
+    if (part.mimeType === 'multipart/signed') {
+      const signedBody = filterMimeNode(children[0]!, depth + 1, false, insideRelated);
+      const sigPart = children.length === 2 ? children[1] : undefined;
+      const validDetachedSig =
+        sigPart !== undefined &&
+        DETACHED_SIGNATURE_MIMES.has(sigPart.mimeType) &&
+        !sigPart.mimeType.startsWith('multipart/');
+
+      if (signedBody.kind === 'kept' && signedBody.verbatim && validDetachedSig) {
+        return {
+          kind: 'kept',
+          bytes: entityBytes(part, isRoot),
+          hasBody: signedBody.hasBody,
+          verbatim: true,
+          droppedUnsafe: false,
+        };
+      }
+
+      // Signature cannot be preserved verbatim (modified content or unexpected sibling parts).
+      // Unwrap and keep only safe non-signature children.
+      const kept: Array<Extract<FilteredMimeNode, { readonly kind: 'kept' }>> = [];
+      let droppedUnsafe = signedBody.droppedUnsafe;
+      if (signedBody.kind === 'kept') kept.push(signedBody);
+      for (let i = 1; i < children.length; i += 1) {
+        const sibling = children[i]!;
+        if (DETACHED_SIGNATURE_MIMES.has(sibling.mimeType)) continue;
+        const filtered = filterMimeNode(sibling, depth + 1, false, insideRelated);
+        if (filtered.droppedUnsafe) droppedUnsafe = true;
+        if (filtered.kind === 'kept') kept.push(filtered);
+      }
+      if (kept.length === 0) return { kind: 'dropped', droppedUnsafe };
+      if (kept.length === 1) {
+        return {
+          kind: 'kept',
+          bytes: kept[0]!.bytes,
+          hasBody: kept[0]!.hasBody,
+          verbatim: false,
+          droppedUnsafe,
+          ...(kept[0]!.label ? { label: kept[0]!.label } : {}),
+        };
+      }
+      return {
+        kind: 'kept',
+        bytes: rebuildMultipartEntity(
+          'multipart/mixed',
+          kept.map((entry) => entry.bytes),
+        ),
+        hasBody: kept.some((entry) => entry.hasBody),
+        verbatim: false,
+        droppedUnsafe,
+      };
+    }
+
+    const childInsideRelated = insideRelated || part.mimeType === 'multipart/related';
+    const kept: Array<Extract<FilteredMimeNode, { readonly kind: 'kept' }>> = [];
+    let allVerbatim = true;
+    let droppedUnsafe = false;
+
+    for (const child of children) {
+      const filtered = filterMimeNode(child, depth + 1, false, childInsideRelated);
+      if (filtered.droppedUnsafe) droppedUnsafe = true;
+      if (filtered.kind === 'kept') {
+        kept.push(filtered);
+        if (!filtered.verbatim) allVerbatim = false;
+      } else {
+        allVerbatim = false;
+      }
+    }
+
+    if (kept.length === 0) {
+      return { kind: 'dropped', droppedUnsafe };
+    }
+
+    const preserveSubtype =
+      part.mimeType === 'multipart/related' ||
+      part.mimeType === 'multipart/alternative' ||
+      part.mimeType === 'multipart/mixed';
+
+    if (allVerbatim && preserveSubtype) {
+      return {
+        kind: 'kept',
+        bytes: entityBytes(part, isRoot),
+        hasBody: kept.some((entry) => entry.hasBody),
+        verbatim: true,
+        droppedUnsafe: false,
+      };
+    }
+
+    if (kept.length === 1) {
+      return {
+        kind: 'kept',
+        bytes: kept[0]!.bytes,
+        hasBody: kept[0]!.hasBody,
+        verbatim: false,
+        droppedUnsafe,
+        ...(kept[0]!.label ? { label: kept[0]!.label } : {}),
+      };
+    }
+
+    const hasBody = kept.some((entry) => entry.hasBody);
+    const rebuiltSubtype =
+      preserveSubtype && (part.mimeType !== 'multipart/related' || hasBody) ? part.mimeType : 'multipart/mixed';
+    return {
+      kind: 'kept',
+      bytes: rebuildMultipartEntity(
+        rebuiltSubtype,
+        kept.map((entry) => entry.bytes),
+      ),
+      hasBody,
+      verbatim: false,
+      droppedUnsafe,
+    };
+  }
+
+  if (isReadableBodyLeaf(part)) {
+    return {
+      kind: 'kept',
+      bytes: entityBytes(part, isRoot),
+      hasBody: true,
+      verbatim: true,
+      droppedUnsafe: false,
+    };
+  }
+
+  const inlineRasterMime = isSafeInlineRasterPart(part, insideRelated);
+  if (inlineRasterMime) {
+    const exactMatch = part.mimeType === inlineRasterMime;
+    return {
+      kind: 'kept',
+      bytes: entityBytes(part, isRoot, exactMatch ? undefined : inlineRasterMime),
+      hasBody: false,
+      verbatim: exactMatch,
+      droppedUnsafe: false,
+    };
+  }
+
+  const allowedAttachmentMime = canonicalAllowedReceiptAttachmentMime(part.filename, part.mimeType);
+  if (allowedAttachmentMime) {
+    const exactMatch = part.mimeType === allowedAttachmentMime;
+    return {
+      kind: 'kept',
+      bytes: entityBytes(part, isRoot, exactMatch ? undefined : allowedAttachmentMime),
+      hasBody: false,
+      verbatim: exactMatch,
+      droppedUnsafe: false,
+      label: part.filename || allowedAttachmentMime,
+    };
+  }
+
+  return { kind: 'dropped', droppedUnsafe: true };
+}
+
+function locallySavedAttachmentNames(attachmentsJson: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  /* eslint-disable no-catch-all/no-catch-all -- tolerate malformed metadata */
+  try {
+    const parsed: unknown = JSON.parse(attachmentsJson);
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (isRecord(entry) && typeof entry.name === 'string' && entry.savedLocally === true) {
+          names.add(entry.name.toLowerCase());
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+  return names;
 }
 
 function buildBannerPart(input: {
   readonly row: BrowserReceiptDbRow;
   readonly browserLink: string | undefined;
   readonly omittedAttachments: readonly string[];
+  readonly bodyOmitted: boolean;
+  readonly unsafePartsOmitted: boolean;
+  readonly timezone: string;
   readonly fallbackText?: string;
 }): Buffer {
   const boundary = `=_banner_${randomBytes(10).toString('hex')}`;
+  const receivedDisplay = formatLocalTime(input.row.received_at, input.timezone);
+
+  const canDownloadOnBrowserPage =
+    input.row.matched_status === 'matched' && input.row.errand_id !== null && input.browserLink !== undefined;
+  const savedNames = canDownloadOnBrowserPage
+    ? locallySavedAttachmentNames(input.row.attachments_json)
+    : new Set<string>();
+  const downloadableOmitted = canDownloadOnBrowserPage
+    ? input.omittedAttachments.filter((name) => savedNames.has(name.toLowerCase()))
+    : [];
+  const unavailableOmitted = input.omittedAttachments.filter(
+    (name) => !canDownloadOnBrowserPage || !savedNames.has(name.toLowerCase()),
+  );
+
   const lines = [
     `Forwarded receipt from ${oneLine(input.row.sender_address)} (verified domain: ${oneLine(input.row.merchant_domain)})`,
     `Original subject: ${oneLine(input.row.subject)}`,
-    `Received: ${oneLine(input.row.received_at)}`,
+    `Received: ${receivedDisplay}`,
   ];
-  if (input.omittedAttachments.length > 0) {
+  if (downloadableOmitted.length > 0 && input.browserLink) {
     lines.push(
-      `Attachments too large for email (${input.omittedAttachments.join(', ')}) remain available to download on your browser page${input.browserLink ? `: ${input.browserLink}` : '.'}`,
+      `Attachments too large for email (${downloadableOmitted.join(', ')}) remain available to download on your browser page: ${input.browserLink}`,
     );
-  } else if (input.browserLink) {
+  }
+  if (unavailableOmitted.length > 0) {
+    lines.push(`Attachments omitted because they exceed the email size limit: ${unavailableOmitted.join(', ')}.`);
+  }
+  if (input.browserLink && downloadableOmitted.length === 0) {
     lines.push(`Private browser copy: ${input.browserLink}`);
+  }
+  if (input.bodyOmitted) {
+    lines.push(
+      input.fallbackText
+        ? 'The original email body could not be forwarded within size or safety limits; the scrubbed text is included below.'
+        : 'The original email body could not be forwarded within size or safety limits.',
+    );
+  }
+  if (input.unsafePartsOmitted) {
+    lines.push('Unsupported or unsafe parts from the original email were omitted.');
   }
   if (input.fallbackText) {
     lines.push('', input.fallbackText);
   }
   const plain = lines.join('\r\n');
+
   const htmlParts = [
     `<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;font-size:13px;line-height:1.45;color:#333;background:#f5f6f8;border:1px solid #d9dde4;border-radius:8px;padding:12px 14px;margin-bottom:14px">`,
     `<div><strong>Forwarded receipt</strong> from <code>${escapeHtml(oneLine(input.row.sender_address))}</code> (verified domain: <strong>${escapeHtml(oneLine(input.row.merchant_domain))}</strong>)</div>`,
     `<div>Original subject: ${escapeHtml(oneLine(input.row.subject))}</div>`,
+    `<div>Received: ${escapeHtml(receivedDisplay)}</div>`,
   ];
-  if (input.omittedAttachments.length > 0) {
-    const label = escapeHtml(input.omittedAttachments.join(', '));
+  if (downloadableOmitted.length > 0 && input.browserLink) {
+    const label = escapeHtml(downloadableOmitted.join(', '));
     htmlParts.push(
-      `<div style="margin-top:6px">Attachments too large for email (${label}) remain downloadable ${
-        input.browserLink
-          ? `<a href="${escapeHtml(input.browserLink)}" rel="noopener noreferrer">on your browser page</a>.`
-          : 'on your browser page.'
-      }</div>`,
+      `<div style="margin-top:6px">Attachments too large for email (${label}) remain downloadable <a href="${escapeHtml(input.browserLink)}" rel="noopener noreferrer">on your browser page</a>.</div>`,
     );
-  } else if (input.browserLink) {
+  }
+  if (unavailableOmitted.length > 0) {
+    const label = escapeHtml(unavailableOmitted.join(', '));
+    htmlParts.push(
+      `<div style="margin-top:6px">Attachments omitted because they exceed the email size limit: ${label}.</div>`,
+    );
+  }
+  if (input.browserLink && downloadableOmitted.length === 0) {
     htmlParts.push(
       `<div style="margin-top:6px"><a href="${escapeHtml(input.browserLink)}" rel="noopener noreferrer">Open private browser copy</a></div>`,
+    );
+  }
+  if (input.bodyOmitted) {
+    htmlParts.push(
+      `<div style="margin-top:6px">${
+        input.fallbackText
+          ? 'The original email body could not be forwarded within size or safety limits; the scrubbed text is included below.'
+          : 'The original email body could not be forwarded within size or safety limits.'
+      }</div>`,
+    );
+  }
+  if (input.unsafePartsOmitted) {
+    htmlParts.push(
+      '<div style="margin-top:6px">Unsupported or unsafe parts from the original email were omitted.</div>',
     );
   }
   if (input.fallbackText) {
@@ -390,11 +765,15 @@ export function composeForwardedReceiptMime(input: {
   readonly date: Date;
   readonly browserLink?: string;
   readonly maxBodyBytes?: number;
+  readonly timezone?: string;
 }): { readonly mime: Buffer; readonly omittedAttachments: readonly string[] } {
   const maxBodyBytes = input.maxBodyBytes ?? MAX_FORWARD_RAW_BODY_BYTES;
   const omittedAttachments: string[] = [];
   const forwardedParts: Buffer[] = [];
   let usedBytes = 0;
+  let includedBody = false;
+  let bodyOmitted = false;
+  let unsafePartsOmitted = false;
 
   const parsed = splitRawMimeMessage(input.rawMime);
   const attachPartIfWithinBudget = (partBytes: Buffer, label?: string): boolean => {
@@ -407,61 +786,51 @@ export function composeForwardedReceiptMime(input: {
     return true;
   };
 
-  if (parsed && parsed.mimeType === 'multipart/mixed' && parsed.boundary) {
+  if (!parsed) {
+    bodyOmitted = true;
+    unsafePartsOmitted = true;
+  } else if (parsed.mimeType === 'multipart/mixed' && parsed.boundary) {
     const children = splitMultipartParts(parsed.bodyBytes, parsed.boundary);
     for (const child of children) {
-      if (isBodySubtreePart(child)) {
-        attachPartIfWithinBudget(child.rawBytes);
-        continue;
+      const filtered = filterMimeNode(child, 1, false, false);
+      if (filtered.droppedUnsafe) unsafePartsOmitted = true;
+      if (filtered.kind !== 'kept') continue;
+      if (filtered.hasBody) {
+        if (attachPartIfWithinBudget(filtered.bytes)) {
+          includedBody = true;
+        } else {
+          bodyOmitted = true;
+        }
+      } else {
+        attachPartIfWithinBudget(filtered.bytes, filtered.label);
       }
-      const allowedMime = canonicalAllowedAttachmentMime(child);
-      if (!allowedMime) continue;
-      const rewritten = rewritePartContentType(child, allowedMime);
-      const label = child.filename || allowedMime;
-      attachPartIfWithinBudget(rewritten, label);
     }
-  } else if (
-    parsed &&
-    (parsed.mimeType === 'multipart/related' ||
-      parsed.mimeType === 'multipart/alternative' ||
-      parsed.mimeType === 'multipart/signed' ||
-      parsed.mimeType === 'text/html' ||
-      parsed.mimeType === 'text/plain') &&
-    parsed.bodyBytes.byteLength <= maxBodyBytes
-  ) {
-    const subtreeHeaders = [`Content-Type: ${oneLine(parsed.contentType)}`];
-    if (parsed.contentTransferEncoding && parsed.contentTransferEncoding !== '7bit') {
-      subtreeHeaders.push(`Content-Transfer-Encoding: ${oneLine(parsed.contentTransferEncoding)}`);
-    }
-    const subtreePart = Buffer.concat([
-      Buffer.from(`${subtreeHeaders.join('\r\n')}\r\n\r\n`, 'latin1'),
-      parsed.bodyBytes,
-    ]);
-    attachPartIfWithinBudget(subtreePart);
-  } else if (input.rawMime.byteLength <= maxBodyBytes) {
-    const rfc822Part = Buffer.concat([
-      Buffer.from(
-        [
-          'Content-Type: message/rfc822; name="receipt.eml"',
-          'Content-Disposition: attachment; filename="receipt.eml"',
-          'Content-Transfer-Encoding: 8bit',
-          '',
-          '',
-        ].join('\r\n'),
-        'latin1',
-      ),
-      input.rawMime,
-    ]);
-    attachPartIfWithinBudget(rfc822Part);
   } else {
-    omittedAttachments.push('original message (>18 MB)');
+    const filtered = filterMimeNode(parsed, 0, true, false);
+    if (filtered.droppedUnsafe) unsafePartsOmitted = true;
+    if (filtered.kind === 'kept') {
+      if (filtered.hasBody) {
+        if (attachPartIfWithinBudget(filtered.bytes)) {
+          includedBody = true;
+        } else {
+          bodyOmitted = true;
+        }
+      } else {
+        attachPartIfWithinBudget(filtered.bytes, filtered.label);
+      }
+    } else {
+      bodyOmitted = true;
+    }
   }
 
   const bannerPart = buildBannerPart({
     row: input.row,
     browserLink: input.browserLink,
     omittedAttachments,
-    ...(forwardedParts.length === 0 && input.row.scrubbed_text ? { fallbackText: input.row.scrubbed_text } : {}),
+    bodyOmitted: bodyOmitted || !includedBody,
+    unsafePartsOmitted,
+    timezone: input.timezone ?? TIMEZONE,
+    ...(!includedBody && input.row.scrubbed_text ? { fallbackText: input.row.scrubbed_text } : {}),
   });
 
   const outerBoundary = `=_fwd_${randomBytes(12).toString('hex')}`;
@@ -555,6 +924,343 @@ async function optionalBrowserLink(errandId: string | null): Promise<string | un
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+type ForwardClaimOutcome =
+  | {
+      readonly kind: 'already_sent';
+      readonly gmailMessageId: string;
+      readonly rfc822MessageId: string;
+      readonly forwardedAt: string;
+    }
+  | { readonly kind: 'in_progress' }
+  | {
+      readonly kind: 'claimed';
+      readonly rfc822MessageId: string;
+      readonly claimToken: string;
+      readonly needsReconcile: boolean;
+    };
+
+async function claimReceiptForwardAttempt(input: {
+  readonly row: BrowserReceiptDbRow;
+  readonly targetEmail: string;
+  readonly idDomain: string;
+  readonly atIso: string;
+}): Promise<ForwardClaimOutcome> {
+  const db = getDb();
+  const claimToken = randomUUID();
+  return db.transaction(async () => {
+    const existing = await db.get<ReceiptForwardRow>(
+      `SELECT * FROM gws_ea_browser_receipt_forwards WHERE receipt_id = ? AND target_email = ?`,
+      input.row.id,
+      input.targetEmail,
+    );
+
+    if (existing) {
+      if (existing.status === 'sent' && existing.gmail_message_id) {
+        return {
+          kind: 'already_sent',
+          gmailMessageId: existing.gmail_message_id,
+          rfc822MessageId: existing.rfc822_message_id,
+          forwardedAt: existing.forwarded_at ?? input.atIso,
+        };
+      }
+      if (existing.status === 'sending' && existing.process_id === PROCESS_ID) {
+        return { kind: 'in_progress' };
+      }
+      const updated = await db.run(
+        `UPDATE gws_ea_browser_receipt_forwards
+         SET status = 'sending', claim_token = ?, process_id = ?, attempt_started_at = ?
+         WHERE receipt_id = ? AND target_email = ?
+           AND (status = 'failed' OR (status = 'sending' AND process_id <> ?))`,
+        claimToken,
+        PROCESS_ID,
+        input.atIso,
+        input.row.id,
+        input.targetEmail,
+        PROCESS_ID,
+      );
+      if (updated.changes !== 1) return { kind: 'in_progress' };
+      return {
+        kind: 'claimed',
+        rfc822MessageId: existing.rfc822_message_id,
+        claimToken,
+        needsReconcile: true,
+      };
+    }
+
+    // Backfill legacy forward columns on gws_ea_browser_receipts if present for this recipient.
+    const latestReceipt = await db.get<
+      Pick<
+        BrowserReceiptDbRow,
+        'forward_target_email' | 'forward_rfc822_message_id' | 'forward_message_id' | 'forwarded_at'
+      >
+    >(
+      `SELECT forward_target_email, forward_rfc822_message_id, forward_message_id, forwarded_at
+       FROM gws_ea_browser_receipts WHERE id = ?`,
+      input.row.id,
+    );
+
+    if (latestReceipt && latestReceipt.forward_target_email === input.targetEmail && latestReceipt.forward_message_id) {
+      const legacyRfcId = latestReceipt.forward_rfc822_message_id ?? newMessageId(input.idDomain);
+      const legacyForwardedAt = latestReceipt.forwarded_at ?? input.atIso;
+      await db.run(
+        `INSERT OR IGNORE INTO gws_ea_browser_receipt_forwards (
+           receipt_id, target_email, rfc822_message_id, gmail_message_id,
+           status, claim_token, process_id, attempt_started_at, forwarded_at
+         ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)`,
+        input.row.id,
+        input.targetEmail,
+        legacyRfcId,
+        latestReceipt.forward_message_id,
+        claimToken,
+        PROCESS_ID,
+        legacyForwardedAt,
+        legacyForwardedAt,
+      );
+      return {
+        kind: 'already_sent',
+        gmailMessageId: latestReceipt.forward_message_id,
+        rfc822MessageId: legacyRfcId,
+        forwardedAt: legacyForwardedAt,
+      };
+    }
+
+    const legacyPendingRfcId =
+      latestReceipt?.forward_target_email === input.targetEmail && latestReceipt.forward_rfc822_message_id
+        ? latestReceipt.forward_rfc822_message_id
+        : undefined;
+    const rfc822MessageId = legacyPendingRfcId ?? newMessageId(input.idDomain);
+
+    try {
+      await db.run(
+        `INSERT INTO gws_ea_browser_receipt_forwards (
+           receipt_id, target_email, rfc822_message_id, gmail_message_id,
+           status, claim_token, process_id, attempt_started_at, forwarded_at
+         ) VALUES (?, ?, ?, NULL, 'sending', ?, ?, ?, NULL)`,
+        input.row.id,
+        input.targetEmail,
+        rfc822MessageId,
+        claimToken,
+        PROCESS_ID,
+        input.atIso,
+      );
+    } catch (error) {
+      if (isUniqueViolation(error)) return { kind: 'in_progress' };
+      throw error;
+    }
+
+    return {
+      kind: 'claimed',
+      rfc822MessageId,
+      claimToken,
+      needsReconcile: legacyPendingRfcId !== undefined,
+    };
+  });
+}
+
+async function markForwardSent(input: {
+  readonly receiptId: string;
+  readonly targetEmail: string;
+  readonly claimToken: string;
+  readonly rfc822MessageId: string;
+  readonly gmailMessageId: string;
+  readonly forwardedAt: string;
+}): Promise<void> {
+  const db = getDb();
+  await db.transaction(async () => {
+    const updated = await db.run(
+      `UPDATE gws_ea_browser_receipt_forwards
+       SET status = 'sent', gmail_message_id = ?, forwarded_at = ?
+       WHERE receipt_id = ? AND target_email = ? AND status = 'sending' AND claim_token = ?`,
+      input.gmailMessageId,
+      input.forwardedAt,
+      input.receiptId,
+      input.targetEmail,
+      input.claimToken,
+    );
+    if (updated.changes === 1) {
+      await db.run(
+        `UPDATE gws_ea_browser_receipts
+         SET forward_target_email = ?, forward_rfc822_message_id = ?, forward_message_id = ?, forwarded_at = ?
+         WHERE id = ?`,
+        input.targetEmail,
+        input.rfc822MessageId,
+        input.gmailMessageId,
+        input.forwardedAt,
+        input.receiptId,
+      );
+    }
+  });
+}
+
+async function markForwardFailed(input: {
+  readonly receiptId: string;
+  readonly targetEmail: string;
+  readonly claimToken: string;
+}): Promise<void> {
+  const db = getDb();
+  await db.run(
+    `UPDATE gws_ea_browser_receipt_forwards
+     SET status = 'failed'
+     WHERE receipt_id = ? AND target_email = ? AND status = 'sending' AND claim_token = ?`,
+    input.receiptId,
+    input.targetEmail,
+    input.claimToken,
+  );
+}
+
+async function executeReceiptForward(input: {
+  readonly row: BrowserReceiptDbRow;
+  readonly targetEmail: string;
+  readonly profile: GwsEaProfile;
+  readonly gmail: GmailApi;
+  readonly inbox: InboxRuntime | undefined;
+  readonly assistantAddress?: string;
+  readonly browserRootDir?: string;
+  readonly now: () => Date;
+  readonly sleep: (ms: number) => Promise<void>;
+}): Promise<ForwardReceiptResult> {
+  const idDomain =
+    domainOf(
+      input.assistantAddress ??
+        input.inbox?.knownGmailAddress() ??
+        input.profile.assistant_workspace_email ??
+        'assistant.local',
+    ) || 'assistant.local';
+
+  // Claim inside a DB transaction BEFORE any Gmail or disk await that precedes a send.
+  const claim = await claimReceiptForwardAttempt({
+    row: input.row,
+    targetEmail: input.targetEmail,
+    idDomain,
+    atIso: input.now().toISOString(),
+  });
+
+  if (claim.kind === 'already_sent') {
+    return {
+      ok: true,
+      receiptId: input.row.id,
+      to: input.targetEmail,
+      gmailMessageId: claim.gmailMessageId,
+      rfc822MessageId: claim.rfc822MessageId,
+      forwardedAt: claim.forwardedAt,
+      alreadyForwarded: true,
+      omittedAttachments: [],
+    };
+  }
+  if (claim.kind === 'in_progress') {
+    return {
+      ok: false,
+      code: 'forward_in_progress',
+      message: 'This receipt is already being forwarded to that address.',
+    };
+  }
+
+  let finalized = false;
+  try {
+    if (claim.needsReconcile) {
+      const existing = await findForwardedInGmail(input.gmail, claim.rfc822MessageId);
+      if (existing) {
+        const forwardedAt = input.now().toISOString();
+        await markForwardSent({
+          receiptId: input.row.id,
+          targetEmail: input.targetEmail,
+          claimToken: claim.claimToken,
+          rfc822MessageId: claim.rfc822MessageId,
+          gmailMessageId: existing.id,
+          forwardedAt,
+        });
+        finalized = true;
+        return {
+          ok: true,
+          receiptId: input.row.id,
+          to: input.targetEmail,
+          gmailMessageId: existing.id,
+          rfc822MessageId: claim.rfc822MessageId,
+          forwardedAt,
+          alreadyForwarded: true,
+          omittedAttachments: [],
+        };
+      }
+    }
+
+    const rootDir = input.browserRootDir ?? browserRoot();
+    let rawMime: Buffer | undefined;
+    if (input.row.raw_mime_path && rootDir) {
+      rawMime = await readConfinedPrivateFile(input.row.raw_mime_path, browserReceiptsDir(rootDir));
+    }
+    if (!rawMime) {
+      const fetched = await input.gmail.getMessage(input.row.gmail_message_id, 'raw');
+      if (fetched?.raw) {
+        rawMime = Buffer.from(fetched.raw, 'base64url');
+      }
+    }
+    if (!rawMime) {
+      await markForwardFailed({
+        receiptId: input.row.id,
+        targetEmail: input.targetEmail,
+        claimToken: claim.claimToken,
+      });
+      finalized = true;
+      return {
+        ok: false,
+        code: 'raw_unavailable',
+        message: 'The original confirmation email is no longer available in Gmail or local storage.',
+      };
+    }
+
+    const fromAddress =
+      input.assistantAddress ??
+      (input.inbox
+        ? await input.inbox.gmailAddress()
+        : (input.profile.assistant_workspace_email ?? (await input.gmail.getProfile()).emailAddress.toLowerCase()));
+
+    const at = input.now();
+    const browserLink = await optionalBrowserLink(input.row.errand_id);
+    const { mime, omittedAttachments } = composeForwardedReceiptMime({
+      row: input.row,
+      rawMime,
+      fromAddress,
+      fromDisplayName: input.profile.assistant_display_name,
+      toAddress: input.targetEmail,
+      rfc822MessageId: claim.rfc822MessageId,
+      date: at,
+      ...(browserLink ? { browserLink } : {}),
+    });
+
+    const sent = await sendMediaWithReconciliation(input.gmail, mime, claim.rfc822MessageId, input.sleep);
+    const forwardedAt = input.now().toISOString();
+    await markForwardSent({
+      receiptId: input.row.id,
+      targetEmail: input.targetEmail,
+      claimToken: claim.claimToken,
+      rfc822MessageId: claim.rfc822MessageId,
+      gmailMessageId: sent.id,
+      forwardedAt,
+    });
+    finalized = true;
+
+    return {
+      ok: true,
+      receiptId: input.row.id,
+      to: input.targetEmail,
+      gmailMessageId: sent.id,
+      rfc822MessageId: claim.rfc822MessageId,
+      forwardedAt,
+      alreadyForwarded: false,
+      omittedAttachments,
+    };
+  } catch (error) {
+    if (!finalized) {
+      await markForwardFailed({
+        receiptId: input.row.id,
+        targetEmail: input.targetEmail,
+        claimToken: claim.claimToken,
+      }).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
 export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInput): Promise<ForwardReceiptResult> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_receipts'))) {
@@ -562,6 +1268,12 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
   }
   const row = await db.get<BrowserReceiptDbRow>('SELECT * FROM gws_ea_browser_receipts WHERE id = ?', input.receiptId);
   if (!row) {
+    return { ok: false, code: 'not_found', message: 'Receipt not found.' };
+  }
+
+  const inbox = activeInbox();
+  const now = input.now ?? inbox?.now ?? (() => new Date());
+  if (row.matched_status === 'unmatched' && row.expires_at !== null && row.expires_at <= now().toISOString()) {
     return { ok: false, code: 'not_found', message: 'Receipt not found.' };
   }
 
@@ -601,7 +1313,6 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
     targetEmail = matched;
   }
 
-  const inbox = activeInbox();
   const gmail = input.gmail ?? inbox?.gmail;
   if (!gmail) {
     return {
@@ -610,121 +1321,33 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
       message: 'The Gmail inbox is not connected right now.',
     };
   }
-  const now = input.now ?? inbox?.now ?? (() => new Date());
   const sleep =
     input.sleep ?? inbox?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
-  if (row.forward_message_id && row.forward_target_email === targetEmail) {
-    return {
-      ok: true,
-      receiptId: row.id,
-      to: targetEmail,
-      gmailMessageId: row.forward_message_id,
-      rfc822MessageId: row.forward_rfc822_message_id ?? '',
-      forwardedAt: row.forwarded_at ?? now().toISOString(),
-      alreadyForwarded: true,
-      omittedAttachments: [],
-    };
+  const flightKey = `${row.id}\0${targetEmail}`;
+  const existingFlight = inFlightForwards.get(flightKey);
+  if (existingFlight) {
+    const result = await existingFlight;
+    return result.ok ? { ...result, alreadyForwarded: true } : result;
   }
 
-  let rfc822MessageId: string | undefined;
-  if (row.forward_rfc822_message_id && row.forward_target_email === targetEmail) {
-    const existing = await findForwardedInGmail(gmail, row.forward_rfc822_message_id);
-    if (existing) {
-      const at = now().toISOString();
-      await db.run(
-        `UPDATE gws_ea_browser_receipts
-         SET forward_message_id = ?, forwarded_at = ?
-         WHERE id = ?`,
-        existing.id,
-        at,
-        row.id,
-      );
-      return {
-        ok: true,
-        receiptId: row.id,
-        to: targetEmail,
-        gmailMessageId: existing.id,
-        rfc822MessageId: row.forward_rfc822_message_id,
-        forwardedAt: at,
-        alreadyForwarded: true,
-        omittedAttachments: [],
-      };
-    }
-    rfc822MessageId = row.forward_rfc822_message_id;
-  }
-
-  const rootDir = input.browserRootDir ?? browserRoot();
-  let rawMime: Buffer | undefined;
-  if (row.raw_mime_path && rootDir) {
-    rawMime = await readConfinedPrivateFile(row.raw_mime_path, browserReceiptsDir(rootDir));
-  }
-  if (!rawMime) {
-    const fetched = await gmail.getMessage(row.gmail_message_id, 'raw');
-    if (fetched?.raw) {
-      rawMime = Buffer.from(fetched.raw, 'base64url');
-    }
-  }
-  if (!rawMime) {
-    return {
-      ok: false,
-      code: 'raw_unavailable',
-      message: 'The original confirmation email is no longer available in Gmail or local storage.',
-    };
-  }
-
-  const fromAddress =
-    input.assistantAddress ??
-    (inbox
-      ? await inbox.gmailAddress()
-      : (profile.assistant_workspace_email ?? (await gmail.getProfile()).emailAddress.toLowerCase()));
-
-  if (!rfc822MessageId) {
-    rfc822MessageId = newMessageId(domainOf(fromAddress));
-    await db.run(
-      `UPDATE gws_ea_browser_receipts
-       SET forward_target_email = ?, forward_rfc822_message_id = ?, forward_message_id = NULL
-       WHERE id = ?`,
-      targetEmail,
-      rfc822MessageId,
-      row.id,
-    );
-  }
-
-  const at = now();
-  const browserLink = await optionalBrowserLink(row.errand_id);
-  const { mime, omittedAttachments } = composeForwardedReceiptMime({
+  const flightPromise = executeReceiptForward({
     row,
-    rawMime,
-    fromAddress,
-    fromDisplayName: profile.assistant_display_name,
-    toAddress: targetEmail,
-    rfc822MessageId,
-    date: at,
-    ...(browserLink ? { browserLink } : {}),
-  });
-
-  const sent = await sendMediaWithReconciliation(gmail, mime, rfc822MessageId, sleep);
-  const forwardedAt = now().toISOString();
-  await db.run(
-    `UPDATE gws_ea_browser_receipts
-     SET forward_target_email = ?, forward_rfc822_message_id = ?, forward_message_id = ?, forwarded_at = ?
-     WHERE id = ?`,
     targetEmail,
-    rfc822MessageId,
-    sent.id,
-    forwardedAt,
-    row.id,
-  );
-
-  return {
-    ok: true,
-    receiptId: row.id,
-    to: targetEmail,
-    gmailMessageId: sent.id,
-    rfc822MessageId,
-    forwardedAt,
-    alreadyForwarded: false,
-    omittedAttachments,
-  };
+    profile,
+    gmail,
+    inbox,
+    now,
+    sleep,
+    ...(input.assistantAddress !== undefined ? { assistantAddress: input.assistantAddress } : {}),
+    ...(input.browserRootDir !== undefined ? { browserRootDir: input.browserRootDir } : {}),
+  });
+  inFlightForwards.set(flightKey, flightPromise);
+  try {
+    return await flightPromise;
+  } finally {
+    if (inFlightForwards.get(flightKey) === flightPromise) {
+      inFlightForwards.delete(flightKey);
+    }
+  }
 }

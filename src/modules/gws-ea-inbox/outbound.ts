@@ -482,8 +482,18 @@ const forwardToPrincipal: ActionAnswer = async (content) => {
     ...(toRaw !== undefined ? { to: toRaw } : {}),
   });
   if (!result.ok) {
-    if (result.code === 'unverified_recipient') throw forbidden(result.message);
-    throw invalidArgs(result.message);
+    switch (result.code) {
+      case 'unverified_recipient':
+        throw forbidden(result.message);
+      case 'not_found':
+      case 'ambiguous_recipient':
+        throw invalidArgs(result.message);
+      case 'inbox_unavailable':
+      case 'raw_unavailable':
+      case 'no_principal_email':
+      case 'forward_in_progress':
+        throw new Error(result.message);
+    }
   }
   return {
     receipt_id: result.receiptId,

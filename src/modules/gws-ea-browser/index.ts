@@ -2,9 +2,9 @@ import { configureBrowserSiteInfo } from './observe.js';
 import '../gws-ea-whereabouts/index.js';
 /** Optional, host-owned Chrome runtime. Importing only registers; Chrome launches on first use, not at host start. */
 
-import { getDb } from '../../db/connection.js';
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { register } from '../../cli/registry.js';
+import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { onContainerStopped, onHostShutdown, onHostStart } from '../../host-lifecycle.js';
 import { isContainerRunning } from '../../container-runner.js';
@@ -42,6 +42,7 @@ import { ErrandControlCoordinator } from './errands.js';
 import { freePressInProgress } from './free-press.js';
 import { notifyPendingIncidents } from './incidents.js';
 import { registerBrowserJudgeDelivery } from './judge.js';
+import { SiteLeaseStore } from './leases.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
 import { configureBrowserDelegateHooks, registerBrowserDelegateDelivery } from './delegate.js';
@@ -97,6 +98,7 @@ import {
   configureTakeoverQueue,
   configureTakeoverSessionHooks,
   disconnectLiveBrowserTakeovers,
+  recoverPendingErrandDecisionWakes,
   recoverTakeoverOutcomes,
   requestTakeoverAction,
   shutdownBrowserTakeovers,
@@ -189,11 +191,27 @@ configureErrandControlHooks({
   },
   onCloseErrandTabs: async (errandId) => {
     await errandCockpit.detachErrand(errandId, 'Errand closed');
-    await runtime.closeJob(errandId);
+    try {
+      await runtime.closeJob(errandId);
+    } finally {
+      const db = getDb();
+      if (await db.hasTable('gws_ea_browser_site_leases')) {
+        const waiting = await new SiteLeaseStore(db).release(errandId);
+        if (waiting.length > 0) {
+          await queue?.wakeWaiters(waiting, `errand-close:${errandId}`).catch((error: unknown) => {
+            log.warn('Failed to wake site waiters after errand tab close', {
+              errandId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
+    }
   },
   onResetErrandRefs: async (errandId) => {
-    const page = runtime.existingPageForJob(errandId);
-    if (page && !page.isClosed()) resetPageObservation(page);
+    for (const page of runtime.existingPagesForErrand(errandId)) {
+      if (!page.isClosed()) resetPageObservation(page);
+    }
   },
   onCancelRemotePayment: (intent, errandId) => reconcileRemotePaymentCancellation(getDb(), intent, errandId, { queue }),
   onCleanPaymentDom: async (errandId) => {
@@ -278,6 +296,7 @@ onHostStart(async ({ signal }) => {
       () => recoverConsentOutcomes(),
       () => sweepBrowserTakeovers(activeQueue),
       () => sweepBrowserErrandHolds().then(() => undefined),
+      () => recoverPendingErrandDecisionWakes().then(() => undefined),
       () => recoverTakeoverOutcomes(activeQueue),
       () => notifyOrphanCredentialAttempts(),
       () => sweepBrowserPurchaseState(activeQueue),

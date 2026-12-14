@@ -24,7 +24,7 @@ import {
 } from './actions.js';
 import { BrowserOperation } from './operation.js';
 import { BrowserStore, markBrowserRequestCommitStarted, type BrowserRequest } from './db.js';
-import { ErrandControlCoordinator } from './errands.js';
+import { ErrandControlCoordinator, type PersistentIdentityContext } from './errands.js';
 import { SiteLeaseStore, isTakeoverSettlingForJob } from './leases.js';
 import { browserAvailability } from './availability.js';
 
@@ -446,12 +446,15 @@ export class BrowserQueue {
   private async releaseJobLeases(jobId: string, eventId: string): Promise<void> {
     try {
       await this.wakeWaiters(await this.leases.releaseUnheldPurchases(jobId), `${eventId}:purchase-holds`);
-      const leases = await this.store.db.all<{ site: string }>(
-        "SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
+      const leases = await this.store.db.all<{ identity_context: PersistentIdentityContext; site: string }>(
+        "SELECT identity_context, site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
         jobId,
       );
       for (const lease of leases)
-        await this.wakeWaiters(await this.leases.release(jobId, lease.site), `${eventId}:${lease.site}`);
+        await this.wakeWaiters(
+          await this.leases.release(jobId, lease.site, undefined, lease.identity_context),
+          `${eventId}:${lease.identity_context}:${lease.site}`,
+        );
     } finally {
       await this.followUps.finishRequestedCancellation(jobId, this);
     }

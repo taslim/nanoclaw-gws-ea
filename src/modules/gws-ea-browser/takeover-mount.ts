@@ -54,7 +54,7 @@ async function browserTakeoverSummary(): Promise<PageSummary> {
     const [errands, openDecisionRows, stops] = await Promise.all([
       hasErrands
         ? db.all<Pick<BrowserErrandRow, 'id' | 'controller'>>(
-            "SELECT id, controller FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT 50",
+            "SELECT id, controller FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC",
           )
         : Promise.resolve([]),
       hasErrands && hasDecisions
@@ -107,7 +107,9 @@ async function browserTakeoverAttention(): Promise<readonly AttentionItem[]> {
     const [errands, openDecisions, stops] = await Promise.all([
       hasErrands
         ? db.all<Pick<BrowserErrandRow, 'id' | 'title' | 'current_url' | 'controller' | 'hold_expires_at'>>(
-            "SELECT id, title, current_url, controller, hold_expires_at FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') ORDER BY updated_at DESC, id DESC LIMIT 50",
+            hasDecisions
+              ? "SELECT id, title, current_url, controller, hold_expires_at FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') AND (controller IN ('awaiting_decision', 'principal', 'principal_frozen', 'principal_paused', 'principal_interrupted') OR id IN (SELECT errand_id FROM gws_ea_browser_decisions WHERE status = 'open')) ORDER BY updated_at DESC, id DESC"
+              : "SELECT id, title, current_url, controller, hold_expires_at FROM gws_ea_browser_errands WHERE controller IN ('awaiting_decision', 'principal', 'principal_frozen', 'principal_paused', 'principal_interrupted') ORDER BY updated_at DESC, id DESC",
           )
         : Promise.resolve([]),
       hasErrands && hasDecisions

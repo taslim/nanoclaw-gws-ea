@@ -13,7 +13,12 @@ interface BrowserContext {
   readonly deadline: number;
   readonly store: BrowserStore;
   readonly runtime: Pick<BrowserRuntime, 'pageForJob' | 'connection' | 'closeJob' | 'onDisconnected' | 'withActivity'> &
-    Partial<Pick<BrowserRuntime, 'existingPageForJob' | 'pageForErrand' | 'tabManagerForErrand' | 'compositorPage'>>;
+    Partial<
+      Pick<
+        BrowserRuntime,
+        'existingPageForJob' | 'existingPagesForErrand' | 'pageForErrand' | 'tabManagerForErrand' | 'compositorPage'
+      >
+    >;
   page(): Promise<Page>;
   /** Queued executors already own the exclusive job lock. Check again after any external wait. */
   assertActive(): Promise<void>;

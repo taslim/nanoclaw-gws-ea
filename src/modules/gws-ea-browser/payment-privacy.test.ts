@@ -1,11 +1,14 @@
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as controlFacts from './control-facts.js';
 import {
+  ControlFactsUnavailableError,
   hasProcessorHint,
   hostedCheckoutHost,
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
+  PAGE_VOCABULARY,
   paymentDestinationSitesForCardFrames,
 } from './control-facts.js';
 import type { HeldRequest } from './document-gate.js';
@@ -21,6 +24,8 @@ import {
   registerPageRedaction,
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
+  scrubTakeoverSecretInputs,
+  scrubTakeoverSecretInputsAcrossPages,
 } from './page-privacy.js';
 import {
   createPlacedHold,
@@ -643,5 +648,122 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
         'stripe.com',
       ),
     ).toBe(true);
+  });
+});
+
+describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubbing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('matches sensitive takeover field tokens without matching shipping_address via pin substring', () => {
+    for (const safe of ['shipping_address', 'shipping', 'shopping_cart', 'pinning_note', 'opinion']) {
+      expect(PAGE_VOCABULARY.takeoverSecretHint.test(safe), safe).toBe(false);
+    }
+    for (const sensitive of [
+      'pin',
+      'user_pin',
+      'atm-pin',
+      'Enter PIN',
+      'password',
+      'user_passcode',
+      'passphrase',
+      'otp',
+      'one_time_code',
+      '2fa',
+      'mfa_token',
+      'ssn',
+      'routing_number',
+      'account_number',
+      'account_num',
+      'security_code',
+    ]) {
+      expect(PAGE_VOCABULARY.takeoverSecretHint.test(sensitive), sensitive).toBe(true);
+    }
+  });
+
+  it('uses isolated scrub results, marks unreadableFrame when clearing fails or loader read fails, and rethrows programming errors', async () => {
+    const page1 = fakePage('loader-clear');
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['s3cr3t-shadow'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const cleared = await scrubTakeoverSecretInputs(page1);
+    expect(cleared).toEqual({ scrubbedCount: 1, unreadableFrame: false, permanentlyTainted: true });
+    expect(redactPageText(page1, 'val=s3cr3t-shadow')).toBe('val=[redacted]');
+    expect(await pageMayShowSecret(page1)).toBe(true);
+
+    // When a detected field stays non-empty after clear attempt, unreadableFrame is true so caller closes the page.
+    const page2 = fakePage('loader-stuck');
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['stuck-secret'],
+      clearedCount: 0,
+      allCleared: false,
+    });
+    const stuck = await scrubTakeoverSecretInputs(page2);
+    expect(stuck).toEqual({ scrubbedCount: 0, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(page2, 'val=stuck-secret')).toBe('val=[redacted]');
+
+    // When loader tree read fails with a CDP error after secret discovery, recover via unreadableFrame without throwing.
+    const cdpFailPage = {
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {
+            throw new Error('Protocol error (Page.getFrameTree): Target closed');
+          },
+          once: () => undefined,
+          detach: async () => undefined,
+        }),
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['cdp-secret'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const recovered = await scrubTakeoverSecretInputs(cdpFailPage);
+    expect(recovered).toEqual({ scrubbedCount: 1, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(cdpFailPage, 'cdp-secret')).toBe('[redacted]');
+    // Unbound secret remains tracked because loader binding failed.
+    expect(await pageMayShowSecret(cdpFailPage)).toBe(true);
+
+    // Genuine programming errors from loader lookup are never swallowed as unreadableFrame.
+    const bugPage = {
+      context: () => ({
+        newCDPSession: async () => {
+          throw new TypeError('unexpected null deref');
+        },
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: [],
+      clearedCount: 0,
+      allCleared: true,
+    });
+    await expect(scrubTakeoverSecretInputs(bugPage)).rejects.toThrow(TypeError);
+  });
+
+  it('scrubs every live tab across an errand via scrubTakeoverSecretInputsAcrossPages', async () => {
+    const tab1 = Object.assign(fakePage('loader-tab-1'), { isClosed: () => false });
+    const tab2 = Object.assign(fakePage('loader-tab-2'), { isClosed: () => false });
+    const closedTab = Object.assign(fakePage('loader-tab-3'), { isClosed: () => true });
+
+    const spy = vi.spyOn(controlFacts, 'scrubPageSecretFields').mockImplementation(async (page) => {
+      if (page === tab1) return { values: [], clearedCount: 0, allCleared: true };
+      if (page === tab2) return { values: ['secondary-tab-pw'], clearedCount: 1, allCleared: true };
+      throw new ControlFactsUnavailableError();
+    });
+
+    const result = await scrubTakeoverSecretInputsAcrossPages([tab1, tab2, tab2, closedTab]);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ scrubbedCount: 1, unreadableFrame: false, permanentlyTainted: true });
+    expect(redactPageText(tab2, 'pw=secondary-tab-pw')).toBe('pw=[redacted]');
   });
 });

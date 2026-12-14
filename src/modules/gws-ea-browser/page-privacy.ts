@@ -1,5 +1,5 @@
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
-import { ControlFactsUnavailableError, readPageSecretValues } from './control-facts.js';
+import { ControlFactsUnavailableError, readPageSecretValues, scrubPageSecretFields } from './control-facts.js';
 
 interface SavedAccountName {
   /** Every spelling registered for the name; each matches in any case. */
@@ -299,10 +299,21 @@ export async function bindPageSecretDocuments(page: Page, value: string): Promis
   if (loaders.size) state.unboundSecretDocuments.delete(value);
 }
 
+function isProgrammingError(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    error instanceof RangeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError
+  );
+}
+
 /**
- * Post-takeover conservative secret scrub: scans all frames for secret fields, blanks any
- * non-empty password/OTP/card inputs, and permanently retains document taint for any loader
- * where a host-filled secret was present or a non-empty secret field was scrubbed (or unreadable).
+ * Post-takeover conservative secret scrub: scans all frames (including closed shadow roots
+ * and selects) in isolated worlds for secret fields, clears them via native setters with
+ * read-back verification, registers redactions, and permanently retains document taint for
+ * any loader where a host-filled secret was present or a non-empty secret field was scrubbed
+ * (or unreadable).
  */
 export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   readonly scrubbedCount: number;
@@ -312,9 +323,17 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   const state = stateFor(page);
   let scrubbedCount = 0;
   let unreadableFrame = false;
+  let foundValues: readonly string[] = [];
+
   try {
-    const found = await collectSecretFields(page, { takeover: true });
-    if (found) scrubbedCount += 1;
+    const scrub = await scrubPageSecretFields(page);
+    foundValues = scrub.values;
+    scrubbedCount = scrub.clearedCount;
+    if (!scrub.allCleared) unreadableFrame = true;
+    for (const value of foundValues) {
+      registerPageRedaction(page, value);
+      state.unboundSecretDocuments.add(value);
+    }
   } catch (error) {
     if (error instanceof ControlFactsUnavailableError) {
       unreadableFrame = true;
@@ -323,51 +342,21 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
     }
   }
 
-  for (const frame of page.frames()) {
-    try {
-      const cleared = await frame.evaluate<number>(`(() => {
-        const sensitiveName = /pass(?:word|code|phrase)|otp|one.?time|2fa|mfa|pin|cvv|cvc|csc|card.?num|cc-number|cc-csc|security.?code|ssn|routing|account.?num/iu;
-        let count = 0;
-        const visit = (root) => {
-          for (const el of root.querySelectorAll('input,textarea')) {
-            const type = (el.getAttribute('type') || '').toLowerCase();
-            const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-            const descriptor = (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + autocomplete;
-            const isSensitive =
-              type === 'password' ||
-              autocomplete.includes('current-password') ||
-              autocomplete.includes('new-password') ||
-              autocomplete.includes('one-time-code') ||
-              autocomplete.includes('cc-') ||
-              sensitiveName.test(descriptor);
-            if (isSensitive && typeof el.value === 'string' && el.value.length > 0) {
-              el.value = '';
-              count += 1;
-            }
-          }
-          for (const node of root.querySelectorAll('*')) {
-            if (node.shadowRoot) visit(node.shadowRoot);
-          }
-        };
-        visit(document);
-        return count;
-      })()`);
-      scrubbedCount += cleared;
-      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable cross-origin frame fails closed
-    } catch {
-      unreadableFrame = true;
-    }
-  }
-
   let currentLoaders = new Set<string>();
   try {
     currentLoaders = await documentLoaders(page);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable loader tree fails closed
-  } catch {
+  } catch (error) {
+    if (isProgrammingError(error)) throw error;
     unreadableFrame = true;
   }
 
-  if (scrubbedCount > 0 || unreadableFrame) {
+  if (foundValues.length > 0 && currentLoaders.size > 0) {
+    for (const loader of currentLoaders) {
+      state.secretDocumentLoaders.add(loader);
+      state.permanentSecretDocumentLoaders.add(loader);
+    }
+    for (const value of foundValues) state.unboundSecretDocuments.delete(value);
+  } else if (scrubbedCount > 0 || unreadableFrame) {
     for (const loader of currentLoaders) {
       state.secretDocumentLoaders.add(loader);
       state.permanentSecretDocumentLoaders.add(loader);
@@ -376,10 +365,37 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
 
   const permanentlyTainted =
     unreadableFrame ||
+    foundValues.length > 0 ||
     scrubbedCount > 0 ||
     state.activeSecrets.size > 0 ||
+    state.unboundSecretDocuments.size > 0 ||
     [...currentLoaders].some((loader) => state.permanentSecretDocumentLoaders.has(loader));
 
+  return { scrubbedCount, unreadableFrame, permanentlyTainted };
+}
+
+/**
+ * Post-takeover conservative secret scrub across every live tab of an errand so secondary viewer
+ * tabs cannot retain unscrubbed secrets across handback.
+ */
+export async function scrubTakeoverSecretInputsAcrossPages(pages: readonly Page[]): Promise<{
+  readonly scrubbedCount: number;
+  readonly unreadableFrame: boolean;
+  readonly permanentlyTainted: boolean;
+}> {
+  let scrubbedCount = 0;
+  let unreadableFrame = false;
+  let permanentlyTainted = false;
+  const seen = new Set<Page>();
+  for (const page of pages) {
+    if (seen.has(page)) continue;
+    seen.add(page);
+    if (typeof page.isClosed === 'function' && page.isClosed()) continue;
+    const result = await scrubTakeoverSecretInputs(page);
+    scrubbedCount += result.scrubbedCount;
+    if (result.unreadableFrame) unreadableFrame = true;
+    if (result.permanentlyTainted) permanentlyTainted = true;
+  }
   return { scrubbedCount, unreadableFrame, permanentlyTainted };
 }
 const SECRET_URL_PARAM_SOURCE =
