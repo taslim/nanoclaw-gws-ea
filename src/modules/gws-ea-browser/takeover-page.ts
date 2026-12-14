@@ -218,6 +218,23 @@ async function isPrincipalPausedWatch(
   return false;
 }
 
+function parseReceiptLink(
+  item: unknown,
+): { readonly label: string; readonly href: string; readonly domain: string } | undefined {
+  if (!isRecord(item) || typeof item.href !== 'string' || typeof item.label !== 'string') return undefined;
+  const trimmedHref = item.href.trim();
+  if (!trimmedHref || stripUnsafeChars(trimmedHref) !== trimmedHref || !URL.canParse(trimmedHref)) return undefined;
+  const parsed = new URL(trimmedHref);
+  if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) return undefined;
+  const domain = stripUnsafeChars(parsed.hostname.toLowerCase());
+  if (!domain) return undefined;
+  return {
+    label: stripUnsafeChars(item.label) || 'Open link',
+    href: parsed.href,
+    domain,
+  };
+}
+
 async function loadErrandReceipts(
   errandId: string,
   clock?: PrincipalClock,
@@ -242,19 +259,11 @@ async function loadErrandReceipts(
   return rows.map((row) => {
     const safeReceiptId = encodeURIComponent(row.id);
     const links = parseJsonArray(row.links_json)
+      .map(parseReceiptLink)
       .filter(
-        (item): item is { label: string; href: string; domain: string } =>
-          isRecord(item) &&
-          typeof item.href === 'string' &&
-          item.href.startsWith('https://') &&
-          typeof item.label === 'string' &&
-          typeof item.domain === 'string',
-      )
-      .map(({ label, href, domain }) => ({
-        label: stripUnsafeChars(label) || 'Open link',
-        href,
-        domain: stripUnsafeChars(domain),
-      }));
+        (item): item is { readonly label: string; readonly href: string; readonly domain: string } =>
+          item !== undefined,
+      );
     const attachments = parseJsonArray(row.attachments_json)
       .filter(
         (item): item is { id: string; name: string; savedLocally?: boolean } =>

@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import type { CDPSession, FileChooser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createPendingApproval, getPendingApproval } from '../../db/sessions.js';
@@ -2241,6 +2241,8 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
       now,
       JSON.stringify([
         { label: 'View\u202e\x07Ticket', href: 'https://evil.example/claim', domain: 'safe\u202e.example\x07' },
+        { label: 'Order\u202eDetails', href: 'https://TRUSTED.EXAMPLE/orders/42', domain: 'trusted.example' },
+        { label: 'Spoofed', href: 'https://safe.example@evil.example/phish', domain: 'safe.example' },
         { label: 'Unsafe', href: 'javascript:alert(1)', domain: 'bad.example' },
       ]),
       JSON.stringify([
@@ -2261,7 +2263,23 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
       headers: { 'cf-access-jwt-assertion': PRINCIPAL },
     });
     expect(detailRes.status).toBe(200);
-    expect(detailRes.body).toContain('ViewTicket (safe.example)');
+    expect(detailRes.body).toContain(
+      '<a class="button button-primary" href="https://evil.example/claim" target="_blank" rel="noopener noreferrer">ViewTicket (evil.example)</a>',
+    );
+    expect(detailRes.body).toContain(
+      '<a class="button button-primary" href="https://trusted.example/orders/42" target="_blank" rel="noopener noreferrer">OrderDetails (trusted.example)</a>',
+    );
+    expect(detailRes.body).not.toContain('safe.example');
+    expect(detailRes.body).not.toContain('Spoofed');
+    const renderedReceiptLinks = [
+      ...detailRes.body.matchAll(
+        /<a class="button button-primary" href="(https:\/\/[^"]+)" target="_blank" rel="noopener noreferrer">[^<]*\(([^)]+)\)<\/a>/gu,
+      ),
+    ];
+    expect(renderedReceiptLinks.length).toBe(2);
+    for (const [, renderedHref, renderedHost] of renderedReceiptLinks) {
+      expect(renderedHost).toBe(new URL(renderedHref).hostname);
+    }
     expect(detailRes.body).toContain('ticket_fdp.exe');
     expect(detailRes.body).not.toContain('\u202e');
     expect(detailRes.body).not.toContain('\x07');
@@ -2997,5 +3015,515 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
     expect(mgr.hasLiveErrand('solo-1')).toBe(true);
     await mgr.detachErrand('solo-1');
     expect(mgr.hasLiveErrand('solo-1')).toBe(false);
+  });
+
+  it('rejects new and in-flight input from an evicted controller during drain while still sending synthetic releases', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-evict-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-evict-drain',
+      threadId: 'thread-evict-drain',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Eviction drain fence',
+      goal: 'Test drain rejection',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-evict-drain',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/pay');
+    attachModalController(fake.page);
+
+    let resolveSelectInspect!: () => void;
+    let blockNextSelectInspect = false;
+    (fake.page.evaluate as unknown as ReturnType<typeof vi.fn<() => Promise<unknown>>>).mockImplementation(async () => {
+      if (blockNextSelectInspect) {
+        blockNextSelectInspect = false;
+        await new Promise<void>((resolve) => {
+          resolveSelectInspect = resolve;
+        });
+      }
+      return null;
+    });
+
+    let resolveHistory!: () => void;
+    let blockNextHistory = false;
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.getNavigationHistory' && blockNextHistory) {
+        blockNextHistory = false;
+        await new Promise<void>((resolve) => {
+          resolveHistory = resolve;
+        });
+        fake.cdp.calls.push({ method, params });
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: 'https://shop.example/start' },
+            { id: 2, url: 'https://shop.example/pay' },
+          ],
+        };
+      }
+      return origSend(method, params);
+    };
+
+    mgr.attachErrand('errand-evict-drain', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-evict-drain',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-evict-drain/ws?mode=control`);
+      const msgs: unknown[] = [];
+      let closeCode: number | undefined;
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      const closedPromise = new Promise<void>((resolve) => {
+        ws.once('close', (code) => {
+          closeCode = code;
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'errand_state');
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // Hold a mouse button and a key down before eviction so synthetic releases have state to clear.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 100, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(true);
+      expect(
+        fake.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      // Open a pending file chooser whose cancellation blocks during drainInput.
+      let resolveChooser!: () => void;
+      const fakeChooser = {
+        isMultiple: () => false,
+        setFiles: async () => {
+          await new Promise<void>((resolve) => {
+            resolveChooser = resolve;
+          });
+        },
+      } as unknown as FileChooser;
+      fake.emitter.emit('filechooser', fakeChooser);
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'modal');
+
+      // Queue an in-flight click (blocked in inspectNativeSelectAt) and an in-flight toolbar back (blocked in getNavigationHistory).
+      blockNextSelectInspect = true;
+      blockNextHistory = true;
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 250, y: 250, button: 'right', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'back' }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const callsBeforeEvict = fake.cdp.calls.length;
+      // Start eviction to next epoch: raises minControlEpoch before awaiting drainInput + file chooser cancellation.
+      const evictPromise = mgr.evictPriorController('errand-evict-drain', controlEpoch + 1);
+
+      // Unblock the in-flight click and toolbar back; both must fail dispatch fences because client epoch < minControlEpoch.
+      resolveSelectInspect();
+      resolveHistory();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // While drain awaits file chooser cancellation, send brand-new inputs from the evicted socket.
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      ws.send(JSON.stringify({ type: 'text', text: 'evicted-input' }));
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 300, y: 300, button: 'middle', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'reload' }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const callsDuringEvict = fake.cdp.calls.slice(callsBeforeEvict);
+      // No new or in-flight inputs may reach CDP.
+      expect(
+        callsDuringEvict.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(false);
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Enter',
+        ),
+      ).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Input.insertText')).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Page.navigateToHistoryEntry')).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Page.reload')).toBe(false);
+
+      // Synthetic releases for the previously held left button and Shift key MUST still be sent.
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchMouseEvent' &&
+            (c.params as { type?: string; button?: string })?.type === 'mouseReleased' &&
+            (c.params as { button?: string })?.button === 'left',
+        ),
+      ).toBe(true);
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'keyUp' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      resolveChooser();
+      await evictPromise;
+      await closedPromise;
+      expect(msgs.some((m) => (m as { type?: string }).type === 'replaced')).toBe(true);
+      expect(closeCode).toBe(4409);
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discards out-of-order stale errand updates before modifying controller ownership or broadcasting', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-stale-broadcast-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-stale-state',
+      threadId: 'thread-stale-state',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Stale broadcast guard',
+      goal: 'Ensure stale updates are ignored',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-stale-state',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/checkout');
+    mgr.attachErrand('errand-stale-state', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-stale-state',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const connect = async (mode: 'control' | 'watch') => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-stale-state/ws?mode=${mode}`);
+        const msgs: unknown[] = [];
+        const bins: number[] = [];
+        ws.on('message', (data, isBinary) => {
+          if (isBinary) bins.push(Buffer.isBuffer(data) ? data.length : 1);
+          else msgs.push(JSON.parse(data.toString('utf8')));
+        });
+        await new Promise<void>((resolve, reject) => {
+          ws.once('open', () => resolve());
+          ws.once('error', reject);
+        });
+        await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'errand_state');
+        return { ws, msgs, bins };
+      };
+
+      const ctrl = await connect('control');
+      const watcher = await connect('watch');
+      await waitForMessage(ctrl.msgs, (m) => (m as { type?: string }).type === 'state');
+
+      const latest = {
+        ...claimed.errand,
+        control_epoch: controlEpoch,
+        controller: 'principal' as const,
+        private_mode: 1,
+        updated_at: '2026-12-13T10:05:00.000Z',
+      };
+      mgr.broadcastErrandState(latest);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const ctrlStateCountBefore = ctrl.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length;
+      const watcherStateCountBefore = watcher.msgs.filter(
+        (m) => (m as { type?: string }).type === 'errand_state',
+      ).length;
+      const watcherBinsBefore = watcher.bins.length;
+
+      // 1. Older epoch arriving out of order (e.g. stale decision expiry resuming agent at an older epoch).
+      mgr.broadcastErrandState({
+        ...latest,
+        control_epoch: controlEpoch - 1,
+        controller: 'agent',
+        private_mode: 0,
+        updated_at: '2026-12-13T10:06:00.000Z',
+      });
+      // 2. Same epoch with older updated_at arriving out of order.
+      mgr.broadcastErrandState({
+        ...latest,
+        control_epoch: controlEpoch,
+        controller: 'agent',
+        private_mode: 0,
+        updated_at: '2026-12-13T10:04:00.000Z',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Neither socket may receive a stale errand_state broadcast.
+      expect(ctrl.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length).toBe(
+        ctrlStateCountBefore,
+      );
+      expect(watcher.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length).toBe(
+        watcherStateCountBefore,
+      );
+
+      // Private mode must remain active (watcher gets zero frames) and controller must still own input.
+      fake.emitFrame(501);
+      ctrl.ws.send(JSON.stringify({ type: 'text', text: 'still-owner' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(watcher.bins.length).toBe(watcherBinsBefore);
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'still-owner',
+        ),
+      ).toBe(true);
+      expect(ctrl.msgs.some((m) => (m as { type?: string; code?: string }).code === 'watch_only')).toBe(false);
+
+      ctrl.ws.close();
+      watcher.ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes onPrincipalInteracted only after the dispatch fence passes, not when queued Enter is dropped by navigation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-interacted-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-key-fence',
+      threadId: 'thread-key-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Key dispatch fence',
+      goal: 'Record submission only on dispatch',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-key-fence',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const interactions: Array<{ errandId: string; epoch: number; possibleSubmission: boolean }> = [];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: (errandId, epoch, possibleSubmission) => {
+        interactions.push({ errandId, epoch, possibleSubmission });
+      },
+    });
+    const fake = makeFakePage('https://shop.example/form');
+
+    let resolveSlowText!: () => void;
+    let blockNextText = true;
+    let rejectNextKey = false;
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.insertText' && blockNextText) {
+        blockNextText = false;
+        fake.cdp.calls.push({ method, params });
+        await new Promise<void>((resolve) => {
+          resolveSlowText = resolve;
+        });
+        return {};
+      }
+      if (method === 'Input.dispatchKeyEvent' && rejectNextKey) {
+        rejectNextKey = false;
+        fake.cdp.calls.push({ method, params });
+        throw new Error('CDP transport closed mid-send');
+      }
+      return origSend(method, params);
+    };
+
+    mgr.attachErrand('errand-key-fence', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-key-fence',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-key-fence/ws?mode=control`);
+      const msgs: unknown[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // Enqueue slow text followed by Enter press, Space down, and a click.
+      ws.send(JSON.stringify({ type: 'text', text: 'slow' }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', action: 'down' }));
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 80, y: 80, button: 'left', clickCount: 1 }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Only the already-dispatched text task should have reported interaction so far.
+      expect(interactions).toEqual([{ errandId: 'errand-key-fence', epoch: controlEpoch, possibleSubmission: false }]);
+
+      // Navigate BEFORE slow text completes so queued Enter/Space/click fail their dispatch fences.
+      fake.setUrl('https://shop.example/next');
+      resolveSlowText();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // None of the dropped tasks may dispatch to CDP or record possibleSubmission = true.
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(false);
+      expect(interactions.some((entry) => entry.possibleSubmission)).toBe(false);
+
+      // On the current document, an Enter press passes the fence and records possibleSubmission = true even if CDP rejects mid-send.
+      rejectNextKey = true;
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(interactions).toContainEqual({
+        errandId: 'errand-key-fence',
+        epoch: controlEpoch,
+        possibleSubmission: true,
+      });
+      expect(
+        fake.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Enter',
+        ),
+      ).toBe(true);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

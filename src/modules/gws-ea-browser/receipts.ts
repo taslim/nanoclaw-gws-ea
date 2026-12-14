@@ -35,7 +35,7 @@ import { writeNoteForMain } from '../gws-ea-profile/main-note.js';
 import { escapeHtml } from '../gws-ea-web/kit/html.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
 import { browserRoot } from './availability.js';
-import { ErrandControlCoordinator, type BrowserErrandRow } from './errands.js';
+import { ErrandControlCoordinator, resolveErrandJobIds, type BrowserErrandRow } from './errands.js';
 import { registrableSite } from './navigation-guard.js';
 import { browserReceiptsDir, ensurePrivateDirectory, readConfinedPrivateFile, writePrivateFile } from './paths.js';
 
@@ -55,6 +55,13 @@ const MAX_EXTRACTED_LINKS = 20;
 const MAX_SCRUBBED_TEXT_CHARS = 4_000;
 const MAX_SUBJECT_FOR_MAIN_CHARS = 300;
 const MAX_UNMATCHED_RECOVERY_ROWS = 200;
+/**
+ * Sentinel `disk_bytes` value written on initial reservation INSERT before local files
+ * (or an intentional metadata-only capture) are finalized. Rows with `disk_bytes < 0`
+ * represent an unfinished reservation that replay must finish staging and finalize in place.
+ */
+const RECEIPT_RESERVATION_PENDING_DISK_BYTES = -1;
+const PAYMENT_INTENT_JOB_ID_CHUNK_SIZE = 500;
 
 export interface ReceiptLink {
   readonly label: string;
@@ -575,6 +582,7 @@ async function belongsToExistingHumanThread(mail: ParsedMail): Promise<boolean> 
 type MatchableErrandRow = Pick<
   BrowserErrandRow,
   | 'id'
+  | 'thread_id'
   | 'title'
   | 'controller'
   | 'control_epoch'
@@ -684,7 +692,6 @@ function collectIntentReferenceTokens(row: ErrandPaymentIntentRow, out: Set<stri
 function selectProofIntentForErrand(
   errand: MatchableErrandRow,
   siteIntents: readonly ErrandPaymentIntentRow[],
-  attemptStartedAt?: string,
 ): {
   readonly owningIntent?: ErrandPaymentIntentRow;
   readonly otherIntents: readonly ErrandPaymentIntentRow[];
@@ -692,23 +699,13 @@ function selectProofIntentForErrand(
   if (errand.effect_state !== 'unknown' || errand.effect_attempt_id === null) {
     return { otherIntents: siteIntents };
   }
-  const explicit = siteIntents.find(
-    (row) => row.id === errand.effect_attempt_id || row.request_id === errand.effect_attempt_id,
-  );
-  if (explicit) {
-    if (UNRESOLVED_PAYMENT_INTENT_STATES.has(explicit.state)) {
-      return {
-        owningIntent: explicit,
-        otherIntents: siteIntents.filter((row) => row.id !== explicit.id),
-      };
-    }
-    return { otherIntents: siteIntents };
-  }
-  const latestUnresolved = siteIntents.find((row) => UNRESOLVED_PAYMENT_INTENT_STATES.has(row.state));
-  if (latestUnresolved && (attemptStartedAt === undefined || latestUnresolved.updated_at >= attemptStartedAt)) {
+  const explicit =
+    siteIntents.find((row) => row.id === errand.effect_attempt_id) ??
+    siteIntents.find((row) => row.request_id === errand.effect_attempt_id);
+  if (explicit && UNRESOLVED_PAYMENT_INTENT_STATES.has(explicit.state)) {
     return {
-      owningIntent: latestUnresolved,
-      otherIntents: siteIntents.filter((row) => row.id !== latestUnresolved.id),
+      owningIntent: explicit,
+      otherIntents: siteIntents.filter((row) => row.id !== explicit.id),
     };
   }
   return { otherIntents: siteIntents };
@@ -730,7 +727,7 @@ async function findMatchingErrandForSite(
   }
   const cutoff = new Date(at.getTime() - ERRAND_MATCH_WINDOW_MS).toISOString();
   const candidates = await db.all<MatchableErrandRow>(
-    `SELECT id, title, controller, control_epoch, current_url, open_tabs_json,
+    `SELECT id, thread_id, title, controller, control_epoch, current_url, open_tabs_json,
             effect_state, effect_attempt_id, latest_facts_json, latest_report_json
      FROM gws_ea_browser_errands
      WHERE controller NOT IN ('completed','cancelled') OR updated_at >= ?
@@ -751,27 +748,60 @@ async function findMatchingErrandForSite(
     db.hasTable('gws_ea_browser_errand_events'),
   ]);
 
-  const intentsByJob = new Map<string, ErrandPaymentIntentRow[]>();
+  const intentsByErrand = new Map<string, ErrandPaymentIntentRow[]>();
   if (hasIntents) {
-    const intentRows = await db.all<ErrandPaymentIntentRow>(
-      `SELECT pi.id, pi.job_id, pi.request_id, pi.attempt_seq, pi.site, pi.state,
-              pi.external_request_id, pi.facts_json, pi.created_at, pi.updated_at
-       FROM gws_ea_browser_payment_intents pi
-       JOIN gws_ea_browser_errands e ON e.id = pi.job_id
-       WHERE (e.controller NOT IN ('completed','cancelled') OR e.updated_at >= ?)
-         AND lower(pi.site) = ?
-       ORDER BY pi.attempt_seq DESC, pi.created_at DESC, pi.id DESC`,
-      cutoff,
-      site,
-    );
-    for (const row of intentRows) {
-      siteMatchedIds.add(row.job_id);
-      let list = intentsByJob.get(row.job_id);
-      if (!list) {
-        list = [];
-        intentsByJob.set(row.job_id, list);
+    const jobIdsByErrand = new Map<string, readonly string[]>();
+    const allJobIds = new Set<string>();
+    for (const errand of candidates) {
+      const jobIds = await resolveErrandJobIds(db, errand);
+      jobIdsByErrand.set(errand.id, jobIds);
+      for (const jobId of jobIds) allJobIds.add(jobId);
+    }
+
+    const uniqueJobIds = [...allJobIds];
+    const intentsByJobId = new Map<string, ErrandPaymentIntentRow[]>();
+    for (let i = 0; i < uniqueJobIds.length; i += PAYMENT_INTENT_JOB_ID_CHUNK_SIZE) {
+      const chunk = uniqueJobIds.slice(i, i + PAYMENT_INTENT_JOB_ID_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const intentRows = await db.all<ErrandPaymentIntentRow>(
+        `SELECT id, job_id, request_id, attempt_seq, site, state,
+                external_request_id, facts_json, created_at, updated_at
+         FROM gws_ea_browser_payment_intents
+         WHERE job_id IN (${placeholders})
+           AND lower(site) = ?
+         ORDER BY attempt_seq DESC, created_at DESC, id DESC`,
+        ...chunk,
+        site,
+      );
+      for (const row of intentRows) {
+        let list = intentsByJobId.get(row.job_id);
+        if (!list) {
+          list = [];
+          intentsByJobId.set(row.job_id, list);
+        }
+        list.push(row);
       }
-      list.push(row);
+    }
+
+    for (const errand of candidates) {
+      const jobIds = jobIdsByErrand.get(errand.id) ?? [];
+      const seenIntentIds = new Set<string>();
+      const errandIntents: ErrandPaymentIntentRow[] = [];
+      for (const jobId of jobIds) {
+        for (const row of intentsByJobId.get(jobId) ?? []) {
+          if (seenIntentIds.has(row.id)) continue;
+          seenIntentIds.add(row.id);
+          errandIntents.push(row);
+        }
+      }
+      if (errandIntents.length > 0) {
+        errandIntents.sort(
+          (a, b) =>
+            b.attempt_seq - a.attempt_seq || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id),
+        );
+        siteMatchedIds.add(errand.id);
+        intentsByErrand.set(errand.id, errandIntents);
+      }
     }
   }
 
@@ -811,34 +841,12 @@ async function findMatchingErrandForSite(
     return { hasAnyRecentErrand: true };
   }
 
-  const attemptStartedAtByErrand = new Map<string, string>();
-  if (hasEvents) {
-    for (const errand of siteMatched) {
-      if (errand.effect_state !== 'unknown' || errand.effect_attempt_id === null) continue;
-      const escapedAttemptPattern = `%${errand.effect_attempt_id.replace(/[\\_%]/gu, '\\$&')}%`;
-      const attemptEvent = await db.get<{ created_at: string }>(
-        `SELECT created_at FROM gws_ea_browser_errand_events
-         WHERE errand_id = ? AND payload_json LIKE ? ESCAPE '\\'
-         ORDER BY created_at DESC LIMIT 1`,
-        errand.id,
-        escapedAttemptPattern,
-      );
-      if (attemptEvent?.created_at) {
-        attemptStartedAtByErrand.set(errand.id, attemptEvent.created_at);
-      }
-    }
-  }
-
   const haystack = `${mail.subject}\n${mail.text}`;
   const matchingRefByErrand = new Map<string, string>();
   const proofRefByErrand = new Map<string, string>();
   for (const errand of siteMatched) {
-    const siteIntents = intentsByJob.get(errand.id) ?? [];
-    const { owningIntent, otherIntents } = selectProofIntentForErrand(
-      errand,
-      siteIntents,
-      attemptStartedAtByErrand.get(errand.id),
-    );
+    const siteIntents = intentsByErrand.get(errand.id) ?? [];
+    const { owningIntent, otherIntents } = selectProofIntentForErrand(errand, siteIntents);
 
     const owningIntentTokens = new Set<string>();
     if (owningIntent) collectIntentReferenceTokens(owningIntent, owningIntentTokens);
@@ -921,25 +929,21 @@ async function findMatchingErrandForSite(
 
 async function errandCommittedMerchantSite(errand: MatchableErrandRow): Promise<string | undefined> {
   const db = getDb();
-  if (await db.hasTable('gws_ea_browser_payment_intents')) {
-    if (errand.effect_attempt_id !== null) {
-      const matchedIntent = await db.get<{ site: string }>(
-        `SELECT site FROM gws_ea_browser_payment_intents
-         WHERE job_id = ? AND (id = ? OR request_id = ?) AND state IN ('committing','unconfirmed')
-         ORDER BY attempt_seq DESC, created_at DESC, id DESC LIMIT 1`,
-        errand.id,
-        errand.effect_attempt_id,
-        errand.effect_attempt_id,
-      );
-      if (matchedIntent?.site) return matchedIntent.site.toLowerCase();
-    }
-    const intent = await db.get<{ site: string }>(
+  if (errand.effect_attempt_id !== null && (await db.hasTable('gws_ea_browser_payment_intents'))) {
+    const jobIds = await resolveErrandJobIds(db, errand);
+    const placeholders = jobIds.map(() => '?').join(', ');
+    const matchedIntent = await db.get<{ site: string }>(
       `SELECT site FROM gws_ea_browser_payment_intents
-       WHERE job_id = ? AND state IN ('committing','unconfirmed')
-       ORDER BY attempt_seq DESC, created_at DESC, id DESC LIMIT 1`,
-      errand.id,
+       WHERE job_id IN (${placeholders})
+         AND (id = ? OR request_id = ?)
+         AND state IN ('committing','unconfirmed')
+       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, attempt_seq DESC, created_at DESC, id DESC LIMIT 1`,
+      ...jobIds,
+      errand.effect_attempt_id,
+      errand.effect_attempt_id,
+      errand.effect_attempt_id,
     );
-    if (intent?.site) return intent.site.toLowerCase();
+    if (matchedIntent?.site) return matchedIntent.site.toLowerCase();
   }
   return errand.current_url ? registrableSite(errand.current_url) : undefined;
 }
@@ -1232,10 +1236,205 @@ function parseStoredLinkCount(linksJson: string): number {
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+function isPendingReceiptReservation(
+  row: Pick<BrowserReceiptDbRow, 'matched_status' | 'errand_id' | 'disk_bytes'>,
+): row is Pick<BrowserReceiptDbRow, 'matched_status' | 'errand_id' | 'disk_bytes'> & {
+  readonly matched_status: 'matched';
+  readonly errand_id: string;
+} {
+  return row.matched_status === 'matched' && row.errand_id !== null && row.disk_bytes < 0;
+}
+
+interface PreparedReceiptCapture {
+  readonly rawMime: Buffer | undefined;
+  readonly attachments: ReadonlyArray<{
+    readonly id: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly bytes: Buffer;
+  }>;
+  readonly links: readonly ReceiptLink[];
+  readonly scrubbedText: string;
+  readonly sanitizedHtmlBuf: Buffer | undefined;
+  readonly plannedRawBytes: number;
+  readonly plannedPreviewBytes: number;
+  readonly plannedDiskBytes: number;
+  readonly initialAttachments: readonly ReceiptAttachmentMeta[];
+}
+
+async function prepareReceiptCapture(input: InterceptReceiptInput): Promise<PreparedReceiptCapture> {
+  const { mail, gmail } = input;
+  const rawMsg = await gmail.getMessage(mail.id, 'raw').catch(() => undefined);
+  const rawMime = rawMsg?.raw ? Buffer.from(rawMsg.raw, 'base64url') : undefined;
+  const { cidImages, attachments } = await extractReceiptMedia(mail, rawMime, gmail);
+
+  const resolvedAssistantHost =
+    input.assistantHostname ??
+    (await readWebPolicy()
+      .then((policy) => (policy.status === 'enabled' ? policy.config.hostname : undefined))
+      .catch(() => undefined));
+
+  const links = extractReceiptLinks(mail.html, resolvedAssistantHost);
+  const scrubbedText = scrubReceiptTextForMain(mail.text);
+
+  // Pre-render sanitized preview so total planned disk bytes cover raw MIME, preview, and attachments.
+  const sanitizedHtmlBuf = mail.html
+    ? Buffer.from(
+        sanitizeReceiptHtml(mail.html, cidImages, {
+          ...(resolvedAssistantHost ? { assistantHostname: resolvedAssistantHost } : {}),
+        }),
+        'utf8',
+      )
+    : undefined;
+
+  const plannedRawBytes = rawMime && rawMime.byteLength <= MAX_RECEIPT_RAW_BYTES ? rawMime.byteLength : 0;
+  const plannedPreviewBytes = sanitizedHtmlBuf?.byteLength ?? 0;
+  const plannedAttachmentBytes = attachments.reduce((sum, att) => sum + att.bytes.byteLength, 0);
+  const plannedDiskBytes = plannedRawBytes + plannedPreviewBytes + plannedAttachmentBytes;
+
+  const initialAttachments: ReceiptAttachmentMeta[] = attachments.map((att) => ({
+    id: att.id,
+    name: att.name,
+    mimeType: att.mimeType,
+    size: att.bytes.byteLength,
+    savedLocally: false,
+  }));
+
+  return {
+    rawMime,
+    attachments,
+    links,
+    scrubbedText,
+    sanitizedHtmlBuf,
+    plannedRawBytes,
+    plannedPreviewBytes,
+    plannedDiskBytes,
+    initialAttachments,
+  };
+}
+
+async function stageAndFinalizeMatchedReceipt(params: {
+  readonly receiptId: string;
+  readonly prepared: PreparedReceiptCapture;
+  readonly rootDir: string | undefined;
+  readonly maxTotalBytes: number;
+  readonly at: Date;
+  readonly removeDir?: (dir: string) => Promise<void>;
+  readonly cleanExistingDir: boolean;
+}): Promise<void> {
+  const db = getDb();
+  const { receiptId, prepared, rootDir, maxTotalBytes, at, removeDir, cleanExistingDir } = params;
+
+  let rawMimePath: string | null = null;
+  let rawMimeBytes = 0;
+  let diskBytes = 0;
+  let sanitizedHtmlPath: string | null = null;
+  let finalAttachments: readonly ReceiptAttachmentMeta[] = prepared.initialAttachments;
+  let stagedReceiptDir: string | undefined;
+
+  try {
+    let withinQuota = false;
+    let receiptsRoot: string | undefined;
+    if (rootDir) {
+      receiptsRoot = browserReceiptsDir(rootDir);
+      await ensurePrivateDirectory(receiptsRoot);
+      withinQuota = await enforceReceiptStorageQuota(
+        receiptsRoot,
+        prepared.plannedDiskBytes,
+        maxTotalBytes,
+        at,
+        rootDir,
+        receiptId,
+        removeDir,
+      );
+    }
+
+    if (receiptsRoot && withinQuota && prepared.plannedDiskBytes > 0) {
+      const receiptDir = path.join(receiptsRoot, receiptId);
+      if (cleanExistingDir) {
+        await rm(receiptDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      stagedReceiptDir = receiptDir;
+      await ensurePrivateDirectory(receiptDir);
+
+      if (prepared.rawMime && prepared.plannedRawBytes > 0) {
+        const candidateRawPath = path.join(receiptDir, 'raw.eml');
+        await writePrivateFile(candidateRawPath, prepared.rawMime);
+        rawMimePath = candidateRawPath;
+        rawMimeBytes = prepared.plannedRawBytes;
+        diskBytes += prepared.plannedRawBytes;
+      }
+
+      if (prepared.sanitizedHtmlBuf) {
+        const previewPath = path.join(receiptDir, 'preview.html');
+        await writePrivateFile(previewPath, prepared.sanitizedHtmlBuf);
+        sanitizedHtmlPath = previewPath;
+        diskBytes += prepared.plannedPreviewBytes;
+      }
+
+      if (prepared.attachments.length > 0) {
+        const filesDir = path.join(receiptDir, 'files');
+        await ensurePrivateDirectory(filesDir);
+        const storedAttachments: ReceiptAttachmentMeta[] = [];
+        for (const att of prepared.attachments) {
+          const targetFile = path.join(filesDir, att.id);
+          await writePrivateFile(targetFile, att.bytes);
+          diskBytes += att.bytes.byteLength;
+          storedAttachments.push({
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            size: att.bytes.byteLength,
+            savedLocally: true,
+          });
+        }
+        finalAttachments = storedAttachments;
+      }
+    }
+
+    // Finalize the reservation in place (whether files were staged or metadata-only):
+    // flipping `disk_bytes` from RECEIPT_RESERVATION_PENDING_DISK_BYTES (-1) to >= 0 marks
+    // the row complete so subsequent replays skip re-staging.
+    await db.run(
+      `UPDATE gws_ea_browser_receipts
+       SET raw_mime_path = ?,
+           raw_mime_bytes = ?,
+           disk_bytes = ?,
+           sanitized_html_path = ?,
+           scrubbed_text = ?,
+           links_json = ?,
+           attachments_json = ?
+       WHERE id = ?`,
+      rawMimePath,
+      rawMimeBytes,
+      diskBytes,
+      sanitizedHtmlPath,
+      prepared.scrubbedText,
+      JSON.stringify(prepared.links),
+      JSON.stringify(finalAttachments),
+      receiptId,
+    );
+    stagedReceiptDir = undefined;
+  } catch (error) {
+    if (stagedReceiptDir) {
+      await rm(stagedReceiptDir, { recursive: true, force: true }).catch(() => undefined);
+      stagedReceiptDir = undefined;
+    }
+    await db
+      .run(
+        `DELETE FROM gws_ea_browser_receipts
+         WHERE id = ? AND disk_bytes < 0 AND main_notified_at IS NULL AND proof_recorded_at IS NULL`,
+        receiptId,
+      )
+      .catch(() => undefined);
+    throw error;
+  }
+}
+
 async function completeMatchedReceiptPostCommit(receiptId: string, at: Date, expectedEpoch?: number): Promise<void> {
   const db = getDb();
   const row = await db.get<BrowserReceiptDbRow>('SELECT * FROM gws_ea_browser_receipts WHERE id = ?', receiptId);
-  if (!row || row.matched_status !== 'matched' || !row.errand_id) return;
+  if (!row || row.matched_status !== 'matched' || !row.errand_id || row.disk_bytes < 0) return;
 
   const errand = await db.get<
     Pick<BrowserErrandRow, 'id' | 'title' | 'control_epoch' | 'effect_state'> & {
@@ -1345,16 +1544,107 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
     await pendingAdmission;
   }
 
-  const existing = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status'>>(
-    'SELECT id, errand_id, matched_status FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+  const existing = await db.get<
+    Pick<
+      BrowserReceiptDbRow,
+      'id' | 'errand_id' | 'matched_status' | 'disk_bytes' | 'proof_attempt_id' | 'recipient_address'
+    >
+  >(
+    `SELECT id, errand_id, matched_status, disk_bytes, proof_attempt_id, recipient_address
+     FROM gws_ea_browser_receipts
+     WHERE gmail_message_id = ?`,
     mail.id,
   );
   if (existing) {
-    if (existing.matched_status === 'matched' && existing.errand_id) {
-      await completeMatchedReceiptPostCommit(existing.id, at);
-      return { kind: 'captured', receiptId: existing.id, errandId: existing.errand_id };
+    if (!isPendingReceiptReservation(existing)) {
+      if (existing.matched_status === 'matched' && existing.errand_id) {
+        await completeMatchedReceiptPostCommit(existing.id, at);
+        return { kind: 'captured', receiptId: existing.id, errandId: existing.errand_id };
+      }
+      return { kind: 'unmatched-recorded', receiptId: existing.id };
     }
-    return { kind: 'unmatched-recorded', receiptId: existing.id };
+
+    // Unfinished reservation left behind by an earlier DB/staging outage: finish staging and
+    // finalize the existing row in place rather than returning `captured` without files.
+    const prepared = await prepareReceiptCapture(input);
+    const rootDir = input.browserRootDir ?? browserRoot();
+    const resumed = await runSerializedReceiptAdmission(mail.id, async () => {
+      const current = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status' | 'disk_bytes'>>(
+        'SELECT id, errand_id, matched_status, disk_bytes FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+        mail.id,
+      );
+      if (current && !isPendingReceiptReservation(current)) {
+        return { kind: 'already-finalized' as const, row: current };
+      }
+
+      let targetReceiptId = current?.id ?? existing.id;
+      let targetErrandId = current?.errand_id ?? existing.errand_id;
+      if (!current) {
+        try {
+          await db.run(
+            `INSERT INTO gws_ea_browser_receipts (
+               id, errand_id, matched_status, gmail_message_id, rfc822_message_id,
+               merchant_domain, sender_address, recipient_address, subject, received_at,
+               raw_mime_path, raw_mime_bytes, disk_bytes, sanitized_html_path, scrubbed_text,
+               links_json, attachments_json, proof_attempt_id, proof_recorded_at, main_notified_at, created_at
+             ) VALUES (?, ?, 'matched', ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?)`,
+            targetReceiptId,
+            targetErrandId,
+            mail.id,
+            mail.rfcMessageId ?? null,
+            senderSite,
+            verdict.address,
+            existing.recipient_address,
+            oneLine(mail.subject) || 'Confirmation',
+            (mail.receivedAt ?? at).toISOString(),
+            RECEIPT_RESERVATION_PENDING_DISK_BYTES,
+            prepared.scrubbedText,
+            JSON.stringify(prepared.links),
+            JSON.stringify(prepared.initialAttachments),
+            existing.proof_attempt_id,
+            at.toISOString(),
+          );
+        } catch (error) {
+          if (isUniqueViolation(error)) {
+            const race = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status' | 'disk_bytes'>>(
+              'SELECT id, errand_id, matched_status, disk_bytes FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+              mail.id,
+            );
+            if (race && isPendingReceiptReservation(race)) {
+              targetReceiptId = race.id;
+              targetErrandId = race.errand_id;
+            } else {
+              return { kind: 'already-finalized' as const, row: race };
+            }
+          } else {
+            throw error;
+          }
+        }
+      }
+
+      await stageAndFinalizeMatchedReceipt({
+        receiptId: targetReceiptId,
+        prepared,
+        rootDir,
+        maxTotalBytes: input.maxTotalBytes ?? MAX_RECEIPTS_TOTAL_BYTES,
+        at,
+        removeDir: input.removeDir,
+        cleanExistingDir: true,
+      });
+      return { kind: 'finalized' as const, receiptId: targetReceiptId, errandId: targetErrandId };
+    });
+
+    if (resumed.kind === 'already-finalized') {
+      const row = resumed.row;
+      if (row && row.matched_status === 'matched' && row.errand_id) {
+        await completeMatchedReceiptPostCommit(row.id, at);
+        return { kind: 'captured', receiptId: row.id, errandId: row.errand_id };
+      }
+      return { kind: 'unmatched-recorded', receiptId: row?.id ?? existing.id };
+    }
+
+    await completeMatchedReceiptPostCommit(resumed.receiptId, at);
+    return { kind: 'captured', receiptId: resumed.receiptId, errandId: resumed.errandId };
   }
 
   const profile = (await db.hasTable('gws_ea_profile')) ? await getGwsEaProfile() : undefined;
@@ -1391,33 +1681,7 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
     }
 
     const receiptId = `rcpt-${randomUUID().replace(/-/gu, '').slice(0, 16)}`;
-    const rawMsg = await input.gmail.getMessage(mail.id, 'raw').catch(() => undefined);
-    const rawMime = rawMsg?.raw ? Buffer.from(rawMsg.raw, 'base64url') : undefined;
-    const { cidImages, attachments } = await extractReceiptMedia(mail, rawMime, input.gmail);
-
-    const resolvedAssistantHost =
-      input.assistantHostname ??
-      (await readWebPolicy()
-        .then((policy) => (policy.status === 'enabled' ? policy.config.hostname : undefined))
-        .catch(() => undefined));
-
-    const links = extractReceiptLinks(mail.html, resolvedAssistantHost);
-    const scrubbedText = scrubReceiptTextForMain(mail.text);
-
-    // Pre-render sanitized preview so total planned disk bytes cover raw MIME, preview, and attachments.
-    const sanitizedHtmlBuf = mail.html
-      ? Buffer.from(
-          sanitizeReceiptHtml(mail.html, cidImages, {
-            ...(resolvedAssistantHost ? { assistantHostname: resolvedAssistantHost } : {}),
-          }),
-          'utf8',
-        )
-      : undefined;
-
-    const plannedRawBytes = rawMime && rawMime.byteLength <= MAX_RECEIPT_RAW_BYTES ? rawMime.byteLength : 0;
-    const plannedPreviewBytes = sanitizedHtmlBuf?.byteLength ?? 0;
-    const plannedAttachmentBytes = attachments.reduce((sum, att) => sum + att.bytes.byteLength, 0);
-    const plannedDiskBytes = plannedRawBytes + plannedPreviewBytes + plannedAttachmentBytes;
+    const prepared = await prepareReceiptCapture(input);
 
     // Proof requires unambiguous errand match, explicit verifiable reference belonging to the current
     // unresolved attempt (never an earlier/other attempt), positive confirmation, committed merchant
@@ -1435,17 +1699,13 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
       }
     }
 
-    const initialAttachments: ReceiptAttachmentMeta[] = attachments.map((att) => ({
-      id: att.id,
-      name: att.name,
-      mimeType: att.mimeType,
-      size: att.bytes.byteLength,
-      savedLocally: false,
-    }));
-
     const rootDir = input.browserRootDir ?? browserRoot();
     const admission = await runSerializedReceiptAdmission(mail.id, async () => {
-      // Claim the Gmail message ID in SQLite BEFORE checking quota or evicting any existing files.
+      // Claim the Gmail message ID in SQLite with a pending reservation marker BEFORE checking
+      // quota or evicting any existing files.
+      let targetReceiptId = receiptId;
+      let targetErrandId = matched.id;
+      let adoptedPending = false;
       try {
         await db.run(
           `INSERT INTO gws_ea_browser_receipts (
@@ -1453,7 +1713,7 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
              merchant_domain, sender_address, recipient_address, subject, received_at,
              raw_mime_path, raw_mime_bytes, disk_bytes, sanitized_html_path, scrubbed_text,
              links_json, attachments_json, proof_attempt_id, proof_recorded_at, main_notified_at, created_at
-           ) VALUES (?, ?, 'matched', ?, ?, ?, ?, ?, ?, ?, NULL, 0, 0, NULL, ?, ?, ?, ?, NULL, NULL, ?)`,
+           ) VALUES (?, ?, 'matched', ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, NULL, ?, ?, ?, ?, NULL, NULL, ?)`,
           receiptId,
           matched.id,
           mail.id,
@@ -1463,118 +1723,45 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
           recipientAddress,
           oneLine(mail.subject) || 'Confirmation',
           (mail.receivedAt ?? at).toISOString(),
-          scrubbedText,
-          JSON.stringify(links),
-          JSON.stringify(initialAttachments),
+          RECEIPT_RESERVATION_PENDING_DISK_BYTES,
+          prepared.scrubbedText,
+          JSON.stringify(prepared.links),
+          JSON.stringify(prepared.initialAttachments),
           pendingProofAttemptId,
           at.toISOString(),
         );
       } catch (error) {
         if (isUniqueViolation(error)) {
-          return { kind: 'duplicate' as const };
+          const race = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status' | 'disk_bytes'>>(
+            'SELECT id, errand_id, matched_status, disk_bytes FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+            mail.id,
+          );
+          if (race && isPendingReceiptReservation(race)) {
+            targetReceiptId = race.id;
+            targetErrandId = race.errand_id;
+            adoptedPending = true;
+          } else {
+            return { kind: 'duplicate' as const, race };
+          }
+        } else {
+          throw error;
         }
-        throw error;
       }
 
-      let rawMimePath: string | null = null;
-      let rawMimeBytes = 0;
-      let diskBytes = 0;
-      let sanitizedHtmlPath: string | null = null;
-      const storedAttachments: ReceiptAttachmentMeta[] = [];
-      let stagedReceiptDir: string | undefined;
-
-      try {
-        let withinQuota = false;
-        let receiptsRoot: string | undefined;
-        if (rootDir) {
-          receiptsRoot = browserReceiptsDir(rootDir);
-          await ensurePrivateDirectory(receiptsRoot);
-          withinQuota = await enforceReceiptStorageQuota(
-            receiptsRoot,
-            plannedDiskBytes,
-            input.maxTotalBytes ?? MAX_RECEIPTS_TOTAL_BYTES,
-            at,
-            rootDir,
-            receiptId,
-            input.removeDir,
-          );
-        }
-
-        if (receiptsRoot && withinQuota && plannedDiskBytes > 0) {
-          const receiptDir = path.join(receiptsRoot, receiptId);
-          stagedReceiptDir = receiptDir;
-          await ensurePrivateDirectory(receiptDir);
-
-          if (rawMime && plannedRawBytes > 0) {
-            const candidateRawPath = path.join(receiptDir, 'raw.eml');
-            await writePrivateFile(candidateRawPath, rawMime);
-            rawMimePath = candidateRawPath;
-            rawMimeBytes = plannedRawBytes;
-            diskBytes += plannedRawBytes;
-          }
-
-          if (sanitizedHtmlBuf) {
-            const previewPath = path.join(receiptDir, 'preview.html');
-            await writePrivateFile(previewPath, sanitizedHtmlBuf);
-            sanitizedHtmlPath = previewPath;
-            diskBytes += plannedPreviewBytes;
-          }
-
-          if (attachments.length > 0) {
-            const filesDir = path.join(receiptDir, 'files');
-            await ensurePrivateDirectory(filesDir);
-            for (const att of attachments) {
-              const targetFile = path.join(filesDir, att.id);
-              await writePrivateFile(targetFile, att.bytes);
-              diskBytes += att.bytes.byteLength;
-              storedAttachments.push({
-                id: att.id,
-                name: att.name,
-                mimeType: att.mimeType,
-                size: att.bytes.byteLength,
-                savedLocally: true,
-              });
-            }
-          }
-
-          await db.run(
-            `UPDATE gws_ea_browser_receipts
-             SET raw_mime_path = ?,
-                 raw_mime_bytes = ?,
-                 disk_bytes = ?,
-                 sanitized_html_path = ?,
-                 attachments_json = ?
-             WHERE id = ?`,
-            rawMimePath,
-            rawMimeBytes,
-            diskBytes,
-            sanitizedHtmlPath,
-            JSON.stringify(storedAttachments),
-            receiptId,
-          );
-          stagedReceiptDir = undefined;
-        }
-        return { kind: 'inserted' as const };
-      } catch (error) {
-        if (stagedReceiptDir) {
-          await rm(stagedReceiptDir, { recursive: true, force: true }).catch(() => undefined);
-          stagedReceiptDir = undefined;
-        }
-        await db
-          .run(
-            'DELETE FROM gws_ea_browser_receipts WHERE id = ? AND main_notified_at IS NULL AND proof_recorded_at IS NULL',
-            receiptId,
-          )
-          .catch(() => undefined);
-        throw error;
-      }
+      await stageAndFinalizeMatchedReceipt({
+        receiptId: targetReceiptId,
+        prepared,
+        rootDir,
+        maxTotalBytes: input.maxTotalBytes ?? MAX_RECEIPTS_TOTAL_BYTES,
+        at,
+        removeDir: input.removeDir,
+        cleanExistingDir: adoptedPending,
+      });
+      return { kind: 'inserted' as const, receiptId: targetReceiptId, errandId: targetErrandId, adoptedPending };
     });
 
     if (admission.kind === 'duplicate') {
-      const race = await db.get<Pick<BrowserReceiptDbRow, 'id' | 'errand_id' | 'matched_status'>>(
-        'SELECT id, errand_id, matched_status FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
-        mail.id,
-      );
+      const race = admission.race;
       if (race && race.matched_status === 'matched' && race.errand_id) {
         await completeMatchedReceiptPostCommit(race.id, at);
         return { kind: 'captured', receiptId: race.id, errandId: race.errand_id };
@@ -1582,8 +1769,12 @@ export async function interceptBrowserReceiptMail(input: InterceptReceiptInput):
       return { kind: 'unmatched-recorded', receiptId: race?.id ?? receiptId };
     }
 
-    await completeMatchedReceiptPostCommit(receiptId, at, matched.control_epoch);
-    return { kind: 'captured', receiptId, errandId: matched.id };
+    await completeMatchedReceiptPostCommit(
+      admission.receiptId,
+      at,
+      admission.adoptedPending ? undefined : matched.control_epoch,
+    );
+    return { kind: 'captured', receiptId: admission.receiptId, errandId: admission.errandId };
   }
 
   // Case 2: Unmatched automated confirmation mail (delayed or cross-domain) -> 30-day principal-only header recovery index.
@@ -1752,7 +1943,11 @@ async function getScopedReceiptRow<T extends Record<string, unknown>>(
         receiptId,
         at.toISOString(),
       )
-    : db.get<T>(`SELECT ${columns} FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ?`, receiptId, scope);
+    : db.get<T>(
+        `SELECT ${columns} FROM gws_ea_browser_receipts WHERE id = ? AND errand_id = ? AND disk_bytes >= 0`,
+        receiptId,
+        scope,
+      );
 }
 
 export async function hasReceiptInScope(scope: string, receiptId: string, at: Date = new Date()): Promise<boolean> {

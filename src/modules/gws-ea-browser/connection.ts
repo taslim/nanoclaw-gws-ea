@@ -165,7 +165,7 @@ export async function connectChrome(
       await documentGate(attached);
       check();
       const session = await attached.newBrowserCDPSession();
-      await applyChromeContextPolicy(session);
+      await applyChromeContextPolicy(session, undefined, { signal });
       check();
       let closing: Promise<void> | undefined;
       return {
@@ -227,13 +227,57 @@ export async function connectChrome(
   }
 }
 
-/** Permissions and download denial are scoped to this native context, never borrowed from another. */
-export async function applyChromeContextPolicy(session: CDPSession, browserContextId?: string): Promise<void> {
-  const scope = browserContextId ? { browserContextId } : {};
-  for (const name of ['clipboard-read', 'clipboard-write', 'local-network-access', 'notifications']) {
-    await session.send('Browser.setPermission', { permission: { name }, setting: 'denied', ...scope });
+const CHROME_POLICY_COMMAND_TIMEOUT_MS = 2_500;
+
+export interface ChromeContextPolicyOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+async function sendCdpCommandWithBounds<T>(operation: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  void operation.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Chrome context policy command timed out')), timeoutMs);
+        timer.unref();
+        if (signal) {
+          onAbort = () => reject(new Error('Chrome context policy command aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
-  await session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope });
+}
+
+/** Permissions and download denial are scoped to this native context, never borrowed from another. */
+export async function applyChromeContextPolicy(
+  session: CDPSession,
+  browserContextId?: string,
+  options?: ChromeContextPolicyOptions,
+): Promise<void> {
+  const scope = browserContextId ? { browserContextId } : {};
+  const timeoutMs = options?.timeoutMs ?? CHROME_POLICY_COMMAND_TIMEOUT_MS;
+  const signal = options?.signal;
+  for (const name of ['clipboard-read', 'clipboard-write', 'local-network-access', 'notifications']) {
+    await sendCdpCommandWithBounds(
+      session.send('Browser.setPermission', { permission: { name }, setting: 'denied', ...scope }),
+      timeoutMs,
+      signal,
+    );
+  }
+  await sendCdpCommandWithBounds(
+    session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope }),
+    timeoutMs,
+    signal,
+  );
 }
 
 export interface CreateBackgroundPageHooks {
