@@ -1193,9 +1193,7 @@ export class ErrandCockpitManager {
     }
     const activeModal =
       cockpit.switchState.status === 'idle' ? (getModalController(cockpit.page)?.publicStates()[0] ?? null) : null;
-    if (activeModal) {
-      sendJson(ws, { type: 'modal', modal: activeModal });
-    }
+    sendJson(ws, { type: 'modal', modal: activeModal });
 
     ws.on('pong', () => {
       client.awaitingPong = false;
