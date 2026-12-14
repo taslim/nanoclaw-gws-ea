@@ -1,5 +1,5 @@
 ---- MODULE BrowserErrandSafety ----
-EXTENDS Naturals
+EXTENDS Integers
 
 CONSTANTS
   GuardJudgeRecheck,
@@ -20,10 +20,15 @@ VARIABLES
   judgeEpoch,        \* captured control epoch at judge start
   judgeNavEpoch,     \* captured navEpoch at judge start
   decisionEpoch,     \* captured epoch when decision card posted
+  pendingReplyEpoch, \* -1 when idle, else epoch of the decision card the principal started replying to
+  linkFillEpoch,     \* captured control epoch when Link fill was authorized
+  linkFillNavEpoch,  \* captured navEpoch when Link fill was authorized
   payState,          \* "none" | "awaiting_link" | "approved_ready" | "committing_pre" | "committing_post" | "settled" | "unconfirmed" | "aborted"
   effectState,       \* "none" | "unknown" | "confirmed" (logical effect persisted independent of job/tab/watch)
   watchState,        \* "armed" | "triggered" | "done"
   principalTouched,  \* BOOLEAN: whether principal interacted during takeover
+  reconnectedFromFreeze, \* BOOLEAN: whether PrincipalReconnects has fired
+  judgedCommitExecuted,  \* BOOLEAN: whether ExecuteJudgedCommit has fired
   charges,           \* 0..2 number of irreversible payment submissions
   unconfirmedJudgeCharge, \* BOOLEAN: judged commit charged without principal confirmation
   staleExec,         \* BOOLEAN: agent executed after epoch/nav/mandate drift
@@ -31,8 +36,9 @@ VARIABLES
   stolenControl      \* BOOLEAN: agent or watch resumed while principal frozen/interrupted/active
 
 vars == <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-          decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-          unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+          decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+          payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+          charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalControllers == {"principal_claiming", "principal", "principal_frozen", "principal_paused", "principal_interrupted"}
 
@@ -46,10 +52,15 @@ Init ==
   /\ judgeEpoch = 0
   /\ judgeNavEpoch = 0
   /\ decisionEpoch = 0
+  /\ pendingReplyEpoch = -1
+  /\ linkFillEpoch = 0
+  /\ linkFillNavEpoch = 0
   /\ payState = "none"
   /\ effectState = "none"
   /\ watchState = "armed"
   /\ principalTouched = FALSE
+  /\ reconnectedFromFreeze = FALSE
+  /\ judgedCommitExecuted = FALSE
   /\ charges = 0
   /\ unconfirmedJudgeCharge = FALSE
   /\ staleExec = FALSE
@@ -61,15 +72,17 @@ PageMutates ==
   /\ navEpoch = 0
   /\ navEpoch' = 1
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 NarrowMandate ==
   /\ mandate = "spend_ok"
   /\ mandate' = "no_spend"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* --- Structured Decision Flow & Chat-vs-Takeover CAS Race ---
 AskDecision ==
@@ -78,16 +91,40 @@ AskDecision ==
   /\ controller' = "awaiting_decision"
   /\ decisionEpoch' = epoch
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+
+StartDecisionReply ==
+  /\ controller = "awaiting_decision"
+  /\ pendingReplyEpoch = -1
+  /\ pendingReplyEpoch' = decisionEpoch
+  /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
+                 decisionEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+
+DiscardStaleDecisionReply ==
+  /\ pendingReplyEpoch # -1
+  /\ (controller # "awaiting_decision" \/ pendingReplyEpoch # epoch \/ pendingReplyEpoch # decisionEpoch)
+  /\ pendingReplyEpoch' = -1
+  /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
+                 decisionEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 AnswerDecision ==
   /\ controller = "awaiting_decision"
+  /\ pendingReplyEpoch # -1
   /\ epoch = decisionEpoch
+  /\ (~GuardJudgeRecheck \/ (pendingReplyEpoch = epoch /\ pendingReplyEpoch = decisionEpoch))
+  /\ staleExec' = (staleExec \/ pendingReplyEpoch # epoch \/ pendingReplyEpoch # decisionEpoch)
   /\ controller' = "agent"
+  /\ pendingReplyEpoch' = -1
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, secretExposed, stolenControl>>
 
 \* --- Escalate-Only Multimodal Alignment Judge (Principal Context Saved-Card Commit) ---
 StartJudge ==
@@ -99,16 +136,18 @@ StartJudge ==
   /\ judgeState' = "judging"
   /\ judgeEpoch' = epoch
   /\ judgeNavEpoch' = navEpoch
-  /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, decisionEpoch, payState,
-                 effectState, watchState, principalTouched, charges, unconfirmedJudgeCharge,
+  /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, decisionEpoch, pendingReplyEpoch,
+                 linkFillEpoch, linkFillNavEpoch, payState, effectState, watchState, principalTouched,
+                 reconnectedFromFreeze, judgedCommitExecuted, charges, unconfirmedJudgeCharge,
                  staleExec, secretExposed, stolenControl>>
 
 JudgeEscalatesCommit ==
   /\ judgeState = "judging"
   /\ judgeState' = "escalated"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalConfirmsCommit ==
   /\ judgeState = "escalated"
@@ -118,16 +157,18 @@ PrincipalConfirmsCommit ==
   /\ mandate = "spend_ok"
   /\ judgeState' = "confirmed"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 JudgeAutoAllowsUnsafe ==
   /\ ~GuardJudgeEscalateOnly
   /\ judgeState = "judging"
   /\ judgeState' = "allowed_unsafe"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 ExecuteJudgedCommit ==
   /\ judgeState \in {"confirmed", "allowed_unsafe"}
@@ -135,21 +176,24 @@ ExecuteJudgedCommit ==
   /\ charges < 2
   /\ staleExec' = (staleExec \/ controller # "agent" \/ epoch # judgeEpoch \/ navEpoch # judgeNavEpoch \/ mandate # "spend_ok")
   /\ unconfirmedJudgeCharge' = (unconfirmedJudgeCharge \/ judgeState = "allowed_unsafe")
+  /\ judgedCommitExecuted' = TRUE
   /\ judgeState' = "idle"
   /\ payState' = "settled"
   /\ effectState' = "confirmed"
   /\ charges' = charges + 1
   /\ watchState' = "done"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, principalTouched, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 principalTouched, reconnectedFromFreeze, secretExposed, stolenControl>>
 
 AbortStaleJudge ==
   /\ judgeState \in {"judging", "escalated", "confirmed", "allowed_unsafe"}
   /\ (controller # "agent" \/ epoch # judgeEpoch \/ navEpoch # judgeNavEpoch \/ mandate # "spend_ok")
   /\ judgeState' = "idle"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* --- External Link Payment Poller Lifecycle ---
 StartLinkPayment ==
@@ -160,43 +204,60 @@ StartLinkPayment ==
   /\ judgeState = "idle"
   /\ payState' = "awaiting_link"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 LinkPollerApproves ==
   /\ payState = "awaiting_link"
   /\ payState' = "approved_ready"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 LinkBeginFill ==
   /\ payState = "approved_ready"
   /\ (~GuardRevokeBeforeTakeover \/ (controller = "agent" /\ mandate = "spend_ok"))
   /\ payState' = "committing_pre"
+  /\ linkFillEpoch' = epoch
+  /\ linkFillNavEpoch' = navEpoch
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, effectState, watchState, principalTouched,
+                 reconnectedFromFreeze, judgedCommitExecuted, charges, unconfirmedJudgeCharge,
+                 staleExec, secretExposed, stolenControl>>
+
+AbortStaleLinkFill ==
+  /\ payState = "committing_pre"
+  /\ (controller # "agent" \/ epoch # linkFillEpoch \/ navEpoch # linkFillNavEpoch \/ mandate # "spend_ok")
+  /\ payState' = "aborted"
+  /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 LinkPressSubmit ==
   /\ payState = "committing_pre"
-  /\ (~GuardRevokeBeforeTakeover \/ (controller = "agent" /\ mandate = "spend_ok"))
+  /\ (~GuardRevokeBeforeTakeover \/ (controller = "agent" /\ epoch = linkFillEpoch /\ navEpoch = linkFillNavEpoch /\ mandate = "spend_ok"))
   /\ charges < 2
   /\ payState' = "committing_post"
   /\ effectState' = "unknown"
   /\ charges' = charges + 1
   /\ watchState' = "done"
-  /\ staleExec' = (staleExec \/ mandate # "spend_ok")
+  /\ staleExec' = (staleExec \/ controller # "agent" \/ epoch # linkFillEpoch \/ navEpoch # linkFillNavEpoch \/ mandate # "spend_ok")
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, principalTouched, unconfirmedJudgeCharge, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 unconfirmedJudgeCharge, secretExposed, stolenControl>>
 
 LinkPostSettle ==
   /\ payState = "committing_post"
   /\ payState' \in {"settled", "unconfirmed"}
   /\ effectState' = IF payState' = "settled" THEN "confirmed" ELSE "unknown"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* --- Anytime Takeover, Abort Claim, Pause, Freeze, Crash, and Handback ---
 RequestTakeControl ==
@@ -206,8 +267,9 @@ RequestTakeControl ==
   /\ controller' = "principal_claiming"
   /\ epoch' = epoch + 1
   /\ UNCHANGED <<mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 AbortPrincipalClaim ==
   /\ controller = "principal_claiming"
@@ -215,16 +277,18 @@ AbortPrincipalClaim ==
   /\ controller' = claimReturnTo
   /\ decisionEpoch' = IF claimReturnTo = "awaiting_decision" THEN epoch ELSE decisionEpoch
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 RevokePrePressPayment ==
   /\ controller = "principal_claiming"
   /\ payState \in {"awaiting_link", "approved_ready", "committing_pre"}
   /\ payState' = "aborted"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 GrantPrincipalControl ==
   /\ controller = "principal_claiming"
@@ -233,22 +297,25 @@ GrantPrincipalControl ==
   /\ secretExposed' = (secretExposed \/ payState = "committing_pre")
   /\ controller' = "principal"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, stolenControl>>
 
 PrincipalPause ==
   /\ controller = "principal"
   /\ controller' = "principal_paused"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalResumeFromPause ==
   /\ controller = "principal_paused"
   /\ controller' = "principal"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* Private manual checkout: host does NOT see whether payment succeeded; sets principalTouched and unknown logical effect on touch
 PrincipalManualPay ==
@@ -260,7 +327,9 @@ PrincipalManualPay ==
   /\ charges' = charges + 1
   /\ watchState' = "done"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, reconnectedFromFreeze, judgedCommitExecuted,
+                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalCompletes3DS ==
   /\ controller = "principal"
@@ -269,7 +338,9 @@ PrincipalCompletes3DS ==
   /\ payState' = "settled"
   /\ effectState' = "confirmed"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, charges, watchState, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 charges, watchState, reconnectedFromFreeze, judgedCommitExecuted,
+                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalDisconnects ==
   /\ controller = "principal"
@@ -277,15 +348,18 @@ PrincipalDisconnects ==
   /\ controller' = "principal_frozen"
   /\ epoch' = epoch + 1
   /\ UNCHANGED <<claimReturnTo, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalReconnects ==
   /\ controller = "principal_frozen"
   /\ controller' = "principal"
+  /\ reconnectedFromFreeze' = TRUE
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 FreezeAutoExpiresUnsafe ==
   /\ ~GuardNoAutoReturnOnFreeze
@@ -293,15 +367,17 @@ FreezeAutoExpiresUnsafe ==
   /\ controller' = "agent"
   /\ stolenControl' = TRUE
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed>>
 
 HostOrChromeCrash ==
   /\ controller \in {"principal", "principal_frozen", "principal_paused"}
   /\ controller' = "principal_interrupted"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 HandbackContinue ==
   /\ controller = "principal"
@@ -309,8 +385,9 @@ HandbackContinue ==
   /\ epoch' = epoch + 1
   /\ controller' = IF GuardReconcileAfterTakeover /\ principalTouched THEN "reconciling" ELSE "agent"
   /\ UNCHANGED <<claimReturnTo, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* Reconciliation with realistic FALSE-NEGATIVE exit:
 \* Even if the page looks blank / lacks visible confirmation, effectState stays "unknown" (blocking retry)
@@ -323,7 +400,9 @@ ReconcileSeesConfirmed ==
   /\ controller' = "completed"
   /\ principalTouched' = FALSE
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, watchState, charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 watchState, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 ReconcileFalseNegative ==
   /\ controller = "reconciling"
@@ -332,23 +411,27 @@ ReconcileFalseNegative ==
   /\ principalTouched' = FALSE
   /\ effectState' = IF GuardUnknownBlocksRetry THEN effectState ELSE "none"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, watchState, charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, watchState, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 PrincipalDisposesUnknown ==
   /\ effectState = "unknown"
   /\ charges = 0 \* principal explicitly confirms they did NOT pay
   /\ effectState' = "none"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 HandbackFinished ==
   /\ controller \in {"principal", "principal_frozen", "principal_paused", "principal_interrupted"}
   /\ controller' = "completed"
   /\ watchState' = "done"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 \* --- Reimagined Generic Availability Watch ---
 WatchFires ==
@@ -358,8 +441,9 @@ WatchFires ==
   /\ watchState' = "triggered"
   /\ controller' = IF controller \in PrincipalControllers THEN "agent" ELSE controller
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed>>
 
 WatchReArmsAfterFalseWake ==
   /\ watchState = "triggered"
@@ -368,8 +452,9 @@ WatchReArmsAfterFalseWake ==
   /\ effectState = "none"
   /\ watchState' = "armed"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 AgentCompletesErrand ==
   /\ controller = "agent"
@@ -378,22 +463,24 @@ AgentCompletesErrand ==
   /\ controller' = "completed"
   /\ watchState' = "done"
   /\ UNCHANGED <<claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, payState, effectState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 payState, effectState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 RevokeOnMandateNarrow ==
   /\ mandate = "no_spend"
   /\ payState \in {"awaiting_link", "approved_ready", "committing_pre"}
   /\ payState' = "aborted"
   /\ UNCHANGED <<controller, claimReturnTo, epoch, mandate, navEpoch, judgeState, judgeEpoch, judgeNavEpoch,
-                 decisionEpoch, effectState, watchState, principalTouched, charges,
-                 unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
+                 decisionEpoch, pendingReplyEpoch, linkFillEpoch, linkFillNavEpoch,
+                 effectState, watchState, principalTouched, reconnectedFromFreeze, judgedCommitExecuted,
+                 charges, unconfirmedJudgeCharge, staleExec, secretExposed, stolenControl>>
 
 Next ==
   \/ PageMutates \/ NarrowMandate
-  \/ AskDecision \/ AnswerDecision
+  \/ AskDecision \/ StartDecisionReply \/ DiscardStaleDecisionReply \/ AnswerDecision
   \/ StartJudge \/ JudgeEscalatesCommit \/ PrincipalConfirmsCommit \/ JudgeAutoAllowsUnsafe \/ ExecuteJudgedCommit \/ AbortStaleJudge
-  \/ StartLinkPayment \/ LinkPollerApproves \/ LinkBeginFill \/ LinkPressSubmit \/ LinkPostSettle
+  \/ StartLinkPayment \/ LinkPollerApproves \/ LinkBeginFill \/ AbortStaleLinkFill \/ LinkPressSubmit \/ LinkPostSettle
   \/ RequestTakeControl \/ AbortPrincipalClaim \/ RevokePrePressPayment \/ RevokeOnMandateNarrow \/ GrantPrincipalControl
   \/ PrincipalPause \/ PrincipalResumeFromPause
   \/ PrincipalManualPay \/ PrincipalCompletes3DS
@@ -416,9 +503,9 @@ NoAgentBeforeReconcile == ~(controller = "agent" /\ principalTouched)
 \* --- Reachability (negated invariants) ---
 NeverReach3DS == ~(controller = "principal" /\ payState = "committing_post")
 NeverReachReconcile == controller # "reconciling"
-NeverReachFrozenReconnect == ~(controller = "principal" /\ epoch = 2)
+NeverReachFrozenReconnect == ~(controller = "principal" /\ reconnectedFromFreeze)
 NeverReachWatchTrigger == watchState # "triggered"
-NeverReachJudgedCommit == ~(charges = 1 /\ payState = "settled" /\ ~principalTouched)
+NeverReachJudgedCommit == ~(judgedCommitExecuted /\ charges = 1 /\ payState = "settled" /\ ~principalTouched)
 NeverReachDecisionOrPause == ~(controller \in {"awaiting_decision", "principal_paused"})
 NeverReachUnknownBlocked == ~(controller = "agent" /\ effectState = "unknown" /\ charges = 1)
 ====

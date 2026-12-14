@@ -369,6 +369,7 @@ export const browserErrandsMigration: BrowserMigration = {
         judge_in_flight INTEGER NOT NULL DEFAULT 0 CHECK(judge_in_flight IN (0,1)),
         input_draining INTEGER NOT NULL DEFAULT 0 CHECK(input_draining IN (0,1)),
         effect_state TEXT NOT NULL DEFAULT 'none' CHECK(effect_state IN ('none','unknown','confirmed')),
+        effect_attempt_id TEXT,
         effect_proof_json TEXT,
         principal_profile_lease TEXT CHECK(principal_profile_lease IS NULL OR principal_profile_lease IN ('assistant','principal')),
         waiting_for_profile INTEGER NOT NULL DEFAULT 0 CHECK(waiting_for_profile IN (0,1)),
@@ -390,23 +391,62 @@ export const browserErrandsMigration: BrowserMigration = {
         mandate_revision INTEGER NOT NULL,
         kind TEXT NOT NULL CHECK(kind IN ('decide','judge_confirm','takeover_prompt','unknown_disposition')),
         status TEXT NOT NULL CHECK(status IN ('open','answered','superseded','withdrawn','expired')),
-        approval_id TEXT UNIQUE, prompt_json TEXT NOT NULL, binding_json TEXT, answer_json TEXT,
-        expires_at TEXT, created_at TEXT NOT NULL, decided_at TEXT
+        approval_id TEXT UNIQUE,
+        prompt_json TEXT NOT NULL,
+        binding_json TEXT,
+        answer_json TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        decided_at TEXT,
+        wake_delivered_at TEXT
       );
       CREATE UNIQUE INDEX gws_ea_browser_open_decision ON gws_ea_browser_decisions(errand_id) WHERE status = 'open';
       CREATE INDEX gws_ea_browser_decisions_errand ON gws_ea_browser_decisions(errand_id, created_at);
       CREATE TABLE gws_ea_browser_receipts (
         id TEXT PRIMARY KEY, errand_id TEXT REFERENCES gws_ea_browser_errands(id),
         matched_status TEXT NOT NULL CHECK(matched_status IN ('matched','unmatched')),
-        gmail_message_id TEXT NOT NULL UNIQUE, rfc822_message_id TEXT, merchant_domain TEXT NOT NULL,
-        sender_address TEXT NOT NULL, recipient_address TEXT NOT NULL, subject TEXT NOT NULL, received_at TEXT NOT NULL,
-        raw_mime_path TEXT, raw_mime_bytes INTEGER NOT NULL DEFAULT 0, sanitized_html_path TEXT,
-        scrubbed_text TEXT NOT NULL, links_json TEXT NOT NULL DEFAULT '[]', attachments_json TEXT NOT NULL DEFAULT '[]',
-        forward_target_email TEXT, forward_rfc822_message_id TEXT, forward_message_id TEXT, forwarded_at TEXT,
-        created_at TEXT NOT NULL, expires_at TEXT
+        gmail_message_id TEXT NOT NULL UNIQUE,
+        rfc822_message_id TEXT,
+        merchant_domain TEXT NOT NULL,
+        sender_address TEXT NOT NULL,
+        recipient_address TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        raw_mime_path TEXT,
+        raw_mime_bytes INTEGER NOT NULL DEFAULT 0,
+        disk_bytes INTEGER NOT NULL DEFAULT 0,
+        sanitized_html_path TEXT,
+        scrubbed_text TEXT NOT NULL,
+        links_json TEXT NOT NULL DEFAULT '[]',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        proof_attempt_id TEXT,
+        proof_recorded_at TEXT,
+        main_notified_at TEXT,
+        forward_target_email TEXT,
+        forward_rfc822_message_id TEXT,
+        forward_message_id TEXT,
+        forwarded_at TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT
       );
-      CREATE INDEX gws_ea_browser_receipts_errand ON gws_ea_browser_receipts(errand_id, received_at) WHERE errand_id IS NOT NULL;
-      CREATE INDEX gws_ea_browser_receipts_unmatched ON gws_ea_browser_receipts(matched_status, expires_at);
+      CREATE INDEX gws_ea_browser_receipts_errand
+        ON gws_ea_browser_receipts(errand_id, received_at)
+        WHERE errand_id IS NOT NULL;
+      CREATE INDEX gws_ea_browser_receipts_unmatched
+        ON gws_ea_browser_receipts(matched_status, expires_at);
+
+      CREATE TABLE gws_ea_browser_receipt_forwards (
+        receipt_id TEXT NOT NULL REFERENCES gws_ea_browser_receipts(id),
+        target_email TEXT NOT NULL,
+        rfc822_message_id TEXT NOT NULL,
+        gmail_message_id TEXT,
+        status TEXT NOT NULL CHECK(status IN ('sending','sent','failed')),
+        claim_token TEXT NOT NULL,
+        process_id TEXT NOT NULL,
+        attempt_started_at TEXT NOT NULL,
+        forwarded_at TEXT,
+        PRIMARY KEY (receipt_id, target_email)
+      );
       CREATE TABLE gws_ea_browser_watch_claims (
         watch_id TEXT PRIMARY KEY, errand_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
         state TEXT NOT NULL CHECK(state IN ('available','committing','booked','unknown')),

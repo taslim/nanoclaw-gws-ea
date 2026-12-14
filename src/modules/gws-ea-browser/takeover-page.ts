@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open, rmdir, unlink } from 'node:fs/promises';
+import { open, rm, rmdir, unlink } from 'node:fs/promises';
 import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http';
 import path from 'node:path';
 
@@ -46,6 +46,7 @@ import {
   beginErrandTakeoverClaim,
   claimErrandControlOnDevice,
   confirmErrandClaimWithPaymentCancel,
+  getPendingPrePressPayment,
   handbackErrand,
   resumeErrandControl,
   spawnPrincipalErrandFromCurrent,
@@ -207,8 +208,8 @@ async function loadErrandReceipts(
       .map(({ label, href, domain }) => ({ label, href, domain }));
     const attachments = parseJsonArray(row.attachments_json)
       .filter(
-        (item): item is { id: string; name: string } =>
-          isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string',
+        (item): item is { id: string; name: string; savedLocally?: boolean } =>
+          isRecord(item) && typeof item.id === 'string' && typeof item.name === 'string' && item.savedLocally !== false,
       )
       .map(({ id, name }) => ({
         id,
@@ -252,7 +253,7 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
   const coordinator = new ErrandControlCoordinator(db);
-  const [activeErrands, completedErrands, hasReceipts, hasDecisions, hasWatches, hasEmails, unmatchedRows] =
+  const [recentActiveErrands, completedErrands, hasReceipts, hasDecisions, hasWatches, hasEmails, unmatchedRows] =
     await Promise.all([
       coordinator.listActiveErrands(50),
       coordinator.listRecentCompletedErrands(20),
@@ -262,6 +263,17 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
       db.hasTable('gws_ea_principal_addresses'),
       listUnmatchedReceipts(),
     ]);
+  const attentionErrands = await db.all<BrowserErrandRow>(
+    hasDecisions
+      ? "SELECT * FROM gws_ea_browser_errands WHERE controller NOT IN ('completed', 'cancelled') AND (controller IN ('awaiting_decision', 'principal_frozen', 'principal_interrupted') OR id IN (SELECT errand_id FROM gws_ea_browser_decisions WHERE status = 'open')) ORDER BY updated_at DESC, id DESC"
+      : "SELECT * FROM gws_ea_browser_errands WHERE controller IN ('awaiting_decision', 'principal_frozen', 'principal_interrupted') ORDER BY updated_at DESC, id DESC",
+  );
+  const activeErrandsById = new Map<string, BrowserErrandRow>();
+  for (const errand of attentionErrands) activeErrandsById.set(errand.id, errand);
+  for (const errand of recentActiveErrands) {
+    if (!activeErrandsById.has(errand.id)) activeErrandsById.set(errand.id, errand);
+  }
+  const activeErrands = [...activeErrandsById.values()];
   const ids = [...activeErrands, ...completedErrands].map((e) => e.id);
   const [counts, openDecisionRows, watchRows, principalEmailRows] = await Promise.all([
     hasReceipts && ids.length > 0
@@ -373,21 +385,102 @@ function extractMultipartBoundary(contentType: string): string | undefined {
   return boundary && boundary.length <= 128 ? boundary : undefined;
 }
 
-function parseMultipartFormData(body: Buffer, boundary: string) {
+const DASH_BYTE = 0x2d;
+const CR_BYTE = 0x0d;
+const LF_BYTE = 0x0a;
+
+function formatAttachmentDisposition(filename: string): string {
+  const cleaned = filename.replace(/[\r\n]/gu, '_');
+  const isSafePureAscii = /^[\x20-\x7e]+$/u.test(cleaned) && !cleaned.includes('"') && !cleaned.includes('\\');
+  if (isSafePureAscii) {
+    return `attachment; filename="${cleaned}"`;
+  }
+  const asciiFallback =
+    cleaned
+      .replace(/[^\x20-\x7e]/gu, '_')
+      .replace(/["\\]/gu, '_')
+      .replace(/^_+(?=\.)/u, 'attachment') || 'attachment';
+  const rfc5987 = encodeURIComponent(cleaned).replace(
+    /[!'()*]/gu,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987}`;
+}
+
+function forwardErrorStatus(code: string): number {
+  switch (code) {
+    case 'unverified_recipient':
+      return 403;
+    case 'not_found':
+      return 404;
+    case 'inbox_unavailable':
+    case 'raw_unavailable':
+      return 503;
+    case 'forward_in_progress':
+      return 409;
+    default:
+      return 400;
+  }
+}
+
+function parseMultipartFormData(
+  body: Buffer,
+  boundary: string,
+): {
+  readonly fields: Map<string, string>;
+  readonly files: Array<{ readonly filename: string; readonly data: Buffer }>;
+} {
   const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const crlfDelimiter = Buffer.from(`\r\n--${boundary}`, 'latin1');
   const headerSep = Buffer.from('\r\n\r\n', 'latin1');
   const fields = new Map<string, string>();
   const files: Array<{ readonly filename: string; readonly data: Buffer }> = [];
-  let offset = body.indexOf(delimiter);
-  if (offset === -1) throw new InvalidSubmission();
-  while (offset !== -1) {
-    const start = offset + delimiter.length;
-    if (body[start] === 0x2d && body[start + 1] === 0x2d) break;
-    const partStart = body[start] === 0x0d && body[start + 1] === 0x0a ? start + 2 : start;
-    const nextOffset = body.indexOf(delimiter, partStart);
+
+  if (!body.subarray(0, delimiter.length).equals(delimiter)) {
+    throw new InvalidSubmission();
+  }
+  let offset = 0;
+  let sawCloseDelimiter = false;
+
+  while (offset < body.length) {
+    const afterDelimiter = offset + delimiter.length;
+    if (
+      afterDelimiter + 1 < body.length &&
+      body[afterDelimiter] === DASH_BYTE &&
+      body[afterDelimiter + 1] === DASH_BYTE
+    ) {
+      const afterClose = afterDelimiter + 2;
+      if (
+        afterClose !== body.length &&
+        !(afterClose + 1 < body.length && body[afterClose] === CR_BYTE && body[afterClose + 1] === LF_BYTE)
+      ) {
+        throw new InvalidSubmission();
+      }
+      sawCloseDelimiter = true;
+      break;
+    }
+    if (afterDelimiter + 1 >= body.length || body[afterDelimiter] !== CR_BYTE || body[afterDelimiter + 1] !== LF_BYTE) {
+      throw new InvalidSubmission();
+    }
+
+    const partStart = afterDelimiter + 2;
+    let searchFrom = partStart;
+    let nextOffset = -1;
+    while (searchFrom < body.length) {
+      const candidate = body.indexOf(crlfDelimiter, searchFrom);
+      if (candidate === -1) break;
+      const delimStart = candidate + 2;
+      const afterNext = delimStart + delimiter.length;
+      const isCrlf = afterNext + 1 < body.length && body[afterNext] === CR_BYTE && body[afterNext + 1] === LF_BYTE;
+      const isClose = afterNext + 1 < body.length && body[afterNext] === DASH_BYTE && body[afterNext + 1] === DASH_BYTE;
+      if (isCrlf || isClose) {
+        nextOffset = delimStart;
+        break;
+      }
+      searchFrom = candidate + 2;
+    }
     if (nextOffset === -1) throw new InvalidSubmission();
-    const partEnd =
-      nextOffset >= 2 && body[nextOffset - 2] === 0x0d && body[nextOffset - 1] === 0x0a ? nextOffset - 2 : nextOffset;
+    const partEnd = nextOffset - 2;
     const headerEnd = body.indexOf(headerSep, partStart);
     if (headerEnd === -1 || headerEnd >= partEnd) throw new InvalidSubmission();
     const dispLine = body
@@ -407,6 +500,7 @@ function parseMultipartFormData(body: Buffer, boundary: string) {
     }
     offset = nextOffset;
   }
+  if (!sawCloseDelimiter) throw new InvalidSubmission();
   return { fields, files };
 }
 
@@ -484,28 +578,31 @@ async function handleFileChooserUpload(
 
   const staged: Array<{ readonly path: string; readonly remove: () => Promise<void> }> = [];
   try {
-    for (const file of upload.files) {
-      const targetPath = path.join(batchDir, file.filename);
+    for (let i = 0; i < upload.files.length; i += 1) {
+      const file = upload.files[i];
+      const fileDir = path.join(batchDir, String(i));
+      await ensurePrivateDirectory(fileDir);
+      const targetPath = path.join(fileDir, file.filename);
       const fd = await open(
         targetPath,
         constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
         0o600,
       );
+      staged.push({
+        path: targetPath,
+        remove: async () => {
+          await unlink(targetPath).catch(() => undefined);
+          await rmdir(fileDir).catch(() => undefined);
+          await rmdir(batchDir).catch(() => undefined);
+        },
+      });
       try {
         await fd.writeFile(file.data);
         await fd.sync();
       } finally {
         await fd.close();
       }
-      staged.push({
-        path: targetPath,
-        remove: async () => {
-          await unlink(targetPath).catch(() => undefined);
-          await rmdir(batchDir).catch(() => undefined);
-        },
-      });
     }
-    for (const entry of staged) retainBrowserUpload(activePage, entry);
     const resolved = await errandCockpit.resolveFileChooser({
       errandId,
       modalId,
@@ -514,11 +611,14 @@ async function handleFileChooserUpload(
     });
     if (!resolved.ok) {
       await Promise.all(staged.map((e) => e.remove()));
+      await rm(batchDir, { recursive: true, force: true }).catch(() => undefined);
       return refuse(response);
     }
+    for (const entry of staged) retainBrowserUpload(activePage, entry);
     sendJson(response, 200, { ok: true, count: staged.length });
   } catch (error) {
     await Promise.all(staged.map((e) => e.remove()));
+    await rm(batchDir, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
 }
@@ -555,7 +655,12 @@ async function handleErrandAction(
           site: r.payment.site,
         });
       } else {
-        sendJson(response, 409, { status: 'rejected', error: r.reason });
+        sendJson(response, 409, {
+          status: 'rejected',
+          error: r.reason,
+          ...(r.errand ? { controlEpoch: r.errand.control_epoch, controller: r.errand.controller } : {}),
+          ...(r.leaseHolderErrandId ? { leaseHolderErrandId: r.leaseHolderErrandId } : {}),
+        });
       }
       return;
     }
@@ -566,7 +671,12 @@ async function handleErrandAction(
         r.status === 'claimed' ? 200 : 409,
         r.status === 'claimed'
           ? { status: 'claimed', controlEpoch: r.errand.control_epoch, scoped3ds: r.scoped3ds }
-          : { status: 'failed', error: r.reason },
+          : {
+              status: 'failed',
+              error: r.reason,
+              ...(r.errand ? { controlEpoch: r.errand.control_epoch, controller: r.errand.controller } : {}),
+              ...(r.leaseHolderErrandId ? { leaseHolderErrandId: r.leaseHolderErrandId } : {}),
+            },
       );
       return;
     }
@@ -629,6 +739,31 @@ async function handleErrandAction(
       if (!watchId || (op !== 'pause' && op !== 'cancel' && op !== 'rearm')) throw new InvalidSubmission();
       const db = getDb();
       if (!(await db.hasTable('gws_ea_browser_watches'))) return refuse(response);
+      const existing = await db.get<{ id: string; status: WatchStatus }>(
+        'SELECT id, status FROM gws_ea_browser_watches WHERE id = ? AND job_id = ?',
+        watchId,
+        errandId,
+      );
+      if (!existing) {
+        sendJson(response, 404, { ok: false, error: 'Watch not found.' });
+        return;
+      }
+      if (
+        op === 'cancel' &&
+        existing.status !== 'awaiting_principal' &&
+        existing.status !== 'armed' &&
+        existing.status !== 'checking' &&
+        existing.status !== 'triggered' &&
+        existing.status !== 'preparing' &&
+        existing.status !== 'blocked'
+      ) {
+        sendJson(response, 409, {
+          ok: false,
+          error: `Watch cannot be cancelled from ${existing.status}.`,
+          status: existing.status,
+        });
+        return;
+      }
       const updated = await applyPrincipalWatchAction({ errandId, watchId, op, db });
       if (!updated.ok) {
         sendJson(response, updated.reason === 'not_found' ? 404 : 409, { ok: false, error: updated.reason });
@@ -677,7 +812,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
         response.writeHead(200, {
           'cache-control': 'no-store, no-transform',
           'content-type': file.mimeType,
-          'content-disposition': `attachment; filename="${file.filename.replace(/["\\\r\n]/gu, '_')}"`,
+          'content-disposition': formatAttachmentDisposition(file.filename),
           'content-length': String(file.bytes.byteLength),
           'content-security-policy': RECEIPT_FILE_CSP,
           'referrer-policy': 'no-referrer',
@@ -702,7 +837,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
           ...(options.receiptsRootDir ? { browserRootDir: options.receiptsRootDir } : {}),
         });
         if (!forwarded.ok) {
-          sendJson(response, forwarded.code === 'unverified_recipient' ? 403 : 400, {
+          sendJson(response, forwardErrorStatus(forwarded.code), {
             ok: false,
             code: forwarded.code,
             error: forwarded.message,
@@ -738,25 +873,48 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
           const coordinator = new ErrandControlCoordinator(db);
           const errand = await coordinator.getErrand(statusMatch[1]);
           if (errand) {
-            const openDecision = await coordinator.getOpenDecision(errand.id);
+            const [openDecision, pendingPayment] = await Promise.all([
+              coordinator.getOpenDecision(errand.id),
+              errand.controller === 'principal_claiming'
+                ? getPendingPrePressPayment(errand.id)
+                : Promise.resolve(undefined),
+            ]);
+            let decisionPrompt: Record<string, unknown> = {};
+            if (openDecision) {
+              /* eslint-disable no-catch-all/no-catch-all -- tolerate partial stored prompt JSON */
+              try {
+                const parsed = JSON.parse(openDecision.prompt_json);
+                if (isRecord(parsed)) decisionPrompt = parsed;
+              } catch {
+                decisionPrompt = {};
+              }
+              /* eslint-enable no-catch-all/no-catch-all */
+            }
+            const payload = {
+              kind: 'errand',
+              errandId: errand.id,
+              controller: errand.controller,
+              controlEpoch: errand.control_epoch,
+              privateMode: errand.private_mode === 1,
+              effectState: errand.effect_state,
+              live: hasLiveErrand(errand.id),
+              holdExpiresAt: errand.hold_expires_at,
+              ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
+              openDecision: openDecision
+                ? {
+                    id: openDecision.id,
+                    kind: openDecision.kind,
+                    prompt: decisionPrompt,
+                    expiresAt: openDecision.expires_at,
+                  }
+                : null,
+            };
             response.writeHead(200, {
               ...pageHeaders(),
               'content-type': 'application/json; charset=utf-8',
               'cross-origin-resource-policy': 'same-origin',
             });
-            response.end(
-              JSON.stringify({
-                kind: 'errand',
-                errandId: errand.id,
-                controller: errand.controller,
-                controlEpoch: errand.control_epoch,
-                privateMode: errand.private_mode === 1,
-                effectState: errand.effect_state,
-                live: hasLiveErrand(errand.id),
-                holdExpiresAt: errand.hold_expires_at,
-                openDecision: openDecision ? { id: openDecision.id, kind: openDecision.kind } : null,
-              }),
-            );
+            response.end(JSON.stringify(payload));
             return;
           }
         }
@@ -869,7 +1027,12 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               body: shell ? renderTakeoverPage(state, shell, nonce) : undefined,
             });
           }
-          const openDecision = isHead ? undefined : await coordinator.getOpenDecision(id);
+          const [openDecision, pendingPayment] = isHead
+            ? [undefined, undefined]
+            : await Promise.all([
+                coordinator.getOpenDecision(id),
+                errand.controller === 'principal_claiming' ? getPendingPrePressPayment(id) : Promise.resolve(undefined),
+              ]);
           const state: TakeoverPageState = {
             view: {
               kind: 'errand-cockpit',
@@ -879,6 +1042,7 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 path: urlParts.path,
                 privateMode: errand.private_mode === 1,
                 holdExpiresAt: errand.hold_expires_at ?? '',
+                ...(pendingPayment ? { pendingPaymentAmount: pendingPayment.amountSummary } : {}),
                 openDecision: parseDecisionView(openDecision, clock),
               },
             },

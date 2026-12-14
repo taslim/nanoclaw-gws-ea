@@ -204,5 +204,95 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     browsers[1]?.emit('disconnected');
     expect(runtime.isGuestPageLost('errand-g')).toBe(true);
     await expect(runtime.pageForErrand('errand-g', 'guest')).rejects.toThrow(GuestContextLostError);
+    // Routine cleanup preserves the loss tombstone across repeated requests until an explicit closeJob restart.
+    await runtime.releaseUnusedPages();
+    expect(runtime.isGuestPageLost('errand-g')).toBe(true);
+    expect(runtime.state().windows).toBe(1); // Only errand-p remains live; lost tombstone is excluded.
+    await expect(runtime.pageForErrand('errand-g', 'guest')).rejects.toThrow(GuestContextLostError);
+
+    // Explicit closeJob clears the tombstone so the errand can restart explicitly.
+    await runtime.closeJob('errand-g');
+    expect(runtime.isGuestPageLost('errand-g')).toBe(false);
+    const restarted = await runtime.pageForErrand('errand-g', 'guest');
+    expect(restarted.isClosed()).toBe(false);
+  });
+
+  it('waits for pending guest context downloads before closing the guest context in closeJob', async () => {
+    keptJobs.add('errand-dl');
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 41001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 47001 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+
+    const order: string[] = [];
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    vi.spyOn(connection, 'waitForContextDownloads').mockImplementation(async () => {
+      order.push('wait-downloads-start');
+      await downloadGate;
+      order.push('wait-downloads-end');
+    });
+    const contextClose = vi.fn(async () => {
+      order.push('context-close');
+    });
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-dl');
+            return { close: contextClose, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          order.push('page-close');
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-dl', 'guest');
+    order.length = 0;
+    const closing = runtime.closeJob('errand-dl');
+    await vi.waitFor(() => expect(order).toEqual(['page-close', 'wait-downloads-start']));
+    expect(contextClose).not.toHaveBeenCalled();
+    releaseDownload();
+    await closing;
+    expect(order).toEqual(['page-close', 'wait-downloads-start', 'wait-downloads-end', 'context-close']);
   });
 });

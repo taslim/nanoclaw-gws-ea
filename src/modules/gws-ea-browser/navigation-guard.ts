@@ -33,9 +33,16 @@ export interface LeanNavigationPolicy {
   readonly beforeNavigate?: (url: URL, document: PausedDocument) => Promise<'allow' | 'site_busy' | 'deny'>;
 }
 
+export interface ErrandLeaseContext {
+  readonly errandId: string;
+  readonly identityContext: BrowserIdentityContext;
+  readonly leases: SiteLeaseStore;
+}
+
 export interface LeanNavigationGuard extends SubmissionHoldGuard {
   hasSubmissionHold(): boolean;
   setTakeoverActive(active: boolean): void;
+  setLeaseContext(context: ErrandLeaseContext): void;
   runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   dispose(): void;
 }
@@ -52,7 +59,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
 
   const stack: LeanNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
-  let lastLeasedSite: string | undefined;
+  let leaseContext: ErrandLeaseContext | undefined;
   let takeoverActive = false;
   let disposed = false;
 
@@ -105,6 +112,9 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         const scriptHold =
           placed?.hold ?? [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
         const stripReferrer = snapshot.some((entry) => entry.stripReferrer === true);
+        const capturedPageUrl = page.url();
+        const capturedLeaseContext = leaseContext;
+        const capturedTakeoverActive = takeoverActive;
         return {
           ...(hold ? { hold, blockPopups: true } : {}),
           ...(scriptHold ? { scriptHold } : {}),
@@ -117,11 +127,18 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
               return { allow: false };
             }
             if (!top) {
-              if (takeoverActive) return { allow: true };
-              const site = registrableSite(document.topLevel ? document.url : page.url());
-              return document.method.toUpperCase() === 'GET' && site !== undefined && site === lastLeasedSite
-                ? { allow: true }
-                : { allow: false };
+              if (capturedTakeoverActive) return { allow: true };
+              if (document.method.toUpperCase() !== 'GET') return { allow: false };
+              const isTopOrPopup = document.topLevel || document.popup === true;
+              const site = registrableSite(isTopOrPopup ? document.url : capturedPageUrl);
+              if (site === undefined || !capturedLeaseContext) return { allow: false };
+              if (capturedLeaseContext.identityContext === 'guest') return { allow: true };
+              const owned = await capturedLeaseContext.leases.owned(
+                capturedLeaseContext.errandId,
+                site,
+                capturedLeaseContext.identityContext,
+              );
+              return owned ? { allow: true } : { allow: false };
             }
             if (top.readOnly && document.method.toUpperCase() !== 'GET' && document.method.toUpperCase() !== 'HEAD') {
               return { allow: false };
@@ -129,10 +146,6 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
               if (verdict !== 'allow') return { allow: false };
-            }
-            if (document.topLevel && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
-              const allowedSite = registrableSite(parsed.href);
-              if (allowedSite) lastLeasedSite = allowedSite;
             }
             return { allow: true };
           },
@@ -166,8 +179,10 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
     setTakeoverActive(active: boolean): void {
       takeoverActive = active;
     },
+    setLeaseContext(context: ErrandLeaseContext): void {
+      leaseContext = context;
+    },
     async runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T> {
-      if (policy.leasedSite) lastLeasedSite = policy.leasedSite;
       stack.push(policy);
       try {
         if (!(await pageTargetsReady(page))) throw new ErrandFramesUnreadyError();
@@ -239,6 +254,11 @@ export async function withErrandNavigationGuard<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const guard = await ensureLeanNavigationGuard(page, input.windowId);
+  guard.setLeaseContext({
+    errandId: input.errandId,
+    identityContext: input.identityContext,
+    leases: input.leases,
+  });
   let leasedSite: string | undefined;
   const currentSite = registrableSite(page.url());
   if (input.identityContext !== 'guest' && currentSite) {
@@ -253,7 +273,8 @@ export async function withErrandNavigationGuard<T>(
     {
       ...(leasedSite ? { leasedSite } : {}),
       async beforeNavigate(url, document) {
-        if (!document.topLevel || input.identityContext === 'guest' || !registrableSite(url.href)) return 'allow';
+        if ((!document.topLevel && !document.popup) || input.identityContext === 'guest' || !registrableSite(url.href))
+          return 'allow';
         const lease = await input.leases.acquire(input.errandId, url.href, input.identityContext);
         if (lease.waitingJobs.length > 0 && input.onWakeWaiters) {
           await input.onWakeWaiters(lease.waitingJobs);

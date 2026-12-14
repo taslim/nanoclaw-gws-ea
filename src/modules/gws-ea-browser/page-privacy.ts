@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
 
+import { sharesTargetSession } from './page-targets.js';
+import { isPaymentFrameUrl } from './payment-destinations.js';
+
 /** The page could not be read in an isolated world, so nothing about its secret fields is known. */
 export class ControlFactsUnavailableError extends Error {
   readonly cause = 'unreadable_control' as const;
@@ -9,109 +12,311 @@ export class ControlFactsUnavailableError extends Error {
   }
 }
 
+/** Token-bounded sensitive field hints for post-takeover scrubbing (avoids substring matches like shipping -> pin). */
+export const TAKEOVER_SECRET_HINT =
+  /(?:^|[^a-z])(?:pass(?:word|code|phrase)|otp|one.?time|2fa|mfa|pin|ssn|routing|account.?num(?:ber)?|security.?code)(?:[^a-z]|$)/iu;
+
 interface PiercedDomNode {
   backendNodeId: number;
   localName?: string;
+  nodeName?: string;
   frameId?: string;
   children?: PiercedDomNode[];
   shadowRoots?: PiercedDomNode[];
   contentDocument?: PiercedDomNode;
 }
 
+interface PiercedFrameTree {
+  frame: { id: string; parentId?: string; url: string };
+  childFrames?: PiercedFrameTree[];
+}
+
+export interface SecretScrubResult {
+  readonly values: readonly string[];
+  readonly clearedCount: number;
+  readonly allCleared: boolean;
+}
+
 const SECRET_SCAN_TIMEOUT_MS = 4_000;
-const PAYMENT_FRAME_HOST =
-  /(?:stripe\.com|stripe\.network|braintreegateway\.com|adyen\.com|checkout\.com|paystack\.com|flutterwave\.com|paypal\.com|squareup\.com|authorize\.net|cybersource\.com|worldpay\.com|klarna\.com|affirm\.com)/iu;
+
+const SHARED_FIELD_HELPERS_SOURCE = `
+  const NO_TEXT_ENTRY = /^(?:hidden|submit|button|reset|image|checkbox|radio|file|range|color)$/u;
+  const CREDENTIAL_AC = /(?:^|\\s)(?:current-password|new-password)(?:\\s|$)/iu;
+  const ONE_TIME_CODE_AC = /(?:^|\\s)one-time-code(?:\\s|$)/iu;
+  const CARD_ENTRY = /(?:^|[^a-z])(?:cc-[a-z-]+|card.?(?:number|num|no|holder|cvc|cvv|csc|code|security|expir\\w*|exp)|cardnumber|(?:credit|debit).?card|cvc|cvv2?|csc|exp-?date|mm\\s*\\/\\s*yy)(?:[^a-z]|$)/iu;
+  const GIFT_CARD = /gift|voucher/iu;
+  const TAKEOVER_SECRET_HINT = new RegExp(${JSON.stringify(TAKEOVER_SECRET_HINT.source)}, 'iu');
+  const isField = (element) =>
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLTextAreaElement ||
+    element instanceof HTMLSelectElement;
+  const textEntry = (element) =>
+    (element instanceof HTMLInputElement && !NO_TEXT_ENTRY.test(element.type)) ||
+    element instanceof HTMLSelectElement ||
+    element instanceof HTMLTextAreaElement;
+  const describe = (element) =>
+    [
+      element.name,
+      element.id,
+      element.getAttribute ? element.getAttribute('autocomplete') : '',
+      element.getAttribute ? element.getAttribute('aria-label') : '',
+      element.placeholder,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  const labelsOf = (element) =>
+    element.labels ? Array.from(element.labels, (label) => label.textContent || '').join(' ') : '';
+  const nativeValueDescriptor = (element) => {
+    if (element instanceof HTMLInputElement) return Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (element instanceof HTMLTextAreaElement)
+      return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (element instanceof HTMLSelectElement)
+      return Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    return undefined;
+  };
+  const readNativeFieldValue = (element) => {
+    const desc = nativeValueDescriptor(element);
+    if (!desc || typeof desc.get !== 'function') return '';
+    const value = desc.get.call(element);
+    return typeof value === 'string' ? value : '';
+  };
+  const clearNativeFieldValue = (element) => {
+    if (element instanceof HTMLSelectElement) {
+      const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
+      const selectedDesc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected');
+      const selectedIndexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+      const options =
+        optionsDesc && typeof optionsDesc.get === 'function' ? Array.from(optionsDesc.get.call(element)) : [];
+      for (const option of options) {
+        if (selectedDesc && typeof selectedDesc.set === 'function') selectedDesc.set.call(option, false);
+      }
+      if (selectedIndexDesc && typeof selectedIndexDesc.set === 'function') selectedIndexDesc.set.call(element, -1);
+      return readNativeFieldValue(element) === '';
+    }
+    const desc = nativeValueDescriptor(element);
+    if (!desc || typeof desc.set !== 'function') return false;
+    desc.set.call(element, '');
+    return readNativeFieldValue(element) === '';
+  };
+  const isCardEntry = (element, said) => textEntry(element) && CARD_ENTRY.test(said) && !GIFT_CARD.test(said);
+  const isCredential = (element) =>
+    element instanceof HTMLInputElement &&
+    CREDENTIAL_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
+  const isMasked = (element) => element instanceof HTMLInputElement && element.type === 'password';
+  const isOneTimeCode = (element) =>
+    ONE_TIME_CODE_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
+`;
 
 const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fields) {
-  const SECRET_AC = /(?:current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp)/i;
-  const SECRET_HINT = /(?:passw|pwd|cvv|cvc|csc|card[-_\\s]?num|security[-_\\s]?code|verification[-_\\s]?code|one[-_\\s]?time|totp|\\botp\\b|\\b2fa\\b|secret)/i;
+  ${SHARED_FIELD_HELPERS_SOURCE}
+  const READ_SECRET_HINT = /(?:passw|pwd|cvv|cvc|csc|card[-_\\s]?num|security[-_\\s]?code|verification[-_\\s]?code|one[-_\\s]?time|totp|\\botp\\b|\\b2fa\\b|secret)/i;
   const out = [];
   for (const field of fields) {
-    if (!field || typeof field.value !== 'string' || !field.value) continue;
-    const tag = String(field.tagName || '').toLowerCase();
-    const type = String(field.type || '').toLowerCase();
-    const ac = String(field.getAttribute ? field.getAttribute('autocomplete') || '' : '');
-    const hint = [
-      field.name || '',
-      field.id || '',
-      field.getAttribute ? field.getAttribute('aria-label') || '' : '',
-      field.placeholder || '',
-    ].join(' ');
+    if (!isField(field)) continue;
+    const value = readNativeFieldValue(field);
+    if (!value) continue;
+    const said = [describe(field), labelsOf(field)].join(' ');
     const sensitive =
-      type === 'password' ||
-      SECRET_AC.test(ac) ||
-      SECRET_HINT.test(hint) ||
-      (isTakeover && paymentFrame && (tag === 'input' || tag === 'textarea' || tag === 'select'));
-    if (sensitive) out.push(field.value);
+      isMasked(field) ||
+      isCredential(field) ||
+      isOneTimeCode(field) ||
+      isCardEntry(field, said) ||
+      READ_SECRET_HINT.test(said) ||
+      (isTakeover && paymentFrame && textEntry(field));
+    if (sensitive) out.push(value);
   }
   return out;
 }`;
+
+const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
+  ${SHARED_FIELD_HELPERS_SOURCE}
+  const values = [];
+  let clearedCount = 0;
+  let allCleared = true;
+  for (const field of fields) {
+    if (!isField(field)) continue;
+    const value = readNativeFieldValue(field);
+    if (!value) continue;
+    const said = [describe(field), labelsOf(field)].join(' ');
+    const isTakeoverSecret =
+      isCardEntry(field, said) ||
+      isCredential(field) ||
+      isMasked(field) ||
+      (paymentFrame && textEntry(field)) ||
+      (textEntry(field) && (isOneTimeCode(field) || TAKEOVER_SECRET_HINT.test(said)));
+    if (!isTakeoverSecret) continue;
+    values.push(value);
+    if (clearNativeFieldValue(field)) {
+      clearedCount += 1;
+    } else {
+      allCleared = false;
+    }
+  }
+  return { values, clearedCount, allCleared };
+}`;
+
+function boundedSecretScan<T>(promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new ControlFactsUnavailableError()), SECRET_SCAN_TIMEOUT_MS);
+      timer.unref();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function openPiercedSessions(page: Page): Promise<CDPSession[]> {
+  const context = typeof page.context === 'function' ? page.context() : undefined;
+  if (!context || typeof context.newCDPSession !== 'function') {
+    throw new ControlFactsUnavailableError();
+  }
+  const sessions: CDPSession[] = [];
+  try {
+    const pageSession = await boundedSecretScan(context.newCDPSession(page));
+    sessions.push(pageSession);
+    if (typeof page.mainFrame === 'function') {
+      const mainFrame = page.mainFrame();
+      for (const frame of page.frames()) {
+        if (frame === mainFrame) continue;
+        if (typeof frame.isDetached === 'function' && frame.isDetached()) continue;
+        try {
+          const frameSession = await boundedSecretScan(context.newCDPSession(frame));
+          sessions.push(frameSession);
+        } catch (error) {
+          if (sharesTargetSession(error) || (typeof frame.isDetached === 'function' && frame.isDetached())) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
+    return sessions;
+  } catch {
+    await Promise.all(sessions.map((session) => session.detach().catch(() => undefined)));
+    throw new ControlFactsUnavailableError();
+  }
+}
+
+async function visitPiercedFields(
+  page: Page,
+  includeSelect: boolean,
+  objectGroupPrefix: string,
+  onFrame: (input: {
+    readonly session: CDPSession;
+    readonly executionContextId: number;
+    readonly inPaymentFrame: boolean;
+    readonly handed: readonly { readonly objectId: string }[];
+  }) => Promise<void>,
+): Promise<void> {
+  const objectGroup = `${objectGroupPrefix}-${randomUUID()}`;
+  const sessions = await openPiercedSessions(page);
+  try {
+    const snapshots = await Promise.all(
+      sessions.map(async (session) => {
+        const [{ frameTree }, { root }] = await Promise.all([
+          boundedSecretScan(session.send('Page.getFrameTree')),
+          boundedSecretScan(session.send('DOM.getDocument', { depth: -1, pierce: true })),
+        ]);
+        return {
+          session,
+          frameTree: frameTree as unknown as PiercedFrameTree,
+          root: root as unknown as PiercedDomNode,
+        };
+      }),
+    );
+
+    const frameInfos = new Map<string, { readonly url: string; readonly parentId?: string }>();
+    const collectFrames = (tree: PiercedFrameTree): void => {
+      frameInfos.set(tree.frame.id, { url: tree.frame.url, parentId: tree.frame.parentId });
+      for (const child of tree.childFrames ?? []) collectFrames(child);
+    };
+    for (const snapshot of snapshots) collectFrames(snapshot.frameTree);
+
+    const isPaymentFrameChain = (frameId: string): boolean => {
+      const seen = new Set<string>();
+      let currentId: string | undefined = frameId;
+      while (currentId && !seen.has(currentId)) {
+        seen.add(currentId);
+        const info = frameInfos.get(currentId);
+        if (!info) break;
+        if (isPaymentFrameUrl(info.url)) return true;
+        currentId = info.parentId;
+      }
+      return false;
+    };
+
+    for (const { session, frameTree, root } of snapshots) {
+      const fieldsByFrame = new Map<string, number[]>();
+      const visit = (node: PiercedDomNode, frameId: string): void => {
+        const tag = (node.localName ?? node.nodeName ?? '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || (includeSelect && tag === 'select')) {
+          const list = fieldsByFrame.get(frameId) ?? [];
+          list.push(node.backendNodeId);
+          fieldsByFrame.set(frameId, list);
+        }
+        for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) visit(child, frameId);
+        if (node.contentDocument && node.frameId) visit(node.contentDocument, node.frameId);
+      };
+      visit(root, frameTree.frame.id);
+
+      for (const [frameId, backendNodeIds] of fieldsByFrame) {
+        if (backendNodeIds.length === 0) continue;
+        const world = await boundedSecretScan(
+          session.send('Page.createIsolatedWorld', { frameId, worldName: objectGroupPrefix }),
+        );
+        const handed: Array<{ objectId: string }> = [];
+        for (const backendNodeId of backendNodeIds) {
+          const { object } = await boundedSecretScan(
+            session.send('DOM.resolveNode', {
+              backendNodeId,
+              executionContextId: world.executionContextId,
+              objectGroup,
+            }),
+          );
+          if (!object.objectId) throw new ControlFactsUnavailableError();
+          handed.push({ objectId: object.objectId });
+        }
+        await onFrame({
+          session,
+          executionContextId: world.executionContextId,
+          inPaymentFrame: isPaymentFrameChain(frameId),
+          handed,
+        });
+      }
+    }
+  } catch {
+    throw new ControlFactsUnavailableError();
+  } finally {
+    await Promise.all(
+      sessions.map(async (session) => {
+        await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+        await session.detach().catch(() => undefined);
+      }),
+    );
+  }
+}
 
 export async function readPageSecretValues(
   page: Page,
   options?: { readonly takeover?: boolean },
 ): Promise<readonly string[]> {
   const takeover = options?.takeover === true;
-  const values = new Set<string>();
-  const objectGroup = `gws-ea-secret-scan-${randomUUID()}`;
   const context = typeof page.context === 'function' ? page.context() : undefined;
   if (!context || typeof context.newCDPSession !== 'function') return [];
-  let session: CDPSession | undefined;
-  const bounded = <T>(promise: Promise<T>): Promise<T> =>
-    Promise.race([
-      promise,
-      new Promise<never>((_resolve, reject) => {
-        const timer = setTimeout(() => reject(new ControlFactsUnavailableError()), SECRET_SCAN_TIMEOUT_MS);
-        timer.unref();
-      }),
-    ]);
-  try {
-    session = await bounded(context.newCDPSession(page));
-    const [{ frameTree }, { root }] = await Promise.all([
-      bounded(session.send('Page.getFrameTree')),
-      bounded(session.send('DOM.getDocument', { depth: -1, pierce: true })),
-    ]);
-    const frameUrls = new Map<string, string>();
-    const collectFrames = (tree: {
-      frame: { id: string; url: string };
-      childFrames?: Array<{ frame: { id: string; url: string }; childFrames?: never }>;
-    }): void => {
-      frameUrls.set(tree.frame.id, tree.frame.url);
-      for (const child of tree.childFrames ?? []) collectFrames(child);
-    };
-    collectFrames(frameTree as unknown as Parameters<typeof collectFrames>[0]);
-
-    const fieldsByFrame = new Map<string, number[]>();
-    const visit = (node: PiercedDomNode, frameId: string): void => {
-      if (node.localName === 'input' || node.localName === 'textarea' || (takeover && node.localName === 'select')) {
-        const list = fieldsByFrame.get(frameId) ?? [];
-        list.push(node.backendNodeId);
-        fieldsByFrame.set(frameId, list);
-      }
-      for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) visit(child, frameId);
-      if (node.contentDocument && node.frameId) visit(node.contentDocument, node.frameId);
-    };
-    visit(root as unknown as PiercedDomNode, frameTree.frame.id);
-
-    for (const [frameId, backendNodeIds] of fieldsByFrame) {
-      if (backendNodeIds.length === 0) continue;
-      const world = await bounded(
-        session.send('Page.createIsolatedWorld', { frameId, worldName: 'gws-ea-secret-scan' }),
-      );
-      const handed: Array<{ objectId: string }> = [];
-      for (const backendNodeId of backendNodeIds) {
-        const { object } = await bounded(
-          session.send('DOM.resolveNode', { backendNodeId, executionContextId: world.executionContextId, objectGroup }),
-        );
-        if (!object.objectId) throw new ControlFactsUnavailableError();
-        handed.push({ objectId: object.objectId });
-      }
-      const inPaymentFrame = takeover && PAYMENT_FRAME_HOST.test(frameUrls.get(frameId) ?? '');
-      const result = await bounded(
+  const values = new Set<string>();
+  await visitPiercedFields(
+    page,
+    takeover,
+    'gws-ea-secret-scan',
+    async ({ session, executionContextId, inPaymentFrame, handed }) => {
+      const result = await boundedSecretScan(
         session.send('Runtime.callFunctionOn', {
-          executionContextId: world.executionContextId,
+          executionContextId,
           functionDeclaration: READ_SECRET_FIELD_VALUES_FN,
-          arguments: [{ value: takeover }, { value: inPaymentFrame }, ...handed],
+          arguments: [{ value: takeover }, { value: takeover && inPaymentFrame }, ...handed],
           returnByValue: true,
         }),
       );
@@ -120,16 +325,56 @@ export async function readPageSecretValues(
         throw new ControlFactsUnavailableError();
       }
       for (const v of read as string[]) if (v) values.add(v);
-    }
-    return [...values];
-  } catch {
-    throw new ControlFactsUnavailableError();
-  } finally {
-    if (session) {
-      await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
-      await session.detach().catch(() => undefined);
-    }
-  }
+    },
+  );
+  return [...values];
+}
+
+/**
+ * Post-takeover isolated-world secret scrub: walks the pierced DOM (including closed shadow roots and selects)
+ * in every frame, reads non-empty sensitive fields via native getters, clears them via native setters, and
+ * verifies read-back emptiness. Throws ControlFactsUnavailableError when any target or frame cannot be read.
+ */
+export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResult> {
+  if (!page.frames().length) return { values: [], clearedCount: 0, allCleared: true };
+  const values = new Set<string>();
+  let clearedCount = 0;
+  let allCleared = true;
+  await visitPiercedFields(
+    page,
+    true,
+    'gws-ea-secret-scrub',
+    async ({ session, executionContextId, inPaymentFrame, handed }) => {
+      const result = await boundedSecretScan(
+        session.send('Runtime.callFunctionOn', {
+          executionContextId,
+          functionDeclaration: SCRUB_SECRET_FIELDS_FN,
+          arguments: [{ value: inPaymentFrame }, ...handed],
+          returnByValue: true,
+        }),
+      );
+      const raw: unknown = result.exceptionDetails ? undefined : result.result.value;
+      const parsed =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+      if (
+        !parsed ||
+        !Array.isArray(parsed.values) ||
+        parsed.values.some((v: unknown) => typeof v !== 'string') ||
+        typeof parsed.clearedCount !== 'number' ||
+        !Number.isInteger(parsed.clearedCount) ||
+        parsed.clearedCount < 0 ||
+        typeof parsed.allCleared !== 'boolean'
+      ) {
+        throw new ControlFactsUnavailableError();
+      }
+      for (const v of parsed.values as string[]) {
+        if (v) values.add(v);
+      }
+      clearedCount += parsed.clearedCount;
+      if (!parsed.allCleared) allCleared = false;
+    },
+  );
+  return { values: [...values], clearedCount, allCleared };
 }
 
 interface SavedAccountName {
@@ -430,10 +675,21 @@ export async function bindPageSecretDocuments(page: Page, value: string): Promis
   if (loaders.size) state.unboundSecretDocuments.delete(value);
 }
 
+function isProgrammingError(error: unknown): boolean {
+  return (
+    error instanceof TypeError ||
+    error instanceof RangeError ||
+    error instanceof ReferenceError ||
+    error instanceof SyntaxError
+  );
+}
+
 /**
- * Post-takeover conservative secret scrub: scans all frames for secret fields, blanks any
- * non-empty password/OTP/card inputs, and permanently retains document taint for any loader
- * where a host-filled secret was present or a non-empty secret field was scrubbed (or unreadable).
+ * Post-takeover conservative secret scrub: scans all frames (including closed shadow roots
+ * and selects) in isolated worlds for secret fields, clears them via native setters with
+ * read-back verification, registers redactions, and permanently retains document taint for
+ * any loader where a host-filled secret was present or a non-empty secret field was scrubbed
+ * (or unreadable).
  */
 export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   readonly scrubbedCount: number;
@@ -443,9 +699,17 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   const state = stateFor(page);
   let scrubbedCount = 0;
   let unreadableFrame = false;
+  let foundValues: readonly string[] = [];
+
   try {
-    const found = await collectSecretFields(page, { takeover: true });
-    if (found) scrubbedCount += 1;
+    const scrub = await pageSecretHooks.scrubPageSecretFields(page);
+    foundValues = scrub.values;
+    scrubbedCount = scrub.clearedCount;
+    if (!scrub.allCleared) unreadableFrame = true;
+    for (const value of foundValues) {
+      registerPageRedaction(page, value);
+      state.unboundSecretDocuments.add(value);
+    }
   } catch (error) {
     if (error instanceof ControlFactsUnavailableError) {
       unreadableFrame = true;
@@ -454,51 +718,21 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
     }
   }
 
-  for (const frame of page.frames()) {
-    try {
-      const cleared = await frame.evaluate<number>(`(() => {
-        const sensitiveName = /pass(?:word|code|phrase)|otp|one.?time|2fa|mfa|pin|cvv|cvc|csc|card.?num|cc-number|cc-csc|security.?code|ssn|routing|account.?num/iu;
-        let count = 0;
-        const visit = (root) => {
-          for (const el of root.querySelectorAll('input,textarea')) {
-            const type = (el.getAttribute('type') || '').toLowerCase();
-            const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-            const descriptor = (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + autocomplete;
-            const isSensitive =
-              type === 'password' ||
-              autocomplete.includes('current-password') ||
-              autocomplete.includes('new-password') ||
-              autocomplete.includes('one-time-code') ||
-              autocomplete.includes('cc-') ||
-              sensitiveName.test(descriptor);
-            if (isSensitive && typeof el.value === 'string' && el.value.length > 0) {
-              el.value = '';
-              count += 1;
-            }
-          }
-          for (const node of root.querySelectorAll('*')) {
-            if (node.shadowRoot) visit(node.shadowRoot);
-          }
-        };
-        visit(document);
-        return count;
-      })()`);
-      scrubbedCount += cleared;
-      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable cross-origin frame fails closed
-    } catch {
-      unreadableFrame = true;
-    }
-  }
-
   let currentLoaders = new Set<string>();
   try {
     currentLoaders = await documentLoaders(page);
-    // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable loader tree fails closed
-  } catch {
+  } catch (error) {
+    if (isProgrammingError(error)) throw error;
     unreadableFrame = true;
   }
 
-  if (scrubbedCount > 0 || unreadableFrame) {
+  if (foundValues.length > 0 && currentLoaders.size > 0) {
+    for (const loader of currentLoaders) {
+      state.secretDocumentLoaders.add(loader);
+      state.permanentSecretDocumentLoaders.add(loader);
+    }
+    for (const value of foundValues) state.unboundSecretDocuments.delete(value);
+  } else if (scrubbedCount > 0 || unreadableFrame) {
     for (const loader of currentLoaders) {
       state.secretDocumentLoaders.add(loader);
       state.permanentSecretDocumentLoaders.add(loader);
@@ -507,10 +741,37 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
 
   const permanentlyTainted =
     unreadableFrame ||
+    foundValues.length > 0 ||
     scrubbedCount > 0 ||
     state.activeSecrets.size > 0 ||
+    state.unboundSecretDocuments.size > 0 ||
     [...currentLoaders].some((loader) => state.permanentSecretDocumentLoaders.has(loader));
 
+  return { scrubbedCount, unreadableFrame, permanentlyTainted };
+}
+
+/**
+ * Post-takeover conservative secret scrub across every live tab of an errand so secondary viewer
+ * tabs cannot retain unscrubbed secrets across handback.
+ */
+export async function scrubTakeoverSecretInputsAcrossPages(pages: readonly Page[]): Promise<{
+  readonly scrubbedCount: number;
+  readonly unreadableFrame: boolean;
+  readonly permanentlyTainted: boolean;
+}> {
+  let scrubbedCount = 0;
+  let unreadableFrame = false;
+  let permanentlyTainted = false;
+  const seen = new Set<Page>();
+  for (const page of pages) {
+    if (seen.has(page)) continue;
+    seen.add(page);
+    if (typeof page.isClosed === 'function' && page.isClosed()) continue;
+    const result = await scrubTakeoverSecretInputs(page);
+    scrubbedCount += result.scrubbedCount;
+    if (result.unreadableFrame) unreadableFrame = true;
+    if (result.permanentlyTainted) permanentlyTainted = true;
+  }
   return { scrubbedCount, unreadableFrame, permanentlyTainted };
 }
 const SECRET_URL_PARAM_SOURCE =
@@ -669,7 +930,7 @@ export function browserPageReplayUrl(page: Page): BrowserReplayUrl | undefined {
   return new URL(raw).href as BrowserReplayUrl;
 }
 
-export const pageSecretHooks = { readPageSecretValues };
+export const pageSecretHooks = { readPageSecretValues, scrubPageSecretFields };
 
 /** Registers each secret field's value for redaction and taints the current documents; true when it found one. */
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {

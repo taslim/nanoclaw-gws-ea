@@ -1840,6 +1840,7 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
 
     // Unreadable frame during takeover scrub fails closed (`unreadableFrame: true`).
     const unreadablePage = {
+      once: () => undefined,
       frames: () => [
         {
           evaluate: async () => {

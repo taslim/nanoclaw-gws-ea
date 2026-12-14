@@ -20,6 +20,7 @@ import {
   createBackgroundPage,
   ERRAND_VIEWPORT,
   verifyChromePolicy,
+  waitForContextDownloads,
   type ChromeConnection,
 } from './connection.js';
 import type { BrowserIdentityContext, PersistentIdentityContext } from './errands.js';
@@ -69,12 +70,21 @@ interface ProfileSlot {
   lastFailure: { reason: 'browser_unavailable'; at: string } | null;
 }
 
-interface GuestContextSlot {
+type LiveGuestContextSlot = {
+  readonly status: 'live';
   readonly context: BrowserContext;
   readonly browserContextId: string;
   readonly tabs: ErrandTabManager;
-  pageLost: boolean;
-}
+};
+
+type LostGuestContextSlot = {
+  readonly status: 'lost';
+  disposed: boolean;
+  context?: BrowserContext;
+  tabs?: ErrandTabManager;
+};
+
+type GuestContextSlot = LiveGuestContextSlot | LostGuestContextSlot;
 
 function createProfileSlot(profile: PersistentIdentityContext): ProfileSlot {
   return {
@@ -316,7 +326,16 @@ export class BrowserRuntime {
         slot.attached = undefined;
         slot.windows = undefined;
         if (slot.profile === 'assistant') {
-          for (const guest of this.guestContexts.values()) guest.pageLost = true;
+          for (const [errandId, guest] of this.guestContexts.entries()) {
+            if (guest.status === 'live') {
+              this.guestContexts.set(errandId, {
+                status: 'lost',
+                disposed: false,
+                context: guest.context,
+                tabs: guest.tabs,
+              });
+            }
+          }
         }
         slot.retiring = stopChrome(attached.child).catch(() => {
           const failure = { reason: 'browser_unavailable' as const, at: new Date().toISOString() };
@@ -348,7 +367,7 @@ export class BrowserRuntime {
     }
   }
 
-  private async createGuestSlot(errandId: string, connection: ChromeConnection): Promise<GuestContextSlot> {
+  private async createGuestSlot(errandId: string, connection: ChromeConnection): Promise<LiveGuestContextSlot> {
     const prior = this.guestContextCreationTail;
     let release!: () => void;
     this.guestContextCreationTail = new Promise<void>((resolve) => {
@@ -359,7 +378,7 @@ export class BrowserRuntime {
     try {
       const existing = this.guestContexts.get(errandId);
       if (existing) {
-        if (existing.pageLost) throw new GuestContextLostError();
+        if (existing.status === 'lost') throw new GuestContextLostError();
         return existing;
       }
       const before = new Set((await connection.session.send('Target.getBrowserContexts')).browserContextIds);
@@ -371,7 +390,7 @@ export class BrowserRuntime {
       await prepareAuthenticationIsolation(context, true);
       await applyChromeContextPolicy(connection.session, browserContextId);
       const tabs = new ErrandTabManager(connection, context, browserContextId);
-      const slot: GuestContextSlot = { context, browserContextId, tabs, pageLost: false };
+      const slot: LiveGuestContextSlot = { status: 'live', context, browserContextId, tabs };
       this.guestContexts.set(errandId, slot);
       return slot;
     } catch (error) {
@@ -382,13 +401,41 @@ export class BrowserRuntime {
     }
   }
 
+  private async disposeGuestSlot(guest: GuestContextSlot): Promise<void> {
+    if (guest.status === 'live') {
+      await guest.tabs.close().catch(() => undefined);
+      await waitForContextDownloads(guest.context).catch(() => undefined);
+      await guest.context.close().catch(() => undefined);
+      return;
+    }
+    if (guest.disposed) return;
+    guest.disposed = true;
+    const tabs = guest.tabs;
+    const context = guest.context;
+    guest.tabs = undefined;
+    guest.context = undefined;
+    await tabs?.close().catch(() => undefined);
+    if (context) {
+      await waitForContextDownloads(context).catch(() => undefined);
+      await context.close().catch(() => undefined);
+    }
+  }
+
+  private liveGuestContextCount(): number {
+    let count = 0;
+    for (const guest of this.guestContexts.values()) {
+      if (guest.status === 'live') count += 1;
+    }
+    return count;
+  }
+
   isGuestPageLost(errandId: string): boolean {
-    return this.guestContexts.get(errandId)?.pageLost === true;
+    return this.guestContexts.get(errandId)?.status === 'lost';
   }
 
   tabManagerForErrand(errandId: string): ErrandTabManager | undefined {
     const guest = this.guestContexts.get(errandId);
-    if (guest && !guest.pageLost) return guest.tabs;
+    if (guest?.status === 'live') return guest.tabs;
     for (const profile of PERSISTENT_PROFILES) {
       const slot = this.slots[profile];
       if (slot.attached?.browser.isConnected() && slot.windows?.existingPageForJob(errandId)) {
@@ -407,7 +454,7 @@ export class BrowserRuntime {
     if (this.stopped) return undefined;
     const guest = this.guestContexts.get(jobId);
     if (guest) {
-      if (guest.pageLost) return undefined;
+      if (guest.status === 'lost') return undefined;
       return guest.tabs.existingPageForJob(jobId);
     }
     for (const profile of PERSISTENT_PROFILES) {
@@ -423,12 +470,12 @@ export class BrowserRuntime {
     return this.withActivity(async () => {
       if (identityContext === 'guest') {
         const existingGuest = this.guestContexts.get(errandId);
-        if (existingGuest?.pageLost) throw new GuestContextLostError();
+        if (existingGuest?.status === 'lost') throw new GuestContextLostError();
         const conn = await this.connection('assistant');
         const guestSlot = existingGuest ?? (await this.createGuestSlot(errandId, conn));
         const page = await guestSlot.tabs.pageForJob(errandId);
         await this.assertAvailable();
-        if (guestSlot.pageLost || page.isClosed()) throw new GuestContextLostError();
+        if (this.guestContexts.get(errandId) !== guestSlot || page.isClosed()) throw new GuestContextLostError();
         this.errandPageHooks.onAttach?.(errandId, page, guestSlot.tabs);
         return page;
       }
@@ -453,8 +500,7 @@ export class BrowserRuntime {
     const guest = this.guestContexts.get(jobId);
     if (guest) {
       this.guestContexts.delete(jobId);
-      await guest.tabs.close().catch(() => undefined);
-      await guest.context.close().catch(() => undefined);
+      await this.disposeGuestSlot(guest);
       this.scheduleIdleStop(this.slots.assistant);
       return;
     }
@@ -492,7 +538,14 @@ export class BrowserRuntime {
     if (this.activities || this.stopped) return;
     const version = this.activityVersion;
     for (const [errandId, guest] of [...this.guestContexts.entries()]) {
-      if (!guest.pageLost && (await this.keepJobPage(errandId))) continue;
+      if (guest.status === 'lost') {
+        if (!guest.disposed) {
+          await this.disposeGuestSlot(guest);
+          if (this.activities || this.stopped || this.activityVersion !== version) return;
+        }
+        continue;
+      }
+      if (await this.keepJobPage(errandId)) continue;
       if (this.activities || this.stopped || this.activityVersion !== version) return;
       await this.closeJob(errandId);
     }
@@ -515,7 +568,7 @@ export class BrowserRuntime {
   private slotWindowCount(slot: ProfileSlot): number {
     const persistentCount = slot.windows?.size ?? 0;
     if (slot.profile !== 'assistant') return persistentCount;
-    return persistentCount + this.guestContexts.size;
+    return persistentCount + this.liveGuestContextCount();
   }
 
   private scheduleIdleStop(slot: ProfileSlot): void {
@@ -586,12 +639,7 @@ export class BrowserRuntime {
       await comp?.close().catch(() => undefined);
       const guests = [...this.guestContexts.values()];
       this.guestContexts.clear();
-      await Promise.allSettled(
-        guests.map(async (guest) => {
-          await guest.tabs.close().catch(() => undefined);
-          await guest.context.close().catch(() => undefined);
-        }),
-      );
+      await Promise.allSettled(guests.map((guest) => this.disposeGuestSlot(guest)));
       await Promise.allSettled(PERSISTENT_PROFILES.map((profile) => this.stopSlotChrome(this.slots[profile])));
     } finally {
       await this.proxy?.close();
@@ -674,7 +722,9 @@ export class BrowserRuntime {
       chrome,
       profiles: { principal, assistant },
       windows:
-        (this.slots.principal.windows?.size ?? 0) + (this.slots.assistant.windows?.size ?? 0) + this.guestContexts.size,
+        (this.slots.principal.windows?.size ?? 0) +
+        (this.slots.assistant.windows?.size ?? 0) +
+        this.liveGuestContextCount(),
       lastFailure: this.lastFailure,
     };
   }

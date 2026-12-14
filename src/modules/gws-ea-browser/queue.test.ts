@@ -934,6 +934,7 @@ it('bounds a real watch check with its own provenance and keeps late work quaran
     allowSubmissions: () => undefined,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,
+    setLeaseContext: () => undefined,
     runWithPolicy: async (_policy, op) => op(),
     dispose: () => undefined,
   });

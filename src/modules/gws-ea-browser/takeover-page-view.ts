@@ -95,6 +95,7 @@ export interface ErrandCockpitViewData {
   readonly effectState: string;
   readonly holdExpiresAt: string;
   readonly holdRemainingLabel: string;
+  readonly pendingPaymentAmount?: string;
   readonly openDecision?: OpenDecisionViewData;
   readonly receipts: readonly ReceiptSummaryViewData[];
   readonly principalEmails?: readonly string[];
@@ -219,12 +220,13 @@ main[data-view="errand-cockpit"]{max-width:calc(var(--measure) + 2 * var(--gutte
 @media (hover:hover) and (pointer:fine){.takeover-zoom-opt:not([aria-pressed="true"]):hover{color:var(--text)}.takeover-zoom-pill:hover{background:var(--surface)}}
 @media (pointer:coarse){.takeover-keys .button{min-height:44px;min-width:48px;border-radius:12px;font-size:14px}.takeover-text-bar input{min-height:46px;font-size:16px;border-radius:12px}.takeover-text-bar .button{min-height:46px;border-radius:12px}}
 @media (max-width:719px){
-.takeover-list .row-trailing .button-row,.takeover-nav,.takeover-bar-tools,.takeover-path,.takeover-head-lead,.takeover-frame[data-fullscreen="true"] .takeover-bar{display:none}
+.takeover-list .row-trailing .button-row,.takeover-nav,.takeover-bar-tools,.takeover-path,.takeover-head-lead,.takeover-head-actions .takeover-desktop-actions,.takeover-frame[data-fullscreen="true"] .takeover-bar{display:none}
 body:has(main[data-view="errand-cockpit"]){overflow:hidden;overscroll-behavior:none}
 body:has(main[data-view="errand-cockpit"]) .shell,body:has(main[data-view="errand-cockpit"]) .shell-nav{display:none}
 main[data-view="errand-cockpit"]{display:flex;flex-direction:column;max-width:none;width:100%;height:var(--vv-height,100dvh);padding:0}
 main[data-view="errand-cockpit"]>#outcome{margin:8px 12px 0;flex-shrink:0}
 #cockpit-root{flex:1;min-height:0}
+#cockpit-decision-banner,#cockpit-receipt-drawer{flex-shrink:0;max-height:35dvh;overflow-y:auto}
 .takeover-frame{height:100%;gap:0;background:var(--page)}
 .takeover-window{order:1;flex:1;min-height:0;border-radius:0;box-shadow:none;background:var(--page)}
 .takeover-bar{padding:calc(env(safe-area-inset-top) + 6px) 8px 6px;min-height:calc(env(safe-area-inset-top) + 52px);gap:6px}
@@ -285,13 +287,14 @@ function renderReceiptForwardForm(
   principalEmails: readonly string[],
   multiEmailButtonLabel: string,
 ): string {
+  const statusSpan = '<span class="row-sub" data-forward-status role="status" aria-live="polite"></span>';
   if (principalEmails.length > 1) {
     const opts = principalEmails
       .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
       .join('');
-    return `<form method="post" action="${escapeHtml(href)}" data-browser-action="forward" class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button></form>`;
+    return `<form method="post" action="${escapeHtml(href)}" data-json-form="forward" data-browser-action="forward" class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button>${statusSpan}</form>`;
   }
-  return `<form method="post" action="${escapeHtml(href)}" data-browser-action="forward"><button class="button button-secondary" type="submit">Forward to my email</button></form>`;
+  return `<form method="post" action="${escapeHtml(href)}" data-json-form="forward" data-browser-action="forward"><button class="button button-secondary" type="submit">Forward to my email</button>${statusSpan}</form>`;
 }
 
 function renderReceiptList(
@@ -431,7 +434,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
       ? `<button id="cockpit-open-principal-btn" class="button button-secondary takeover-chip" type="button">Open in a new Principal errand</button>`
       : '';
 
-  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="${initialRole}" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}">
+  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="${initialRole}" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
     <div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-role="${initialRole}">
       <div class="takeover-head">
         <div class="takeover-head-lead">
@@ -445,10 +448,11 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
         </div>
         <div class="takeover-mobile-dock-tools">
           <button class="button icon-button" type="button" data-keys-toggle aria-label="Keyboard" aria-expanded="false" aria-controls="takeover-input-dock">${icon('keyboard')}</button>
-          <button id="cockpit-actions-toggle" class="button icon-button" type="button" aria-label="Session actions">${icon('more')}</button>
+          <button id="cockpit-actions-toggle" class="button icon-button" type="button" data-actions-toggle aria-label="Session actions">${icon('more')}</button>
         </div>
         <div class="takeover-head-actions">
           ${openPrincipalAction}
+          <button id="cockpit-actions-toggle-desktop" class="button button-secondary takeover-chip takeover-desktop-actions" type="button" data-actions-toggle>Session actions</button>
           <button id="cockpit-primary-action" class="button button-primary" type="button" data-action="${initialRole === 'control' ? 'continue' : 'claim'}">${initialRole === 'control' ? 'Continue from here' : 'Take control'}</button>
         </div>
       </div>
@@ -491,7 +495,7 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
         </div>
 
         <div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false">
-          <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="${initialRole === 'control' ? 'application' : 'img'}" aria-label="Browser viewport"></canvas>
+          <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="${initialRole === 'control' ? 'application' : 'img'}" aria-label="${initialRole === 'control' ? 'Interactive browser session in your control. Press Shift+Escape to leave the browser canvas.' : 'Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas.'}"></canvas>
           <button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button>
           <div class="takeover-stage-pills">
             <div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div>
@@ -653,39 +657,39 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   const actions: string[] = [];
   if (item.controller === 'principal_frozen' || item.controller === 'principal_paused') {
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
     );
   } else if (item.controller === 'principal_interrupted') {
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
     );
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload" data-browser-action><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
     );
     if (item.currentUrl) {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-browser-action><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-json-form="navigate" data-browser-action><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
       );
     }
   } else if (item.watch) {
     const watchId = escapeHtml(item.watch.watchId);
     if (item.watch.status === 'armed') {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
       );
     } else if (item.watch.status === 'blocked') {
       actions.push(
-        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
       );
     }
     actions.push(
-      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
+      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload" data-browser-action><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
     );
   }
   actions.push(renderButton({ label: 'Back to Browser', variant: 'secondary', href: '/browser' }));
@@ -709,63 +713,88 @@ function renderNotFound(): string {
   )}`;
 }
 
-const BROWSER_JSON_FORM_SCRIPT = String.raw`
+export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
   document.addEventListener('submit', async (event) => {
-    const form = event.target instanceof HTMLFormElement ? event.target : null;
-    if (!form || !form.hasAttribute('data-browser-action')) return;
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const mode = form.getAttribute('data-json-form');
+    if (mode !== 'forward' && mode !== 'reload' && mode !== 'navigate') return;
     event.preventDefault();
-    if (form.dataset.pending === '1') return;
-    form.dataset.pending = '1';
-    const submitBtn = form.querySelector('button[type="submit"]');
-    const originalLabel = submitBtn instanceof HTMLButtonElement ? submitBtn.textContent || '' : '';
-    if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = true;
-    let statusEl = form.querySelector('[data-action-status]');
-    if (!(statusEl instanceof HTMLElement)) {
-      statusEl = document.createElement('span');
-      statusEl.setAttribute('data-action-status', '1');
-      statusEl.setAttribute('role', 'status');
-      statusEl.className = 'row-sub';
-      form.appendChild(statusEl);
+    if (form.dataset.submitting === 'true') return;
+    form.dataset.submitting = 'true';
+    const submitter =
+      event.submitter instanceof HTMLButtonElement
+        ? event.submitter
+        : form.querySelector('button[type="submit"]');
+    const statusEl = form.querySelector('[data-forward-status]');
+    const prevDisabled = submitter ? submitter.disabled : false;
+    if (submitter) submitter.disabled = true;
+    if (statusEl) statusEl.textContent = mode === 'forward' ? 'Forwarding…' : '';
+    const payload = {};
+    for (const [k, v] of new FormData(form).entries()) {
+      if (typeof v !== 'string') continue;
+      payload[k] = k === 'epoch' && /^\d+$/.test(v) ? Number(v) : v;
     }
-    statusEl.textContent = '';
     try {
-      const payload = {};
-      for (const [k, v] of new FormData(form).entries()) {
-        if (typeof v !== 'string') continue;
-        payload[k] = k === 'epoch' && /^\d+$/.test(v) ? Number(v) : v;
-      }
       const res = await fetch(form.action, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         credentials: 'same-origin',
+        cache: 'no-store',
         body: JSON.stringify(payload),
       });
       const text = await res.text();
       let data = {};
-      try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok || data.ok === false) {
-        statusEl.textContent = (data && typeof data.error === 'string' && data.error) || 'Could not complete that action.';
-        if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = false;
-        return;
-      }
-      if (typeof data.href === 'string' && data.href) {
-        location.assign(data.href);
-        return;
-      }
-      if (form.dataset.browserAction === 'forward') {
-        statusEl.textContent = data.forwardedTo ? 'Forwarded to ' + String(data.forwardedTo) + '.' : 'Forwarded.';
-        if (submitBtn instanceof HTMLButtonElement) {
-          submitBtn.textContent = originalLabel || 'Forward to my email';
-          submitBtn.disabled = false;
+        const errMsg =
+          data && typeof data.error === 'string' && data.error
+            ? data.error
+            : 'That action could not be completed. Reload and try again.';
+        if (statusEl) {
+          statusEl.textContent = errMsg;
+        } else if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+          kit.message(errMsg, res.status >= 500 || res.status === 409);
         }
+        if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
         return;
       }
-      location.reload();
+      if (mode === 'forward') {
+        const target = typeof data.to === 'string' && data.to ? data.to : 'your email';
+        const omitted = Array.isArray(data.omittedAttachments) ? data.omittedAttachments.length : 0;
+        const baseMsg = data.alreadyForwarded
+          ? 'Already forwarded to ' + target + '.'
+          : 'Forwarded to ' + target + '.';
+        const msg =
+          omitted > 0
+            ? baseMsg + ' (' + String(omitted) + ' attachment' + (omitted === 1 ? '' : 's') + ' omitted.)'
+            : baseMsg;
+        if (statusEl) statusEl.textContent = msg;
+        if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(msg);
+      } else if (mode === 'navigate') {
+        if (typeof data.href === 'string' && data.href.startsWith('/browser/')) {
+          location.assign(data.href);
+        } else {
+          location.reload();
+        }
+      } else {
+        location.reload();
+      }
     } catch {
-      statusEl.textContent = 'Connection failed — please try again.';
-      if (submitBtn instanceof HTMLButtonElement) submitBtn.disabled = false;
+      const errMsg = 'Connection lost — reload the page to check whether the change went through.';
+      if (statusEl) {
+        statusEl.textContent = errMsg;
+      } else if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+        kit.message(errMsg, true);
+      }
+      if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
     } finally {
-      delete form.dataset.pending;
+      delete form.dataset.submitting;
+      if (submitter) submitter.disabled = prevDisabled;
     }
   });
 `;
@@ -781,19 +810,19 @@ export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce
     case 'list':
       title = 'Browser';
       content = renderList(state.view.sections);
-      script = BROWSER_JSON_FORM_SCRIPT;
+      script = BROWSER_JSON_FORMS_SCRIPT;
       noscript = 'Turn on JavaScript to open or manage a browser errand.';
       break;
     case 'errand-cockpit':
       title = state.view.item.title || displaySite(state.view.item.site);
       content = renderErrandCockpit(state.view.item);
-      script = `${BROWSER_JSON_FORM_SCRIPT}\n${ERRAND_COCKPIT_SCRIPT}`;
+      script = `${ERRAND_COCKPIT_SCRIPT}\n${BROWSER_JSON_FORMS_SCRIPT}`;
       noscript = 'Turn on JavaScript to watch or control this browser errand.';
       break;
     case 'errand-static':
       title = state.view.item.title || displaySite(state.view.item.site);
       content = renderErrandStatic(state.view.item);
-      script = BROWSER_JSON_FORM_SCRIPT;
+      script = BROWSER_JSON_FORMS_SCRIPT;
       narrow = true;
       break;
     case 'not-found':

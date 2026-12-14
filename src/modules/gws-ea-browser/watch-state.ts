@@ -729,8 +729,12 @@ export async function detachBrowserWatchCards(
   db: DbDriver = getDb(),
 ): Promise<PendingApproval[]> {
   if (!(await db.hasTable('gws_ea_browser_watches'))) return [];
+  const allowedStatuses =
+    status === 'cancelled'
+      ? "'awaiting_principal','armed','checking','triggered','preparing','blocked'"
+      : "'awaiting_principal','armed','checking','triggered','preparing'";
   const watches = await db.all<WatchRow>(
-    `SELECT * FROM gws_ea_browser_watches WHERE job_id = ?${watchId === undefined ? '' : ' AND id = ?'} AND status IN ('awaiting_principal','armed','checking','triggered','preparing')`,
+    `SELECT * FROM gws_ea_browser_watches WHERE job_id = ?${watchId === undefined ? '' : ' AND id = ?'} AND status IN (${allowedStatuses})`,
     ...[jobId, ...(watchId ? [watchId] : [])],
   );
   const withdrawn: PendingApproval[] = [];

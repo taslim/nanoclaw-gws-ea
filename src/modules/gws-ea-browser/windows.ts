@@ -4,6 +4,7 @@ import type { BrowserContext, Page } from 'playwright-core';
 import { createBackgroundPage, type ChromeConnection } from './connection.js';
 import { releaseBrowserUploads } from './files.js';
 import { hasLeanSubmissionHold } from './navigation-guard.js';
+import { pageHostnameIsPrivate, sanitizeBrowserUrl } from './page-privacy.js';
 import { pageTargetId } from './page-targets.js';
 
 const PAGE_CLOSE_TIMEOUT_MS = 5_000;
@@ -41,6 +42,14 @@ function isAllowedPopupScheme(url: string): boolean {
   if (!URL.canParse(url)) return false;
   const protocol = new URL(url).protocol;
   return protocol === 'http:' || protocol === 'https:' || protocol === 'about:';
+}
+
+function sanitizeTabSummaryUrl(page: Page, rawUrl: string): string {
+  if (!rawUrl || rawUrl === 'about:blank') return 'about:blank';
+  const sanitized = sanitizeBrowserUrl(page, rawUrl);
+  if (!sanitized) return '';
+  if (URL.canParse(sanitized) && pageHostnameIsPrivate(page, new URL(sanitized).hostname)) return '';
+  return sanitized;
 }
 
 async function resolvePageTargetAndWindow(
@@ -82,10 +91,12 @@ async function resolvePageTargetAndWindow(
 export class ErrandTabManager {
   private readonly errands = new Map<string, ErrandTabSet>();
   private readonly pageToErrand = new WeakMap<Page, { readonly errandId: string; readonly tabId: string }>();
+  private readonly pendingPages = new WeakSet<Page>();
   private readonly listeners = new Set<TabChangeListener>();
   private readonly context: BrowserContext;
   private opening: Promise<void> = Promise.resolve();
-  private creatingWindowPromise: Promise<void> | undefined;
+  private pendingCreationTarget: string | undefined;
+  private pendingCreationTargetPromise: Promise<string | undefined> | undefined;
   private readonly onContextPage: (page: Page) => void;
   private detached = false;
 
@@ -124,13 +135,16 @@ export class ErrandTabManager {
   private summarizeSet(set: ErrandTabSet): ErrandTabSummary[] {
     return set.tabs
       .filter((tab) => !tab.page.isClosed())
-      .map((tab) => ({
-        tabId: tab.tabId,
-        url: typeof tab.page.url === 'function' ? tab.page.url() : 'about:blank',
-        openerTabId: tab.openerTabId,
-        activeForAgent: tab.tabId === set.agentActiveTabId,
-        activeForViewer: tab.tabId === set.viewerActiveTabId,
-      }));
+      .map((tab) => {
+        const rawUrl = typeof tab.page.url === 'function' ? tab.page.url() : 'about:blank';
+        return {
+          tabId: tab.tabId,
+          url: sanitizeTabSummaryUrl(tab.page, rawUrl),
+          openerTabId: tab.openerTabId,
+          activeForAgent: tab.tabId === set.agentActiveTabId,
+          activeForViewer: tab.tabId === set.viewerActiveTabId,
+        };
+      });
   }
 
   windowIdForErrand(errandId: string): number | undefined {
@@ -150,6 +164,12 @@ export class ErrandTabManager {
     const set = this.errands.get(errandId);
     if (!set) return [];
     return set.tabs.filter((tab) => !tab.page.isClosed()).map((tab) => tab.page);
+  }
+
+  pageForTab(errandId: string, tabId: string): Page | undefined {
+    const set = this.errands.get(errandId);
+    if (!set) return undefined;
+    return set.tabs.find((tab) => tab.tabId === tabId && !tab.page.isClosed())?.page;
   }
 
   activeTabForAgent(errandId: string): Page | undefined {
@@ -208,42 +228,56 @@ export class ErrandTabManager {
       release = resolve;
     });
     await prior;
+    let resolvePendingTarget!: (targetId: string | undefined) => void;
+    const pendingTarget = new Promise<string | undefined>((resolve) => {
+      resolvePendingTarget = resolve;
+    });
+    this.pendingCreationTargetPromise = pendingTarget;
+    let matchedPage: Page | undefined;
     try {
       const existing = this.existingPageForJob(jobId);
       if (existing) return existing;
-      let finishCreating!: () => void;
-      this.creatingWindowPromise = new Promise<void>((resolve) => {
-        finishCreating = resolve;
+      const page = await createBackgroundPage(this.connection, this.context, this.browserContextId, {
+        onTargetCreated: (targetId) => {
+          this.pendingCreationTarget = targetId;
+          resolvePendingTarget(targetId);
+        },
+        onPageMatched: (candidate) => {
+          matchedPage = candidate;
+          this.pendingPages.add(candidate);
+        },
       });
-      try {
-        const page = await createBackgroundPage(this.connection, this.context, this.browserContextId);
-        const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
-        const tabId = `tab-${randomUUID().slice(0, 8)}`;
-        const entry: ErrandTabInfo = {
-          tabId,
-          page,
-          openerTabId: null,
-          targetId,
-          createdAt: new Date().toISOString(),
-        };
-        const set: ErrandTabSet = {
-          errandId: jobId,
-          tabs: [entry],
-          agentActiveTabId: tabId,
-          viewerActiveTabId: tabId,
-          lastOpenedTabId: null,
-          windowId,
-        };
-        this.errands.set(jobId, set);
-        this.pageToErrand.set(page, { errandId: jobId, tabId });
-        this.bindTabClose(set, entry);
-        this.emitTabChange(set);
-        return page;
-      } finally {
-        this.creatingWindowPromise = undefined;
-        finishCreating();
-      }
+      matchedPage = page;
+      this.pendingPages.add(page);
+      const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+      const tabId = `tab-${randomUUID().slice(0, 8)}`;
+      const entry: ErrandTabInfo = {
+        tabId,
+        page,
+        openerTabId: null,
+        targetId,
+        createdAt: new Date().toISOString(),
+      };
+      const set: ErrandTabSet = {
+        errandId: jobId,
+        tabs: [entry],
+        agentActiveTabId: tabId,
+        viewerActiveTabId: tabId,
+        lastOpenedTabId: null,
+        windowId,
+      };
+      this.errands.set(jobId, set);
+      this.pageToErrand.set(page, { errandId: jobId, tabId });
+      this.bindTabClose(set, entry);
+      this.emitTabChange(set);
+      return page;
     } finally {
+      resolvePendingTarget(undefined);
+      if (this.pendingCreationTargetPromise === pendingTarget) {
+        this.pendingCreationTargetPromise = undefined;
+      }
+      this.pendingCreationTarget = undefined;
+      if (matchedPage) this.pendingPages.delete(matchedPage);
       release();
     }
   }
@@ -260,6 +294,10 @@ export class ErrandTabManager {
   ): Promise<
     { readonly attached: true; readonly tabId: string } | { readonly attached: false; readonly reason: string }
   > {
+    if (this.detached) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'errand_not_found' };
+    }
     const set = this.errands.get(errandId);
     if (!set) {
       await popup.close().catch(() => undefined);
@@ -287,6 +325,22 @@ export class ErrandTabManager {
     }
 
     const targetId = knownTargetId ?? (await resolvePageTargetAndWindow(this.connection, this.context, popup)).targetId;
+    if (this.detached || this.errands.get(errandId) !== set) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'errand_not_found' };
+    }
+    if (popup.isClosed()) {
+      return { attached: false, reason: 'popup_closed' };
+    }
+    if (this.pageToErrand.has(popup)) {
+      return { attached: false, reason: 'already_tracked' };
+    }
+    const liveTabsAfterAwait = set.tabs.filter((tab) => !tab.page.isClosed());
+    if (liveTabsAfterAwait.length >= MAX_TABS_PER_ERRAND) {
+      await popup.close().catch(() => undefined);
+      return { attached: false, reason: 'max_tabs_reached' };
+    }
+
     const tabId = `tab-${randomUUID().slice(0, 8)}`;
     const entry: ErrandTabInfo = {
       tabId,
@@ -304,13 +358,14 @@ export class ErrandTabManager {
     return { attached: true, tabId };
   }
 
+  private isTrackedOrPendingPage(page: Page): boolean {
+    return this.detached || page.isClosed() || this.pageToErrand.has(page) || this.pendingPages.has(page);
+  }
+
   private async handleUnrequestedPage(page: Page): Promise<void> {
-    if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
-    while (this.creatingWindowPromise) {
-      await this.creatingWindowPromise;
-    }
+    if (this.isTrackedOrPendingPage(page)) return;
     await Promise.resolve();
-    if (this.detached || page.isClosed() || this.pageToErrand.has(page)) return;
+    if (this.isTrackedOrPendingPage(page)) return;
 
     let openerPage: Page | null = null;
     try {
@@ -319,6 +374,7 @@ export class ErrandTabManager {
     } catch {
       openerPage = null;
     }
+    if (this.isTrackedOrPendingPage(page)) return;
 
     if (openerPage) {
       const owner = this.pageToErrand.get(openerPage);
@@ -330,6 +386,15 @@ export class ErrandTabManager {
 
     // Fallback for target="_blank" rel="noopener" popups: attribute strictly by unique Chrome windowId.
     const { targetId, windowId } = await resolvePageTargetAndWindow(this.connection, this.context, page);
+    if (this.isTrackedOrPendingPage(page)) return;
+    if (targetId !== undefined && targetId === this.pendingCreationTarget) return;
+    const pendingTargetPromise = this.pendingCreationTargetPromise;
+    if (pendingTargetPromise) {
+      const createdTarget = await pendingTargetPromise;
+      if (this.isTrackedOrPendingPage(page)) return;
+      if (targetId !== undefined && createdTarget !== undefined && targetId === createdTarget) return;
+    }
+
     if (windowId !== undefined) {
       const matches = [...this.errands.values()].filter((set) => set.windowId === windowId);
       if (matches.length === 1 && matches[0]) {
@@ -339,7 +404,7 @@ export class ErrandTabManager {
     }
 
     // Ambiguous opener-less popup across concurrent errands: close fail-closed.
-    if (this.errands.size > 0) {
+    if (this.errands.size > 0 && !this.isTrackedOrPendingPage(page)) {
       await page.close().catch(() => undefined);
     }
   }

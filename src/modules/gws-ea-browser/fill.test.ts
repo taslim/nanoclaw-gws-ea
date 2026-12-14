@@ -150,6 +150,7 @@ function fixture(origin = 'https://www.shop.example') {
     allowSubmissions: () => undefined,
     hasSubmissionHold: () => false,
     setTakeoverActive: () => undefined,
+    setLeaseContext: () => undefined,
     runWithPolicy: async <T>(_policy: unknown, operation: () => Promise<T>) => operation(),
     dispose: () => undefined,
   });

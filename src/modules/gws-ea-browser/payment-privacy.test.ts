@@ -1,5 +1,5 @@
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   hasProcessorHint,
@@ -10,9 +10,11 @@ import {
 } from './payment-destinations.js';
 import type { HeldRequest } from './document-gate.js';
 import {
+  ControlFactsUnavailableError,
   formatPanVariants,
   pageHostnameIsPrivate,
   pageMayShowSecret,
+  pageSecretHooks,
   pageTextHoldsPaymentSecret,
   redactPageData,
   redactPageText,
@@ -21,6 +23,10 @@ import {
   registerPageRedaction,
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
+  scrubPageSecretFields,
+  scrubTakeoverSecretInputs,
+  scrubTakeoverSecretInputsAcrossPages,
+  TAKEOVER_SECRET_HINT,
 } from './page-privacy.js';
 import {
   createPlacedHold,
@@ -643,5 +649,200 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
         'stripe.com',
       ),
     ).toBe(true);
+  });
+});
+
+describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubbing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('matches sensitive takeover field tokens without matching shipping_address via pin substring', () => {
+    for (const safe of ['shipping_address', 'shipping', 'shopping_cart', 'pinning_note', 'opinion']) {
+      expect(TAKEOVER_SECRET_HINT.test(safe), safe).toBe(false);
+    }
+    for (const sensitive of [
+      'pin',
+      'user_pin',
+      'atm-pin',
+      'Enter PIN',
+      'password',
+      'user_passcode',
+      'passphrase',
+      'otp',
+      'one_time_code',
+      '2fa',
+      'mfa_token',
+      'ssn',
+      'routing_number',
+      'account_number',
+      'account_num',
+      'security_code',
+    ]) {
+      expect(TAKEOVER_SECRET_HINT.test(sensitive), sensitive).toBe(true);
+    }
+  });
+
+  it('pierces closed shadow roots and selects in scrubPageSecretFields and fails closed on unreadable Page.getFrameTree', async () => {
+    const resolvedIds: number[] = [];
+    const callPayloads: unknown[] = [];
+    const session = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main-frame', url: 'https://checkout.stripe.com/c/pay/cs_123' } } };
+        }
+        if (method === 'DOM.getDocument') {
+          expect(params).toEqual({ depth: -1, pierce: true });
+          return {
+            root: {
+              backendNodeId: 1,
+              localName: 'html',
+              children: [
+                {
+                  backendNodeId: 2,
+                  localName: 'div',
+                  shadowRoots: [
+                    {
+                      backendNodeId: 3,
+                      children: [
+                        { backendNodeId: 10, localName: 'input' },
+                        { backendNodeId: 11, localName: 'select' },
+                        { backendNodeId: 12, localName: 'textarea' },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 42 };
+        if (method === 'DOM.resolveNode') {
+          const backendNodeId = Number(params?.backendNodeId);
+          resolvedIds.push(backendNodeId);
+          return { object: { objectId: `obj-${backendNodeId}` } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          callPayloads.push(params);
+          return {
+            result: { value: { values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true } },
+          };
+        }
+        return {};
+      }),
+      detach: vi.fn(async () => undefined),
+    };
+    const piercedPage = {
+      frames: () => [{}],
+      context: () => ({ newCDPSession: async () => session }),
+    } as unknown as Page;
+
+    const scrubbed = await scrubPageSecretFields(piercedPage);
+    expect(resolvedIds).toEqual([10, 11, 12]);
+    expect(callPayloads).toHaveLength(1);
+    expect(callPayloads[0]).toMatchObject({
+      executionContextId: 42,
+      arguments: [{ value: true }, { objectId: 'obj-10' }, { objectId: 'obj-11' }, { objectId: 'obj-12' }],
+    });
+    expect(scrubbed).toEqual({ values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true });
+
+    const brokenFrameTreePage = {
+      frames: () => [{}],
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (method: string) => {
+            if (method === 'Page.getFrameTree') throw new Error('Protocol error (Page.getFrameTree): Target closed');
+            return {};
+          },
+          detach: async () => undefined,
+        }),
+      }),
+    } as unknown as Page;
+    await expect(scrubPageSecretFields(brokenFrameTreePage)).rejects.toBeInstanceOf(ControlFactsUnavailableError);
+  });
+
+  it('uses isolated scrub results, marks unreadableFrame when clearing fails or loader read fails, and rethrows programming errors', async () => {
+    const page1 = fakePage('loader-clear');
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['s3cr3t-shadow'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const cleared = await scrubTakeoverSecretInputs(page1);
+    expect(cleared).toEqual({ scrubbedCount: 1, unreadableFrame: false, permanentlyTainted: true });
+    expect(redactPageText(page1, 'val=s3cr3t-shadow')).toBe('val=[redacted]');
+    expect(await pageMayShowSecret(page1)).toBe(true);
+
+    // When a detected field stays non-empty after clear attempt, unreadableFrame is true so caller closes the page.
+    const page2 = fakePage('loader-stuck');
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['stuck-secret'],
+      clearedCount: 0,
+      allCleared: false,
+    });
+    const stuck = await scrubTakeoverSecretInputs(page2);
+    expect(stuck).toEqual({ scrubbedCount: 0, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(page2, 'val=stuck-secret')).toBe('val=[redacted]');
+
+    // When loader tree read fails with a CDP error after secret discovery, recover via unreadableFrame without throwing.
+    const cdpFailPage = {
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {
+            throw new Error('Protocol error (Page.getFrameTree): Target closed');
+          },
+          once: () => undefined,
+          detach: async () => undefined,
+        }),
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['cdp-secret'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const recovered = await scrubTakeoverSecretInputs(cdpFailPage);
+    expect(recovered).toEqual({ scrubbedCount: 1, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(cdpFailPage, 'cdp-secret')).toBe('[redacted]');
+    // Unbound secret remains tracked because loader binding failed.
+    expect(await pageMayShowSecret(cdpFailPage)).toBe(true);
+
+    // Genuine programming errors from loader lookup are never swallowed as unreadableFrame.
+    const bugPage = {
+      context: () => ({
+        newCDPSession: async () => {
+          throw new TypeError('unexpected null deref');
+        },
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: [],
+      clearedCount: 0,
+      allCleared: true,
+    });
+    await expect(scrubTakeoverSecretInputs(bugPage)).rejects.toThrow(TypeError);
+  });
+
+  it('scrubs every live tab across an errand via scrubTakeoverSecretInputsAcrossPages', async () => {
+    const tab1 = Object.assign(fakePage('loader-tab-1'), { isClosed: () => false });
+    const tab2 = Object.assign(fakePage('loader-tab-2'), { isClosed: () => false });
+    const closedTab = Object.assign(fakePage('loader-tab-3'), { isClosed: () => true });
+
+    const spy = vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockImplementation(async (page) => {
+      if (page === tab1) return { values: [], clearedCount: 0, allCleared: true };
+      if (page === tab2) return { values: ['secondary-tab-pw'], clearedCount: 1, allCleared: true };
+      throw new ControlFactsUnavailableError();
+    });
+
+    const result = await scrubTakeoverSecretInputsAcrossPages([tab1, tab2, tab2, closedTab]);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({ scrubbedCount: 1, unreadableFrame: false, permanentlyTainted: true });
+    expect(redactPageText(tab2, 'pw=secondary-tab-pw')).toBe('pw=[redacted]');
   });
 });

@@ -236,6 +236,11 @@ export async function applyChromeContextPolicy(session: CDPSession, browserConte
   await session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope });
 }
 
+export interface CreateBackgroundPageHooks {
+  readonly onTargetCreated?: (targetId: string) => void;
+  readonly onPageMatched?: (page: Page) => void;
+}
+
 /**
  * CDP supplies background native-window creation and its exact target identity. Playwright supplies
  * the page and all interactions; its ordinary new-page operation cannot request a background window.
@@ -244,6 +249,7 @@ export async function createBackgroundPage(
   connection: ChromeConnection,
   context: BrowserContext = connection.context,
   browserContextId?: string,
+  hooks?: CreateBackgroundPageHooks,
 ): Promise<Page> {
   let createdTargetId: string | undefined;
   let setupFailed = false;
@@ -280,6 +286,7 @@ export async function createBackgroundPage(
         ({ targetId }) => {
           createdTargetId = targetId;
           if (setupFailed) void closeCreatedTarget();
+          else hooks?.onTargetCreated?.(targetId);
           resolveTarget(targetId);
         },
         (error: unknown) => {
@@ -288,6 +295,7 @@ export async function createBackgroundPage(
         },
       );
     const [, page] = await Promise.all([created, appeared]);
+    hooks?.onPageMatched?.(page);
     attachBrowserDiagnostics(page);
     await secureJobPage(page);
     if (page.isClosed() || page.viewportSize() !== null) throw new Error('Native Chrome page unavailable');
@@ -393,11 +401,48 @@ export async function withBrowserDownload<T>(
   }
 }
 
+/** Waits up to `timeoutMs` for any serialized download on `context` to restore its download boundary before disposal. */
+export async function waitForContextDownloads(context: BrowserContext, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const pending = downloadTails.get(context);
+    if (!pending) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, remaining);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (timedOut) return;
+  }
+}
+
 async function restoreDownloadBoundary(connection: ChromeConnection, browserContextId?: string): Promise<void> {
   const scope = browserContextId ? { browserContextId } : {};
   try {
     await connection.session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope });
   } catch (error) {
+    if (browserContextId !== undefined && connection.browser.isConnected()) {
+      try {
+        const { browserContextIds } = await connection.session.send('Target.getBrowserContexts');
+        if (!browserContextIds.includes(browserContextId)) return;
+        // eslint-disable-next-line no-catch-all/no-catch-all -- If context liveness cannot be verified, fail closed and retire the connection.
+      } catch {
+        // Fall through to fail-closed connection close.
+      }
+    }
     await connection.close();
     throw new Error('Download permission could not be closed', { cause: error });
   }

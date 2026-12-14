@@ -20,6 +20,7 @@ vi.mock('../../config.js', async () => {
 
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn().mockResolvedValue(true) }));
 
+import { TIMEZONE } from '../../config.js';
 import { guard } from '../../guard/index.js';
 import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { createAgentGroup } from '../../db/agent-groups.js';
@@ -27,6 +28,7 @@ import { createMessagingGroup, createMessagingGroupAgent } from '../../db/messag
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { resolveSystemSession } from '../../session-manager.js';
+import { formatLocalTime } from '../../timezone.js';
 import { FORWARD_TO_PRINCIPAL_GUARD, forwardToPrincipalHandler } from '../gws-ea-inbox/outbound.js';
 import { setActiveInbox, type InboxRuntime } from '../gws-ea-inbox/runtime.js';
 import { createGmailApi, GoogleApiError, type GmailApi, type GmailMessage } from '../gws-ea-inbox/gmail-api.js';
@@ -34,6 +36,7 @@ import { claimSignInMail, createSignInClaim } from '../gws-ea-inbox/claims.js';
 import { authenticateSender } from '../gws-ea-inbox/authentication.js';
 import { parseGmailMessage, type MailHeader } from '../gws-ea-inbox/mime.js';
 import {
+  canonicalAllowedReceiptAttachmentMime,
   composeForwardedReceiptMime,
   forwardPrivateReceiptToPrincipal,
   type BrowserReceiptDbRow,
@@ -50,12 +53,15 @@ import { createTakeoverPageHandler } from './takeover-page.js';
 import { ErrandControlCoordinator } from './errands.js';
 import {
   extractReceiptLinks,
+  hasReceiptInScope,
   interceptBrowserReceiptMail,
   listUnmatchedReceipts,
+  readReceiptAttachmentFile,
   RECEIPT_FILE_CSP,
   RECEIPT_PREVIEW_CSP,
   sanitizeReceiptHtml,
   scrubReceiptTextForMain,
+  type ReceiptAttachmentMeta,
 } from './receipts.js';
 
 const HOST = 'aya.example.com';
@@ -373,7 +379,15 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     await coordinator.updateErrandLocation('errand-tix-1', {
       currentUrl: 'https://tix.example/checkout/order-99',
     });
-    await db.run("UPDATE gws_ea_browser_errands SET effect_state = 'unknown' WHERE id = ?", 'errand-tix-1');
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown',
+           effect_attempt_id = 'attempt-tix-1',
+           latest_facts_json = ?
+       WHERE id = ?`,
+      JSON.stringify({ paymentReference: 'TIX-88412' }),
+      'errand-tix-1',
+    );
 
     const pkpassBytes = Buffer.from('PK\x03\x04fake-apple-wallet-pass-bytes', 'binary');
     const html = [
@@ -488,9 +502,16 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     expect(storedLinks).toEqual([
       { label: 'View ticket', href: 'https://tickets.example/claim?tok=xyz', domain: 'tickets.example' },
     ]);
-    const storedAtts = JSON.parse(row!.attachments_json) as Array<{ id: string; name: string; mimeType: string }>;
+    const storedAtts = JSON.parse(row!.attachments_json) as ReceiptAttachmentMeta[];
     expect(storedAtts).toHaveLength(1);
-    expect(storedAtts[0]).toMatchObject({ name: 'ticket.pkpass', mimeType: 'application/vnd.apple.pkpass' });
+    expect(storedAtts[0]).toMatchObject({
+      name: 'ticket.pkpass',
+      mimeType: 'application/vnd.apple.pkpass',
+      savedLocally: true,
+    });
+    expect(row!.disk_bytes).toBeGreaterThan(row!.raw_mime_bytes);
+    expect(row!.proof_recorded_at).not.toBeNull();
+    expect(row!.main_notified_at).not.toBeNull();
 
     // Main received a waking note with scrubbed bank-transfer details + opaque receipt_id, and zero bearer token.
     const mainSessions = await getSessionsByAgentGroup('ag-main');
@@ -580,19 +601,23 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     expect(pageCsp).not.toContain('img-src data:');
     expect(pageRes.body.toString('utf8')).toContain(`src="/browser/errand-tix-1/receipts/${row!.id}/preview"`);
 
-    // Opaque-origin sandboxed preview renders inline CID QR data URI and strips script/svg/form/tracker/own-host link.
+    // Opaque-origin sandboxed preview renders inline CID QR data URI, renders links as non-navigable spans,
+    // and strips script/svg/form/tracker/own-host link while the parent page holds the clickable action link.
+    expect(pageRes.body.toString('utf8')).toContain('https://tickets.example/claim?tok=xyz');
     const previewRes = await req(`/browser/errand-tix-1/receipts/${row!.id}/preview`, { as: 'principal' });
     expect(previewRes.status).toBe(200);
     expect(previewRes.headers['content-security-policy']).toBe(RECEIPT_PREVIEW_CSP);
     const previewHtml = previewRes.body.toString('utf8');
     expect(previewHtml).toContain(`data:image/png;base64,${VALID_PNG.toString('base64')}`);
-    expect(previewHtml).toContain('href="https://tickets.example/claim?tok=xyz"');
+    expect(previewHtml).toContain('<span class="receipt-link">View ticket</span>');
+    expect(previewHtml).not.toContain('<a ');
+    expect(previewHtml).not.toContain('target="_blank"');
     expect(previewHtml).not.toContain('<script');
     expect(previewHtml).not.toContain('<svg');
     expect(previewHtml).not.toContain('<form');
     expect(previewHtml).not.toContain('tracker.example');
     expect(previewHtml).not.toContain('javascript:');
-    expect(previewHtml).not.toContain(`href="https://${HOST}`);
+    expect(previewHtml).not.toContain(`https://${HOST}`);
 
     // Authenticated principal downloads .pkpass by opaque attachmentId with attachment/nosniff/sandbox headers.
     const filePath = `/browser/errand-tix-1/receipts/${row!.id}/files/${storedAtts[0]!.id}`;
@@ -939,10 +964,22 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       received_at: '2026-12-13T15:00:00.000Z',
       raw_mime_path: null,
       raw_mime_bytes: rawMime.byteLength,
+      disk_bytes: rawMime.byteLength,
       sanitized_html_path: null,
       scrubbed_text: 'Download your ticket',
       links_json: '[]',
-      attachments_json: '[]',
+      attachments_json: JSON.stringify([
+        {
+          id: 'att-big-1',
+          name: 'large-ticket.pdf',
+          mimeType: 'application/pdf',
+          size: bigPdf.byteLength,
+          savedLocally: true,
+        },
+      ]),
+      proof_attempt_id: null,
+      proof_recorded_at: null,
+      main_notified_at: null,
       forward_target_email: null,
       forward_rfc822_message_id: null,
       forward_message_id: null,
@@ -962,9 +999,31 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       browserLink: `https://${HOST}/browser/errand-big-1`,
     });
 
+    const composedStr = composed.mime.toString('utf8');
     expect(composed.omittedAttachments).toEqual(['large-ticket.pdf']);
     expect(composed.mime.byteLength).toBeLessThan(25 * 1024 * 1024);
-    expect(composed.mime.toString('utf8')).toContain(`https://${HOST}/browser/errand-big-1`);
+    expect(composedStr).toContain(`https://${HOST}/browser/errand-big-1`);
+    // Both plain and HTML banners format received_at in install timezone rather than raw UTC ISO.
+    const expectedLocalReceived = formatLocalTime('2026-12-13T15:00:00.000Z', TIMEZONE);
+    expect(composedStr).toContain(`Received: ${expectedLocalReceived}`);
+    expect(composedStr).toContain(`<div>Received: ${expectedLocalReceived}</div>`);
+    expect(composedStr).not.toContain('Received: 2026-12-13T15:00:00.000Z');
+
+    // Unmatched or unsaved receipts must NOT promise a browser-page download for omitted files.
+    const unmatchedComposed = composeForwardedReceiptMime({
+      row: { ...row, errand_id: null, matched_status: 'unmatched', attachments_json: '[]' },
+      rawMime,
+      fromAddress: 'soji@assistant.example',
+      fromDisplayName: 'Soji',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-big-unmatched@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+    });
+    const unmatchedStr = unmatchedComposed.mime.toString('utf8');
+    expect(unmatchedComposed.omittedAttachments).toEqual(['large-ticket.pdf']);
+    expect(unmatchedStr).toContain('large-ticket.pdf');
+    expect(unmatchedStr).not.toContain('remain available to download on your browser page');
+    expect(unmatchedStr).not.toContain('remain downloadable');
   });
 
   it('sends raw message/rfc822 via Gmail uploadType=media endpoint and scrubs bearer URLs cleanly', async () => {
@@ -1010,6 +1069,743 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     expect(sanitized).toContain('<p>Safe</p>');
     expect(sanitized).not.toContain('onclick');
     expect(sanitized).not.toContain('image/svg+xml');
+  });
+
+  it('recovers a persisted pending forward after restart without sending again', async () => {
+    const db = getDb();
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your ticket',
+      html: '<p>Here is your ticket</p>',
+      text: 'Here is your ticket',
+    });
+    const pendingRfcId = '<restart-pending-1@assistant.example>';
+    const sentIndex = [{ id: 'gmail-recovered-after-restart', threadId: 'thr-rec-1', rfcMessageId: pendingRfcId }];
+    let sendCalls = 0;
+
+    const { gmail } = makeFakeGmail(new Map([['gm-restart-1', rawMime]]), {
+      sentIndex,
+      onSendRawMedia: async () => {
+        sendCalls += 1;
+        return { id: 'should-not-send', threadId: 'thr-bad' };
+      },
+    });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, created_at
+       ) VALUES ('rcpt-restart-1', NULL, 'unmatched', 'gm-restart-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Your ticket', '2026-12-13T15:00:00.000Z', '', '2026-12-13T15:00:00.000Z')`,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipt_forwards (
+         receipt_id, target_email, rfc822_message_id, gmail_message_id,
+         status, claim_token, process_id, attempt_started_at, forwarded_at
+       ) VALUES ('rcpt-restart-1', 'taslim@principal.example', ?, NULL,
+         'sending', 'prior-claim-token', 'prior-crashed-process', '2026-12-13T15:01:00.000Z', NULL)`,
+      pendingRfcId,
+    );
+
+    const recovered = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-restart-1',
+      gmail,
+      browserRootDir: tmpRoot,
+      sleep: async () => undefined,
+    });
+    expect(recovered).toMatchObject({
+      ok: true,
+      gmailMessageId: 'gmail-recovered-after-restart',
+      rfc822MessageId: pendingRfcId,
+      alreadyForwarded: true,
+    });
+    expect(sendCalls).toBe(0);
+
+    const forwardRow = await db.get<{ status: string; gmail_message_id: string | null }>(
+      `SELECT status, gmail_message_id FROM gws_ea_browser_receipt_forwards
+       WHERE receipt_id = 'rcpt-restart-1' AND target_email = 'taslim@principal.example'`,
+    );
+    expect(forwardRow).toEqual({ status: 'sent', gmail_message_id: 'gmail-recovered-after-restart' });
+  });
+
+  it('recognizes non-automated Booking confirmed / Order #1234 mail addressed to the regular assistant email', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-hotel-1',
+      threadId: 'thr-hotel-1',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Hotel booking',
+      goal: 'Book hotel room',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+    await coordinator.updateErrandLocation('errand-hotel-1', { currentUrl: 'https://stay.example/book' });
+
+    const { gmail } = makeFakeGmail(new Map());
+    const bookingMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-booking-confirmed-1',
+        from: 'reservations@stay.example',
+        to: 'soji@assistant.example',
+        subject: 'Booking confirmed',
+        text: 'Thank you for your booking! Order #1234 is ready.',
+        html: '<p>Thank you for your booking! Order #1234 is ready.</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=stay.example; dmarc=pass header.from=stay.example',
+      }),
+    );
+    const verdict = authenticateSender(bookingMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const outcome = await interceptBrowserReceiptMail({
+      mail: bookingMail,
+      verdict,
+      gmail,
+      at: new Date('2026-12-13T15:10:00.000Z'),
+      isAutomatedMail: false,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(outcome).toMatchObject({ kind: 'captured', errandId: 'errand-hotel-1' });
+  });
+
+  it('prevents same-merchant misattribution across multiple errands and binds effect proof to verifiable reference and attempt identity', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+
+    await coordinator.createErrand({
+      id: 'errand-a',
+      threadId: 'thr-a',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'First Tix order',
+      goal: 'Order A',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-a', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-a-1', latest_facts_json = ?, updated_at = '2026-12-13T14:10:00.000Z'
+       WHERE id = 'errand-a'`,
+      JSON.stringify({ orderId: 'TIX-11111' }),
+    );
+
+    await coordinator.createErrand({
+      id: 'errand-b',
+      threadId: 'thr-b',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Second Tix order',
+      goal: 'Order B',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-b', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-b-1', latest_facts_json = ?, updated_at = '2026-12-13T14:20:00.000Z'
+       WHERE id = 'errand-b'`,
+      JSON.stringify({ orderId: 'TIX-22222' }),
+    );
+
+    const { gmail } = makeFakeGmail(new Map());
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // 1. Ambiguous confirmation without any order reference lands in private recovery rather than resolving B.
+    const ambiguousMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-ambig-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed',
+        text: 'Your order is confirmed.',
+        html: '<p>Your order is confirmed.</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const ambigOutcome = await interceptBrowserReceiptMail({
+      mail: ambiguousMail,
+      verdict: authenticateSender(ambiguousMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(ambigOutcome.kind).toBe('unmatched-recorded');
+    expect((await coordinator.getErrand('errand-a'))?.effect_state).toBe('unknown');
+    expect((await coordinator.getErrand('errand-b'))?.effect_state).toBe('unknown');
+
+    // 2. Reference-matched confirmation for older errand A attributes to A and confirms A (not newer B).
+    const refMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-ref-a-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-11111',
+        text: 'Order confirmed for reference TIX-11111.',
+        html: '<p>Order confirmed for reference TIX-11111.</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const refOutcome = await interceptBrowserReceiptMail({
+      mail: refMail,
+      verdict: authenticateSender(refMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(refOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-a' });
+    expect((await coordinator.getErrand('errand-a'))?.effect_state).toBe('confirmed');
+    expect((await coordinator.getErrand('errand-b'))?.effect_state).toBe('unknown');
+
+    // 3. Stale attempt race: attempt 1's receipt arrives, but during capture the principal starts attempt 2.
+    const racingGmail: GmailApi = {
+      ...gmail,
+      getMessage: async () => {
+        await db.run(
+          `UPDATE gws_ea_browser_errands
+           SET effect_state = 'unknown', effect_attempt_id = 'att-b-2', control_epoch = control_epoch + 1
+           WHERE id = 'errand-b'`,
+        );
+        return undefined;
+      },
+    };
+    const staleMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-stale-b-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-22222',
+        text: 'Order confirmed for reference TIX-22222.',
+        html: '<p>Confirmed TIX-22222</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const staleOutcome = await interceptBrowserReceiptMail({
+      mail: staleMail,
+      verdict: authenticateSender(staleMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: racingGmail,
+      at: new Date('2026-12-13T15:02:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(staleOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-b' });
+    // Attempt 2 must NOT be confirmed by attempt 1's receipt.
+    expect((await coordinator.getErrand('errand-b'))?.effect_state).toBe('unknown');
+    expect((await coordinator.getErrand('errand-b'))?.effect_attempt_id).toBe('att-b-2');
+  });
+
+  it('resumes unfinished post-commit proof and main notification on replay and scrubs merchant URLs from subject', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-replay-1',
+      threadId: 'thr-replay-1',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Replay tickets',
+      goal: 'Buy tickets',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-replay-1'
+       WHERE id = 'errand-replay-1'`,
+    );
+    const subjectWithSecret = 'Order confirmed https://tickets.example/claim?tok=secret-in-subject';
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, proof_attempt_id,
+         proof_recorded_at, main_notified_at, created_at
+       ) VALUES ('rcpt-replay-1', 'errand-replay-1', 'matched', 'gm-replay-1', 'tix.example',
+         'tickets@tix.example', 'soji.web@assistant.example', ?, '2026-12-13T15:00:00.000Z',
+         'Paid', 'att-replay-1', NULL, NULL, '2026-12-13T15:00:00.000Z')`,
+      subjectWithSecret,
+    );
+
+    const { gmail } = makeFakeGmail(new Map());
+    const replayMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-replay-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: subjectWithSecret,
+        text: 'Paid',
+        html: '<p>Paid</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+      }),
+    );
+    const outcome = await interceptBrowserReceiptMail({
+      mail: replayMail,
+      verdict: authenticateSender(replayMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:05:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(outcome).toEqual({ kind: 'captured', receiptId: 'rcpt-replay-1', errandId: 'errand-replay-1' });
+    expect((await coordinator.getErrand('errand-replay-1'))?.effect_state).toBe('confirmed');
+
+    const row = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      'rcpt-replay-1',
+    );
+    expect(row?.subject).toBe(subjectWithSecret);
+    expect(row?.proof_recorded_at).not.toBeNull();
+    expect(row?.main_notified_at).not.toBeNull();
+
+    const mainSessions = await getSessionsByAgentGroup('ag-main');
+    const inDb = new Database(inboundDbPath('ag-main', mainSessions[0]!.id), { readonly: true });
+    const note = inDb.prepare('SELECT content FROM messages_in WHERE id = ?').get('browser-receipt-rcpt-replay-1') as
+      { content: string } | undefined;
+    inDb.close();
+    expect(note?.content).toBeDefined();
+    expect(note!.content).not.toContain('secret-in-subject');
+    expect(note!.content).toContain('<<<EXTERNAL_UNTRUSTED_CONTENT');
+    expect(note!.content).toContain('[link saved on browser page — tickets.example]');
+  });
+
+  it('accounts for preview and attachment bytes in disk quota, marks evicted/denied attachments unavailable, cleans staged dirs on pre-commit races, and preserves distinct same-name same-size PDFs', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-quota-1',
+      threadId: 'thr-quota-1',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Quota test',
+      goal: 'Tickets',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-quota-1', { currentUrl: 'https://tix.example/order' });
+
+    const pdfA = Buffer.from('%PDF-1.4 ticket-AAAA-0001');
+    const pdfB = Buffer.from('%PDF-1.4 ticket-BBBB-0002');
+    expect(pdfA.byteLength).toBe(pdfB.byteLength);
+
+    const rawTwoPdfs = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your tickets',
+      html: '<p>Two tickets</p>',
+      text: 'Two tickets',
+      attachments: [
+        { filename: 'ticket.pdf', contentType: 'application/pdf', bytes: pdfA },
+        { filename: 'ticket.pdf', contentType: 'application/pdf', bytes: pdfB },
+      ],
+    });
+    const { gmail: gmailTwo } = makeFakeGmail(new Map([['gm-dupname-1', rawTwoPdfs]]));
+    const mailTwo = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-dupname-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Your tickets',
+        text: 'Two tickets',
+        html: '<p>Two tickets</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        attachments: [
+          { filename: 'ticket.pdf', mimeType: 'application/pdf', bytes: pdfA },
+          { filename: 'ticket.pdf', mimeType: 'application/pdf', bytes: pdfB },
+        ],
+      }),
+    );
+    const twoOutcome = await interceptBrowserReceiptMail({
+      mail: mailTwo,
+      verdict: authenticateSender(mailTwo.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: gmailTwo,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(twoOutcome.kind).toBe('captured');
+    if (twoOutcome.kind !== 'captured') throw new Error('expected captured');
+    const twoRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      twoOutcome.receiptId,
+    );
+    const twoAtts = JSON.parse(twoRow!.attachments_json) as ReceiptAttachmentMeta[];
+    expect(twoAtts).toHaveLength(2);
+    expect(twoAtts[0]!.id).not.toBe(twoAtts[1]!.id);
+    expect(twoAtts.every((a) => a.savedLocally)).toBe(true);
+
+    // Receipt with raw fetch failure still charges preview + PDF bytes against quota and evicts earlier receipt.
+    const bigLocalPdf = Buffer.alloc(1500, 0x42);
+    const { gmail: gmailNoRaw } = makeFakeGmail(new Map());
+    const mailNoRaw = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-noraw-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Receipt without raw',
+        text: 'Receipt',
+        html: '<p>Receipt preview</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        attachments: [{ filename: 'receipt.pdf', mimeType: 'application/pdf', bytes: bigLocalPdf }],
+      }),
+    );
+    const noRawOutcome = await interceptBrowserReceiptMail({
+      mail: mailNoRaw,
+      verdict: authenticateSender(mailNoRaw.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: gmailNoRaw,
+      at: new Date('2026-12-13T15:05:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 3_000,
+    });
+    expect(noRawOutcome.kind).toBe('captured');
+    if (noRawOutcome.kind !== 'captured') throw new Error('expected captured');
+    const noRawRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      noRawOutcome.receiptId,
+    );
+    expect(noRawRow!.raw_mime_bytes).toBe(0);
+    expect(noRawRow!.disk_bytes).toBeGreaterThanOrEqual(bigLocalPdf.byteLength);
+
+    // First receipt was evicted: disk_bytes = 0, savedLocally = false, and file download returns undefined.
+    const evictedRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      twoOutcome.receiptId,
+    );
+    expect(evictedRow!.disk_bytes).toBe(0);
+    const evictedAtts = JSON.parse(evictedRow!.attachments_json) as ReceiptAttachmentMeta[];
+    expect(evictedAtts.every((a) => a.savedLocally === false)).toBe(true);
+    expect(
+      await readReceiptAttachmentFile('errand-quota-1', twoOutcome.receiptId, twoAtts[0]!.id, tmpRoot),
+    ).toBeUndefined();
+
+    // Receipt exceeding maxTotalBytes writes zero files and does NOT advertise "Attachments saved privately".
+    const overQuotaMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-overquota-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Over quota receipt',
+        text: 'Receipt',
+        html: '<p>Too big</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        attachments: [{ filename: 'huge.pdf', mimeType: 'application/pdf', bytes: Buffer.alloc(5000, 0x43) }],
+      }),
+    );
+    const overOutcome = await interceptBrowserReceiptMail({
+      mail: overQuotaMail,
+      verdict: authenticateSender(overQuotaMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: gmailNoRaw,
+      at: new Date('2026-12-13T15:06:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 1_000,
+    });
+    expect(overOutcome.kind).toBe('captured');
+    if (overOutcome.kind !== 'captured') throw new Error('expected captured');
+    const overRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      overOutcome.receiptId,
+    );
+    expect(overRow!.disk_bytes).toBe(0);
+    expect(overRow!.sanitized_html_path).toBeNull();
+    expect(fs.existsSync(path.join(tmpRoot, 'receipts', overOutcome.receiptId))).toBe(false);
+    const mainSessions = await getSessionsByAgentGroup('ag-main');
+    const inDb = new Database(inboundDbPath('ag-main', mainSessions[0]!.id), { readonly: true });
+    const overNote = inDb
+      .prepare('SELECT content FROM messages_in WHERE id = ?')
+      .get(`browser-receipt-${overOutcome.receiptId}`) as { content: string } | undefined;
+    inDb.close();
+    expect(overNote?.content).not.toContain('Attachments saved privately');
+
+    // Pre-commit unique race cleans up staged directory on disk.
+    const receiptsBeforeRace = new Set(fs.readdirSync(path.join(tmpRoot, 'receipts')));
+    const racingGmail: GmailApi = {
+      ...gmailNoRaw,
+      getMessage: async () => {
+        await db.run(
+          `INSERT INTO gws_ea_browser_receipts (
+             id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+             recipient_address, subject, received_at, scrubbed_text, main_notified_at, created_at
+           ) VALUES ('rcpt-winner-1', 'errand-quota-1', 'matched', 'gm-race-stage-1', 'tix.example',
+             'tickets@tix.example', 'soji.web@assistant.example', 'Race', '2026-12-13T15:07:00.000Z',
+             'Race', '2026-12-13T15:07:00.000Z', '2026-12-13T15:07:00.000Z')`,
+        );
+        return undefined;
+      },
+    };
+    const raceMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-race-stage-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed',
+        text: 'Race',
+        html: '<p>Race preview</p>',
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+      }),
+    );
+    const raceOutcome = await interceptBrowserReceiptMail({
+      mail: raceMail,
+      verdict: authenticateSender(raceMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: racingGmail,
+      at: new Date('2026-12-13T15:07:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(raceOutcome).toEqual({ kind: 'captured', receiptId: 'rcpt-winner-1', errandId: 'errand-quota-1' });
+    const receiptsAfterRace = new Set(fs.readdirSync(path.join(tmpRoot, 'receipts')));
+    expect([...receiptsAfterRace].filter((dir) => !receiptsBeforeRace.has(dir))).toEqual([]);
+  });
+
+  it('bounds sanitizeReceiptHtml output size across repeated CID images while closing tags cleanly', () => {
+    const bigPng = Buffer.concat([VALID_PNG, Buffer.alloc(12_000, 0x00)]);
+    const cidMap = new Map([['qr@tix.example', { mimeType: 'image/png' as const, data: bigPng }]]);
+    const repeatedHtml = `<div>${Array.from({ length: 20 }, () => '<p><img src="cid:qr@tix.example" alt="QR"></p>').join('')}</div>`;
+    const rendered = sanitizeReceiptHtml(repeatedHtml, cidMap, { maxOutputBytes: 25_000 });
+    expect(Buffer.byteLength(rendered, 'utf8')).toBeLessThanOrEqual(25_000);
+    expect(rendered).toContain('data:image/png;base64,');
+    expect(rendered.endsWith('</body>\n</html>')).toBe(true);
+    expect((rendered.match(/<div/gu) ?? []).length).toBe((rendered.match(/<\/div>/gu) ?? []).length);
+  });
+
+  it('filters disallowed parts inside MIME containers, includes scrubbed text when only attachments fit, forwards application/ics as text/calendar, and rejects expired unmatched handles', async () => {
+    const db = getDb();
+    const baseRow: BrowserReceiptDbRow = {
+      id: 'rcpt-mime-1',
+      errand_id: 'errand-mime-1',
+      matched_status: 'matched',
+      gmail_message_id: 'gm-mime-1',
+      rfc822_message_id: '<mime@tix.example>',
+      merchant_domain: 'tix.example',
+      sender_address: 'tickets@tix.example',
+      recipient_address: 'soji.web@assistant.example',
+      subject: 'Your itinerary',
+      received_at: '2026-12-13T15:00:00.000Z',
+      raw_mime_path: null,
+      raw_mime_bytes: 0,
+      disk_bytes: 0,
+      sanitized_html_path: null,
+      scrubbed_text: 'Scrubbed fallback confirmation text #9912',
+      links_json: '[]',
+      attachments_json: '[]',
+      proof_attempt_id: null,
+      proof_recorded_at: null,
+      main_notified_at: null,
+      forward_target_email: null,
+      forward_rfc822_message_id: null,
+      forward_message_id: null,
+      forwarded_at: null,
+      created_at: '2026-12-13T15:00:00.000Z',
+      expires_at: null,
+    };
+
+    // 1. Disallowed .svg hidden inside multipart/related is stripped while keeping text/html + valid PNG.
+    const nestedEvilRaw = Buffer.from(
+      [
+        'From: tickets@tix.example',
+        'To: soji.web@assistant.example',
+        'Subject: Your itinerary',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/related; boundary="rel_evil"',
+        '',
+        '--rel_evil',
+        'Content-Type: text/html; charset=UTF-8',
+        '',
+        '<p>Hello</p><img src="cid:qr@tix.example">',
+        '--rel_evil',
+        'Content-Type: image/png; name="qr.png"',
+        'Content-Transfer-Encoding: base64',
+        'Content-ID: <qr@tix.example>',
+        'Content-Disposition: inline; filename="qr.png"',
+        '',
+        VALID_PNG.toString('base64'),
+        '--rel_evil',
+        'Content-Type: image/svg+xml; name="evil.svg"',
+        'Content-Disposition: inline; filename="evil.svg"',
+        '',
+        '<svg onload="alert(1)"/>',
+        '--rel_evil--',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const filteredRel = composeForwardedReceiptMime({
+      row: baseRow,
+      rawMime: nestedEvilRaw,
+      fromAddress: 'soji@assistant.example',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-rel@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+    });
+    const filteredRelStr = filteredRel.mime.toString('utf8');
+    expect(filteredRelStr).toContain('Content-ID: <qr@tix.example>');
+    expect(filteredRelStr).toContain('<p>Hello</p>');
+    expect(filteredRelStr).not.toContain('evil.svg');
+    expect(filteredRelStr).not.toContain('<svg');
+
+    // 2. Oversized body with a small PDF includes PDF + scrubbed_text fallback + omission notice.
+    const hugeBodyWithSmallPdf = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Your itinerary',
+      html: `<p>${'A'.repeat(20_000)}</p>`,
+      text: 'A'.repeat(20_000),
+      attachments: [
+        {
+          filename: 'invite.ics',
+          contentType: 'application/ics',
+          bytes: Buffer.from('BEGIN:VCALENDAR\r\nEND:VCALENDAR'),
+        },
+      ],
+    });
+    const bodyOmittedRes = composeForwardedReceiptMime({
+      row: baseRow,
+      rawMime: hugeBodyWithSmallPdf,
+      fromAddress: 'soji@assistant.example',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-body-omit@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+      maxBodyBytes: 2_000,
+    });
+    const bodyOmittedStr = bodyOmittedRes.mime.toString('utf8');
+    expect(bodyOmittedStr).toContain('Content-Type: text/calendar');
+    expect(bodyOmittedStr).toContain('Scrubbed fallback confirmation text #9912');
+    expect(bodyOmittedStr).toContain('original email body could not be forwarded');
+    expect(bodyOmittedStr).not.toContain('receipt.eml');
+
+    // 3. Shared MIME classifier normalizes application/ics -> text/calendar.
+    expect(canonicalAllowedReceiptAttachmentMime('invite.ics', 'application/ics')).toBe('text/calendar');
+
+    // 4. Expired unmatched receipt rejected in hasReceiptInScope and forwardPrivateReceiptToPrincipal.
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, created_at, expires_at
+       ) VALUES ('rcpt-expired-1', NULL, 'unmatched', 'gm-expired-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Old receipt', '2026-11-01T00:00:00.000Z', '',
+         '2026-11-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+    );
+    const now = new Date('2026-12-13T15:00:00.000Z');
+    expect(await hasReceiptInScope('unmatched', 'rcpt-expired-1', now)).toBe(false);
+    const { gmail } = makeFakeGmail(new Map());
+    const expiredForward = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-expired-1',
+      gmail,
+      now: () => now,
+    });
+    expect(expiredForward).toMatchObject({ ok: false, code: 'not_found' });
+  });
+
+  it('tracks forward history independently per verified recipient and serializes concurrent sends for the same recipient', async () => {
+    const db = getDb();
+    await addPrincipalAddress('second@principal.example');
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Concert pass',
+      html: '<p>Enjoy</p>',
+      text: 'Enjoy',
+    });
+
+    let sendCalls = 0;
+    const sentIndex: Array<{ id: string; threadId: string; rfcMessageId: string }> = [];
+    const { gmail } = makeFakeGmail(new Map([['gm-multi-fwd-1', rawMime]]), {
+      sentIndex,
+      onSendRawMedia: async (mime) => {
+        sendCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        const msgId = /Message-ID:\s*(<[^>\r\n]+>)/iu.exec(mime.toString('latin1'))?.[1] ?? `<s-${sendCalls}@x>`;
+        const entry = { id: `sent-multi-${sendCalls}`, threadId: `thr-${sendCalls}`, rfcMessageId: msgId };
+        sentIndex.push(entry);
+        return { id: entry.id, threadId: entry.threadId };
+      },
+    });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, created_at
+       ) VALUES ('rcpt-multi-fwd-1', NULL, 'unmatched', 'gm-multi-fwd-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Concert pass', '2026-12-13T15:00:00.000Z', 'Enjoy', '2026-12-13T15:00:00.000Z')`,
+    );
+
+    // Concurrent calls to recipient A serialize into exactly one Gmail send.
+    const [a1, a2] = await Promise.all([
+      forwardPrivateReceiptToPrincipal({
+        receiptId: 'rcpt-multi-fwd-1',
+        to: 'taslim@principal.example',
+        gmail,
+        browserRootDir: tmpRoot,
+      }),
+      forwardPrivateReceiptToPrincipal({
+        receiptId: 'rcpt-multi-fwd-1',
+        to: 'taslim@principal.example',
+        gmail,
+        browserRootDir: tmpRoot,
+      }),
+    ]);
+    expect(sendCalls).toBe(1);
+    expect(a1).toMatchObject({ ok: true, to: 'taslim@principal.example', gmailMessageId: 'sent-multi-1' });
+    expect(a2).toMatchObject({ ok: true, to: 'taslim@principal.example', gmailMessageId: 'sent-multi-1' });
+
+    // Forwarding to recipient B sends once to B.
+    const b1 = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-multi-fwd-1',
+      to: 'second@principal.example',
+      gmail,
+      browserRootDir: tmpRoot,
+    });
+    expect(sendCalls).toBe(2);
+    expect(b1).toMatchObject({
+      ok: true,
+      to: 'second@principal.example',
+      gmailMessageId: 'sent-multi-2',
+      alreadyForwarded: false,
+    });
+
+    // Retrying recipient A returns A's original completed send without sending a 3rd email.
+    const aRetry = await forwardPrivateReceiptToPrincipal({
+      receiptId: 'rcpt-multi-fwd-1',
+      to: 'taslim@principal.example',
+      gmail,
+      browserRootDir: tmpRoot,
+    });
+    expect(sendCalls).toBe(2);
+    expect(aRetry).toMatchObject({
+      ok: true,
+      to: 'taslim@principal.example',
+      gmailMessageId: 'sent-multi-1',
+      alreadyForwarded: true,
+    });
   });
 
   it('validates and executes forwardToPrincipalHandler directly across invalid, forbidden, and happy-path requests', async () => {
@@ -1112,10 +1908,14 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       received_at: '2026-12-13T15:00:00.000Z',
       raw_mime_path: null,
       raw_mime_bytes: 0,
+      disk_bytes: 0,
       sanitized_html_path: null,
       scrubbed_text: 'Order #9921 confirmed for Lagos Jazz Night.',
       links_json: '[]',
       attachments_json: '[]',
+      proof_attempt_id: null,
+      proof_recorded_at: null,
+      main_notified_at: null,
       forward_target_email: null,
       forward_rfc822_message_id: null,
       forward_message_id: null,

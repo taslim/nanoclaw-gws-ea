@@ -1,4 +1,5 @@
 import { recoverCredentialAttempts } from './credential-operations.js';
+import type { PersistentIdentityContext } from './errands.js';
 import { recoverBrowserPaymentIntents } from './payment-orchestrator.js';
 import { recoverBrowserPurchases } from './purchase.js';
 import type { BrowserQueue } from './queue.js';
@@ -20,12 +21,15 @@ export async function sweepBrowserStartup(queue: BrowserQueue): Promise<void> {
     "SELECT DISTINCT job_id FROM gws_ea_browser_site_leases WHERE state <> 'purchase'",
   );
   for (const job of jobs) {
-    const sites = await queue.store.db.all<{ site: string }>(
-      "SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
+    const sites = await queue.store.db.all<{ identity_context: PersistentIdentityContext; site: string }>(
+      "SELECT identity_context, site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
       job.job_id,
     );
     for (const site of sites) {
-      await queue.wakeWaiters(await queue.leases.release(job.job_id, site.site), `startup:${job.job_id}:${site.site}`);
+      await queue.wakeWaiters(
+        await queue.leases.release(job.job_id, site.site, undefined, site.identity_context),
+        `startup:${job.job_id}:${site.identity_context}:${site.site}`,
+      );
     }
   }
 }

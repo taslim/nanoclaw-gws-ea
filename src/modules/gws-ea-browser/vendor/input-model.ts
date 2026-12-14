@@ -50,27 +50,29 @@ export const BUTTON_MASKS: Readonly<Record<MouseButtonName, number>> = {
   middle: 4,
 };
 
-export const KEY_DESCRIPTORS: Readonly<Record<string, KeyDescriptor>> = {
-  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
-  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
-  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
-  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
-  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
-  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
-  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
-  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
-  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
-  Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
-  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
-  PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
-  PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
-  Shift: { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 },
-  Control: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
-  Alt: { key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
-  Meta: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
-};
+export const KEY_DESCRIPTORS: Readonly<Record<string, KeyDescriptor>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, KeyDescriptor>, {
+    Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+    Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
+    Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
+    Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
+    Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+    Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+    ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+    ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
+    ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
+    ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
+    ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
+    Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
+    End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+    PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
+    PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
+    Shift: { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 },
+    Control: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
+    Alt: { key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
+    Meta: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
+  }),
+);
 
 export function isAllowedEditingCommand(value: unknown): value is AllowedEditingCommand {
   return typeof value === 'string' && EDITING_COMMAND_SET.has(value);
@@ -97,7 +99,7 @@ export function primaryHeldButton(held: ReadonlySet<MouseButtonName>): MouseButt
 /** Resolves a named key or single printable ASCII character to a CDP key descriptor. */
 export function resolveKeyDescriptor(rawKey: unknown): KeyDescriptor | undefined {
   if (typeof rawKey !== 'string' || rawKey.length === 0) return undefined;
-  const known = KEY_DESCRIPTORS[rawKey];
+  const known = Object.hasOwn(KEY_DESCRIPTORS, rawKey) ? KEY_DESCRIPTORS[rawKey] : undefined;
   if (known) return known;
   if (rawKey.length === 1) {
     const codePoint = rawKey.codePointAt(0) ?? 0;

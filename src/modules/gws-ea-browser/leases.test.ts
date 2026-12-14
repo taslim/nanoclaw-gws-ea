@@ -362,4 +362,43 @@ describe('persistent browser site leases', () => {
       expect(await db.all('SELECT * FROM gws_ea_browser_site_leases')).toEqual([]);
     });
   });
+
+  it('releases assistant leases and wakes assistant waiters when identityContext is omitted while keeping explicit contexts isolated', async () => {
+    expect(await leases.acquire('asst-1', 'https://tickets.example/', 'assistant')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('asst-waiter', 'https://tickets.example/', 'assistant')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.acquire('prin-1', 'https://tickets.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('prin-waiter', 'https://tickets.example/', 'principal')).toMatchObject({
+      acquired: false,
+    });
+
+    // Explicit principal release leaves assistant lease untouched.
+    expect(await leases.release('asst-1', 'tickets.example', undefined, 'principal')).toEqual([]);
+    expect(await leases.owned('asst-1', 'tickets.example', 'assistant')).toBe(true);
+
+    // Omitting identityContext releases assistant leases and wakes assistant waiters without touching principal.
+    expect(await leases.release('asst-1')).toEqual(['asst-waiter']);
+    expect(await leases.owned('asst-1', 'tickets.example', 'assistant')).toBe(false);
+    expect(await leases.owned('prin-1', 'tickets.example', 'principal')).toBe(true);
+
+    // releaseNonPurchaseSites with omitted identityContext releases assistant non-purchase leases too.
+    expect(await leases.acquire('asst-waiter', 'https://tickets.example/', 'assistant')).toMatchObject({
+      acquired: true,
+    });
+    expect(await leases.acquire('asst-2', 'https://tickets.example/', 'assistant')).toMatchObject({ acquired: false });
+    expect(await leases.releaseNonPurchaseSites('asst-waiter', ['tickets.example'])).toEqual(['asst-2']);
+    expect(await leases.owned('asst-waiter', 'tickets.example', 'assistant')).toBe(false);
+
+    // Omitting identityContext deduplicates waiters woken across both persistent contexts for the same job.
+    expect(await leases.acquire('dual-owner', 'https://both.example/', 'assistant')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('dual-owner', 'https://both.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('shared-waiter', 'https://both.example/', 'assistant')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.acquire('shared-waiter', 'https://both.example/', 'principal')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.release('dual-owner')).toEqual(['shared-waiter']);
+  });
 });
