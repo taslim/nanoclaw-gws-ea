@@ -418,7 +418,7 @@ export async function capturePinnedHandleWitness(
   ref: string,
   options: { readonly timeoutMs?: number; readonly skipTrialClick?: boolean } = {},
 ): Promise<CapturePinnedHandleResult> {
-  const timeout = options.timeoutMs ?? 2_000;
+  const timeout = options.timeoutMs ?? 5_000;
   const locator = page.getByRef(ref);
   let handle: ElementHandle | null = null;
   /* eslint-disable no-catch-all/no-catch-all -- Playwright locator failures map cleanly to target_detached/not_actionable */
@@ -1168,6 +1168,7 @@ export async function verifyBrowserActionAlignment(
   let targetBox: TargetBox | null = null;
   if (input.targetRef) {
     const captured = await capturePinnedHandleWitness(input.page, input.targetRef, {
+      timeoutMs: Math.min(5_000, input.timeoutMs ?? 5_000),
       skipTrialClick: input.skipTrialClick,
     });
     if (!captured.ok) return { status: 'not_actionable', reason: captured.reason, detail: captured.detail };

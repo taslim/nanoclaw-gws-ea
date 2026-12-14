@@ -1876,7 +1876,11 @@ export class ErrandControlCoordinator {
     errandId: string,
     proof: Record<string, unknown>,
     now: Date = new Date(),
-    options?: { readonly expectedEpoch?: number; readonly expectedEffectAttemptId?: string },
+    options?: {
+      readonly expectedEpoch?: number;
+      readonly expectedEffectAttemptId?: string;
+      readonly allowFromNone?: boolean;
+    },
   ): Promise<RecordIndependentEffectProofResult> {
     const at = now.toISOString();
     return this.db.transaction(async () => {
@@ -1885,7 +1889,8 @@ export class ErrandControlCoordinator {
       if (options?.expectedEpoch !== undefined && errand.control_epoch !== options.expectedEpoch) {
         return { ok: false, reason: 'stale_epoch' };
       }
-      if (errand.effect_state !== 'unknown') return { ok: false, reason: 'invalid_state' };
+      const allowedFromNone = options?.allowFromNone === true && errand.effect_state === 'none';
+      if (errand.effect_state !== 'unknown' && !allowedFromNone) return { ok: false, reason: 'invalid_state' };
       if (
         options?.expectedEffectAttemptId !== undefined &&
         errand.effect_attempt_id !== options.expectedEffectAttemptId
@@ -1899,8 +1904,8 @@ export class ErrandControlCoordinator {
       );
       const nextController: BrowserErrandController =
         openUnknown && errand.controller === 'awaiting_decision' ? 'agent' : errand.controller;
-      const whereClauses = ['id = ?', "effect_state = 'unknown'"];
-      const params: unknown[] = [JSON.stringify(proof), nextController, at, errand.id];
+      const whereClauses = ['id = ?', 'effect_state = ?'];
+      const params: unknown[] = [JSON.stringify(proof), nextController, at, errand.id, errand.effect_state];
       if (options?.expectedEpoch !== undefined) {
         whereClauses.push('control_epoch = ?');
         params.push(options.expectedEpoch);

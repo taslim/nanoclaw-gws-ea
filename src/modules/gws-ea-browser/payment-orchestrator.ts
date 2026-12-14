@@ -1814,12 +1814,17 @@ export async function executeProviderPaymentCommit(
         const committed = await intentStore.markCommitted(intent.id);
         if (await db.hasTable('gws_ea_browser_errands')) {
           await new ErrandControlCoordinator(db)
-            .recordIndependentEffectProof(context.job.id, {
-              source: 'page',
-              intentId: intent.id,
-              reference: placed.reference,
-              ...placed.evidence,
-            })
+            .recordIndependentEffectProof(
+              context.job.id,
+              {
+                source: 'page',
+                intentId: intent.id,
+                reference: placed.reference,
+                ...placed.evidence,
+              },
+              new Date(),
+              { allowFromNone: true },
+            )
             .catch((err: unknown) =>
               log.warn('Failed to record independent effect proof after payment commit', {
                 intentId: intent.id,

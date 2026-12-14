@@ -469,11 +469,16 @@ async function executeWatchBoundBookingCommit(
       await settleWatchClaim(db, watchId, context.request.id, 'booked');
       if (await db.hasTable('gws_ea_browser_errands')) {
         await new ErrandControlCoordinator(db)
-          .recordIndependentEffectProof(context.job.id, {
-            source: 'page',
-            watchId,
-            reference: result.placed.reference,
-          })
+          .recordIndependentEffectProof(
+            context.job.id,
+            {
+              source: 'page',
+              watchId,
+              reference: result.placed.reference,
+            },
+            new Date(),
+            { allowFromNone: true },
+          )
           .catch((err: unknown) => {
             log.warn('watch-claim-proof', {
               watchId,
