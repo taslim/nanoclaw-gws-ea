@@ -61,6 +61,7 @@ import {
   synthesizePaymentContext,
   validateActionHttpsUrl,
   verifyCheckoutBeforePaymentCommit,
+  withdrawSettleHoldApprovals,
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
 import {
@@ -1679,5 +1680,229 @@ describe('payment-orchestrator', () => {
     expect(claimed).toBe(false);
     const row = await db.get('SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?', 'watch-rec-1');
     expect(row).toBeUndefined();
+  });
+
+  it('does not use a shared frame URL containing the attempt/provider ID to pick a receipt when the frame lists multiple orders', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider } = makeExternalProvider({
+      issueCredential: vi.fn(async () => ({
+        ok: true as const,
+        credential: {
+          kind: 'steering_token' as const,
+          protocol: 'link_pay_token' as const,
+          token: 'lpt_test_123',
+        },
+      })),
+    });
+    useProvider(provider);
+
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const navMod = await import('./navigation-guard.js');
+    const submitMod = await import('./payment-submit.js');
+    const privacyMod = await import('./page-privacy.js');
+    const holdMod = await import('./submission-hold.js');
+    const settlingMod = await import('./vendor/settling.js');
+
+    const guardSpy = vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => fn(),
+    } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
+    const lptSpy = vi.spyOn(submitMod, 'injectSteeringToken').mockResolvedValue({ status: 'exchanged' });
+    const settleSecretsSpy = vi.spyOn(submitMod, 'settleFilledPaymentSecrets').mockResolvedValue(true);
+    const secretsSpy = vi.spyOn(privacyMod, 'registerPagePaymentSecrets').mockResolvedValue(['lpt_test_123']);
+    const holdSpy = vi.spyOn(holdMod, 'holdOnPaymentDestinations').mockReturnValue(() => undefined);
+    const settleActionSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockImplementation((async (
+      _p: unknown,
+      action: () => Promise<unknown>,
+    ) => {
+      await action();
+      return undefined;
+    }) as never);
+
+    try {
+      const runCommitWithPostText = async (
+        intentId: string,
+        extId: string,
+        postUrl: string,
+        postText: string,
+      ): Promise<Record<string, unknown>> => {
+        const facts = sampleFacts({ totalMinor: 2499, dueNowMinor: 2499 });
+        const surface = {
+          kind: 'steering_token' as const,
+          protocol: 'link_pay_token' as const,
+          merchantAccountId: 'acct_123',
+          checkoutOrigin: 'https://shop.example',
+          checkoutSite: 'shop.example',
+          frameId: 'frame-1',
+          loaderId: 'loader-1',
+          frameUrl: 'https://shop.example/checkout',
+          origin: 'https://shop.example',
+          inputBackendNodeId: 42,
+        };
+        await intentStore.claimCreating({
+          id: intentId,
+          jobId: job.id,
+          requestId: `req-${intentId}`,
+          site: 'shop.example',
+          providerId: 'link',
+          instrumentKind: 'steering_token',
+          factsJson: JSON.stringify(facts),
+          boundsJson: '{}',
+          surfaceJson: JSON.stringify(surface),
+        });
+        await intentStore.finishCreate(intentId, {
+          outcome: 'created',
+          externalRequestId: extId,
+          status: 'approved',
+        });
+        const intent = (await intentStore.get(intentId))!;
+
+        let pressed = false;
+        let docToken: string | undefined;
+        const mainFrame = {
+          url: () => (pressed ? postUrl : 'https://shop.example/checkout'),
+          isDetached: () => false,
+          parentFrame: () => null,
+          evaluate: async (script: string) => {
+            const match = /const stampToken = ("[^"]+"|null);/u.exec(script);
+            const stamped = match && match[1] !== 'null' ? (JSON.parse(match[1]) as string) : null;
+            if (stamped && !pressed) docToken = stamped;
+            return {
+              address: pressed ? postUrl : 'https://shop.example/checkout',
+              text: pressed ? postText : 'Checkout\nTotal: $24.99',
+              refs: [],
+              hasCompleteOrderButton: false,
+              ...(pressed ? {} : docToken ? { documentToken: docToken } : {}),
+            };
+          },
+          getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+        };
+        const fakePage = {
+          url: () => (pressed ? postUrl : 'https://shop.example/checkout'),
+          isClosed: () => false,
+          frames: () => [mainFrame],
+        } as unknown as Parameters<typeof executeProviderPaymentCommit>[1];
+        const fakePress = {
+          evaluate: async () => true,
+          isEnabled: async () => true,
+          click: vi.fn(async () => {
+            pressed = true;
+          }),
+          dispose: vi.fn(async () => undefined),
+        };
+        const ctx: BrowserExecutionContext = {
+          ...makeContext(`req-${intentId}`),
+          remaining: () => 2_000,
+        };
+        return executeProviderPaymentCommit(ctx, fakePage, intent, {
+          verifyCheckout: async () => ({
+            ok: true,
+            press: fakePress as never,
+            surface,
+            digest: {
+              navigationEpoch: 1,
+              documentLoaderId: 'loader-1',
+              frameUrl: 'https://shop.example/checkout',
+              tag: 'button',
+              role: 'button',
+              accessibleName: 'Pay',
+              href: '',
+              formAction: '',
+              textContentHash: 'h',
+              box: { x: 0, y: 0, width: 100, height: 40 },
+              digest: 'd',
+            },
+          }),
+        });
+      };
+
+      // 1. Frame URL carries the provider ID, but frame lists TWO orders and neither recordText binds to the attempt -> must NOT pick ORD-OLD-11111.
+      const ambiguous = await runCommitWithPostText(
+        'pi-multi-url-1',
+        'sr_multi_url_1',
+        'https://shop.example/orders?ref=sr_multi_url_1',
+        'Order confirmed\n\nOrder #ORD-OLD-11111\n\nOrder #ORD-NEW-22222',
+      );
+      expect(ambiguous).toMatchObject({ status: 'unconfirmed', attempt_id: 'pi-multi-url-1' });
+
+      // Clear unknown hold before second scenario.
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
+        job.id,
+      );
+      await db.run("UPDATE gws_ea_browser_payment_intents SET state = 'aborted' WHERE id = 'pi-multi-url-1'");
+
+      // 2. Same multi-order URL, but the SECOND receipt's own recordText carries the provider ID -> selects ORD-NEW-33333, never ORD-OLD-11111.
+      const bound = await runCommitWithPostText(
+        'pi-multi-url-2',
+        'sr_multi_url_2',
+        'https://shop.example/orders?ref=sr_multi_url_2',
+        'Order confirmed\n\nOrder #ORD-OLD-11111\n\nOrder #ORD-NEW-33333\nRef: sr_multi_url_2',
+      );
+      expect(bound).toMatchObject({ status: 'placed', order_number: 'ORD-NEW-33333' });
+    } finally {
+      guardSpy.mockRestore();
+      lptSpy.mockRestore();
+      settleSecretsSpy.mockRestore();
+      secretsSpy.mockRestore();
+      holdSpy.mockRestore();
+      settleActionSpy.mockRestore();
+    }
+  });
+
+  it('notifies the principal when withdrawing a settled browser hold approval card fails or throws', async () => {
+    const approvalsLifecycle = await import('../approvals/lifecycle.js');
+    const withdrawSpy = vi
+      .spyOn(approvalsLifecycle, 'finishApprovalWithdrawal')
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('message deleted'));
+
+    const delivered: Array<{ platformId: string; content: string }> = [];
+    setDeliveryAdapter({
+      deliver: vi.fn(async (_ch, platformId, _thread, _sender, content) => {
+        delivered.push({ platformId, content });
+        return 'dm-notice-1';
+      }),
+    });
+
+    const baseApproval = {
+      approval_id: 'appr-sh-1',
+      request_id: 'req-sh-1',
+      session_id: null,
+      agent_group_id: 'browser',
+      action: 'browser_settle_hold',
+      payload: JSON.stringify({ errandId: job.id }),
+      created_at: new Date().toISOString(),
+      status: 'pending' as const,
+      title: 'Confirm browser purchase outcome',
+      question: 'Confirm whether this order went through.',
+      options_json: '[]',
+      approver_user_id: PRINCIPAL,
+      expires_at: null,
+      platform_message_id: null,
+      channel_type: null,
+      platform_id: null,
+      instance: null,
+    };
+
+    try {
+      await withdrawSettleHoldApprovals([
+        { ...baseApproval, approval_id: 'appr-sh-ok' },
+        { ...baseApproval, approval_id: 'appr-sh-false' },
+        { ...baseApproval, approval_id: 'appr-sh-throw' },
+      ]);
+
+      expect(withdrawSpy).toHaveBeenCalledTimes(3);
+      // Only the 2 failed withdrawals fall back to notifying the principal DM.
+      expect(delivered).toHaveLength(2);
+      for (const msg of delivered) {
+        expect(msg.platformId).toBe('spaces/dm-principal');
+        expect(msg.content).toContain('This browser hold has already been settled.');
+      }
+    } finally {
+      withdrawSpy.mockRestore();
+    }
   });
 });

@@ -33,6 +33,7 @@ import { getRequiredProjectDocSections } from '../../project-doc-sections.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { resolveSystemSession } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
+import * as approvalsLifecycle from '../approvals/lifecycle.js';
 import { handleApprovalsResponse, resumeApprovedApprovals } from '../approvals/response-handler.js';
 import { resolveMainConversation } from '../gws-ea-profile/main-note.js';
 import * as availability from './availability.js';
@@ -508,7 +509,7 @@ describe('the browser credential request', () => {
       expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
     });
 
-    it('treats hover as non-read-only so hovered tooltips or menus cannot confirm a watched rotation', () => {
+    it('treats hover and scroll as non-read-only so hovered UI or lazy-loaded content cannot confirm a watched rotation', () => {
       const authority = '11111111-1111-4111-8111-111111111111';
       expect(
         readOnlyRequest(
@@ -523,8 +524,17 @@ describe('the browser credential request', () => {
         readOnlyRequest(
           {
             action: 'browser',
+            payload_json: JSON.stringify({ actions: [{ kind: 'scroll', direction: 'down' }] }),
+          },
+          authority,
+        ),
+      ).toBe(false);
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
             payload_json: JSON.stringify({
-              actions: [{ kind: 'observe' }, { kind: 'wait', ms: 500 }, { kind: 'scroll', direction: 'down' }],
+              actions: [{ kind: 'observe' }, { kind: 'wait', ms: 500 }],
             }),
           },
           authority,
@@ -1619,6 +1629,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     const realDb = getDb();
     const origGet = realDb.get.bind(realDb);
     let releaseOpenChecks = 0;
+    const withdrawSpy = vi.spyOn(approvalsLifecycle, 'withdrawApproval');
     const getSpy = vi.spyOn(realDb, 'get').mockImplementation(async (sql, ...params) => {
       if (sql.includes('FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ?')) {
         releaseOpenChecks += 1;
@@ -1633,14 +1644,18 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       ]);
       expect(first).toEqual({ status: 'awaiting_principal' });
       expect(second).toEqual({ status: 'awaiting_principal' });
+      expect(releaseOpenChecks).toBe(2);
+      expect(withdrawSpy).not.toHaveBeenCalled();
     } finally {
       getSpy.mockRestore();
+      withdrawSpy.mockRestore();
     }
 
     const surviving = (await pending()).filter(
       (row) => row.payload.includes(attemptId) && row.approver_user_id === PRINCIPAL && row.status === 'pending',
     );
     expect(surviving.length).toBeGreaterThanOrEqual(1);
+    expect(notes()).toEqual([]);
   });
 
   it('refuses executeCredentialForm with forbidden when errand identity cannot be resolved', async () => {

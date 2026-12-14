@@ -280,6 +280,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',
   },
+  'gws-ea-browser/watch-runtime.ts refreshWatchBaseline: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
   'gws-ea-browser/watch-wording.ts watchTermsOverMandate: reason, status': {
     kind: 'rendered',
     reason: 'the discovered total, ceiling and terms are written directly into the sentence returned to the browser',

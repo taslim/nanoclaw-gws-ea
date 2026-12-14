@@ -1555,7 +1555,7 @@ function watchResponse(
 }
 
 /** Browser actions that cannot change what a site shows: anything else since the activation makes its response unattributable. */
-const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait', 'scroll']);
+const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait']);
 export function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
   const payload: unknown = JSON.parse(request.payload_json);
   if (!isRecord(payload)) return false;

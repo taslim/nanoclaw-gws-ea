@@ -883,8 +883,13 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     const submitMod = await import('./payment-submit.js');
     const settlingMod = await import('./vendor/settling.js');
 
+    let clicked = false;
+    let clickCount = 0;
     const fakeElement = {
-      click: vi.fn(async () => undefined),
+      click: vi.fn(async () => {
+        clickCount += 1;
+        clicked = true;
+      }),
       dispose: vi.fn(async () => undefined),
     };
     const mainFrame = {
@@ -914,20 +919,20 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
     };
     // Replacement iframe has the EXACT SAME URL, but is a new Frame object without the baseline document token.
+    let replacementUrl = 'https://books.example/widget';
     let replacementText = 'Order confirmed\nOrder #UNRELATED-77777';
     const replacementChild = {
-      url: () => 'https://books.example/widget',
+      url: () => replacementUrl,
       isDetached: () => false,
       parentFrame: () => mainFrame,
       evaluate: async () => ({
-        address: 'https://books.example/widget',
+        address: replacementUrl,
         text: replacementText,
         refs: [],
         hasCompleteOrderButton: false,
       }),
       getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
     };
-    let clicked = false;
     const fakePage = {
       url: () => 'https://books.example/trial',
       isClosed: () => false,
@@ -938,7 +943,6 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
     const guardSpy = vi.spyOn(navMod, 'ensureLeanNavigationGuard').mockResolvedValue({
       runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => {
         await fn();
-        clicked = true;
       },
     } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
     const pinSpy = vi
@@ -985,7 +989,13 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         },
       };
     });
-    const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockResolvedValue(undefined as never);
+    const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockImplementation((async (
+      _page: unknown,
+      action: () => Promise<unknown>,
+    ) => {
+      await action();
+      return undefined;
+    }) as never);
 
     try {
       const makeWatchCtx = (reqId: string): BrowserExecutionContext => {
@@ -1006,6 +1016,29 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         }),
       );
       expect(outcome).toEqual({ status: 'unconfirmed', watch_id: 'watch-repl-iframe', repeat_safe: false });
+      expect(clickCount).toBe(1);
+      expect(fakeElement.click).toHaveBeenCalledTimes(1);
+
+      // Multi-order replacement frame whose URL carries watch_id/request_id must NOT pick the wrong order via entry.source.
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
+        errandId,
+      );
+      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-repl-iframe'");
+      clicked = false;
+      replacementUrl = 'https://books.example/orders?watch=watch-repl-iframe&req=req-watch-multi-url';
+      replacementText = 'Order confirmed\n\nOrder #OLD-11111\n\nOrder #OTHER-22222';
+      const multiUrlAmbiguous = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-multi-url'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          watch_id: 'watch-repl-iframe',
+          summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
+        }),
+      );
+      expect(multiUrlAmbiguous).toEqual({ status: 'unconfirmed', watch_id: 'watch-repl-iframe', repeat_safe: false });
+      expect(clickCount).toBe(2);
+      expect(fakeElement.click).toHaveBeenCalledTimes(2);
 
       // Reset state and include the attempt token in the replacement iframe's receipt -> now accepted as booked.
       await db.run(
@@ -1014,6 +1047,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       );
       await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-repl-iframe'");
       clicked = false;
+      replacementUrl = 'https://books.example/widget';
       replacementText = 'Order confirmed\nOrder #BOUND-88888 (req-watch-repl-bound)';
       const boundOutcome = await executeBrowserPurchase(
         makeWatchCtx('req-watch-repl-bound'),
@@ -1028,6 +1062,8 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         order_number: 'BOUND-88888',
         watch_id: 'watch-repl-iframe',
       });
+      expect(clickCount).toBe(3);
+      expect(fakeElement.click).toHaveBeenCalledTimes(3);
     } finally {
       withNavSpy.mockRestore();
       guardSpy.mockRestore();
@@ -1038,6 +1074,267 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       surfaceSpy.mockRestore();
       verifySpy.mockRestore();
       settleSpy.mockRestore();
+    }
+  });
+
+  it('notifies the principal when withdrawing a settled hold card fails during reconcile', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const coordinator = new ErrandControlCoordinator(db);
+    const now = new Date().toISOString();
+
+    await intentStore.claimCreating({
+      id: 'pi-reconcile-notice',
+      jobId: errandId,
+      requestId: 'req-reconcile-notice',
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify({
+        site: 'books.example',
+        origin: 'https://books.example',
+        merchant: 'Books Club',
+        currency: 'USD',
+        totalMinor: 2500,
+        dueNowMinor: 2500,
+        items: ['Book'],
+        controlLabel: 'Pay $25.00',
+      }),
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-reconcile-notice', {
+      outcome: 'created',
+      externalRequestId: 'sr_reconcile_notice_1',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-reconcile-notice');
+    await intentStore.markCommitting('pi-reconcile-notice');
+    await intentStore.markUnconfirmed('pi-reconcile-notice');
+    await coordinator.markEffectUnknown(errandId, 'payment_unconfirmed', { intentId: 'pi-reconcile-notice' });
+
+    await db.run(
+      `INSERT INTO pending_approvals (
+         approval_id, request_id, action, payload, created_at, status, title, options_json, approver_user_id
+       ) VALUES ('appr-settle-hold-fail', 'req-appr-sh-fail', 'browser_settle_hold', ?, ?, 'pending', 'Settle hold?', '[]', ?)`,
+      JSON.stringify({ errandId }),
+      now,
+      PRINCIPAL,
+    );
+
+    const delivered: Array<{ platformId: string; content: string }> = [];
+    setDeliveryAdapter({
+      deliver: vi.fn(async (_ch, platformId, _thread, _sender, content) => {
+        delivered.push({ platformId, content });
+        return 'dm-fallback-1';
+      }),
+    });
+
+    const navMod = await import('./navigation-guard.js');
+    const approvalsLifecycle = await import('../approvals/lifecycle.js');
+    const navSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
+    const withdrawSpy = vi.spyOn(approvalsLifecycle, 'finishApprovalWithdrawal').mockResolvedValue(false);
+
+    try {
+      const frame = {
+        url: () => 'https://books.example/thanks',
+        isDetached: () => false,
+        evaluate: async () => ({
+          address: 'https://books.example/thanks',
+          text: 'Order confirmed\nOrder #ORD-FN99 (sr_reconcile_notice_1)',
+          refs: [],
+          hasCompleteOrderButton: false,
+        }),
+        getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+      };
+      const receiptPage = {
+        url: () => 'https://books.example/thanks',
+        isClosed: () => false,
+        frames: () => [frame],
+      } as unknown as Page;
+
+      const reconciled = await executeBrowserPurchase(
+        makeContext(receiptPage),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-reconcile-notice' }),
+      );
+      expect(reconciled).toMatchObject({ status: 'confirmed_placed', order_number: 'ORD-FN99' });
+      expect(withdrawSpy).toHaveBeenCalledTimes(1);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]?.platformId).toBe('spaces/dm-principal');
+      expect(delivered[0]?.content).toContain('This browser hold has already been settled.');
+    } finally {
+      navSpy.mockRestore();
+      withdrawSpy.mockRestore();
+    }
+  });
+
+  it('prevents a sibling intent sharing request_id from clearing another intent or watch unknown hold during reconcile', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const coordinator = new ErrandControlCoordinator(db);
+    const now = new Date().toISOString();
+    const sharedReqId = 'req-shared-siblings';
+
+    // Intent A (non-watch) shares request_id with a watch-bound unknown hold keyed by sharedReqId.
+    await intentStore.claimCreating({
+      id: 'pi-sibling-a',
+      jobId: errandId,
+      requestId: sharedReqId,
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify({
+        site: 'books.example',
+        origin: 'https://books.example',
+        merchant: 'Books Club',
+        currency: 'USD',
+        totalMinor: 2500,
+        dueNowMinor: 2500,
+        items: ['Book A'],
+        controlLabel: 'Pay $25.00',
+      }),
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-sibling-a', {
+      outcome: 'created',
+      externalRequestId: 'sr_sibling_a',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-sibling-a');
+    await intentStore.markCommitting('pi-sibling-a');
+    await intentStore.markUnconfirmed('pi-sibling-a');
+
+    // Sibling watch booking under the same request_id left a watch claim and unknown hold keyed by sharedReqId.
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
+       VALUES ('watch-sibling-b', ?, 'unknown', ?, ?, ?, ?)`,
+      errandId,
+      sharedReqId,
+      sharedReqId,
+      now,
+      now,
+    );
+    await coordinator.markEffectUnknown(errandId, 'watch_booking_unconfirmed', {
+      watchId: 'watch-sibling-b',
+      attemptId: sharedReqId,
+    });
+
+    const navMod = await import('./navigation-guard.js');
+    const navSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
+
+    try {
+      const frame = {
+        url: () => 'https://books.example/thanks',
+        isDetached: () => false,
+        evaluate: async () => ({
+          address: 'https://books.example/thanks',
+          text: 'Order confirmed\nOrder #ORD-SIBA1 (sr_sibling_a)',
+          refs: [],
+          hasCompleteOrderButton: false,
+        }),
+        getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+      };
+      const receiptPage = {
+        url: () => 'https://books.example/thanks',
+        isClosed: () => false,
+        frames: () => [frame],
+      } as unknown as Page;
+
+      const res = await executeBrowserPurchase(
+        makeContext(receiptPage),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-sibling-a' }),
+      );
+      expect(res).toMatchObject({ status: 'confirmed_placed', order_number: 'ORD-SIBA1' });
+      // Sibling B's watch hold MUST remain untouched!
+      const errand = await coordinator.getErrand(errandId);
+      expect(errand?.effect_state).toBe('unknown');
+      expect(errand?.effect_attempt_id).toBe(sharedReqId);
+      const claim = await db.get<{ state: string }>(
+        "SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = 'watch-sibling-b'",
+      );
+      expect(claim?.state).toBe('unknown');
+    } finally {
+      navSpy.mockRestore();
+    }
+  });
+
+  it('rolls back markUnconfirmed atomically when markEffectUnknown fails and skips hold when intent already committed concurrently', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const coordinator = new ErrandControlCoordinator(db);
+    const now = new Date().toISOString();
+
+    const makeFactsJson = () =>
+      JSON.stringify({
+        site: 'books.example',
+        origin: 'https://books.example',
+        merchant: 'Books Club',
+        currency: 'USD',
+        totalMinor: 2500,
+        dueNowMinor: 2500,
+        items: ['Book'],
+        controlLabel: 'Pay $25.00',
+      });
+
+    // 1. Rollback atomicity: if markEffectUnknown throws, markUnconfirmed rolls back so intent stays 'committing'.
+    const reqRollback = 'req-atomic-rollback';
+    await intentStore.claimCreating({
+      id: 'pi-atomic-rollback',
+      jobId: errandId,
+      requestId: reqRollback,
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: makeFactsJson(),
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-atomic-rollback', {
+      outcome: 'created',
+      externalRequestId: 'sr_atomic_1',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-atomic-rollback');
+    await intentStore.markCommitting('pi-atomic-rollback');
+    await db.run(
+      `INSERT INTO gws_ea_browser_requests (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at)
+       VALUES (?, ?, ?, ?, 'browser_purchase_commit', ?, 60000, ?)`,
+      reqRollback,
+      errandId,
+      browserSession.id,
+      reqRollback,
+      JSON.stringify({ intent_id: 'pi-atomic-rollback' }),
+      now,
+    );
+
+    const markUnknownFailSpy = vi
+      .spyOn(ErrandControlCoordinator.prototype, 'markEffectUnknown')
+      .mockRejectedValueOnce(new Error('transient hold write failure'));
+
+    await expect(recordUnknownBrowserPurchaseRequest(reqRollback)).rejects.toThrow('transient hold write failure');
+    markUnknownFailSpy.mockRestore();
+
+    expect((await intentStore.get('pi-atomic-rollback'))?.state).toBe('committing');
+    expect((await coordinator.getErrand(errandId))?.effect_state).toBe('none');
+
+    // 2. Concurrent commit race: if another path already moved the intent to 'committed', do NOT set effect_state = 'unknown'.
+    const markUnconfirmedRaceSpy = vi
+      .spyOn(PaymentIntentStore.prototype, 'markUnconfirmed')
+      .mockImplementationOnce(async (id: string) => {
+        await db.run("UPDATE gws_ea_browser_payment_intents SET state = 'committed' WHERE id = ?", id);
+        return undefined;
+      });
+    const markUnknownSpy = vi.spyOn(ErrandControlCoordinator.prototype, 'markEffectUnknown');
+
+    try {
+      await recordUnknownBrowserPurchaseRequest(reqRollback);
+      expect(markUnknownSpy).not.toHaveBeenCalled();
+      expect((await intentStore.get('pi-atomic-rollback'))?.state).toBe('committed');
+      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('none');
+    } finally {
+      markUnconfirmedRaceSpy.mockRestore();
+      markUnknownSpy.mockRestore();
     }
   });
 });

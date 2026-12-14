@@ -28,16 +28,92 @@ export interface PaymentBaseline {
   readonly progress: PaymentProgress;
   readonly complete: boolean;
   readonly coveredFrameDocuments: ReadonlyMap<Frame, string>;
+  readonly mainFrameUrl?: string;
+}
+
+const ORDER_HISTORY_TERMINAL_PATH_RE =
+  /(?:^|\/)(?:orders|order-history|my-orders|past-orders|purchase-history|purchases|my-purchases|bookings|my-bookings|booking-history|reservations|my-reservations|reservation-history|receipts|invoices|transactions|activity)$/iu;
+
+const ORDER_HISTORY_SECTION_PATH_RE =
+  /(?:^|\/)(?:order-history|my-orders|past-orders|purchase-history|my-purchases|booking-history|my-bookings|reservation-history|my-reservations)(?:\/|$)/iu;
+
+const ACCOUNT_HISTORY_PATH_RE =
+  /(?:^|\/)(?:account|my-account|profile|user|customer|member|dashboard)\/(?:orders|purchases|bookings|reservations|receipts|history)(?:\/|$)/iu;
+
+const ORDER_HISTORY_QUERY_RE =
+  /(?:^|[?&])(?:tab|view|section)=(?:orders|order-history|my-orders|past-orders|purchase-history|bookings|my-bookings|booking-history|reservations|my-reservations|reservation-history)(?:&|$)/iu;
+
+const ORDER_HISTORY_HEADING_RE =
+  /^(?:(?:account|my\s+account)\s*[-·:|—]\s*)?(?:order\s+history|past\s+orders|your\s+orders|my\s+orders|all\s+orders|recent\s+orders|previous\s+orders|purchase\s+history|past\s+purchases|your\s+purchases|booking\s+history|past\s+bookings|your\s+bookings|my\s+bookings|reservation\s+history|past\s+reservations|your\s+reservations|my\s+reservations)(?:\s*\(\d+\)|\s*[-·:|—].*)?$/iu;
+
+const IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN =
+  /\b(?:thank\s+you|thanks\s+for\s+your\s+(?:order|purchase|booking|reservation)|order\s+(?:confirmed|placed|complete|completed|received|confirmation)|booking\s+(?:confirmed|complete|completed|received|confirmation)|reservation\s+(?:confirmed|complete|completed|received|confirmation)|payment\s+(?:confirmed|succeeded|received|complete|completed|receipt)|(?:order|purchase|booking)\s+receipt)\b/iu;
+
+export function isSameConfirmationFrame(
+  a: Pick<PaymentConfirmationEvidence, 'frame' | 'source'>,
+  b: Pick<PaymentConfirmationEvidence, 'frame' | 'source'>,
+): boolean {
+  return a.frame || b.frame ? a.frame === b.frame : a.source === b.source;
+}
+
+function isOrderHistoryUrl(rawUrl: string): boolean {
+  if (!URL.canParse(rawUrl)) return true;
+  const parsed = new URL(rawUrl);
+  const normalizedPath = parsed.pathname.replace(/\/+$/u, '').toLowerCase();
+  if (
+    ORDER_HISTORY_TERMINAL_PATH_RE.test(normalizedPath) ||
+    ORDER_HISTORY_SECTION_PATH_RE.test(normalizedPath) ||
+    ACCOUNT_HISTORY_PATH_RE.test(normalizedPath)
+  ) {
+    return true;
+  }
+  return ORDER_HISTORY_QUERY_RE.test(parsed.search);
+}
+
+function isOrderHistoryDocument(entry: PaymentConfirmationEvidence): boolean {
+  const lines = entry.documentText !== undefined ? entry.documentText.split('\n') : entry.summary.split(/\n|\s+·\s+/u);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line && ORDER_HISTORY_HEADING_RE.test(line)) return true;
+  }
+  return false;
 }
 
 /**
- * Returns true only when `entry` came from the main frame or from the exact same child `Frame`
- * AND the exact same `Document` instance stamped during `readPaymentBaseline`.
+ * Returns true when `entry` is covered by the pre-submit `baseline`:
+ * - Exact same `Frame` AND stamped `Document` instance (in-place SPA checkout update), OR
+ * - A navigated main-frame document from a complete checkout baseline that shows a single
+ *   order/booking confirmation with a positive immediate-confirmation signal (never an
+ *   order-history or multi-order listing).
+ * Otherwise returns false so callers require attempt-token binding.
  */
-export function isBaselineCoveredConfirmation(baseline: PaymentBaseline, entry: PaymentConfirmationEvidence): boolean {
-  if (entry.isMainFrame === true) return true;
-  if (!entry.frame || !entry.documentToken) return false;
-  return baseline.coveredFrameDocuments.get(entry.frame) === entry.documentToken;
+export function isBaselineCoveredConfirmation(
+  baseline: PaymentBaseline,
+  entry: PaymentConfirmationEvidence,
+  allConfirmations?: readonly PaymentConfirmationEvidence[],
+): boolean {
+  if (entry.frame && entry.documentToken && baseline.coveredFrameDocuments.get(entry.frame) === entry.documentToken) {
+    return true;
+  }
+  if (entry.isMainFrame !== true) return false;
+  if (!baseline.complete) return false;
+  const hasMainFrameBaseline =
+    baseline.mainFrameUrl !== undefined ||
+    (entry.frame !== undefined && baseline.coveredFrameDocuments.has(entry.frame)) ||
+    [...baseline.coveredFrameDocuments.keys()].some(
+      (frame) => typeof frame.parentFrame === 'function' && frame.parentFrame() === null,
+    );
+  if (!hasMainFrameBaseline) return false;
+  if (baseline.mainFrameUrl && isOrderHistoryUrl(baseline.mainFrameUrl)) return false;
+
+  const sameFrameEntries = (allConfirmations ?? [entry]).filter((candidate) =>
+    isSameConfirmationFrame(candidate, entry),
+  );
+  if (sameFrameEntries.length !== 1) return false;
+  if (isOrderHistoryUrl(entry.source) || isOrderHistoryDocument(entry)) return false;
+
+  const docText = entry.documentText ?? entry.summary ?? entry.recordText ?? '';
+  return IMMEDIATE_CONFIRMATION_SIGNAL_PATTERN.test(docText);
 }
 
 type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
@@ -59,6 +135,7 @@ interface FrameObservation {
   readonly confirmations: readonly PaymentConfirmationEvidence[];
   readonly confirmationReadable: boolean;
   readonly coveredFrameDocument?: readonly [Frame, string];
+  readonly mainFrameUrl?: string;
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -118,7 +195,159 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           documentToken = document[docTokenSym];
         }
       } catch {}
-      const text = (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 32000);
+      const isHiddenOrInert = (node) => {
+        let cur = node;
+        while (cur) {
+          if (cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
+              return true;
+            }
+            const root = cur.getRootNode ? cur.getRootNode() : null;
+            cur = cur.parentElement || (root && root.host) || null;
+          } else {
+            cur = cur.host || null;
+          }
+        }
+        return false;
+      };
+      const renderedCache = new Map();
+      const isRenderedElement = (el) => {
+        if (!el) return false;
+        const cached = renderedCache.get(el);
+        if (cached !== undefined) return cached;
+        let rendered = true;
+        if (!el.isConnected || isHiddenOrInert(el)) {
+          rendered = false;
+        } else {
+          const selfStyle = window.getComputedStyle(el);
+          if (selfStyle.visibility === 'hidden' || selfStyle.visibility === 'collapse') {
+            rendered = false;
+          } else {
+            let ancestor = el;
+            while (ancestor) {
+              if (ancestor.nodeType === 1) {
+                const style = ancestor === el ? selfStyle : window.getComputedStyle(ancestor);
+                if (style.display === 'none' || Number(style.opacity) === 0) {
+                  rendered = false;
+                  break;
+                }
+                const root = ancestor.getRootNode ? ancestor.getRootNode() : null;
+                ancestor = ancestor.parentElement || (root && root.host) || null;
+              } else {
+                ancestor = ancestor.host || null;
+              }
+            }
+            if (
+              rendered &&
+              selfStyle.display !== 'contents' &&
+              typeof el.getClientRects === 'function' &&
+              el.getClientRects().length === 0
+            ) {
+              rendered = false;
+            }
+          }
+        }
+        renderedCache.set(el, rendered);
+        return rendered;
+      };
+      const INLINE_DISPLAY_RE = /^(?:inline|contents|ruby(?:-[a-z-]+)?)$/i;
+      const isBlockLike = (el) => {
+        if (!el || el === document.body || el === document.documentElement) return true;
+        if (el.tagName === 'TD' || el.tagName === 'TH') return false;
+        const display = (window.getComputedStyle(el).display || '').toLowerCase();
+        return !INLINE_DISPLAY_RE.test(display);
+      };
+      const nearestBlock = (el, stopEl) => {
+        let cur = el;
+        while (cur && cur !== stopEl && cur !== document.body && cur !== document.documentElement) {
+          if (isBlockLike(cur)) return cur;
+          cur = cur.parentElement;
+        }
+        return stopEl;
+      };
+      const nearestCell = (el, stopEl) => {
+        let cur = el;
+        while (cur && cur !== stopEl && cur !== document.body && cur !== document.documentElement) {
+          if (cur.tagName === 'TD' || cur.tagName === 'TH') return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      };
+      const hasBrBetween = (prevNode, curNode, blockEl) => {
+        if (!blockEl || typeof blockEl.querySelectorAll !== 'function') return false;
+        const brs = blockEl.querySelectorAll('br');
+        for (const br of brs) {
+          if (!isRenderedElement(br)) continue;
+          if (
+            typeof prevNode.compareDocumentPosition === 'function' &&
+            typeof br.compareDocumentPosition === 'function' &&
+            (prevNode.compareDocumentPosition(br) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 &&
+            (br.compareDocumentPosition(curNode) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const visibleTextOf = (rootEl) => {
+        if (!rootEl) return '';
+        const walker = document.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT);
+        const parts = [];
+        let prevNode = null;
+        let prevBlock = null;
+        let prevCell = null;
+        let prevEndedWithSpace = false;
+        let sawWhitespace = false;
+        let sawNewline = false;
+        let node = walker.nextNode();
+        while (node) {
+          const parent = node.parentElement;
+          const raw = node.nodeValue || '';
+          if (!parent || !isRenderedElement(parent)) {
+            node = walker.nextNode();
+            continue;
+          }
+          const wsStyle = (window.getComputedStyle(parent).whiteSpace || '').toLowerCase();
+          const preserveNewlines = wsStyle === 'pre' || wsStyle === 'pre-wrap' || wsStyle === 'pre-line';
+          let normalized;
+          if (preserveNewlines) {
+            normalized = raw.replace(/\\r\\n?/g, '\\n');
+            if (wsStyle === 'pre-line') normalized = normalized.replace(/[ \\t\\f]+/g, ' ');
+          } else {
+            normalized = raw.replace(/[\\s\\u00A0]+/g, ' ');
+          }
+          const trimmed = preserveNewlines ? normalized.replace(/^\\n+|\\n+$/g, '') : normalized.trim();
+          if (!trimmed) {
+            if (parts.length > 0 && raw.length > 0) {
+              if (preserveNewlines && normalized.includes('\\n')) sawNewline = true;
+              else sawWhitespace = true;
+            }
+            node = walker.nextNode();
+            continue;
+          }
+          const curBlock = nearestBlock(parent, rootEl);
+          const curCell = nearestCell(parent, rootEl);
+          const startsWithSpace = /^[ \\t\\r\\n\\f\\u00A0]/.test(raw);
+          const endsWithSpace = /[ \\t\\r\\n\\f\\u00A0]$/.test(raw);
+          if (parts.length > 0) {
+            if (sawNewline || prevBlock !== curBlock || (prevNode && hasBrBetween(prevNode, node, curBlock))) {
+              parts.push('\\n');
+            } else if (prevCell !== curCell || sawWhitespace || prevEndedWithSpace || startsWithSpace) {
+              parts.push(' ');
+            }
+          }
+          parts.push(trimmed);
+          prevNode = node;
+          prevBlock = curBlock;
+          prevCell = curCell;
+          prevEndedWithSpace = endsWithSpace;
+          sawWhitespace = false;
+          sawNewline = false;
+          node = walker.nextNode();
+        }
+        return parts.join('').trim();
+      };
+      const text = (document.body ? visibleTextOf(document.body) : '').slice(0, 32000);
       const refs = [];
       for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
         try {
@@ -137,21 +366,6 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           }
         } catch {}
       }
-      const isHiddenOrInert = (node) => {
-        let cur = node;
-        while (cur) {
-          if (cur.nodeType === 1) {
-            if (cur.hasAttribute('hidden') || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
-              return true;
-            }
-            const root = cur.getRootNode ? cur.getRootNode() : null;
-            cur = cur.parentElement || (root && root.host) || null;
-          } else {
-            cur = cur.host || null;
-          }
-        }
-        return false;
-      };
       const isButtonVisible = (el) => {
         if (!el.isConnected || isHiddenOrInert(el)) return false;
         const style = getComputedStyle(el);
@@ -226,26 +440,6 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           const role = (el.getAttribute('role') || '').toLowerCase();
           return role === 'listitem' || role === 'row' || role === 'article';
         };
-        const isRenderedElement = (el) => {
-          if (!el || !el.isConnected || isHiddenOrInert(el)) return false;
-          const selfStyle = window.getComputedStyle(el);
-          if (selfStyle.visibility === 'hidden' || selfStyle.visibility === 'collapse') return false;
-          let ancestor = el;
-          while (ancestor) {
-            if (ancestor.nodeType === 1) {
-              const style = ancestor === el ? selfStyle : window.getComputedStyle(ancestor);
-              if (style.display === 'none' || Number(style.opacity) === 0) return false;
-              const root = ancestor.getRootNode ? ancestor.getRootNode() : null;
-              ancestor = ancestor.parentElement || (root && root.host) || null;
-            } else {
-              ancestor = ancestor.host || null;
-            }
-          }
-          if (selfStyle.display !== 'contents' && typeof el.getClientRects === 'function' && el.getClientRects().length === 0) {
-            return false;
-          }
-          return true;
-        };
         const refElements = new Map();
         for (const root of roots) {
           const rootNode = root === document ? document.body : root;
@@ -271,7 +465,7 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
           if (!startEl || !isRenderedElement(startEl)) continue;
           const others = allRefs.filter((o) => o !== r);
           const containsOther = (str) => others.some((o) => hasRef(str, o));
-          const startText = (startEl.innerText || startEl.textContent || '').trim();
+          const startText = visibleTextOf(startEl).trim();
           if (!startText || containsOther(startText)) continue;
           let cur = startEl;
           if (others.length > 0) {
@@ -282,12 +476,12 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
               cur.parentElement !== document.documentElement &&
               isRenderedElement(cur.parentElement)
             ) {
-              const parentText = (cur.parentElement.innerText || '').trim();
+              const parentText = visibleTextOf(cur.parentElement).trim();
               if (!parentText || parentText.length > 2000 || containsOther(parentText)) break;
               cur = cur.parentElement;
             }
             if (!isRenderedElement(cur)) continue;
-            const curText = (cur.innerText || '').trim();
+            const curText = visibleTextOf(cur).trim();
             if (curText && curText.length <= 2000 && !containsOther(curText)) {
               recordTexts[r] = curText;
             }
@@ -306,7 +500,7 @@ async function readFrameDocument(frame: Frame, stampDocumentToken?: string): Pro
               }
             }
             if (semantic && isRenderedElement(semantic)) {
-              const semText = (semantic.innerText || '').trim();
+              const semText = visibleTextOf(semantic).trim();
               if (semText && semText.length <= 2000) recordTexts[r] = semText;
             }
           }
@@ -513,6 +707,7 @@ async function observeFrame(
       confirmationReadable: !scope.confirmationAllowed,
     };
   }
+  const isMainFrame = typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : false;
   return {
     progress,
     confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
@@ -520,6 +715,7 @@ async function observeFrame(
     ...(scope.confirmationAllowed && doc.documentToken
       ? { coveredFrameDocument: [frame, doc.documentToken] as const }
       : {}),
+    ...(scope.confirmationAllowed && isMainFrame ? { mainFrameUrl: url } : {}),
   };
 }
 
@@ -541,9 +737,13 @@ async function observePayment(
 ) {
   const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout, options)));
   const coveredFrameDocuments = new Map<Frame, string>();
+  let mainFrameUrl: string | undefined;
   for (const observation of observations) {
     if (observation.coveredFrameDocument) {
       coveredFrameDocuments.set(observation.coveredFrameDocument[0], observation.coveredFrameDocument[1]);
+    }
+    if (observation.mainFrameUrl) {
+      mainFrameUrl = observation.mainFrameUrl;
     }
   }
   return {
@@ -551,6 +751,7 @@ async function observePayment(
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
     coveredFrameDocuments,
+    ...(mainFrameUrl ? { mainFrameUrl } : {}),
   };
 }
 
@@ -570,6 +771,7 @@ export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): 
     progress: latest.progress,
     complete: latest.complete,
     coveredFrameDocuments: latest.coveredFrameDocuments,
+    ...(latest.mainFrameUrl ? { mainFrameUrl: latest.mainFrameUrl } : {}),
   };
 }
 

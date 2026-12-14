@@ -59,6 +59,7 @@ import {
 } from './payment-provider.js';
 import {
   isBaselineCoveredConfirmation,
+  isSameConfirmationFrame,
   readPaymentBaseline,
   waitForPaymentResult,
   type PaymentConfirmationEvidence,
@@ -300,6 +301,30 @@ async function editOrWithdrawStatusCard(
     await edit;
   } finally {
     if (statusEdits.get(intent.id) === tail) statusEdits.delete(intent.id);
+  }
+}
+
+export async function withdrawSettleHoldApprovals(approvals: readonly PendingApproval[]): Promise<void> {
+  for (const detached of approvals) {
+    let edited = false;
+    try {
+      edited = await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn');
+      // eslint-disable-next-line no-catch-all/no-catch-all -- card edit failure falls back to a principal notice and never aborts settlement
+    } catch (error) {
+      log.warn('Failed to withdraw settle-hold approval card', {
+        approvalId: detached.approval_id,
+        error: errMsg(error),
+      });
+    }
+    if (!edited) {
+      const notice = detached.title ? `${detached.title}\n${BROWSER_HOLD_SETTLED_LINE}` : BROWSER_HOLD_SETTLED_LINE;
+      await sendPrincipalNotice(notice, 'browser-hold-settled').catch((error: unknown) => {
+        log.warn('Failed to send fallback principal notice for settled browser hold', {
+          approvalId: detached.approval_id,
+          error: errMsg(error),
+        });
+      });
+    }
   }
 }
 
@@ -1831,9 +1856,13 @@ export async function executeProviderPaymentCommit(
         return helpers.verifyPlaced(page, intent, approvedFacts, beforeConfirmations, confirmations);
       const fresh = confirmations.find((entry) => {
         if (beforeConfirmations.has(entry.reference)) return false;
-        if (isBaselineCoveredConfirmation(baseline, entry)) return true;
+        if (isBaselineCoveredConfirmation(baseline, entry, confirmations)) return true;
+        const sameFrameCount = confirmations.filter((candidate) => isSameConfirmationFrame(candidate, entry)).length;
         const snippet = entry.recordText ?? (confirmations.length === 1 ? entry.summary : '');
-        const recordScope = `${entry.reference} ${entry.source} ${snippet}`;
+        const recordScope =
+          sameFrameCount === 1
+            ? `${entry.reference} ${entry.source} ${snippet}`
+            : `${entry.reference} ${entry.recordText ?? ''}`;
         return (
           recordScope.includes(intent.id) ||
           (Boolean(currentExternalRequestId) && recordScope.includes(currentExternalRequestId)) ||
@@ -1882,9 +1911,7 @@ export async function executeProviderPaymentCommit(
               return undefined;
             });
           if (proofResult?.ok) {
-            for (const detached of proofResult.withdrawnSettleApprovals ?? []) {
-              await finishApprovalWithdrawal(detached, BROWSER_HOLD_SETTLED_LINE, 'withdrawn').catch(() => undefined);
-            }
+            await withdrawSettleHoldApprovals(proofResult.withdrawnSettleApprovals ?? []);
           }
         }
         if (committed) await editOrWithdrawStatusCard(committed, 'Order confirmed.');

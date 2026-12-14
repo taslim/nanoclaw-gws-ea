@@ -635,6 +635,96 @@ describe('wake_to_confirm and upfront-approved wake_to_book lifecycle', () => {
     expect((await getBrowserWatch(watchId))?.address).toBe('https://tickets.example/event/1');
   });
 
+  it('forwards pinnedAddress on wake_to_book baseline refresh without overwriting stored region on redirect, while wake_to_confirm allows redirect', async () => {
+    const initialSetup: watchRuntime.GenericWatchSetupResult = {
+      ...readySetup,
+      region: {
+        locator: {
+          frameUrl: 'https://tickets.example/event/1',
+          mainFrame: true,
+          role: 'region',
+          name: 'Slots',
+          nth: 0,
+          landmarks: [],
+        },
+        text: 'Sold out',
+      },
+    };
+    vi.spyOn(watchRuntime, 'prepareGenericWatchSetup').mockResolvedValue(initialSetup);
+
+    // 1. wake_to_book watch: rearm without a new region passes pinnedAddress and refuses address_changed without mutating stored locator.
+    const bookCreated = await createBrowserWatch(makeContext('req-pin-refresh-book'), {
+      site: 'https://tickets.example/event/1',
+      until: '2026-10-25T18:00:00Z',
+      on_match: 'wake_to_book',
+      financial: { currency: 'USD', max_total: '45.00' },
+    });
+    const bookWatchId = String(bookCreated.watch_id);
+    const approval = (await getPendingApproval((await getBrowserWatch(bookWatchId))!.approval_id!))!;
+    await handleApprovalsResponse({
+      questionId: approval.approval_id,
+      value: 'approve',
+      userId: 'U_PRINCIPAL',
+      channelType: 'slack',
+      platformId: 'D_PRINCIPAL',
+      threadId: null,
+    });
+    const beforeRegionJson = (await getBrowserWatch(bookWatchId))?.region_json;
+
+    const refreshSpy = vi
+      .spyOn(watchRuntime, 'refreshWatchBaseline')
+      .mockResolvedValueOnce({ status: 'refused', reason: 'address_changed', message: 'Address changed' });
+    const refusedBookRearm = await rearmBrowserWatch(makeContext('req-rearm-book-redirect'), {
+      watch_id: bookWatchId,
+      ignore_text: ['Promo'],
+    });
+    expect(refusedBookRearm).toMatchObject({
+      status: 'refused',
+      reason: 'address_changed',
+      watch_id: bookWatchId,
+    });
+    expect(refreshSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        address: 'https://tickets.example/event/1',
+        pinnedAddress: 'https://tickets.example/event/1',
+      }),
+    );
+    expect((await getBrowserWatch(bookWatchId))?.region_json).toBe(beforeRegionJson);
+
+    // 2. wake_to_confirm watch: rearm without a new region omits pinnedAddress and preserves redirect locator updates.
+    const confirmCreated = await createBrowserWatch(makeContext('req-pin-refresh-confirm'), {
+      site: 'https://tickets.example/event/1',
+      until: '2026-10-25T18:00:00Z',
+      on_match: 'wake_to_confirm',
+    });
+    const confirmWatchId = String(confirmCreated.watch_id);
+    refreshSpy.mockResolvedValueOnce({
+      ...initialSetup,
+      region: {
+        locator: {
+          frameUrl: 'https://tickets.example/event/2',
+          mainFrame: true,
+          role: 'region',
+          name: 'Slots',
+          nth: 0,
+          landmarks: [],
+        },
+        text: 'Still sold out',
+      },
+    });
+    const confirmRearmed = await rearmBrowserWatch(makeContext('req-rearm-confirm-redirect'), {
+      watch_id: confirmWatchId,
+      ignore_text: ['Promo'],
+    });
+    expect(confirmRearmed).toMatchObject({ status: 'armed', watch_id: confirmWatchId });
+    const confirmCallInput = refreshSpy.mock.calls[1]?.[1];
+    expect(confirmCallInput?.pinnedAddress).toBeUndefined();
+    expect(JSON.parse((await getBrowserWatch(confirmWatchId))!.region_json!)).toMatchObject({
+      frameUrl: 'https://tickets.example/event/2',
+    });
+  });
+
   it('does not overwrite a principal approval or pause that commits during rearm baseline refresh', async () => {
     vi.spyOn(watchRuntime, 'prepareGenericWatchSetup').mockResolvedValue(readySetup);
 

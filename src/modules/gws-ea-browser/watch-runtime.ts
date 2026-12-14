@@ -194,10 +194,85 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
             parsedDocs.push(JSON.parse(text));
           } catch {}
         }
-        const hasSubstantiveOfferData = (node) =>
-          Boolean(node.offers) ||
-          normalizeAvailability(node.availability) !== null ||
-          asText(node.price ?? node.lowPrice ?? node.highPrice) !== null;
+        const OFFER_TEXT_KEYS = [
+          'price',
+          'lowPrice',
+          'highPrice',
+          'priceCurrency',
+          'url',
+          'sku',
+          'identifier',
+          'gtin',
+          'mpn',
+          'name',
+          'availabilityStarts',
+          'validFrom',
+          'startDate',
+          'availabilityEnds',
+          'validThrough',
+          'endDate',
+          'category',
+        ];
+        const mergeNodeById = (existing, incoming) => {
+          const merged = { ...existing };
+          if (incoming['@type'] !== undefined) {
+            if (merged['@type'] === undefined) {
+              merged['@type'] = incoming['@type'];
+            } else {
+              const existingTypes = Array.isArray(merged['@type']) ? merged['@type'] : [merged['@type']];
+              const incomingTypes = Array.isArray(incoming['@type']) ? incoming['@type'] : [incoming['@type']];
+              const combined = [...existingTypes];
+              for (const t of incomingTypes) {
+                if (!combined.includes(t)) combined.push(t);
+              }
+              merged['@type'] = combined.length === 1 ? combined[0] : combined;
+            }
+          }
+          if (normalizeAvailability(merged.availability) === null && normalizeAvailability(incoming.availability) !== null) {
+            merged.availability = incoming.availability;
+          }
+          for (const key of OFFER_TEXT_KEYS) {
+            if (asText(merged[key]) === null && asText(incoming[key]) !== null) {
+              merged[key] = incoming[key];
+            }
+          }
+          if (incoming.itemOffered && typeof incoming.itemOffered === 'object' && !Array.isArray(incoming.itemOffered)) {
+            if (!merged.itemOffered || typeof merged.itemOffered !== 'object' || Array.isArray(merged.itemOffered)) {
+              merged.itemOffered = { ...incoming.itemOffered };
+            } else {
+              const nextItem = { ...merged.itemOffered };
+              for (const [k, v] of Object.entries(incoming.itemOffered)) {
+                if (asText(nextItem[k]) === null && asText(v) !== null) nextItem[k] = v;
+              }
+              merged.itemOffered = nextItem;
+            }
+          }
+          if (incoming.offers) {
+            if (!merged.offers) {
+              merged.offers = incoming.offers;
+            } else {
+              const existingList = Array.isArray(merged.offers) ? merged.offers : [merged.offers];
+              const incomingList = Array.isArray(incoming.offers) ? incoming.offers : [incoming.offers];
+              const existingOfferIds = new Set(
+                existingList
+                  .map((item) =>
+                    item && typeof item === 'object' && !Array.isArray(item) ? asText(item['@id']) : null,
+                  )
+                  .filter(Boolean),
+              );
+              const combined = [...existingList];
+              for (const item of incomingList) {
+                const itemId =
+                  item && typeof item === 'object' && !Array.isArray(item) ? asText(item['@id']) : null;
+                if (itemId && existingOfferIds.has(itemId)) continue;
+                if (itemId) existingOfferIds.add(itemId);
+                combined.push(item);
+              }
+              merged.offers = combined;
+            }
+          }
+          return merged;
+        };
         const nodesById = new Map();
         const indexIds = (node, depth) => {
           if (!node || depth > 8) return;
@@ -209,9 +284,7 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           const id = asText(node['@id']);
           if (id && Object.keys(node).some((key) => key !== '@id')) {
             const existing = nodesById.get(id);
-            if (!existing || (!hasSubstantiveOfferData(existing) && hasSubstantiveOfferData(node))) {
-              nodesById.set(id, node);
-            }
+            nodesById.set(id, existing ? mergeNodeById(existing, node) : { ...node });
           }
           if (Array.isArray(node['@graph'])) indexIds(node['@graph'], depth + 1);
           if (node.offers) indexIds(node.offers, depth + 1);
@@ -219,6 +292,7 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
         for (const doc of parsedDocs) indexIds(doc, 0);
 
         const referencedOfferNodes = new Set();
+        const referencedOfferIds = new Set();
         const markReferencedOffers = (node, depth) => {
           if (!node || depth > 8) return;
           if (Array.isArray(node)) {
@@ -228,17 +302,17 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           if (typeof node !== 'object') return;
           if (Array.isArray(node['@graph'])) markReferencedOffers(node['@graph'], depth + 1);
           if (node.offers && depth < 8) {
+            const parentId = asText(node['@id']);
             const list = Array.isArray(node.offers) ? node.offers : [node.offers];
             for (const entry of list) {
               if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-              const hasOwnOfferData =
-                Boolean(entry.offers) ||
-                normalizeAvailability(entry.availability) !== null ||
-                asText(entry.price ?? entry.lowPrice ?? entry.highPrice) !== null;
-              if (!hasOwnOfferData && depth + 2 <= 8) {
-                const refId = asText(entry['@id']);
-                const resolved = refId ? nodesById.get(refId) : undefined;
-                if (resolved && resolved !== entry) referencedOfferNodes.add(resolved);
+              const refId = asText(entry['@id']);
+              if (refId && refId !== parentId) {
+                const resolved = nodesById.get(refId);
+                if (resolved) {
+                  referencedOfferIds.add(refId);
+                  referencedOfferNodes.add(resolved);
+                }
               }
               markReferencedOffers(entry, depth + 1);
             }
@@ -249,56 +323,56 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
         const offers = [];
         const collectOffer = (offer, parent, depth, seen) => {
           if (!offer || typeof offer !== 'object' || Array.isArray(offer) || depth > 8) return;
-          if (seen.has(offer)) return;
+          const refId = asText(offer['@id']);
+          const resolved = refId ? nodesById.get(refId) : undefined;
+          const effective = resolved ?? offer;
+          if (seen.has(offer) || seen.has(effective)) return;
           const nextSeen = new Set(seen);
           nextSeen.add(offer);
-          const ownAvailability = normalizeAvailability(offer.availability);
-          const ownPrice = asText(offer.price ?? offer.lowPrice ?? offer.highPrice);
-          if (!offer.offers && !ownAvailability && !ownPrice) {
-            const refId = asText(offer['@id']);
-            const resolved = refId ? nodesById.get(refId) : undefined;
-            if (resolved && resolved !== offer) {
-              collectOffer(resolved, parent, depth + 1, nextSeen);
-            }
-            return;
-          }
-          if (offer.offers && depth < 8) {
-            const nested = Array.isArray(offer.offers) ? offer.offers : [offer.offers];
+          nextSeen.add(effective);
+          const ownAvailability = normalizeAvailability(effective.availability);
+          const ownPrice = asText(effective.price ?? effective.lowPrice ?? effective.highPrice);
+          if (!effective.offers && !ownAvailability && !ownPrice) return;
+          if (effective.offers && depth < 8) {
+            const nested = Array.isArray(effective.offers) ? effective.offers : [effective.offers];
             const before = offers.length;
-            const mergedParent = parent ? { ...parent, ...offer } : offer;
+            const mergedParent = parent ? { ...parent, ...effective } : effective;
             for (const entry of nested) collectOffer(entry, mergedParent, depth + 1, nextSeen);
             if (offers.length > before) return;
           }
           if (!ownAvailability && !ownPrice) return;
           const availability = ownAvailability ?? normalizeAvailability(parent?.availability);
           const price = ownPrice;
-          const currency = asText(offer.priceCurrency ?? parent?.priceCurrency);
-          const url = asText(offer.url);
+          const currency = asText(effective.priceCurrency ?? parent?.priceCurrency);
+          const url = asText(effective.url);
           const itemOffered =
-            offer.itemOffered && typeof offer.itemOffered === 'object' && !Array.isArray(offer.itemOffered)
-              ? offer.itemOffered
+            effective.itemOffered && typeof effective.itemOffered === 'object' && !Array.isArray(effective.itemOffered)
+              ? effective.itemOffered
               : null;
           const id = asText(
-            offer['@id'] ??
-              offer.sku ??
-              offer.identifier ??
-              offer.gtin ??
-              offer.mpn ??
+            effective['@id'] ??
+              effective.sku ??
+              effective.identifier ??
+              effective.gtin ??
+              effective.mpn ??
               itemOffered?.['@id'] ??
               itemOffered?.sku ??
               parent?.['@id'] ??
               parent?.sku ??
               parent?.identifier,
           );
-          const name = asText(offer.name ?? itemOffered?.name ?? parent?.name);
+          const name = asText(effective.name ?? itemOffered?.name ?? parent?.name);
           const starts = asText(
-            offer.availabilityStarts ?? offer.validFrom ?? itemOffered?.startDate ?? parent?.startDate,
+            effective.availabilityStarts ?? effective.validFrom ?? itemOffered?.startDate ?? parent?.startDate,
           );
-          const ends = asText(offer.availabilityEnds ?? offer.validThrough ?? itemOffered?.endDate ?? parent?.endDate);
-          const category = asText(offer.category);
+          const ends = asText(
+            effective.availabilityEnds ?? effective.validThrough ?? itemOffered?.endDate ?? parent?.endDate,
+          );
+          const category = asText(effective.category);
           const parentUrl = asText(itemOffered?.url ?? parent?.url);
           offers.push({ availability, price, currency, url, parentUrl, id, name, starts, ends, category });
         };
+        const visitedNodeIds = new Set();
         const visit = (node, depth) => {
           if (!node || depth > 8) return;
           if (Array.isArray(node)) {
@@ -307,12 +381,18 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           }
           if (typeof node !== 'object') return;
           if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1);
-          if (referencedOfferNodes.has(node)) return;
-          if (node.offers) {
-            const list = Array.isArray(node.offers) ? node.offers : [node.offers];
-            for (const entry of list) collectOffer(entry, node, depth + 1, new Set());
-          } else if (hasInterestingType(node) && (node.availability !== undefined || node.price !== undefined)) {
-            collectOffer(node, null, depth + 1, new Set());
+          const nodeId = asText(node['@id']);
+          if (referencedOfferNodes.has(node) || (nodeId && referencedOfferIds.has(nodeId))) return;
+          const target = nodeId && nodesById.has(nodeId) ? nodesById.get(nodeId) : node;
+          if (nodeId && nodesById.has(nodeId)) {
+            if (visitedNodeIds.has(nodeId)) return;
+            visitedNodeIds.add(nodeId);
+          }
+          if (target.offers) {
+            const list = Array.isArray(target.offers) ? target.offers : [target.offers];
+            for (const entry of list) collectOffer(entry, target, depth + 1, new Set());
+          } else if (hasInterestingType(target) && (target.availability !== undefined || target.price !== undefined)) {
+            collectOffer(target, null, depth + 1, new Set());
           }
         };
         for (const doc of parsedDocs) visit(doc, 0);
@@ -581,10 +661,17 @@ export async function captureWatchRegionLocator(
   }
 }
 
-function findWatchFrame(page: Page, frameUrl: string, mainFrame?: boolean): Frame | undefined {
+function findWatchFrame(
+  page: Page,
+  frameUrl: string,
+  mainFrame?: boolean,
+  options: { readonly allowMainFrameFallback?: boolean } = {},
+): Frame | undefined {
   if (mainFrame === true) {
     const main = page.mainFrame();
-    return main.isDetached() ? undefined : main;
+    if (main.isDetached()) return undefined;
+    if (options.allowMainFrameFallback) return main;
+    return canonicalWatchFrameUrl(main.url()) === frameUrl ? main : undefined;
   }
   const frames = page.frames();
   return frames.find(
@@ -598,8 +685,9 @@ function findWatchFrame(page: Page, frameUrl: string, mainFrame?: boolean): Fram
 async function locateWatchRegionInFrame(
   page: Page,
   locator: WatchRegionLocatorWithFrame,
+  options: { readonly allowMainFrameFallback?: boolean } = {},
 ): Promise<{ readonly target: Locator; readonly frame: Frame } | undefined> {
-  const frame = findWatchFrame(page, locator.frameUrl, watchLocatorMainFrame(locator));
+  const frame = findWatchFrame(page, locator.frameUrl, watchLocatorMainFrame(locator), options);
   if (!frame || frame.isDetached()) return undefined;
   let scope: Frame | Locator = frame;
   for (const step of locator.landmarks) {
@@ -620,8 +708,9 @@ async function locateWatchRegionInFrame(
 export async function locateWatchRegion(
   page: Page,
   locator: WatchRegionLocatorWithFrame,
+  options: { readonly allowMainFrameFallback?: boolean } = {},
 ): Promise<Locator | undefined> {
-  return (await locateWatchRegionInFrame(page, locator))?.target;
+  return (await locateWatchRegionInFrame(page, locator, options))?.target;
 }
 
 async function readWatchRegionWithFrame(
@@ -630,10 +719,13 @@ async function readWatchRegionWithFrame(
   options: {
     readonly ignoreText?: readonly string[];
     readonly subtractiveSelectors?: readonly string[];
+    readonly allowMainFrameFallback?: boolean;
   } = {},
 ): Promise<{ readonly text: string; readonly frameUrl: string } | undefined> {
   await collectSecretFields(page);
-  const located = await locateWatchRegionInFrame(page, locator);
+  const located = await locateWatchRegionInFrame(page, locator, {
+    allowMainFrameFallback: options.allowMainFrameFallback,
+  });
   if (!located) return undefined;
   const { target, frame } = located;
 
@@ -670,6 +762,7 @@ export async function readWatchRegionText(
   options: {
     readonly ignoreText?: readonly string[];
     readonly subtractiveSelectors?: readonly string[];
+    readonly allowMainFrameFallback?: boolean;
   } = {},
 ): Promise<string | undefined> {
   return (await readWatchRegionWithFrame(page, locator, options))?.text;
@@ -876,6 +969,7 @@ async function readSignedOutWatchBaseline(
       const signedOutRead = await readWatchRegionWithFrame(signedOut, input.region, {
         ignoreText: input.ignoreText,
         subtractiveSelectors: input.subtractiveSelectors,
+        allowMainFrameFallback: true,
       });
       await context.assertActive();
       if (signedOutRead === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
@@ -1016,6 +1110,7 @@ export async function refreshWatchBaseline(
   input: {
     readonly site: string;
     readonly address: string;
+    readonly pinnedAddress?: string;
     readonly region?: WatchRegionLocatorWithFrame;
     readonly consentCookies: readonly WatchConsentCookie[];
     readonly ignoreText: readonly string[];
@@ -1026,10 +1121,16 @@ export async function refreshWatchBaseline(
   const db = context.store.db;
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
   if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
+  if (input.pinnedAddress && !sameWatchAddress(input.pinnedAddress, input.address)) {
+    return { status: 'refused', reason: 'address_changed', message: watchMessage('addressChanged') };
+  }
   const addressStop = await watchAddressPolicyStop(db, context.job.id, input.address);
   if (addressStop) return addressStop;
 
-  return readSignedOutWatchBaseline(context, input);
+  return readSignedOutWatchBaseline(context, {
+    ...input,
+    ...(input.pinnedAddress ? { pinnedAddress: input.pinnedAddress } : {}),
+  });
 }
 
 export async function runBrowserWatchCheck(
@@ -1132,27 +1233,8 @@ export async function runBrowserWatchCheck(
               if (read !== undefined) {
                 regionText = read;
               } else {
-                const regionMainFrame = watchLocatorMainFrame(input.region);
                 const hasTargetFrame =
-                  regionMainFrame === true
-                    ? !signedOut.mainFrame().isDetached() &&
-                      canonicalWatchFrameUrl(signedOut.mainFrame().url()) === input.region.frameUrl
-                    : regionMainFrame === false
-                      ? signedOut
-                          .frames()
-                          .some(
-                            (frame) =>
-                              !frame.isDetached() &&
-                              frame !== signedOut.mainFrame() &&
-                              canonicalWatchFrameUrl(frame.url()) === input.region!.frameUrl,
-                          )
-                      : canonicalWatchFrameUrl(signedOut.url()) === input.region.frameUrl ||
-                        signedOut
-                          .frames()
-                          .some(
-                            (frame) =>
-                              !frame.isDetached() && canonicalWatchFrameUrl(frame.url()) === input.region!.frameUrl,
-                          );
+                  findWatchFrame(signedOut, input.region.frameUrl, watchLocatorMainFrame(input.region)) !== undefined;
                 regionMissingReason = hasTargetFrame ? 'region_not_found' : 'route_changed';
               }
             }

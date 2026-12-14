@@ -585,6 +585,7 @@ export async function rearmBrowserWatch(
     : await refreshWatchBaseline(context, {
         site: watch.site,
         address: watch.address,
+        ...(watch.on_match === 'wake_to_book' ? { pinnedAddress: watch.address } : {}),
         ...(storedLocator ? { region: storedLocator } : {}),
         consentCookies: storedCookies,
         ignoreText: nextIgnoreText,

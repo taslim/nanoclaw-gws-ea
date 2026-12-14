@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { chromium, type Browser, type Frame, type Locator, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { closeDb, initTestDb, runMigrations } from '../../db/index.js';
+import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from '../../db/index.js';
 import '../gws-ea-privacy/index.js';
 import { addPrivateValue } from '../gws-ea-privacy/db.js';
 import type { BrowserExecutionContext } from './actions.js';
+import * as availabilityModule from './availability.js';
 import { BrowserStore } from './db.js';
 import './index.js';
 import * as loginStores from './login-store.js';
@@ -15,6 +16,8 @@ import * as managementPolicy from './management-url-policy.js';
 import * as navigationGuard from './navigation-guard.js';
 import * as observeModule from './observe.js';
 import { observePage, pinBrowserRefs, type PinnedBrowserRef } from './observe.js';
+import { browserPaths } from './paths.js';
+import type { BrowserQueue } from './queue.js';
 import * as signedOutModule from './signed-out.js';
 import { testLoginStore } from './testing/login-store.js';
 import {
@@ -25,6 +28,7 @@ import {
   prepareGenericWatchSetup,
   readWatchRegionText,
   refreshWatchBaseline,
+  runBrowserWatchCheck,
   watchCheckFailure,
 } from './watch-runtime.js';
 
@@ -765,6 +769,116 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
     });
   });
 
+  it('merges split JSON-LD offer properties sharing an @id into one complete offer while keeping aggregate fallback for unusable refs', async () => {
+    const evalJsonLd = async (docs: readonly unknown[]) => {
+      const fakeDocument = {
+        querySelectorAll: (selector: string) =>
+          selector === 'script[type="application/ld+json"]'
+            ? docs.map((doc) => ({ textContent: JSON.stringify(doc) }))
+            : [],
+        querySelector: () => null,
+      };
+      const fakePage = {
+        url: () => 'https://shop.example/item',
+        frames: () => [],
+        evaluate: async (expr: string) => new Function('document', `return ${expr};`)(fakeDocument),
+      } as unknown as Page;
+      return extractStructuredAvailability(fakePage);
+    };
+
+    // Split price and availability across two @graph nodes sharing the same @id -> one complete merged offer.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'Product',
+              name: 'Widget',
+              offers: [{ '@id': 'https://shop.example/#offer-split' }],
+            },
+            {
+              '@id': 'https://shop.example/#offer-split',
+              '@type': 'Offer',
+              price: '28',
+              priceCurrency: 'USD',
+            },
+            {
+              '@id': 'https://shop.example/#offer-split',
+              '@type': 'Offer',
+              availability: 'https://schema.org/InStock',
+              url: 'https://shop.example/buy',
+            },
+          ],
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '28',
+      currency: 'USD',
+      url: 'https://shop.example/buy',
+    });
+
+    // Inline partial offer on Product merged with a second script node sharing @id -> one complete merged offer.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@type': 'Product',
+          name: 'Widget',
+          offers: {
+            '@id': 'https://shop.example/#offer-inline-split',
+            '@type': 'Offer',
+            price: '28',
+          },
+        },
+        {
+          '@context': 'https://schema.org',
+          '@id': 'https://shop.example/#offer-inline-split',
+          '@type': 'Offer',
+          availability: 'https://schema.org/InStock',
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '28',
+      currency: null,
+      url: null,
+    });
+
+    // AggregateOffer referencing an @id whose only indexed node lacks offer data keeps the aggregate fallback.
+    expect(
+      await evalJsonLd([
+        {
+          '@context': 'https://schema.org',
+          '@graph': [
+            {
+              '@type': 'Product',
+              name: 'Widget',
+              offers: {
+                '@type': 'AggregateOffer',
+                lowPrice: '25',
+                priceCurrency: 'USD',
+                availability: 'https://schema.org/InStock',
+                offers: [{ '@id': 'https://shop.example/#offer-empty' }],
+              },
+            },
+            {
+              '@id': 'https://shop.example/#offer-empty',
+              '@type': 'Offer',
+              name: 'Placeholder',
+            },
+          ],
+        },
+      ]),
+    ).toEqual({
+      availability: 'InStock',
+      price: '25',
+      currency: 'USD',
+      url: null,
+    });
+  });
+
   it('resolves main-frame regions in page.mainFrame() before exact-URL matching can select an iframe, while preserving iframe and legacy locator matching', async () => {
     const db = await initTestDb();
     await runMigrations(db);
@@ -834,11 +948,35 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
     });
     expect(refusedDecoy).toEqual({ status: 'refused', reason: 'not_at_address' });
 
-    // Case 3: direct replay behavior across mainFrame: true, mainFrame: false, and legacy mainFrame: undefined.
+    // Case 3: direct replay behavior across mainFrame: true (with and without setup fallback), mainFrame: false, and legacy mainFrame: undefined.
     const replayPage = makeFakePage('https://tickets.example/public-offers', [
       makeFakeFrame('https://tickets.example/public-offers', 'Main frame slots', 'replay-main'),
       makeFakeFrame('https://tickets.example/offers', 'Iframe slots', 'replay-iframe'),
     ]);
+    expect(
+      await readWatchRegionText(
+        replayPage,
+        {
+          frameUrl: 'https://tickets.example/offers',
+          mainFrame: true,
+          role: 'region',
+          name: 'Dinner slots',
+          nth: 0,
+          landmarks: [],
+        },
+        { allowMainFrameFallback: true },
+      ),
+    ).toContain('Main frame slots');
+    expect(
+      await readWatchRegionText(replayPage, {
+        frameUrl: 'https://tickets.example/public-offers',
+        mainFrame: true,
+        role: 'region',
+        name: 'Dinner slots',
+        nth: 0,
+        landmarks: [],
+      }),
+    ).toContain('Main frame slots');
     expect(
       await readWatchRegionText(replayPage, {
         frameUrl: 'https://tickets.example/offers',
@@ -848,7 +986,7 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
         nth: 0,
         landmarks: [],
       }),
-    ).toContain('Main frame slots');
+    ).toBeUndefined();
     expect(
       await readWatchRegionText(replayPage, {
         frameUrl: 'https://tickets.example/offers',
@@ -868,6 +1006,198 @@ describe('watch runtime unit verification for region capture, frame URLs, replay
         landmarks: [],
       }),
     ).toContain('Iframe slots');
+  });
+
+  it('validates the saved main-frame route during scheduled polls, accepting /public-offers and rejecting /archive', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(availabilityModule, 'browserAvailability').mockResolvedValue({
+      available: true,
+      paths: browserPaths(vaultRoot),
+      chromePath: '/usr/bin/chrome',
+    });
+    vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async <T>(_policy: unknown, op: () => Promise<T>): Promise<T> => op(),
+    } as unknown as Awaited<ReturnType<typeof navigationGuard.ensureLeanNavigationGuard>>);
+
+    const now = new Date().toISOString();
+    await createAgentGroup({
+      id: 'main',
+      name: 'Main',
+      folder: 'main',
+      agent_provider: null,
+      created_at: now,
+    });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'Browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    await createSession({
+      id: 'sess-poll-1',
+      agent_group_id: 'browser',
+      messaging_group_id: null,
+      thread_id: 'thread-poll-1',
+      agent_provider: null,
+      status: 'active',
+      container_status: 'idle',
+      last_active: now,
+      created_at: now,
+    });
+    await db.run(
+      `INSERT INTO gws_ea_browser_errands (
+         id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+         title, goal, identity_context, mandate_json, mandate_revision,
+         controller, control_epoch, created_at, updated_at
+       ) VALUES (?, ?, ?, 'main', NULL, 'Watch', 'Watch', 'guest', '{}', 1, 'agent', 1, ?, ?)`,
+      'errand-poll-1',
+      'thread-poll-1',
+      'sess-poll-1',
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, status, on_match, bounds_json, next_check_at, created_at, updated_at
+       ) VALUES ('watch-poll-1', 'errand-poll-1', 'tickets.example', 'https://tickets.example/offers', 'armed', 'wake_to_confirm', '{}', ?, ?, ?)`,
+      now,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_checks (id, site, trigger, scheduled_at, started_at)
+       VALUES ('check-poll-ok', 'tickets.example', 'timer', ?, ?),
+              ('check-poll-redirect', 'tickets.example', 'timer', ?, ?)`,
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const savedLocator = {
+      frameUrl: 'https://tickets.example/public-offers',
+      mainFrame: true,
+      role: 'region',
+      name: 'Dinner slots',
+      nth: 0,
+      landmarks: [],
+    };
+    const publicOffersPage = makeFakePage('https://tickets.example/public-offers?refresh=1', [
+      makeFakeFrame('https://tickets.example/public-offers?refresh=1', '7:30 PM', 'poll-ok'),
+    ]);
+    const archivePage = makeFakePage('https://tickets.example/archive', [
+      makeFakeFrame('https://tickets.example/archive', 'Old archived slots', 'poll-archive'),
+    ]);
+
+    expect(await readWatchRegionText(publicOffersPage, savedLocator)).toContain('7:30 PM');
+    expect(await readWatchRegionText(archivePage, savedLocator)).toBeUndefined();
+
+    const queue = {
+      store: new BrowserStore(db),
+      leases: { acquire: vi.fn(), release: vi.fn() },
+      tryWithJobLocks: async <T>(_ids: readonly string[], op: () => Promise<T>) => ({
+        acquired: true,
+        value: await op(),
+      }),
+      runtime: {
+        withActivity: <T>(op: () => Promise<T>) => op(),
+        connection: async () => ({}) as never,
+      },
+      wakeWaiters: vi.fn(async () => undefined),
+    } as unknown as BrowserQueue;
+
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage')
+      .mockImplementationOnce(async (_conn, op) => op(publicOffersPage))
+      .mockImplementationOnce(async (_conn, op) => op(archivePage));
+
+    const accepted = await runBrowserWatchCheck(
+      queue,
+      {
+        id: 'check-poll-ok',
+        jobId: 'errand-poll-1',
+        site: 'tickets.example',
+        address: 'https://tickets.example/offers',
+        region: savedLocator,
+        consentCookies: [],
+        ignoreText: [],
+        subtractiveSelectors: [],
+      },
+      new AbortController().signal,
+    );
+    expect(accepted).toMatchObject({ status: 'checked', regionText: expect.stringContaining('7:30 PM') });
+    expect(accepted.status === 'checked' ? accepted.regionMissingReason : undefined).toBeUndefined();
+
+    const rejected = await runBrowserWatchCheck(
+      queue,
+      {
+        id: 'check-poll-redirect',
+        jobId: 'errand-poll-1',
+        site: 'tickets.example',
+        address: 'https://tickets.example/offers',
+        region: savedLocator,
+        consentCookies: [],
+        ignoreText: [],
+        subtractiveSelectors: [],
+      },
+      new AbortController().signal,
+    );
+    expect(rejected).toMatchObject({ status: 'checked', regionText: null, regionMissingReason: 'route_changed' });
+  });
+
+  it('refuses redirected landings in refreshWatchBaseline when pinnedAddress is set, while allowing redirects without pinnedAddress', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(managementPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async <T>(_policy: unknown, op: () => Promise<T>): Promise<T> => op(),
+    } as unknown as Awaited<ReturnType<typeof navigationGuard.ensureLeanNavigationGuard>>);
+
+    const livePage = makeFakePage('https://tickets.example/event/1', [
+      makeFakeFrame('https://tickets.example/event/1', 'Sold out', 'live'),
+    ]);
+    const redirectedSignedOut = makeFakePage('https://tickets.example/event/2', [
+      makeFakeFrame('https://tickets.example/event/2', 'Different event slots', 'redirected'),
+    ]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementation(async (_conn, op) =>
+      op(redirectedSignedOut),
+    );
+
+    const storedLocator = {
+      frameUrl: 'https://tickets.example/event/1',
+      mainFrame: true,
+      role: 'region',
+      name: 'Dinner slots',
+      nth: 0,
+      landmarks: [],
+    };
+
+    const pinned = await refreshWatchBaseline(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      address: 'https://tickets.example/event/1',
+      pinnedAddress: 'https://tickets.example/event/1',
+      region: storedLocator,
+      consentCookies: [],
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(pinned).toMatchObject({ status: 'refused', reason: 'address_changed' });
+
+    const unpinned = await refreshWatchBaseline(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      address: 'https://tickets.example/event/1',
+      region: storedLocator,
+      consentCookies: [],
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(unpinned.status).toBe('ready');
+    if (unpinned.status === 'ready') {
+      expect(unpinned.region?.locator.frameUrl).toBe('https://tickets.example/event/2');
+    }
   });
 
   it('rejects region setup when signed-out replay text differs from live text, but allows baseline refresh without a new selection', async () => {
