@@ -91,7 +91,7 @@ it('admits canonical main alone and denies browser delegation while the operator
 it('creates the job on first reference and derives state freshly from held work', async () => {
   expect(await readBrowserJob(session.thread_id!)).toMatchObject({ state: 'idle' });
   await getDb().run(
-    "INSERT INTO gws_ea_browser_site_leases VALUES (?, ?, 'idle', ?)",
+    "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES (?, ?, 'idle', ?)",
     'merchant.example',
     session.thread_id,
     new Date().toISOString(),
@@ -106,7 +106,7 @@ it('cancels at the host, releases site leases and refuses later browser use', as
   const thread = session.thread_id!;
   await readBrowserJob(thread);
   await getDb().run(
-    "INSERT INTO gws_ea_browser_site_leases VALUES (?, ?, 'active', ?)",
+    "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES (?, ?, 'active', ?)",
     'merchant.example',
     thread,
     new Date().toISOString(),
@@ -231,7 +231,7 @@ describe('cancelling a job with credential attempts', () => {
   it('answers in_progress across disclosed phases (exposed, awaiting_verification, unknown), keeps its site, and finishes once settled', async () => {
     const job = (await readBrowserJob(session.thread_id!))!.job;
     await getDb().run(
-      "INSERT INTO gws_ea_browser_site_leases VALUES ('shop.example', ?, 'active', ?)",
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES ('shop.example', ?, 'active', ?)",
       job.id,
       new Date().toISOString(),
     );

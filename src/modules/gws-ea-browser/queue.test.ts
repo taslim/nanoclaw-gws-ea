@@ -1395,7 +1395,7 @@ describe('an authorized credential operation cut off after disclosure', () => {
     const job = await store.jobForSession(session);
     if (!job) throw new Error('Expected browser job');
     await store.db.run(
-      "INSERT INTO gws_ea_browser_site_leases VALUES ('shop.example', ?, 'active', ?)",
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES ('shop.example', ?, 'active', ?)",
       job.id,
       new Date().toISOString(),
     );
