@@ -34,6 +34,7 @@ import { ErrandControlCoordinator, parseErrandMandate } from './errands.js';
 import './index.js';
 import * as loginStoreModule from './login-store.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
+import * as paymentOrchestrator from './payment-orchestrator.js';
 import { configureBrowserAccess } from './testing/browser-access.js';
 import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -469,5 +470,79 @@ describe('browser errand delegation regressions', () => {
     const clearedWakes = records.filter((record) => record.content.includes('unknown_hold_cleared'));
     expect(clearedWakes).toHaveLength(1);
     expect(clearedWakes[0]!.id).toBe('errand-hold-cleared-appr-replay-wake-1');
+  });
+
+  it('replays hold settlement using only the exact payment intent IDs captured at disposal time', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main-replay-exact-intents')).session;
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Checkout replay isolation',
+        goal: 'Ensure replay only reconciles intents captured at disposal',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'pay_via_pay_tool'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const earlier = new Date(Date.now() - 5_000).toISOString();
+
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES
+         ('pi-captured-unconfirmed', ?, 'req-captured', 1, 'shop.example', 'link', 'host_card', 'card', 'unconfirmed', 0, 'idem-cap', '{}', '{}', '{}', ?, ?),
+         ('pi-preexisting-committing', ?, 'req-committing', 2, 'shop.example', 'link', 'host_card', 'card', 'committing', 0, 'idem-com', '{}', '{}', '{}', ?, ?)`,
+      errandId,
+      earlier,
+      earlier,
+      errandId,
+      earlier,
+      earlier,
+    );
+
+    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout');
+    if (!marked.ok) throw new Error('expected unknown effect');
+
+    const settlementInput = {
+      errandId,
+      disposition: 'confirm_not_placed' as const,
+      expectedEpoch: marked.errand.control_epoch,
+      expectedAttemptId: marked.errand.effect_attempt_id!,
+      proof: { source: 'principal_approval', approval_id: 'appr-replay-exact-1' },
+      rethrowReconcileErrors: true,
+    };
+
+    const reconcileSpy = vi
+      .spyOn(paymentOrchestrator, 'reconcilePaymentIntentOutcome')
+      .mockRejectedValueOnce(new Error('transient reconcile error'));
+
+    await expect(applyPrincipalHoldSettlement(settlementInput)).rejects.toThrow('transient reconcile error');
+    expect(reconcileSpy).toHaveBeenCalledTimes(1);
+    expect(reconcileSpy).toHaveBeenCalledWith('pi-captured-unconfirmed', 'not_placed', expect.anything());
+
+    const disposalEvent = await getDb().get<{ payload_json: string }>(
+      "SELECT payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
+      errandId,
+    );
+    expect(JSON.parse(disposalEvent!.payload_json)).toMatchObject({
+      reconcile_intent_ids: ['pi-captured-unconfirmed'],
+    });
+
+    // Pre-existing intent transitions from committing -> unconfirmed AFTER disposal (keeping its earlier created_at).
+    await getDb().run(
+      "UPDATE gws_ea_browser_payment_intents SET state = 'unconfirmed', updated_at = ? WHERE id = 'pi-preexisting-committing'",
+      new Date().toISOString(),
+    );
+
+    reconcileSpy.mockRestore();
+
+    const replay = await applyPrincipalHoldSettlement(settlementInput);
+    expect(replay.ok).toBe(true);
+
+    const store = new PaymentIntentStore(getDb());
+    expect((await store.get('pi-captured-unconfirmed'))?.state).toBe('aborted');
+    expect((await store.get('pi-preexisting-committing'))?.state).toBe('unconfirmed');
   });
 });

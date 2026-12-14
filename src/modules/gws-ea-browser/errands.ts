@@ -1948,7 +1948,10 @@ export class ErrandControlCoordinator {
     disposition: 'did_not_submit' | 'already_submitted',
     now: Date = new Date(),
     proof?: Record<string, unknown>,
-    options?: { readonly expectedAttemptId?: string },
+    options?: {
+      readonly expectedAttemptId?: string;
+      readonly capturedPaymentIntentIds?: readonly string[];
+    },
   ): Promise<DisposeUnknownEffectResult> {
     const at = now.toISOString();
     return this.db.transaction(async () => {
@@ -1999,6 +2002,10 @@ export class ErrandControlCoordinator {
         const nextEpoch = expectedEpoch + 1;
         eventEpoch = nextEpoch;
         const nextController: BrowserErrandController = errand.controller === 'cancelled' ? 'cancelled' : 'completed';
+        const keepLeaseForTeardown = errand.input_draining === 1;
+        const nextProfileLease: PersistentIdentityContext | null = keepLeaseForTeardown
+          ? errand.principal_profile_lease
+          : null;
         const update = await this.db.run(
           `UPDATE gws_ea_browser_errands
            SET effect_state = 'confirmed',
@@ -2008,7 +2015,7 @@ export class ErrandControlCoordinator {
                private_mode = 0,
                principal_touched = 0,
                reconciliation_required = 0,
-               principal_profile_lease = NULL,
+               principal_profile_lease = ?,
                waiting_for_profile = 0,
                hold_expires_at = NULL,
                updated_at = ?
@@ -2016,6 +2023,7 @@ export class ErrandControlCoordinator {
           JSON.stringify(proof ?? { source: 'principal_disposition', at }),
           nextController,
           nextEpoch,
+          nextProfileLease,
           at,
           ...whereParams,
         );
@@ -2023,7 +2031,9 @@ export class ErrandControlCoordinator {
           return { ok: false, reason: options?.expectedAttemptId !== undefined ? 'stale_attempt' : 'invalid_state' };
         }
         await closeOpenDecisions(this.db, errand.id, 'superseded', at);
-        releasedWaitingErrandIds = await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
+        releasedWaitingErrandIds = keepLeaseForTeardown
+          ? []
+          : await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       }
       const withdrawnSettleApprovals = await detachSettleHoldApprovalsInTx(this.db, errand.id);
       await appendEvent(
@@ -2036,6 +2046,9 @@ export class ErrandControlCoordinator {
           disposition,
           ...(errand.effect_attempt_id ? { effect_attempt_id: errand.effect_attempt_id } : {}),
           ...(typeof proof?.approval_id === 'string' ? { approval_id: proof.approval_id } : {}),
+          ...(options?.capturedPaymentIntentIds !== undefined
+            ? { reconcile_intent_ids: [...options.capturedPaymentIntentIds] }
+            : {}),
         },
         at,
       );

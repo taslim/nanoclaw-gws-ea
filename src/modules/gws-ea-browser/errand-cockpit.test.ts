@@ -1561,6 +1561,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
         (m as { type?: string; modal?: { kind?: string } }).type === 'modal' &&
         (m as { modal?: { kind?: string } }).modal?.kind === 'dialog',
     )) as { modal: { id: string } };
+    controller.msgs.length = 0;
     controller.ws.send(
       JSON.stringify({ type: 'modal_dialog_reply', id: dialogModal.modal.id, accept: true, promptText: 'VIP2026' }),
     );

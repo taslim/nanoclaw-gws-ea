@@ -51,6 +51,7 @@ import {
   executeCredentialForm,
   executeFillCredentials,
   hasCredentialTransactionCue,
+  readBoundTransactionTextInPage,
   recoverCredentialAttempts,
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
@@ -597,6 +598,24 @@ describe('the browser credential request', () => {
       ).toBe(true);
       expect(
         hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Order total: $10.00',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Total due: USD 1,249.99',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Due today - €9.50',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
           formText: 'Email Password Create account',
           adjacentText: 'Order total $10.00 due today, charged to your Visa card ending 4242.',
         }),
@@ -751,7 +770,26 @@ describe('the browser credential request', () => {
       expect(discloseSpy).not.toHaveBeenCalled();
       expect(bodyInnerText).not.toHaveBeenCalled();
 
-      // 3. An actual checkout destination URL is still refused with purchase_control before disclosure.
+      // 3. If transaction inspection fails (e.g. frame.evaluate rejects on navigation), bindGroup fails closed before disclosure.
+      discloseSpy.mockClear();
+      bodyInnerText.mockClear();
+      frameEvaluate.mockRejectedValueOnce(new Error('Execution context was destroyed'));
+      const evalFailedOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(evalFailedOutcome).toEqual({ status: 'refused', reason: 'unsupported_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
+      expect(bodyInnerText).not.toHaveBeenCalled();
+
+      // 4. An inspected form without transaction cues proceeds to disclosure.
+      frameEvaluate.mockResolvedValue({
+        formText: 'Change password',
+        adjacentText: '',
+      });
+      const cleanFormOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(cleanFormOutcome).toEqual({ status: 'refused', reason: 'no_authority' });
+      expect(discloseSpy).toHaveBeenCalledTimes(1);
+
+      // 5. An actual checkout destination URL is still refused with purchase_control before disclosure.
+      discloseSpy.mockClear();
       mockBindings(`${ORIGIN}/checkout/password`);
       frameEvaluate.mockResolvedValue({
         formText: 'Current password New password Change password',
@@ -760,6 +798,137 @@ describe('the browser credential request', () => {
       const checkoutOutcome = await executeCredentialForm(context, formPayload, { attempts });
       expect(checkoutOutcome).toEqual({ status: 'refused', reason: 'purchase_control' });
       expect(discloseSpy).not.toHaveBeenCalled();
+    });
+
+    it('includes header and footer text inside a bound form while still ignoring unrelated page chrome', () => {
+      interface FakeNode {
+        nodeType: number;
+        nodeValue?: string;
+        tagName?: string;
+        childNodes: FakeNode[];
+        children: FakeNode[];
+        parentElement: FakeNode | null;
+        form: FakeNode | null;
+        textContent: string;
+        innerText: string;
+        matches(selector: string): boolean;
+        querySelector(selector: string): FakeNode | null;
+        closest(selector: string): FakeNode | null;
+        contains(other: FakeNode): boolean;
+      }
+
+      const matchesSelector = (node: FakeNode, selector: string): boolean => {
+        if (node.nodeType !== 1 || !node.tagName) return false;
+        const tag = node.tagName.toLowerCase();
+        return selector
+          .split(',')
+          .map((part) => part.trim().toLowerCase())
+          .some((part) => part === tag);
+      };
+
+      const makeText = (value: string): FakeNode => ({
+        nodeType: 3,
+        nodeValue: value,
+        childNodes: [],
+        children: [],
+        parentElement: null,
+        form: null,
+        textContent: value,
+        innerText: value,
+        matches: () => false,
+        querySelector: () => null,
+        closest: () => null,
+        contains: () => false,
+      });
+
+      const makeEl = (tag: string, children: FakeNode[] = []): FakeNode => {
+        const el: FakeNode = {
+          nodeType: 1,
+          tagName: tag.toUpperCase(),
+          childNodes: children,
+          children: children.filter((child) => child.nodeType === 1),
+          parentElement: null,
+          form: null,
+          get textContent() {
+            return el.childNodes.map((child) => child.textContent).join(' ');
+          },
+          get innerText() {
+            return el.childNodes
+              .filter((child) => child.tagName !== 'SCRIPT' && child.tagName !== 'STYLE')
+              .map((child) => child.innerText)
+              .join(' ');
+          },
+          matches: (selector: string) => matchesSelector(el, selector),
+          querySelector: (selector: string): FakeNode | null => {
+            for (const child of el.children) {
+              if (child.matches(selector)) return child;
+              const nested = child.querySelector(selector);
+              if (nested) return nested;
+            }
+            return null;
+          },
+          closest: (selector: string): FakeNode | null => {
+            let current: FakeNode | null = el;
+            while (current) {
+              if (current.matches(selector)) return current;
+              current = current.parentElement;
+            }
+            return null;
+          },
+          contains: (other: FakeNode): boolean => {
+            if (el === other) return true;
+            return el.childNodes.some((child) => child.contains(other));
+          },
+        };
+        for (const child of children) {
+          child.parentElement = el;
+        }
+        return el;
+      };
+
+      const attachForm = (form: FakeNode, nodes: FakeNode[]): void => {
+        for (const node of nodes) node.form = form;
+      };
+
+      // Form with a <header> containing a transaction cue + a <script> tag, alongside an unrelated page <footer>.
+      const inputInTxForm = makeEl('input');
+      const buttonInTxForm = makeEl('button', [makeText('Change password')]);
+      const txForm = makeEl('form', [
+        makeEl('header', [makeText('Order total: $10.00')]),
+        makeEl('script', [makeText('window.__ignored = true;')]),
+        inputInTxForm,
+        buttonInTxForm,
+      ]);
+      attachForm(txForm, [inputInTxForm, buttonInTxForm]);
+      const pageFooter = makeEl('footer', [makeText('Where can I find my order total?')]);
+      makeEl('main', [txForm, pageFooter]);
+
+      const txScope = readBoundTransactionTextInPage([buttonInTxForm, inputInTxForm]);
+      expect(txScope.formText).toContain('Order total: $10.00');
+      expect(txScope.formText).not.toContain('__ignored');
+      expect(txScope.adjacentText).toBe('');
+      expect(hasCredentialTransactionCue(txScope)).toBe(true);
+
+      // Clean form with its own <header>, alongside unrelated page <footer> and nested sibling <footer> chrome.
+      const inputInCleanForm = makeEl('input');
+      const buttonInCleanForm = makeEl('button', [makeText('Change password')]);
+      const cleanForm = makeEl('form', [
+        makeEl('header', [makeText('Security settings')]),
+        inputInCleanForm,
+        buttonInCleanForm,
+      ]);
+      attachForm(cleanForm, [inputInCleanForm, buttonInCleanForm]);
+      const directFooter = makeEl('footer', [makeText('Order total: $10.00')]);
+      const nestedFooterContainer = makeEl('div', [
+        makeEl('footer', [makeText('Where can I find my order total?')]),
+        makeEl('p', [makeText('Need help?')]),
+      ]);
+      makeEl('main', [cleanForm, directFooter, nestedFooterContainer]);
+
+      const cleanScope = readBoundTransactionTextInPage([buttonInCleanForm, inputInCleanForm]);
+      expect(cleanScope.formText).toContain('Security settings');
+      expect(cleanScope.adjacentText).toBe('Need help?');
+      expect(hasCredentialTransactionCue(cleanScope)).toBe(false);
     });
   });
 

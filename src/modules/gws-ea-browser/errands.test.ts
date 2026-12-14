@@ -1725,4 +1725,82 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       await coordinator.disposeUnknownEffect(createdC.errand.id, completedC.errand.control_epoch, 'already_submitted'),
     ).toEqual({ ok: false, reason: 'invalid_state' });
   });
+
+  it('preserves principal_profile_lease on already_submitted disposal while deferred teardown is draining', async () => {
+    const main = await seedGroupsAndSession('dispose-deferred-lease', { groupId: 'main' });
+    const t0 = new Date('2026-12-14T11:00:00.000Z');
+    const t1 = new Date('2026-12-14T11:01:00.000Z');
+    const t2 = new Date('2026-12-14T11:02:00.000Z');
+    const e1 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-deferred-dispose-1',
+        threadId: 'thr-deferred-dispose-1',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    const e2 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-deferred-dispose-2',
+        threadId: 'thr-deferred-dispose-2',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    if (!e1.ok || !e2.ok) throw new Error('expected created errands');
+
+    const claimed = await coordinator.requestTakeControl(e1.errand.id, 1, t0);
+    if (!claimed.ok) throw new Error(claimed.reason);
+    await coordinator.markInputDrained(e1.errand.id, t0);
+    const confirmed = await coordinator.confirmPrincipalControl(e1.errand.id, claimed.errand.control_epoch, {
+      now: t0,
+    });
+    if (!confirmed.ok) throw new Error(confirmed.reason);
+
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    const deferredFinish = await coordinator.handbackFinished(e1.errand.id, confirmed.errand.control_epoch, t0, {
+      possibleSubmission: true,
+      deferTeardown: true,
+    });
+    expect(deferredFinish.ok).toBe(true);
+    if (!deferredFinish.ok) return;
+    expect(deferredFinish.errand.input_draining).toBe(1);
+    expect(deferredFinish.errand.principal_profile_lease).toBe('principal');
+    expect(deferredFinish.errand.effect_state).toBe('unknown');
+
+    const disposed = await coordinator.disposeUnknownEffect(
+      e1.errand.id,
+      deferredFinish.errand.control_epoch,
+      'already_submitted',
+      t1,
+      { source: 'principal_approval', approval_id: 'appr-deferred-dispose-1' },
+      { expectedAttemptId: deferredFinish.errand.effect_attempt_id! },
+    );
+    expect(disposed.ok).toBe(true);
+    if (!disposed.ok) return;
+    expect(disposed.errand.controller).toBe('completed');
+    expect(disposed.errand.effect_state).toBe('confirmed');
+    expect(disposed.errand.input_draining).toBe(1);
+    expect(disposed.errand.principal_profile_lease).toBe('principal');
+    expect(disposed.releasedWaitingErrandIds).toEqual([]);
+    expect((await coordinator.listPendingTerminalTeardowns()).map((r) => r.id)).toContain(e1.errand.id);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    const finalized = await coordinator.completeTerminalTeardown(e1.errand.id, t2);
+    expect(finalized.ok).toBe(true);
+    if (!finalized.ok) return;
+    expect(finalized.errand.input_draining).toBe(0);
+    expect(finalized.errand.principal_profile_lease).toBeNull();
+    expect(finalized.releasedWaitingErrandIds).toEqual([e2.errand.id]);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: true });
+  });
 });

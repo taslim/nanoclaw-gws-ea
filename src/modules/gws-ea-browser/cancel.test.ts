@@ -843,7 +843,7 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
       'already_submitted',
       new Date(),
       { source: 'principal_approval', approval_id: approval3.approval_id },
-      { expectedAttemptId: secondAttemptId },
+      { expectedAttemptId: secondAttemptId, capturedPaymentIntentIds: ['pi-crash-1'] },
     );
     expect(preCrash.ok).toBe(true);
     expect((await new PaymentIntentStore(getDb()).get('pi-crash-1'))?.state).toBe('unconfirmed');
@@ -1027,6 +1027,79 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
     expect(third.status).toBe('already_cancelled');
     expect(interruptSpy).toHaveBeenCalledTimes(2);
     expect(wakeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('automatically retries cancellation teardown in-process with backoff after interruptJob rejects', async () => {
+    vi.useFakeTimers();
+    try {
+      const leases = new SiteLeaseStore(getDb());
+      const job = (await readBrowserJob(session.thread_id!))!.job;
+      const waiterSession = (await resolveSystemSession('browser', 'system:a2a:main:auto-retry-waiter')).session;
+      const waiterJob = (await readBrowserJob(waiterSession.thread_id!))!.job;
+
+      expect((await leases.acquire(job.id, 'https://auto-retry.example/item', 'principal')).acquired).toBe(true);
+      expect((await leases.acquire(waiterJob.id, 'https://auto-retry.example/item', 'principal')).acquired).toBe(false);
+
+      const closed: string[] = [];
+      const woken: Array<{ jobIds: readonly string[]; eventId: string }> = [];
+      const queue = createBrowserQueue(new BrowserStore(), {
+        pageForJob: async () => {
+          throw new Error('unused');
+        },
+        connection: async () => {
+          throw new Error('unused');
+        },
+        closeJob: async (jobId) => {
+          closed.push(jobId);
+        },
+        withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+        onDisconnected: () => () => undefined,
+      });
+
+      const interruptSpy = vi
+        .spyOn(queue, 'interruptJob')
+        .mockRejectedValueOnce(new Error('transient interrupt failure 1'))
+        .mockRejectedValueOnce(new Error('transient interrupt failure 2'))
+        .mockResolvedValue(undefined);
+      const wakeSpy = vi.spyOn(queue, 'wakeWaiters').mockImplementation(async (jobIds, eventId) => {
+        woken.push({ jobIds, eventId });
+      });
+      configureBrowserCancellation(queue);
+
+      // Caller still receives the initial rejection while lease remains held.
+      await expect(cancelBrowserJob(job.thread_id)).rejects.toThrow('transient interrupt failure 1');
+      expect(await getDb().all('SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([
+        { site: 'auto-retry.example' },
+      ]);
+      expect(closed).toEqual([]);
+      expect(woken).toEqual([]);
+
+      // First automatic background retry fires at 1s, rejects once more, and schedules backoff retry at +2s.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(interruptSpy).toHaveBeenCalledTimes(2);
+      expect(await getDb().all('SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([
+        { site: 'auto-retry.example' },
+      ]);
+      expect(woken).toEqual([]);
+
+      // Backoff retry has not fired yet at +1.5s; fires at +2s and completes teardown without any manual cancel call.
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(interruptSpy).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(interruptSpy).toHaveBeenCalledTimes(3);
+      expect(closed).toEqual([job.id]);
+      expect(await getDb().all('SELECT * FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toEqual([]);
+      expect(woken).toEqual([{ jobIds: [waiterJob.id], eventId: `cancel:${job.id}` }]);
+      expect((await leases.acquire(waiterJob.id, 'https://auto-retry.example/item', 'principal')).acquired).toBe(true);
+
+      // No further retry timers remain scheduled after cleanup succeeds.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(interruptSpy).toHaveBeenCalledTimes(3);
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('strips agent-supplied cancel_requested from errand_report so finishRequestedCancellation cannot cancel the errand', async () => {

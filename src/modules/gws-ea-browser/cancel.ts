@@ -5,6 +5,7 @@ import type { DbDriver } from '../../db/driver.js';
 import { getSession, updateSession } from '../../db/sessions.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
+import { log } from '../../log.js';
 import { withExistingMailboxSession } from '../../session-manager.js';
 import { formatLocalTimeWithZone } from '../../timezone.js';
 import type { PendingApproval, Session } from '../../types.js';
@@ -399,12 +400,89 @@ export async function cancelBrowserJobInTransaction(
   };
 }
 
+const CANCELLATION_CLEANUP_RETRY_BASE_MS = 1_000;
+const CANCELLATION_CLEANUP_RETRY_MAX_MS = 30_000;
+
+interface PendingCancellationCleanupEntry {
+  readonly job: BrowserJob;
+  readonly waitingJobs: readonly string[];
+  readonly running?: string;
+}
+
 let cancellationQueue: BrowserQueue | undefined;
-const pendingCancellationCleanup = new Map<string, { readonly waitingJobs: readonly string[] }>();
+let cancellationConfigEpoch = 0;
+const pendingCancellationCleanup = new Map<string, PendingCancellationCleanupEntry>();
+const cancellationCleanupRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightCancellationCleanupRetries = new Set<string>();
+
+function clearCancellationCleanupRetry(jobId: string): void {
+  const timer = cancellationCleanupRetryTimers.get(jobId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    cancellationCleanupRetryTimers.delete(jobId);
+  }
+}
+
+function cancellationCleanupRetryDelayMs(attempt: number): number {
+  const exponent = Math.max(0, Math.min(attempt, 10));
+  return Math.min(CANCELLATION_CLEANUP_RETRY_BASE_MS * 2 ** exponent, CANCELLATION_CLEANUP_RETRY_MAX_MS);
+}
+
+function scheduleCancellationCleanupRetry(
+  jobId: string,
+  queue: BrowserQueue | undefined,
+  db: DbDriver,
+  attempt = 0,
+): void {
+  if (cancellationCleanupRetryTimers.has(jobId)) return;
+  if (!pendingCancellationCleanup.has(jobId)) return;
+  const configEpoch = cancellationConfigEpoch;
+  const delayMs = cancellationCleanupRetryDelayMs(attempt);
+  const timer = setTimeout(() => {
+    cancellationCleanupRetryTimers.delete(jobId);
+    if (configEpoch !== cancellationConfigEpoch) return;
+    if (inFlightCancellationCleanupRetries.has(jobId)) return;
+    const pending = pendingCancellationCleanup.get(jobId);
+    if (!pending) return;
+    const retryQueue = queue ?? cancellationQueue;
+    const retryDb = retryQueue?.store.db ?? db;
+    inFlightCancellationCleanupRetries.add(jobId);
+    void finishBrowserJobCancellationInternal(
+      {
+        status: 'already_cancelled',
+        thread: pending.job.thread_id,
+        job: pending.job,
+        waitingJobs: [],
+      },
+      retryQueue,
+      pending.running,
+      retryDb,
+      { retryAttempt: attempt + 1, configEpoch },
+    )
+      .catch((error: unknown) => {
+        log.warn('Background retry of browser job cancellation teardown failed; will retry', {
+          jobId,
+          attempt: attempt + 1,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        inFlightCancellationCleanupRetries.delete(jobId);
+      });
+  }, delayMs);
+  timer.unref();
+  cancellationCleanupRetryTimers.set(jobId, timer);
+}
 
 export function configureBrowserCancellation(queue: BrowserQueue): void {
   cancellationQueue = queue;
+  cancellationConfigEpoch += 1;
+  for (const timer of cancellationCleanupRetryTimers.values()) {
+    clearTimeout(timer);
+  }
+  cancellationCleanupRetryTimers.clear();
   pendingCancellationCleanup.clear();
+  inFlightCancellationCleanupRetries.clear();
 }
 
 async function hasPendingCancellationCleanup(db: DbDriver, jobId: string, queue?: BrowserQueue): Promise<boolean> {
@@ -424,7 +502,9 @@ async function finishBrowserJobCancellationInternal(
   queue: BrowserQueue | undefined,
   running: string | undefined,
   db: DbDriver,
+  options?: { readonly retryAttempt?: number; readonly configEpoch?: number },
 ): Promise<readonly string[]> {
+  const configEpoch = options?.configEpoch ?? cancellationConfigEpoch;
   let finalWaitingJobs: readonly string[] = result.waitingJobs;
   const cleanup = await Promise.allSettled([
     (async () => {
@@ -461,7 +541,13 @@ async function finishBrowserJobCancellationInternal(
       if (!shouldRunTeardown) return;
       const priorWaiters = pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [];
       const baseWaiters = [...new Set([...priorWaiters, ...result.waitingJobs])];
-      pendingCancellationCleanup.set(result.job.id, { waitingJobs: baseWaiters });
+      if (configEpoch === cancellationConfigEpoch) {
+        pendingCancellationCleanup.set(result.job.id, {
+          job: result.job,
+          waitingJobs: baseWaiters,
+          ...(running !== undefined ? { running } : {}),
+        });
+      }
       await errandCockpit.detachErrand(result.job.id, 'Errand cancelled').catch(() => undefined);
       if (queue) {
         await queue.interruptJob(result.job.id, running);
@@ -471,14 +557,27 @@ async function finishBrowserJobCancellationInternal(
         ? await new SiteLeaseStore(db).release(result.job.id)
         : [];
       const allWaitingJobs = [...new Set([...baseWaiters, ...leaseWaitingJobs])];
-      pendingCancellationCleanup.set(result.job.id, { waitingJobs: allWaitingJobs });
+      if (configEpoch === cancellationConfigEpoch) {
+        pendingCancellationCleanup.set(result.job.id, {
+          job: result.job,
+          waitingJobs: allWaitingJobs,
+          ...(running !== undefined ? { running } : {}),
+        });
+      }
       if (queue) {
         await queue.wakeWaiters(allWaitingJobs, `cancel:${result.job.id}`);
       }
-      pendingCancellationCleanup.delete(result.job.id);
+      if (configEpoch === cancellationConfigEpoch) {
+        pendingCancellationCleanup.delete(result.job.id);
+        clearCancellationCleanupRetry(result.job.id);
+      }
       finalWaitingJobs = allWaitingJobs;
     })(),
   ]);
+  const teardownFailed = cleanup[2].status === 'rejected';
+  if (teardownFailed && configEpoch === cancellationConfigEpoch && pendingCancellationCleanup.has(result.job.id)) {
+    scheduleCancellationCleanupRetry(result.job.id, queue, db, options?.retryAttempt ?? 0);
+  }
   const failed = cleanup.find((entry) => entry.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
   return finalWaitingJobs;

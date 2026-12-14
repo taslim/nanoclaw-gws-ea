@@ -661,7 +661,7 @@ const CREDENTIAL_PURCHASE_LABEL =
   /\b(?:trial|subscribe|subscription|checkout|buy|pay|purchase|donate|upgrade|place\s+order)\b/iu;
 const CREDENTIAL_TRANSACTION_CUE = /\b(?:order\s+total|total\s+due|due\s+today|charged\s+to\s+your)\b/iu;
 const CREDENTIAL_ADJACENT_TRANSACTION_CUE =
-  /\b(?:(?:order\s+total|total\s+due|due\s+today)\s*[:-]?\s*(?:[$€£¥₹]|(?:USD|EUR|GBP|CAD|AUD)\s*)\d|charged\s+to\s+your)\b/iu;
+  /\b(?:(?:order\s+total|total\s+due|due\s+today)\s*[:-]?\s*(?:[$€£¥₹]\s*|(?:USD|EUR|GBP|CAD|AUD)\s*)\d+(?:[.,]\d+)*|charged\s+to\s+your)\b/iu;
 
 export interface BoundTransactionText {
   readonly formText: string;
@@ -701,7 +701,8 @@ interface PageDocumentLike {
   getElementById?(id: string): PageDomNode | null;
 }
 
-function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransactionText {
+/** Exported for testing: extracts text from the bound credential form and adjacent non-chrome siblings. */
+export function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransactionText {
   const doc = (globalThis as { readonly document?: PageDocumentLike }).document;
   const isElement = (node: unknown): node is PageDomNode =>
     typeof node === 'object' && node !== null && (node as { nodeType?: unknown }).nodeType === 1;
@@ -710,12 +711,14 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
   const [control, ...fields] = elements;
   const chromeSelector =
     'header, footer, nav, aside, [role="banner"], [role="contentinfo"], [role="navigation"], [role="complementary"]';
+  const skipTagSelector = 'script, style, noscript, template';
   const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
   const isChrome = (el: PageDomNode | null | undefined): boolean =>
     Boolean(el && typeof el.matches === 'function' && el.matches(chromeSelector));
-  const collectText = (root: PageDomNode | null | undefined): string => {
-    if (!root || (root.tagName && skipTags.has(root.tagName)) || isChrome(root)) return '';
-    if (!root.querySelector?.(chromeSelector)) {
+  const collectText = (root: PageDomNode | null | undefined, excludeChrome: boolean): string => {
+    if (!root || (root.tagName && skipTags.has(root.tagName)) || (excludeChrome && isChrome(root))) return '';
+    const excludedSelector = excludeChrome ? `${chromeSelector}, ${skipTagSelector}` : skipTagSelector;
+    if (!root.querySelector?.(excludedSelector)) {
       return String(root.innerText || root.textContent || '').trim();
     }
     const parts: string[] = [];
@@ -725,7 +728,9 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
         if (text) parts.push(text);
         return;
       }
-      if (node.nodeType !== 1 || (node.tagName && skipTags.has(node.tagName)) || isChrome(node)) return;
+      if (node.nodeType !== 1 || (node.tagName && skipTags.has(node.tagName)) || (excludeChrome && isChrome(node))) {
+        return;
+      }
       for (const child of node.childNodes) walk(child);
     };
     walk(root);
@@ -745,7 +750,7 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
           doc?.getElementById?.(id) ||
           null;
         if (ref) {
-          const text = collectText(ref);
+          const text = collectText(ref, false);
           if (text) parts.push(text);
         }
       }
@@ -758,7 +763,7 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
     const parts = [ariaRefText(el)];
     if (el.labels) {
       for (const label of el.labels) {
-        const text = collectText(label);
+        const text = collectText(label, false);
         if (text) parts.push(text);
       }
     }
@@ -788,12 +793,12 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
       ) {
         continue;
       }
-      const text = collectText(sibling);
+      const text = collectText(sibling, true);
       if (text) adjacentParts.push(text);
     }
   };
   if (formEl) {
-    const text = collectText(formEl);
+    const text = collectText(formEl, false);
     if (text) formParts.push(text);
     const formAria = ariaRefText(formEl);
     if (formAria) formParts.push(formAria);
@@ -806,7 +811,7 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
     let lca: PageDomNode | null | undefined = elements[0];
     while (lca && elements.some((el) => !lca?.contains?.(el))) lca = lca.parentElement;
     if (lca && lca !== doc?.body && lca !== doc?.documentElement) {
-      const text = collectText(lca);
+      const text = collectText(lca, false);
       if (text) formParts.push(text);
       collectAdjacent(lca);
     } else {
@@ -817,7 +822,7 @@ function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransac
       if (doc?.body?.children) {
         for (const child of doc.body.children) {
           if (child.tagName === 'FORM' || (child.tagName && skipTags.has(child.tagName)) || isChrome(child)) continue;
-          const text = collectText(child);
+          const text = collectText(child, true);
           if (text) adjacentParts.push(text);
         }
       }
@@ -833,10 +838,8 @@ async function readBoundTransactionText(
   frame: Frame,
   control: ElementHandle,
   fields: readonly ElementHandle[],
-): Promise<BoundTransactionText> {
-  return frame
-    .evaluate(readBoundTransactionTextInPage, [control, ...fields])
-    .catch(() => ({ formText: '', adjacentText: '' }));
+): Promise<BoundTransactionText | undefined> {
+  return frame.evaluate(readBoundTransactionTextInPage, [control, ...fields]).catch(() => undefined);
 }
 
 const ACTION_SELECTING_QUERY_PARAMS: ReadonlySet<string> = new Set([
@@ -1040,7 +1043,8 @@ async function bindGroup(
       control.element,
       fields.map((field) => field.pinned.element),
     );
-    if (hasCredentialTransactionCue(transactionScope)) throw new StepStop('unsupported_control');
+    if (transactionScope === undefined || hasCredentialTransactionCue(transactionScope))
+      throw new StepStop('unsupported_control');
   }
   const others =
     form === null

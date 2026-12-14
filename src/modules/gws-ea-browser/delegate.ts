@@ -765,8 +765,8 @@ export const settleHoldPrincipalGuard = defineGuardedAction({
 });
 
 interface RecordedDisposal {
-  readonly createdAt: string;
   readonly effectAttemptId?: string;
+  readonly reconcileIntentIds?: readonly string[];
 }
 
 async function findDisposalByApproval(
@@ -776,8 +776,8 @@ async function findDisposalByApproval(
   disposition: 'already_submitted' | 'did_not_submit',
   expectedAttemptId?: string,
 ): Promise<RecordedDisposal | undefined> {
-  const latest = await db.get<{ payload_json: string; created_at: string }>(
-    "SELECT payload_json, created_at FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
+  const latest = await db.get<{ payload_json: string }>(
+    "SELECT payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
     errandId,
   );
   if (!latest) return undefined;
@@ -786,9 +786,14 @@ async function findDisposalByApproval(
     if (!isRecord(parsed)) return undefined;
     if (parsed.approval_id !== approvalId || parsed.disposition !== disposition) return undefined;
     if (expectedAttemptId !== undefined && parsed.effect_attempt_id !== expectedAttemptId) return undefined;
+    const rawReconcileIds = parsed.reconcile_intent_ids;
+    const reconcileIntentIds =
+      Array.isArray(rawReconcileIds) && rawReconcileIds.every((item): item is string => typeof item === 'string')
+        ? rawReconcileIds
+        : undefined;
     return {
-      createdAt: latest.created_at,
       ...(typeof parsed.effect_attempt_id === 'string' ? { effectAttemptId: parsed.effect_attempt_id } : {}),
+      ...(reconcileIntentIds !== undefined ? { reconcileIntentIds } : {}),
     };
   } catch (error) {
     if (error instanceof SyntaxError) return undefined;
@@ -800,7 +805,7 @@ async function captureAttemptPaymentIntentIds(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
   attemptId?: string,
-  createdAtLimit?: string,
+  options?: { readonly exactAttemptOnly?: boolean },
 ): Promise<readonly string[]> {
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
   const jobIds = await resolveErrandJobIds(db, errand);
@@ -816,21 +821,13 @@ async function captureAttemptPaymentIntentIds(
       return boundIntent.state === 'unconfirmed' || boundIntent.state === 'revoking' ? [boundIntent.id] : [];
     }
   }
-  const rows =
-    createdAtLimit !== undefined
-      ? await db.all<{ id: string }>(
-          `SELECT id FROM gws_ea_browser_payment_intents
-           WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking') AND created_at <= ?
-           ORDER BY created_at DESC`,
-          ...jobIds,
-          createdAtLimit,
-        )
-      : await db.all<{ id: string }>(
-          `SELECT id FROM gws_ea_browser_payment_intents
-           WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
-           ORDER BY created_at DESC`,
-          ...jobIds,
-        );
+  if (options?.exactAttemptOnly) return [];
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM gws_ea_browser_payment_intents
+     WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
+     ORDER BY created_at DESC`,
+    ...jobIds,
+  );
   return rows.map((row) => row.id);
 }
 
@@ -857,21 +854,27 @@ export async function applyPrincipalHoldSettlement(input: {
 
   const txResult = await db.transaction(async () => {
     const beforeErrand = await coordinator.getErrand(input.errandId);
+    const shouldCapture =
+      beforeErrand !== undefined &&
+      beforeErrand.effect_state === 'unknown' &&
+      beforeErrand.control_epoch === input.expectedEpoch &&
+      (input.expectedAttemptId === undefined || beforeErrand.effect_attempt_id === input.expectedAttemptId);
+    const disposedAttemptId = input.expectedAttemptId ?? beforeErrand?.effect_attempt_id ?? undefined;
+    const capturedIntentIds = shouldCapture
+      ? await captureAttemptPaymentIntentIds(db, beforeErrand, disposedAttemptId)
+      : [];
     const resolved = await coordinator.disposeUnknownEffect(
       input.errandId,
       input.expectedEpoch,
       disposalDisposition,
       new Date(),
       input.proof,
-      input.expectedAttemptId !== undefined ? { expectedAttemptId: input.expectedAttemptId } : undefined,
+      {
+        ...(input.expectedAttemptId !== undefined ? { expectedAttemptId: input.expectedAttemptId } : {}),
+        capturedPaymentIntentIds: capturedIntentIds,
+      },
     );
     if (!resolved.ok) return { resolved, capturedIntentIds: [] as readonly string[] };
-    const disposedAttemptId = input.expectedAttemptId ?? beforeErrand?.effect_attempt_id ?? undefined;
-    const capturedIntentIds = await captureAttemptPaymentIntentIds(
-      db,
-      beforeErrand ?? resolved.errand,
-      disposedAttemptId,
-    );
     return { resolved, capturedIntentIds };
   });
 
@@ -894,12 +897,15 @@ export async function applyPrincipalHoldSettlement(input: {
         : undefined;
     if (!recordedDisposal || !current) return resolved;
     settledErrand = current;
-    capturedIntentIds = await captureAttemptPaymentIntentIds(
-      db,
-      current,
-      input.expectedAttemptId ?? recordedDisposal.effectAttemptId,
-      recordedDisposal.createdAt,
-    );
+    capturedIntentIds =
+      recordedDisposal.reconcileIntentIds !== undefined
+        ? recordedDisposal.reconcileIntentIds
+        : await captureAttemptPaymentIntentIds(
+            db,
+            current,
+            input.expectedAttemptId ?? recordedDisposal.effectAttemptId,
+            { exactAttemptOnly: true },
+          );
   }
 
   for (const detached of withdrawnApprovals) {
