@@ -804,7 +804,9 @@ export async function waitForPaymentResult<T>(
   while (!page.isClosed() && !context.signal.aborted && context.remaining() > 0) {
     await context.assertActive();
     const { progress, confirmations } = await observePayment(page, checkout);
+    await context.assertActive();
     const placed = await receipt(confirmations);
+    await context.assertActive();
     if (placed) return { kind: 'placed', placed };
     if (progress.kind === 'declined') {
       if (before.kind !== 'quiet' || seen !== 'unsettled') return { kind: 'unconfirmed' };
