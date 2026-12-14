@@ -123,3 +123,100 @@ it("binds a signup's verification claim to its account: mail to any other addres
     await claimSignInMail(mail('bound', 20, 'shop.example', 'Morgan Ellery <Morgan.Ellery@example.com>'), at),
   ).toMatchObject({ id: 'claim', gmail_message_id: 'bound' });
 });
+
+it('admits signup activation mail with a PDF attachment while still rejecting ticket/receipt mail', async () => {
+  await createSignInClaim({
+    ...input,
+    id: 'signup-pdf',
+    binding: { attempt: 'attempt-pdf', username: 'morgan@example.com' },
+  });
+
+  const makeWithAttachment = (opts: {
+    id: string;
+    subject: string;
+    text: string;
+    filename: string;
+    mimeType: string;
+  }) =>
+    parseGmailMessage({
+      id: opts.id,
+      threadId: opts.id,
+      internalDate: String(at.getTime() + 10),
+      payload: {
+        mimeType: 'multipart/mixed',
+        headers: [
+          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass header.d=shop.example' },
+          { name: 'From', value: 'accounts@shop.example' },
+          { name: 'To', value: 'morgan@example.com' },
+          { name: 'Subject', value: opts.subject },
+        ],
+        parts: [
+          { mimeType: 'text/plain', body: { data: Buffer.from(opts.text, 'utf8').toString('base64url') } },
+          {
+            filename: opts.filename,
+            mimeType: opts.mimeType,
+            body: { data: Buffer.from('%PDF-1.4', 'utf8').toString('base64url'), size: 8 },
+          },
+        ],
+      },
+    });
+
+  // Receipt PDF and .pkpass/.ics without sign-in cues must be rejected.
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'rcpt-pdf',
+        subject: 'Your concert',
+        text: 'Enjoy the show.',
+        filename: 'ticket.pdf',
+        mimeType: 'application/pdf',
+      }),
+      at,
+    ),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'rcpt-ics',
+        subject: 'Upcoming event',
+        text: 'Calendar invite attached.',
+        filename: 'event.ics',
+        mimeType: 'text/calendar',
+      }),
+      at,
+    ),
+  ).toBeUndefined();
+
+  // Signup activation email with a PDF attachment reserves the waiting claim.
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'signup-activate',
+        subject: 'Activate your account',
+        text: 'Click here to activate your account and complete your registration.',
+        filename: 'terms.pdf',
+        mimeType: 'application/pdf',
+      }),
+      at,
+    ),
+  ).toMatchObject({ id: 'signup-pdf', gmail_message_id: 'signup-activate' });
+
+  // Generic PDF attachment without receipt cues also reserves a fresh claim when no receipt cues appear.
+  await createSignInClaim({
+    ...input,
+    id: 'signup-welcome-pdf',
+    binding: { attempt: 'attempt-pdf-2', username: 'morgan@example.com' },
+  });
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'signup-welcome',
+        subject: 'Welcome to Shop',
+        text: 'Please click the link to finish setting up your profile.',
+        filename: 'welcome-guide.pdf',
+        mimeType: 'application/pdf',
+      }),
+      at,
+    ),
+  ).toMatchObject({ id: 'signup-welcome-pdf', gmail_message_id: 'signup-welcome' });
+});

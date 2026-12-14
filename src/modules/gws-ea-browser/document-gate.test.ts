@@ -602,3 +602,144 @@ it('enforces scriptHold on XHR/Fetch/Ping across main, child frames, and workers
   blocking = false;
   expect(await pause('main', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('continued');
 });
+
+it('marks popup main documents with popup:true while keeping topLevel:false and keeping child iframes exempt', async () => {
+  const { browser, pause } = fixture(
+    {
+      main: { type: 'page' },
+      popup: { type: 'page', openerId: 'main' },
+      popupChild: { type: 'iframe', parentFrameId: 'popup' },
+      sameWinPopup: { type: 'page' },
+    },
+    [{ tree: tree('main', 'main-child') }, { tree: tree('popup') }, { tree: tree('sameWinPopup') }],
+    undefined,
+    { main: 10, sameWinPopup: 10 },
+  );
+  const guarded = guardedPage();
+  (await documentGate(browser)).register('main', guarded.page, { windowId: 10 });
+
+  for (const frame of ['main', 'main-child', 'popup', 'popupChild', 'sameWinPopup']) {
+    expect(await pause(frame)).toBe('continued');
+  }
+  expect(guarded.decide.mock.calls.map(([doc]) => [doc.topLevel, doc.popup === true])).toEqual([
+    [true, false],
+    [false, false],
+    [false, true],
+    [false, false],
+    [false, true],
+  ]);
+});
+
+it('keeps popup blocks under submission holds without a second target lookup, while child frames still reach decide', async () => {
+  let popupLookups = 0;
+  const { browser, pause } = fixture(
+    {
+      main: { type: 'page' },
+      popup: { type: 'page', openerId: 'main' },
+      child: { type: 'iframe', parentFrameId: 'main' },
+    },
+    [{ tree: tree('main') }, { tree: tree('popup') }],
+    (id) => {
+      if (id === 'popup') {
+        popupLookups += 1;
+        if (popupLookups > 1) return Promise.reject(new Error('Transient CDP timeout'));
+      }
+      return undefined;
+    },
+  );
+  const guarded = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('main', {
+    capture: () => ({ ...guarded.page.capture(), blockPopups: true }),
+  });
+
+  expect(await pause('popup', 'Document', {}, 'GET', 'https://other.example/')).toBe('refused');
+  expect(popupLookups).toBe(1);
+  expect(await pause('child', 'Document', {}, 'GET', 'https://other.example/frame')).toBe('continued');
+  expect(guarded.decide).toHaveBeenCalledTimes(1);
+});
+
+it('invalidates cached window attribution when a second guard joins the same window', async () => {
+  const { browser, pause } = fixture(
+    {
+      mainA: { type: 'page' },
+      mainB: { type: 'page' },
+      sameWinPopup: { type: 'page' },
+    },
+    [{ tree: tree('mainA') }, { tree: tree('mainB') }, { tree: tree('sameWinPopup') }],
+    undefined,
+    { mainA: 10, mainB: 10, sameWinPopup: 10 },
+  );
+  const guardA = guardedPage();
+  const guardB = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('mainA', guardA.page, { windowId: 10 });
+
+  expect(await pause('sameWinPopup')).toBe('continued');
+  expect(guardA.decide).toHaveBeenCalledTimes(1);
+
+  // Registering a second guard in window 10 makes window attribution ambiguous and invalidates the cache.
+  gate.register('mainB', guardB.page, { windowId: 10 });
+  expect(await pause('sameWinPopup')).toBe('refused');
+  expect(guardA.decide).toHaveBeenCalledTimes(1);
+  expect(guardB.decide).not.toHaveBeenCalled();
+});
+
+it('refuses an opener-less page when a window guard registers while its lookup is pending', async () => {
+  let releaseTargetLookup!: () => void;
+  const targetLookupGate = new Promise<void>((resolve) => {
+    releaseTargetLookup = resolve;
+  });
+  let pausedHandler: ((event: unknown) => void) | undefined;
+  const answers = new Map<string, string>();
+  const waiters = new Map<string, (answer: string) => void>();
+  const gateSession = {
+    on: (name: string, handler: (event: unknown) => void) => {
+      if (name === 'Fetch.requestPaused') pausedHandler = handler;
+    },
+    send: async (method: string, params: { targetId?: string; requestId?: string } = {}) => {
+      if (method === 'Target.getTargetInfo') {
+        if (params.targetId === 'openerless') {
+          await targetLookupGate;
+          return { targetInfo: { targetId: 'openerless', type: 'page' } };
+        }
+        return { targetInfo: { targetId: String(params.targetId), type: 'page' } };
+      }
+      if (method === 'Browser.getWindowForTarget') return { windowId: 10 };
+      if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest') {
+        const id = String(params.requestId);
+        const outcome = method === 'Fetch.continueRequest' ? 'continued' : 'refused';
+        answers.set(id, outcome);
+        const resolve = waiters.get(id);
+        if (resolve) {
+          waiters.delete(id);
+          resolve(outcome);
+        }
+      }
+      return {};
+    },
+  };
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [],
+    newBrowserCDPSession: async () => gateSession,
+  }) as unknown as Browser;
+
+  const gate = await documentGate(browser);
+  const settled = new Promise<string>((resolve) => {
+    waiters.set('req-1', resolve);
+  });
+  pausedHandler?.({
+    requestId: 'req-1',
+    frameId: 'openerless',
+    resourceType: 'Document',
+    request: { url: 'https://shop.example/', method: 'GET', headers: {} },
+  });
+  await Promise.resolve();
+  // A guard registers in window 10 while the opener-less page's lookup is still in flight.
+  const lateGuard = guardedPage();
+  gate.register('late-main', lateGuard.page, { windowId: 10 });
+  releaseTargetLookup();
+
+  expect(await settled).toBe('refused');
+  expect(lateGuard.decide).not.toHaveBeenCalled();
+});

@@ -8,6 +8,7 @@ import type { ChromeConnection } from './connection.js';
 import { ErrandTabManager, JobWindows, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
 import { BrowserOperation } from './operation.js';
+import { registerPageAccount, registerPageRedaction } from './page-privacy.js';
 import { attachModalController } from './vendor/modal-state.js';
 
 function fixture(injectPopup = false, failSetup = false) {
@@ -280,11 +281,12 @@ describe('quiet job windows', () => {
     expect(outcome.ok).toBe(false);
     expect(accept).not.toHaveBeenCalled();
     expect(dismiss).not.toHaveBeenCalled();
-    if (!outcome.ok && outcome.modal.kind === 'dialog') {
-      expect(outcome.modal.dialogType).toBe('confirm');
-      await modalController.resolveDialog(outcome.modal.id, { accept: false });
-      expect(dismiss).toHaveBeenCalledOnce();
-    }
+    if (outcome.ok) throw new Error('Expected modal interruption');
+    expect(outcome.modal.kind).toBe('dialog');
+    if (outcome.modal.kind !== 'dialog') throw new Error('Expected dialog modal');
+    expect(outcome.modal.dialogType).toBe('confirm');
+    await modalController.resolveDialog(outcome.modal.id, { accept: false });
+    expect(dismiss).toHaveBeenCalledOnce();
 
     const op = new BrowserOperation(Date.now() + 5_000);
     op.ownPage(fakePage);
@@ -292,5 +294,279 @@ describe('quiet job windows', () => {
     await op.finish();
     expect(closed).toBe(false);
     expect(stopLoading).toHaveBeenCalledWith('Page.stopLoading');
+  });
+
+  it('rejects popup attachment when closeJob runs while popup metadata lookup is pending', async () => {
+    const events = new EventEmitter();
+    let releaseWindowLookup!: () => void;
+    const windowLookupGate = new Promise<void>((resolve) => {
+      releaseWindowLookup = resolve;
+    });
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    const context = {
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        send: async (method: string) => {
+          if (method === 'Target.getTargetInfo' && !targets.has(page)) {
+            await windowLookupGate;
+            return { targetInfo: { targetId: 'popup-target' } };
+          }
+          return { targetInfo: { targetId: targets.get(page) } };
+        },
+        detach: async () => undefined,
+      }),
+    };
+    const makePage = (target?: string, url = 'https://shop.example/'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        frames: () => [],
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      if (target) targets.set(page, target);
+      return page;
+    };
+    const connection = {
+      context,
+      session: {
+        async send(method: string) {
+          if (method === 'Browser.getWindowForTarget') return { windowId: 7 };
+          const targetId = `target-${pages.length + 1}`;
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    await windows.pageForJob('errand-race');
+    const popup = makePage(undefined, 'https://oauth.example/step');
+    const attaching = windows.attachPopup('errand-race', popup);
+    await Promise.resolve();
+    await windows.closeJob('errand-race');
+    releaseWindowLookup();
+
+    expect(await attaching).toEqual({ attached: false, reason: 'errand_not_found' });
+    expect(popup.isClosed()).toBe(true);
+    expect(windows.tabsForErrand('errand-race')).toEqual([]);
+    await windows.close();
+  });
+
+  it('does not close a second errand window while createBackgroundPage is still running, while closing foreign popups', async () => {
+    const events = new EventEmitter();
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    const windowIds = new Map<string, number>();
+    let releaseSecondTarget!: () => void;
+    const secondTargetGate = new Promise<void>((resolve) => {
+      releaseSecondTarget = resolve;
+    });
+    const context = {
+      on: events.on.bind(events),
+      off: events.off.bind(events),
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        send: async () => ({ targetInfo: { targetId: targets.get(page) } }),
+        detach: async () => undefined,
+      }),
+    };
+    const makePage = (target: string, url = 'https://shop.example/'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        frames: () => [],
+        url: () => url,
+        opener: async () => null,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      targets.set(page, target);
+      return page;
+    };
+    const connection = {
+      context,
+      session: {
+        async send(method: string, params: { targetId?: string } = {}) {
+          if (method === 'Browser.getWindowForTarget') {
+            return { windowId: windowIds.get(String(params.targetId)) ?? 999 };
+          }
+          const num = pages.length + 1;
+          const targetId = `target-${num}`;
+          windowIds.set(targetId, 100 + num);
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          if (num === 2) await secondTargetGate;
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    const first = await windows.pageForJob('errand-a');
+    const secondPromise = windows.pageForJob('errand-b');
+    // Let handleUnrequestedPage run through opener + metadata lookup while Target.createTarget is still pending.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseSecondTarget();
+    const second = await secondPromise;
+
+    expect(first.isClosed()).toBe(false);
+    expect(second.isClosed()).toBe(false);
+    expect(windows.existingPageForJob('errand-b')).toBe(second);
+
+    // An unrelated foreign opener-less popup in an unknown window is still closed fail-closed.
+    const foreign = makePage('foreign-target', 'https://evil.example/');
+    windowIds.set('foreign-target', 9999);
+    events.emit('page', foreign);
+    await vi.waitFor(() => expect(foreign.isClosed()).toBe(true));
+
+    await windows.close();
+  });
+
+  it('resolves pages by tabId via pageForTab and sanitizes private or token-bearing URLs in tab summaries', async () => {
+    const { windows } = fixture();
+    const mainPage = await windows.pageForJob('errand-sanitize');
+    const makePopup = (url: string): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      return {
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+    };
+
+    const tokenPopup = makePopup('https://user:pass@oauth.example/cb?code=secret123&step=2#frag');
+    const privateHostPopup = makePopup('https://rowan.example/account');
+    registerPageAccount(privateHostPopup, 'rowan', '[rowan]');
+    registerPageRedaction(tokenPopup, 'hiddenVal');
+
+    const r1 = await windows.attachPopup('errand-sanitize', tokenPopup);
+    const r2 = await windows.attachPopup('errand-sanitize', privateHostPopup);
+    expect(r1.attached && r2.attached).toBe(true);
+    if (!r1.attached || !r2.attached) throw new Error('expected attachments');
+
+    expect(windows.pageForTab('errand-sanitize', r1.tabId)).toBe(tokenPopup);
+    expect(windows.pageForTab('errand-sanitize', r2.tabId)).toBe(privateHostPopup);
+    expect(windows.pageForTab('errand-sanitize', 'missing-tab')).toBeUndefined();
+
+    const tabs = windows.tabsForErrand('errand-sanitize');
+    expect(tabs.find((t) => t.tabId === r1.tabId)?.url).toBe('https://oauth.example/cb?step=2');
+    expect(tabs.find((t) => t.tabId === r2.tabId)?.url).toBe('');
+    expect(windows.pageForTab('errand-sanitize', tabs[0]!.tabId)).toBe(mainPage);
+    await windows.close();
+  });
+
+  it('preserves pending modals on retryable Playwright failure, blocks duplicate in-flight replies, and removes on success or stale target', async () => {
+    const pageEvents = new EventEmitter();
+    let closed = false;
+    const fakePage = {
+      isClosed: () => closed,
+      on: pageEvents.on.bind(pageEvents),
+      once: pageEvents.once.bind(pageEvents),
+      off: pageEvents.off.bind(pageEvents),
+    } as unknown as Page;
+
+    const controller = attachModalController(fakePage, { autoDismissDialogs: false });
+    let releaseFirstSetFiles!: () => void;
+    let attempt = 0;
+    const setFiles = vi.fn(async (files: string[]) => {
+      attempt += 1;
+      if (attempt === 1) {
+        await new Promise<void>((resolve) => {
+          releaseFirstSetFiles = resolve;
+        });
+        throw new Error(`Invalid file count: ${files.length}`);
+      }
+    });
+
+    pageEvents.emit('filechooser', { isMultiple: () => false, setFiles });
+    const [chooser] = controller.publicStates();
+    expect(chooser?.kind).toBe('filechooser');
+    if (!chooser) throw new Error('expected filechooser');
+
+    // First attempt is in flight: modal stays present and duplicate concurrent call returns false.
+    const firstAttempt = controller.resolveFileChooser(chooser.id, ['/tmp/a.txt', '/tmp/b.txt']);
+    expect(controller.publicStates()).toHaveLength(1);
+    expect(await controller.resolveFileChooser(chooser.id, ['/tmp/a.txt'])).toBe(false);
+    releaseFirstSetFiles();
+    await expect(firstAttempt).rejects.toThrow('Invalid file count: 2');
+
+    // Retryable failure kept the modal intact; retry now succeeds and removes it.
+    expect(controller.publicStates()).toHaveLength(1);
+    expect(await controller.resolveFileChooser(chooser.id, ['/tmp/a.txt'])).toBe(true);
+    expect(controller.publicStates()).toHaveLength(0);
+
+    // Non-retryable target-closed dialog error removes the stale modal and rethrows.
+    const accept = vi.fn(async () => {
+      throw new Error('Target page, context or browser has been closed');
+    });
+    pageEvents.emit('dialog', {
+      type: () => 'confirm',
+      message: () => 'Proceed?',
+      defaultValue: () => '',
+      accept,
+      dismiss: vi.fn(async () => undefined),
+    });
+    const [dlg] = controller.publicStates();
+    if (!dlg) throw new Error('expected dialog');
+    await expect(controller.resolveDialog(dlg.id, { accept: true })).rejects.toThrow('closed');
+    expect(controller.publicStates()).toHaveLength(0);
+
+    closed = true;
+    pageEvents.emit('close');
   });
 });

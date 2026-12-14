@@ -42,6 +42,7 @@ import {
 } from './takeover-store.js';
 import { TakeoverSessionManager } from './takeover-session.js';
 import { testLoginStore } from './testing/login-store.js';
+import { KEY_DESCRIPTORS, resolveKeyDescriptor } from './vendor/input-model.js';
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 
@@ -769,6 +770,22 @@ describe('TakeoverSessionManager (unit)', () => {
     client.ws.send(JSON.stringify(message));
     expect((await client.closed).code).toBe(1008);
     expect(guardMock.scriptBlockingCalls).toEqual([true]);
+  });
+
+  it('rejects Object.prototype property names as key descriptors in both input-model and takeover WS parser', async () => {
+    expect(Object.getPrototypeOf(KEY_DESCRIPTORS)).toBeNull();
+    expect(Object.isFrozen(KEY_DESCRIPTORS)).toBe(true);
+    for (const inherited of ['toString', 'constructor', 'valueOf', 'hasOwnProperty', '__proto__']) {
+      expect(resolveKeyDescriptor(inherited), inherited).toBeUndefined();
+    }
+    expect(resolveKeyDescriptor('Enter')).toMatchObject({ key: 'Enter', code: 'Enter' });
+    expect(resolveKeyDescriptor('a')).toMatchObject({ key: 'a', code: 'KeyA', text: 'a' });
+
+    const client = await connectClient(server!.port, activeStop.takeover_id!);
+    await client.waitForBinaryCount(1);
+    client.ws.send(JSON.stringify({ type: 'key', key: 'toString' }));
+    expect((await client.closed).code).toBe(1008);
+    expect(harness.cdpCalls.some((call) => call.method === 'Input.dispatchKeyEvent')).toBe(false);
   });
 
   it('fails closed on double ControlFactsUnavailableError at teardown by closing the job tab and clearing 120s grace while keeping committed terminal status', async () => {

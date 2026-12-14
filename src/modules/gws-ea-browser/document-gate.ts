@@ -21,6 +21,8 @@ export interface PausedDocument {
    * opened, is not: its page decides it, by that page's site.
    */
   topLevel: boolean;
+  /** True when the document is the main document of a popup page attributed to this guard. */
+  readonly popup?: boolean;
 }
 /** A page's answer for one of its documents; `headers` replaces the request's headers when given. */
 export type DocumentDecision = { allow: true; headers?: Array<{ name: string; value: string }> } | { allow: false };
@@ -75,8 +77,19 @@ const DECISION_TIMEOUT_MS = 30_000;
 const PLACEMENT_WAIT_MS = 1_000;
 const PLACEMENT_INTERVAL_MS = 50;
 
+interface PlacedOwner {
+  readonly page: GuardedPage;
+  readonly isPopup: boolean;
+  readonly windowAttributed?: number;
+}
+
+interface PauseSnapshot {
+  readonly hadGuards: boolean;
+  readonly captured: ReadonlyMap<GuardedPage, CapturedPolicy>;
+}
+
 /** A placed document: its guarded page, no guard at all, or a refusal blaming the pages left uncertain. */
-type Owner = { page: GuardedPage } | 'unguarded' | { refuse: GuardedPage[] };
+type Owner = PlacedOwner | 'unguarded' | { refuse: GuardedPage[] };
 const gates = new WeakMap<Browser, Promise<DocumentGate>>();
 
 /**
@@ -137,8 +150,27 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
   const pages = new Map<string, GuardedPage>();
   const windowOwners = new Map<number, Set<GuardedPage>>();
   // Frames already traced to their guarded page. Pruned to what some page still hosts after each full read.
-  const frames = new Map<string, GuardedPage>();
+  const frames = new Map<string, PlacedOwner>();
   const guarded = (): GuardedPage[] => [...new Set(pages.values())];
+  const isValidCachedOwner = (entry: PlacedOwner): boolean => {
+    if (entry.windowAttributed === undefined) return true;
+    const owners = windowOwners.get(entry.windowAttributed);
+    return owners !== undefined && owners.size === 1 && owners.has(entry.page);
+  };
+  const cachedFrameOwner = (frameId: string): PlacedOwner | undefined => {
+    const entry = frames.get(frameId);
+    if (!entry) return undefined;
+    if (!isValidCachedOwner(entry)) {
+      frames.delete(frameId);
+      return undefined;
+    }
+    return entry;
+  };
+  const invalidateWindowFrames = (windowId: number): void => {
+    for (const [frameId, entry] of frames) {
+      if (entry.windowAttributed === windowId) frames.delete(frameId);
+    }
+  };
   const targetInfo = async (targetId: string): Promise<TargetFacts> =>
     (await withinTime(session.send('Target.getTargetInfo', { targetId }), PROTOCOL_READ_TIMEOUT_MS)).targetInfo;
   const windowForTarget = async (targetId: string): Promise<number | undefined> => {
@@ -154,32 +186,66 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
     }
   };
 
-  const ownerOfTarget = async (info: TargetFacts, visited: Set<string>, search: boolean): Promise<Owner> => {
+  const ownerOfTarget = async (
+    info: TargetFacts,
+    visited: Set<string>,
+    search: boolean,
+    pauseSnapshot?: PauseSnapshot,
+  ): Promise<Owner> => {
     if (info.type === 'page') {
       // A prerendered page is refused, so its activation falls back to a navigation the gate decides.
       if (info.subtype === 'prerender') return { refuse: [] };
       const opener = info.openerFrameId ?? info.openerId;
-      if (opener) return ownerOf(opener, visited, search);
-      if (pages.size === 0) return 'unguarded';
+      if (opener) {
+        const base = await ownerOf(opener, visited, search, pauseSnapshot);
+        if (typeof base !== 'string' && 'page' in base) {
+          return {
+            page: base.page,
+            isPopup: true,
+            ...(base.windowAttributed !== undefined ? { windowAttributed: base.windowAttributed } : {}),
+          };
+        }
+        return base;
+      }
+      if (pages.size === 0 && !pauseSnapshot?.hadGuards) return 'unguarded';
       // Same-window rel="noopener" popups inherit their window's sole guarded errand; ambiguous or foreign targets fail closed.
       const windowId = await windowForTarget(info.targetId);
       if (windowId !== undefined) {
         const owners = windowOwners.get(windowId);
         if (owners && owners.size === 1) {
           const sole = owners.values().next().value;
-          if (sole) return { page: sole };
+          if (sole && (!pauseSnapshot || pauseSnapshot.captured.has(sole))) {
+            return { page: sole, isPopup: true, windowAttributed: windowId };
+          }
         }
       }
       return { refuse: guarded() };
     }
-    if (info.type === 'iframe' && info.parentFrameId) return ownerOf(info.parentFrameId, visited, search);
+    if (info.type === 'iframe' && info.parentFrameId) {
+      const base = await ownerOf(info.parentFrameId, visited, search, pauseSnapshot);
+      if (typeof base !== 'string' && 'page' in base) {
+        return {
+          page: base.page,
+          isPopup: false,
+          ...(base.windowAttributed !== undefined ? { windowAttributed: base.windowAttributed } : {}),
+        };
+      }
+      return base;
+    }
     // A worker, or any other target, is no page's frame.
     return { refuse: info.type === 'iframe' ? guarded() : [] };
   };
 
-  const ownerOf = async (frameId: string, visited = new Set<string>(), search = true): Promise<Owner> => {
-    const known = pages.get(frameId) ?? frames.get(frameId);
-    if (known) return { page: known };
+  const ownerOf = async (
+    frameId: string,
+    visited = new Set<string>(),
+    search = true,
+    pauseSnapshot?: PauseSnapshot,
+  ): Promise<Owner> => {
+    const direct = pages.get(frameId);
+    if (direct) return { page: direct, isPopup: false };
+    const cached = cachedFrameOwner(frameId);
+    if (cached) return cached;
     if (visited.has(frameId)) return { refuse: [] };
     visited.add(frameId);
     let info: TargetFacts | undefined;
@@ -192,15 +258,17 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         return { refuse: guarded() };
       if (!search) return { refuse: [] };
     }
-    const owner = info ? await ownerOfTarget(info, visited, search) : await hostOf(frameId, visited);
-    // A frame id names one frame for its lifetime, so a frame placed on a guarded page stays placed.
-    if (typeof owner !== 'string' && 'page' in owner) frames.set(frameId, owner.page);
+    const owner = info
+      ? await ownerOfTarget(info, visited, search, pauseSnapshot)
+      : await hostOf(frameId, visited, pauseSnapshot);
+    // A frame id names one frame for its lifetime, so a frame placed on a guarded page stays placed unless window ownership changes.
+    if (typeof owner !== 'string' && 'page' in owner && isValidCachedOwner(owner)) frames.set(frameId, owner);
     return owner;
   };
 
   // A same-process child frame is no target. Every open page's frame trees are read, guarded or not,
   // so the frame is placed with the target that hosts it; it is never taken as unguarded by absence.
-  const hostOf = async (frameId: string, visited: Set<string>): Promise<Owner> => {
+  const hostOf = async (frameId: string, visited: Set<string>, pauseSnapshot?: PauseSnapshot): Promise<Owner> => {
     const started = Date.now();
     for (;;) {
       const open = browser
@@ -222,7 +290,17 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         for (const cached of frames.keys()) if (!hosted.has(cached)) frames.delete(cached);
       }
       const host = reads.find((hosts) => hosts?.has(frameId))?.get(frameId);
-      if (host) return ownerOf(host, visited);
+      if (host) {
+        const base = await ownerOf(host, visited, true, pauseSnapshot);
+        if (typeof base !== 'string' && 'page' in base) {
+          return {
+            page: base.page,
+            isPopup: false,
+            ...(base.windowAttributed !== undefined ? { windowAttributed: base.windowAttributed } : {}),
+          };
+        }
+        return base;
+      }
       const covered = new Set(reads.flatMap((hosts) => (hosts ? [...hosts.values()] : [])));
       // Only a target Chrome runs that Playwright has not surfaced yet is worth waiting for.
       const pending = await uncoveredTargets(covered);
@@ -275,19 +353,21 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
     // Every guard's policy is taken as it stood at the pause, before placement can await.
     // A page's target id is its main frame's id: only a document there is the page's own top-level document.
     const topOf = pages.get(event.frameId);
-    const known = topOf ?? frames.get(event.frameId);
+    const cachedFrame = topOf ? undefined : cachedFrameOwner(event.frameId);
+    const known: PlacedOwner | undefined = topOf ? { page: topOf, isPopup: false } : cachedFrame;
     const captured = new Map<GuardedPage, CapturedPolicy>();
     const script =
       (event.resourceType === 'XHR' || event.resourceType === 'Fetch' || event.resourceType === 'Ping') &&
       event.request.method.toUpperCase() !== 'GET';
     let strip = false;
     let held = false;
-    for (const page of known ? [known] : guarded()) {
+    for (const page of known ? [known.page] : guarded()) {
       const policy = page.capture();
       captured.set(page, policy);
       strip ||= policy.stripReferrer === true;
       held ||= Boolean(policy.hold || (script && policy.scriptHold));
     }
+    const pauseSnapshot: PauseSnapshot = { hadGuards: captured.size > 0, captured };
     const decide = async (): Promise<DocumentDecision> => {
       // This browser-wide exclusion precedes every page, worker and subresource allowance.
       if (await blocksManagedLogins(event.request.url)) return { allow: false };
@@ -314,7 +394,8 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         }
         // A worker can have no frame. If no policy refuses, stripping an uncertain referrer is safe.
         if (!refusals.size && !strip) return { allow: true };
-        const owner = known ? { page: known } : event.frameId ? await ownerOf(event.frameId) : undefined;
+        const owner =
+          known ?? (event.frameId ? await ownerOf(event.frameId, new Set(), true, pauseSnapshot) : undefined);
         if (owner === 'unguarded') return { allow: true };
         if (!owner || 'refuse' in owner) {
           return refusals.size ? { allow: false } : { allow: true, headers: withoutReferrer(event.request.headers) };
@@ -328,7 +409,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           ? { allow: true, headers: withoutReferrer(event.request.headers) }
           : { allow: true };
       }
-      const owner = known ? { page: known } : await ownerOf(event.frameId);
+      const owner = known ?? (await ownerOf(event.frameId, new Set(), true, pauseSnapshot));
       if (owner === 'unguarded') return { allow: true };
       if ('refuse' in owner) {
         for (const page of owner.refuse) captured.get(page)?.refuse();
@@ -339,15 +420,17 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
         const protocol = new URL(event.request.url).protocol;
         if (!['http:', 'https:', 'about:', 'data:', 'blob:'].includes(protocol)) return { allow: false };
       }
-      // A page whose guard registered after this request paused had none when it paused.
+      // Only a page that registered its own guard after pausing while no guards existed at pause time continues unguarded.
       const policy = captured.get(owner.page);
-      if (!policy) return { allow: true };
+      if (!policy) {
+        return !pauseSnapshot.hadGuards && pages.get(event.frameId) === owner.page ? { allow: true } : { allow: false };
+      }
       let docBody: { readonly value: string | undefined } | undefined;
       const readDocBody = (): string | undefined => {
         docBody ??= { value: extractHeldRequestBody(event.request) };
         return docBody.value;
       };
-      if (!topOf && (policy.blockPopups || policy.hold) && event.frameId) {
+      if (owner.isPopup && (policy.blockPopups || policy.hold)) {
         const popupRefused =
           policy.blockPopups === true ||
           Boolean(
@@ -360,15 +443,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
               },
             }),
           );
-        if (popupRefused) {
-          try {
-            const frameInfo = await targetInfo(event.frameId);
-            if (frameInfo.type === 'page') return { allow: false };
-            // eslint-disable-next-line no-catch-all/no-catch-all -- Non-target child iframes continue to policy.decide.
-          } catch {
-            // Subframe not a separate page target; proceed to policy.decide.
-          }
-        }
+        if (popupRefused) return { allow: false };
       }
       const document: PausedDocument = {
         url: event.request.url,
@@ -378,6 +453,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           return readDocBody();
         },
         topLevel: topOf === owner.page,
+        ...(owner.isPopup ? { popup: true } : {}),
       };
       const decision = await policy.decide(document);
       return decision.allow && policy.stripReferrer
@@ -396,6 +472,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
   return {
     register(targetId, page, options) {
       pages.set(targetId, page);
+      frames.delete(targetId);
       const windowId = options?.windowId;
       if (windowId !== undefined) {
         let owners = windowOwners.get(windowId);
@@ -404,6 +481,7 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
           windowOwners.set(windowId, owners);
         }
         owners.add(page);
+        invalidateWindowFrames(windowId);
       }
       return () => {
         if (pages.get(targetId) === page) pages.delete(targetId);
@@ -413,8 +491,9 @@ async function openDocumentGate(browser: Browser): Promise<DocumentGate> {
             owners.delete(page);
             if (owners.size === 0) windowOwners.delete(windowId);
           }
+          invalidateWindowFrames(windowId);
         }
-        for (const [frameId, owner] of frames) if (owner === page) frames.delete(frameId);
+        for (const [frameId, owner] of frames) if (owner.page === page) frames.delete(frameId);
       };
     },
   };

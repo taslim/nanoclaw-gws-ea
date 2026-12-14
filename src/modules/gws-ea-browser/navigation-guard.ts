@@ -23,8 +23,15 @@ export interface LeanNavigationPolicy {
   readonly beforeNavigate?: (url: URL, document: PausedDocument) => Promise<'allow' | 'site_busy' | 'deny'>;
 }
 
+export interface ErrandLeaseContext {
+  readonly errandId: string;
+  readonly identityContext: BrowserIdentityContext;
+  readonly leases: SiteLeaseStore;
+}
+
 export interface LeanNavigationGuard {
   hasSubmissionHold(): boolean;
+  setLeaseContext(context: ErrandLeaseContext): void;
   runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   dispose(): void;
 }
@@ -39,6 +46,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   if (!targetId) throw new Error('Page target id unavailable for navigation guard');
 
   const stack: LeanNavigationPolicy[] = [];
+  let leaseContext: ErrandLeaseContext | undefined;
   let disposed = false;
 
   const unregister = gate.register(
@@ -50,6 +58,8 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         const hold = [...snapshot].reverse().find((entry) => entry.hold !== undefined)?.hold;
         const scriptHold = [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
         const stripReferrer = snapshot.some((entry) => entry.stripReferrer === true);
+        const capturedPageUrl = page.url();
+        const capturedLeaseContext = leaseContext;
         return {
           ...(hold ? { hold, blockPopups: true } : {}),
           ...(scriptHold ? { scriptHold } : {}),
@@ -61,8 +71,17 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
               return { allow: false };
             }
             if (!top) {
-              const site = registrableSite(document.topLevel ? document.url : page.url());
-              return document.method === 'GET' && site !== undefined ? { allow: true } : { allow: false };
+              if (document.method.toUpperCase() !== 'GET') return { allow: false };
+              const isTopOrPopup = document.topLevel || document.popup === true;
+              const site = registrableSite(isTopOrPopup ? document.url : capturedPageUrl);
+              if (site === undefined || !capturedLeaseContext) return { allow: false };
+              if (capturedLeaseContext.identityContext === 'guest') return { allow: true };
+              const owned = await capturedLeaseContext.leases.owned(
+                capturedLeaseContext.errandId,
+                site,
+                capturedLeaseContext.identityContext,
+              );
+              return owned ? { allow: true } : { allow: false };
             }
             if (top.readOnly && document.method.toUpperCase() !== 'GET' && document.method.toUpperCase() !== 'HEAD') {
               return { allow: false };
@@ -93,6 +112,9 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   return {
     hasSubmissionHold(): boolean {
       return stack.some((entry) => entry.hold !== undefined);
+    },
+    setLeaseContext(context: ErrandLeaseContext): void {
+      leaseContext = context;
     },
     async runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T> {
       stack.push(policy);
@@ -150,6 +172,11 @@ export async function withErrandNavigationGuard<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const guard = await ensureLeanNavigationGuard(page, input.windowId);
+  guard.setLeaseContext({
+    errandId: input.errandId,
+    identityContext: input.identityContext,
+    leases: input.leases,
+  });
   let leasedSite: string | undefined;
   if (input.identityContext !== 'guest' && /^https?:/u.test(page.url())) {
     const lease = await input.leases.acquire(input.errandId, page.url(), input.identityContext);
@@ -164,7 +191,7 @@ export async function withErrandNavigationGuard<T>(
       ...(input.readOnly ? { readOnly: true } : {}),
       ...(leasedSite ? { leasedSite } : {}),
       async beforeNavigate(url, document) {
-        if (!document.topLevel || input.identityContext === 'guest') return 'allow';
+        if ((!document.topLevel && !document.popup) || input.identityContext === 'guest') return 'allow';
         const lease = await input.leases.acquire(input.errandId, url.href, input.identityContext);
         if (lease.waitingJobs.length > 0 && input.onWakeWaiters) {
           await input.onWakeWaiters(lease.waitingJobs);
