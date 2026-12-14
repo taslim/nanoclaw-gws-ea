@@ -744,8 +744,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     statusPollTimer = setTimeout(async () => {
       statusPollTimer = undefined;
       if (disposed || !statusPollActive || scheduledPollGen !== statusPollGeneration) return;
-      const { data } = await refreshStatusFromServer();
+      const { stale, data, status } = await refreshStatusFromServer();
       if (disposed || !statusPollActive || scheduledPollGen !== statusPollGeneration) return;
+      if (!stale && (status === 401 || status === 403 || status === 404)) {
+        recoveryStopped = true;
+        stopStatusPoll();
+        invalidateStatusReads();
+        return;
+      }
       if (recoveryStopped || isTerminalController()) {
         stopStatusPoll();
         return;
@@ -939,7 +945,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (ev.code === 4410) {
         void (async () => {
           const { stale, data, status } = await refreshStatusFromServer();
-          if (disposed || stale || recoveryStopped || isTerminalController() || hasPendingRecoveryOrSocket()) return;
+          if (disposed || recoveryStopped || isTerminalController() || hasPendingRecoveryOrSocket()) return;
+          if (stale) {
+            if (!statusPollActive) scheduleStatusPoll(statusPollDelayMs);
+            return;
+          }
           if (status === 401 || status === 403 || status === 404) {
             recoveryStopped = true;
             stopStatusPoll();
