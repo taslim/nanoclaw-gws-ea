@@ -505,7 +505,7 @@ export class ErrandCockpitManager {
   private readonly readPolicy: () => Promise<WebPolicy>;
   private readonly isPrincipal: (email: string | undefined) => Promise<boolean>;
   private readonly onControlDisconnect: (errandId: string, expectedEpoch: number) => Promise<void> | void;
-  private readonly onPrincipalInteracted?: (
+  private readonly onPrincipalInteracted: (
     errandId: string,
     expectedEpoch: number,
     possibleSubmission: boolean,
@@ -526,11 +526,17 @@ export class ErrandCockpitManager {
     this.onPrincipalInteracted =
       options.onPrincipalInteracted ??
       (async (errandId, expectedEpoch, possibleSubmission) => {
-        const db = getDb();
-        if (!(await db.hasTable('gws_ea_browser_errands'))) return;
-        await new ErrandControlCoordinator(db).recordPrincipalInteraction(errandId, expectedEpoch, {
-          possibleSubmission,
-        });
+        /* eslint-disable no-catch-all/no-catch-all -- best-effort interaction tracking must not leak unhandled rejections */
+        try {
+          const db = getDb();
+          if (!(await db.hasTable('gws_ea_browser_errands'))) return;
+          await new ErrandControlCoordinator(db).recordPrincipalInteraction(errandId, expectedEpoch, {
+            possibleSubmission,
+          });
+        } catch (error) {
+          log.warn('Failed to record principal cockpit interaction', { errandId, error: String(error) });
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
       });
   }
 
@@ -1312,6 +1318,15 @@ export class ErrandCockpitManager {
       cockpit.cdp = cdp;
       cockpit.cdpPage = allocatedPage;
       cockpit.cdpPageGeneration = allocatedPageGen;
+      const activeController =
+        cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
+      if (
+        activeController &&
+        this.isActiveController(cockpit, activeController) &&
+        (cockpit.inputQueue.length > 0 || cockpit.pendingMove !== undefined || cockpit.pendingWheel !== undefined)
+      ) {
+        this.pumpInput(cockpit, activeController);
+      }
       return cdp;
     })();
     cockpit.cdpPromise = pending;

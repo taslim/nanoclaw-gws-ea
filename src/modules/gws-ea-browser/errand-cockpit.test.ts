@@ -3013,6 +3013,78 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       vi.useRealTimers();
     }
   });
+
+  it('recovers from 4410 when errand is active, keeps 4401/terminal out of recovery, and never reconnects after ended', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. 4410 without confirmed terminal state checks /status and polls until live: true.
+      const activeClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        activeClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+        });
+        activeClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(activeClient.frame.dataset.connection).toBe('ended');
+        expect(activeClient.sockets).toHaveLength(1);
+
+        activeClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+        });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(activeClient.sockets).toHaveLength(2);
+
+        // 4401 stops recovery without probing /status or reconnecting.
+        const statusCallsBefore4401 = activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status')).length;
+        activeClient.sockets[1].emitClose(4401);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(
+          statusCallsBefore4401,
+        );
+        expect(activeClient.sockets).toHaveLength(2);
+      } finally {
+        activeClient.dispose();
+      }
+
+      // 2. 4410 when /status confirms terminal stops recovery with no further polls.
+      const terminalClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        terminalClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'completed', controlEpoch: 5, live: false }),
+        });
+        terminalClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(terminalClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(terminalClient.sockets).toHaveLength(1);
+      } finally {
+        terminalClient.dispose();
+      }
+
+      // 3. After an `ended` message, even a non-4410 close (1006) never schedules a reconnect.
+      const endedClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        endedClient.sockets[0].emitMessage(JSON.stringify({ type: 'ended', status: 'completed' }));
+        endedClient.sockets[0].emitClose(1006);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(endedClient.sockets).toHaveLength(1);
+        expect(endedClient.fetchMock).not.toHaveBeenCalled();
+      } finally {
+        endedClient.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('ErrandCockpitManager standalone unit behavior', () => {
@@ -3702,13 +3774,13 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
         tabs.selectViewerTab('errand-sw-return', 'tab-b');
         await detachAStartedPromise;
         tabs.selectViewerTab('errand-sw-return', 'tab-a');
+        releaseDetachA();
         await waitForMessage(
           viewer.msgs,
           (m) =>
             (m as { type?: string; activeTabId?: string }).type === 'state' &&
             (m as { activeTabId?: string }).activeTabId === 'tab-a',
         );
-        releaseDetachA();
         await new Promise((r) => setTimeout(r, 40));
 
         expect(mgr.getActivePage('errand-sw-return')).toBe(tabA.page);
@@ -4179,6 +4251,128 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
       ).length;
       expect(tabBReleasesAfterDrain).toBe(tabBReleasesBeforeDrain + 1);
       expect(tabAReleasesAfterDrain).toBe(tabAReleasesBeforeDrain);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes queued controller input when ensureCdp installs CDP and records interaction by default', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-cdp-resume-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-cdp-resume',
+      threadId: 'thread-cdp-resume',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'CDP resume & default interaction',
+      goal: 'Resume queued input once CDP attaches and persist principal interaction',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-cdp-resume',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    // Use default onPrincipalInteracted (omitted from options) to verify DB recording.
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/pending-cdp');
+    let cdpStarted!: () => void;
+    let releaseCdp!: () => void;
+    const cdpStartedPromise = new Promise<void>((r) => {
+      cdpStarted = r;
+    });
+    const origCtx = fake.page.context.bind(fake.page);
+    (fake.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+      newCDPSession: async () => {
+        cdpStarted();
+        await new Promise<void>((r) => {
+          releaseCdp = r;
+        });
+        return origCtx().newCDPSession(fake.page);
+      },
+    });
+    mgr.attachErrand('errand-cdp-resume', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-cdp-resume',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-cdp-resume/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await cdpStartedPromise;
+
+      // Queue input BEFORE newCDPSession resolves, then release CDP allocation.
+      ws.send(JSON.stringify({ type: 'text', text: 'queued-before-cdp' }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(false);
+
+      releaseCdp();
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline) {
+        const updated = await coordinator.getErrand('errand-cdp-resume');
+        if (
+          fake.cdp.calls.some(
+            (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'queued-before-cdp',
+          ) &&
+          updated?.principal_touched === 1 &&
+          updated.effect_state === 'unknown'
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'queued-before-cdp',
+        ),
+      ).toBe(true);
+      const persisted = await coordinator.getErrand('errand-cdp-resume');
+      expect(persisted?.principal_touched).toBe(1);
+      expect(persisted?.effect_state).toBe('unknown');
 
       ws.close();
     } finally {

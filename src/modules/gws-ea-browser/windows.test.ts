@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { ChromeConnection } from './connection.js';
 import { documentGate } from './document-gate.js';
-import { ensureLeanNavigationGuard } from './navigation-guard.js';
+import { ensureLeanNavigationGuard, hasLeanSubmissionHoldSync } from './navigation-guard.js';
 import { coverPageTargets } from './page-targets.js';
 import { ErrandTabManager, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
@@ -921,6 +921,238 @@ describe('quiet job windows', () => {
     await vi.waitFor(() => expect(windows.activeTabForViewer('errand-reopen')).toBe(validPopup));
     expect(validPopup.isClosed()).toBe(false);
 
+    await windows.close();
+  });
+
+  it('tracks refused popups that fail to close in allPagesForErrand until they close or closeJob runs', async () => {
+    const { windows } = fixture();
+    const mainPage = await windows.pageForJob('errand-refused');
+    const makeStubbornPopup = (
+      url: string,
+    ): { page: Page; forceClose: () => void; allowCloseOnNextCall: () => void } => {
+      const pe = new EventEmitter();
+      let closed = false;
+      let allowClose = false;
+      const page = {
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        close: vi.fn(async () => {
+          if (!allowClose) throw new Error('Target.close failed');
+          closed = true;
+          pe.emit('close');
+        }),
+      } as unknown as Page;
+      return {
+        page,
+        allowCloseOnNextCall: () => {
+          allowClose = true;
+        },
+        forceClose: () => {
+          allowClose = true;
+          closed = true;
+          pe.emit('close');
+        },
+      };
+    };
+
+    const stubborn1 = makeStubbornPopup('file:///etc/passwd');
+    expect(await windows.attachPopup('errand-refused', stubborn1.page)).toEqual({
+      attached: false,
+      reason: 'disallowed_scheme',
+    });
+    expect(stubborn1.page.isClosed()).toBe(false);
+    expect(windows.tabsForErrand('errand-refused')).toHaveLength(1);
+    expect(windows.allPagesForErrand('errand-refused')).toEqual([mainPage, stubborn1.page]);
+
+    // When the refused popup eventually closes, it is removed automatically.
+    stubborn1.forceClose();
+    expect(windows.allPagesForErrand('errand-refused')).toEqual([mainPage]);
+
+    // A refused popup that stays open until closeJob is closed and cleaned on closeJob.
+    const stubborn2 = makeStubbornPopup('javascript:alert(1)');
+    expect(await windows.attachPopup('errand-refused', stubborn2.page)).toEqual({
+      attached: false,
+      reason: 'disallowed_scheme',
+    });
+    expect(windows.allPagesForErrand('errand-refused')).toEqual([mainPage, stubborn2.page]);
+    stubborn2.allowCloseOnNextCall();
+    await windows.closeJob('errand-refused');
+    expect(stubborn2.page.isClosed()).toBe(true);
+    expect(windows.allPagesForErrand('errand-refused')).toEqual([]);
+    await windows.close();
+  });
+
+  it('treats pending navigation guard installation conservatively in synchronous final submission-hold recheck', async () => {
+    const events = new EventEmitter();
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    let markLookupStarted!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => {
+      markLookupStarted = resolve;
+    });
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    let releaseFirstGuard!: () => void;
+    const firstGuardGate = new Promise<void>((resolve) => {
+      releaseFirstGuard = resolve;
+    });
+    let releaseSecondGuard!: () => void;
+    const secondGuardGate = new Promise<void>((resolve) => {
+      releaseSecondGuard = resolve;
+    });
+    let gateCalls = 0;
+    const browser = Object.assign(new EventEmitter(), {
+      contexts: () => [{ pages: () => pages }],
+      newBrowserCDPSession: async () => {
+        gateCalls += 1;
+        if (gateCalls === 1) await secondGuardGate;
+        return {
+          on: () => undefined,
+          send: async (method: string) => {
+            if (method === 'Target.getTargets') {
+              return {
+                targetInfos: [
+                  { targetId: 'target-1', type: 'page' },
+                  { targetId: 'target-2', type: 'page' },
+                ],
+              };
+            }
+            return {};
+          },
+        };
+      },
+    }) as unknown as Browser;
+    const context = {
+      browser: () => browser,
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        on: () => undefined,
+        once: () => undefined,
+        send: async (method: string) => {
+          if (method === 'Target.getTargetInfo' && !targets.has(page)) {
+            markLookupStarted();
+            await lookupGate;
+            return { targetInfo: { targetId: 'popup-pending' } };
+          }
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: targets.get(page) ?? 'target-1' } } };
+          }
+          return { targetInfo: { targetId: targets.get(page) ?? 'target-1' } };
+        },
+        detach: async () => undefined,
+      }),
+    };
+    const makePage = (target?: string, url = 'https://shop.example/'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const mainFrame = { isDetached: () => closed, url: () => url };
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        mainFrame: () => mainFrame,
+        frames: () => [mainFrame],
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      if (target) targets.set(page, target);
+      return page;
+    };
+    const connection = {
+      context,
+      session: {
+        async send(method: string) {
+          if (method === 'Browser.getWindowForTarget') return { windowId: 33 };
+          const targetId = `target-${pages.length + 1}`;
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    const tab1 = await windows.pageForJob('errand-pending-sync');
+    const tab2 = makePage('target-2', 'https://shop.example/two');
+    pages.push(tab2);
+    expect((await windows.attachPopup('errand-pending-sync', tab2, null, 'target-2')).attached).toBe(true);
+
+    // Pause documentGate for tab1 on its own browser object so tab1's guard stays pending after tab2 resolves.
+    const browserForTab1 = Object.assign(new EventEmitter(), {
+      contexts: () => [{ pages: () => [tab1] }],
+      newBrowserCDPSession: async () => {
+        await firstGuardGate;
+        return {
+          on: () => undefined,
+          send: async (method: string) => {
+            if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'target-1', type: 'page' }] };
+            return {};
+          },
+        };
+      },
+    }) as unknown as Browser;
+    vi.spyOn(tab1, 'context').mockReturnValue({
+      ...context,
+      browser: () => browserForTab1,
+    } as unknown as ReturnType<Page['context']>);
+    await coverPageTargets(tab1, async () => undefined);
+    await coverPageTargets(tab2, async () => undefined);
+
+    // First hold loop clears both tabs; pause in target lookup before starting tab2's guard install.
+    const popup = makePage(undefined, 'https://oauth.example/step');
+    const attaching = windows.attachPopup('errand-pending-sync', popup);
+    await lookupStarted;
+
+    const tab2GuardInstall = ensureLeanNavigationGuard(tab2);
+    expect(hasLeanSubmissionHoldSync(tab2)).toBe(true);
+    expect(hasLeanSubmissionHoldSync(tab1)).toBe(false);
+    releaseLookup();
+
+    // Let attachPopup enter the second hold loop, pass tab1 (no guard yet), and await tab2's pending guard.
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+    // Start installing a guard on tab1 (still pending!) and release tab2's guard so execution hits the final sync check.
+    const tab1GuardInstall = ensureLeanNavigationGuard(tab1);
+    expect(hasLeanSubmissionHoldSync(tab1)).toBe(true);
+    releaseSecondGuard();
+    await tab2GuardInstall;
+    expect(hasLeanSubmissionHoldSync(tab2)).toBe(false);
+
+    // Synchronous final recheck must fail closed while tab1's guard is still installing.
+    expect(await attaching).toEqual({ attached: false, reason: 'submission_hold_active' });
+    expect(popup.isClosed()).toBe(true);
+
+    // Once tab1's guard finishes installing with no active hold, sync check clears and a new popup attaches.
+    releaseFirstGuard();
+    await tab1GuardInstall;
+    expect(hasLeanSubmissionHoldSync(tab1)).toBe(false);
+    const nextPopup = makePage('popup-clear', 'https://oauth.example/clear');
+    expect((await windows.attachPopup('errand-pending-sync', nextPopup, null, 'popup-clear')).attached).toBe(true);
     await windows.close();
   });
 });
