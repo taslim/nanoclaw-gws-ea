@@ -1,10 +1,13 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 
-import type { Page } from 'playwright-core';
+import type { Browser, Page } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ChromeConnection } from './connection.js';
+import { documentGate } from './document-gate.js';
+import { ensureLeanNavigationGuard } from './navigation-guard.js';
+import { coverPageTargets } from './page-targets.js';
 import { ErrandTabManager, JobWindows, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
 import { BrowserOperation } from './operation.js';
@@ -378,6 +381,133 @@ describe('quiet job windows', () => {
     await windows.close();
   });
 
+  it('rejects popup attachment when a submission hold starts while target lookup is pending', async () => {
+    const events = new EventEmitter();
+    let markLookupStarted!: () => void;
+    const lookupStarted = new Promise<void>((resolve) => {
+      markLookupStarted = resolve;
+    });
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    const browser = Object.assign(new EventEmitter(), {
+      contexts: () => [{ pages: () => pages }],
+      newBrowserCDPSession: async () => ({
+        on: () => undefined,
+        send: async (method: string) => {
+          if (method === 'Target.getTargets') return { targetInfos: [{ targetId: 'target-1', type: 'page' }] };
+          return {};
+        },
+      }),
+    }) as unknown as Browser;
+    const context = {
+      browser: () => browser,
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        on: () => undefined,
+        once: () => undefined,
+        send: async (method: string) => {
+          if (method === 'Target.getTargetInfo' && !targets.has(page)) {
+            markLookupStarted();
+            await lookupGate;
+            return { targetInfo: { targetId: 'popup-hold-target' } };
+          }
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: targets.get(page) ?? 'target-1' } } };
+          }
+          return { targetInfo: { targetId: targets.get(page) ?? 'target-1' } };
+        },
+        detach: async () => undefined,
+      }),
+    };
+    const makePage = (target?: string, url = 'https://shop.example/checkout'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const pageMainFrame = { isDetached: () => closed, url: () => url };
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        mainFrame: () => pageMainFrame,
+        frames: () => [pageMainFrame],
+        url: () => url,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      if (target) targets.set(page, target);
+      return page;
+    };
+    const connection = {
+      context,
+      session: {
+        async send(method: string) {
+          if (method === 'Browser.getWindowForTarget') return { windowId: 11 };
+          const targetId = `target-${pages.length + 1}`;
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    const mainPage = await windows.pageForJob('errand-hold');
+    await documentGate(browser);
+    await coverPageTargets(mainPage, async () => undefined);
+    const guard = await ensureLeanNavigationGuard(mainPage);
+
+    const popup = makePage(undefined, 'https://oauth.example/confirm');
+    const attaching = windows.attachPopup('errand-hold', popup);
+    await lookupStarted;
+
+    let releaseHold!: () => void;
+    const holding = guard.runWithPolicy(
+      {
+        hold: () => () => undefined,
+      },
+      () =>
+        new Promise<void>((resolve) => {
+          releaseHold = resolve;
+        }),
+    );
+
+    releaseLookup();
+    expect(await attaching).toEqual({ attached: false, reason: 'submission_hold_active' });
+    expect(popup.isClosed()).toBe(true);
+    expect(windows.activeTabForViewer('errand-hold')).toBe(mainPage);
+
+    // Once the submission hold ends, an eligible popup attaches normally.
+    releaseHold();
+    await holding;
+    const afterHoldPopup = makePage('popup-after-hold', 'https://oauth.example/done');
+    const attachedAfterHold = await windows.attachPopup('errand-hold', afterHoldPopup, null, 'popup-after-hold');
+    expect(attachedAfterHold.attached).toBe(true);
+    expect(windows.activeTabForViewer('errand-hold')).toBe(afterHoldPopup);
+    await windows.close();
+  });
+
   it('does not close a second errand window while createBackgroundPage is still running, while closing foreign popups', async () => {
     const events = new EventEmitter();
     const pages: Page[] = [];
@@ -386,6 +516,10 @@ describe('quiet job windows', () => {
     let releaseSecondTarget!: () => void;
     const secondTargetGate = new Promise<void>((resolve) => {
       releaseSecondTarget = resolve;
+    });
+    let markSecondMetadataLookedUp!: () => void;
+    const secondMetadataLookedUp = new Promise<void>((resolve) => {
+      markSecondMetadataLookedUp = resolve;
     });
     const context = {
       on: events.on.bind(events),
@@ -435,6 +569,7 @@ describe('quiet job windows', () => {
       session: {
         async send(method: string, params: { targetId?: string } = {}) {
           if (method === 'Browser.getWindowForTarget') {
+            if (params.targetId === 'target-2') markSecondMetadataLookedUp();
             return { windowId: windowIds.get(String(params.targetId)) ?? 999 };
           }
           const num = pages.length + 1;
@@ -452,8 +587,11 @@ describe('quiet job windows', () => {
     const windows = new ErrandTabManager(connection);
     const first = await windows.pageForJob('errand-a');
     const secondPromise = windows.pageForJob('errand-b');
-    // Let handleUnrequestedPage run through opener + metadata lookup while Target.createTarget is still pending.
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    // Wait deterministically until handleUnrequestedPage finishes metadata lookup while Target.createTarget is still pending.
+    await secondMetadataLookedUp;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pages[1]?.isClosed()).toBe(false);
     releaseSecondTarget();
     const second = await secondPromise;
 

@@ -37,6 +37,7 @@ export interface LeanNavigationGuard {
 }
 
 const leanGuards = new WeakMap<Page, Promise<LeanNavigationGuard>>();
+const resolvedLeanGuards = new WeakMap<Page, LeanNavigationGuard>();
 
 async function installLeanNavigationGuard(page: Page, windowId?: number): Promise<LeanNavigationGuard> {
   const browser = page.context().browser();
@@ -72,10 +73,10 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             }
             if (!top) {
               if (document.method.toUpperCase() !== 'GET') return { allow: false };
+              if (capturedLeaseContext?.identityContext === 'guest') return { allow: true };
               const isTopOrPopup = document.topLevel || document.popup === true;
               const site = registrableSite(isTopOrPopup ? document.url : capturedPageUrl);
               if (site === undefined || !capturedLeaseContext) return { allow: false };
-              if (capturedLeaseContext.identityContext === 'guest') return { allow: true };
               const owned = await capturedLeaseContext.leases.owned(
                 capturedLeaseContext.errandId,
                 site,
@@ -105,11 +106,12 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
     if (disposed) return;
     disposed = true;
     unregister();
+    resolvedLeanGuards.delete(page);
     leanGuards.delete(page);
   };
   page.once('close', dispose);
 
-  return {
+  const guard: LeanNavigationGuard = {
     hasSubmissionHold(): boolean {
       return stack.some((entry) => entry.hold !== undefined);
     },
@@ -127,6 +129,8 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
     },
     dispose,
   };
+  resolvedLeanGuards.set(page, guard);
+  return guard;
 }
 
 /** Installs or reuses the structural-only navigation guard on an errand page (no semantic intent regexes). */
@@ -142,7 +146,13 @@ export function ensureLeanNavigationGuard(page: Page, windowId?: number): Promis
   return guard;
 }
 
+export function hasLeanSubmissionHoldSync(page: Page): boolean {
+  return resolvedLeanGuards.get(page)?.hasSubmissionHold() ?? false;
+}
+
 export async function hasLeanSubmissionHold(page: Page): Promise<boolean> {
+  const resolved = resolvedLeanGuards.get(page);
+  if (resolved) return resolved.hasSubmissionHold();
   const existing = leanGuards.get(page);
   if (!existing) return false;
   return (await existing).hasSubmissionHold();

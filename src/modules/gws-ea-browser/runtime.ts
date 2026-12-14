@@ -137,6 +137,7 @@ export class BrowserRuntime {
     assistant: createProfileSlot('assistant'),
   };
   private readonly guestContexts = new Map<string, GuestContextSlot>();
+  private readonly activeGuestCreations = new Map<string, Set<{ cancelled: boolean }>>();
   private guestContextCreationTail: Promise<void> = Promise.resolve();
   private tail: Promise<void> = Promise.resolve();
   private stopped = false;
@@ -354,7 +355,11 @@ export class BrowserRuntime {
     }
   }
 
-  private async createGuestSlot(errandId: string, connection: ChromeConnection): Promise<LiveGuestContextSlot> {
+  private async createGuestSlot(
+    errandId: string,
+    connection: ChromeConnection,
+    creation: { readonly cancelled: boolean },
+  ): Promise<LiveGuestContextSlot> {
     const prior = this.guestContextCreationTail;
     let release!: () => void;
     this.guestContextCreationTail = new Promise<void>((resolve) => {
@@ -363,6 +368,7 @@ export class BrowserRuntime {
     await prior;
     let context: BrowserContext | undefined;
     try {
+      if (creation.cancelled || this.stopped) throw new GuestContextLostError();
       const existing = this.guestContexts.get(errandId);
       if (existing) {
         if (existing.status === 'lost') throw new GuestContextLostError();
@@ -376,6 +382,7 @@ export class BrowserRuntime {
       const browserContextId = created[0];
       await prepareAuthenticationIsolation(context, true);
       await applyChromeContextPolicy(connection.session, browserContextId);
+      if (creation.cancelled || this.stopped) throw new GuestContextLostError();
       const tabs = new ErrandTabManager(connection, context, browserContextId);
       const slot: LiveGuestContextSlot = { status: 'live', context, browserContextId, tabs };
       this.guestContexts.set(errandId, slot);
@@ -456,14 +463,40 @@ export class BrowserRuntime {
   async pageForErrand(errandId: string, identityContext: BrowserIdentityContext): Promise<Page> {
     return this.withActivity(async () => {
       if (identityContext === 'guest') {
-        const existingGuest = this.guestContexts.get(errandId);
-        if (existingGuest?.status === 'lost') throw new GuestContextLostError();
-        const conn = await this.connection('assistant');
-        const guestSlot = existingGuest ?? (await this.createGuestSlot(errandId, conn));
-        const page = await guestSlot.tabs.pageForJob(errandId);
-        await this.assertAvailable();
-        if (this.guestContexts.get(errandId) !== guestSlot || page.isClosed()) throw new GuestContextLostError();
-        return page;
+        const creation = { cancelled: false };
+        let tokens = this.activeGuestCreations.get(errandId);
+        if (!tokens) {
+          tokens = new Set();
+          this.activeGuestCreations.set(errandId, tokens);
+        }
+        tokens.add(creation);
+        try {
+          const existingGuest = this.guestContexts.get(errandId);
+          if (existingGuest?.status === 'lost') throw new GuestContextLostError();
+          const conn = await this.connection('assistant');
+          if (creation.cancelled || this.stopped) throw new GuestContextLostError();
+          const currentGuest = this.guestContexts.get(errandId);
+          if (currentGuest?.status === 'lost') throw new GuestContextLostError();
+          const guestSlot = currentGuest ?? (await this.createGuestSlot(errandId, conn, creation));
+          if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot) throw new GuestContextLostError();
+          let page: Page;
+          try {
+            page = await guestSlot.tabs.pageForJob(errandId);
+          } catch (error) {
+            if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot) throw new GuestContextLostError();
+            throw error;
+          }
+          await this.assertAvailable();
+          if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot || page.isClosed()) {
+            throw new GuestContextLostError();
+          }
+          return page;
+        } finally {
+          tokens.delete(creation);
+          if (tokens.size === 0 && this.activeGuestCreations.get(errandId) === tokens) {
+            this.activeGuestCreations.delete(errandId);
+          }
+        }
       }
       await this.connection(identityContext);
       const slot = this.slots[identityContext];
@@ -481,6 +514,11 @@ export class BrowserRuntime {
   }
 
   async closeJob(jobId: string): Promise<void> {
+    const activeCreations = this.activeGuestCreations.get(jobId);
+    if (activeCreations) {
+      for (const creation of activeCreations) creation.cancelled = true;
+    }
+    await this.guestContextCreationTail;
     const guest = this.guestContexts.get(jobId);
     if (guest) {
       this.guestContexts.delete(jobId);
@@ -599,6 +637,10 @@ export class BrowserRuntime {
 
   private async stopOwned(): Promise<void> {
     try {
+      for (const tokens of this.activeGuestCreations.values()) {
+        for (const creation of tokens) creation.cancelled = true;
+      }
+      await this.guestContextCreationTail;
       const guests = [...this.guestContexts.values()];
       this.guestContexts.clear();
       await Promise.allSettled(guests.map((guest) => this.disposeGuestSlot(guest)));

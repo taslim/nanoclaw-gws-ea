@@ -665,10 +665,21 @@ const librarySource = String.raw`(sources) => {
     return list.filter(Boolean);
   };
   const textOf = (element) => squash(element.textContent);
-  const nameOf = (element) => {
+  const labelledByOf = (element) => {
     const root = element.getRootNode();
-    const labelled = squash((element.getAttribute('aria-labelledby') || '').split(/\s+/u).filter(Boolean)
-      .map((id) => (root.getElementById ? root.getElementById(id) : null)).filter(Boolean).map(textOf).join(' '));
+    if (!root || typeof root.getElementById !== 'function') return '';
+    return squash(
+      (element.getAttribute('aria-labelledby') || '')
+        .split(/\s+/u)
+        .filter(Boolean)
+        .map((id) => root.getElementById(id))
+        .filter(Boolean)
+        .map(textOf)
+        .join(' '),
+    );
+  };
+  const nameOf = (element) => {
+    const labelled = labelledByOf(element);
     const labels = element.labels ? squash(Array.from(element.labels, textOf).join(' ')) : '';
     const value = element instanceof HTMLInputElement && /^(?:submit|button|reset)$/u.test(element.type) ? element.value : '';
     return squash(element.getAttribute('aria-label')) || labelled || squash(element.getAttribute('title')) || labels ||
@@ -700,15 +711,6 @@ const librarySource = String.raw`(sources) => {
   const maskedCode = (element) => re.digitCode.test(element.value) || (re.code.test(element.value) &&
     (oneTimeCodeField(element) || re.numericMode.test(element.inputMode) ||
       (element.maxLength > 0 && element.maxLength <= ${CODE_MAX_LENGTH})));
-  // A value the agent could not have typed: payment details, a credential, or a masked value that is no code. A
-  // code the agent typed is ordinary text. During takeover teardown, masked numeric codes and any text/select
-  // field inside a payment processor frame are also treated as secrets.
-  const secretValue = (element, takeover = false, inPaymentFrame = false) =>
-    typeof element.value === 'string' && element.value !== '' &&
-    (cardEntryField(element) ||
-      credentialField(element) ||
-      (maskedField(element) && (takeover || !maskedCode(element))) ||
-      (takeover && inPaymentFrame && textEntry(element)));
   const nativeValueDescriptor = (element) => {
     if (element instanceof HTMLInputElement) return Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
     if (element instanceof HTMLTextAreaElement)
@@ -723,17 +725,68 @@ const librarySource = String.raw`(sources) => {
     const value = desc.get.call(element);
     return typeof value === 'string' ? value : '';
   };
+  const readNativeFieldValues = (element) => {
+    if (element instanceof HTMLSelectElement) {
+      const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
+      const selectedDesc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected');
+      const optionValueDesc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'value');
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        !optionValueDesc ||
+        typeof optionValueDesc.get !== 'function'
+      ) {
+        return [];
+      }
+      const collected = [];
+      for (const option of Array.from(optionsDesc.get.call(element))) {
+        if (!selectedDesc.get.call(option)) continue;
+        const value = optionValueDesc.get.call(option);
+        if (typeof value === 'string' && value !== '') collected.push(value);
+      }
+      return collected;
+    }
+    const value = readNativeFieldValue(element);
+    return value ? [value] : [];
+  };
+  // A value the agent could not have typed: payment details, a credential, or a masked value that is no code. A
+  // code the agent typed is ordinary text. During takeover teardown, masked numeric codes and any text/select
+  // field inside a payment processor frame are also treated as secrets.
+  const isSecretField = (element, takeover = false, inPaymentFrame = false) =>
+    cardEntryField(element) ||
+    credentialField(element) ||
+    (maskedField(element) && (takeover || !maskedCode(element))) ||
+    (takeover && inPaymentFrame && textEntry(element));
+  const secretValue = (element, takeover = false, inPaymentFrame = false) =>
+    readNativeFieldValues(element).length > 0 && isSecretField(element, takeover, inPaymentFrame);
   const clearNativeFieldValue = (element) => {
     if (element instanceof HTMLSelectElement) {
       const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
       const selectedDesc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected');
       const selectedIndexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
-      const options = optionsDesc && typeof optionsDesc.get === 'function' ? Array.from(optionsDesc.get.call(element)) : [];
-      for (const option of options) {
-        if (selectedDesc && typeof selectedDesc.set === 'function') selectedDesc.set.call(option, false);
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        typeof selectedDesc.set !== 'function' ||
+        !selectedIndexDesc ||
+        typeof selectedIndexDesc.get !== 'function' ||
+        typeof selectedIndexDesc.set !== 'function'
+      ) {
+        return false;
       }
-      if (selectedIndexDesc && typeof selectedIndexDesc.set === 'function') selectedIndexDesc.set.call(element, -1);
-      return readNativeFieldValue(element) === '';
+      const options = Array.from(optionsDesc.get.call(element));
+      for (const option of options) {
+        selectedDesc.set.call(option, false);
+      }
+      selectedIndexDesc.set.call(element, -1);
+      const remainingSelected = Array.from(optionsDesc.get.call(element)).some((option) =>
+        Boolean(selectedDesc.get.call(option)),
+      );
+      return !remainingSelected && selectedIndexDesc.get.call(element) === -1 && readNativeFieldValue(element) === '';
     }
     const desc = nativeValueDescriptor(element);
     if (!desc || typeof desc.set !== 'function') return false;
@@ -741,11 +794,11 @@ const librarySource = String.raw`(sources) => {
     return readNativeFieldValue(element) === '';
   };
   const isTakeoverSecretField = (element, inPaymentFrame) => {
-    if (secretValue(element, true, inPaymentFrame)) return true;
+    if (isSecretField(element, true, inPaymentFrame)) return true;
     if (!textEntry(element)) return false;
     if (oneTimeCodeField(element)) return true;
-    const said = [describe(element), labelsOf(element)].join(' ');
-    return re.takeoverSecretHint.test(said);
+    const said = [describe(element), labelsOf(element), labelledByOf(element)].filter(Boolean).join(' ');
+    return re.takeoverSecretHint.test(said) || (re.cardEntry.test(said) && !re.giftCard.test(said));
   };
   const scrubTakeoverFields = (inPaymentFrame, fields) => {
     const values = [];
@@ -753,10 +806,10 @@ const librarySource = String.raw`(sources) => {
     let allCleared = true;
     for (const field of fields) {
       if (!isField(field)) continue;
-      const value = readNativeFieldValue(field);
-      if (!value) continue;
+      const fieldValues = readNativeFieldValues(field);
+      if (fieldValues.length === 0) continue;
       if (!isTakeoverSecretField(field, inPaymentFrame)) continue;
-      values.push(value);
+      for (const value of fieldValues) values.push(value);
       if (clearNativeFieldValue(field)) {
         clearedCount += 1;
       } else {
@@ -1316,6 +1369,7 @@ const librarySource = String.raw`(sources) => {
     verificationDialog,
     checkout,
     secretValue,
+    readNativeFieldValues,
     scrubTakeoverFields,
     suppressSubmit,
     unsuppressSubmit,
@@ -2128,7 +2182,7 @@ export async function readPageSecretValues(
     const result = await bounded(
       session.send('Runtime.callFunctionOn', {
         executionContextId: hosted.context,
-        functionDeclaration: `function (isTakeover, paymentFrame, ...fields) { return fields.filter((field) => globalThis.${LIBRARY}.secretValue(field, isTakeover, paymentFrame)).map((field) => field.value); }`,
+        functionDeclaration: `function (isTakeover, paymentFrame, ...fields) { return fields.filter((field) => globalThis.${LIBRARY}.secretValue(field, isTakeover, paymentFrame)).flatMap((field) => globalThis.${LIBRARY}.readNativeFieldValues(field)); }`,
         arguments: [{ value: takeover }, { value: inPaymentFrame }, ...handed],
         returnByValue: true,
       }),

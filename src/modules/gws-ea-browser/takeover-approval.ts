@@ -29,10 +29,12 @@ import { BrowserStore } from './db.js';
 import {
   ErrandControlCoordinator,
   PRINCIPAL_HOLD_CONTROLLERS,
+  resolveErrandJobIds,
   type BrowserDecisionKind,
   type BrowserDecisionRow,
   type BrowserErrandController,
   type BrowserErrandRow,
+  type DecisionWakeCursor,
   type HandbackResult,
   type TransitionResult,
 } from './errands.js';
@@ -1005,10 +1007,21 @@ registerApprovalHandler(TAKEOVER_APPROVAL_ACTION, ignoreApprove, {
 });
 
 registerApprovalResolvedHandler(async (event) => {
-  if (event.approval.action !== TAKEOVER_APPROVAL_ACTION || event.outcome !== 'expired') return;
-  const payload = parseApprovalStopPayload(event.approval.payload);
-  if (!payload) return;
-  await settleActiveTakeover(payload.stopId, 'expired');
+  if (event.outcome !== 'expired') return;
+  if (event.approval.action === TAKEOVER_APPROVAL_ACTION) {
+    const payload = parseApprovalStopPayload(event.approval.payload);
+    if (!payload) return;
+    await settleActiveTakeover(payload.stopId, 'expired');
+    return;
+  }
+  const db = getDb();
+  if (!(await db.hasTable('gws_ea_browser_decisions')) || !(await db.hasTable('gws_ea_browser_errands'))) {
+    return;
+  }
+  const coordinator = new ErrandControlCoordinator(db);
+  const expired = await coordinator.expireDecisionByApprovalId(event.approval.approval_id);
+  if (!expired) return;
+  await notifyExpiredDecisionSideEffects(coordinator, expired.errand, expired.decision, new Date());
 });
 
 /** Periodic sweep: settles active takeovers past their 10-minute TTL without closing their tabs. */
@@ -1198,10 +1211,14 @@ export type BeginErrandClaimResult =
         | 'judge_in_flight'
         | 'input_draining'
         | 'active_pre_press_payment'
-        | 'profile_leased_by_other';
+        | 'profile_leased_by_other'
+        | 'unreadable_tab_open';
       readonly leaseHolderErrandId?: string;
       readonly errand?: BrowserErrandRow;
     };
+
+export type HandbackErrandResult =
+  HandbackResult | TransitionResult | { readonly ok: false; readonly reason: 'unreadable_tab_open' };
 
 export type ConfirmPaymentCancelClaimResult =
   | { readonly status: 'claimed'; readonly errand: BrowserErrandRow; readonly scoped3ds: boolean }
@@ -1241,6 +1258,27 @@ export interface ErrandControlHooks {
 }
 
 let errandControlHooks: ErrandControlHooks = {};
+const errandControlLocks = new Map<string, Promise<void>>();
+
+/** Serializes errand control transitions and side-effecting teardown hooks per errand. */
+async function withErrandControlLock<T>(errandId: string, fn: () => Promise<T>): Promise<T> {
+  const prior = errandControlLocks.get(errandId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prior.then(() => next);
+  errandControlLocks.set(errandId, chained);
+  await prior;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (errandControlLocks.get(errandId) === chained) {
+      errandControlLocks.delete(errandId);
+    }
+  }
+}
 
 export function configureErrandControlHooks(hooks: ErrandControlHooks): void {
   errandControlHooks = { ...errandControlHooks, ...hooks };
@@ -1279,9 +1317,15 @@ function summarizePaymentAmount(intent: PaymentIntentRow): string {
 async function findActivePaymentIntents(errandId: string, statesSql: string): Promise<PaymentIntentRow[]> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  let jobIds: readonly string[] = [errandId];
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const errand = await new ErrandControlCoordinator(db).getErrand(errandId);
+    if (errand) jobIds = await resolveErrandJobIds(db, errand);
+  }
+  const placeholders = jobIds.map(() => '?').join(', ');
   return db.all<PaymentIntentRow>(
-    `SELECT * FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${statesSql}) ORDER BY created_at DESC`,
-    errandId,
+    `SELECT * FROM gws_ea_browser_payment_intents WHERE job_id IN (${placeholders}) AND state IN (${statesSql}) ORDER BY created_at DESC`,
+    ...jobIds,
   );
 }
 
@@ -1297,17 +1341,7 @@ export async function getPendingPrePressPayment(
   };
 }
 
-async function scrubLiveErrandTabs(
-  errandId: string,
-  runtime?: BrowserExecutionContext['runtime'],
-): Promise<{
-  readonly scrubbedCount: number;
-  readonly unreadableFrame: boolean;
-  readonly permanentlyTainted: boolean;
-}> {
-  if (errandControlHooks.onScrubErrandTabs) {
-    return errandControlHooks.onScrubErrandTabs(errandId);
-  }
+function listLiveErrandPages(errandId: string, runtime?: BrowserExecutionContext['runtime']): Page[] {
   const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
   const multiTabRuntime = activeRuntime as
     { readonly existingPagesForErrand?: (id: string) => readonly Page[] } | undefined;
@@ -1317,12 +1351,63 @@ async function scrubLiveErrandTabs(
     for (const candidate of listed) {
       if (!candidate.isClosed()) pages.push(candidate);
     }
-  } else {
-    const single = activeRuntime?.existingPageForJob?.(errandId);
-    if (single && !single.isClosed()) pages.push(single);
+    return pages;
   }
+  const single = activeRuntime?.existingPageForJob?.(errandId);
+  if (single && !single.isClosed()) pages.push(single);
+  return pages;
+}
+
+async function closeAndVerifyErrandTabs(
+  errandId: string,
+  trackedPages: readonly Page[],
+  runtime?: BrowserExecutionContext['runtime'],
+): Promise<boolean> {
+  const activeRuntime = runtime ?? activeTakeoverQueue?.runtime;
+  /* eslint-disable no-catch-all/no-catch-all -- tab closure failure must fail closed so callers retain the control fence */
+  try {
+    if (activeRuntime?.closeJob) {
+      await activeRuntime.closeJob(errandId);
+    } else if (errandControlHooks.onCloseErrandTabs) {
+      await errandControlHooks.onCloseErrandTabs(errandId);
+    } else if (trackedPages.length > 0) {
+      for (const page of trackedPages) {
+        if (!page.isClosed()) await page.close();
+      }
+    } else {
+      return false;
+    }
+  } catch (error) {
+    log.warn('Failed to close browser errand tabs after unreadable frame', {
+      errandId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+  if (trackedPages.some((page) => !page.isClosed())) return false;
+  return listLiveErrandPages(errandId, runtime).length === 0;
+}
+
+async function scrubLiveErrandTabs(
+  errandId: string,
+  runtime?: BrowserExecutionContext['runtime'],
+): Promise<{
+  readonly scrubbedCount: number;
+  readonly unreadableFrame: boolean;
+  readonly permanentlyTainted: boolean;
+  readonly safe: boolean;
+}> {
+  if (errandControlHooks.onScrubErrandTabs) {
+    const result = await errandControlHooks.onScrubErrandTabs(errandId);
+    if (!result.unreadableFrame) return { ...result, safe: true };
+    const livePages = listLiveErrandPages(errandId, runtime);
+    const closed = await closeAndVerifyErrandTabs(errandId, livePages, runtime);
+    return { ...result, safe: closed };
+  }
+  const pages = listLiveErrandPages(errandId, runtime);
   if (pages.length === 0) {
-    return { scrubbedCount: 0, unreadableFrame: false, permanentlyTainted: false };
+    return { scrubbedCount: 0, unreadableFrame: false, permanentlyTainted: false, safe: true };
   }
   let scrubbedCount = 0;
   let unreadableFrame = false;
@@ -1335,9 +1420,10 @@ async function scrubLiveErrandTabs(
     if (result.permanentlyTainted) permanentlyTainted = true;
   }
   if (unreadableFrame) {
-    await activeRuntime?.closeJob?.(errandId).catch(() => undefined);
+    const closed = await closeAndVerifyErrandTabs(errandId, pages, runtime);
+    return { scrubbedCount, unreadableFrame, permanentlyTainted, safe: closed };
   }
-  return { scrubbedCount, unreadableFrame, permanentlyTainted };
+  return { scrubbedCount, unreadableFrame, permanentlyTainted, safe: true };
 }
 
 /**
@@ -1349,72 +1435,105 @@ export async function beginErrandTakeoverClaim(input: {
   readonly expectedEpoch: number;
   readonly now?: Date;
 }): Promise<BeginErrandClaimResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  const claimed = await coordinator.requestTakeControl(input.errandId, input.expectedEpoch, input.now);
-  if (!claimed.ok) {
-    const current = await coordinator.getErrand(input.errandId);
-    return {
-      status: 'rejected',
-      reason: claimed.reason,
-      ...(claimed.leaseHolderErrandId ? { leaseHolderErrandId: claimed.leaseHolderErrandId } : {}),
-      ...(current ? { errand: current } : {}),
-    };
-  }
-
-  errandControlHooks.onStateChange?.(claimed.errand);
-
-  await errandControlHooks.onYieldAgent?.(input.errandId);
-  await errandControlHooks.onDrainInput?.(input.errandId);
-  await errandControlHooks.onClearWatchOverlay?.(input.errandId);
-  await coordinator.markInputDrained(input.errandId, input.now);
-
-  const activeIntents = await findActivePaymentIntents(input.errandId, ERRAND_ALL_ACTIVE_PAYMENT_STATES_SQL);
-  const prePressIntent = activeIntents.find((intent) => ERRAND_PRE_PRESS_PAYMENT_STATES.has(intent.state));
-  if (prePressIntent) {
-    return {
-      status: 'confirm_cancel_payment',
-      errand: (await coordinator.getErrand(input.errandId)) ?? claimed.errand,
-      payment: {
-        intentId: prePressIntent.id,
-        site: prePressIntent.site,
-        state: prePressIntent.state,
-        amountLabel: summarizePaymentAmount(prePressIntent),
-      },
-    };
-  }
-
-  const scoped3ds = activeIntents.length > 0;
-
-  await scrubLiveErrandTabs(input.errandId);
-
-  const confirmed = await coordinator.confirmPrincipalControl(input.errandId, claimed.errand.control_epoch, {
-    scopedPostPress3ds: scoped3ds,
-    now: input.now,
-  });
-  if (!confirmed.ok) {
-    let latestErrand: BrowserErrandRow | undefined;
-    if (confirmed.reason === 'profile_leased_by_other' || confirmed.reason === 'active_pre_press_payment') {
-      const rolledBack = await coordinator.abortPrincipalClaim(
-        input.errandId,
-        claimed.errand.control_epoch,
-        confirmed.reason,
-        input.now,
-      );
-      if (rolledBack.ok) {
-        errandControlHooks.onStateChange?.(rolledBack.errand);
-        latestErrand = rolledBack.errand;
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const existing = await coordinator.getErrand(input.errandId);
+    let claimedErrand: BrowserErrandRow;
+    if (
+      existing &&
+      existing.controller === 'principal_claiming' &&
+      existing.control_epoch === input.expectedEpoch &&
+      existing.input_draining === 0
+    ) {
+      claimedErrand = existing;
+    } else {
+      const claimed = await coordinator.requestTakeControl(input.errandId, input.expectedEpoch, input.now);
+      if (!claimed.ok) {
+        const current = await coordinator.getErrand(input.errandId);
+        return {
+          status: 'rejected',
+          reason: claimed.reason,
+          ...(claimed.leaseHolderErrandId ? { leaseHolderErrandId: claimed.leaseHolderErrandId } : {}),
+          ...(current ? { errand: current } : {}),
+        };
       }
+      claimedErrand = claimed.errand;
+      errandControlHooks.onStateChange?.(claimedErrand);
+
+      await errandControlHooks.onYieldAgent?.(input.errandId);
+      await errandControlHooks.onDrainInput?.(input.errandId);
+      await errandControlHooks.onClearWatchOverlay?.(input.errandId);
+      await coordinator.markInputDrained(input.errandId, input.now);
     }
-    latestErrand ??= await coordinator.getErrand(input.errandId);
-    return {
-      status: 'rejected',
-      reason: confirmed.reason,
-      ...(confirmed.leaseHolderErrandId ? { leaseHolderErrandId: confirmed.leaseHolderErrandId } : {}),
-      ...(latestErrand ? { errand: latestErrand } : {}),
-    };
-  }
-  errandControlHooks.onStateChange?.(confirmed.errand);
-  return { status: 'claimed', errand: confirmed.errand, scoped3ds };
+
+    const afterDrain = await coordinator.getErrand(input.errandId);
+    if (
+      !afterDrain ||
+      afterDrain.controller !== 'principal_claiming' ||
+      afterDrain.control_epoch !== claimedErrand.control_epoch
+    ) {
+      return {
+        status: 'rejected',
+        reason: 'stale_epoch',
+        ...(afterDrain ? { errand: afterDrain } : {}),
+      };
+    }
+
+    const activeIntents = await findActivePaymentIntents(input.errandId, ERRAND_ALL_ACTIVE_PAYMENT_STATES_SQL);
+    const prePressIntent = activeIntents.find((intent) => ERRAND_PRE_PRESS_PAYMENT_STATES.has(intent.state));
+    if (prePressIntent) {
+      return {
+        status: 'confirm_cancel_payment',
+        errand: afterDrain,
+        payment: {
+          intentId: prePressIntent.id,
+          site: prePressIntent.site,
+          state: prePressIntent.state,
+          amountLabel: summarizePaymentAmount(prePressIntent),
+        },
+      };
+    }
+
+    const scoped3ds = activeIntents.length > 0;
+
+    const scrub = await scrubLiveErrandTabs(input.errandId);
+    if (!scrub.safe) {
+      return {
+        status: 'rejected',
+        reason: 'unreadable_tab_open',
+        errand: (await coordinator.getErrand(input.errandId)) ?? afterDrain,
+      };
+    }
+
+    const confirmed = await coordinator.confirmPrincipalControl(input.errandId, claimedErrand.control_epoch, {
+      scopedPostPress3ds: scoped3ds,
+      now: input.now,
+    });
+    if (!confirmed.ok) {
+      let latestErrand: BrowserErrandRow | undefined;
+      if (confirmed.reason === 'profile_leased_by_other' || confirmed.reason === 'active_pre_press_payment') {
+        const rolledBack = await coordinator.abortPrincipalClaim(
+          input.errandId,
+          claimedErrand.control_epoch,
+          confirmed.reason,
+          input.now,
+        );
+        if (rolledBack.ok) {
+          errandControlHooks.onStateChange?.(rolledBack.errand);
+          latestErrand = rolledBack.errand;
+        }
+      }
+      latestErrand ??= await coordinator.getErrand(input.errandId);
+      return {
+        status: 'rejected',
+        reason: confirmed.reason,
+        ...(confirmed.leaseHolderErrandId ? { leaseHolderErrandId: confirmed.leaseHolderErrandId } : {}),
+        ...(latestErrand ? { errand: latestErrand } : {}),
+      };
+    }
+    errandControlHooks.onStateChange?.(confirmed.errand);
+    return { status: 'claimed', errand: confirmed.errand, scoped3ds };
+  });
 }
 
 /**
@@ -1426,39 +1545,140 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
   readonly expectedEpoch: number;
   readonly now?: Date;
 }): Promise<ConfirmPaymentCancelClaimResult> {
-  const db = getDb();
-  const coordinator = new ErrandControlCoordinator(db);
-  const errand = await coordinator.getErrand(input.errandId);
-  if (!errand) return { status: 'failed', reason: 'not_found' };
-  if (errand.controller !== 'principal_claiming' || errand.control_epoch !== input.expectedEpoch) {
-    return { status: 'failed', reason: 'stale_epoch', errand };
-  }
-
-  const prePressIntents = await findActivePaymentIntents(input.errandId, ERRAND_PRE_PRESS_PAYMENT_STATES_SQL);
-  let escalatedToScoped3ds = false;
-  const nowIso = (input.now ?? new Date()).toISOString();
-
-  for (const intent of prePressIntents) {
-    await db.run(
-      `UPDATE gws_ea_browser_payment_intents
-       SET state = 'revoking', cancel_requested = 1, abort_reason = COALESCE(abort_reason, 'principal_takeover'), updated_at = ?
-       WHERE id = ? AND state IN (${ERRAND_PRE_PRESS_PAYMENT_STATES_SQL})`,
-      nowIso,
-      intent.id,
-    );
-
-    const currentIntent = await db.get<PaymentIntentRow>(
-      'SELECT * FROM gws_ea_browser_payment_intents WHERE id = ?',
-      intent.id,
-    );
-    if (!currentIntent) {
-      return {
-        status: 'failed',
-        reason: 'remote_payment_cancel_failed',
-        errand: (await coordinator.getErrand(input.errandId)) ?? errand,
-      };
+  return withErrandControlLock(input.errandId, async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    const errand = await coordinator.getErrand(input.errandId);
+    if (!errand) return { status: 'failed', reason: 'not_found' };
+    if (errand.controller !== 'principal_claiming' || errand.control_epoch !== input.expectedEpoch) {
+      return { status: 'failed', reason: 'stale_epoch', errand };
     }
-    if (currentIntent.state === 'aborted') {
+
+    const prePressIntents = await findActivePaymentIntents(input.errandId, ERRAND_PRE_PRESS_PAYMENT_STATES_SQL);
+    let escalatedToScoped3ds = false;
+    const nowIso = (input.now ?? new Date()).toISOString();
+
+    for (const intent of prePressIntents) {
+      const claimGuard = await db.transaction(async () => {
+        const freshErrand = await coordinator.getErrand(input.errandId);
+        if (
+          !freshErrand ||
+          freshErrand.controller !== 'principal_claiming' ||
+          freshErrand.control_epoch !== input.expectedEpoch
+        ) {
+          return { stale: true as const, errand: freshErrand };
+        }
+        await db.run(
+          `UPDATE gws_ea_browser_payment_intents
+           SET state = 'revoking', cancel_requested = 1, abort_reason = COALESCE(abort_reason, 'principal_takeover'), updated_at = ?
+           WHERE id = ? AND state IN (${ERRAND_PRE_PRESS_PAYMENT_STATES_SQL})`,
+          nowIso,
+          intent.id,
+        );
+        const currentIntent = await db.get<PaymentIntentRow>(
+          'SELECT * FROM gws_ea_browser_payment_intents WHERE id = ?',
+          intent.id,
+        );
+        return { stale: false as const, intent: currentIntent };
+      });
+      if (claimGuard.stale) {
+        return {
+          status: 'failed',
+          reason: 'stale_epoch',
+          errand: claimGuard.errand ?? errand,
+        };
+      }
+      const currentIntent = claimGuard.intent;
+      if (!currentIntent) {
+        return {
+          status: 'failed',
+          reason: 'remote_payment_cancel_failed',
+          errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+        };
+      }
+      if (currentIntent.state === 'aborted') {
+        if (currentIntent.status_card_approval_id) {
+          const detached = await detachApproval(currentIntent.status_card_approval_id).catch(() => undefined);
+          if (detached) {
+            await finishApprovalWithdrawal(
+              detached,
+              'Cancelled because the principal took control of the browser.',
+              'withdrawn',
+            ).catch(() => undefined);
+          }
+        }
+        continue;
+      }
+      if (
+        currentIntent.state === 'committing' ||
+        currentIntent.state === 'committed' ||
+        currentIntent.state === 'unconfirmed'
+      ) {
+        escalatedToScoped3ds = true;
+        continue;
+      }
+      if (currentIntent.state !== 'revoking') {
+        return {
+          status: 'failed',
+          reason: 'remote_payment_cancel_failed',
+          errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+        };
+      }
+
+      if (errandControlHooks.onCancelRemotePayment) {
+        const remote = await errandControlHooks.onCancelRemotePayment(currentIntent, input.errandId);
+        if (remote.alreadySubmitted) {
+          await db.run(
+            "UPDATE gws_ea_browser_payment_intents SET state = 'unconfirmed', updated_at = ? WHERE id = ? AND state = 'revoking'",
+            nowIso,
+            currentIntent.id,
+          );
+          escalatedToScoped3ds = true;
+          continue;
+        }
+        if (remote.cancelled !== true) {
+          return {
+            status: 'failed',
+            reason: remote.reason ?? 'remote_payment_cancel_failed',
+            errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+          };
+        }
+        const aborted = await db.run(
+          "UPDATE gws_ea_browser_payment_intents SET state = 'aborted', updated_at = ? WHERE id = ? AND state = 'revoking'",
+          nowIso,
+          currentIntent.id,
+        );
+        if (aborted.changes === 0) {
+          const after = await db.get<PaymentIntentRow>(
+            'SELECT * FROM gws_ea_browser_payment_intents WHERE id = ?',
+            currentIntent.id,
+          );
+          if (after && (after.state === 'committing' || after.state === 'committed' || after.state === 'unconfirmed')) {
+            escalatedToScoped3ds = true;
+            continue;
+          }
+          if (!after || after.state !== 'aborted') {
+            return {
+              status: 'failed',
+              reason: 'remote_payment_cancel_failed',
+              errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+            };
+          }
+        }
+      } else {
+        const revoked = await revokeIntentInProvider(db, currentIntent, {
+          queue: activeTakeoverQueue,
+          skipStatusCardUpdate: true,
+        });
+        if (!revoked) {
+          return {
+            status: 'failed',
+            reason: 'remote_payment_cancel_failed',
+            errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+          };
+        }
+      }
+
       if (currentIntent.status_card_approval_id) {
         const detached = await detachApproval(currentIntent.status_card_approval_id).catch(() => undefined);
         if (detached) {
@@ -1469,132 +1689,67 @@ export async function confirmErrandClaimWithPaymentCancel(input: {
           ).catch(() => undefined);
         }
       }
-      continue;
     }
+
+    const beforeScrub = await coordinator.getErrand(input.errandId);
     if (
-      currentIntent.state === 'committing' ||
-      currentIntent.state === 'committed' ||
-      currentIntent.state === 'unconfirmed'
+      !beforeScrub ||
+      beforeScrub.controller !== 'principal_claiming' ||
+      beforeScrub.control_epoch !== input.expectedEpoch
     ) {
-      escalatedToScoped3ds = true;
-      continue;
+      return { status: 'failed', reason: 'stale_epoch', errand: beforeScrub ?? errand };
     }
-    if (currentIntent.state !== 'revoking') {
+
+    await errandControlHooks.onCleanPaymentDom?.(input.errandId);
+    const scrub = await scrubLiveErrandTabs(input.errandId);
+    if (!scrub.safe) {
       return {
         status: 'failed',
-        reason: 'remote_payment_cancel_failed',
-        errand: (await coordinator.getErrand(input.errandId)) ?? errand,
+        reason: 'unreadable_tab_open',
+        errand: (await coordinator.getErrand(input.errandId)) ?? beforeScrub,
       };
     }
+    await coordinator.markInputDrained(input.errandId, input.now);
 
-    if (errandControlHooks.onCancelRemotePayment) {
-      const remote = await errandControlHooks.onCancelRemotePayment(currentIntent, input.errandId);
-      if (remote.alreadySubmitted) {
-        await db.run(
-          "UPDATE gws_ea_browser_payment_intents SET state = 'unconfirmed', updated_at = ? WHERE id = ? AND state = 'revoking'",
-          nowIso,
-          currentIntent.id,
-        );
-        escalatedToScoped3ds = true;
-        continue;
-      }
-      if (remote.cancelled !== true) {
-        return {
-          status: 'failed',
-          reason: remote.reason ?? 'remote_payment_cancel_failed',
-          errand: (await coordinator.getErrand(input.errandId)) ?? errand,
-        };
-      }
-      const aborted = await db.run(
-        "UPDATE gws_ea_browser_payment_intents SET state = 'aborted', updated_at = ? WHERE id = ? AND state = 'revoking'",
-        nowIso,
-        currentIntent.id,
-      );
-      if (aborted.changes === 0) {
-        const after = await db.get<PaymentIntentRow>(
-          'SELECT * FROM gws_ea_browser_payment_intents WHERE id = ?',
-          currentIntent.id,
-        );
-        if (after && (after.state === 'committing' || after.state === 'committed' || after.state === 'unconfirmed')) {
-          escalatedToScoped3ds = true;
-          continue;
-        }
-        if (!after || after.state !== 'aborted') {
-          return {
-            status: 'failed',
-            reason: 'remote_payment_cancel_failed',
-            errand: (await coordinator.getErrand(input.errandId)) ?? errand,
-          };
-        }
-      }
-    } else {
-      const revoked = await revokeIntentInProvider(db, currentIntent, {
-        queue: activeTakeoverQueue,
-        skipStatusCardUpdate: true,
-      });
-      if (!revoked) {
-        return {
-          status: 'failed',
-          reason: 'remote_payment_cancel_failed',
-          errand: (await coordinator.getErrand(input.errandId)) ?? errand,
-        };
-      }
-    }
+    const postPressIntents = await findActivePaymentIntents(input.errandId, "'committing','unconfirmed'");
+    const scopedPostPress3ds = escalatedToScoped3ds || postPressIntents.length > 0;
 
-    if (currentIntent.status_card_approval_id) {
-      const detached = await detachApproval(currentIntent.status_card_approval_id).catch(() => undefined);
-      if (detached) {
-        await finishApprovalWithdrawal(
-          detached,
-          'Cancelled because the principal took control of the browser.',
-          'withdrawn',
-        ).catch(() => undefined);
-      }
-    }
-  }
-
-  await errandControlHooks.onCleanPaymentDom?.(input.errandId);
-  await scrubLiveErrandTabs(input.errandId);
-  await coordinator.markInputDrained(input.errandId, input.now);
-
-  const postPressIntents = await findActivePaymentIntents(input.errandId, "'committing','unconfirmed'");
-  const scopedPostPress3ds = escalatedToScoped3ds || postPressIntents.length > 0;
-
-  const confirmed = await coordinator.confirmPrincipalControl(input.errandId, input.expectedEpoch, {
-    scopedPostPress3ds,
-    now: input.now,
-  });
-  if (!confirmed.ok) {
-    let latestErrand: BrowserErrandRow | undefined;
-    if (confirmed.reason === 'profile_leased_by_other' || confirmed.reason === 'active_pre_press_payment') {
-      const rolledBack = await coordinator.abortPrincipalClaim(
-        input.errandId,
-        input.expectedEpoch,
-        confirmed.reason,
-        input.now,
-      );
-      if (rolledBack.ok) {
-        errandControlHooks.onStateChange?.(rolledBack.errand);
-        latestErrand = rolledBack.errand;
-      }
-    }
-    return {
-      status: 'failed',
-      reason: confirmed.reason,
-      errand: latestErrand ?? (await coordinator.getErrand(input.errandId)) ?? errand,
-      ...(confirmed.leaseHolderErrandId ? { leaseHolderErrandId: confirmed.leaseHolderErrandId } : {}),
-    };
-  }
-  let latest = confirmed.errand;
-  if (scopedPostPress3ds) {
-    const interacted = await coordinator.recordPrincipalInteraction(input.errandId, confirmed.errand.control_epoch, {
-      possibleSubmission: true,
+    const confirmed = await coordinator.confirmPrincipalControl(input.errandId, input.expectedEpoch, {
+      scopedPostPress3ds,
       now: input.now,
     });
-    if (interacted.ok) latest = interacted.errand;
-  }
-  errandControlHooks.onStateChange?.(latest);
-  return { status: 'claimed', errand: latest, scoped3ds: scopedPostPress3ds };
+    if (!confirmed.ok) {
+      let latestErrand: BrowserErrandRow | undefined;
+      if (confirmed.reason === 'profile_leased_by_other' || confirmed.reason === 'active_pre_press_payment') {
+        const rolledBack = await coordinator.abortPrincipalClaim(
+          input.errandId,
+          input.expectedEpoch,
+          confirmed.reason,
+          input.now,
+        );
+        if (rolledBack.ok) {
+          errandControlHooks.onStateChange?.(rolledBack.errand);
+          latestErrand = rolledBack.errand;
+        }
+      }
+      return {
+        status: 'failed',
+        reason: confirmed.reason,
+        errand: latestErrand ?? (await coordinator.getErrand(input.errandId)) ?? errand,
+        ...(confirmed.leaseHolderErrandId ? { leaseHolderErrandId: confirmed.leaseHolderErrandId } : {}),
+      };
+    }
+    let latest = confirmed.errand;
+    if (scopedPostPress3ds) {
+      const interacted = await coordinator.recordPrincipalInteraction(input.errandId, confirmed.errand.control_epoch, {
+        possibleSubmission: true,
+        now: input.now,
+      });
+      if (interacted.ok) latest = interacted.errand;
+    }
+    errandControlHooks.onStateChange?.(latest);
+    return { status: 'claimed', errand: latest, scoped3ds: scopedPostPress3ds };
+  });
 }
 
 /** Aborts `principal_claiming` ("Keep Link payment") cleanly back to the prior controller. */
@@ -1604,17 +1759,19 @@ export async function abortErrandTakeoverClaim(input: {
   readonly reason?: string;
   readonly now?: Date;
 }): Promise<TransitionResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  const result = await coordinator.abortPrincipalClaim(
-    input.errandId,
-    input.expectedEpoch,
-    input.reason ?? 'principal_kept_payment',
-    input.now,
-  );
-  if (result.ok) {
-    errandControlHooks.onStateChange?.(result.errand);
-  }
-  return result;
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const result = await coordinator.abortPrincipalClaim(
+      input.errandId,
+      input.expectedEpoch,
+      input.reason ?? 'principal_kept_payment',
+      input.now,
+    );
+    if (result.ok) {
+      errandControlHooks.onStateChange?.(result.errand);
+    }
+    return result;
+  });
 }
 
 /** Promotes another principal device into active control by rotating `control_epoch` and evicting the prior socket. */
@@ -1623,14 +1780,20 @@ export async function claimErrandControlOnDevice(input: {
   readonly expectedEpoch: number;
   readonly now?: Date;
 }): Promise<TransitionResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  await errandControlHooks.onDrainInput?.(input.errandId);
-  const rotated = await coordinator.rotatePrincipalDeviceEpoch(input.errandId, input.expectedEpoch, input.now);
-  if (rotated.ok) {
-    await errandControlHooks.onControlEvict?.(input.errandId, rotated.errand.control_epoch);
-    errandControlHooks.onStateChange?.(rotated.errand);
-  }
-  return rotated;
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const current = await coordinator.getErrand(input.errandId);
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (current.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+    if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+    await errandControlHooks.onDrainInput?.(input.errandId);
+    const rotated = await coordinator.rotatePrincipalDeviceEpoch(input.errandId, input.expectedEpoch, input.now);
+    if (rotated.ok) {
+      await errandControlHooks.onControlEvict?.(input.errandId, rotated.errand.control_epoch);
+      errandControlHooks.onStateChange?.(rotated.errand);
+    }
+    return rotated;
+  });
 }
 
 /** Transitions active `principal` control to `principal_frozen` on WS disconnect without waking the agent. */
@@ -1639,13 +1802,19 @@ export async function freezeErrandOnDisconnect(input: {
   readonly expectedEpoch: number;
   readonly now?: Date;
 }): Promise<TransitionResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  await errandControlHooks.onDrainInput?.(input.errandId);
-  const frozen = await coordinator.freezeOnDisconnect(input.errandId, input.expectedEpoch, input.now);
-  if (frozen.ok) {
-    errandControlHooks.onStateChange?.(frozen.errand);
-  }
-  return frozen;
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const current = await coordinator.getErrand(input.errandId);
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (current.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+    if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+    await errandControlHooks.onDrainInput?.(input.errandId);
+    const frozen = await coordinator.freezeOnDisconnect(input.errandId, input.expectedEpoch, input.now);
+    if (frozen.ok) {
+      errandControlHooks.onStateChange?.(frozen.errand);
+    }
+    return frozen;
+  });
 }
 
 /** Explicitly resumes control from `principal_frozen` or `principal_paused` on principal tap. */
@@ -1654,17 +1823,64 @@ export async function resumeErrandControl(input: {
   readonly expectedEpoch: number;
   readonly now?: Date;
 }): Promise<TransitionResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
-  const current = await coordinator.getErrand(input.errandId);
-  if (!current) return { ok: false, reason: 'not_found' };
-  const result =
-    current.controller === 'principal_paused'
-      ? await coordinator.resumeFromPause(input.errandId, input.expectedEpoch, input.now)
-      : await coordinator.resumeFromFreeze(input.errandId, input.expectedEpoch, input.now);
-  if (result.ok) {
-    errandControlHooks.onStateChange?.(result.errand);
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const current = await coordinator.getErrand(input.errandId);
+    if (!current) return { ok: false, reason: 'not_found' };
+    const result =
+      current.controller === 'principal_paused'
+        ? await coordinator.resumeFromPause(input.errandId, input.expectedEpoch, input.now)
+        : await coordinator.resumeFromFreeze(input.errandId, input.expectedEpoch, input.now);
+    if (result.ok) {
+      errandControlHooks.onStateChange?.(result.errand);
+    }
+    return result;
+  });
+}
+
+async function finishTerminalErrandTeardown(
+  coordinator: ErrandControlCoordinator,
+  errandId: string,
+  options: { readonly scrubAndReset: boolean; readonly isolateWakeError?: boolean; readonly now?: Date },
+): Promise<Extract<HandbackResult, { readonly ok: true }>> {
+  if (options.scrubAndReset) {
+    await errandControlHooks.onDrainInput?.(errandId);
+    const scrub = await scrubLiveErrandTabs(errandId);
+    if (!scrub.safe) {
+      throw new Error('Unable to close unreadable browser tab during teardown');
+    }
+    await errandControlHooks.onResetErrandRefs?.(errandId);
   }
-  return result;
+  await errandControlHooks.onCloseErrandTabs?.(errandId);
+  const remainingPages = listLiveErrandPages(errandId);
+  if (remainingPages.length > 0) {
+    const closed = await closeAndVerifyErrandTabs(errandId, remainingPages);
+    if (!closed) {
+      throw new Error('Unable to close remaining browser tabs during teardown');
+    }
+  }
+  const completed = await coordinator.completeTerminalTeardown(errandId, options.now);
+  if (!completed.ok) {
+    throw new Error('Unable to finalize browser errand teardown');
+  }
+  errandControlHooks.onStateChange?.(completed.errand);
+  if (completed.releasedWaitingErrandIds.length > 0 && errandControlHooks.onWakeWaitingErrands) {
+    if (options.isolateWakeError) {
+      /* eslint-disable no-catch-all/no-catch-all -- isolate waiter wake failure during periodic sweeps */
+      try {
+        await errandControlHooks.onWakeWaitingErrands(completed.releasedWaitingErrandIds);
+      } catch (error) {
+        log.warn('Failed to wake waiting errands after terminal errand teardown', {
+          errandId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      /* eslint-enable no-catch-all/no-catch-all */
+    } else {
+      await errandControlHooks.onWakeWaitingErrands(completed.releasedWaitingErrandIds);
+    }
+  }
+  return completed;
 }
 
 export type ErrandHandbackMode = 'continue' | 'finished' | 'keep_paused' | 'cancel';
@@ -1676,89 +1892,106 @@ export async function handbackErrand(input: {
   readonly mode: ErrandHandbackMode;
   readonly possibleSubmission?: boolean;
   readonly now?: Date;
-}): Promise<HandbackResult | TransitionResult> {
-  const coordinator = new ErrandControlCoordinator(getDb());
+}): Promise<HandbackErrandResult> {
+  return withErrandControlLock(input.errandId, async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
 
-  if (input.mode === 'keep_paused') {
-    const paused = await coordinator.pausePrincipalControl(input.errandId, input.expectedEpoch, input.now);
-    if (paused.ok) {
-      await errandControlHooks.onDrainInput?.(input.errandId);
-      errandControlHooks.onStateChange?.(paused.errand);
+    if (input.mode === 'keep_paused') {
+      const paused = await coordinator.pausePrincipalControl(input.errandId, input.expectedEpoch, input.now);
+      if (paused.ok) {
+        await errandControlHooks.onDrainInput?.(input.errandId);
+        errandControlHooks.onStateChange?.(paused.errand);
+      }
+      return paused;
     }
-    return paused;
-  }
 
-  if (input.mode === 'finished') {
-    const result = await coordinator.handbackFinished(input.errandId, input.expectedEpoch, input.now, {
-      possibleSubmission: input.possibleSubmission,
-    });
-    if (!result.ok) return result;
-    await errandControlHooks.onDrainInput?.(input.errandId);
-    await scrubLiveErrandTabs(input.errandId);
-    await errandControlHooks.onResetErrandRefs?.(input.errandId);
-    await errandControlHooks.onCloseErrandTabs?.(input.errandId);
-    errandControlHooks.onStateChange?.(result.errand);
-    if (result.releasedWaitingErrandIds.length > 0) {
-      await errandControlHooks.onWakeWaitingErrands?.(result.releasedWaitingErrandIds);
+    if (input.mode === 'finished') {
+      const existing = await coordinator.getErrand(input.errandId);
+      if (
+        existing &&
+        existing.controller === 'completed' &&
+        existing.input_draining === 1 &&
+        (existing.control_epoch === input.expectedEpoch || existing.control_epoch === input.expectedEpoch + 1)
+      ) {
+        return finishTerminalErrandTeardown(coordinator, input.errandId, { scrubAndReset: true, now: input.now });
+      }
+      const result = await coordinator.handbackFinished(input.errandId, input.expectedEpoch, input.now, {
+        possibleSubmission: input.possibleSubmission,
+        deferTeardown: true,
+      });
+      if (!result.ok) return result;
+      return finishTerminalErrandTeardown(coordinator, input.errandId, { scrubAndReset: true, now: input.now });
     }
-    return result;
-  }
 
-  if (input.mode === 'cancel') {
+    if (input.mode === 'cancel') {
+      const current = await coordinator.getErrand(input.errandId);
+      if (!current) return { ok: false, reason: 'not_found' };
+      if (
+        current.controller === 'cancelled' &&
+        current.input_draining === 1 &&
+        (current.control_epoch === input.expectedEpoch || current.control_epoch === input.expectedEpoch + 1)
+      ) {
+        return finishTerminalErrandTeardown(coordinator, input.errandId, { scrubAndReset: true, now: input.now });
+      }
+      const cancelled = await coordinator.cancelErrand({
+        errandId: input.errandId,
+        callerAgentGroupId: current.source_agent_group_id,
+        isPrincipal: true,
+        expectedEpoch: input.expectedEpoch,
+        allowedControllers: PRINCIPAL_HOLD_CONTROLLERS,
+        possibleSubmission: input.possibleSubmission,
+        deferTeardown: true,
+        now: input.now,
+      });
+      if (!cancelled.ok) {
+        return {
+          ok: false,
+          reason:
+            cancelled.code === 'not_found'
+              ? 'not_found'
+              : cancelled.code === 'stale_epoch'
+                ? 'stale_epoch'
+                : 'invalid_state',
+        };
+      }
+      return finishTerminalErrandTeardown(coordinator, input.errandId, { scrubAndReset: true, now: input.now });
+    }
+
     const current = await coordinator.getErrand(input.errandId);
     if (!current) return { ok: false, reason: 'not_found' };
-    const cancelled = await coordinator.cancelErrand({
-      errandId: input.errandId,
-      callerAgentGroupId: current.source_agent_group_id,
-      isPrincipal: true,
-      expectedEpoch: input.expectedEpoch,
-      allowedControllers: PRINCIPAL_HOLD_CONTROLLERS,
-      now: input.now,
-    });
-    if (!cancelled.ok) {
-      return {
-        ok: false,
-        reason:
-          cancelled.code === 'not_found'
-            ? 'not_found'
-            : cancelled.code === 'stale_epoch'
-              ? 'stale_epoch'
-              : 'invalid_state',
-      };
-    }
+    if (current.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+    if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+
     await errandControlHooks.onDrainInput?.(input.errandId);
-    await scrubLiveErrandTabs(input.errandId);
+    const afterDrain = await coordinator.getErrand(input.errandId);
+    if (!afterDrain) return { ok: false, reason: 'not_found' };
+    if (afterDrain.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+    if (afterDrain.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+
+    const scrub = await scrubLiveErrandTabs(input.errandId);
+    if (!scrub.safe) return { ok: false, reason: 'unreadable_tab_open' };
+
+    const afterScrub = await coordinator.getErrand(input.errandId);
+    if (!afterScrub) return { ok: false, reason: 'not_found' };
+    if (afterScrub.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
+    if (afterScrub.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
+
     await errandControlHooks.onResetErrandRefs?.(input.errandId);
-    await errandControlHooks.onCloseErrandTabs?.(input.errandId);
-    errandControlHooks.onStateChange?.(cancelled.errand);
-    if (cancelled.releasedWaitingErrandIds.length > 0) {
-      await errandControlHooks.onWakeWaitingErrands?.(cancelled.releasedWaitingErrandIds);
-    }
-    return { ok: true, errand: cancelled.errand, releasedWaitingErrandIds: cancelled.releasedWaitingErrandIds };
-  }
 
-  const current = await coordinator.getErrand(input.errandId);
-  if (!current) return { ok: false, reason: 'not_found' };
-  if (current.control_epoch !== input.expectedEpoch) return { ok: false, reason: 'stale_epoch' };
-  if (current.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
-
-  await errandControlHooks.onDrainInput?.(input.errandId);
-  await scrubLiveErrandTabs(input.errandId);
-  await errandControlHooks.onResetErrandRefs?.(input.errandId);
-
-  const result = await coordinator.handbackContinue(input.errandId, input.expectedEpoch, input.now, {
-    possibleSubmission: input.possibleSubmission,
-  });
-  if (result.ok) {
-    errandControlHooks.onStateChange?.(result.errand);
-    if (result.releasedWaitingErrandIds.length > 0) {
-      await errandControlHooks.onWakeWaitingErrands?.(result.releasedWaitingErrandIds);
-    }
-    await errandControlHooks.onWakeErrandAgent?.(result.errand, 'principal_handback_reconcile', {
-      effect_state: result.errand.effect_state,
+    const result = await coordinator.handbackContinue(input.errandId, input.expectedEpoch, input.now, {
+      possibleSubmission: input.possibleSubmission,
     });
-  }
-  return result;
+    if (result.ok) {
+      errandControlHooks.onStateChange?.(result.errand);
+      if (result.releasedWaitingErrandIds.length > 0) {
+        await errandControlHooks.onWakeWaitingErrands?.(result.releasedWaitingErrandIds);
+      }
+      await errandControlHooks.onWakeErrandAgent?.(result.errand, 'principal_handback_reconcile', {
+        effect_state: result.errand.effect_state,
+      });
+    }
+    return result;
+  });
 }
 
 /** Opens a synchronized decision card (web + optional chat card with `web_unavailable` fallback). */
@@ -1798,6 +2031,40 @@ export async function openErrandDecision(input: {
   return { ok: true, errand: opened.errand, decision: opened.decision, ...(webUrl ? { webUrl } : {}) };
 }
 
+async function notifyExpiredDecisionSideEffects(
+  coordinator: ErrandControlCoordinator,
+  errand: BrowserErrandRow,
+  decision: BrowserDecisionRow,
+  now: Date,
+  options?: { readonly wakeImmediately?: boolean },
+): Promise<void> {
+  if (decision.approval_id) {
+    const detached = await detachApproval(decision.approval_id).catch(() => undefined);
+    if (detached) {
+      await finishApprovalWithdrawal(detached, 'Decision expired.', 'expired').catch(() => undefined);
+    }
+  }
+  errandControlHooks.onDecisionChange?.(errand.id, null);
+  errandControlHooks.onStateChange?.(errand);
+  if (options?.wakeImmediately !== false && errand.controller === 'agent' && errandControlHooks.onWakeErrandAgent) {
+    /* eslint-disable no-catch-all/no-catch-all -- wake failure leaves wake_delivered_at NULL for sweep retry */
+    try {
+      await errandControlHooks.onWakeErrandAgent(errand, 'decision_expired', {
+        decision_id: decision.id,
+        source: 'expiry',
+      });
+      await coordinator.markDecisionWakeDelivered(decision.id, now);
+    } catch (error) {
+      log.warn('Failed to deliver expired browser decision wake', {
+        decisionId: decision.id,
+        errandId: errand.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+}
+
 /** Atomically answers an open decision, syncs the bound chat card + WS banner, and wakes the errand agent. */
 export async function answerErrandDecision(input: {
   readonly errandId: string;
@@ -1818,7 +2085,22 @@ export async function answerErrandDecision(input: {
     answer: input.answer,
     now: input.now,
   });
-  if (!answered.ok) return answered;
+  if (!answered.ok) {
+    if (answered.reason === 'decision_not_open') {
+      const decision = await coordinator.getDecision(input.decisionId);
+      const errand = await coordinator.getErrand(input.errandId);
+      if (
+        decision &&
+        errand &&
+        decision.errand_id === errand.id &&
+        decision.status === 'expired' &&
+        decision.wake_delivered_at === null
+      ) {
+        await notifyExpiredDecisionSideEffects(coordinator, errand, decision, input.now ?? new Date());
+      }
+    }
+    return answered;
+  }
 
   if (answered.decision.approval_id) {
     const detached = await detachApproval(answered.decision.approval_id).catch(() => undefined);
@@ -1844,55 +2126,72 @@ export async function answerErrandDecision(input: {
   return answered;
 }
 
-/** Retries waking errand agents for answered decisions whose initial wake call failed or was interrupted. */
+const DECISION_WAKE_RECOVERY_PAGE_SIZE = 50;
+
+/** Expires overdue open decisions and retries waking errand agents for answered/expired decisions whose wake was not delivered. */
 export async function recoverPendingErrandDecisionWakes(now: Date = new Date()): Promise<readonly string[]> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_decisions')) || !(await db.hasTable('gws_ea_browser_errands'))) {
     return [];
   }
   const coordinator = new ErrandControlCoordinator(db);
-  const pending = await coordinator.listUndeliveredAnsweredDecisions();
+  const newlyExpired = await coordinator.expireOpenDecisions(now);
+  for (const entry of newlyExpired) {
+    await notifyExpiredDecisionSideEffects(coordinator, entry.errand, entry.decision, now, { wakeImmediately: false });
+  }
+
   const delivered: string[] = [];
-  for (const decision of pending) {
-    /* eslint-disable no-catch-all/no-catch-all -- isolate per-decision wake failures so remaining wakes still deliver */
-    try {
-      const errand = await coordinator.getErrand(decision.errand_id);
-      if (
-        !errand ||
-        errand.controller === 'completed' ||
-        errand.controller === 'cancelled' ||
-        errand.control_epoch !== decision.control_epoch
-      ) {
-        await coordinator.markDecisionWakeDelivered(decision.id, now);
-        continue;
-      }
-      if (errand.controller !== 'agent' || !errandControlHooks.onWakeErrandAgent) continue;
-      let parsedAnswer: Record<string, unknown> = {};
-      if (decision.answer_json) {
-        try {
-          const raw: unknown = JSON.parse(decision.answer_json);
-          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-            parsedAnswer = raw as Record<string, unknown>;
-          }
-        } catch {
-          parsedAnswer = {};
+  let cursor: DecisionWakeCursor | undefined;
+  for (;;) {
+    const pending = await coordinator.listUndeliveredDecisionWakes(DECISION_WAKE_RECOVERY_PAGE_SIZE, cursor);
+    if (pending.length === 0) break;
+    for (const decision of pending) {
+      /* eslint-disable no-catch-all/no-catch-all -- isolate per-decision wake failures so remaining wakes still deliver */
+      try {
+        const errand = await coordinator.getErrand(decision.errand_id);
+        if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') {
+          await coordinator.markDecisionWakeDelivered(decision.id, now);
+          continue;
         }
+        if (errand.controller !== 'agent' || !errandControlHooks.onWakeErrandAgent) continue;
+        if (decision.status === 'expired') {
+          await errandControlHooks.onWakeErrandAgent(errand, 'decision_expired', {
+            decision_id: decision.id,
+            source: 'expiry',
+          });
+        } else {
+          let parsedAnswer: Record<string, unknown> = {};
+          if (decision.answer_json) {
+            try {
+              const raw: unknown = JSON.parse(decision.answer_json);
+              if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                parsedAnswer = raw as Record<string, unknown>;
+              }
+            } catch {
+              parsedAnswer = {};
+            }
+          }
+          await errandControlHooks.onWakeErrandAgent(errand, 'decision_answered', {
+            decision_id: decision.id,
+            source: 'recovery',
+            answer: parsedAnswer,
+          });
+        }
+        await coordinator.markDecisionWakeDelivered(decision.id, now);
+        delivered.push(decision.id);
+      } catch (error) {
+        log.warn('Failed to deliver browser decision wake', {
+          decisionId: decision.id,
+          errandId: decision.errand_id,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-      await errandControlHooks.onWakeErrandAgent(errand, 'decision_answered', {
-        decision_id: decision.id,
-        source: 'recovery',
-        answer: parsedAnswer,
-      });
-      await coordinator.markDecisionWakeDelivered(decision.id, now);
-      delivered.push(decision.id);
-    } catch (error) {
-      log.warn('Failed to deliver answered browser decision wake', {
-        decisionId: decision.id,
-        errandId: decision.errand_id,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      /* eslint-enable no-catch-all/no-catch-all */
     }
-    /* eslint-enable no-catch-all/no-catch-all */
+    if (pending.length < DECISION_WAKE_RECOVERY_PAGE_SIZE) break;
+    const last = pending.at(-1);
+    if (!last) break;
+    cursor = { decidedAt: last.decided_at, id: last.id };
   }
   return delivered;
 }
@@ -1946,45 +2245,64 @@ const EXPIRED_HOLD_CONTROLLERS: ReadonlySet<BrowserErrandController> = new Set<B
   'principal_paused',
 ]);
 
-/** Periodic sweep: expires principal_frozen / principal_paused holds past their 2-hour TTL without returning control to agent. */
+/** Periodic sweep: retries pending terminal teardowns and expires principal_frozen / principal_paused holds past their 2-hour TTL without returning control to agent. */
 export async function sweepBrowserErrandHolds(now: Date = new Date()): Promise<readonly string[]> {
   const db = getDb();
   if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
   const coordinator = new ErrandControlCoordinator(db);
-  const expired = await coordinator.listExpiredPrincipalHolds(now);
-  const closed: string[] = [];
-  for (const errand of expired) {
-    const cancelled = await coordinator.cancelErrand({
-      errandId: errand.id,
-      callerAgentGroupId: errand.source_agent_group_id,
-      isPrincipal: true,
-      allowedControllers: EXPIRED_HOLD_CONTROLLERS,
-      requireExpiredHold: true,
-      now,
-    });
-    if (!cancelled.ok) continue;
-    closed.push(errand.id);
-    errandControlHooks.onStateChange?.(cancelled.errand);
-    /* eslint-disable no-catch-all/no-catch-all -- isolate per-errand teardown failures so remaining expired holds still complete */
+  const pendingTeardowns = await coordinator.listPendingTerminalTeardowns();
+  for (const pending of pendingTeardowns) {
+    /* eslint-disable no-catch-all/no-catch-all -- isolate per-errand teardown retries so remaining errands still complete */
     try {
-      await errandControlHooks.onCloseErrandTabs?.(errand.id);
+      await withErrandControlLock(pending.id, async () => {
+        const fresh = await coordinator.getErrand(pending.id);
+        if (!fresh || fresh.input_draining !== 1) return;
+        await finishTerminalErrandTeardown(coordinator, pending.id, {
+          scrubAndReset: true,
+          isolateWakeError: true,
+          now,
+        });
+      });
     } catch (error) {
-      log.warn('Failed to close tabs for expired browser errand hold', {
-        errandId: errand.id,
+      log.warn('Failed to retry pending browser errand teardown', {
+        errandId: pending.id,
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (cancelled.releasedWaitingErrandIds.length > 0) {
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+
+  const expired = await coordinator.listExpiredPrincipalHolds(now);
+  const closed: string[] = [];
+  for (const errand of expired) {
+    await withErrandControlLock(errand.id, async () => {
+      const cancelled = await coordinator.cancelErrand({
+        errandId: errand.id,
+        callerAgentGroupId: errand.source_agent_group_id,
+        isPrincipal: true,
+        allowedControllers: EXPIRED_HOLD_CONTROLLERS,
+        requireExpiredHold: true,
+        deferTeardown: true,
+        now,
+      });
+      if (!cancelled.ok) return;
+      closed.push(errand.id);
+      errandControlHooks.onStateChange?.(cancelled.errand);
+      /* eslint-disable no-catch-all/no-catch-all -- isolate per-errand teardown failures so remaining expired holds still complete and failed ones stay retryable */
       try {
-        await errandControlHooks.onWakeWaitingErrands?.(cancelled.releasedWaitingErrandIds);
+        await finishTerminalErrandTeardown(coordinator, errand.id, {
+          scrubAndReset: false,
+          isolateWakeError: true,
+          now,
+        });
       } catch (error) {
-        log.warn('Failed to wake waiting errands after expired hold cancellation', {
+        log.warn('Failed to close tabs for expired browser errand hold', {
           errandId: errand.id,
           error: error instanceof Error ? error.message : String(error),
         });
       }
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
+      /* eslint-enable no-catch-all/no-catch-all */
+    });
   }
   return closed;
 }

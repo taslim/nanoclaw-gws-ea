@@ -21,7 +21,7 @@ import {
 } from './authentication-submit.js';
 import { getLoginStore, LoginStoreError, registrableDomain } from './login-store.js';
 import { credentialAttempts } from './credential-attempts.js';
-import { SiteLeaseStore } from './leases.js';
+import { resolveJobIdentityContext, SiteLeaseStore } from './leases.js';
 import {
   disposeBrowserRefs,
   pinBrowserRefs,
@@ -286,7 +286,8 @@ export async function fillBoundBrowserSecrets(
     if (!(await originMatches(binding))) return { status: 'origin_mismatch' };
     const rebound = await bindBrowserSecretFields(page, fields, submit, binding.site);
     if (!sameSignInBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
-    const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin);
+    const identityContext = await resolveJobIdentityContext(context.store.db, context.job.id);
+    const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin, identityContext);
     await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:sign-in-lease`);
     if (!lease.acquired) return { status: 'site_busy' };
     if (submit) await signInConsent(context, page, submit);

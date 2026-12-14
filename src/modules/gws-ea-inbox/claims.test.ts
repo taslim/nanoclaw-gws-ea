@@ -219,4 +219,75 @@ it('admits signup activation mail with a PDF attachment while still rejecting ti
       at,
     ),
   ).toMatchObject({ id: 'signup-welcome-pdf', gmail_message_id: 'signup-welcome' });
+
+  // Ticket PDF with a generic "Sign in to view your tickets" footer must not steal a waiting signup claim.
+  await createSignInClaim({
+    ...input,
+    id: 'signup-footer-guard',
+    binding: { attempt: 'attempt-footer', username: 'morgan@example.com' },
+  });
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'ticket-signin-footer',
+        subject: 'Your tickets are ready',
+        text: 'Sign in to view your tickets before the event.',
+        filename: 'ticket.pdf',
+        mimeType: 'application/pdf',
+      }),
+      at,
+    ),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(
+      makeWithAttachment({
+        id: 'real-activation-after-ticket',
+        subject: 'Activate your account',
+        text: 'Please activate your account to continue.',
+        filename: 'welcome.pdf',
+        mimeType: 'application/pdf',
+      }),
+      at,
+    ),
+  ).toMatchObject({ id: 'signup-footer-guard', gmail_message_id: 'real-activation-after-ticket' });
+});
+
+it('leaves waiting sign-in claims open when payment-received or bank-transfer receipts arrive without attachments', async () => {
+  await createSignInClaim({
+    ...input,
+    id: 'claim-payment-cue',
+    binding: { attempt: 'attempt-pay-cue', username: 'morgan@example.com' },
+  });
+
+  const makeTextMail = (id: string, subject: string, text: string) =>
+    parseGmailMessage({
+      id,
+      threadId: id,
+      internalDate: String(at.getTime() + 10),
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass header.d=shop.example' },
+          { name: 'From', value: 'billing@shop.example' },
+          { name: 'To', value: 'morgan@example.com' },
+          { name: 'Subject', value: subject },
+        ],
+        body: { data: Buffer.from(text, 'utf8').toString('base64url') },
+      },
+    });
+
+  expect(
+    await claimSignInMail(makeTextMail('pay-rcvd', 'Payment received', 'Payment received for your booking.'), at),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(makeTextMail('bank-xfer', 'Bank transfer details', 'Complete your bank transfer soon.'), at),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(makeTextMail('dl-ticket', 'Ready', 'Click below to download ticket now.'), at),
+  ).toBeUndefined();
+
+  // The waiting claim remains unreserved for the actual verification email.
+  expect(
+    await claimSignInMail(makeTextMail('real-otp', 'Your sign-in code', 'Your verification code is 991234.'), at),
+  ).toMatchObject({ id: 'claim-payment-cue', gmail_message_id: 'real-otp' });
 });

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { isSafeAttachmentName } from '../../attachment-safety.js';
 import { TIMEZONE } from '../../config.js';
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { formatLocalTime } from '../../timezone.js';
 import { finishApprovalWithdrawal } from '../approvals/index.js';
@@ -241,6 +242,50 @@ function errandControllerLabel(controller: BrowserErrandRow['controller']): stri
   }
 }
 
+function watchDeadlineExpired(boundsJson: string, nowMs: number): boolean {
+  /* eslint-disable no-catch-all/no-catch-all -- tolerate legacy/partial watch bounds JSON */
+  try {
+    const parsed = JSON.parse(boundsJson);
+    if (!isRecord(parsed) || typeof parsed.until !== 'string') return false;
+    const untilMs = Date.parse(parsed.until);
+    return Number.isFinite(untilMs) && untilMs <= nowMs;
+  } catch {
+    return false;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+function nextMonotonicIso(previousIso: string, nowMs: number): string {
+  const prevMs = Date.parse(previousIso);
+  const targetMs = Number.isFinite(prevMs) && prevMs >= nowMs ? prevMs + 1 : nowMs;
+  return new Date(targetMs).toISOString();
+}
+
+async function isPrincipalPausedWatch(
+  db: DbDriver,
+  errandId: string,
+  watchId: string,
+  watchUpdatedAt: string,
+): Promise<boolean> {
+  if (!(await db.hasTable('gws_ea_browser_errand_events'))) return false;
+  const events = await db.all<{ kind: string; payload_json: string }>(
+    "SELECT kind, payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind IN ('watch_paused', 'watch_rearmed') ORDER BY created_at DESC, id DESC",
+    errandId,
+  );
+  for (const event of events) {
+    /* eslint-disable no-catch-all/no-catch-all -- tolerate partial event payloads */
+    try {
+      const payload = JSON.parse(event.payload_json);
+      if (!isRecord(payload) || payload.watchId !== watchId) continue;
+      return event.kind === 'watch_paused' && payload.watchUpdatedAt === watchUpdatedAt;
+    } catch {
+      continue;
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  return false;
+}
+
 async function loadErrandReceipts(
   errandId: string,
   clock?: PrincipalClock,
@@ -278,7 +323,11 @@ async function loadErrandReceipts(
               typeof item.label === 'string' &&
               typeof item.domain === 'string',
           )
-          .map((item) => ({ label: item.label, href: item.href, domain: item.domain }));
+          .map((item) => ({
+            label: stripUnsafeChars(item.label) || 'Open link',
+            href: item.href,
+            domain: stripUnsafeChars(item.domain),
+          }));
       }
     } catch {
       links = [];
@@ -296,7 +345,7 @@ async function loadErrandReceipts(
           )
           .map((item) => ({
             id: item.id,
-            name: item.name,
+            name: stripUnsafeChars(item.name) || 'Attachment',
             href: `/browser/${safeErrandId}/receipts/${encodeURIComponent(row.id)}/files/${encodeURIComponent(item.id)}`,
           }));
       }
@@ -371,8 +420,9 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
           site: string;
           status: WatchStatus;
           next_check_at: string | null;
+          updated_at: string;
         }>(
-          "SELECT id, job_id, site, status, next_check_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
+          "SELECT id, job_id, site, status, next_check_at, updated_at FROM gws_ea_browser_watches WHERE status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY next_check_at ASC LIMIT 25",
         )
       : Promise.resolve([]),
     hasPrincipalAddressesTable ? listPrincipalAddresses(db) : Promise.resolve([]),
@@ -426,15 +476,22 @@ async function loadErrandSections(): Promise<ErrandIndexSections | undefined> {
   const needsClock = watchRows.some((w) => w.next_check_at !== null) || unmatchedRows.length > 0;
   const clock = needsClock ? await safePrincipalClock() : undefined;
 
-  const watches: WatchIndexRow[] = watchRows.map((w) => ({
-    id: w.id,
-    title: stripUnsafeChars(w.site) || 'Watch',
-    site: stripUnsafeChars(w.site),
-    status: w.status,
-    nextCheckLabel: w.next_check_at && clock ? `Next ${formatPrincipalInstantWith(clock, w.next_check_at)}` : '',
-    boundsLabel: '',
-    href: `/browser/${encodeURIComponent(w.job_id)}`,
-  }));
+  const watches: WatchIndexRow[] = await Promise.all(
+    watchRows.map(async (w) => {
+      const pausedByPrincipal =
+        w.status === 'blocked' ? await isPrincipalPausedWatch(db, w.job_id, w.id, w.updated_at) : false;
+      return {
+        id: w.id,
+        title: stripUnsafeChars(w.site) || 'Watch',
+        site: stripUnsafeChars(w.site),
+        status: w.status,
+        statusLabel: w.status === 'blocked' && pausedByPrincipal ? 'paused' : w.status,
+        nextCheckLabel: w.next_check_at && clock ? `Next ${formatPrincipalInstantWith(clock, w.next_check_at)}` : '',
+        boundsLabel: '',
+        href: `/browser/${encodeURIComponent(w.job_id)}`,
+      };
+    }),
+  );
 
   const unmatchedReceipts: UnmatchedReceiptIndexRow[] = unmatchedRows.map((row) => ({
     id: row.id,
@@ -1088,7 +1145,6 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             if (!watchId || (op !== 'pause' && op !== 'cancel' && op !== 'rearm')) throw new InvalidSubmission();
             const db = getDb();
             if (!(await db.hasTable('gws_ea_browser_watches'))) return refuse(response);
-            const nowIso = new Date().toISOString();
 
             if (op === 'cancel') {
               const outcome = await db.transaction(async () => {
@@ -1136,9 +1192,15 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
 
             const expectedStatus: WatchStatus = op === 'pause' ? 'armed' : 'blocked';
             const nextStatus: WatchStatus = op === 'pause' ? 'blocked' : 'armed';
+            const nowMs = Date.now();
             const outcome = await db.transaction(async () => {
-              const existing = await db.get<{ id: string; status: WatchStatus }>(
-                'SELECT id, status FROM gws_ea_browser_watches WHERE id = ? AND job_id = ?',
+              const existing = await db.get<{
+                id: string;
+                status: WatchStatus;
+                bounds_json: string;
+                updated_at: string;
+              }>(
+                'SELECT id, status, bounds_json, updated_at FROM gws_ea_browser_watches WHERE id = ? AND job_id = ?',
                 watchId,
                 errandId,
               );
@@ -1146,10 +1208,26 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
               if (existing.status !== expectedStatus) {
                 return { kind: 'conflict' as const, status: existing.status };
               }
+              if (op === 'rearm') {
+                const pausedByPrincipal = await isPrincipalPausedWatch(db, errandId, watchId, existing.updated_at);
+                if (!pausedByPrincipal) {
+                  return { kind: 'host_blocked' as const, status: existing.status };
+                }
+              }
+              if (watchDeadlineExpired(existing.bounds_json, nowMs)) {
+                return { kind: 'expired' as const, status: existing.status };
+              }
+              const errandRow = (await db.hasTable('gws_ea_browser_errands'))
+                ? await db.get<{ control_epoch: number }>(
+                    'SELECT control_epoch FROM gws_ea_browser_errands WHERE id = ?',
+                    errandId,
+                  )
+                : undefined;
+              const transitionIso = nextMonotonicIso(existing.updated_at, nowMs);
               const res = await db.run(
                 'UPDATE gws_ea_browser_watches SET status = ?, updated_at = ? WHERE id = ? AND job_id = ? AND status = ?',
                 nextStatus,
-                nowIso,
+                transitionIso,
                 watchId,
                 errandId,
                 expectedStatus,
@@ -1162,10 +1240,38 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                 );
                 return { kind: 'conflict' as const, status: current?.status ?? existing.status };
               }
+              if (errandRow && (await db.hasTable('gws_ea_browser_errand_events'))) {
+                await db.run(
+                  'INSERT INTO gws_ea_browser_errand_events (id, errand_id, control_epoch, kind, actor, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                  `evt-${randomUUID()}`,
+                  errandId,
+                  errandRow.control_epoch,
+                  op === 'pause' ? 'watch_paused' : 'watch_rearmed',
+                  'principal',
+                  JSON.stringify({ watchId, watchUpdatedAt: transitionIso }),
+                  transitionIso,
+                );
+              }
               return { kind: 'updated' as const };
             });
             if (outcome.kind === 'not_found') {
               sendJson(response, 404, { ok: false, error: 'Watch not found.' });
+              return;
+            }
+            if (outcome.kind === 'host_blocked') {
+              sendJson(response, 409, {
+                ok: false,
+                error: 'Watch was blocked by the site and cannot be rearmed.',
+                status: outcome.status,
+              });
+              return;
+            }
+            if (outcome.kind === 'expired') {
+              sendJson(response, 409, {
+                ok: false,
+                error: 'Watch has passed its deadline and cannot be updated.',
+                status: outcome.status,
+              });
               return;
             }
             if (outcome.kind === 'conflict') {
@@ -1301,8 +1407,9 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
                             status: WatchStatus;
                             next_check_at: string | null;
                             site: string;
+                            updated_at: string;
                           }>(
-                            "SELECT id, status, next_check_at, site FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
+                            "SELECT id, status, next_check_at, site, updated_at FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('armed','awaiting_principal','checking','preparing','blocked') ORDER BY updated_at DESC LIMIT 1",
                             id,
                           )
                         : undefined,
@@ -1315,6 +1422,10 @@ export function createTakeoverPageHandler(options: TakeoverPageHandlerOptions): 
             ? {
                 watchId: sleepingWatchRow.id,
                 status: sleepingWatchRow.status,
+                pausedByPrincipal:
+                  sleepingWatchRow.status === 'blocked'
+                    ? await isPrincipalPausedWatch(db, id, sleepingWatchRow.id, sleepingWatchRow.updated_at)
+                    : false,
                 boundsLabel: stripUnsafeChars(sleepingWatchRow.site),
                 nextCheckLabel: clock ? formatPrincipalInstantWith(clock, sleepingWatchRow.next_check_at) : '',
               }

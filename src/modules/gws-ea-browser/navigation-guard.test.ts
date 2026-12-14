@@ -176,7 +176,7 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
     expect(await pause('popup', 'https://site-b.example/oauth')).toBe('refused');
     expect(await pause('main', 'https://site-a.example/submit', 'POST')).toBe('refused');
 
-    // Guest errands remain exempt between operations.
+    // Guest errands remain exempt between operations, including hosts without a registrable domain.
     const guestFixture = makeNavigationFixture({ main: { type: 'page' } }, 'https://site-a.example/');
     await documentGate(guestFixture.browser);
     await coverPageTargets(guestFixture.page, async () => undefined);
@@ -186,6 +186,9 @@ describe('LeanNavigationGuard profile-scoped site leases between operations and 
       async () => undefined,
     );
     expect(await guestFixture.pause('main', 'https://site-b.example/')).toBe('continued');
+    expect(await guestFixture.pause('main', 'http://127.0.0.1:8080/status')).toBe('continued');
+    expect(await guestFixture.pause('main', 'http://localhost:3000/')).toBe('continued');
+    expect(await guestFixture.pause('main', 'http://127.0.0.1:8080/submit', 'POST')).toBe('refused');
   });
 
   it('enforces site lease acquisition on popup main documents during operations while keeping child frames exempt', async () => {
