@@ -765,6 +765,7 @@ export const settleHoldPrincipalGuard = defineGuardedAction({
 });
 
 interface RecordedDisposal {
+  readonly createdAt: string;
   readonly effectAttemptId?: string;
   readonly reconcileIntentIds?: readonly string[];
 }
@@ -776,8 +777,8 @@ async function findDisposalByApproval(
   disposition: 'already_submitted' | 'did_not_submit',
   expectedAttemptId?: string,
 ): Promise<RecordedDisposal | undefined> {
-  const latest = await db.get<{ payload_json: string }>(
-    "SELECT payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
+  const latest = await db.get<{ payload_json: string; created_at: string }>(
+    "SELECT payload_json, created_at FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
     errandId,
   );
   if (!latest) return undefined;
@@ -792,6 +793,7 @@ async function findDisposalByApproval(
         ? rawReconcileIds
         : undefined;
     return {
+      createdAt: latest.created_at,
       ...(typeof parsed.effect_attempt_id === 'string' ? { effectAttemptId: parsed.effect_attempt_id } : {}),
       ...(reconcileIntentIds !== undefined ? { reconcileIntentIds } : {}),
     };
@@ -805,7 +807,7 @@ async function captureAttemptPaymentIntentIds(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
   attemptId?: string,
-  options?: { readonly exactAttemptOnly?: boolean },
+  options?: { readonly createdAtCeiling?: string },
 ): Promise<readonly string[]> {
   if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
   const jobIds = await resolveErrandJobIds(db, errand);
@@ -821,13 +823,23 @@ async function captureAttemptPaymentIntentIds(
       return boundIntent.state === 'unconfirmed' || boundIntent.state === 'revoking' ? [boundIntent.id] : [];
     }
   }
-  if (options?.exactAttemptOnly) return [];
-  const rows = await db.all<{ id: string }>(
-    `SELECT id FROM gws_ea_browser_payment_intents
-     WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
-     ORDER BY created_at DESC`,
-    ...jobIds,
-  );
+  const rows =
+    options?.createdAtCeiling !== undefined
+      ? await db.all<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders})
+             AND state IN ('unconfirmed', 'revoking')
+             AND created_at <= ?
+           ORDER BY created_at DESC`,
+          ...jobIds,
+          options.createdAtCeiling,
+        )
+      : await db.all<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${placeholders}) AND state IN ('unconfirmed', 'revoking')
+           ORDER BY created_at DESC`,
+          ...jobIds,
+        );
   return rows.map((row) => row.id);
 }
 
@@ -904,7 +916,7 @@ export async function applyPrincipalHoldSettlement(input: {
             db,
             current,
             input.expectedAttemptId ?? recordedDisposal.effectAttemptId,
-            { exactAttemptOnly: true },
+            { createdAtCeiling: recordedDisposal.createdAt },
           );
   }
 

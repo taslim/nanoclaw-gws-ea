@@ -556,7 +556,11 @@ async function finishBrowserJobCancellationInternal(
       const leaseWaitingJobs = (await db.hasTable('gws_ea_browser_site_leases'))
         ? await new SiteLeaseStore(db).release(result.job.id)
         : [];
-      const allWaitingJobs = [...new Set([...baseWaiters, ...leaseWaitingJobs])];
+      const currentPendingWaiters =
+        configEpoch === cancellationConfigEpoch
+          ? (pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [])
+          : [];
+      const allWaitingJobs = [...new Set([...currentPendingWaiters, ...baseWaiters, ...leaseWaitingJobs])];
       if (configEpoch === cancellationConfigEpoch) {
         pendingCancellationCleanup.set(result.job.id, {
           job: result.job,
@@ -564,14 +568,32 @@ async function finishBrowserJobCancellationInternal(
           ...(running !== undefined ? { running } : {}),
         });
       }
+      const wokenWaiters = new Set<string>();
       if (queue) {
-        await queue.wakeWaiters(allWaitingJobs, `cancel:${result.job.id}`);
+        let toWake = allWaitingJobs;
+        while (toWake.length > 0) {
+          await queue.wakeWaiters(toWake, `cancel:${result.job.id}`);
+          for (const waiter of toWake) wokenWaiters.add(waiter);
+          if (configEpoch !== cancellationConfigEpoch) break;
+          const latestWaiters = pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [];
+          toWake = latestWaiters.filter((waiter) => !wokenWaiters.has(waiter));
+        }
       }
       if (configEpoch === cancellationConfigEpoch) {
-        pendingCancellationCleanup.delete(result.job.id);
-        clearCancellationCleanupRetry(result.job.id);
+        const latestWaiters = pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [];
+        const remainingWaiters = queue ? latestWaiters.filter((waiter) => !wokenWaiters.has(waiter)) : [];
+        if (remainingWaiters.length > 0) {
+          pendingCancellationCleanup.set(result.job.id, {
+            job: result.job,
+            waitingJobs: remainingWaiters,
+            ...(running !== undefined ? { running } : {}),
+          });
+        } else {
+          pendingCancellationCleanup.delete(result.job.id);
+          clearCancellationCleanupRetry(result.job.id);
+        }
       }
-      finalWaitingJobs = allWaitingJobs;
+      finalWaitingJobs = [...new Set([...allWaitingJobs, ...wokenWaiters])];
     })(),
   ]);
   const teardownFailed = cleanup[2].status === 'rejected';
