@@ -42,7 +42,8 @@ import {
 } from './cancel.js';
 import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import type { BrowserStopCause } from './operational-codes.js';
-import { BrowserStore, type BrowserRequest } from './db.js';
+import { BrowserStore, type BrowserJob, type BrowserRequest } from './db.js';
+import { ErrandControlCoordinator } from './errands.js';
 import {
   credentialAttempts,
   line,
@@ -63,6 +64,7 @@ import {
   assertBrowserSecretDiagnosticsSafe,
   executeFillSecret,
   resolveErrandIdentityContext,
+  sameNativeCredentialBinding,
   settleFilledSecrets,
   validateFillSecret,
   withCredentialPageGuard,
@@ -250,22 +252,44 @@ const agentActor = (session: Session): GuardActor => ({
  * decision, as an inconclusive purchase does: the delegator asks, and the
  * principal confirms on their own card, knowing what may have happened.
  */
+async function findExistingBrowserJob(idOrThread: string): Promise<BrowserJob | undefined> {
+  const db = getDb();
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const coordinator = new ErrandControlCoordinator(db);
+    const errand = (await coordinator.getErrand(idOrThread)) ?? (await coordinator.getErrandByThread(idOrThread));
+    if (errand) {
+      return {
+        id: errand.id,
+        thread_id: errand.thread_id,
+        browser_session_id: errand.browser_session_id ?? '',
+        source_agent_group_id: errand.source_agent_group_id,
+        cancelled: errand.controller === 'cancelled' ? 1 : 0,
+        created_at: errand.created_at,
+        updated_at: errand.updated_at,
+      };
+    }
+  }
+  return new BrowserStore(db).getJob(idOrThread);
+}
+
 async function credentialJobAvailable(attempt: CredentialAttempt): Promise<boolean> {
-  const job = await new BrowserStore().getJob(attempt.job_id);
+  const job = await findExistingBrowserJob(attempt.job_id);
   const session = job && (await getSession(job.browser_session_id));
-  const source = errandSource(attempt.job_id);
+  const source = job?.source_agent_group_id ?? errandSource(attempt.job_id);
   return Boolean(
     job &&
     !job.cancelled &&
     session?.status === 'active' &&
-    session.thread_id === attempt.job_id &&
+    (session.thread_id === job.thread_id || session.thread_id === attempt.job_id) &&
     source &&
     (await hasBrowserAccess(source)),
   );
 }
 
 async function mayReleaseCredential(caller: string, attempt: CredentialAttempt): Promise<boolean> {
-  if (errandSource(attempt.job_id) === caller) return true;
+  const job = await findExistingBrowserJob(attempt.job_id);
+  const owner = job?.source_agent_group_id ?? errandSource(attempt.job_id);
+  if (owner === caller) return true;
   return (await isMainAgentGroup(caller)) && !(await credentialJobAvailable(attempt));
 }
 
@@ -304,8 +328,10 @@ async function credentialReleaseRequest(
   )
     throw invalidArgs(credentialAuthorityMessage('releaseFields'));
   const attempt = await attempts.get(authority);
-  if (!attempt || attempt.job_id !== thread || !RELEASABLE_PHASES.includes(attempt.phase))
-    return { status: 'not_releasable' };
+  const resolved = await findExistingBrowserJob(thread);
+  const matchesThread =
+    attempt !== undefined && (attempt.job_id === thread || (resolved !== undefined && attempt.job_id === resolved.id));
+  if (!attempt || !matchesThread || !RELEASABLE_PHASES.includes(attempt.phase)) return { status: 'not_releasable' };
   const payload = { attemptId: attempt.id, jobId: attempt.job_id };
   const decision = await guard(credentialReleaseGuard, { actor: agentActor(session), payload });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
@@ -768,13 +794,8 @@ async function bindGroup(
 }
 
 /** Nothing the browser chose may move between the binding and the disclosure; enabling a control is not a move. */
-const sameBinding = (left: CredentialGroup, right: CredentialGroup): boolean => {
-  const shape = (group: CredentialGroup): string =>
-    JSON.stringify(group.native, (key: string, value: unknown) =>
-      key === 'readonly' || key === 'disabled' || key === 'required' ? undefined : value,
-    );
-  return shape(left) === shape(right);
-};
+const sameBinding = (left: CredentialGroup, right: CredentialGroup): boolean =>
+  sameNativeCredentialBinding(left.native, right.native);
 
 // ---------------------------------------------------------------- the website's response
 
@@ -978,6 +999,7 @@ async function activateWithin(
       // A controlled form commonly enables its submit control only after its own state has the values.
       const until = Date.now() + Math.min(3_000, Math.max(0, context.remaining() - 2_000));
       for (;;) {
+        if (secrets.length > 0) assertBrowserSecretDiagnosticsSafe();
         activation = await activateNativeCredentialControl(group.frame, group.native, values, context.assertActive);
         if (activation !== 'disabled' || Date.now() >= until) break;
         await sleep(100);

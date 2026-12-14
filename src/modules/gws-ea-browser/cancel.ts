@@ -389,14 +389,16 @@ export async function cancelBrowserJobInTransaction(
     };
   }
 
+  let releasedErrandWaiters: readonly string[] = [];
   if (await store.db.hasTable('gws_ea_browser_errands')) {
-    await store.db.run(
-      `UPDATE gws_ea_browser_errands
-       SET controller = 'cancelled', principal_profile_lease = NULL, waiting_for_profile = 0, hold_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND controller NOT IN ('completed','cancelled')`,
-      at,
-      job.id,
-    );
+    const cancelledErrand = await new ErrandControlCoordinator(store.db).cancelErrand({
+      errandId: job.id,
+      callerAgentGroupId: owner ?? job.source_agent_group_id,
+      isPrincipal: true,
+    });
+    if (cancelledErrand.ok) {
+      releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+    }
   }
   if (await store.db.hasTable('gws_ea_browser_jobs')) {
     await store.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, job.id);
@@ -410,7 +412,7 @@ export async function cancelBrowserJobInTransaction(
       status: 'cancelled',
       thread,
       job,
-      waitingJobs: [],
+      waitingJobs: releasedErrandWaiters,
       withdrawnCards,
       ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
       settledTakeover,
@@ -423,7 +425,7 @@ export async function cancelBrowserJobInTransaction(
     status: 'cancelled',
     thread,
     job,
-    waitingJobs: leaseWaitingJobs,
+    waitingJobs: [...new Set([...leaseWaitingJobs, ...releasedErrandWaiters])],
     withdrawnCards,
     ...(revokingPaymentIntents.length ? { revokingPaymentIntents } : {}),
   };
@@ -653,18 +655,21 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
     if (!job || job.cancelled || !job.cancel_requested || (await unresolvedWork(db, jobId))) return undefined;
     const at = new Date().toISOString();
     await db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, jobId);
+    let releasedErrandWaiters: readonly string[] = [];
     if (await db.hasTable('gws_ea_browser_errands')) {
-      await db.run(
-        "UPDATE gws_ea_browser_errands SET controller = 'cancelled', principal_profile_lease = NULL, waiting_for_profile = 0, updated_at = ? WHERE id = ?",
-        at,
-        jobId,
-      );
+      const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
+        errandId: jobId,
+        callerAgentGroupId: job.source_agent_group_id,
+        isPrincipal: true,
+      });
+      if (cancelledErrand.ok) releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
     }
+    const releasedLeases = await new SiteLeaseStore(db).release(jobId);
     return {
       status: 'cancelled',
       thread: job.thread_id,
       job: { ...job, cancelled: 1 },
-      waitingJobs: await new SiteLeaseStore(db).release(jobId),
+      waitingJobs: [...new Set([...releasedLeases, ...releasedErrandWaiters])],
     };
   });
   if (result) await finishBrowserJobCancellation(result, queue);

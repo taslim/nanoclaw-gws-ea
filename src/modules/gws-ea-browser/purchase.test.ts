@@ -29,7 +29,7 @@ vi.mock('../../container-runner.js', () => ({
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
 
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { setDeliveryAdapter } from '../../delivery.js';
+import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
@@ -90,6 +90,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
   let browserSession: Session;
   let errandId: string;
   let job: BrowserJob;
+  let previousAdapter: ChannelDeliveryAdapter | undefined;
 
   beforeEach(async () => {
     fs.rmSync(root, { recursive: true, force: true });
@@ -130,7 +131,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       resolved_at: now,
     });
     await bindVerifiedPrincipalUser(PRINCIPAL, now);
-    setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
+    previousAdapter = setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
 
     await resolveSession('main', 'dm-principal', null, 'agent-shared');
     browserSession = (await resolveSystemSession('browser', 'system:browser:errand-tix')).session;
@@ -161,6 +162,12 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
 
   afterEach(async () => {
     configurePaymentJudgeModelForTests(undefined);
+    if (previousAdapter) {
+      setDeliveryAdapter(previousAdapter);
+      previousAdapter = undefined;
+    }
+    delete process.env.GWS_EA_BROWSER_ROOT;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await closeDb();
   });
@@ -307,12 +314,13 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
   let browser: Browser;
   let fixtureServer: HttpsServer;
   let fixtureProxy: HttpServer;
-  let certDir: string;
+  let certDir: string | undefined;
   const sockets = new Set<Duplex>();
   let page: Page;
   let browserSession: Session;
   let errandId: string;
   let job: BrowserJob;
+  let previousAdapter: ChannelDeliveryAdapter | undefined;
   let checkoutTotal = '27.72';
   let includeUnallowlistedCardFrame = false;
   let submittedBodies: string[] = [];
@@ -448,7 +456,7 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     await browser?.close();
     await new Promise<void>((resolve) => fixtureProxy?.close(() => resolve()));
     await new Promise<void>((resolve) => fixtureServer?.close(() => resolve()));
-    fs.rmSync(certDir, { recursive: true, force: true });
+    if (certDir) fs.rmSync(certDir, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   });
 
@@ -494,7 +502,7 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
       resolved_at: now,
     });
     await bindVerifiedPrincipalUser(PRINCIPAL, now);
-    setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
+    previousAdapter = setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
 
     await resolveSession('main', 'dm-principal', null, 'agent-shared');
     browserSession = (await resolveSystemSession('browser', 'system:browser:errand-books')).session;
@@ -537,6 +545,12 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     disposeProvider = undefined;
     configurePaymentJudgeModelForTests(undefined);
     await page?.context().close();
+    if (previousAdapter) {
+      setDeliveryAdapter(previousAdapter);
+      previousAdapter = undefined;
+    }
+    delete process.env.GWS_EA_BROWSER_ROOT;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await closeDb();
   });
@@ -709,7 +723,10 @@ describe.skipIf(!chromePath)('lean pay tool end-to-end in real Chromium on arbit
     });
     const seen2 = await observePage(page);
     const submitRef2 = findSubmitRef(seen2.snapshot, 'Pay $27.72');
-    configurePaymentJudgeModelForTests(makeJudgeVerdict({ visible_total: '27.72', visible_currency: 'USD' }));
+    // Use realistic live Haiku `verdict: "confirm"` on pay_or_charge for both pre- and post-approval verification.
+    configurePaymentJudgeModelForTests(
+      makeJudgeVerdict({ visible_total: '$27.72', visible_currency: 'USD', verdict: 'confirm' }),
+    );
     await executeBrowserPurchase(
       makeLiveContext('req-start-2'),
       validatePurchaseRequest({

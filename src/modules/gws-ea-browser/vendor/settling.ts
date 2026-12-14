@@ -33,7 +33,7 @@ export interface SettleOutcome {
   readonly elapsedMs: number;
 }
 
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+export function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
@@ -46,6 +46,28 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
     };
     signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | undefined> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => finish(() => resolve(undefined));
+    const timer = setTimeout(() => finish(() => resolve(undefined)), ms);
+    timer.unref?.();
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => finish(() => resolve(value)),
+      (error) => finish(() => reject(error)),
+    );
   });
 }
 
@@ -114,7 +136,7 @@ export async function waitForCompletion<T>(
     }
 
     if (navigationWait) {
-      await Promise.race([navigationWait, abortableDelay(loadCapMs, options.signal)]);
+      await raceWithTimeout(navigationWait, loadCapMs, options.signal);
     }
 
     if (inflight.size > 0 && !options.signal?.aborted && !page.isClosed()) {
@@ -126,11 +148,11 @@ export async function waitForCompletion<T>(
         };
         checkDrained();
       });
-      await Promise.race([drainPromise, abortableDelay(requestCapMs, options.signal)]);
+      await raceWithTimeout(drainPromise, requestCapMs, options.signal);
       pendingRequestsTimedOut = !drained && inflight.size > 0;
     }
 
-    if (!options.signal?.aborted && !page.isClosed()) {
+    if (!options.signal?.aborted && !page.isClosed() && (navigated || pendingRequestsTimedOut || settleMs > 0)) {
       await abortableDelay(settleMs, options.signal);
     }
     return { value, navigated, pendingRequestsTimedOut };
@@ -191,12 +213,12 @@ export async function waitForStableDom(page: Page, options: WaitForStableDomOpti
 
   /* eslint-disable no-catch-all/no-catch-all -- navigation mid-observer resolves cleanly without aborting action */
   try {
-    const evalPromise = page.evaluate(script) as Promise<boolean>;
-    const raced = await Promise.race([
-      evalPromise.then((settled) => Boolean(settled)),
-      abortableDelay(capMs + 250, options.signal).then(() => false),
-    ]);
-    return raced;
+    const evalPromise = (page.evaluate(script) as Promise<boolean>).then(
+      (settled) => Boolean(settled),
+      () => false,
+    );
+    const raced = await raceWithTimeout(evalPromise, capMs + 250, options.signal);
+    return raced === true;
   } catch {
     return false;
   }

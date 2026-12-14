@@ -1,6 +1,7 @@
 import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
-import type { BrowserJudgeVerdict, PinnedHandleSnapshot } from './judge.js';
+import type { BrowserErrandMandate } from './errands.js';
+import type { BrowserJudgeVerdict, PinnedHandleSnapshot, TargetBox } from './judge.js';
 import type { BrowserRef } from './observe.js';
 import type { PaymentRecurringTerms } from './payment-provider.js';
 
@@ -102,7 +103,7 @@ export function recurringCadence(recurring: PaymentRecurringTerms): string {
 }
 
 /**
- * Extracts positive authorization terms from stored `PaymentFacts` (or legacy `PurchaseFacts` JSON in DB).
+ * Extracts positive authorization terms from stored `PaymentFacts`.
  * Returns undefined for zero/negative amounts or unsupported currencies.
  */
 export function resolvedPaymentTerms(facts: PaymentFacts): ResolvedPaymentAuthorizationTerms | undefined {
@@ -117,7 +118,59 @@ export function resolvedPaymentTerms(facts: PaymentFacts): ResolvedPaymentAuthor
   };
 }
 
-/** Normalizes both lean `PaymentFacts` and older serialized `facts_json` rows in `gws_ea_browser_payment_intents`. */
+function parseTargetBox(raw: unknown): TargetBox | null | undefined {
+  if (raw === null) return null;
+  if (
+    !isRecord(raw) ||
+    typeof raw.x !== 'number' ||
+    typeof raw.y !== 'number' ||
+    typeof raw.width !== 'number' ||
+    typeof raw.height !== 'number' ||
+    !Number.isFinite(raw.x) ||
+    !Number.isFinite(raw.y) ||
+    !Number.isFinite(raw.width) ||
+    !Number.isFinite(raw.height)
+  ) {
+    return undefined;
+  }
+  return { x: raw.x, y: raw.y, width: raw.width, height: raw.height };
+}
+
+export function parsePinnedHandleSnapshot(raw: unknown): PinnedHandleSnapshot | undefined {
+  if (!isRecord(raw)) return undefined;
+  if (
+    typeof raw.navigationEpoch !== 'number' ||
+    !Number.isFinite(raw.navigationEpoch) ||
+    typeof raw.documentLoaderId !== 'string' ||
+    typeof raw.frameUrl !== 'string' ||
+    typeof raw.tag !== 'string' ||
+    typeof raw.role !== 'string' ||
+    typeof raw.accessibleName !== 'string' ||
+    typeof raw.href !== 'string' ||
+    typeof raw.formAction !== 'string' ||
+    typeof raw.textContentHash !== 'string' ||
+    typeof raw.digest !== 'string'
+  ) {
+    return undefined;
+  }
+  const box = parseTargetBox(raw.box);
+  if (box === undefined) return undefined;
+  return {
+    navigationEpoch: raw.navigationEpoch,
+    documentLoaderId: raw.documentLoaderId,
+    frameUrl: raw.frameUrl,
+    tag: raw.tag,
+    role: raw.role,
+    accessibleName: raw.accessibleName,
+    href: raw.href,
+    formAction: raw.formAction,
+    textContentHash: raw.textContentHash,
+    box,
+    digest: raw.digest,
+  };
+}
+
+/** Normalizes serialized `PaymentFacts` rows in `gws_ea_browser_payment_intents`. */
 export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
   let parsed: unknown;
   try {
@@ -187,6 +240,7 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
         ? generic.platform
         : undefined;
   const cancellationTerms = typeof parsed.cancellationTerms === 'string' ? parsed.cancellationTerms : undefined;
+  const pinnedTargetDigest = parsePinnedHandleSnapshot(parsed.pinnedTargetDigest);
   return {
     ...(typeof parsed.flowId === 'string' ? { flowId: parsed.flowId } : {}),
     site: parsed.site,
@@ -203,9 +257,7 @@ export function parseStoredPaymentFacts(raw: string): PaymentFacts | undefined {
     typeof parsed.targetRef.generation === 'number'
       ? { targetRef: { ref: parsed.targetRef.ref, generation: parsed.targetRef.generation } }
       : {}),
-    ...(isRecord(parsed.pinnedTargetDigest)
-      ? { pinnedTargetDigest: parsed.pinnedTargetDigest as unknown as PinnedHandleSnapshot }
-      : {}),
+    ...(pinnedTargetDigest ? { pinnedTargetDigest } : {}),
     ...(typeof parsed.controlEpoch === 'number' ? { controlEpoch: parsed.controlEpoch } : {}),
     ...(typeof parsed.mandateRevision === 'number' ? { mandateRevision: parsed.mandateRevision } : {}),
     ...(platform ? { platform } : {}),
@@ -285,8 +337,109 @@ export function parseDeclaredPaymentSummary(raw: unknown): DeclaredPaymentSummar
 }
 
 /**
+ * Deterministic check verifying a payment amount against an errand's spend mandate (`none` or `up_to` cap).
+ */
+export function checkSpendMandateAllowance(
+  mandate: BrowserErrandMandate,
+  expected: { readonly currency: string; readonly totalMinor: number; readonly totalText?: string },
+): { readonly ok: true } | { readonly ok: false; readonly reason: 'spend_forbidden'; readonly detail: string } {
+  if (mandate.spend.mode === 'none') {
+    return { ok: false, reason: 'spend_forbidden', detail: PAY_MESSAGES.spendForbiddenShort };
+  }
+  if (mandate.spend.mode === 'up_to') {
+    const currency = expected.currency.toUpperCase();
+    const capCurrency = mandate.spend.currency.toUpperCase();
+    if (currency !== capCurrency || expected.totalMinor > mandate.spend.maxMinor) {
+      const display =
+        expected.totalText ??
+        (currencyExponent(currency) !== undefined
+          ? formatMoney(expected.totalMinor, currency)
+          : String(expected.totalMinor));
+      return {
+        ok: false,
+        reason: 'spend_forbidden',
+        detail: PAY_MESSAGES.spendCeilingExceeded(display, currency, mandate.spend.maxMinor, capCurrency),
+      };
+    }
+  }
+  return { ok: true };
+}
+
+const UNAMBIGUOUS_CURRENCY_SYMBOLS: ReadonlyArray<readonly [string, ReadonlySet<string>]> = [
+  ['€', new Set(['EUR'])],
+  ['£', new Set(['GBP'])],
+  ['₦', new Set(['NGN'])],
+  ['¥', new Set(['JPY', 'CNY'])],
+  ['₹', new Set(['INR'])],
+  ['₩', new Set(['KRW'])],
+];
+
+const NON_DOLLAR_CURRENCIES: ReadonlySet<string> = new Set([
+  'EUR',
+  'GBP',
+  'NGN',
+  'JPY',
+  'CNY',
+  'INR',
+  'KRW',
+  'CHF',
+  'SEK',
+  'NOK',
+  'DKK',
+  'PLN',
+  'ZAR',
+]);
+
+function detectConflictingCurrencyHint(visibleTotal: string, expectedCurrency: string): string | undefined {
+  for (const [symbol, allowed] of UNAMBIGUOUS_CURRENCY_SYMBOLS) {
+    if (visibleTotal.includes(symbol) && !allowed.has(expectedCurrency)) return symbol;
+  }
+  if (visibleTotal.includes('$') && NON_DOLLAR_CURRENCIES.has(expectedCurrency)) return '$';
+  for (const match of visibleTotal.matchAll(/\b([A-Z]{3})\b/gu)) {
+    const code = match[1];
+    if (code && SUPPORTED_CURRENCIES.has(code) && code !== expectedCurrency) return code;
+  }
+  return undefined;
+}
+
+function parseVisibleTotalMinor(visibleTotal: string, currency: string): number | undefined {
+  const precision = currencyExponent(currency);
+  if (precision === undefined) return undefined;
+  const match = /\d(?:[\d.,\s\u00A0']*\d)?/u.exec(visibleTotal);
+  if (!match) return undefined;
+  const token = match[0].replace(/[\s\u00A0']/gu, '');
+  const dotIdx = token.lastIndexOf('.');
+  const commaIdx = token.lastIndexOf(',');
+
+  let normalized: string;
+  if (dotIdx !== -1 && commaIdx !== -1) {
+    if (commaIdx > dotIdx) {
+      // European format: 1.234,50 -> 1234.50
+      normalized = `${token.slice(0, commaIdx).replace(/[.,]/gu, '')}.${token.slice(commaIdx + 1)}`;
+    } else {
+      // US/UK format: 1,234.50 -> 1234.50
+      normalized = `${token.slice(0, dotIdx).replace(/[.,]/gu, '')}.${token.slice(dotIdx + 1)}`;
+    }
+  } else if (commaIdx !== -1) {
+    const parts = token.split(',');
+    const tail = parts[parts.length - 1] ?? '';
+    const isThousandsGrouping = parts.length > 2 || (tail.length === 3 && precision !== 3);
+    normalized = isThousandsGrouping ? parts.join('') : `${parts.slice(0, -1).join('')}.${tail}`;
+  } else if (dotIdx !== -1) {
+    const parts = token.split('.');
+    const tail = parts[parts.length - 1] ?? '';
+    const isThousandsGrouping = parts.length > 2 || (precision === 0 && tail.length === 3);
+    normalized = isThousandsGrouping ? parts.join('') : `${parts.slice(0, -1).join('')}.${tail}`;
+  } else {
+    normalized = token;
+  }
+  return amountToMinor(normalized, currency);
+}
+
+/**
  * Deterministic check verifying a judge verdict's structured payment fields against declared/approved terms.
- * Catches total increases, currency changes, and undisclosed recurring subscriptions even if the verdict said `allow`.
+ * Fails closed on missing verdicts, unparseable visible totals, currency mismatches, total increases,
+ * and undisclosed recurring subscriptions.
  */
 export function checkPaymentVerdictAlignment(
   verdict: BrowserJudgeVerdict | undefined,
@@ -296,7 +449,13 @@ export function checkPaymentVerdictAlignment(
     readonly recurring?: PaymentRecurringTerms;
   },
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string; readonly detail: string } {
-  if (!verdict) return { ok: true };
+  if (!verdict) {
+    return {
+      ok: false,
+      reason: 'judge_unavailable',
+      detail: 'Checkout visual verification did not return a structured verdict.',
+    };
+  }
   if (verdict.recurring_terms_visible === true && !expected.recurring) {
     return {
       ok: false,
@@ -304,24 +463,39 @@ export function checkPaymentVerdictAlignment(
       detail: 'Checkout shows recurring billing terms that were not declared or approved.',
     };
   }
+  const expectedCurrency = expected.currency.toUpperCase();
   const visibleCurrency =
     typeof verdict.visible_currency === 'string' ? verdict.visible_currency.trim().toUpperCase() : '';
-  if (/^[A-Z]{3}$/u.test(visibleCurrency) && visibleCurrency !== expected.currency.toUpperCase()) {
+  if (/^[A-Z]{3}$/u.test(visibleCurrency) && visibleCurrency !== expectedCurrency) {
     return {
       ok: false,
       reason: 'currency_drift',
-      detail: `Checkout currency (${visibleCurrency}) does not match declared currency (${expected.currency.toUpperCase()}).`,
+      detail: `Checkout currency (${visibleCurrency}) does not match declared currency (${expectedCurrency}).`,
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
   if (visibleTotal) {
-    const cleaned = visibleTotal.replace(/[^0-9.]/gu, '');
-    const parsedMinor = cleaned ? amountToMinor(cleaned, expected.currency) : undefined;
-    if (parsedMinor !== undefined && parsedMinor > expected.totalMinor) {
+    const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
+    if (conflicting) {
+      return {
+        ok: false,
+        reason: 'currency_drift',
+        detail: `Checkout total (${visibleTotal}) uses ${conflicting}, which does not match declared currency (${expectedCurrency}).`,
+      };
+    }
+    const parsedMinor = parseVisibleTotalMinor(visibleTotal, expectedCurrency);
+    if (parsedMinor === undefined) {
+      return {
+        ok: false,
+        reason: 'unparseable_total',
+        detail: `Checkout total (${visibleTotal}) could not be parsed for ${expectedCurrency}.`,
+      };
+    }
+    if (parsedMinor > expected.totalMinor) {
       return {
         ok: false,
         reason: 'total_increased',
-        detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expected.currency)} ${expected.currency.toUpperCase()}).`,
+        detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
       };
     }
   }
@@ -346,6 +520,7 @@ export const PAY_MESSAGES = {
   invalidDeliveryWindow: 'delivery_window must have start and end calendar dates.',
   invertedDeliveryWindow: 'delivery_window.start must not be after delivery_window.end.',
   approvalNotHeld: 'Payment approval could not be held.',
+  paymentNoLongerActive: 'Payment request is no longer active.',
   spendForbiddenDetail:
     'This errand forbids spending (spend mode is none). Collect payment instructions or ask the principal via request_principal.',
   spendForbiddenShort: 'This errand forbids spending.',

@@ -25,7 +25,7 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }
 import { reactionAnswer } from '../../channels/answers.js';
 import { resolveQuestionRender } from '../../channels/question-render-registry.js';
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { setDeliveryAdapter } from '../../delivery.js';
+import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { handleApprovalsResponse } from '../approvals/response-handler.js';
@@ -62,7 +62,12 @@ import {
   verifyCheckoutBeforePaymentCommit,
   type StartPaymentIntentHooks,
 } from './payment-orchestrator.js';
-import { PAYMENT_CARD_LIFE_MS, PAYMENT_FLOW_ID, type PaymentFacts } from './payment-types.js';
+import {
+  checkPaymentVerdictAlignment,
+  PAYMENT_CARD_LIFE_MS,
+  PAYMENT_FLOW_ID,
+  type PaymentFacts,
+} from './payment-types.js';
 import * as noticesModule from './notices.js';
 import { sweepBrowserStartup } from './start-sweep.js';
 import { log } from '../../log.js';
@@ -140,6 +145,8 @@ describe('payment-orchestrator', () => {
   let job: BrowserJob;
   let sentCards: Array<{ platformId: string; content: string }>;
 
+  let previousAdapter: ChannelDeliveryAdapter | undefined;
+
   beforeEach(async () => {
     clearProvider();
     fs.rmSync(root, { recursive: true, force: true });
@@ -182,7 +189,7 @@ describe('payment-orchestrator', () => {
     await bindVerifiedPrincipalUser(PRINCIPAL, now);
 
     sentCards = [];
-    setDeliveryAdapter({
+    previousAdapter = setDeliveryAdapter({
       deliver: vi.fn(async (_ch, platformId, _thread, _sender, content) => {
         sentCards.push({ platformId, content });
         return `msg-${sentCards.length}`;
@@ -199,8 +206,15 @@ describe('payment-orchestrator', () => {
   });
 
   afterEach(async () => {
+    await stopPaymentPoller();
     vi.useRealTimers();
     clearProvider();
+    if (previousAdapter) {
+      setDeliveryAdapter(previousAdapter);
+      previousAdapter = undefined;
+    }
+    delete process.env.GWS_EA_BROWSER_ROOT;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await closeDb();
   });
@@ -1468,8 +1482,64 @@ describe('payment-orchestrator', () => {
     expect(writtenNotices.some((c) => c.includes('"reason":"provider_disconnected"'))).toBe(true);
     expect(await getDb().get('SELECT state FROM gws_ea_browser_site_leases WHERE job_id = ?', job.id)).toBeUndefined();
 
-    // stopPaymentPoller awaits cleanly and marks poller stopped until restarted.
+    // stopPaymentPoller clears the background timer and prevents further scheduled ticks.
+    vi.useFakeTimers();
+    pollAuthorization.mockClear();
     startPaymentPoller(queue, hooks.enqueueCommit);
     await stopPaymentPoller();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pollAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('hardens checkPaymentVerdictAlignment across live Haiku confirm verdicts, European totals, symbols, and unparseable totals', () => {
+    const baseVerdict = {
+      observed_action: 'pay_or_charge' as const,
+      aria_matches_visual: true,
+      prompt_injection_detected: false,
+      verdict: 'confirm' as const,
+      reason: 'Checkout matches declared merchant and total.',
+      recurring_terms_visible: false,
+    };
+
+    expect(checkPaymentVerdictAlignment(undefined, { currency: 'USD', totalMinor: 2499 })).toMatchObject({
+      ok: false,
+      reason: 'judge_unavailable',
+    });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '€1.234,50', visible_currency: 'EUR' },
+        { currency: 'EUR', totalMinor: 123_450 },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '€1.234,51', visible_currency: 'EUR' },
+        { currency: 'EUR', totalMinor: 123_450 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'total_increased' });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '$1,234.50.', visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 123_450 },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '₦50,860', visible_currency: 'NGN' },
+        { currency: 'NGN', totalMinor: 5_086_000 },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '£24.99', visible_currency: null },
+        { currency: 'USD', totalMinor: 2499 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'currency_drift' });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: 'TBD at checkout', visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 2499 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
   });
 });

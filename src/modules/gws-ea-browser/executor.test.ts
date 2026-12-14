@@ -2,7 +2,7 @@
  * Real-Chromium & SQLite behavioral tests for the lean site-agnostic browser engine,
  * Playwright 1.64 native observation (* markers, aria-modal, hints, nonce delimiters,
  * selective JPEG + opt-in SoM), identity-scoped credential fills, typed atomic delegation,
- * reconciliation + unknown-effect locks, disclosures, ModalState, and PR 2 FK migrations.
+ * reconciliation + unknown-effect locks, disclosures, ModalState, and errand FK migrations.
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -261,6 +261,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  setBrowserAdmissionReady(false);
   configureBrowserDelegateHooks({});
   await pageContext?.close();
   pageContext = undefined;
@@ -295,7 +296,7 @@ describe('lean browser validation & FK migration integrity', () => {
     ).toThrow();
   });
 
-  it('passes PRAGMA foreign_key_check after PR 2 FK repoint migration onto gws_ea_browser_errands', async () => {
+  it('passes PRAGMA foreign_key_check after errand FK repoint migration onto gws_ea_browser_errands', async () => {
     const db = getDb();
     const { errand } = await setupBrowserErrand({ id: 'errand-fk-check' });
     const at = new Date().toISOString();
@@ -743,18 +744,16 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
       { kind: 'decide', title: 'Accept terms?', summary: 'Terms checkbox required.', options: ['Accept', 'Cancel'] },
       browserSession,
     );
-    expect(reqDec.status === 'awaiting_principal' || reqDec.status === 'unavailable').toBe(true);
-    if (reqDec.status === 'awaiting_principal') {
-      const settled = await handleSettleBrowserHold(
-        {
-          errand_id: errandId,
-          disposition: 'answer_decision',
-          decision_id: String(reqDec.decision_id),
-          choice: 'Accept',
-        },
-        mainSession,
-      );
-      expect(settled).toMatchObject({ status: 'settled', errand_id: errandId });
-    }
+    expect(reqDec.status).toBe('awaiting_principal');
+    const settled = await handleSettleBrowserHold(
+      {
+        errand_id: errandId,
+        disposition: 'answer_decision',
+        decision_id: String(reqDec.decision_id),
+        choice: 'Accept',
+      },
+      mainSession,
+    );
+    expect(settled).toMatchObject({ status: 'settled', errand_id: errandId });
   });
 });

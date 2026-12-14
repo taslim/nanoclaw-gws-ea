@@ -178,9 +178,12 @@ async function observePayment(page: Page, checkout: CheckoutScope) {
   };
 }
 
-export async function readPaymentConfirmationBaseline(page: Page, checkout: CheckoutScope): Promise<Set<string>> {
-  const { confirmations } = await observePayment(page, checkout);
-  return new Set(confirmations.map((entry) => entry.reference));
+export async function readPaymentBaseline(
+  page: Page,
+  checkout: CheckoutScope,
+): Promise<{ readonly confirmations: Set<string>; readonly progress: PaymentProgress }> {
+  const { confirmations, progress } = await observePayment(page, checkout);
+  return { confirmations: new Set(confirmations.map((entry) => entry.reference)), progress };
 }
 
 export async function readPaymentConfirmations(
@@ -216,9 +219,7 @@ export async function waitForPaymentResult<T>(
   while (!page.isClosed() && !context.signal.aborted && context.remaining() > 0) {
     await context.assertActive();
     const { progress, confirmations } = await observePayment(page, checkout);
-    await context.assertActive();
     const placed = await receipt(confirmations);
-    await context.assertActive();
     if (placed) return { kind: 'placed', placed };
     if (progress.kind === 'declined') {
       if (before.kind !== 'quiet' || seen !== 'unsettled') return { kind: 'unconfirmed' };

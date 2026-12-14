@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import Ajv from 'ajv';
 
 import { BROWSER_STOP_CAUSE_SET, OPERATIONAL_CODES } from '../../../../src/modules/gws-ea-browser/operational-codes.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
+import './index.js';
 import {
   browser,
   BROWSER_REQUEST_TIMEOUT_MS,
@@ -14,6 +17,7 @@ import {
   watchPage,
 } from './gws-ea-browser.js';
 import { requestStatus } from './request-status.js';
+import { createMcpServer } from './server.js';
 import type { McpToolDefinition } from './types.js';
 
 beforeEach(() => initTestSessionDb());
@@ -72,19 +76,30 @@ const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]
 ];
 
 describe('the 6 lean browser tools', () => {
-  it('exposes exactly 6 tools with closed schemas and expected timeout', () => {
-    expect(BROWSER_TOOLS.map((t) => t.tool.name)).toEqual([
-      'browser',
-      'fill_credentials',
-      'pay',
-      'request_principal',
-      'watch_page',
-      'errand_report',
-    ]);
-    expect(BROWSER_REQUEST_TIMEOUT_MS).toBe(120_000);
-    for (const tool of BROWSER_TOOLS) {
-      expect(tool.tool.inputSchema.additionalProperties).toBe(false);
+  it('exposes exactly 6 tools through createMcpServer for the browser capability with closed schemas and expected timeout', async () => {
+    const server = createMcpServer(async (action) => action(), new Set(['browser']));
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'browser-tools-test', version: '1' });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      const listed = (await client.listTools()).tools;
+      expect(listed.map((t) => t.name).sort()).toEqual([
+        'browser',
+        'errand_report',
+        'fill_credentials',
+        'pay',
+        'request_principal',
+        'watch_page',
+      ]);
+      for (const tool of listed) {
+        expect(tool.inputSchema.additionalProperties).toBe(false);
+      }
+    } finally {
+      await client.close();
+      await server.close();
     }
+    expect(BROWSER_REQUEST_TIMEOUT_MS).toBe(120_000);
   });
 
   it('keeps native error provenance readable through request_status after the original request ends', async () => {

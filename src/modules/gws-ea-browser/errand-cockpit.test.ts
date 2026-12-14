@@ -439,7 +439,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
     });
     if (!created.ok) throw new Error(created.message);
 
-    // Seed parent job row for legacy payment_intents FK in PR 1.
+    // Seed parent job row for legacy payment_intents FK compatibility.
     const now = '2026-12-13T10:00:00.000Z';
     await db.run(
       `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)

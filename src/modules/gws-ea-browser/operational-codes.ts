@@ -63,6 +63,8 @@ export const OPERATIONAL_CODES: ReadonlySet<string> = new Set([
   'facts_incomplete',
   'card_needed',
   'checkout_changing',
+  'checkout_changed',
+  'merchant_reported_paid',
   'not_placed',
   'declined',
   'checkout_lapsed',
@@ -227,6 +229,17 @@ export const BROWSER_STOP_CAUSES = [
   'stale_epoch',
   'not_agent_controlled',
   'errand_terminal',
+  'principal_took_control',
+  'watch_already_claimed',
+  'insecure_checkout',
+  'unallowlisted_payment_frame',
+  'screenshot_unavailable',
+  'recurring_terms_drift',
+  'currency_drift',
+  'total_increased',
+  'unparseable_total',
+  'judge_escalate',
+  'judge_unavailable',
 ] as const;
 
 export type BrowserStopCause = (typeof BROWSER_STOP_CAUSES)[number];

@@ -60,19 +60,16 @@ function makeInboundRow(id: string, req: BrowserJudgeRequest): InboundMessage {
 
 function createFakeMailbox(initial: InboundMessage[]) {
   const inbox = new Map(initial.map((row) => [row.id, { ...row }]));
-  const statusHistory: Array<{ ids: string[]; status: ProcessingStatus }> = [];
   const outbound: OutboundMessageDraft[] = [];
   let seq = 1;
   return {
     inbox,
-    statusHistory,
     outbound,
     operations: {
       getPendingMessages(limit: number): InboundMessage[] {
         return [...inbox.values()].filter((row) => row.status === 'pending').slice(0, limit);
       },
       markMessages(ids: string[], status: ProcessingStatus): void {
-        statusHistory.push({ ids: [...ids], status });
         for (const id of ids) {
           const row = inbox.get(id);
           if (row) row.status = status;
@@ -122,7 +119,7 @@ function makeWarmStub(
 }
 
 describe('browser-judge warm Haiku runner', () => {
-  it('configures non-thinking Haiku with zero tools, zero MCP servers, no transcript persistence, and custom JSON schema', () => {
+  it('configures non-thinking Haiku with zero tools, zero MCP servers, no transcript persistence, and single-turn custom system prompt', () => {
     const opts = buildJudgeSdkOptions({ cwd: '/workspace/agent' });
     expect(opts.model).toBe(DEFAULT_BROWSER_JUDGE_MODEL);
     expect(opts.pathToClaudeCodeExecutable).toBe('/pnpm/claude');
@@ -196,15 +193,18 @@ describe('browser-judge warm Haiku runner', () => {
       },
     });
 
-    // Wait for both pre-warmed slots to settle before delivering the request.
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    mailbox.inbox.set('in-1', makeInboundRow('in-1', req));
+    try {
+      // Wait for both pre-warmed slots to settle before delivering the request.
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      mailbox.inbox.set('in-1', makeInboundRow('in-1', req));
 
-    while (mailbox.outbound.length < 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      while (mailbox.outbound.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      ac.abort();
+      await loopPromise;
     }
-    ac.abort();
-    await loopPromise;
 
     expect(heartbeats).toBeGreaterThanOrEqual(2);
     expect(seenStartupOptions[0]?.model).toBe('claude-haiku-4-5');
@@ -262,11 +262,14 @@ describe('browser-judge warm Haiku runner', () => {
         }),
     });
 
-    while (mailbox.outbound.length < 1) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    try {
+      while (mailbox.outbound.length < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      ac.abort();
+      await loopPromise;
     }
-    ac.abort();
-    await loopPromise;
 
     expect(invoked).toBe(0);
     const payload = JSON.parse(mailbox.outbound[0]!.content) as BrowserJudgeReplyPayload;
@@ -344,11 +347,14 @@ describe('browser-judge warm Haiku runner', () => {
         }),
     });
 
-    while (mailbox.outbound.length < 3) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
+    try {
+      while (mailbox.outbound.length < 3) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      ac.abort();
+      await loopPromise;
     }
-    ac.abort();
-    await loopPromise;
 
     const replies = mailbox.outbound.map((row) => JSON.parse(row.content) as BrowserJudgeReplyPayload);
     expect(replies[0]).toMatchObject({ requestId: 'req-bad', ok: false, error: 'malformed_verdict' });

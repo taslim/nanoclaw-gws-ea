@@ -137,6 +137,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     delete process.env.GWS_EA_BROWSER_ROOT;
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     await closeDb();
     fs.rmSync(ROOT, { recursive: true, force: true });
   });

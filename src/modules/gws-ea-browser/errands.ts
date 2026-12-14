@@ -1519,13 +1519,90 @@ export class ErrandControlCoordinator {
     });
   }
 
+  async completeErrand(input: {
+    readonly errandId: string;
+    readonly reportJson: string;
+    readonly factsJson?: string | null;
+    readonly now?: Date;
+  }): Promise<
+    | { readonly ok: true; readonly errand: BrowserErrandRow; readonly releasedWaitingErrandIds: readonly string[] }
+    | { readonly ok: false; readonly reason: 'not_found' | 'invalid_state' | 'effect_outcome_unknown' }
+  > {
+    const at = (input.now ?? new Date()).toISOString();
+    return this.db.transaction(async () => {
+      const errand = await this.getErrand(input.errandId);
+      if (!errand) return { ok: false, reason: 'not_found' };
+      if (errand.effect_state === 'unknown') return { ok: false, reason: 'effect_outcome_unknown' };
+      if (errand.controller === 'completed') {
+        await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET latest_report_json = ?,
+               latest_facts_json = COALESCE(?, latest_facts_json),
+               updated_at = ?
+           WHERE id = ?`,
+          input.reportJson,
+          input.factsJson ?? null,
+          at,
+          errand.id,
+        );
+        const updated = await this.getErrand(errand.id);
+        return { ok: true, errand: updated ?? errand, releasedWaitingErrandIds: [] };
+      }
+      if (errand.controller !== 'agent') return { ok: false, reason: 'invalid_state' };
+
+      const nextEpoch = errand.control_epoch + 1;
+      await this.db.run(
+        `UPDATE gws_ea_browser_errands
+         SET controller = 'completed',
+             control_epoch = ?,
+             claim_return_to = NULL,
+             private_mode = 0,
+             judge_in_flight = 0,
+             input_draining = 0,
+             principal_profile_lease = NULL,
+             waiting_for_profile = 0,
+             hold_expires_at = NULL,
+             latest_report_json = ?,
+             latest_facts_json = COALESCE(?, latest_facts_json),
+             updated_at = ?
+         WHERE id = ? AND controller = 'agent'`,
+        nextEpoch,
+        input.reportJson,
+        input.factsJson ?? null,
+        at,
+        errand.id,
+      );
+      await this.db.run(
+        `UPDATE gws_ea_browser_decisions
+         SET status = 'withdrawn', decided_at = ?
+         WHERE errand_id = ? AND status = 'open'`,
+        at,
+        errand.id,
+      );
+      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
+        this.db,
+        errand.principal_profile_lease,
+        at,
+      );
+      await appendEvent(this.db, errand.id, nextEpoch, 'errand_completed', 'agent', {}, at);
+      const updated = await this.getErrand(errand.id);
+      if (!updated) throw new Error(`Errand ${errand.id} missing after completeErrand`);
+      return { ok: true, errand: updated, releasedWaitingErrandIds };
+    });
+  }
+
   async cancelErrand(input: {
     readonly errandId: string;
     readonly callerAgentGroupId: string;
     readonly isPrincipal?: boolean;
     readonly now?: Date;
   }): Promise<
-    | { readonly ok: true; readonly errand: BrowserErrandRow; readonly releasedWaitingErrandIds: readonly string[] }
+    | {
+        readonly ok: true;
+        readonly errand: BrowserErrandRow;
+        readonly releasedWaitingErrandIds: readonly string[];
+        readonly revokedIntentIds: readonly string[];
+      }
     | { readonly ok: false; readonly code: ValidationErrorCode; readonly message: string }
   > {
     const at = (input.now ?? new Date()).toISOString();
@@ -1536,7 +1613,7 @@ export class ErrandControlCoordinator {
         return { ok: false, code: 'forbidden_owner', message: 'Caller does not own this browser errand' };
       }
       if (TERMINAL_CONTROLLERS.has(errand.controller)) {
-        return { ok: true, errand, releasedWaitingErrandIds: [] };
+        return { ok: true, errand, releasedWaitingErrandIds: [], revokedIntentIds: [] };
       }
 
       const nextEpoch = errand.control_epoch + 1;
@@ -1549,6 +1626,7 @@ export class ErrandControlCoordinator {
              judge_in_flight = 0,
              input_draining = 0,
              principal_profile_lease = NULL,
+             waiting_for_profile = 0,
              hold_expires_at = NULL,
              updated_at = ?
          WHERE id = ?`,
@@ -1563,14 +1641,23 @@ export class ErrandControlCoordinator {
         at,
         errand.id,
       );
+      const revokedIntentIds: string[] = [];
       if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
-        await this.db.run(
-          `UPDATE gws_ea_browser_payment_intents
-           SET state = 'revoking', cancel_requested = 1, abort_reason = 'errand_cancelled', updated_at = ?
+        const prePress = await this.db.all<{ id: string }>(
+          `SELECT id FROM gws_ea_browser_payment_intents
            WHERE job_id = ? AND state IN (${PRE_PRESS_PAYMENT_STATES_SQL})`,
-          at,
           errand.id,
         );
+        for (const row of prePress) revokedIntentIds.push(row.id);
+        if (prePress.length > 0) {
+          await this.db.run(
+            `UPDATE gws_ea_browser_payment_intents
+             SET state = 'revoking', cancel_requested = 1, abort_reason = 'errand_cancelled', updated_at = ?
+             WHERE job_id = ? AND state IN (${PRE_PRESS_PAYMENT_STATES_SQL})`,
+            at,
+            errand.id,
+          );
+        }
       }
       if (await this.db.hasTable('gws_ea_browser_jobs')) {
         await this.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, errand.id);
@@ -1586,12 +1673,12 @@ export class ErrandControlCoordinator {
         nextEpoch,
         'errand_cancelled',
         input.isPrincipal ? 'principal' : input.callerAgentGroupId,
-        {},
+        { revoked_intent_ids: revokedIntentIds },
         at,
       );
       const updated = await this.getErrand(errand.id);
       if (!updated) throw new Error(`Errand ${errand.id} missing after cancelErrand`);
-      return { ok: true, errand: updated, releasedWaitingErrandIds };
+      return { ok: true, errand: updated, releasedWaitingErrandIds, revokedIntentIds };
     });
   }
 }

@@ -17,6 +17,7 @@ import { prepareChromeProfile, retireChromeProfile, spawnChrome, stopChrome, typ
 import {
   applyChromeContextPolicy,
   connectChrome,
+  createBackgroundPage,
   ERRAND_VIEWPORT,
   verifyChromePolicy,
   type ChromeConnection,
@@ -128,6 +129,7 @@ export class BrowserRuntime {
   };
   private readonly guestContexts = new Map<string, GuestContextSlot>();
   private guestContextCreationTail: Promise<void> = Promise.resolve();
+  private compositor: Page | undefined;
   private tail: Promise<void> = Promise.resolve();
   private stopped = false;
   private activities = 0;
@@ -525,6 +527,25 @@ export class BrowserRuntime {
     return () => this.disconnectListeners.delete(listener);
   }
 
+  /** Lazy isolated `about:blank` page for host-side judge header and Set-of-Marks JPEG compositing. */
+  async compositorPage(profile: PersistentIdentityContext = 'assistant'): Promise<Page | undefined> {
+    if (this.compositor && !this.compositor.isClosed()) return this.compositor;
+    const attached = this.slots[profile].attached ?? this.slots.assistant.attached ?? this.slots.principal.attached;
+    if (!attached) return undefined;
+    /* eslint-disable no-catch-all/no-catch-all -- compositor page unavailability degrades cleanly to caller fail-closed handling */
+    try {
+      const page = await createBackgroundPage(attached);
+      this.compositor = page;
+      page.once('close', () => {
+        if (this.compositor === page) this.compositor = undefined;
+      });
+      return page;
+    } catch {
+      return undefined;
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+
   /** Unlike shutdown(), the next reconcile or connection while Chrome is available restarts the proxy and Chrome. */
   stop(): Promise<void> {
     for (const profile of PERSISTENT_PROFILES) this.slots[profile].startup?.abort();
@@ -546,6 +567,9 @@ export class BrowserRuntime {
 
   private async stopOwned(): Promise<void> {
     try {
+      const comp = this.compositor;
+      this.compositor = undefined;
+      await comp?.close().catch(() => undefined);
       const guests = [...this.guestContexts.values()];
       this.guestContexts.clear();
       await Promise.allSettled(

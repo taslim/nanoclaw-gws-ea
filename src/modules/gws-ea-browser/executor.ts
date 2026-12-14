@@ -68,7 +68,7 @@ import type { BrowserStopCause } from './operational-codes.js';
 import { sanitizeBrowserUrl } from './page-privacy.js';
 import { openErrandDecision } from './takeover-approval.js';
 import { attachModalController, toPublicModalState, type ModalStateEntry } from './vendor/modal-state.js';
-import { settleAfterAction } from './vendor/settling.js';
+import { abortableDelay, settleAfterAction } from './vendor/settling.js';
 import { givenAddressStop } from './web-address.js';
 
 const ACTIONABLE_WAIT_MS = 5_000;
@@ -380,8 +380,9 @@ interface RawFieldMeta {
   readonly maxLength: number;
 }
 
-const READ_FIELD_META_EXPR = `(el) => {
-  if (!el) return { card: false, credential: false, masked: false, oneTimeCode: false, inputMode: '', maxLength: -1 };
+const READ_FIELD_META_FN = new Function(
+  'el',
+  `if (!el) return { card: false, credential: false, masked: false, oneTimeCode: false, inputMode: '', maxLength: -1 };
   const type = String(el.getAttribute('type') || '').toLowerCase();
   const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
   const nameId = (String(el.getAttribute('name') || '') + ' ' + String(el.id || '')).toLowerCase();
@@ -390,21 +391,27 @@ const READ_FIELD_META_EXPR = `(el) => {
   const oneTimeCode = ac.split(/\\s+/u).includes('one-time-code') || /otp|totp|2fa|verification.?code/u.test(nameId);
   const credential = masked || ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
   const maxLength = typeof el.maxLength === 'number' ? el.maxLength : -1;
-  return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };
-}`;
+  return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
+) as (el: unknown) => RawFieldMeta;
 
 async function refuseSensitiveFieldEntry(target: PinnedBrowserRef, value: string | undefined): Promise<void> {
   let meta: RawFieldMeta;
   try {
-    meta = (await target.element.evaluate(
-      new Function('el', `return (${READ_FIELD_META_EXPR})(el);`) as (el: unknown) => RawFieldMeta,
-    )) as RawFieldMeta;
+    meta = (await target.element.evaluate(READ_FIELD_META_FN)) as RawFieldMeta;
   } catch {
     throw new LeanBatchStop('not_actionable', 'target_detached');
   }
   const refusal = entryRefusal(meta, value);
   if (refusal === 'card_field' || refusal === 'secret_field') {
     throw new LeanBatchStop('blocked_policy', 'effect_forbidden', `Refused raw entry into ${refusal}.`);
+  }
+}
+
+async function assertWitnessFresh(page: Page, witness: PinnedHandleWitness | undefined, detail: string): Promise<void> {
+  if (!witness) return;
+  const verified = await verifyPinnedHandleWitness(page, witness);
+  if (!verified.ok) {
+    throw new LeanBatchStop('stale_ref', 'toctou_target_drifted', detail);
   }
 }
 
@@ -653,6 +660,9 @@ async function executeLeanBatch(
   let navigatedCount = 0;
   let tabChanged = false;
   const postHandbackSnapshot = errand?.controller === 'reconciling';
+  const compositorProfile = identityContext === 'assistant' ? 'assistant' : 'principal';
+  const compositorPage =
+    options.compositorPage ?? (await context.runtime.compositorPage?.(compositorProfile).catch(() => undefined));
   let refs = new Map<string, PinnedBrowserRef>();
 
   const onNavigated = (frame: ReturnType<Page['mainFrame']>): void => {
@@ -699,12 +709,12 @@ async function executeLeanBatch(
           }
         }
 
-        // Refresh errand state before each step to honor live takeover or mandate narrowing.
         if (coordinator && errand) {
-          errand = await coordinator.getErrand(errand.id);
+          const refreshed = await coordinator.getErrand(errand.id);
+          if (!refreshed) throw mapAdmitDenial('not_found');
+          errand = refreshed;
         }
 
-        // Handle explicit post-takeover reconciliation exit.
         if (action.kind === 'exit_reconciliation') {
           if (!coordinator || !errand) {
             data = { reconciled: true };
@@ -775,7 +785,7 @@ async function executeLeanBatch(
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
               vetoTracker: sharedVetoTracker,
-              ...(options.compositorPage ? { compositorPage: options.compositorPage } : {}),
+              ...(compositorPage ? { compositorPage } : {}),
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
               ...(options.evaluateJudge ? { evaluateJudge: options.evaluateJudge } : {}),
               signal: context.signal,
@@ -784,7 +794,16 @@ async function executeLeanBatch(
             });
 
             if (alignment.status === 'denied') {
-              throw mapAdmitDenial(alignment.reason);
+              const mapped = mapAdmitDenial(alignment.reason);
+              if (alignment.reason === 'principal_confirmation_required') {
+                const card = await openEscalationDecision(errand, page, options, {
+                  title: 'Confirm browser action',
+                  summary: `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
+                  reason: mapped.detail ?? 'principal_confirmation_required',
+                });
+                throw new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
+              }
+              throw mapped;
             }
             if (alignment.status === 'not_actionable') {
               throw new LeanBatchStop(
@@ -936,14 +955,7 @@ async function executeLeanBatch(
             if ('x' in action) {
               await runModalRaced(page, async () => {
                 if (witness) {
-                  const verified = await verifyPinnedHandleWitness(page, witness);
-                  if (!verified.ok) {
-                    throw new LeanBatchStop(
-                      'stale_ref',
-                      'toctou_target_drifted',
-                      'Target changed before coordinate click.',
-                    );
-                  }
+                  await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
                   await settleAfterAction(
                     page,
                     () => witness!.handle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
@@ -956,12 +968,7 @@ async function executeLeanBatch(
             } else if (target) {
               await runModalRaced(page, async () => {
                 const clickHandle: ElementHandle = witness ? witness.handle : target.element;
-                if (witness) {
-                  const verified = await verifyPinnedHandleWitness(page, witness);
-                  if (!verified.ok) {
-                    throw new LeanBatchStop('stale_ref', 'toctou_target_drifted', 'Target changed before click.');
-                  }
-                }
+                await assertWitnessFresh(page, witness, 'Target changed before click.');
                 await settleAfterAction(
                   page,
                   () => clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
@@ -982,14 +989,15 @@ async function executeLeanBatch(
           case 'type': {
             if (target) {
               await refuseSensitiveFieldEntry(target, action.text);
-              await runModalRaced(page, () =>
-                settleAfterAction(
+              await runModalRaced(page, async () => {
+                await assertWitnessFresh(page, witness, 'Target changed before typing.');
+                const typeHandle: ElementHandle = witness ? witness.handle : target.element;
+                await settleAfterAction(
                   page,
-                  () =>
-                    target.element.fill(action.text, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  () => typeHandle.fill(action.text, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
                   { ...settleBudget, settleMs: 150 },
-                ),
-              );
+                );
+              });
             }
             break;
           }
@@ -997,16 +1005,18 @@ async function executeLeanBatch(
           case 'select': {
             if (target) {
               await refuseSensitiveFieldEntry(target, action.value);
-              await runModalRaced(page, () =>
-                settleAfterAction(
+              await runModalRaced(page, async () => {
+                await assertWitnessFresh(page, witness, 'Target changed before select.');
+                const selectHandle: ElementHandle = witness ? witness.handle : target.element;
+                await settleAfterAction(
                   page,
                   () =>
-                    target.element.selectOption(action.value, {
+                    selectHandle.selectOption(action.value, {
                       timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()),
                     }),
                   { ...settleBudget, settleMs: 150 },
-                ),
-              );
+                );
+              });
             }
             break;
           }
@@ -1017,19 +1027,11 @@ async function executeLeanBatch(
             }
             const isActivating = ENTER_KEY.test(action.key) || SPACE_KEY.test(action.key);
             await runModalRaced(page, async () => {
-              if (witness) {
-                const verified = await verifyPinnedHandleWitness(page, witness);
-                if (!verified.ok) {
-                  throw new LeanBatchStop(
-                    'stale_ref',
-                    'toctou_target_drifted',
-                    'Target changed before key activation.',
-                  );
-                }
-              }
+              await assertWitnessFresh(page, witness, 'Target changed before key activation.');
+              const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
               const press = (): Promise<void> =>
-                target
-                  ? target.element.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                keyHandle
+                  ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
                   : page.keyboard.press(action.key);
               if (isActivating) {
                 await settleAfterAction(page, press, settleBudget);
@@ -1051,16 +1053,7 @@ async function executeLeanBatch(
 
           case 'wait': {
             if (action.ms !== undefined) {
-              const delay = Math.min(action.ms, context.remaining());
-              await new Promise<void>((resolve) => {
-                const timer = setTimeout(resolve, delay);
-                timer.unref?.();
-                const onAbort = (): void => {
-                  clearTimeout(timer);
-                  resolve();
-                };
-                context.signal.addEventListener('abort', onAbort, { once: true });
-              });
+              await abortableDelay(Math.min(action.ms, context.remaining()), context.signal);
             } else if (action.text) {
               const timeout = Math.min(context.remaining(), action.timeout_ms ?? 10_000);
               await page.getByText(action.text, { exact: false }).first().waitFor({ state: 'visible', timeout });
@@ -1083,6 +1076,8 @@ async function executeLeanBatch(
               let retained = false;
               try {
                 await context.assertActive();
+                await assertWitnessFresh(page, witness, 'Target changed before file upload.');
+                const uploadHandle: ElementHandle = witness ? witness.handle : target.element;
                 const modalCtrl = attachModalController(page, { autoDismissDialogs: false });
                 const openChooser = modalCtrl.pending().find((entry) => entry.kind === 'filechooser');
                 if (openChooser) {
@@ -1093,7 +1088,7 @@ async function executeLeanBatch(
                     () =>
                       settleAfterAction(
                         page,
-                        () => target.element.setInputFiles(staged.path, { timeout: context.remaining() }),
+                        () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
                         { ...settleBudget, settleMs: 150 },
                       ),
                     true,
@@ -1126,16 +1121,7 @@ async function executeLeanBatch(
                 index,
                 async () => {
                   const clickHandle = witness ? witness.handle : target.element;
-                  if (witness) {
-                    const verified = await verifyPinnedHandleWitness(page, witness);
-                    if (!verified.ok) {
-                      throw new LeanBatchStop(
-                        'stale_ref',
-                        'toctou_target_drifted',
-                        'Target changed before download click.',
-                      );
-                    }
-                  }
+                  await assertWitnessFresh(page, witness, 'Target changed before download click.');
                   await clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
                 },
               );
@@ -1151,8 +1137,9 @@ async function executeLeanBatch(
 
         results[index] = { index, status: 'completed', ...data };
 
-        // Stop the batch if this action navigated the main frame so subsequent refs are never clicked blindly.
-        if (navigatedCount !== navBefore && index < actions.length - 1) {
+        // Stop the batch if the active document or tab changed so subsequent refs are never clicked blindly.
+        const switchedTab = action.kind === 'tabs' && (action.operation === 'select' || action.operation === 'close');
+        if ((navigatedCount !== navBefore || switchedTab) && index < actions.length - 1) {
           stop = new LeanBatchStop('navigated');
           break;
         }
@@ -1246,7 +1233,7 @@ async function executeLeanBatch(
         ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
         ...(screenshotReason ? { screenshotReason } : {}),
         ...(explicitAnnotate ? { annotate: true } : {}),
-        ...(options.compositorPage ? { compositorPage: options.compositorPage } : {}),
+        ...(compositorPage ? { compositorPage } : {}),
         ...(options.composeAnnotated ? { composeAnnotated: options.composeAnnotated } : {}),
       });
     } catch (obsError) {

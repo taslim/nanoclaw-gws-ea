@@ -33,7 +33,17 @@ const SPEND_MANDATE = {
 
 const ACTION_EFFECT = {
   type: 'string',
-  enum: ['navigate', 'fill', 'accept_terms', 'book', 'submit_unpaid', 'guarantee', 'send', 'pay_via_pay_tool'],
+  enum: [
+    'navigate',
+    'fill',
+    'choose',
+    'accept_terms',
+    'book',
+    'submit_unpaid',
+    'guarantee',
+    'send',
+    'pay_via_pay_tool',
+  ],
 } as const;
 
 const MANDATE = {
@@ -118,7 +128,7 @@ export const manageBrowserErrand = requestTool({
   },
   required: ['errand_id', 'operation'],
   additionalProperties: false,
-  repeatable: true,
+  repeatable: false,
   timeoutMs: 120_000,
 });
 

@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 
 import { answeredGuard, answeringAction, forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { getSession, getSessionsByAgentGroup } from '../../db/sessions.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
@@ -37,7 +38,7 @@ import { ensureBrowserGroup } from './group.js';
 import { prewarmBrowserJudge } from './judge.js';
 import { registrableSite } from './navigation-guard.js';
 import { PaymentIntentStore } from './payment-intent-store.js';
-import { reconcileRemotePaymentCancellation } from './payment-orchestrator.js';
+import { reconcilePaymentIntentOutcome, reconcileRemotePaymentCancellation } from './payment-orchestrator.js';
 import { answerErrandDecision, openErrandDecision } from './takeover-approval.js';
 
 export const START_BROWSER_ERRAND_ACTION = 'start_browser_errand';
@@ -54,12 +55,6 @@ const ISO_CURRENCY = /^[A-Z]{3}$/u;
 
 export function errandThreadId(errandId: string): string {
   return `${BROWSER_ERRAND_THREAD_PREFIX}${errandId}`;
-}
-
-export function errandIdFromThread(threadId: string | null | undefined): string | undefined {
-  if (!threadId || !threadId.startsWith(BROWSER_ERRAND_THREAD_PREFIX)) return undefined;
-  const id = threadId.slice(BROWSER_ERRAND_THREAD_PREFIX.length);
-  return id.length > 0 ? id : undefined;
 }
 
 function parseIdentityContext(raw: unknown): BrowserIdentityContext {
@@ -181,6 +176,47 @@ export function configureBrowserDelegateHooks(hooks: BrowserDelegateHooks): void
   delegateHooks = hooks;
 }
 
+async function reconcileRevokedErrandIntents(
+  db: DbDriver,
+  coordinator: ErrandControlCoordinator,
+  errandId: string,
+  intentIds: readonly string[],
+  unknownReason: string,
+): Promise<readonly string[]> {
+  if (intentIds.length === 0 || !(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  const alreadySubmittedIntentIds: string[] = [];
+  const intentStore = new PaymentIntentStore(db);
+  for (const intentId of intentIds) {
+    const intent = await intentStore.get(intentId);
+    if (!intent) continue;
+    const reconciled = await reconcileRemotePaymentCancellation(db, intent, errandId).catch((error: unknown) => {
+      log.warn('Remote payment cancellation failed while reconciling revoked errand intent', {
+        errandId,
+        intentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { cancelled: false, alreadySubmitted: false, reason: 'remote_cancel_error' };
+    });
+    if (reconciled.alreadySubmitted) {
+      alreadySubmittedIntentIds.push(intent.id);
+      await coordinator.markEffectUnknown(errandId, unknownReason, { intentId: intent.id }).catch((error: unknown) => {
+        log.warn('Failed to mark errand effect_state unknown after remote settlement conflict', {
+          errandId,
+          intentId: intent.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+  await delegateHooks.cleanPaymentDom?.(errandId).catch((error: unknown) => {
+    log.warn('Payment DOM cleanup failed for revoked errand intents', {
+      errandId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
+  return alreadySubmittedIntentIds;
+}
+
 /**
  * Handles `start_browser_errand` atomically: validates privilege, records errand + disclosures + matter link, pre-warms judge, wakes browser.
  * to: main, delegator
@@ -295,7 +331,7 @@ export async function handleStartBrowserErrand(
         errandId,
       );
     }
-    // Keep gws_ea_browser_jobs mirrored while PR 2 transitional code still reads it (dropped in PR 3 cleanup).
+    // Mirror into gws_ea_browser_jobs while legacy job readers remain.
     if (await db.hasTable('gws_ea_browser_jobs')) {
       await db.run(
         `INSERT OR IGNORE INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, created_at, updated_at)
@@ -494,26 +530,13 @@ export async function handleManageBrowserErrand(
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
     }
 
-    const alreadySubmittedIntentIds: string[] = [];
-    if (amended.revokedIntentIds.length > 0 && (await db.hasTable('gws_ea_browser_payment_intents'))) {
-      const intentStore = new PaymentIntentStore(db);
-      for (const intentId of amended.revokedIntentIds) {
-        const intent = await intentStore.get(intentId);
-        if (!intent) continue;
-        const reconciled = await reconcileRemotePaymentCancellation(db, intent, errand.id).catch(() => ({
-          cancelled: false,
-          alreadySubmitted: false,
-          reason: 'remote_cancel_error',
-        }));
-        if (reconciled.alreadySubmitted) {
-          alreadySubmittedIntentIds.push(intent.id);
-          await coordinator
-            .markEffectUnknown(errand.id, 'mandate_narrowed_after_provider_settlement', { intentId: intent.id })
-            .catch(() => undefined);
-        }
-      }
-      await delegateHooks.cleanPaymentDom?.(errand.id).catch(() => undefined);
-    }
+    const alreadySubmittedIntentIds = await reconcileRevokedErrandIntents(
+      db,
+      coordinator,
+      errand.id,
+      amended.revokedIntentIds,
+      'mandate_narrowed_after_provider_settlement',
+    );
 
     if (errand.browser_session_id) {
       const browserSession = await getSession(errand.browser_session_id);
@@ -575,42 +598,25 @@ export async function handleManageBrowserErrand(
   }
 
   // cancel
-  const activeIntents = (await db.hasTable('gws_ea_browser_payment_intents'))
-    ? await new PaymentIntentStore(db).listActiveForJob(errand.id)
-    : [];
   const cancelled = await coordinator.cancelErrand({
     errandId: errand.id,
     callerAgentGroupId: session.agent_group_id,
     isPrincipal: isMain,
   });
   if (!cancelled.ok) throw forbidden(`Cannot cancel errand (${cancelled.message}).`);
-  const alreadySubmittedIntentIds: string[] = [];
-  if (activeIntents.length > 0) {
-    const intentStore = new PaymentIntentStore(db);
-    for (const staleIntent of activeIntents) {
-      const latest = (await intentStore.get(staleIntent.id)) ?? staleIntent;
-      const reconciled = await reconcileRemotePaymentCancellation(db, latest, errand.id).catch(() => ({
-        cancelled: false,
-        alreadySubmitted: false,
-        reason: 'remote_cancel_error',
-      }));
-      if (reconciled.alreadySubmitted) {
-        alreadySubmittedIntentIds.push(latest.id);
-        await coordinator
-          .markEffectUnknown(errand.id, 'errand_cancelled_after_provider_settlement', { intentId: latest.id })
-          .catch(() => undefined);
-      }
-    }
-    await delegateHooks.cleanPaymentDom?.(errand.id).catch(() => undefined);
-  }
-  if (await db.hasTable('gws_ea_browser_jobs')) {
-    await db.run(
-      'UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?',
-      new Date().toISOString(),
-      errand.id,
-    );
-  }
-  await delegateHooks.closeErrandTabs?.(errand.id).catch(() => undefined);
+  const alreadySubmittedIntentIds = await reconcileRevokedErrandIntents(
+    db,
+    coordinator,
+    errand.id,
+    cancelled.revokedIntentIds,
+    'errand_cancelled_after_provider_settlement',
+  );
+  await delegateHooks.closeErrandTabs?.(errand.id).catch((error: unknown) => {
+    log.warn('Failed to close errand tabs on cancel', {
+      errandId: errand.id,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  });
   return {
     status: 'cancelled',
     errand_id: cancelled.errand.id,
@@ -656,14 +662,18 @@ export async function handleSettleBrowserHold(
   }
 
   if (disposition === 'confirm_placed' || disposition === 'confirm_not_placed') {
+    const source = content.source === undefined ? 'principal' : content.source;
+    if (source !== 'email' && source !== 'principal') {
+      throw invalidArgs('settle_browser_hold source must be email or principal.');
+    }
     const proof = isRecord(content.proof)
       ? content.proof
       : {
-          source: typeof content.source === 'string' ? content.source : 'principal',
+          source,
           ...(typeof content.note === 'string' ? { note: content.note } : {}),
         };
     const resolved =
-      disposition === 'confirm_placed' && content.source === 'email'
+      disposition === 'confirm_placed' && source === 'email'
         ? await coordinator.recordIndependentEffectProof(errand.id, proof)
         : await coordinator.disposeUnknownEffect(
             errand.id,
@@ -671,6 +681,19 @@ export async function handleSettleBrowserHold(
             disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit',
           );
     if (!resolved.ok) throw forbidden(`Cannot settle hold (${resolved.reason}).`);
+    if (await db.hasTable('gws_ea_browser_payment_intents')) {
+      const outcome = disposition === 'confirm_placed' ? 'placed' : 'not_placed';
+      const unconfirmed = await new PaymentIntentStore(db).listUnconfirmedForJob(errand.id);
+      for (const intent of unconfirmed) {
+        await reconcilePaymentIntentOutcome(intent.id, outcome, db).catch((error: unknown) => {
+          log.warn('Failed to reconcile unconfirmed payment intent during settle_browser_hold', {
+            errandId: errand.id,
+            intentId: intent.id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }
+    }
     return {
       status: 'settled',
       errand_id: resolved.errand.id,
@@ -750,6 +773,18 @@ export async function handleRequestPrincipal(
     ? content.options.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).slice(0, 6)
     : undefined;
 
+  let validatedUrl: string | undefined;
+  if (content.url !== undefined) {
+    if (typeof content.url !== 'string' || !URL.canParse(content.url)) {
+      throw invalidArgs('request_principal url must be a valid HTTP or HTTPS URL.');
+    }
+    const parsedUrl = new URL(content.url);
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw invalidArgs('request_principal url must use http: or https:.');
+    }
+    validatedUrl = parsedUrl.href;
+  }
+
   const opened = await openErrandDecision({
     errandId: errand.id,
     expectedEpoch: errand.control_epoch,
@@ -759,7 +794,7 @@ export async function handleRequestPrincipal(
       summary,
       ...(options && options.length > 0 ? { options } : {}),
       ...(typeof content.reason === 'string' ? { reason: content.reason } : {}),
-      ...(typeof content.url === 'string' ? { url: content.url } : {}),
+      ...(validatedUrl ? { url: validatedUrl } : {}),
     },
   });
   if (!opened.ok) {
@@ -810,19 +845,30 @@ export async function handleErrandReport(
   };
 
   const db = getDb();
-  await db.run(
-    `UPDATE gws_ea_browser_errands
-     SET latest_report_json = ?,
-         latest_facts_json = COALESCE(?, latest_facts_json),
-         controller = CASE WHEN ? = 'completed' AND controller = 'agent' THEN 'completed' ELSE controller END,
-         updated_at = ?
-     WHERE id = ?`,
-    JSON.stringify(reportRecord),
-    facts ? JSON.stringify(facts) : null,
-    reportStatus,
-    at,
-    errand.id,
-  );
+  const reportJson = JSON.stringify(reportRecord);
+  const factsJson = facts ? JSON.stringify(facts) : null;
+  if (reportStatus === 'completed') {
+    const completed = await new ErrandControlCoordinator(db).completeErrand({
+      errandId: errand.id,
+      reportJson,
+      factsJson,
+    });
+    if (!completed.ok) {
+      throw forbidden(`Cannot mark errand completed (${completed.reason}).`);
+    }
+  } else {
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET latest_report_json = ?,
+           latest_facts_json = COALESCE(?, latest_facts_json),
+           updated_at = ?
+       WHERE id = ?`,
+      reportJson,
+      factsJson,
+      at,
+      errand.id,
+    );
+  }
 
   // Route untrusted report strictly to the delegating group that opened this errand.
   const targetSession = await resolveDelegatorReturnSession(errand.source_agent_group_id);

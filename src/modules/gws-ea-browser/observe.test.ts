@@ -165,16 +165,20 @@ it('emits host site metadata for changed full origins and keeps titles untrusted
       accounts: [],
     }),
   });
-  const first = await observePage(page);
-  expect(first.site).toEqual({
-    origin: 'https://alice.github.io',
-    untrusted: true,
-    vault_items: [{ title: 'Login [redacted]', item_handle: 'vault_host-opaque' }],
-  });
-  expect((await observePage(page)).site).toBeUndefined();
-  url = 'https://bob.github.io/login';
-  expect((await observePage(page)).site?.origin).toBe('https://bob.github.io');
-  expect(JSON.stringify(first)).not.toContain('private-fixture-value');
+  try {
+    const first = await observePage(page);
+    expect(first.site).toEqual({
+      origin: 'https://alice.github.io',
+      untrusted: true,
+      vault_items: [{ title: 'Login [redacted]', item_handle: 'vault_host-opaque' }],
+    });
+    expect((await observePage(page)).site).toBeUndefined();
+    url = 'https://bob.github.io/login';
+    expect((await observePage(page)).site?.origin).toBe('https://bob.github.io');
+    expect(JSON.stringify(first)).not.toContain('private-fixture-value');
+  } finally {
+    configureBrowserSiteInfo({});
+  }
 });
 
 /** A restaurant page far larger than one observation: navigation, many menu sections, a time dialog and a footer. */
@@ -671,14 +675,9 @@ it('retries snapshotBrowserStructure with fresh secret scans on transient frame 
     cause: 'observation_raced',
   });
   // A subsequent clean snapshot starts at generation 1 (never poisoned by the failed retries).
-  let shouldRace = false;
   (racingPage as unknown as { locator: () => { ariaSnapshotJSON: () => Promise<unknown> } }).locator = () => ({
-    ariaSnapshotJSON: async () => {
-      if (shouldRace) for (const fn of listeners.get('race:framenavigated') ?? []) fn(adFrame);
-      return [{ role: 'button', name: 'Continue', ref: 'e1' }];
-    },
+    ariaSnapshotJSON: async () => [{ role: 'button', name: 'Continue', ref: 'e1' }],
   });
-  shouldRace = false;
   expect((await snapshotBrowserStructure(racingPage)).generation).toBe(1);
 });
 

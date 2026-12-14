@@ -66,6 +66,8 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   delete process.env.GWS_EA_BROWSER_ROOT;
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
   await closeDb();
   fs.rmSync(root, { recursive: true, force: true });
 });
@@ -207,6 +209,9 @@ describe('cancelling a job with credential attempts', () => {
       await Promise.all([...ids].map(async ([label, id]) => [label, (await credentialAttempts.get(id))?.phase])),
     );
   const closed: string[] = [];
+  beforeEach(() => {
+    closed.length = 0;
+  });
   const queue = () =>
     createBrowserQueue(new BrowserStore(), {
       pageForJob: async () => {

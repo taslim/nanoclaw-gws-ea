@@ -886,6 +886,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
 
     // Reset cancel flag on the fixture job to verify expiry and parent-site framed consent stops.
     await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 0, cancelled = 0 WHERE id = ?', job.thread_id);
+    await getDb().run("UPDATE gws_ea_browser_errands SET controller = 'agent' WHERE id = ?", job.thread_id);
 
     // 2. Expiry keeps unknown + lease until principal release.
     const lapsed = await uncertainAfterConsent();

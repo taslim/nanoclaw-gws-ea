@@ -250,6 +250,7 @@ interface PageObservationState {
   located: Located;
   siteOriginsKey?: string;
   structure?: BrowserStructure;
+  boxed?: unknown;
   scope?: RefScope;
 }
 export interface BrowserStructure {
@@ -969,6 +970,7 @@ async function optionalSiteInfo<T>(
   };
   try {
     return await withinTime(Promise.race([Promise.resolve().then(() => work(check)), interrupted]), allowance);
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Optional site metadata degrades to unavailable on timeout/error.
   } catch {
     return unavailable;
   } finally {
@@ -1086,7 +1088,8 @@ async function readPage(
       site = redactPageData(page, site) as BrowserObservationBase['site'];
       if (!recipes.recipes_status && !vault.info.vault_status) state.siteOriginsKey = originsKey;
     }
-  } catch (_error) {
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Optional site metadata cannot prevent a redacted observation.
+  } catch {
     /* Optional site metadata cannot prevent a redacted observation. */
   }
   const roots = ariaNodes(tree);
@@ -1304,6 +1307,7 @@ async function takeSnapshot(
     };
     state.scope = scope;
     state.structure = structure;
+    state.boxed = boxed;
     return { structure: structuredClone(structure), boxed, document };
   }
   throw new BrowserRefError('stale_ref', 'observation_raced');
@@ -1460,7 +1464,15 @@ function findTopmostModalNode(nodes: readonly AriaNode[]): AriaNode | undefined 
 async function detectTopmostDomModalRef(page: Page, roots: readonly AriaNode[]): Promise<AriaNode | undefined> {
   const ariaModal = findTopmostModalNode(roots);
   if (ariaModal) return ariaModal;
-  if (typeof page.evaluate !== 'function') return undefined;
+  let lastDialog: AriaNode | undefined;
+  const walk = (list: readonly AriaNode[]): void => {
+    for (const node of list) {
+      if (node.role === 'dialog' || node.role === 'alertdialog') lastDialog = node;
+      walk(ariaNodes(node.children));
+    }
+  };
+  walk(roots);
+  if (!lastDialog || typeof page.evaluate !== 'function') return undefined;
   /* eslint-disable no-catch-all/no-catch-all -- best-effort aria-modal fallback */
   try {
     const hasAriaModal = (await page.evaluate(
@@ -1474,32 +1486,37 @@ async function detectTopmostDomModalRef(page: Page, roots: readonly AriaNode[]):
         });
       })()`,
     )) as boolean;
-    if (!hasAriaModal) return undefined;
-    let lastDialog: AriaNode | undefined;
-    const walk = (list: readonly AriaNode[]): void => {
-      for (const node of list) {
-        if (node.role === 'dialog' || node.role === 'alertdialog') lastDialog = node;
-        walk(ariaNodes(node.children));
-      }
-    };
-    walk(roots);
-    return lastDialog;
+    return hasAriaModal ? lastDialog : undefined;
   } catch {
     return undefined;
   }
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
+const READ_UNNAMED_HINT_FN = new Function(
+  'el',
+  `if (!el) return '';
+   const attr = el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-testid') || '';
+   if (attr.trim()) return attr.trim().slice(0, 60);
+   const svgTitle = el.querySelector && el.querySelector('svg title');
+   if (svgTitle && svgTitle.textContent && svgTitle.textContent.trim()) return svgTitle.textContent.trim().slice(0, 60);
+   const imgAlt = el.querySelector && el.querySelector('img[alt]');
+   if (imgAlt && imgAlt.getAttribute('alt')) return String(imgAlt.getAttribute('alt')).trim().slice(0, 60);
+   const cls = typeof el.className === 'string' ? el.className : '';
+   const iconToken = cls.split(/\\s+/u).find((t) => /(?:close|dismiss|search|menu|cart|prev|next|back|delete|trash|edit|plus|minus|chevron|arrow)/iu.test(t));
+   return iconToken ? iconToken.slice(0, 40) : '';`,
+) as (el: unknown) => string;
+
 async function readUnnamedControlHints(page: Page, roots: readonly AriaNode[]): Promise<Map<string, string>> {
   const unnamedRefs: string[] = [];
   const walk = (list: readonly AriaNode[]): void => {
     for (const node of list) {
+      if (unnamedRefs.length >= 24) return;
       if (
         typeof node.ref === 'string' &&
         BROWSER_REF_PATTERN.test(node.ref) &&
         INTERACTIVE_HINT_ROLES.has(node.role) &&
-        (typeof node.name !== 'string' || !node.name.trim()) &&
-        unnamedRefs.length < 24
+        (typeof node.name !== 'string' || !node.name.trim())
       ) {
         unnamedRefs.push(node.ref);
       }
@@ -1509,39 +1526,28 @@ async function readUnnamedControlHints(page: Page, roots: readonly AriaNode[]): 
   walk(roots);
   const hints = new Map<string, string>();
   if (unnamedRefs.length === 0 || typeof page.getByRef !== 'function') return hints;
-  const readHintFn = new Function(
-    'el',
-    `if (!el) return '';
-     const attr = el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-testid') || '';
-     if (attr.trim()) return attr.trim().slice(0, 60);
-     const svgTitle = el.querySelector && el.querySelector('svg title');
-     if (svgTitle && svgTitle.textContent && svgTitle.textContent.trim()) return svgTitle.textContent.trim().slice(0, 60);
-     const imgAlt = el.querySelector && el.querySelector('img[alt]');
-     if (imgAlt && imgAlt.getAttribute('alt')) return String(imgAlt.getAttribute('alt')).trim().slice(0, 60);
-     const cls = typeof el.className === 'string' ? el.className : '';
-     const iconToken = cls.split(/\\s+/u).find((t) => /(?:close|dismiss|search|menu|cart|prev|next|back|delete|trash|edit|plus|minus|chevron|arrow)/iu.test(t));
-     return iconToken ? iconToken.slice(0, 40) : '';`,
-  ) as (el: unknown) => string;
-  for (const ref of unnamedRefs) {
-    /* eslint-disable no-catch-all/no-catch-all -- best-effort unnamed-control hint lookup */
-    try {
-      const hint = await page.getByRef(ref).evaluate(readHintFn, undefined, { timeout: 250 });
-      const clean = redactPageText(
-        page,
-        String(hint ?? '')
-          .replace(/[\r\n"]+/gu, ' ')
-          .trim(),
-      );
-      if (clean) hints.set(ref, clean);
-    } catch {
-      // Ignore transient/detached unnamed elements.
-    }
-    /* eslint-enable no-catch-all/no-catch-all */
-  }
+  await Promise.all(
+    unnamedRefs.map(async (ref) => {
+      /* eslint-disable no-catch-all/no-catch-all -- best-effort unnamed-control hint lookup */
+      try {
+        const hint = await page.getByRef(ref).evaluate(READ_UNNAMED_HINT_FN, undefined, { timeout: 250 });
+        const clean = redactPageText(
+          page,
+          String(hint ?? '')
+            .replace(/[\r\n"]+/gu, ' ')
+            .trim(),
+        );
+        if (clean) hints.set(ref, clean);
+      } catch {
+        // transient/detached unnamed element
+      }
+      /* eslint-enable no-catch-all/no-catch-all */
+    }),
+  );
   return hints;
 }
 
-const REF_LINE_PATTERN = /^(\s*)-\s+([a-z0-9-]+)(?:\s+"([^"]*)")?(\s+\[ref=((?:f\d+)?e\d+)\].*)$/u;
+const REF_LINE_PATTERN = /^(\s*)-\s+([a-z0-9-]+)(?:\s+"((?:\\.|[^"\\])*)")?(.*\[ref=((?:f\d+)?e\d+)\][^\r\n]*)$/u;
 
 function applyUnnamedHintsAndNewMarkers(
   page: Page,
@@ -1557,7 +1563,7 @@ function applyUnnamedHintsAndNewMarkers(
   const lines = snapshot.split('\n').map((line) => {
     const match = REF_LINE_PATTERN.exec(line);
     if (!match) return line;
-    const [, indent = '', role = '', name = '', tail = '', ref = ''] = match;
+    const [, indent = '', role = '', name = '', rawTail = '', ref = ''] = match;
     const hint = !name && hints.has(ref) ? ` [hint="${hints.get(ref)}"]` : '';
     const sig = `${role}|${name || hints.get(ref) || ''}|${ref}`;
     currentSignatures.add(sig);
@@ -1565,7 +1571,9 @@ function applyUnnamedHintsAndNewMarkers(
     if (isNew) newElementCount += 1;
     const prefix = isNew ? '*' : '';
     const quotedName = name ? ` "${name}"` : '';
-    return `${indent}${prefix}- ${role}${quotedName}${tail}${hint}`;
+    const hasColon = rawTail.endsWith(':');
+    const tailWithHint = hint && hasColon ? `${rawTail.slice(0, -1)}${hint}:` : `${rawTail}${hint}`;
+    return `${indent}${prefix}- ${role}${quotedName}${tailWithHint}`;
   });
 
   prevDocRefSignatures.set(page, { url, signatures: currentSignatures });
@@ -1591,13 +1599,12 @@ export async function observeErrandPage(
   const state = stateFor(page);
   const roots = state.structure ? ariaNodes(state.structure.tree) : [];
 
-  const [modalNode, hints] = await Promise.all([
-    options.within ? Promise.resolve(undefined) : detectTopmostDomModalRef(page, roots),
-    readUnnamedControlHints(page, roots),
-  ]);
+  const modalNode = options.within ? undefined : await detectTopmostDomModalRef(page, roots);
 
+  let effectiveGeneration = base.generation;
   let snapshotBody = base.snapshot;
   let modalActive = false;
+  let hintRoots: readonly AriaNode[] = roots;
   if (modalNode && typeof modalNode.ref === 'string') {
     modalActive = true;
     const scoped = await observePage(page, assertActive, {
@@ -1605,10 +1612,15 @@ export async function observeErrandPage(
       within: { ref: modalNode.ref, generation: base.generation },
     }).catch(() => undefined);
     if (scoped) {
+      effectiveGeneration = scoped.generation;
       snapshotBody = `[MODAL ACTIVE ref=${modalNode.ref}]\n${scoped.snapshot}`;
+      const latestRoots = state.structure ? ariaNodes(state.structure.tree) : roots;
+      const scopedNode = findRef(latestRoots, modalNode.ref);
+      if (scopedNode) hintRoots = [scopedNode];
     }
   }
 
+  const hints = await readUnnamedControlHints(page, hintRoots);
   const { annotatedText, newElementCount } = applyUnnamedHintsAndNewMarkers(page, base.url, snapshotBody, hints);
   const { framed, nonce } = frameUntrustedSnapshot(annotatedText);
 
@@ -1623,12 +1635,8 @@ export async function observeErrandPage(
     } else if (typeof page.screenshot === 'function') {
       const rawJpeg = await page.screenshot({ type: 'jpeg', quality: 65 });
       if (options.annotate) {
-        const boxedTree: unknown = await page
-          .locator('body')
-          .ariaSnapshotJSON({ mode: 'ai', boxes: true })
-          .catch(() => []);
         const marks: AnnotatedMarkBox[] = [];
-        collectAriaMarks(boxedTree, marks);
+        collectAriaMarks(state.boxed ?? [], marks);
         if (options.composeAnnotated) {
           screenshotBase64 = await options.composeAnnotated({ screenshotJpeg: rawJpeg, marks });
           annotated = true;
@@ -1649,7 +1657,7 @@ export async function observeErrandPage(
   }
 
   return {
-    generation: base.generation,
+    generation: effectiveGeneration,
     url: base.url,
     snapshot: framed,
     nonce,

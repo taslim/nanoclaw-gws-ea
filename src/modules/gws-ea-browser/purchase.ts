@@ -4,12 +4,12 @@ import type { Page } from 'playwright-core';
 import { forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
 import { getDb } from '../../db/connection.js';
-import { isUniqueViolation } from '../../db/errors.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { DENY, HOLD, defineGuardedAction, guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
-import { requestWake } from '../../request-wake.js';
+import { log } from '../../log.js';
 import { registerApprovalHandler, requestApproval, type RequestPicture } from '../approvals/index.js';
+import { detachApproval, finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { registerApprovalResolvedHandler, type ApprovalResolvedEvent } from '../approvals/primitive.js';
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
@@ -24,7 +24,7 @@ import {
   type BrowserIdentityContext,
 } from './errands.js';
 import { readIsoTime, zonedInstant } from './iso-time.js';
-import { captureElementSnapshot, verifyBrowserActionAlignment, type JudgeEvaluateFn } from './judge.js';
+import { captureElementSnapshot, type JudgeEvaluateFn } from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import {
   ensureLeanNavigationGuard,
@@ -32,7 +32,6 @@ import {
   registrableSite,
   withErrandNavigationGuard,
 } from './navigation-guard.js';
-import { writeBrowserNotice } from './notices.js';
 import {
   BrowserRefError,
   disposeBrowserRefs,
@@ -42,26 +41,24 @@ import {
 } from './observe.js';
 import { pageMayShowSecret } from './page-privacy.js';
 import { hasUnallowlistedCardFrame, isPaymentFrameOriginBound } from './payment-destinations.js';
-import { PaymentIntentStore } from './payment-intent-store.js';
+import { isJobLive, PaymentIntentStore } from './payment-intent-store.js';
 import {
+  claimWatchBookingInTx,
   executeProviderPaymentCommit,
+  notifyBrowserPaymentResult,
   revokeIntentInProvider,
+  settleWatchClaim,
   startPaymentIntent,
+  verifyPaymentCheckoutAlignment,
   type StartPaymentIntentHooks,
   type StartPaymentIntentOptions,
 } from './payment-orchestrator.js';
-import {
-  merchantPaymentProgress,
-  readPaymentConfirmationBaseline,
-  readPaymentConfirmations,
-  waitForPaymentResult,
-} from './payment-result.js';
+import { readPaymentBaseline, readPaymentConfirmations, waitForPaymentResult } from './payment-result.js';
 import { inspectPaymentSurface } from './payment-submit.js';
 import {
-  checkPaymentVerdictAlignment,
+  checkSpendMandateAllowance,
   ERRAND_PAYMENT_ORIGIN_LINE,
   formatMoney,
-  MAX_PAYMENT_CHANGED_CARDS,
   parseDeclaredPaymentSummary,
   parseStoredPaymentFacts,
   PAY_MESSAGES,
@@ -78,8 +75,6 @@ import { settleAfterAction } from './vendor/settling.js';
 import { loadPrincipalClock, type PrincipalClock } from './watch-policy.js';
 
 export const PURCHASE_APPROVAL = 'browser_purchase';
-export const MAX_CHANGED_CARDS = MAX_PAYMENT_CHANGED_CARDS;
-export const PURCHASE_CARD_LIFE_MS = PAYMENT_CARD_LIFE_MS;
 
 let getPurchaseQueue: (() => BrowserQueue) | undefined;
 let commitsReady = false;
@@ -105,28 +100,21 @@ export const browserPurchaseGuard = defineGuardedAction({
     const jobId = typeof payload.jobId === 'string' ? payload.jobId : undefined;
     let live = false;
     if (session && jobId && session.agent_group_id === actor.agentGroupId && session.status === 'active') {
-      if (await db.hasTable('gws_ea_browser_errands')) {
-        const errand = await db.get<{ browser_session_id: string | null; controller: string }>(
-          'SELECT browser_session_id, controller FROM gws_ea_browser_errands WHERE id = ?',
-          jobId,
-        );
-        if (
-          errand &&
-          errand.browser_session_id === session.id &&
-          errand.controller !== 'completed' &&
-          errand.controller !== 'cancelled'
-        ) {
-          live = true;
-        }
-      }
-      if (!live && (await db.hasTable('gws_ea_browser_jobs'))) {
-        const job = await db.get<{ browser_session_id: string; cancelled: number; cancel_requested: number }>(
-          'SELECT browser_session_id,cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-          jobId,
-        );
-        if (job && job.browser_session_id === session.id && !job.cancelled && !job.cancel_requested) {
-          live = true;
-        }
+      if (await isJobLive(db, jobId)) {
+        const errandOwner = (await db.hasTable('gws_ea_browser_errands'))
+          ? await db.get<{ browser_session_id: string | null }>(
+              'SELECT browser_session_id FROM gws_ea_browser_errands WHERE id = ?',
+              jobId,
+            )
+          : undefined;
+        const jobOwner =
+          !errandOwner && (await db.hasTable('gws_ea_browser_jobs'))
+            ? await db.get<{ browser_session_id: string }>(
+                'SELECT browser_session_id FROM gws_ea_browser_jobs WHERE id = ?',
+                jobId,
+              )
+            : undefined;
+        live = (errandOwner?.browser_session_id ?? jobOwner?.browser_session_id) === session.id;
       }
     }
     if (!live) return DENY(PAY_MESSAGES.noLiveErrand);
@@ -143,8 +131,7 @@ function iso(value: unknown): string {
 }
 
 function calendarDate(value: unknown): string {
-  iso(value);
-  return (value as string).slice(0, 10);
+  return iso(value).slice(0, 10);
 }
 
 /** Validates the collapsed `pay` action payload (and legacy `purchase` callers). */
@@ -208,7 +195,7 @@ export function validatePurchaseRequest(content: Record<string, unknown>): Recor
   return {
     operation,
     target: ref,
-    ...(summary ? { summary } : {}),
+    summary,
     ...(deliveryWindow ? { delivery_window: deliveryWindow } : {}),
     ...(neededBy ? { needed_by: neededBy } : {}),
     ...(watchId ? { watch_id: watchId } : {}),
@@ -301,9 +288,14 @@ async function requestHostCardApproval(
     return { status: 'withdrawn', reason: 'card_delivery_failed', repeat_safe: false };
   }
   const posted = await getPendingApproval(approvalId);
-  await intentStore.attachStatusCard(paymentIntentId, approvalId, {
+  const attached = await intentStore.attachStatusCard(paymentIntentId, approvalId, {
     statusCardJson: posted ? JSON.stringify(posted) : undefined,
   });
+  if (!attached) {
+    const orphan = (await detachApproval(approvalId)) ?? posted;
+    if (orphan) await finishApprovalWithdrawal(orphan, PAY_MESSAGES.paymentNoLongerActive);
+    return { status: 'withdrawn', reason: 'cancelled', repeat_safe: false };
+  }
   return { status: 'awaiting_principal', intent_id: paymentIntentId, repeat_safe: false };
 }
 
@@ -411,39 +403,15 @@ async function executeWatchBoundBookingCommit(
   watchId: string,
 ): Promise<Record<string, unknown>> {
   const db = context.store.db;
-  const now = new Date().toISOString();
-  const claimed = await db.transaction(async () => {
-    if (!(await db.hasTable('gws_ea_browser_watch_claims'))) return true;
-    const existing = await db.get<{ state: string }>(
-      'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+  const claimed = await db.transaction(() =>
+    claimWatchBookingInTx(db, {
+      errandId: context.job.id,
       watchId,
-    );
-    if (!existing) {
-      await db.run(
-        `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
-         VALUES (?, ?, 'committing', ?, ?, ?, ?)`,
-        watchId,
-        context.job.id,
-        context.request.id,
-        context.request.id,
-        now,
-        now,
-      );
-      return true;
-    }
-    if (existing.state !== 'available') return false;
-    const updated = await db.run(
-      `UPDATE gws_ea_browser_watch_claims
-       SET state = 'committing', attempt_id = ?, request_id = ?, commit_started_at = ?, updated_at = ?
-       WHERE watch_id = ? AND state = 'available'`,
-      context.request.id,
-      context.request.id,
-      now,
-      now,
-      watchId,
-    );
-    return updated.changes > 0;
-  });
+      attemptId: context.request.id,
+      requestId: context.request.id,
+      expectedSite: facts.site,
+    }),
+  );
   if (!claimed) {
     return {
       status: 'stopped',
@@ -455,10 +423,7 @@ async function executeWatchBoundBookingCommit(
   }
 
   const guardInstance = await ensureLeanNavigationGuard(page);
-  const [beforeConfirmations, beforePayment] = await Promise.all([
-    readPaymentConfirmationBaseline(page, facts),
-    merchantPaymentProgress(page, facts),
-  ]);
+  const { confirmations: beforeConfirmations, progress: beforePayment } = await readPaymentBaseline(page, facts);
   let pressed = false;
   try {
     await guardInstance.runWithPolicy(
@@ -471,6 +436,7 @@ async function executeWatchBoundBookingCommit(
       },
       async () => {
         await context.assertActive();
+        await context.markCommitStarted();
         pressed = true;
         await settleAfterAction(
           page,
@@ -499,13 +465,7 @@ async function executeWatchBoundBookingCommit(
       };
     });
     if (result.kind === 'placed') {
-      if (await db.hasTable('gws_ea_browser_watch_claims')) {
-        await db.run(
-          "UPDATE gws_ea_browser_watch_claims SET state = 'booked', updated_at = ? WHERE watch_id = ?",
-          new Date().toISOString(),
-          watchId,
-        );
-      }
+      await settleWatchClaim(db, watchId, context.request.id, 'booked');
       if (await db.hasTable('gws_ea_browser_errands')) {
         await new ErrandControlCoordinator(db)
           .recordIndependentEffectProof(context.job.id, {
@@ -513,47 +473,35 @@ async function executeWatchBoundBookingCommit(
             watchId,
             reference: result.placed.reference,
           })
-          .catch(() => undefined);
+          .catch((err: unknown) => {
+            log.warn('watch-claim-proof', {
+              watchId,
+              errandId: context.job.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
       }
       return result.placed.outcome;
     }
     if (result.kind === 'declined') {
-      if (await db.hasTable('gws_ea_browser_watch_claims')) {
-        await db.run(
-          "UPDATE gws_ea_browser_watch_claims SET state = 'available', updated_at = ? WHERE watch_id = ?",
-          new Date().toISOString(),
-          watchId,
-        );
-      }
+      await settleWatchClaim(db, watchId, context.request.id, 'available');
       return { status: 'not_placed', reason: 'declined', wording: result.wording, repeat_safe: false };
     }
-    if (await db.hasTable('gws_ea_browser_watch_claims')) {
-      await db.run(
-        "UPDATE gws_ea_browser_watch_claims SET state = 'unknown', updated_at = ? WHERE watch_id = ?",
-        new Date().toISOString(),
-        watchId,
-      );
-    }
+    await settleWatchClaim(db, watchId, context.request.id, 'unknown');
     if (await db.hasTable('gws_ea_browser_errands')) {
       await new ErrandControlCoordinator(db)
         .markEffectUnknown(context.job.id, 'watch_booking_unconfirmed', { watchId })
-        .catch(() => undefined);
+        .catch((err: unknown) => {
+          log.warn('watch-claim-unknown', {
+            watchId,
+            errandId: context.job.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
     }
     return { status: 'unconfirmed', watch_id: watchId, repeat_safe: false };
   } catch (error) {
-    if (!pressed && (await db.hasTable('gws_ea_browser_watch_claims'))) {
-      await db.run(
-        "UPDATE gws_ea_browser_watch_claims SET state = 'available', updated_at = ? WHERE watch_id = ?",
-        new Date().toISOString(),
-        watchId,
-      );
-    } else if (pressed && (await db.hasTable('gws_ea_browser_watch_claims'))) {
-      await db.run(
-        "UPDATE gws_ea_browser_watch_claims SET state = 'unknown', updated_at = ? WHERE watch_id = ?",
-        new Date().toISOString(),
-        watchId,
-      );
-    }
+    await settleWatchClaim(db, watchId, context.request.id, pressed ? 'unknown' : 'available');
     throw error;
   }
 }
@@ -663,7 +611,22 @@ export async function executeBrowserPurchase(
 
     const mandate = parseErrandMandate(errand.mandate_json);
     const declared = payload.summary as DeclaredPaymentSummary | undefined;
-    if (mandate.spend.mode === 'none') {
+    if (declared) {
+      const spendCheck = checkSpendMandateAllowance(mandate, {
+        currency: declared.currency,
+        totalMinor: declared.totalMinor,
+        totalText: declared.total,
+      });
+      if (!spendCheck.ok) {
+        return {
+          status: 'stopped',
+          reason: 'blocked_policy',
+          cause: spendCheck.reason,
+          detail: spendCheck.detail,
+          repeat_safe: true,
+        };
+      }
+    } else if (mandate.spend.mode === 'none') {
       return {
         status: 'stopped',
         reason: 'blocked_policy',
@@ -671,25 +634,6 @@ export async function executeBrowserPurchase(
         detail: PAY_MESSAGES.spendForbiddenShort,
         repeat_safe: true,
       };
-    }
-    if (declared && mandate.spend.mode === 'up_to') {
-      if (
-        declared.currency.toUpperCase() !== mandate.spend.currency.toUpperCase() ||
-        declared.totalMinor > mandate.spend.maxMinor
-      ) {
-        return {
-          status: 'stopped',
-          reason: 'blocked_policy',
-          cause: 'spend_forbidden',
-          detail: PAY_MESSAGES.spendCeilingExceeded(
-            declared.total,
-            declared.currency,
-            mandate.spend.maxMinor,
-            mandate.spend.currency,
-          ),
-          repeat_safe: true,
-        };
-      }
     }
   }
 
@@ -772,16 +716,6 @@ export async function executeBrowserPurchase(
           if (!digest) {
             return { status: 'stopped', reason: 'not_actionable', cause: 'ref_not_found', repeat_safe: true };
           }
-          const picture = await captureViewportPicture(page, checkoutSite);
-          if (!picture) {
-            return {
-              status: 'stopped',
-              reason: 'needs_principal',
-              cause: 'screenshot_unavailable',
-              detail: PAY_MESSAGES.screenshotUnavailable,
-              repeat_safe: true,
-            };
-          }
 
           // Pre-approval visual alignment verification via judge.ts before contacting Link.
           const formatted = `${formatMoney(declared.totalMinor, declared.currency)} ${declared.currency}`;
@@ -798,89 +732,73 @@ export async function executeBrowserPurchase(
           };
 
           if (coordinator && errand) {
-            const judged = await verifyBrowserActionAlignment({
+            const aligned = await verifyPaymentCheckoutAlignment({
+              context,
               coordinator,
-              errandId: errand.id,
+              errand,
               expectedEpoch: errand.control_epoch,
               actor: 'agent',
-              primitive: 'click',
-              declaredEffect: 'pay_via_pay_tool',
               page,
-              tabId: 'primary',
               targetRef: targetRef.ref,
-              isFormSubmitOrCheckout: true,
               declaredPayment: declaredPaymentPayload,
-              skipTrialClick: true,
-              ...(paymentJudgeModelOverride ? { evaluateJudge: paymentJudgeModelOverride } : {}),
+              expectedTerms: {
+                currency: declared.currency,
+                totalMinor: declared.totalMinor,
+                recurring: declared.recurring,
+              },
+              ...(paymentJudgeModelOverride ? { judgeModel: paymentJudgeModelOverride } : {}),
             });
-            if (judged.status === 'allow' && judged.witness) {
-              await judged.witness.dispose().catch(() => undefined);
-            }
-            if (judged.status === 'denied') {
-              return {
-                status: 'stopped',
-                reason: judged.reason === 'spend_forbidden' ? 'blocked_policy' : 'needs_principal',
-                cause: judged.reason,
-                detail: judged.detail,
-                repeat_safe: false,
-              };
-            }
-            if (judged.status === 'cancelled_by_state_change') {
-              return {
-                status: 'stopped',
-                reason: 'needs_principal',
-                cause: judged.reason,
-                detail: PAY_MESSAGES.errandStateChanged(judged.reason),
-                repeat_safe: false,
-              };
-            }
-            if (judged.status === 'not_actionable') {
-              return {
-                status: 'stopped',
-                reason: 'not_actionable',
-                cause: judged.reason,
-                detail: judged.detail,
-                repeat_safe: true,
-              };
-            }
-            if (judged.status === 'veto' || judged.status === 'halted_repeated_veto') {
-              return {
-                status: 'stopped',
-                reason: 'blocked_policy',
-                cause: 'judge_veto',
-                detail: judged.reason || PAY_MESSAGES.judgeVetoFallback,
-                repeat_safe: false,
-              };
-            }
-            if (judged.status === 'escalate') {
-              // In principal context, `pay` itself requests explicit principal confirmation (Link SpendRequest or approval card),
-              // so a forced principal-commit escalation where Haiku returned a clean `allow` proceeds into approval.
-              const cleanPrincipalProceedToApproval =
-                judged.escalateOnlyForced &&
-                judged.verdict?.verdict === 'allow' &&
-                judged.verdict.aria_matches_visual &&
-                !judged.verdict.prompt_injection_detected;
-              if (!cleanPrincipalProceedToApproval) {
+            if (!aligned.ok) {
+              if (aligned.kind === 'denied') {
+                return {
+                  status: 'stopped',
+                  reason: aligned.reason === 'spend_forbidden' ? 'blocked_policy' : 'needs_principal',
+                  cause: aligned.reason,
+                  detail: aligned.detail,
+                  repeat_safe: false,
+                };
+              }
+              if (aligned.kind === 'state_changed') {
+                return {
+                  status: 'stopped',
+                  reason: 'needs_principal',
+                  cause: aligned.reason,
+                  detail: PAY_MESSAGES.errandStateChanged(aligned.reason),
+                  repeat_safe: false,
+                };
+              }
+              if (aligned.kind === 'not_actionable') {
+                return {
+                  status: 'stopped',
+                  reason: 'not_actionable',
+                  cause: aligned.reason,
+                  detail: aligned.detail,
+                  repeat_safe: true,
+                };
+              }
+              if (aligned.kind === 'veto') {
+                return {
+                  status: 'stopped',
+                  reason: 'blocked_policy',
+                  cause: 'judge_veto',
+                  detail: aligned.detail || PAY_MESSAGES.judgeVetoFallback,
+                  repeat_safe: false,
+                };
+              }
+              if (aligned.kind === 'escalate') {
                 return {
                   status: 'stopped',
                   reason: 'needs_principal',
                   cause: 'judge_escalate',
-                  detail: judged.reason || PAY_MESSAGES.judgeEscalateFallback,
+                  detail: aligned.detail || PAY_MESSAGES.judgeEscalateFallback,
                   repeat_safe: true,
                 };
               }
-            }
-            const verdictDrift = checkPaymentVerdictAlignment(judged.verdict, {
-              currency: declared.currency,
-              totalMinor: declared.totalMinor,
-              recurring: declared.recurring,
-            });
-            if (!verdictDrift.ok) {
               return {
                 status: 'stopped',
                 reason: 'blocked_policy',
-                cause: verdictDrift.reason,
-                detail: verdictDrift.detail,
+                cause: aligned.reason,
+                detail: aligned.detail,
                 repeat_safe: false,
               };
             }
@@ -929,6 +847,17 @@ export async function executeBrowserPurchase(
             };
           }
 
+          const picture = await captureViewportPicture(page, checkoutSite);
+          if (!picture) {
+            return {
+              status: 'stopped',
+              reason: 'needs_principal',
+              cause: 'screenshot_unavailable',
+              detail: PAY_MESSAGES.screenshotUnavailable,
+              repeat_safe: true,
+            };
+          }
+
           const bounds = purchaseBounds(payload, await loadPrincipalClock());
           return await startPaymentIntent(context, facts, bounds, surface, paymentIntentHooks(), { picture });
         } finally {
@@ -953,9 +882,18 @@ export async function executeBrowserPurchase(
   }
 }
 
+async function recoverPurchaseRequest(request: BrowserRequest): Promise<Record<string, unknown> | undefined> {
+  await recordUnknownBrowserPurchaseRequest(request.id);
+  const db = getDb();
+  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return undefined;
+  const unconfirmed = (await new PaymentIntentStore(db).listUnconfirmedForJob(request.job_id))[0];
+  return unconfirmed ? { status: 'unconfirmed', attempt_id: unconfirmed.id, repeat_safe: false } : undefined;
+}
+
 export const purchaseAction: BrowserQueuedAction = {
   validate: validatePurchaseRequest,
   execute: executeBrowserPurchase,
+  recover: recoverPurchaseRequest,
 };
 
 async function deliverPurchaseCommitAnswer(request: BrowserRequest, frame: ResponseFrame): Promise<void> {
@@ -968,8 +906,6 @@ async function deliverPurchaseCommitAnswer(request: BrowserRequest, frame: Respo
         ? payload.authority_id
         : undefined;
   if (!intentId) return;
-  const session = await getSession(request.session_id);
-  if (!session) return;
   const data =
     frame.ok && isRecord(frame.data)
       ? frame.data
@@ -977,21 +913,10 @@ async function deliverPurchaseCommitAnswer(request: BrowserRequest, frame: Respo
           status: 'stopped',
           reason: frame.ok ? 'browser_unavailable' : frame.error.code,
         };
-  try {
-    await writeBrowserNotice(
-      session,
-      `browser-commit-${request.id}`,
-      JSON.stringify({
-        ...data,
-        type: 'browser_purchase_outcome',
-        job: request.job_id,
-        intent_id: intentId,
-      }),
-    );
-  } catch (error) {
-    if (!isUniqueViolation(error)) throw error;
-  }
-  void requestWake(session, 'browser-purchase-outcome').catch(() => undefined);
+  await notifyBrowserPaymentResult(getDb(), { id: intentId, job_id: request.job_id }, data, {
+    sessionId: request.session_id,
+    eventId: `browser-commit-${request.id}`,
+  });
 }
 
 export const purchaseCommitAction: BrowserQueuedAction = {
@@ -1009,6 +934,7 @@ export const purchaseCommitAction: BrowserQueuedAction = {
     return executeAuthorizedPurchase(context, String(payload.intent_id));
   },
   deliverAnswer: deliverPurchaseCommitAnswer,
+  recover: recoverPurchaseRequest,
 };
 
 export function registerBrowserPurchaseDelivery(queue: () => BrowserQueue): void {

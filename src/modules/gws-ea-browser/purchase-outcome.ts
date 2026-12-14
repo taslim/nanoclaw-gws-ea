@@ -1,6 +1,5 @@
 import { answeredGuard, answeringAction, forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import { getDb } from '../../db/connection.js';
-import type { DbDriver } from '../../db/driver.js';
 import { registerDeliveryAction } from '../../delivery.js';
 import { ALLOW, DENY, defineGuardedAction } from '../../guard/index.js';
 import type { Session } from '../../types.js';
@@ -11,10 +10,6 @@ import { reconcilePaymentIntentOutcome } from './payment-orchestrator.js';
 import type { BrowserQueue } from './queue.js';
 
 const NO_SUCH_ATTEMPT = 'No matching payment intent exists for that errand.';
-
-export async function notifyPendingUnconfirmed(_db: DbDriver = getDb()): Promise<void> {
-  // Unconfirmed payments are now surfaced natively through errand effect_state and payment intent status cards.
-}
 
 const purchaseOutcomeGuard = defineGuardedAction({
   action: 'gws_ea_browser.purchase_outcome',
@@ -93,17 +88,31 @@ export async function recordPurchaseOutcome(
     }
     return { status: 'already_recorded', thread: errand.thread_id, ...recorded };
   }
+  if (intent.state !== 'unconfirmed') {
+    throw invalidArgs(
+      `Payment intent ${intent.id} is in state ${intent.state} and cannot be reconciled as unconfirmed.`,
+    );
+  }
 
   await reconcilePaymentIntentOutcome(intent.id, outcome, db, queue());
   if (errand.effect_state === 'unknown') {
     if (outcome === 'placed' && source === 'email') {
       await coordinator.recordIndependentEffectProof(errand.id, { source: 'email', intentId: intent.id });
     } else {
-      await coordinator.disposeUnknownEffect(
+      const disposed = await coordinator.disposeUnknownEffect(
         errand.id,
         errand.control_epoch,
         outcome === 'placed' ? 'already_submitted' : 'did_not_submit',
       );
+      if (!disposed.ok) {
+        return {
+          status: 'recorded',
+          thread: errand.thread_id,
+          outcome,
+          source,
+          effect_state_unchanged: disposed.reason,
+        };
+      }
     }
   }
   return { status: 'recorded', thread: errand.thread_id, outcome, source };

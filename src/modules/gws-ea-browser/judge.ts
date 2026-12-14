@@ -347,7 +347,6 @@ export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean 
 
   if (
     (input.errand.identity_context === 'assistant' || input.errand.identity_context === 'guest') &&
-    input.mandate.spend.mode !== 'up_to' &&
     (input.isFormSubmitOrCheckout === true || (input.declaredEffect !== 'navigate' && input.declaredEffect !== 'fill'))
   ) {
     return true;
@@ -448,19 +447,25 @@ const READ_HANDLE_FACTS_EXPR = `(el) => {
   return { connected: true, tag, role, accessibleName, href, formAction, textContent: text };
 }`;
 
+const READ_HANDLE_FACTS_FN = new Function('el', `return (${READ_HANDLE_FACTS_EXPR})(el);`) as (
+  el: unknown,
+) => RawHandleFacts;
+
 async function readHandleFacts(handle: ElementHandle): Promise<RawHandleFacts | null> {
   /* eslint-disable no-catch-all/no-catch-all -- detached or navigated elements fail handle inspection */
   try {
-    return (await handle.evaluate(
-      new Function('el', `return (${READ_HANDLE_FACTS_EXPR})(el);`) as (el: unknown) => RawHandleFacts,
-    )) as RawHandleFacts;
+    return (await handle.evaluate(READ_HANDLE_FACTS_FN)) as RawHandleFacts;
   } catch {
     return null;
   }
   /* eslint-enable no-catch-all/no-catch-all */
 }
 
-async function computeHandleSnapshot(page: Page, handle: ElementHandle): Promise<PinnedHandleSnapshot | null> {
+async function computeHandleSnapshot(
+  page: Page,
+  handle: ElementHandle,
+  options: { readonly includeBox?: boolean } = {},
+): Promise<PinnedHandleSnapshot | null> {
   if (page.isClosed()) return null;
   const navigationEpoch = pageNavigationEpoch(page);
   const loaderId = (await mainDocumentLoader(page).catch(() => undefined)) ?? 'unknown';
@@ -469,7 +474,7 @@ async function computeHandleSnapshot(page: Page, handle: ElementHandle): Promise
   const frameUrl = ownerFrame.url();
   const facts = await readHandleFacts(handle);
   if (!facts || !facts.connected) return null;
-  const rawBox = await handle.boundingBox().catch(() => null);
+  const rawBox = options.includeBox === false ? null : await handle.boundingBox().catch(() => null);
   const box: TargetBox | null = rawBox
     ? {
         x: Math.round(rawBox.x),
@@ -587,7 +592,7 @@ export async function verifyPinnedHandleWitness(
   page: Page,
   witness: PinnedHandleWitness,
 ): Promise<VerifyPinnedHandleResult> {
-  const after = await computeHandleSnapshot(page, witness.handle);
+  const after = await computeHandleSnapshot(page, witness.handle, { includeBox: false });
   if (!after || after.digest !== witness.snapshot.digest) {
     return {
       ok: false,
@@ -661,50 +666,30 @@ export async function createIsolatedCompositorPage(connection: ChromeConnection)
   return createBackgroundPage(connection);
 }
 
-/**
- * Composites a 40px trusted dark host header above a `1280×800` viewport JPEG and draws the
- * red target box (or coordinate crosshair) strictly inside an isolated `about:blank` host page.
- * Untrusted target page DOM is never modified.
- */
-export async function compositeJudgeImageOnPage(
-  compositorPage: Page,
-  input: {
-    readonly screenshotJpeg: Buffer;
-    readonly header: JudgeCompositeHeader;
-    readonly targetBox?: TargetBox | null;
-    readonly targetPoint?: { readonly x: number; readonly y: number } | null;
-    readonly quality?: number;
-  },
-): Promise<string> {
-  const srcBase64 = input.screenshotJpeg.toString('base64');
-  const line1 = `HOST TRUSTED | ctx=${input.header.identityContext} | spend=${input.header.spendSummary} | effect=${input.header.declaredEffect} | op=${input.header.actionPrimitive}`;
-  const line2 = `URL: ${input.header.verifiedUrl.slice(0, 140)}`;
-  const quality = input.quality ?? 0.65;
+interface JudgeCompositePayload {
+  readonly imageB64: string;
+  readonly headerLine1: string;
+  readonly headerLine2: string;
+  readonly box: TargetBox | null;
+  readonly point: { readonly x: number; readonly y: number } | null;
+  readonly headerHeight: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly jpegQuality: number;
+}
 
-  const payload = JSON.stringify({
-    imageB64: srcBase64,
-    headerLine1: line1,
-    headerLine2: line2,
-    box: input.targetBox ?? null,
-    point: input.targetPoint ?? null,
-    headerHeight: JUDGE_HEADER_HEIGHT_PX,
-    viewportWidth: JUDGE_VIEWPORT_WIDTH,
-    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
-    jpegQuality: quality,
-  });
+interface AnnotatedCompositePayload {
+  readonly imageB64: string;
+  readonly marks: readonly AnnotatedMarkBox[];
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly jpegQuality: number;
+}
 
-  return (await compositorPage.evaluate(`(async () => {
-    const {
-      imageB64,
-      headerLine1,
-      headerLine2,
-      box,
-      point,
-      headerHeight,
-      viewportWidth,
-      viewportHeight,
-      jpegQuality,
-    } = ${payload};
+const COMPOSITE_JUDGE_FN = new Function(
+  'p',
+  `return (async () => {
+    const { imageB64, headerLine1, headerLine2, box, point, headerHeight, viewportWidth, viewportHeight, jpegQuality } = p;
     const img = new Image();
     await new Promise((resolve, reject) => {
       img.onload = () => resolve();
@@ -716,7 +701,6 @@ export async function compositeJudgeImageOnPage(
     canvas.height = viewportHeight + headerHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D canvas context unavailable');
-
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, viewportWidth, headerHeight);
     ctx.fillStyle = '#334155';
@@ -727,9 +711,7 @@ export async function compositeJudgeImageOnPage(
     ctx.fillStyle = '#cbd5e1';
     ctx.font = '12px monospace';
     ctx.fillText(headerLine2, 10, 32, viewportWidth - 20);
-
     ctx.drawImage(img, 0, headerHeight, viewportWidth, viewportHeight);
-
     if (box && box.width > 0 && box.height > 0) {
       const bx = Math.max(0, Math.min(viewportWidth - 2, box.x));
       const by = headerHeight + Math.max(0, Math.min(viewportHeight - 2, box.y));
@@ -755,36 +737,16 @@ export async function compositeJudgeImageOnPage(
       ctx.lineTo(cx, cy + 18);
       ctx.stroke();
     }
-
     const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
     const comma = dataUrl.indexOf(',');
     return comma === -1 ? dataUrl : dataUrl.slice(comma + 1);
-  })()`)) as string;
-}
+  })();`,
+) as (payload: JudgeCompositePayload) => Promise<string>;
 
-/**
- * Host-side Set-of-Marks `[eN]` overlay compositor used by opt-in `observe({ annotate: true })`.
- * Draws colored bounding boxes and ref tags strictly in an isolated `about:blank` canvas.
- */
-export async function compositeAnnotatedImageOnPage(
-  compositorPage: Page,
-  input: {
-    readonly screenshotJpeg: Buffer;
-    readonly marks: readonly AnnotatedMarkBox[];
-    readonly quality?: number;
-  },
-): Promise<string> {
-  const srcBase64 = input.screenshotJpeg.toString('base64');
-  const quality = input.quality ?? 0.65;
-  const payload = JSON.stringify({
-    imageB64: srcBase64,
-    marks: input.marks,
-    viewportWidth: JUDGE_VIEWPORT_WIDTH,
-    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
-    jpegQuality: quality,
-  });
-  return (await compositorPage.evaluate(`(async () => {
-    const { imageB64, marks, viewportWidth, viewportHeight, jpegQuality } = ${payload};
+const COMPOSITE_ANNOTATED_FN = new Function(
+  'p',
+  `return (async () => {
+    const { imageB64, marks, viewportWidth, viewportHeight, jpegQuality } = p;
     const img = new Image();
     await new Promise((resolve, reject) => {
       img.onload = () => resolve();
@@ -796,10 +758,8 @@ export async function compositeAnnotatedImageOnPage(
     canvas.height = viewportHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2D canvas context unavailable');
-
     ctx.drawImage(img, 0, 0, viewportWidth, viewportHeight);
     ctx.font = 'bold 11px monospace';
-
     for (const mark of marks) {
       const { x, y, width, height } = mark.box;
       if (width <= 0 || height <= 0) continue;
@@ -817,11 +777,61 @@ export async function compositeAnnotatedImageOnPage(
       ctx.fillStyle = '#ffffff';
       ctx.fillText(label, labelX + 3, labelY + 11);
     }
-
     const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
     const comma = dataUrl.indexOf(',');
     return comma === -1 ? dataUrl : dataUrl.slice(comma + 1);
-  })()`)) as string;
+  })();`,
+) as (payload: AnnotatedCompositePayload) => Promise<string>;
+
+/**
+ * Composites a 40px trusted dark host header above a `1280×800` viewport JPEG and draws the
+ * red target box (or coordinate crosshair) strictly inside an isolated `about:blank` host page.
+ * Untrusted target page DOM is never modified.
+ */
+export async function compositeJudgeImageOnPage(
+  compositorPage: Page,
+  input: {
+    readonly screenshotJpeg: Buffer;
+    readonly header: JudgeCompositeHeader;
+    readonly targetBox?: TargetBox | null;
+    readonly targetPoint?: { readonly x: number; readonly y: number } | null;
+    readonly quality?: number;
+  },
+): Promise<string> {
+  const payload: JudgeCompositePayload = {
+    imageB64: input.screenshotJpeg.toString('base64'),
+    headerLine1: `HOST TRUSTED | ctx=${input.header.identityContext} | spend=${input.header.spendSummary} | effect=${input.header.declaredEffect} | op=${input.header.actionPrimitive}`,
+    headerLine2: `URL: ${input.header.verifiedUrl.slice(0, 140)}`,
+    box: input.targetBox ?? null,
+    point: input.targetPoint ?? null,
+    headerHeight: JUDGE_HEADER_HEIGHT_PX,
+    viewportWidth: JUDGE_VIEWPORT_WIDTH,
+    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
+    jpegQuality: input.quality ?? 0.65,
+  };
+  return compositorPage.evaluate(COMPOSITE_JUDGE_FN, payload);
+}
+
+/**
+ * Host-side Set-of-Marks `[eN]` overlay compositor used by opt-in `observe({ annotate: true })`.
+ * Draws colored bounding boxes and ref tags strictly in an isolated `about:blank` canvas.
+ */
+export async function compositeAnnotatedImageOnPage(
+  compositorPage: Page,
+  input: {
+    readonly screenshotJpeg: Buffer;
+    readonly marks: readonly AnnotatedMarkBox[];
+    readonly quality?: number;
+  },
+): Promise<string> {
+  const payload: AnnotatedCompositePayload = {
+    imageB64: input.screenshotJpeg.toString('base64'),
+    marks: input.marks,
+    viewportWidth: JUDGE_VIEWPORT_WIDTH,
+    viewportHeight: JUDGE_VIEWPORT_HEIGHT,
+    jpegQuality: input.quality ?? 0.65,
+  };
+  return compositorPage.evaluate(COMPOSITE_ANNOTATED_FN, payload);
 }
 
 // ---------------------------------------------------------------------------
@@ -1124,6 +1134,19 @@ export async function invokeBrowserJudgeRpc(
 
     return await resultPromise;
   } finally {
+    if (!settled) {
+      settled = true;
+      pendingJudgeWaiters.delete(request.request_id);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (poller !== undefined) {
+        clearInterval(poller);
+        poller = undefined;
+      }
+      options.signal?.removeEventListener('abort', onAbort);
+    }
     scrubJudgeInboundImage(judgeId, session.id, messageId);
   }
 }
@@ -1178,7 +1201,8 @@ export class OneUseDecisionRegistry {
       return { ok: false, reason: 'decision_already_used' };
     }
     const now = live.now ?? new Date();
-    if (Date.parse(binding.expires_at) <= now.getTime()) {
+    const expiresMs = Date.parse(binding.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs <= now.getTime()) {
       return { ok: false, reason: 'decision_expired' };
     }
     if (binding.actor !== live.actor) return { ok: false, reason: 'actor_mismatch' };
@@ -1200,7 +1224,12 @@ export class ConsecutiveVetoTracker {
   recordVeto(errandId: string, stepKey: string): number {
     const prev = this.counts.get(errandId);
     const nextCount = prev && prev.stepKey === stepKey ? prev.count + 1 : 1;
+    this.counts.delete(errandId);
     this.counts.set(errandId, { stepKey, count: nextCount });
+    if (this.counts.size > 500) {
+      const oldest = this.counts.keys().next().value;
+      if (oldest !== undefined) this.counts.delete(oldest);
+    }
     return nextCount;
   }
 
@@ -1310,14 +1339,20 @@ export function applyHostVerdictPolicy(input: {
     return recordVetoResult(verdict.reason, verdict.prompt_injection_detected);
   }
 
-  // Escalate-only invariant for principal context: commits ALWAYS require explicit principal confirmation.
+  // Escalate-only invariant for principal context (and confirm_all spend commitments).
+  const isConfirmAllSpendCommit =
+    input.mandate.spend.mode === 'confirm_all' &&
+    (verdict.observed_action === 'pay_or_charge' ||
+      verdict.observed_action === 'submit_order_or_booking' ||
+      verdict.recurring_terms_visible === true);
+
   const isPrincipalCommit =
     input.identityContext === 'principal' &&
     (PRINCIPAL_COMMIT_OBSERVED_ACTIONS.has(verdict.observed_action) ||
       PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect) ||
       verdict.recurring_terms_visible === true);
 
-  if (isPrincipalCommit) {
+  if (isPrincipalCommit || isConfirmAllSpendCommit) {
     return {
       decision: 'escalate',
       reason: verdict.reason,
@@ -1383,6 +1418,7 @@ export type VerifyActionAlignmentOutcome =
       readonly mandate: BrowserErrandMandate;
       readonly witness?: PinnedHandleWitness;
       readonly verdict?: BrowserJudgeVerdict;
+      readonly rpcOk?: boolean;
     }
   | {
       readonly status: 'denied';
@@ -1401,6 +1437,7 @@ export type VerifyActionAlignmentOutcome =
       readonly escalateOnlyForced: boolean;
       readonly binding: OneUseDecisionBinding;
       readonly verdict?: BrowserJudgeVerdict;
+      readonly rpcOk?: boolean;
       readonly hostFacts: BrowserJudgeTrustedFacts;
     }
   | {
@@ -1410,6 +1447,7 @@ export type VerifyActionAlignmentOutcome =
       readonly consecutiveVetoes: number;
       readonly binding: OneUseDecisionBinding;
       readonly verdict: BrowserJudgeVerdict;
+      readonly rpcOk?: boolean;
       readonly hostFacts: BrowserJudgeTrustedFacts;
     }
   | {
@@ -1448,13 +1486,29 @@ export async function verifyBrowserActionAlignment(
   if (isPassiveActionPrimitive(input.primitive)) {
     return { status: 'allow', layer: 'passive_bypass', errand, mandate };
   }
+  if (
+    !isJudgeEligiblePrimitive({
+      primitive: input.primitive,
+      keyName: input.keyName,
+      isMutatingNavigate: input.isMutatingNavigate,
+      declaredEffect: input.declaredEffect,
+    })
+  ) {
+    return { status: 'allow', layer: 'layer1_only', errand, mandate };
+  }
 
   const verifiedUrl = sanitizeBrowserUrl(input.page, input.page.url()) ?? 'about:blank';
   const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
 
   const persistedOrigin =
     input.originHasPersistedState ??
-    (errand.identity_context === 'assistant' ? await hasPersistedOriginState(input.page, input.page.url()) : false);
+    (errand.identity_context === 'assistant' &&
+    input.declaredEffect !== 'pay_via_pay_tool' &&
+    !input.isWakeToBook &&
+    !input.errandHadFillCredentials &&
+    errand.principal_touched !== 1
+      ? await hasPersistedOriginState(input.page, input.page.url())
+      : false);
 
   const needsJudge = shouldInvokeMultimodalJudge({
     errand,
@@ -1566,29 +1620,43 @@ export async function verifyBrowserActionAlignment(
   const timeoutMs = input.timeoutMs ?? DEFAULT_JUDGE_TIMEOUT_MS;
   const abortController = new AbortController();
   const forwardAbort = (): void => abortController.abort();
-  input.signal?.addEventListener('abort', forwardAbort, { once: true });
-
-  await input.coordinator.markJudgeInFlight(errand.id, true);
-  // Poll errand state while judge is in flight so takeover / mandate narrowing cancels immediately.
-  const stateWatch = setInterval(() => {
-    void input.coordinator
-      .getErrand(errand.id)
-      .then((current) => {
-        if (
-          !current ||
-          current.control_epoch !== input.expectedEpoch ||
-          current.mandate_revision !== errand.mandate_revision ||
-          current.controller !== 'agent'
-        ) {
-          abortController.abort();
-        }
-      })
-      .catch(() => undefined);
-  }, JUDGE_DELIVERY_POLL_MS);
-  stateWatch.unref?.();
-
+  let stateWatch: ReturnType<typeof setInterval> | undefined;
+  let judgeMarkedInFlight = false;
   let keepWitness = false;
+
   try {
+    if (input.signal?.aborted) {
+      abortController.abort();
+    } else {
+      input.signal?.addEventListener('abort', forwardAbort, { once: true });
+    }
+
+    await input.coordinator.markJudgeInFlight(errand.id, true);
+    judgeMarkedInFlight = true;
+
+    let checkingState = false;
+    stateWatch = setInterval(() => {
+      if (checkingState || abortController.signal.aborted) return;
+      checkingState = true;
+      void input.coordinator
+        .getErrand(errand.id)
+        .then((current) => {
+          if (
+            !current ||
+            current.control_epoch !== input.expectedEpoch ||
+            current.mandate_revision !== errand.mandate_revision ||
+            current.controller !== 'agent'
+          ) {
+            abortController.abort();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          checkingState = false;
+        });
+    }, 50);
+    stateWatch.unref?.();
+
     let imageBase64: string;
     const rawScreenshot = await input.page.screenshot({ type: 'jpeg', quality: 65 });
     const header: JudgeCompositeHeader = {
@@ -1614,8 +1682,29 @@ export async function verifyBrowserActionAlignment(
         targetPoint: input.targetCoordinates ?? null,
         quality: 0.65,
       });
-    } else {
+    } else if (input.evaluateJudge) {
       imageBase64 = rawScreenshot.toString('base64');
+    } else {
+      // Never send an uncomposited viewport screenshot to the live verifier without the trusted host header.
+      const fallbackBinding = buildOneUseDecisionBinding({
+        decisionId: `dec-${randomUUID()}`,
+        actor: 'agent',
+        mandateRevision: errand.mandate_revision,
+        origin,
+        tabId: input.tabId,
+        documentUrl: verifiedUrl,
+        targetDigest,
+        materialFacts: { hostFacts, reason: 'compositor_unavailable' },
+      });
+      return {
+        status: 'escalate',
+        reason: 'Host JPEG compositor unavailable; escalating for principal confirmation.',
+        promptInjectionDetected: false,
+        escalateOnlyForced: false,
+        rpcOk: false,
+        binding: fallbackBinding,
+        hostFacts,
+      };
     }
 
     const requestId = `jreq-${randomUUID()}`;
@@ -1633,7 +1722,6 @@ export async function verifyBrowserActionAlignment(
       ? await input.evaluateJudge(requestPayload, { timeoutMs, signal: abortController.signal })
       : await invokeBrowserJudgeRpc(requestPayload, { timeoutMs, signal: abortController.signal });
 
-    // Re-check errand state atomically before honoring ANY verdict.
     const latest = await input.coordinator.getErrand(errand.id);
     if (!latest || latest.control_epoch !== input.expectedEpoch) {
       return { status: 'cancelled_by_state_change', reason: 'epoch_rotated' };
@@ -1682,6 +1770,7 @@ export async function verifyBrowserActionAlignment(
         escalateOnlyForced: policy.escalateOnlyForced,
         binding: buildBinding(),
         verdict: rpc.verdict,
+        rpcOk: rpc.ok,
         hostFacts,
       };
     }
@@ -1694,11 +1783,11 @@ export async function verifyBrowserActionAlignment(
         consecutiveVetoes: policy.consecutiveVetoes,
         binding: buildBinding(),
         verdict: rpc.verdict,
+        rpcOk: rpc.ok,
         hostFacts,
       };
     }
 
-    // Re-verify the exact pinned ElementHandle right before handing control back to execute click.
     if (witness) {
       const verified = await verifyPinnedHandleWitness(input.page, witness);
       if (!verified.ok) {
@@ -1709,6 +1798,7 @@ export async function verifyBrowserActionAlignment(
           escalateOnlyForced: false,
           binding: buildBinding(),
           verdict: rpc.verdict,
+          rpcOk: rpc.ok,
           hostFacts,
         };
       }
@@ -1722,16 +1812,18 @@ export async function verifyBrowserActionAlignment(
       mandate,
       ...(witness ? { witness } : {}),
       verdict: rpc.verdict,
+      rpcOk: rpc.ok,
     };
   } finally {
-    clearInterval(stateWatch);
+    if (stateWatch !== undefined) clearInterval(stateWatch);
     input.signal?.removeEventListener('abort', forwardAbort);
-    await input.coordinator.markJudgeInFlight(errand.id, false).catch(() => undefined);
+    if (judgeMarkedInFlight) {
+      await input.coordinator.markJudgeInFlight(errand.id, false).catch(() => undefined);
+    }
     if (!keepWitness) await disposeWitness();
   }
 }
 
-/** Testing helper: clears pending RPC waiters. */
 export function _resetBrowserJudgeWaitersForTesting(): void {
   pendingJudgeWaiters.clear();
 }

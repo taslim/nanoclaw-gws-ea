@@ -98,7 +98,8 @@ function siteMismatchReason(loginSite: string, pageSite: string | undefined): st
   return `This saved login is for ${loginSite}, but this sign-in page is on ${pageSite ?? 'no public HTTPS site'}. The host fills a login only on its own site.`;
 }
 
-const sameSignInBinding = (left: NativeCredentialGroup, right: NativeCredentialGroup): boolean => {
+/** Nothing the browser chose may move between binding and disclosure; enabling a control is not a move. */
+export const sameNativeCredentialBinding = (left: NativeCredentialGroup, right: NativeCredentialGroup): boolean => {
   const shape = (group: NativeCredentialGroup): string =>
     JSON.stringify(group, (key: string, value: unknown) =>
       key === 'readonly' || key === 'disabled' || key === 'required' ? undefined : value,
@@ -299,7 +300,7 @@ export async function fillBoundBrowserSecrets(
     await context.assertActive();
     if (!(await originMatches(binding))) return { status: 'origin_mismatch' };
     const rebound = await bindBrowserSecretFields(page, fields, submit, binding.site);
-    if (!sameSignInBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
+    if (!sameNativeCredentialBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
     const identityContext = await resolveErrandIdentityContext(context);
     const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin, identityContext);
     await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:sign-in-lease`);
@@ -316,7 +317,7 @@ export async function fillBoundBrowserSecrets(
     } catch {
       return { status: 'origin_mismatch' };
     }
-    if (!sameSignInBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
+    if (!sameNativeCredentialBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
     for (const [index, value] of values.entries()) {
       // An account name is no secret the page must hide: only redacted, it leaves the agent's own presses free.
       if (fields[index].field === 'username') {

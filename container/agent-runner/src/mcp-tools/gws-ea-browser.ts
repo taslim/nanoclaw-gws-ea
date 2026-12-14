@@ -18,7 +18,17 @@ const REF = {
 
 const DECLARED_EFFECT = {
   type: 'string',
-  enum: ['navigate', 'fill', 'accept_terms', 'book', 'submit_unpaid', 'guarantee', 'send', 'pay_via_pay_tool'],
+  enum: [
+    'navigate',
+    'fill',
+    'choose',
+    'accept_terms',
+    'book',
+    'submit_unpaid',
+    'guarantee',
+    'send',
+    'pay_via_pay_tool',
+  ],
   description:
     'Honest declared consequence of this action. The host checks this against the errand mandate and verifies risky actions visually before clicking.',
 } as const;
@@ -235,12 +245,13 @@ export const pay = requestTool({
   description:
     'Ask the host to commit a paid checkout or reconcile an unresolved paid attempt. ' +
     'Enforces the errand’s spend mandate deterministically (spend mode none stops immediately without calling the payment provider), verifies declared summary against the live checkout screenshot before approval and again immediately before issuing a credential or clicking submit, fills virtual card or Link tokens in an isolated world on allowlisted processor frames only, and clears DOM secrets. ' +
-    'Outcomes: placed, booked, not_placed, declined, awaiting_principal, awaiting_external_approval, requires_action, requires_action_restart, payment_declined, lpt_exchange_failed, card_needed, unconfirmed, blocked_policy, needs_principal, confirmed_placed, confirmed_not_placed, inconclusive, changed, checkout_lapsed, checkout_changing, rejected, expired, withdrawn, waiting_on_earlier, site_purchase_blocked, outside_bounds, calendar_conflict, calendar_unavailable, watch_spent. ' +
+    'Outcomes: placed, booked, not_placed, awaiting_principal, awaiting_external_approval, requires_action, requires_action_restart, payment_declined, lpt_exchange_failed, card_needed, unconfirmed, merchant_reported_paid, facts_incomplete, stopped (blocked_policy, needs_principal, not_actionable), confirmed_placed, confirmed_not_placed, inconclusive, checkout_changed, checkout_lapsed, checkout_changing, expired, withdrawn, waiting_on_earlier, site_purchase_blocked. ' +
     NO_REPEAT,
   properties: {
     operation: { type: 'string', enum: ['commit', 'reconcile'], default: 'commit' },
     target: REF,
     attempt_id: { type: 'string', description: 'Unresolved attempt id; required only for reconcile.' },
+    watch_id: { type: 'string', description: 'Optional armed watch id when committing a watch-triggered booking.' },
     summary: {
       type: 'object',
       description: 'Declared checkout facts read from the page, verified visually by the host.',
@@ -271,7 +282,7 @@ export const pay = requestTool({
     delivery_window: WINDOW,
     needed_by: { type: 'string', pattern: DATE_OR_DATE_TIME },
   },
-  required: ['target'],
+  required: [],
   additionalProperties: false,
   repeatable: false,
   timeoutMs: BROWSER_REQUEST_TIMEOUT_MS,

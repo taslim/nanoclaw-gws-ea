@@ -161,7 +161,7 @@ export function derivePaymentIdempotencyKey(jobId: string, requestId: string, at
   return `pay-${digest}`;
 }
 
-async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
+export async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
   if (await db.hasTable('gws_ea_browser_errands')) {
     const errand = await db.get<{ controller: string }>(
       'SELECT controller FROM gws_ea_browser_errands WHERE id = ?',
@@ -949,14 +949,5 @@ export class PaymentIntentStore {
       intentId,
     );
     return result.changes ? this.get(intentId) : undefined;
-  }
-
-  async markNotified(intentId: string, now: Date = new Date()): Promise<boolean> {
-    const result = await this.db.run(
-      `UPDATE ${TABLE} SET notified_at = ? WHERE id = ? AND notified_at IS NULL`,
-      now.toISOString(),
-      intentId,
-    );
-    return result.changes > 0;
   }
 }

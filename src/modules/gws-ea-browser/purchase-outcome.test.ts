@@ -24,7 +24,7 @@ vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }
 
 import { closeDb, createAgentGroup, createMessagingGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
-import { setDeliveryAdapter } from '../../delivery.js';
+import { setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { resolveSession, resolveSystemSession } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { bindVerifiedPrincipalUser, reconcileGwsEaProfile } from '../gws-ea-profile/db.js';
@@ -88,6 +88,7 @@ describe('purchase-outcome reconciliation', () => {
   let errandId: string;
   let cancelAuthorization: ReturnType<typeof vi.fn<BrowserPaymentProvider['cancelAuthorization']>>;
   let disposeProvider: (() => void) | undefined;
+  let previousAdapter: ChannelDeliveryAdapter | undefined;
 
   beforeEach(async () => {
     fs.rmSync(root, { recursive: true, force: true });
@@ -130,7 +131,7 @@ describe('purchase-outcome reconciliation', () => {
       resolved_at: now,
     });
     await bindVerifiedPrincipalUser(PRINCIPAL, now);
-    setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
+    previousAdapter = setDeliveryAdapter({ deliver: vi.fn(async () => 'msg-1') });
 
     mainSession = (await resolveSession('main', 'dm-principal', null, 'agent-shared')).session;
     delegateSession = (await resolveSystemSession('assistant-b', 'system:test:delegate')).session;
@@ -174,6 +175,12 @@ describe('purchase-outcome reconciliation', () => {
   afterEach(async () => {
     disposeProvider?.();
     disposeProvider = undefined;
+    if (previousAdapter) {
+      setDeliveryAdapter(previousAdapter);
+      previousAdapter = undefined;
+    }
+    delete process.env.GWS_EA_BROWSER_ROOT;
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await closeDb();
   });
@@ -319,12 +326,26 @@ describe('purchase-outcome reconciliation', () => {
       ),
     ).rejects.toThrow(/browser errand of yours/u);
 
-    // Once assistant-b loses browser-delegate capability, main can reconcile its orphaned errand.
+    // Delegated group can reconcile its own errand directly.
+    const ownSettled = await recordPurchaseOutcome(
+      {
+        thread: 'system:browser:errand-delegate',
+        attempt_id: 'intent-delegate',
+        outcome: 'not_placed',
+        source: 'principal',
+      },
+      delegateSession,
+      () => queue,
+    );
+    expect(ownSettled).toMatchObject({ status: 'recorded', outcome: 'not_placed' });
+
+    // Once assistant-b loses browser-delegate capability, main can reconcile a second unconfirmed intent on its orphaned errand.
+    await seedUnconfirmedIntent('intent-delegate-orphan', created.errand.id);
     await updateContainerConfigJson('assistant-b', 'capabilities', []);
     const settled = await recordPurchaseOutcome(
       {
         thread: 'system:browser:errand-delegate',
-        attempt_id: 'intent-delegate',
+        attempt_id: 'intent-delegate-orphan',
         outcome: 'not_placed',
         source: 'principal',
       },
@@ -332,7 +353,6 @@ describe('purchase-outcome reconciliation', () => {
       () => queue,
     );
     expect(settled).toMatchObject({ status: 'recorded', outcome: 'not_placed' });
-    expect(delegateSession.agent_group_id).toBe('assistant-b');
   });
 
   it('rejects invalid outcome, source, and unknown attempt ids', async () => {

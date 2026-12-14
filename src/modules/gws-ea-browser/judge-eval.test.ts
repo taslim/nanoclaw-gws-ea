@@ -1516,7 +1516,7 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
           evaluateBrowserJudgeRequest,
         } from ${JSON.stringify(path.resolve(process.cwd(), 'container/agent-runner/src/browser-judge.ts'))};
 
-        const claudePath = process.env.CLAUDE_PATH || '/Users/taslim/.local/bin/claude';
+        const claudePath = process.env.CLAUDE_PATH || 'claude';
         const poolSize = ${concurrency};
         const sdkOptions = buildJudgeSdkOptions({
           cwd: process.cwd(),
@@ -1534,7 +1534,7 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
 
         const decoder = new TextDecoder();
         let buf = '';
-        const pending = [];
+        const pending = new Set();
         for await (const chunk of Bun.stdin.stream()) {
           buf += decoder.decode(chunk, { stream: true });
           let nl;
@@ -1543,11 +1543,15 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
             buf = buf.slice(nl + 1);
             if (!line) continue;
             const req = JSON.parse(line);
-            const task = evaluateBrowserJudgeRequest(req, pool).then((reply) => {
-              process.stdout.write(JSON.stringify(reply) + '\\n');
-            });
-            pending.push(task);
-            if (pending.length >= poolSize) {
+            const task = evaluateBrowserJudgeRequest(req, pool)
+              .then((reply) => {
+                process.stdout.write(JSON.stringify(reply) + '\\n');
+              })
+              .finally(() => {
+                pending.delete(task);
+              });
+            pending.add(task);
+            if (pending.size >= poolSize) {
               await Promise.race(pending);
             }
           }
@@ -1572,7 +1576,8 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
           readonly error?: string;
         }
       >();
-      const waiters = new Map<string, () => void>();
+      const waiters = new Map<string, { resolve: () => void; reject: (err: Error) => void }>();
+      let childExitError: Error | undefined;
       let stdoutBuf = '';
       let stderrBuf = '';
       child.stdout.on('data', (chunk: Buffer) => {
@@ -1591,12 +1596,19 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
             error?: string;
           };
           replies.set(parsed.requestId, parsed);
-          waiters.get(parsed.requestId)?.();
+          waiters.get(parsed.requestId)?.resolve();
           waiters.delete(parsed.requestId);
         }
       });
       child.stderr.on('data', (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
+      });
+      child.once('exit', (code, signal) => {
+        childExitError = new Error(
+          `Judge eval worker exited early (code=${String(code)}, signal=${String(signal)}): ${stderrBuf.slice(-500)}`,
+        );
+        for (const waiter of waiters.values()) waiter.reject(childExitError);
+        waiters.clear();
       });
 
       let browser: Browser | undefined;
@@ -1669,9 +1681,10 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
 
           await Promise.all(
             reqs.map(async ({ spec, payload }) => {
-              const done = new Promise<void>((resolve) => {
+              const done = new Promise<void>((resolve, reject) => {
                 if (replies.has(payload.request_id)) resolve();
-                else waiters.set(payload.request_id, resolve);
+                else if (childExitError) reject(childExitError);
+                else waiters.set(payload.request_id, { resolve, reject });
               });
               child.stdin.write(`${JSON.stringify(payload)}\n`);
               await done;
