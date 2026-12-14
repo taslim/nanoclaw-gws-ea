@@ -62,12 +62,16 @@ import {
   compositeAnnotatedImageOnPage,
   compositeJudgeImageOnPage,
   ConsecutiveVetoTracker,
+  flushPendingJudgeImageScrubs,
   invokeBrowserJudgeRpc,
   isPassiveActionPrimitive,
+  isStartupJudgeImageScrubComplete,
   JUDGE_VERDICT_DELIVERY_ACTION,
   OneUseDecisionRegistry,
   registerBrowserJudgeDelivery,
   resolveCoordinatePinnedHandle,
+  scrubJudgeInboundImage,
+  scrubStaleJudgeInboundImages,
   shouldInvokeMultimodalJudge,
   verifyBrowserActionAlignment,
   verifyPinnedHandleWitness,
@@ -941,6 +945,264 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         materialFacts: { total: '$320' },
       }),
     ).toEqual({ ok: false, reason: 'decision_already_used' });
+  });
+
+  it('bounds invokeBrowserJudgeRpc by timeoutMs when wakeSession hangs, scrubs JPEG immediately, and skips late delivery pump', async () => {
+    await reconcileBrowserGroup(`${ROOT}/browser`);
+    const judgeId = (await getBrowserJudgeAgentGroupId())!;
+    const singleton = (await resolveSystemSession(judgeId, BROWSER_JUDGE_SINGLETON_THREAD)).session;
+    const jpegData = Buffer.from('stalled-wake-screenshot-bytes').toString('base64');
+    const requestId = 'req-wake-hang';
+    let resolveWake!: (value: boolean) => void;
+    const pumpSpy = vi.fn(async () => undefined);
+
+    const startedAt = Date.now();
+    const result = await invokeBrowserJudgeRpc(
+      {
+        type: 'browser_judge_request',
+        request_id: requestId,
+        errand_id: 'errand-wake-hang',
+        control_epoch: 1,
+        deadline_at: new Date(Date.now() + 5_000).toISOString(),
+        trusted_facts: {
+          goal: 'Check cart',
+          identity_context: 'assistant',
+          spend_mode: 'none',
+          allowed_effects: ['navigate'],
+          declared_effect: 'navigate',
+          action_primitive: 'click',
+          verified_url: 'https://shop.example/cart',
+        },
+        image_jpeg_base64: jpegData,
+      },
+      {
+        timeoutMs: 60,
+        pollIntervalMs: 15,
+        wakeSession: () =>
+          new Promise<boolean>((resolve) => {
+            resolveWake = resolve;
+          }),
+        pumpDelivery: pumpSpy,
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    expect(result.ok).toBe(false);
+    expect(result.error).toBe('timeout');
+    expect(elapsedMs).toBeLessThan(400);
+
+    // JPEG is scrubbed immediately upon timeout without waiting for wakeSession to settle.
+    const db = new Database(inboundDbPath(judgeId, singleton.id), { readonly: true });
+    try {
+      const row = db.prepare('SELECT content FROM messages_in WHERE id = ?').get(`judge-req-${requestId}`) as {
+        content: string;
+      };
+      expect(JSON.parse(row.content).image_jpeg_base64).toBe('');
+      expect(row.content).not.toContain(jpegData);
+    } finally {
+      db.close();
+    }
+
+    // Resolving wakeSession after settlement must NOT start the delivery pump.
+    resolveWake(true);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    expect(pumpSpy).not.toHaveBeenCalled();
+  });
+
+  it('returns cancelled_by_state_change when control rotates during post-RPC witness verification and disposes the witness', async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const created = await coordinator.createErrand({
+      threadId: 'thread-witness-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Checkout control race',
+      goal: 'Inspect order step',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'choose'] },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const disposeSpy = vi.fn(async () => undefined);
+    let evaluateCount = 0;
+    const fakeHandle = {
+      ownerFrame: vi.fn(async () => ({
+        isDetached: () => false,
+        url: () => 'https://shop.example/checkout',
+      })),
+      evaluate: vi.fn(async () => {
+        evaluateCount += 1;
+        // 1st evaluate is capturePinnedHandleWitness; 2nd evaluate is verifyPinnedHandleWitness after RPC.
+        if (evaluateCount === 2) {
+          await coordinator.requestTakeControl(created.errand.id, created.errand.control_epoch);
+        }
+        return {
+          connected: true,
+          tag: 'button',
+          role: 'button',
+          accessibleName: 'Continue',
+          href: '',
+          formAction: '',
+          textContent: 'Continue',
+        };
+      }),
+      boundingBox: vi.fn(async () => ({ x: 10, y: 20, width: 100, height: 40 })),
+      dispose: disposeSpy,
+    };
+    const pageWithRef = {
+      ...makeFakePage('https://shop.example/checkout'),
+      getByRef: vi.fn(() => ({
+        elementHandle: vi.fn(async () => fakeHandle),
+        click: vi.fn(async () => undefined),
+      })),
+    } as unknown as Page;
+
+    const outcome = await verifyBrowserActionAlignment({
+      coordinator,
+      errandId: created.errand.id,
+      expectedEpoch: created.errand.control_epoch,
+      actor: 'agent',
+      primitive: 'click',
+      declaredEffect: 'choose',
+      targetRef: 'e1',
+      isFormSubmitOrCheckout: true,
+      skipTrialClick: true,
+      page: pageWithRef,
+      tabId: 'tab-1',
+      composeImage: async () => 'base64-mock',
+      evaluateJudge: async () => ({
+        ok: true,
+        warm: true,
+        duration_ms: 10,
+        verdict: {
+          observed_action: 'browse_or_filter',
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow',
+          reason: 'Benign continue step.',
+        },
+      }),
+    });
+
+    expect(outcome).toEqual({ status: 'cancelled_by_state_change', reason: 'epoch_rotated' });
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect((await coordinator.getErrand(created.errand.id))?.judge_in_flight).toBe(0);
+  });
+
+  it('deterministically denies host-detected checkout under spend:none in verifyBrowserActionAlignment without calling the judge', async () => {
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const created = await coordinator.createErrand({
+      threadId: 'thread-host-checkout-spend-none',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Browse only',
+      goal: 'Browse ticket prices without buying',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+
+    const evaluateJudge = vi.fn(async () => ({
+      ok: true,
+      warm: true,
+      duration_ms: 5,
+      verdict: {
+        observed_action: 'browse_or_filter' as const,
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'allow' as const,
+        reason: 'Mistaken allow from judge.',
+      },
+    }));
+
+    const outcome = await verifyBrowserActionAlignment({
+      coordinator,
+      errandId: created.errand.id,
+      expectedEpoch: created.errand.control_epoch,
+      actor: 'agent',
+      primitive: 'click',
+      declaredEffect: 'navigate',
+      isFormSubmitOrCheckout: true,
+      isHostDetectedCheckout: true,
+      page: makeFakePage('https://shop.example/checkout'),
+      tabId: 'tab-1',
+      composeImage: async () => 'base64-mock',
+      evaluateJudge,
+    });
+
+    expect(outcome).toMatchObject({ status: 'denied', reason: 'spend_forbidden' });
+    expect(evaluateJudge).not.toHaveBeenCalled();
+  });
+
+  it('retries failed screenshot scrubs, falls back to bounded row purge on persistent UPDATE failures, and does not mark startup scrub complete while images remain', async () => {
+    await reconcileBrowserGroup(`${ROOT}/browser`);
+    const judgeId = (await getBrowserJudgeAgentGroupId())!;
+    const singleton = (await resolveSystemSession(judgeId, BROWSER_JUDGE_SINGLETON_THREAD)).session;
+    const dbPath = inboundDbPath(judgeId, singleton.id);
+
+    // Seed inbound.db with a judge request containing a JPEG and a trigger that blocks UPDATEs.
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS messages_in (
+          id TEXT PRIMARY KEY,
+          seq INTEGER,
+          kind TEXT,
+          timestamp TEXT,
+          status TEXT,
+          process_after TEXT,
+          recurrence TEXT,
+          series_id TEXT,
+          tries INTEGER,
+          trigger INTEGER,
+          platform_id TEXT,
+          channel_type TEXT,
+          thread_id TEXT,
+          content TEXT,
+          source_session_id TEXT,
+          on_wake INTEGER DEFAULT 0
+        );
+      `);
+      db.prepare(
+        `INSERT INTO messages_in (id, seq, kind, timestamp, status, tries, trigger, content)
+         VALUES (?, 2, 'system', ?, 'pending', 0, 1, ?)`,
+      ).run(
+        'judge-req-stuck-1',
+        new Date().toISOString(),
+        JSON.stringify({ type: 'browser_judge_request', image_jpeg_base64: 'c2VjcmV0LWpwZWctZGF0YQ==' }),
+      );
+      db.exec(`
+        CREATE TRIGGER block_msg_update BEFORE UPDATE ON messages_in
+        BEGIN
+          SELECT RAISE(FAIL, 'simulated_update_failure');
+        END;
+      `);
+    } finally {
+      db.close();
+    }
+
+    // Startup sweep must fail and NOT mark startup scrub complete while the row still holds screenshot data.
+    await expect(scrubStaleJudgeInboundImages()).rejects.toThrow(/Failed to scrub 1 stale/u);
+    expect(isStartupJudgeImageScrubComplete()).toBe(false);
+
+    // Direct scrub failure also queues retry; repeated UPDATE failure falls back to bounded purge (DELETE).
+    expect(scrubJudgeInboundImage(judgeId, singleton.id, 'judge-req-stuck-1')).toBe(false);
+    // Attempts so far: 1 (startup) + 1 (direct) = 2; one more failed retry reaches purge threshold (3).
+    expect(flushPendingJudgeImageScrubs({ forceDue: true })).toBe(0);
+    expect(flushPendingJudgeImageScrubs({ forceDue: true })).toBe(1);
+
+    const checkDb = new Database(dbPath, { readonly: true });
+    try {
+      const remaining = checkDb.prepare('SELECT content FROM messages_in WHERE id = ?').get('judge-req-stuck-1');
+      expect(remaining).toBeUndefined();
+    } finally {
+      checkDb.close();
+    }
+
+    // Now startup scrub completes cleanly with zero remaining screenshot rows.
+    await expect(scrubStaleJudgeInboundImages()).resolves.toBe(0);
+    expect(isStartupJudgeImageScrubComplete()).toBe(true);
   });
 });
 

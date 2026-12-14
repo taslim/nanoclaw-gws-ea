@@ -307,6 +307,14 @@ async function unresolvedWork(db: DbDriver, jobId: string): Promise<boolean> {
   return (await committing(db, jobId)) || (await heldCredentialSites(jobId)).size > 0;
 }
 
+async function loadPendingRevokingPaymentIntents(db: DbDriver, jobId: string): Promise<PaymentIntentRow[]> {
+  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  return db.all<PaymentIntentRow>(
+    "SELECT * FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state = 'revoking' ORDER BY created_at ASC, id ASC",
+    jobId,
+  );
+}
+
 export async function cancelBrowserJobInTransaction(
   thread: string,
   store = new BrowserStore(),
@@ -314,7 +322,16 @@ export async function cancelBrowserJobInTransaction(
 ): Promise<BrowserJobCancellation> {
   const job = await resolveBrowserJob(thread, store, owner);
   if (!job) throw invalidArgs('No delegated browser job exists for that thread.');
-  if (job.cancelled) return { status: 'already_cancelled', thread, job, waitingJobs: [] };
+  if (job.cancelled) {
+    const pendingRevoking = await loadPendingRevokingPaymentIntents(store.db, job.id);
+    return {
+      status: 'already_cancelled',
+      thread,
+      job,
+      waitingJobs: [],
+      ...(pendingRevoking.length > 0 ? { revokingPaymentIntents: pendingRevoking } : {}),
+    };
+  }
   if (await store.db.hasTable('gws_ea_browser_errands')) {
     const existingErrand = await new ErrandControlCoordinator(store.db).getErrand(job.id);
     if (existingErrand?.controller === 'completed') {
@@ -404,9 +421,12 @@ const CANCELLATION_CLEANUP_RETRY_BASE_MS = 1_000;
 const CANCELLATION_CLEANUP_RETRY_MAX_MS = 30_000;
 
 interface PendingCancellationCleanupEntry {
+  readonly status: 'already_cancelled' | 'in_progress';
   readonly job: BrowserJob;
   readonly waitingJobs: readonly string[];
   readonly running?: string;
+  readonly needsTeardown: boolean;
+  readonly needsPaymentReconciliation: boolean;
 }
 
 let cancellationQueue: BrowserQueue | undefined;
@@ -449,7 +469,7 @@ function scheduleCancellationCleanupRetry(
     inFlightCancellationCleanupRetries.add(jobId);
     void finishBrowserJobCancellationInternal(
       {
-        status: 'already_cancelled',
+        status: pending.status,
         thread: pending.job.thread_id,
         job: pending.job,
         waitingJobs: [],
@@ -460,7 +480,7 @@ function scheduleCancellationCleanupRetry(
       { retryAttempt: attempt + 1, configEpoch },
     )
       .catch((error: unknown) => {
-        log.warn('Background retry of browser job cancellation teardown failed; will retry', {
+        log.warn('Background retry of browser job cancellation cleanup failed; will retry', {
           jobId,
           attempt: attempt + 1,
           error: error instanceof Error ? error.message : String(error),
@@ -485,8 +505,8 @@ export function configureBrowserCancellation(queue: BrowserQueue): void {
   inFlightCancellationCleanupRetries.clear();
 }
 
-async function hasPendingCancellationCleanup(db: DbDriver, jobId: string, queue?: BrowserQueue): Promise<boolean> {
-  if (pendingCancellationCleanup.has(jobId)) return true;
+async function hasPendingTeardownCleanup(db: DbDriver, jobId: string, queue?: BrowserQueue): Promise<boolean> {
+  if (pendingCancellationCleanup.get(jobId)?.needsTeardown) return true;
   if (
     (await db.hasTable('gws_ea_browser_site_leases')) &&
     Boolean(await db.get('SELECT 1 FROM gws_ea_browser_site_leases WHERE job_id = ? LIMIT 1', jobId))
@@ -506,23 +526,40 @@ async function finishBrowserJobCancellationInternal(
 ): Promise<readonly string[]> {
   const configEpoch = options?.configEpoch ?? cancellationConfigEpoch;
   let finalWaitingJobs: readonly string[] = result.waitingJobs;
+  const shouldRunTeardown =
+    result.status === 'cancelled' ||
+    (result.status === 'already_cancelled' && (await hasPendingTeardownCleanup(db, result.job.id, queue)));
+  const revokingIntents = result.revokingPaymentIntents?.length
+    ? result.revokingPaymentIntents
+    : result.status === 'already_cancelled' || result.status === 'in_progress'
+      ? await loadPendingRevokingPaymentIntents(db, result.job.id)
+      : [];
+  let remainingWaiters: readonly string[] = [];
   const cleanup = await Promise.allSettled([
     (async () => {
-      if (!result.revokingPaymentIntents?.length) return;
+      if (!revokingIntents.length) return;
       const coordinator = (await db.hasTable('gws_ea_browser_errands')) ? new ErrandControlCoordinator(db) : undefined;
-      for (const intent of result.revokingPaymentIntents) {
-        const reconciled = await reconcileRemotePaymentCancellation(db, intent, result.job.id, {
-          queue,
-          skipStatusCardUpdate: true,
-          skipLeaseRelease: result.status === 'cancelled',
-        });
-        if (reconciled.alreadySubmitted && coordinator) {
-          await coordinator
-            .markEffectUnknown(result.job.id, 'errand_cancelled_after_provider_settlement', { intentId: intent.id })
-            .catch(() => undefined);
+      let firstError: unknown;
+      for (const intent of revokingIntents) {
+        /* eslint-disable no-catch-all/no-catch-all -- attempt all revoking intents before surfacing the first failure */
+        try {
+          const reconciled = await reconcileRemotePaymentCancellation(db, intent, result.job.id, {
+            queue,
+            skipStatusCardUpdate: true,
+            skipLeaseRelease: shouldRunTeardown,
+          });
+          if (reconciled.alreadySubmitted && coordinator) {
+            await coordinator
+              .markEffectUnknown(result.job.id, 'errand_cancelled_after_provider_settlement', { intentId: intent.id })
+              .catch(() => undefined);
+          }
+        } catch (error) {
+          firstError ??= error;
         }
+        /* eslint-enable no-catch-all/no-catch-all */
       }
       await cleanErrandPaymentDom(result.job.id, queue?.runtime).catch(() => undefined);
+      if (firstError !== undefined) throw firstError;
     })(),
     (async () => {
       if (!result.withdrawnCards?.length) return;
@@ -535,17 +572,18 @@ async function finishBrowserJobCancellationInternal(
       );
     })(),
     (async () => {
-      const shouldRunTeardown =
-        result.status === 'cancelled' ||
-        (result.status === 'already_cancelled' && (await hasPendingCancellationCleanup(db, result.job.id, queue)));
       if (!shouldRunTeardown) return;
-      const priorWaiters = pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [];
+      const existing = pendingCancellationCleanup.get(result.job.id);
+      const priorWaiters = existing?.waitingJobs ?? [];
       const baseWaiters = [...new Set([...priorWaiters, ...result.waitingJobs])];
       if (configEpoch === cancellationConfigEpoch) {
         pendingCancellationCleanup.set(result.job.id, {
+          status: 'already_cancelled',
           job: result.job,
           waitingJobs: baseWaiters,
           ...(running !== undefined ? { running } : {}),
+          needsTeardown: true,
+          needsPaymentReconciliation: existing?.needsPaymentReconciliation ?? revokingIntents.length > 0,
         });
       }
       await errandCockpit.detachErrand(result.job.id, 'Errand cancelled').catch(() => undefined);
@@ -556,16 +594,18 @@ async function finishBrowserJobCancellationInternal(
       const leaseWaitingJobs = (await db.hasTable('gws_ea_browser_site_leases'))
         ? await new SiteLeaseStore(db).release(result.job.id)
         : [];
-      const currentPendingWaiters =
-        configEpoch === cancellationConfigEpoch
-          ? (pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [])
-          : [];
+      const currentPending =
+        configEpoch === cancellationConfigEpoch ? pendingCancellationCleanup.get(result.job.id) : undefined;
+      const currentPendingWaiters = currentPending?.waitingJobs ?? [];
       const allWaitingJobs = [...new Set([...currentPendingWaiters, ...baseWaiters, ...leaseWaitingJobs])];
       if (configEpoch === cancellationConfigEpoch) {
         pendingCancellationCleanup.set(result.job.id, {
+          status: 'already_cancelled',
           job: result.job,
           waitingJobs: allWaitingJobs,
           ...(running !== undefined ? { running } : {}),
+          needsTeardown: true,
+          needsPaymentReconciliation: currentPending?.needsPaymentReconciliation ?? revokingIntents.length > 0,
         });
       }
       const wokenWaiters = new Set<string>();
@@ -581,24 +621,43 @@ async function finishBrowserJobCancellationInternal(
       }
       if (configEpoch === cancellationConfigEpoch) {
         const latestWaiters = pendingCancellationCleanup.get(result.job.id)?.waitingJobs ?? [];
-        const remainingWaiters = queue ? latestWaiters.filter((waiter) => !wokenWaiters.has(waiter)) : [];
-        if (remainingWaiters.length > 0) {
-          pendingCancellationCleanup.set(result.job.id, {
-            job: result.job,
-            waitingJobs: remainingWaiters,
-            ...(running !== undefined ? { running } : {}),
-          });
-        } else {
-          pendingCancellationCleanup.delete(result.job.id);
-          clearCancellationCleanupRetry(result.job.id);
-        }
+        remainingWaiters = queue ? latestWaiters.filter((waiter) => !wokenWaiters.has(waiter)) : [];
       }
       finalWaitingJobs = [...new Set([...allWaitingJobs, ...wokenWaiters])];
     })(),
   ]);
+  const paymentFailed = cleanup[0].status === 'rejected';
   const teardownFailed = cleanup[2].status === 'rejected';
-  if (teardownFailed && configEpoch === cancellationConfigEpoch && pendingCancellationCleanup.has(result.job.id)) {
-    scheduleCancellationCleanupRetry(result.job.id, queue, db, options?.retryAttempt ?? 0);
+  if (configEpoch === cancellationConfigEpoch) {
+    const existingPending = pendingCancellationCleanup.get(result.job.id);
+    const stillNeedsTeardown = shouldRunTeardown
+      ? teardownFailed || remainingWaiters.length > 0
+      : (existingPending?.needsTeardown ?? false);
+    const stillNeedsPayment = paymentFailed
+      ? (await loadPendingRevokingPaymentIntents(db, result.job.id)).length > 0
+      : false;
+    if (stillNeedsTeardown || stillNeedsPayment) {
+      const nextWaiters = shouldRunTeardown
+        ? teardownFailed
+          ? (existingPending?.waitingJobs ?? result.waitingJobs)
+          : remainingWaiters
+        : (existingPending?.waitingJobs ?? []);
+      const nextRunning = running ?? existingPending?.running;
+      pendingCancellationCleanup.set(result.job.id, {
+        status: result.status === 'in_progress' && !stillNeedsTeardown ? 'in_progress' : 'already_cancelled',
+        job: result.job,
+        waitingJobs: nextWaiters,
+        ...(nextRunning !== undefined ? { running: nextRunning } : {}),
+        needsTeardown: stillNeedsTeardown,
+        needsPaymentReconciliation: stillNeedsPayment,
+      });
+      if (teardownFailed || paymentFailed) {
+        scheduleCancellationCleanupRetry(result.job.id, queue, db, options?.retryAttempt ?? 0);
+      }
+    } else {
+      pendingCancellationCleanup.delete(result.job.id);
+      clearCancellationCleanupRetry(result.job.id);
+    }
   }
   const failed = cleanup.find((entry) => entry.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
@@ -630,13 +689,16 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
     const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
     if (!errand || errand.controller === 'completed') return undefined;
     if (errand.controller === 'cancelled') {
-      if (!(await hasPendingCancellationCleanup(db, jobId, queue))) return undefined;
+      const needsTeardown = await hasPendingTeardownCleanup(db, jobId, queue);
+      const pendingRevoking = await loadPendingRevokingPaymentIntents(db, jobId);
+      if (!needsTeardown && pendingRevoking.length === 0) return undefined;
       const job = errandAsBrowserJob(errand);
       return {
         status: 'already_cancelled',
         thread: job.thread_id,
         job,
         waitingJobs: [],
+        ...(pendingRevoking.length > 0 ? { revokingPaymentIntents: pendingRevoking } : {}),
       };
     }
     if (await unresolvedWork(db, jobId)) return undefined;

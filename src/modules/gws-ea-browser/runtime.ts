@@ -250,6 +250,11 @@ export class BrowserRuntime {
   private readonly guestTailRetireCallbacks = new WeakMap<ChromeConnection, Set<() => void>>();
   private lastGuestCreationTail: Promise<void> = Promise.resolve();
   private compositor: Page | undefined;
+  private compositorContext: BrowserContext | undefined;
+  private compositorConnection: ChromeConnection | undefined;
+  private compositorPendingConnection: ChromeConnection | undefined;
+  private compositorPromise: Promise<Page | undefined> | undefined;
+  private compositorAbort: AbortController | undefined;
   private tail: Promise<void> = Promise.resolve();
   private stopped = false;
   private activities = 0;
@@ -997,23 +1002,151 @@ export class BrowserRuntime {
     return () => this.disconnectListeners.delete(listener);
   }
 
-  /** Lazy isolated `about:blank` page for host-side judge header and Set-of-Marks JPEG compositing. */
-  async compositorPage(profile: PersistentIdentityContext = 'assistant'): Promise<Page | undefined> {
-    if (this.compositor && !this.compositor.isClosed()) return this.compositor;
-    const attached = this.slots[profile].attached ?? this.slots.assistant.attached ?? this.slots.principal.attached;
-    if (!attached) return undefined;
+  private isLiveAttached(connection: ChromeConnection): boolean {
+    if (this.stopped || !connection.browser.isConnected()) return false;
+    return (
+      (this.slots.assistant.attached === connection && !this.slots.assistant.closing) ||
+      (this.slots.principal.attached === connection && !this.slots.principal.closing)
+    );
+  }
+
+  private async closeCompositor(onlyForConnection?: ChromeConnection): Promise<void> {
+    if (
+      !onlyForConnection ||
+      this.compositorConnection === onlyForConnection ||
+      this.compositorPendingConnection === onlyForConnection
+    ) {
+      this.compositorAbort?.abort();
+    }
+    if (onlyForConnection && this.compositorConnection !== onlyForConnection) return;
+    const comp = this.compositor;
+    const compContext = this.compositorContext;
+    this.compositor = undefined;
+    this.compositorContext = undefined;
+    this.compositorConnection = undefined;
+    if (comp && !comp.isClosed()) await waitBestEffort(comp.close(), GUEST_SHUTDOWN_WAIT_MS);
+    if (compContext) await waitBestEffort(compContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+  }
+
+  private async createCompositorPage(attached: ChromeConnection): Promise<Page | undefined> {
+    const prior = this.guestCreationTails.get(attached) ?? Promise.resolve();
+    let releaseOwn!: () => void;
+    const ownDone = new Promise<void>((resolve) => {
+      releaseOwn = resolve;
+    });
+    const currentTail = Promise.all([prior, ownDone]).then(() => undefined);
+    this.guestCreationTails.set(attached, currentTail);
+    this.lastGuestCreationTail = currentTail;
+
+    const abort = new AbortController();
+    this.compositorAbort = abort;
+    this.compositorPendingConnection = attached;
+    const onDisconnect = (): void => abort.abort();
+    attached.browser.once('disconnected', onDisconnect);
+
+    let context: BrowserContext | undefined;
+    let pendingTailWait: Promise<unknown> | undefined;
     /* eslint-disable no-catch-all/no-catch-all -- compositor page unavailability degrades cleanly to caller fail-closed handling */
     try {
-      const page = await createBackgroundPage(attached);
+      await raceWithAbort(
+        prior.catch(() => undefined),
+        abort.signal,
+      );
+      if (!this.isLiveAttached(attached)) return undefined;
+      if (this.compositor && !this.compositor.isClosed()) return this.compositor;
+      const before = new Set(await listBrowserContextIds(attached, abort.signal));
+      let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
+      let lateContextToClose: BrowserContext | undefined;
+      const newContextPromise = attached.browser.newContext({ viewport: null, acceptDownloads: false });
+      const newContextSettled = newContextPromise.then(
+        async (lateContext) => {
+          if (captureState === 'aborted') {
+            await waitBestEffort(lateContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+          } else if (captureState === 'pending') {
+            lateContextToClose = lateContext;
+          }
+        },
+        () => undefined,
+      );
+      pendingTailWait = newContextSettled;
+      try {
+        context = await raceWithAbort(newContextPromise, abort.signal);
+        captureState = 'captured';
+        lateContextToClose = undefined;
+      } catch (error) {
+        captureState = 'aborted';
+        if (lateContextToClose) {
+          context = lateContextToClose;
+          lateContextToClose = undefined;
+        }
+        throw error;
+      }
+      pendingTailWait = undefined;
+      const after = await listBrowserContextIds(attached, abort.signal);
+      const created = after.filter((id) => !before.has(id));
+      if (created.length !== 1 || !created[0]) {
+        throw new Error('Compositor browser context identity is ambiguous');
+      }
+      const browserContextId = created[0];
+      await applyChromeContextPolicy(attached.session, browserContextId, { signal: abort.signal });
+      const page = await raceWithAbort(createBackgroundPage(attached, context, browserContextId), abort.signal);
+      if (!this.isLiveAttached(attached)) {
+        await waitBestEffort(page.close(), GUEST_SHUTDOWN_WAIT_MS);
+        await waitBestEffort(context.close(), GUEST_SHUTDOWN_WAIT_MS);
+        context = undefined;
+        return undefined;
+      }
+      const previousContext = this.compositorContext;
+      const ownedContext = context;
+      context = undefined;
       this.compositor = page;
+      this.compositorContext = ownedContext;
+      this.compositorConnection = attached;
+      if (previousContext && previousContext !== ownedContext) {
+        void previousContext.close().catch(() => undefined);
+      }
       page.once('close', () => {
-        if (this.compositor === page) this.compositor = undefined;
+        if (this.compositor === page) {
+          this.compositor = undefined;
+          if (this.compositorContext === ownedContext) {
+            this.compositorContext = undefined;
+            this.compositorConnection = undefined;
+          }
+          void ownedContext.close().catch(() => undefined);
+        }
       });
       return page;
     } catch {
+      if (context) await waitBestEffort(context.close(), GUEST_SHUTDOWN_WAIT_MS);
       return undefined;
+    } finally {
+      attached.browser.off('disconnected', onDisconnect);
+      if (this.compositorAbort === abort) {
+        this.compositorAbort = undefined;
+        this.compositorPendingConnection = undefined;
+      }
+      if (!pendingTailWait) {
+        releaseOwn();
+      } else {
+        this.holdGuestTailUntilSettled(attached, pendingTailWait, releaseOwn);
+      }
     }
     /* eslint-enable no-catch-all/no-catch-all */
+  }
+
+  /** Lazy isolated `about:blank` page in a dedicated non-errand context for host-side judge JPEG compositing. */
+  async compositorPage(profile: PersistentIdentityContext = 'assistant'): Promise<Page | undefined> {
+    if (this.compositor && !this.compositor.isClosed()) return this.compositor;
+    if (this.compositorPromise) return this.compositorPromise;
+    const attached = this.slots[profile].attached ?? this.slots.assistant.attached ?? this.slots.principal.attached;
+    if (!attached || !this.isLiveAttached(attached)) return undefined;
+    const pending = this.createCompositorPage(attached);
+    this.compositorPromise = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.compositorPromise === pending) this.compositorPromise = undefined;
+    }
   }
 
   /** Unlike shutdown(), the next reconcile or connection while Chrome is available restarts the proxy and Chrome. */
@@ -1043,9 +1176,7 @@ export class BrowserRuntime {
           creation.abort.abort();
         }
       }
-      const comp = this.compositor;
-      this.compositor = undefined;
-      if (comp) await waitBestEffort(comp.close(), GUEST_SHUTDOWN_WAIT_MS);
+      await this.closeCompositor();
       this.retireGuestConnection(this.slots.assistant.attached);
       const pendingCreationTail = this.lastGuestCreationTail;
       this.lastGuestCreationTail = Promise.resolve();
@@ -1074,6 +1205,7 @@ export class BrowserRuntime {
     this.cancelIdleStop(slot);
     try {
       try {
+        if (attached) await this.closeCompositor(attached);
         if (slot.profile === 'assistant' && attached) {
           const orphanDisposals = this.drainOrphanedGuestContexts(attached);
           if (orphanDisposals.length > 0) {

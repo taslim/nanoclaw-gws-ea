@@ -5,9 +5,11 @@ import '../gws-ea-whereabouts/index.js';
 import { register } from '../../cli/registry.js';
 import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
+import { getDeliveryAdapter } from '../../delivery.js';
 import { onContainerStopped, onHostShutdown, onHostStart } from '../../host-lifecycle.js';
 import { isContainerRunning } from '../../container-runner.js';
 import { log } from '../../log.js';
+import { detachApproval, finishApprovalWithdrawal } from '../approvals/lifecycle.js';
 import { browserHealth } from './health.js';
 import { BrowserRuntime } from './runtime.js';
 import { readBrowserEvidence } from './evidence.js';
@@ -163,6 +165,43 @@ runtime.setErrandPageHooks({
   onDetach: (errandId) => errandCockpit.detachErrand(errandId, 'Errand closed'),
 });
 
+async function releaseErrandSiteLeases(errandId: string): Promise<void> {
+  const db = getDb();
+  if (await db.hasTable('gws_ea_browser_site_leases')) {
+    const waiting = await new SiteLeaseStore(db).release(errandId);
+    if (waiting.length > 0) {
+      await queue?.wakeWaiters(waiting, `errand-close:${errandId}`).catch((error: unknown) => {
+        log.warn('Failed to wake site waiters after errand tab close', {
+          errandId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+  }
+}
+
+/** Withdraws any delivered legacy `browser_takeover` approval cards left over from pre-overhaul upgrades. */
+export async function withdrawRetiredBrowserTakeoverApprovals(): Promise<number> {
+  const db = getDb();
+  if (!getDeliveryAdapter() || !(await db.hasTable('pending_approvals'))) return 0;
+  const rows = await db.all<{ approval_id: string }>(
+    "SELECT approval_id FROM pending_approvals WHERE status = 'pending' AND action = 'browser_takeover'",
+  );
+  let withdrawn = 0;
+  for (const row of rows) {
+    const approval = await detachApproval(row.approval_id);
+    if (!approval) continue;
+    await finishApprovalWithdrawal(
+      approval,
+      'This browser check was retired during an upgrade.',
+      'withdrawn',
+      'Open the Browser page to check or resume if still needed.',
+    );
+    withdrawn += 1;
+  }
+  return withdrawn;
+}
+
 configureErrandControlHooks({
   onStateChange: (errand) => errandCockpit.broadcastErrandState(errand),
   onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
@@ -177,18 +216,7 @@ configureErrandControlHooks({
     try {
       await runtime.closeJob(errandId);
     } finally {
-      const db = getDb();
-      if (await db.hasTable('gws_ea_browser_site_leases')) {
-        const waiting = await new SiteLeaseStore(db).release(errandId);
-        if (waiting.length > 0) {
-          await queue?.wakeWaiters(waiting, `errand-close:${errandId}`).catch((error: unknown) => {
-            log.warn('Failed to wake site waiters after errand tab close', {
-              errandId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        }
-      }
+      await releaseErrandSiteLeases(errandId);
     }
   },
   onScrubErrandTabs: async (errandId) => {
@@ -205,7 +233,11 @@ configureErrandControlHooks({
     }
     if (unreadableFrame) {
       await errandCockpit.detachErrand(errandId, 'Tab closed after unreadable frame');
-      await runtime.closeJob(errandId).catch(() => undefined);
+      try {
+        await runtime.closeJob(errandId).catch(() => undefined);
+      } finally {
+        await releaseErrandSiteLeases(errandId);
+      }
     }
     return { scrubbedCount, unreadableFrame, permanentlyTainted };
   },
@@ -259,6 +291,7 @@ onHostStart(async ({ signal }) => {
   const reconcile = async (): Promise<void> => {
     const ready = await optional(async () => {
       if (!recovered) {
+        await withdrawRetiredBrowserTakeoverApprovals().catch(() => undefined);
         await scrubStaleJudgeInboundImages().catch(() => undefined);
         await recoverBrowserSignInMail();
         await recoverAndStartBrowserQueue(activeQueue);
@@ -291,6 +324,7 @@ onHostStart(async ({ signal }) => {
     // Failed mandatory recovery cannot be bypassed by expiry or session work.
     if (!recovered) return;
     for (const task of [
+      () => withdrawRetiredBrowserTakeoverApprovals().then(() => undefined),
       () => activeQueue.retryAnswers(),
       () => sweepBrowserJobSessions(),
       () => cleanupBrowserSignInMail(),

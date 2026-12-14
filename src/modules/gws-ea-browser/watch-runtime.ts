@@ -1,11 +1,14 @@
 import type { ElementHandle, Frame, Locator, Page } from 'playwright-core';
 
+import type { DbDriver } from '../../db/driver.js';
 import { getSession } from '../../db/sessions.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { browserAvailability } from './availability.js';
+import { addressFields, personalDataStop } from './disclosures.js';
 import type { BrowserIdentityContext } from './errands.js';
 import { credentialSiteHeldByOther, hasActiveTakeoverOnSite, SiteLeaseStore, type SiteLease } from './leases.js';
 import { registrableDomain } from './login-store.js';
+import { blocksManagedLogins } from './management-url-policy.js';
 import { ensureLeanNavigationGuard, registrableSite } from './navigation-guard.js';
 import {
   BrowserRefError,
@@ -33,6 +36,8 @@ import {
   type WatchRegionLocator,
   type WatchRegionStep,
 } from './watch-state.js';
+import { watchMessage } from './watch-wording.js';
+import { givenAddressStop } from './web-address.js';
 
 const UNIT = String.raw`(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)`;
 const DURATION = String.raw`(?:\d{1,2}:\d{2}(?::\d{2})?|\d+\s*${UNIT}\b(?:\s*,?\s*(?:and\s+)?\d+\s*${UNIT}\b)*)`;
@@ -115,11 +120,48 @@ export function canonicalWatchFrameUrl(rawUrl: string): string {
   }
 }
 
+export function sameWatchAddress(left: string, right: string): boolean {
+  const normalize = (raw: string): string => (URL.canParse(raw) ? new URL(raw).href : raw.trim());
+  return normalize(left) === normalize(right);
+}
+
 type PlaywrightAriaRole = Parameters<Page['getByRole']>[0];
+
+interface RawExtractedOffer {
+  readonly availability: string | null;
+  readonly price: string | null;
+  readonly currency: string | null;
+  readonly url: string | null;
+  readonly parentUrl: string | null;
+  readonly id: string | null;
+  readonly name: string | null;
+  readonly starts: string | null;
+  readonly ends: string | null;
+  readonly category: string | null;
+}
+
+type RawStructuredExtraction =
+  | { readonly kind: 'ld'; readonly offers: readonly RawExtractedOffer[] }
+  | { readonly kind: 'og'; readonly offer: StructuredOfferSnapshot };
+
+function canonicalOfferRecord(offer: RawExtractedOffer): string {
+  const record: Record<string, string> = {};
+  if (offer.id !== null) record.id = offer.id;
+  if (offer.name !== null) record.name = offer.name;
+  if (offer.starts !== null) record.starts = offer.starts;
+  if (offer.ends !== null) record.ends = offer.ends;
+  if (offer.category !== null) record.category = offer.category;
+  const offerUrl = offer.url ?? offer.parentUrl;
+  if (offerUrl !== null) record.url = offerUrl;
+  if (offer.price !== null) record.price = offer.price;
+  if (offer.currency !== null) record.currency = offer.currency;
+  if (offer.availability !== null) record.availability = offer.availability;
+  return JSON.stringify(record);
+}
 
 export async function extractStructuredAvailability(page: Page): Promise<StructuredOfferSnapshot | null> {
   const raw = await page
-    .evaluate<StructuredOfferSnapshot | null>(
+    .evaluate<RawStructuredExtraction | null>(
       `(() => {
         const normalizeAvailability = (value) => {
           if (typeof value !== 'string') return null;
@@ -144,14 +186,44 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           return false;
         };
         const offers = [];
-        const collectOffer = (offer) => {
+        const collectOffer = (offer, parent, depth) => {
           if (!offer || typeof offer !== 'object' || Array.isArray(offer)) return;
+          if (offer.offers && depth < 8) {
+            const nested = Array.isArray(offer.offers) ? offer.offers : [offer.offers];
+            const before = offers.length;
+            const mergedParent = parent ? { ...parent, ...offer } : offer;
+            for (const entry of nested) collectOffer(entry, mergedParent, depth + 1);
+            if (offers.length > before) return;
+          }
           const availability = normalizeAvailability(offer.availability);
           const price = asText(offer.price ?? offer.lowPrice ?? offer.highPrice);
           const currency = asText(offer.priceCurrency);
           const url = asText(offer.url);
           if (availability || price) {
-            offers.push({ availability, price, currency, url });
+            const itemOffered =
+              offer.itemOffered && typeof offer.itemOffered === 'object' && !Array.isArray(offer.itemOffered)
+                ? offer.itemOffered
+                : null;
+            const id = asText(
+              offer['@id'] ??
+                offer.sku ??
+                offer.identifier ??
+                offer.gtin ??
+                offer.mpn ??
+                itemOffered?.['@id'] ??
+                itemOffered?.sku ??
+                parent?.['@id'] ??
+                parent?.sku ??
+                parent?.identifier,
+            );
+            const name = asText(offer.name ?? itemOffered?.name ?? parent?.name);
+            const starts = asText(
+              offer.availabilityStarts ?? offer.validFrom ?? itemOffered?.startDate ?? parent?.startDate,
+            );
+            const ends = asText(offer.availabilityEnds ?? offer.validThrough ?? itemOffered?.endDate ?? parent?.endDate);
+            const category = asText(offer.category);
+            const parentUrl = asText(itemOffered?.url ?? parent?.url);
+            offers.push({ availability, price, currency, url, parentUrl, id, name, starts, ends, category });
           }
         };
         const visit = (node, depth) => {
@@ -164,9 +236,9 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
           if (Array.isArray(node['@graph'])) visit(node['@graph'], depth + 1);
           if (node.offers) {
             const list = Array.isArray(node.offers) ? node.offers : [node.offers];
-            for (const entry of list) collectOffer(entry);
+            for (const entry of list) collectOffer(entry, node, depth + 1);
           } else if (hasInterestingType(node) && (node.availability !== undefined || node.price !== undefined)) {
-            collectOffer(node);
+            collectOffer(node, null, depth + 1);
           }
         };
         const scripts = document.querySelectorAll('script[type="application/ld+json"]');
@@ -177,17 +249,7 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
             visit(JSON.parse(text), 0);
           } catch {}
         }
-        if (offers.length === 1) return offers[0];
-        if (offers.length > 1) {
-          const availabilities = [...new Set(offers.map((o) => o.availability).filter(Boolean))].sort();
-          const firstWithPrice = offers.find((o) => o.price !== null) ?? offers[0];
-          return {
-            availability: availabilities.length > 0 ? availabilities.join(',') : null,
-            price: firstWithPrice.price,
-            currency: firstWithPrice.currency,
-            url: firstWithPrice.url,
-          };
-        }
+        if (offers.length > 0) return { kind: 'ld', offers };
         const meta = (prop) => {
           const el =
             document.querySelector('meta[property="' + prop + '"]') ??
@@ -200,7 +262,7 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
         const ogCurrency = meta('product:price:currency') ?? meta('og:price:currency');
         const ogUrl = meta('og:url');
         if (ogAvail || ogPrice) {
-          return { availability: ogAvail, price: ogPrice, currency: ogCurrency, url: ogUrl };
+          return { kind: 'og', offer: { availability: ogAvail, price: ogPrice, currency: ogCurrency, url: ogUrl } };
         }
         return null;
       })()`,
@@ -209,11 +271,44 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
 
   if (!raw) return null;
   const redact = (value: string | null): string | null => (value === null ? null : redactPageText(page, value));
+  if (raw.kind === 'og') {
+    return {
+      availability: redact(raw.offer.availability),
+      price: redact(raw.offer.price),
+      currency: redact(raw.offer.currency),
+      url: redact(raw.offer.url),
+    };
+  }
+  const redactedOffers: RawExtractedOffer[] = raw.offers.map((offer) => ({
+    availability: redact(offer.availability),
+    price: redact(offer.price),
+    currency: redact(offer.currency),
+    url: redact(offer.url),
+    parentUrl: redact(offer.parentUrl),
+    id: redact(offer.id),
+    name: redact(offer.name),
+    starts: redact(offer.starts),
+    ends: redact(offer.ends),
+    category: redact(offer.category),
+  }));
+  if (redactedOffers.length === 1) {
+    const only = redactedOffers[0];
+    return {
+      availability: only.availability,
+      price: only.price,
+      currency: only.currency,
+      url: only.url,
+    };
+  }
+  const sorted = redactedOffers
+    .map((offer) => ({ offer, record: canonicalOfferRecord(offer) }))
+    .sort((left, right) => (left.record < right.record ? -1 : left.record > right.record ? 1 : 0));
+  const representative = sorted.find((entry) => entry.offer.price !== null)?.offer ?? sorted[0].offer;
   return {
-    availability: redact(raw.availability),
-    price: redact(raw.price),
-    currency: redact(raw.currency),
-    url: redact(raw.url),
+    availability: `[${sorted.map((entry) => entry.record).join(',')}]`,
+    price: representative.price,
+    currency: representative.currency,
+    url: representative.url,
   };
 }
 
@@ -273,51 +368,52 @@ const CAPTURE_WATCH_REGION_EXPR = `(el) => {
     if (tag === 'fieldset') return 'group';
     return undefined;
   };
-  const nthInScope = (scope, candidate, role, name) => {
-    let index = 0;
-    const walker = candidate.ownerDocument.createTreeWalker(scope, 1);
-    let current = walker.nextNode();
-    while (current) {
-      const cName = accessibleName(current);
-      const cRole = implicitRole(current, cName);
-      if (cRole === role && (name === undefined || cName === name)) {
-        if (current === candidate) return index;
-        index += 1;
-      }
-      current = walker.nextNode();
-    }
-    return 0;
-  };
-
   const targetName = accessibleName(el);
   const targetRole = implicitRole(el, targetName);
   if (!targetRole) return null;
 
-  const ancestorNodes = [];
+  const landmarks = [];
   let parent = el.parentElement;
+  let depth = 1;
   while (parent) {
     const pName = accessibleName(parent);
     const pRole = implicitRole(parent, pName);
     if (pRole && LANDMARK_ROLES.has(pRole)) {
-      ancestorNodes.unshift({ node: parent, role: pRole, ...(pName ? { name: pName } : {}) });
+      landmarks.unshift({ role: pRole, ...(pName ? { name: pName } : {}), depth });
     }
     parent = parent.parentElement;
+    depth += 1;
   }
 
-  const landmarks = [];
-  let scope = el.ownerDocument;
-  for (const anc of ancestorNodes) {
-    const nth = nthInScope(scope, anc.node, anc.role, anc.name);
-    landmarks.push({ role: anc.role, ...(anc.name ? { name: anc.name } : {}), nth });
-    scope = anc.node;
-  }
-  const nth = nthInScope(scope, el, targetRole, targetName);
-  return { role: targetRole, ...(targetName ? { name: targetName } : {}), nth, landmarks };
+  return { role: targetRole, ...(targetName ? { name: targetName } : {}), landmarks };
 }`;
+
+interface CapturedWatchRegionCandidate {
+  readonly role: string;
+  readonly name?: string;
+  readonly landmarks: readonly { readonly role: string; readonly name?: string; readonly depth: number }[];
+}
 
 const CAPTURE_WATCH_REGION_FN = new Function('el', `return (${CAPTURE_WATCH_REGION_EXPR})(el);`) as (
   el: unknown,
-) => { role: string; name?: string; nth: number; landmarks: WatchRegionStep[] } | null;
+) => CapturedWatchRegionCandidate | null;
+
+const INDEX_OF_ELEMENT_FN = new Function('elements', 'pinnedEl', 'return elements.indexOf(pinnedEl);') as (
+  elements: unknown[],
+  pinnedEl: unknown,
+) => number;
+
+const INDEX_OF_ANCESTOR_FN = new Function(
+  'elements',
+  'arg',
+  `
+  let anc = arg.pinnedEl;
+  for (let i = 0; i < arg.depth && anc; i += 1) anc = anc.parentElement;
+  return anc ? elements.indexOf(anc) : -1;
+`,
+) as (elements: unknown[], arg: { pinnedEl: unknown; depth: number }) => number;
+
+const SAME_ELEMENT_FN = new Function('a', 'b', 'return a === b;') as (a: unknown, b: unknown) => boolean;
 
 const APPLY_SUBTRACTIVE_FN = new Function(
   'targetEl',
@@ -364,17 +460,48 @@ export async function captureWatchRegionLocator(
 ): Promise<WatchRegionLocator | undefined> {
   const frameUrl = canonicalWatchFrameUrl(target.frame.url());
   const extracted = await target.element.evaluate(CAPTURE_WATCH_REGION_FN).catch(() => null);
-
   if (!extracted) return undefined;
+
+  let scope: Frame | Locator = target.frame;
+  const landmarks: WatchRegionStep[] = [];
+  for (const anc of extracted.landmarks) {
+    const matches: Locator = scope.getByRole(
+      anc.role as PlaywrightAriaRole,
+      anc.name ? { name: anc.name, exact: true } : undefined,
+    );
+    const ancNth = await matches
+      .evaluateAll(INDEX_OF_ANCESTOR_FN, { pinnedEl: target.element, depth: anc.depth })
+      .catch(() => -1);
+    if (ancNth >= 0) {
+      landmarks.push({ role: anc.role, ...(anc.name ? { name: anc.name } : {}), nth: ancNth });
+      scope = matches.nth(ancNth);
+    }
+  }
+
+  const targetMatches = scope.getByRole(
+    extracted.role as PlaywrightAriaRole,
+    extracted.name ? { name: extracted.name, exact: true } : undefined,
+  );
+  const nth = await targetMatches.evaluateAll(INDEX_OF_ELEMENT_FN, target.element).catch(() => -1);
+  if (nth < 0) return undefined;
+
   const candidate: WatchRegionLocator = {
     frameUrl,
     role: extracted.role,
     ...(extracted.name ? { name: extracted.name } : {}),
-    nth: extracted.nth,
-    landmarks: extracted.landmarks,
+    nth,
+    landmarks,
   };
   const verified = await locateWatchRegion(page, candidate);
-  return verified ? candidate : undefined;
+  if (!verified) return undefined;
+  const resolvedHandle = await verified.elementHandle({ timeout: 1_500 }).catch(() => null);
+  if (!resolvedHandle) return undefined;
+  try {
+    const same = await target.element.evaluate(SAME_ELEMENT_FN, resolvedHandle).catch(() => false);
+    return same ? candidate : undefined;
+  } finally {
+    await resolvedHandle.dispose().catch(() => undefined);
+  }
 }
 
 function findWatchFrame(page: Page, frameUrl: string): Frame {
@@ -383,7 +510,10 @@ function findWatchFrame(page: Page, frameUrl: string): Frame {
   return exact ?? page.mainFrame();
 }
 
-export async function locateWatchRegion(page: Page, locator: WatchRegionLocator): Promise<Locator | undefined> {
+async function locateWatchRegionInFrame(
+  page: Page,
+  locator: WatchRegionLocator,
+): Promise<{ readonly target: Locator; readonly frame: Frame } | undefined> {
   const frame = findWatchFrame(page, locator.frameUrl);
   if (frame.isDetached()) return undefined;
   let scope: Frame | Locator = frame;
@@ -398,20 +528,25 @@ export async function locateWatchRegion(page: Page, locator: WatchRegionLocator)
     .getByRole(locator.role as PlaywrightAriaRole, locator.name ? { name: locator.name, exact: true } : undefined)
     .nth(locator.nth);
   const count = await target.count().catch(() => 0);
-  return count > 0 ? target : undefined;
+  return count > 0 ? { target, frame } : undefined;
 }
 
-export async function readWatchRegionText(
+export async function locateWatchRegion(page: Page, locator: WatchRegionLocator): Promise<Locator | undefined> {
+  return (await locateWatchRegionInFrame(page, locator))?.target;
+}
+
+async function readWatchRegionWithFrame(
   page: Page,
   locator: WatchRegionLocator,
   options: {
     readonly ignoreText?: readonly string[];
     readonly subtractiveSelectors?: readonly string[];
   } = {},
-): Promise<string | undefined> {
+): Promise<{ readonly text: string; readonly frameUrl: string } | undefined> {
   await collectSecretFields(page);
-  const target = await locateWatchRegion(page, locator);
-  if (!target) return undefined;
+  const located = await locateWatchRegionInFrame(page, locator);
+  if (!located) return undefined;
+  const { target, frame } = located;
 
   const selectors = (options.subtractiveSelectors ?? []).map((sel) => sel.trim()).filter(Boolean);
   let targetHandle: ElementHandle | null = null;
@@ -425,7 +560,10 @@ export async function readWatchRegionText(
     }
     invalidateBrowserRefs(page);
     const rawSnapshot = await target.ariaSnapshot({ timeout: 2_000 });
-    return normalizeWatchRegion(redactPageText(page, rawSnapshot), options.ignoreText);
+    return {
+      text: normalizeWatchRegion(redactPageText(page, rawSnapshot), options.ignoreText),
+      frameUrl: canonicalWatchFrameUrl(frame.url()),
+    };
   } catch (error) {
     if (error instanceof Error) return undefined;
     throw error;
@@ -435,6 +573,17 @@ export async function readWatchRegionText(
     }
     await targetHandle?.dispose().catch(() => undefined);
   }
+}
+
+export async function readWatchRegionText(
+  page: Page,
+  locator: WatchRegionLocator,
+  options: {
+    readonly ignoreText?: readonly string[];
+    readonly subtractiveSelectors?: readonly string[];
+  } = {},
+): Promise<string | undefined> {
+  return (await readWatchRegionWithFrame(page, locator, options))?.text;
 }
 
 const CONSENT_COOKIE_NAME =
@@ -493,7 +642,26 @@ export function watchCheckFailure(
 
 function watchAddress(page: Page, site: string): string | undefined {
   const address = browserPageReplayUrl(page);
-  return address && registrableDomain(address) === site ? address : undefined;
+  return address && address.startsWith('https://') && registrableSite(address) === site ? address : undefined;
+}
+
+async function watchAddressPolicyStop(
+  db: DbDriver,
+  jobId: string,
+  address: string,
+): Promise<Extract<GenericWatchSetupResult, { readonly status: 'refused' }> | undefined> {
+  if (await blocksManagedLogins(address)) {
+    return { status: 'refused', reason: 'blocked_address', message: watchMessage('siteBlocked') };
+  }
+  const urlAddressStop = await givenAddressStop(addressFields(address));
+  if (urlAddressStop) {
+    return { status: 'refused', reason: urlAddressStop, message: watchMessage('sitePersonalData') };
+  }
+  const urlPrivacyStop = await personalDataStop(db, jobId, [{ kind: 'navigate', url: address }], new Map());
+  if (urlPrivacyStop) {
+    return { status: 'refused', reason: urlPrivacyStop, message: watchMessage('sitePersonalData') };
+  }
+  return undefined;
 }
 
 async function navigateSignedOutPinned(
@@ -571,7 +739,12 @@ export type GenericWatchSetupResult =
         | 'not_at_address'
         | 'site_busy'
         | 'challenge'
-        | 'off_site_redirect';
+        | 'off_site_redirect'
+        | 'blocked_address'
+        | 'alias_unavailable'
+        | 'personal_data'
+        | 'address_changed';
+      readonly message?: string;
     };
 
 async function readSignedOutWatchBaseline(
@@ -580,6 +753,7 @@ async function readSignedOutWatchBaseline(
     readonly site: string;
     readonly address: string;
     readonly region?: WatchRegionLocator;
+    readonly expectedRegionText?: string;
     readonly consentCookies: readonly WatchConsentCookie[];
     readonly ignoreText: readonly string[];
     readonly subtractiveSelectors: readonly string[];
@@ -606,13 +780,16 @@ async function readSignedOutWatchBaseline(
     }
     const schemaOffer = await extractStructuredAvailability(signedOut);
     if (input.region) {
-      const signedOutText = await readWatchRegionText(signedOut, input.region, {
+      const signedOutRead = await readWatchRegionWithFrame(signedOut, input.region, {
         ignoreText: input.ignoreText,
         subtractiveSelectors: input.subtractiveSelectors,
       });
       await context.assertActive();
-      if (signedOutText === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
-      if (input.enforceRegionLimit && signedOutText.length > WATCH_REGION_TEXT_LIMIT) {
+      if (signedOutRead === undefined) return { status: 'refused' as const, reason: 'not_at_address' };
+      if (input.expectedRegionText !== undefined && signedOutRead.text !== input.expectedRegionText) {
+        return { status: 'refused' as const, reason: 'not_at_address' };
+      }
+      if (input.enforceRegionLimit && signedOutRead.text.length > WATCH_REGION_TEXT_LIMIT) {
         return { status: 'refused' as const, reason: 'region_too_large' };
       }
       return {
@@ -621,8 +798,8 @@ async function readSignedOutWatchBaseline(
         playwrightVersion,
         schemaOffer,
         region: {
-          locator: { ...input.region, frameUrl: canonicalWatchFrameUrl(signedOut.url()) },
-          text: signedOutText,
+          locator: { ...input.region, frameUrl: signedOutRead.frameUrl },
+          text: signedOutRead.text,
         },
         consentCookies: input.consentCookies,
       };
@@ -645,6 +822,7 @@ export async function prepareGenericWatchSetup(
   input: {
     readonly site: string;
     readonly requestedUrl: string;
+    readonly pinnedAddress?: string;
     readonly region?: BrowserRef;
     readonly ignoreText: readonly string[];
     readonly subtractiveSelectors: readonly string[];
@@ -713,6 +891,13 @@ export async function prepareGenericWatchSetup(
     address = replay;
   }
 
+  if (input.pinnedAddress && !sameWatchAddress(input.pinnedAddress, address)) {
+    return { status: 'refused', reason: 'address_changed', message: watchMessage('addressChanged') };
+  }
+
+  const addressStop = await watchAddressPolicyStop(db, context.job.id, address);
+  if (addressStop) return addressStop;
+
   if (identityContext !== 'guest') {
     const lease = await new SiteLeaseStore(db).acquire(context.job.id, address, identityContext);
     await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:watch-setup`);
@@ -723,6 +908,7 @@ export async function prepareGenericWatchSetup(
     site: input.site,
     address,
     ...(capturedLocator ? { region: capturedLocator } : {}),
+    ...(liveSeenText !== undefined ? { expectedRegionText: liveSeenText } : {}),
     consentCookies,
     ignoreText: input.ignoreText,
     subtractiveSelectors: input.subtractiveSelectors,
@@ -746,6 +932,8 @@ export async function refreshWatchBaseline(
   const db = context.store.db;
   if (await hasActiveTakeoverOnSite(input.site, db)) return { status: 'refused', reason: 'site_busy' };
   if (await credentialSiteHeldByOther(context.job.id, input.site)) return { status: 'refused', reason: 'site_busy' };
+  const addressStop = await watchAddressPolicyStop(db, context.job.id, input.address);
+  if (addressStop) return addressStop;
 
   return readSignedOutWatchBaseline(context, input);
 }
@@ -850,10 +1038,14 @@ export async function runBrowserWatchCheck(
               if (read !== undefined) {
                 regionText = read;
               } else {
-                regionMissingReason =
-                  canonicalWatchFrameUrl(signedOut.url()) === input.region.frameUrl
-                    ? 'region_not_found'
-                    : 'route_changed';
+                const hasTargetFrame =
+                  canonicalWatchFrameUrl(signedOut.url()) === input.region.frameUrl ||
+                  signedOut
+                    .frames()
+                    .some(
+                      (frame) => !frame.isDetached() && canonicalWatchFrameUrl(frame.url()) === input.region!.frameUrl,
+                    );
+                regionMissingReason = hasTargetFrame ? 'region_not_found' : 'route_changed';
               }
             }
             await assertActive();

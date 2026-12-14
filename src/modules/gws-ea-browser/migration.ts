@@ -634,9 +634,224 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
         }
       }
     }
+    const hasErrands = await db.hasTable('gws_ea_browser_errands');
+    const hasErrandEvents = await db.hasTable('gws_ea_browser_errand_events');
+    const hasDecisions = await db.hasTable('gws_ea_browser_decisions');
+    const hasPaymentIntents = await db.hasTable('gws_ea_browser_payment_intents');
+
+    if (await db.hasTable('gws_ea_browser_purchase_attempts')) {
+      const attemptCols = new Set(
+        (await db.all<{ name: string }>('PRAGMA table_info(gws_ea_browser_purchase_attempts)')).map((c) => c.name),
+      );
+      const selectExtras = [
+        attemptCols.has('platform') ? 'platform' : 'NULL AS platform',
+        attemptCols.has('account_key') ? 'account_key' : 'NULL AS account_key',
+        attemptCols.has('unconfirmed_at') ? 'unconfirmed_at' : 'NULL AS unconfirmed_at',
+      ].join(', ');
+      const unresolvedAttempts = await db.all<{
+        id: string;
+        authority_id: string;
+        job_id: string;
+        site: string;
+        facts_json: string;
+        attempted_at: string;
+        evidence_json: string | null;
+        platform: string | null;
+        account_key: string | null;
+        unconfirmed_at: string | null;
+      }>(
+        `SELECT id, authority_id, job_id, site, facts_json, attempted_at, evidence_json, ${selectExtras}
+         FROM gws_ea_browser_purchase_attempts
+         WHERE resolution IS NULL
+         ORDER BY attempted_at DESC, id DESC`,
+      );
+      if (unresolvedAttempts.length > 0) {
+        if (!hasErrands) {
+          throw new Error(
+            'Cannot retire gws_ea_browser_purchase_attempts while unresolved purchase attempts exist without gws_ea_browser_errands.',
+          );
+        }
+        const migratedAttemptErrands = new Set<string>();
+        for (const attempt of unresolvedAttempts) {
+          const errand = await db.get<{
+            id: string;
+            controller: string;
+            control_epoch: number;
+            mandate_revision: number;
+            effect_state: string;
+          }>(
+            `SELECT id, controller, control_epoch, mandate_revision, effect_state
+             FROM gws_ea_browser_errands
+             WHERE id = ? OR thread_id = ?
+             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+            attempt.job_id,
+            attempt.job_id,
+            attempt.job_id,
+          );
+          if (!errand) {
+            throw new Error(
+              `Cannot retire gws_ea_browser_purchase_attempts: unresolved attempt ${attempt.id} has no matching errand row.`,
+            );
+          }
+          const matchingIntent = hasPaymentIntents
+            ? await db.get<{ id: string }>(
+                'SELECT id FROM gws_ea_browser_payment_intents WHERE authority_id = ? LIMIT 1',
+                attempt.authority_id,
+              )
+            : undefined;
+          if (hasErrandEvents) {
+            await db.run(
+              `INSERT OR IGNORE INTO gws_ea_browser_errand_events
+               (id, errand_id, control_epoch, kind, actor, payload_json, created_at)
+               VALUES (?, ?, ?, 'legacy_purchase_attempt_migrated', 'host', ?, ?)`,
+              `evt-legacy-purchase-${attempt.id}`,
+              errand.id,
+              errand.control_epoch,
+              JSON.stringify({
+                attempt_id: attempt.id,
+                authority_id: attempt.authority_id,
+                site: attempt.site,
+                facts_json: attempt.facts_json,
+                attempted_at: attempt.attempted_at,
+                evidence_json: attempt.evidence_json,
+                unconfirmed_at: attempt.unconfirmed_at,
+                platform: attempt.platform,
+                account_key: attempt.account_key,
+                payment_intent_id: matchingIntent?.id ?? null,
+              }),
+              at,
+            );
+          }
+          if (!migratedAttemptErrands.has(errand.id)) {
+            migratedAttemptErrands.add(errand.id);
+            const fallbackUrl = attempt.site ? `https://${attempt.site}/` : null;
+            await db.run(
+              `UPDATE gws_ea_browser_errands
+               SET effect_state = CASE WHEN effect_state = 'none' THEN 'unknown' ELSE effect_state END,
+                   effect_attempt_id = COALESCE(effect_attempt_id, ?),
+                   reconciliation_required = 1,
+                   current_url = COALESCE(current_url, ?),
+                   updated_at = ?
+               WHERE id = ?`,
+              attempt.id,
+              fallbackUrl,
+              at,
+              errand.id,
+            );
+            if (errand.controller === 'agent' && hasDecisions) {
+              const existingOpen = await db.get<{ id: string }>(
+                "SELECT id FROM gws_ea_browser_decisions WHERE errand_id = ? AND status = 'open' LIMIT 1",
+                errand.id,
+              );
+              if (!existingOpen) {
+                await db.run(
+                  `INSERT INTO gws_ea_browser_decisions
+                   (id, errand_id, control_epoch, mandate_revision, kind, status, prompt_json, created_at)
+                   VALUES (?, ?, ?, ?, 'unknown_disposition', 'open', ?, ?)`,
+                  `dec-legacy-purchase-${attempt.id}`,
+                  errand.id,
+                  errand.control_epoch,
+                  errand.mandate_revision,
+                  JSON.stringify({
+                    title: 'Confirm previous purchase outcome',
+                    summary: `An earlier purchase attempt on ${attempt.site} was still unresolved during upgrade. Confirm whether it completed before retrying.`,
+                    site: attempt.site,
+                    attempt_id: attempt.id,
+                    options: [
+                      { label: 'Already submitted', value: 'already_submitted' },
+                      { label: 'Did not submit', value: 'did_not_submit' },
+                    ],
+                  }),
+                  at,
+                );
+                await db.run(
+                  "UPDATE gws_ea_browser_errands SET controller = 'awaiting_decision', updated_at = ? WHERE id = ? AND controller = 'agent'",
+                  at,
+                  errand.id,
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (await db.hasTable('gws_ea_browser_challenge_stops')) {
+      const openChallengeStops = await db.all<{
+        id: string;
+        job_id: string;
+        site: string;
+        url: string;
+        status: string;
+        takeover_id: string | null;
+        approval_id: string | null;
+      }>(
+        `SELECT id, job_id, site, url, status, takeover_id, approval_id
+         FROM gws_ea_browser_challenge_stops
+         WHERE status IN ('open', 'active')
+         ORDER BY created_at DESC, id DESC`,
+      );
+      if (openChallengeStops.length > 0 && hasErrands) {
+        for (const stop of openChallengeStops) {
+          const errand = await db.get<{
+            id: string;
+            controller: string;
+            control_epoch: number;
+          }>(
+            `SELECT id, controller, control_epoch
+             FROM gws_ea_browser_errands
+             WHERE id = ? OR thread_id = ?
+             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+             LIMIT 1`,
+            stop.job_id,
+            stop.job_id,
+            stop.job_id,
+          );
+          if (!errand) continue;
+          if (errand.controller !== 'completed' && errand.controller !== 'cancelled') {
+            await db.run(
+              `UPDATE gws_ea_browser_errands
+               SET controller = CASE WHEN controller = 'awaiting_decision' THEN controller ELSE 'principal_interrupted' END,
+                   current_url = COALESCE(current_url, ?),
+                   reconciliation_required = 1,
+                   updated_at = ?
+               WHERE id = ?`,
+              stop.url || (stop.site ? `https://${stop.site}/` : null),
+              at,
+              errand.id,
+            );
+          }
+          if (hasErrandEvents) {
+            await db.run(
+              `INSERT OR IGNORE INTO gws_ea_browser_errand_events
+               (id, errand_id, control_epoch, kind, actor, payload_json, created_at)
+               VALUES (?, ?, ?, 'legacy_takeover_migrated', 'host', ?, ?)`,
+              `evt-legacy-takeover-${stop.id}`,
+              errand.id,
+              errand.control_epoch,
+              JSON.stringify({
+                stop_id: stop.id,
+                takeover_id: stop.takeover_id,
+                approval_id: stop.approval_id,
+                status: stop.status,
+                site: stop.site,
+                url: stop.url,
+              }),
+              at,
+            );
+          }
+        }
+      }
+    }
+
     if (await db.hasTable('pending_approvals')) {
       await db.run(
-        "DELETE FROM pending_approvals WHERE status = 'pending' AND action IN ('browser_consent','browser_takeover','browser_reservation_guarantee')",
+        "DELETE FROM pending_approvals WHERE status = 'pending' AND action IN ('browser_consent','browser_reservation_guarantee')",
+      );
+      // Keep delivered legacy browser_takeover cards until host startup withdraws and edits them with a terminal outcome.
+      await db.run(
+        "DELETE FROM pending_approvals WHERE status = 'pending' AND action = 'browser_takeover' AND platform_message_id IS NULL",
       );
       for (const approvalId of cancelledWatchApprovalIds) {
         await db.run("DELETE FROM pending_approvals WHERE approval_id = ? AND status = 'pending'", approvalId);

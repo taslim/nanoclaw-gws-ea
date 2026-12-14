@@ -5,6 +5,7 @@ import type { PrincipalClock } from './watch-policy.js';
 import { boundsOf, type WatchRow } from './watch-state.js';
 
 const WATCH_LABEL_LIMIT = 160;
+const WATCH_PAGE_LIMIT = 240;
 
 /** to: browser */
 const watchMessages = {
@@ -35,6 +36,7 @@ const watchMessages = {
   cannotArm: 'This errand cannot arm another booking watch.',
   belongs: 'This watch does not belong to this errand.',
   watchId: 'watch_id is required.',
+  addressChanged: 'An automatic booking watch cannot change pages on rearm; create a new watch for principal approval.',
 } as const;
 
 export function watchMessage(kind: keyof typeof watchMessages): string {
@@ -61,6 +63,7 @@ export function renderWatchCard(watch: WatchRow, venueTimeZone: string | undefin
   const lines: string[] = [];
   if (bounds.venue) lines.push(`Item / Venue: ${quoted(bounds.venue.name, WATCH_LABEL_LIMIT)}`);
   lines.push(`Site: ${quoted(watch.site, WATCH_LABEL_LIMIT)}`);
+  if (watch.address) lines.push(`Page: ${quoted(watch.address, WATCH_PAGE_LIMIT)}`);
   if (bounds.partySize !== undefined) lines.push(`Party size: ${bounds.partySize}`);
   for (const window of bounds.windows) {
     lines.push(`Window: ${formatWindowSpan(window.start, window.end, venueTimeZone, clock)}`);

@@ -102,8 +102,28 @@ export class BrowserStore {
     );
   }
 
+  private async isEligibleBrowserSession(session: Session): Promise<boolean> {
+    if (
+      session.thread_id === null ||
+      session.agent_group_id !== (await getBrowserAgentGroupId()) ||
+      session.status !== 'active' ||
+      session.messaging_group_id !== null
+    ) {
+      return false;
+    }
+    const current = await this.db.get<Session>('SELECT * FROM sessions WHERE id = ?', session.id);
+    return Boolean(
+      current &&
+      current.status === 'active' &&
+      current.agent_group_id === session.agent_group_id &&
+      current.thread_id === session.thread_id &&
+      current.messaging_group_id === null,
+    );
+  }
+
   /** The live job of an errand from a group that may use the browser. */
   async jobForSession(session: Session, create = true): Promise<BrowserJob | undefined> {
+    if (!(await this.isEligibleBrowserSession(session))) return undefined;
     if (session.thread_id && (await this.db.hasTable('gws_ea_browser_errands'))) {
       const errand = await this.db.get<ErrandSummaryRow>(
         'SELECT id, thread_id, browser_session_id, source_agent_group_id, controller, latest_facts_json, created_at, updated_at FROM gws_ea_browser_errands WHERE thread_id = ?',
@@ -116,31 +136,20 @@ export class BrowserStore {
         return { ...toBrowserJob(errand), browser_session_id: session.id };
       }
     }
-    return (await hasBrowserAccess(errandSource(session.thread_id))) ? this.errandJob(session, create) : undefined;
+    return (await hasBrowserAccess(errandSource(session.thread_id)))
+      ? this.errandJobForEligibleSession(session, create)
+      : undefined;
   }
 
   async errandJob(session: Session, create = true): Promise<BrowserJob | undefined> {
+    if (!(await this.isEligibleBrowserSession(session))) return undefined;
+    return this.errandJobForEligibleSession(session, create);
+  }
+
+  private async errandJobForEligibleSession(session: Session, create: boolean): Promise<BrowserJob | undefined> {
     const thread = session.thread_id;
     const source = errandSource(thread);
-    if (
-      thread === null ||
-      source === undefined ||
-      session.agent_group_id !== (await getBrowserAgentGroupId()) ||
-      session.status !== 'active' ||
-      session.messaging_group_id !== null
-    ) {
-      return undefined;
-    }
-    const current = await this.db.get<Session>('SELECT * FROM sessions WHERE id = ?', session.id);
-    if (
-      !current ||
-      current.status !== 'active' ||
-      current.agent_group_id !== session.agent_group_id ||
-      current.thread_id !== thread ||
-      current.messaging_group_id !== null
-    ) {
-      return undefined;
-    }
+    if (thread === null || source === undefined) return undefined;
     if (create && (await this.db.hasTable('gws_ea_browser_errands'))) {
       const now = new Date().toISOString();
       await this.db.run(

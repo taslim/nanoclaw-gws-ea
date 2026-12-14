@@ -46,8 +46,10 @@ import {
 } from './errands.js';
 import { captureBrowserDownload, retainBrowserUpload, stageBrowserUpload } from './files.js';
 import {
+  buildActionMaterialFacts,
   buildOneUseDecisionBinding,
   captureElementSnapshot,
+  computeActionMaterialFactsDigest,
   ConsecutiveVetoTracker,
   PRINCIPAL_COMMIT_DECLARED_EFFECTS,
   verifyBrowserActionAlignment,
@@ -392,12 +394,32 @@ const READ_FIELD_META_FN = new Function(
   return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
 ) as (el: unknown) => RawFieldMeta;
 
+type HostSubmitClassification = 'none' | 'form_submit' | 'checkout_or_spend_commit';
+
 const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
-  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return false;
+  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return 'none';
+  const SPEND_CHECKOUT_LABEL_RE = /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|wire)|send\\s+(?:wire|payment|money)|subscribe|donate)\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate)$/iu;
+  const OTHER_COMMIT_LABEL_RE = /\\b(?:complete\\s+registration|confirm\\s+(?:cancellation|appointment)|submit\\s+application|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^submit$/iu;
+  const labelFor = (node) => {
+    if (!node) return '';
+    const ariaLabel = String(typeof node.getAttribute === 'function' ? node.getAttribute('aria-label') || '' : '');
+    const nodeTag = String(node.tagName || '').toLowerCase();
+    const inputVal = nodeTag === 'input' ? String(node.value || (typeof node.getAttribute === 'function' ? node.getAttribute('value') || '' : '')) : '';
+    const text = String(node.textContent || '').replace(/\\s+/gu, ' ').trim();
+    return (ariaLabel || inputVal || text).trim();
+  };
   const tag0 = String(el.tagName || '').toLowerCase();
   const type0 = tag0 === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
   if (mode === 'enter' && tag0 === 'input' && type0 !== 'button' && type0 !== 'reset' && el.form) {
-    return true;
+    const defaultSubmitter =
+      typeof el.form.querySelector === 'function'
+        ? el.form.querySelector('button:not([type="button"]):not([type="reset"]), input[type="submit"], input[type="image"]')
+        : null;
+    const submitLabel = labelFor(defaultSubmitter);
+    if (submitLabel && submitLabel.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(submitLabel)) {
+      return 'checkout_or_spend_commit';
+    }
+    return 'form_submit';
   }
   const target =
     typeof el.closest === 'function'
@@ -425,42 +447,49 @@ const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
     tag === 'select' ||
     tag === 'textarea'
   ) {
-    return false;
+    return 'none';
   }
+  const label = labelFor(target);
+  const isCheckoutLabel = Boolean(label && label.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(label));
+  const isOtherCommitLabel = Boolean(label && label.length <= 80 && OTHER_COMMIT_LABEL_RE.test(label));
   if (tag === 'input') {
     const inputType = String(target.getAttribute('type') || 'text').toLowerCase();
-    return inputType === 'submit' || inputType === 'image';
+    if (inputType !== 'submit' && inputType !== 'image') return 'none';
+    return isCheckoutLabel ? 'checkout_or_spend_commit' : 'form_submit';
   }
   if (tag === 'button') {
     const explicitType = String(target.getAttribute('type') || '').toLowerCase();
-    if (explicitType === 'submit' || target.hasAttribute('formaction')) return true;
-    if (target.form && explicitType !== 'button' && explicitType !== 'reset') return true;
+    const isSubmitButton =
+      explicitType === 'submit' ||
+      target.hasAttribute('formaction') ||
+      Boolean(target.form && explicitType !== 'button' && explicitType !== 'reset');
+    if (isCheckoutLabel) return 'checkout_or_spend_commit';
+    if (isSubmitButton || isOtherCommitLabel) return 'form_submit';
+    return 'none';
   }
-  if (tag !== 'button' && tag !== 'a' && role !== 'button' && role !== 'link') {
-    return false;
+  if (tag !== 'a' && role !== 'button' && role !== 'link') {
+    return 'none';
   }
-  const ariaLabel = String(target.getAttribute('aria-label') || '');
-  const text = String(target.textContent || '').replace(/\\s+/gu, ' ').trim();
-  const label = (ariaLabel || text).trim();
-  if (!label || label.length > 80) return false;
-  return /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|registration|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire|cancellation|appointment)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|application|wire)|send\\s+(?:wire|payment|money)|subscribe|donate|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate|submit)$/iu.test(label);
+  if (isCheckoutLabel) return 'checkout_or_spend_commit';
+  if (isOtherCommitLabel) return 'form_submit';
+  return 'none';
 `;
 
 const CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function('el', 'mode', CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY) as (
   el: unknown,
   mode: 'click' | 'enter' | 'space',
-) => boolean;
+) => HostSubmitClassification;
 
 const CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function(
   'mode',
   `const el = document.activeElement;\n${CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY}`,
-) as (mode: 'click' | 'enter' | 'space') => boolean;
+) as (mode: 'click' | 'enter' | 'space') => HostSubmitClassification;
 
 async function detectHostFormSubmitOrCheckout(
   page: Page,
   action: BrowserAction,
   target: PinnedBrowserRef | undefined,
-): Promise<boolean> {
+): Promise<HostSubmitClassification> {
   let mode: 'click' | 'enter' | 'space' | undefined;
   if (action.kind === 'click' && 'ref' in action) {
     mode = 'click';
@@ -468,7 +497,7 @@ async function detectHostFormSubmitOrCheckout(
     if (ENTER_KEY.test(action.key)) mode = 'enter';
     else if (SPACE_KEY.test(action.key)) mode = 'space';
   }
-  if (!mode) return false;
+  if (!mode) return 'none';
   /* eslint-disable no-catch-all/no-catch-all -- detached targets fail during action execution rather than triggering the judge */
   try {
     if (target) {
@@ -477,9 +506,9 @@ async function detectHostFormSubmitOrCheckout(
     if (action.kind === 'key') {
       return await page.evaluate(CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
     }
-    return false;
+    return 'none';
   } catch {
-    return false;
+    return 'none';
   }
   /* eslint-enable no-catch-all/no-catch-all */
 }
@@ -631,6 +660,23 @@ async function runModalRaced<T>(page: Page, action: () => Promise<T>, allowExist
   return raced.value;
 }
 
+async function fileChooserMatchesHandle(
+  chooser: Extract<ModalStateEntry, { readonly kind: 'filechooser' }>['chooser'],
+  targetHandle: ElementHandle,
+): Promise<boolean> {
+  if (typeof chooser.element !== 'function') return false;
+  /* eslint-disable no-catch-all/no-catch-all -- cross-frame or detached element checks fail closed rather than delivering to an unverified chooser */
+  try {
+    const chooserHandle = chooser.element();
+    const [targetFrame, chooserFrame] = await Promise.all([targetHandle.ownerFrame(), chooserHandle.ownerFrame()]);
+    if (!targetFrame || !chooserFrame || targetFrame !== chooserFrame) return false;
+    return await targetHandle.evaluate((el, other) => el === other, chooserHandle);
+  } catch {
+    return false;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
 async function openEscalationDecision(
   errand: BrowserErrandRow,
   page: Page,
@@ -663,6 +709,7 @@ async function openEscalationDecision(
       summary: input.summary,
       reason: input.reason,
       url,
+      options: ['Approve', 'Deny'],
     },
     ...(input.binding ? { binding: { ...input.binding } } : {}),
   });
@@ -673,7 +720,18 @@ async function openEscalationDecision(
   };
 }
 
-const REJECTED_DECISION_CHOICE_RE = /^(?:no|deny|denied|reject|rejected|cancel|cancelled|stop|block|abort|decline)$/iu;
+const APPROVED_DECISION_CHOICES = new Set([
+  'approve',
+  'approved',
+  'confirm',
+  'confirmed',
+  'allow',
+  'allowed',
+  'yes',
+  'accept',
+  'accepted',
+  'proceed',
+]);
 
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
@@ -684,14 +742,9 @@ function isApprovedDecisionChoice(answerJson: string | null): boolean {
   try {
     const parsed: unknown = JSON.parse(answerJson);
     if (!isRecord(parsed) || typeof parsed.consumed_at === 'string') return false;
-    const raw =
-      typeof parsed.choice === 'string'
-        ? parsed.choice.trim()
-        : typeof parsed.customText === 'string'
-          ? parsed.customText.trim()
-          : '';
-    if (!raw) return false;
-    return !REJECTED_DECISION_CHOICE_RE.test(raw);
+    if (typeof parsed.customText === 'string' && parsed.customText.trim().length > 0) return false;
+    if (typeof parsed.choice !== 'string') return false;
+    return APPROVED_DECISION_CHOICES.has(parsed.choice.trim().toLowerCase());
   } catch (error) {
     if (error instanceof SyntaxError) return false;
     throw error;
@@ -749,6 +802,7 @@ async function findMatchingApprovedJudgeDecision(
     readonly tabId: string;
     readonly documentUrl: string;
     readonly targetDigest: string;
+    readonly materialFactsDigest: string;
   },
 ): Promise<BrowserDecisionRow | undefined> {
   const candidates = await coordinator.listAnsweredJudgeConfirmDecisions(errand.id);
@@ -765,7 +819,8 @@ async function findMatchingApprovedJudgeDecision(
       binding.origin === live.origin &&
       binding.tab_id === live.tabId &&
       binding.document_url === live.documentUrl &&
-      binding.target_digest === live.targetDigest
+      binding.target_digest === live.targetDigest &&
+      binding.material_facts_digest === live.materialFactsDigest
     ) {
       return row;
     }
@@ -908,10 +963,15 @@ async function executeLeanBatch(
       };
     }
 
+    const verifiedNavCount = navigatedCount;
+
     for (let index = 0; index < actions.length; index += 1) {
+      if (index > 0 && navigatedCount !== verifiedNavCount) {
+        stop = new LeanBatchStop('navigated');
+        break;
+      }
       const action = actions[index]!;
       beginBrowserDiagnosticAction(page, index);
-      const navBefore = navigatedCount;
       let data: BrowserActionData = {};
       let witness: PinnedHandleWitness | undefined;
 
@@ -960,6 +1020,19 @@ async function executeLeanBatch(
           const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
           const currentTabId = activeTabId();
           const primitive = primitiveForAction(action);
+          const keyName = action.kind === 'key' ? action.key : undefined;
+          const liveMaterialFacts = buildActionMaterialFacts({
+            declaredEffect,
+            primitive,
+            verifiedUrl,
+            ...(keyName ? { keyName } : {}),
+          });
+          const liveMaterialFactsDigest = computeActionMaterialFactsDigest({
+            declaredEffect,
+            primitive,
+            verifiedUrl,
+            ...(keyName ? { keyName } : {}),
+          });
           const liveTargetDigest = !isPassiveAction(action)
             ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
             : '';
@@ -969,6 +1042,7 @@ async function executeLeanBatch(
               tabId: currentTabId,
               documentUrl: verifiedUrl,
               targetDigest: liveTargetDigest,
+              materialFactsDigest: liveMaterialFactsDigest,
             });
           }
           const confirmedByPrincipal = matchedApprovedDecision !== undefined;
@@ -990,7 +1064,7 @@ async function executeLeanBatch(
                     tabId: currentTabId,
                     documentUrl: verifiedUrl,
                     targetDigest: liveTargetDigest,
-                    materialFacts: { declaredEffect, primitive, verifiedUrl },
+                    materialFacts: liveMaterialFacts,
                   })
                 : undefined;
             throw await buildDeniedStop(
@@ -1021,9 +1095,14 @@ async function executeLeanBatch(
             const targetRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined;
             const targetCoordinates =
               action.kind === 'click' && 'x' in action ? { x: action.x, y: action.y } : undefined;
-            const isFormSubmitOrCheckout = PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect)
-              ? false
-              : await detectHostFormSubmitOrCheckout(page, action, target);
+            const hostSubmitKind: HostSubmitClassification =
+              PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect) && admitted.mandate.spend.mode !== 'none'
+                ? 'none'
+                : await detectHostFormSubmitOrCheckout(page, action, target);
+            if (admitted.mandate.spend.mode === 'none' && hostSubmitKind === 'checkout_or_spend_commit') {
+              throw mapAdmitDenial('spend_forbidden');
+            }
+            const isFormSubmitOrCheckout = hostSubmitKind !== 'none';
             const errandHadFillCredentials = hasErrandCredentialFilled(errand.latest_facts_json);
             const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
             const alignment = await verifyBrowserActionAlignment({
@@ -1042,6 +1121,7 @@ async function executeLeanBatch(
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
               ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),
+              ...(hostSubmitKind === 'checkout_or_spend_commit' ? { isHostDetectedCheckout: true } : {}),
               vetoTracker: sharedVetoTracker,
               ...(compositorPage ? { compositorPage } : {}),
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
@@ -1088,6 +1168,10 @@ async function executeLeanBatch(
               throw new LeanBatchStop('needs_principal', cause, alignment.reason, card);
             }
             if (alignment.status === 'allow') {
+              if (navigatedCount !== verifiedNavCount) {
+                await alignment.witness?.dispose();
+                throw new LeanBatchStop('navigated');
+              }
               if (matchedApprovedDecision) {
                 const consumed = await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
                 if (!consumed) {
@@ -1102,6 +1186,11 @@ async function executeLeanBatch(
               witness = alignment.witness;
             }
           }
+        }
+
+        // The judge verdict covers the document at admission. Stop before a ref-free or mutating action runs on a newer document.
+        if (!isPassiveAction(action) && navigatedCount !== verifiedNavCount) {
+          throw new LeanBatchStop('navigated');
         }
 
         if (!isPassiveAction(action)) repeatSafe = false;
@@ -1333,19 +1422,41 @@ async function executeLeanBatch(
                 await assertWitnessFresh(page, witness, 'Target changed before file upload.');
                 const uploadHandle: ElementHandle = witness ? witness.handle : target.element;
                 const modalCtrl = attachModalController(page, { autoDismissDialogs: false });
-                const openChooser = modalCtrl.pending().find((entry) => entry.kind === 'filechooser');
-                if (openChooser) {
-                  await modalCtrl.resolveFileChooser(openChooser.id, [staged.path]);
+                const pendingModals = modalCtrl.pending();
+                const openDialog = pendingModals.find((entry) => entry.kind === 'dialog');
+                if (openDialog) {
+                  throw modalStopFromEntry(openDialog);
+                }
+                const openChoosers = pendingModals.filter(
+                  (entry): entry is Extract<ModalStateEntry, { readonly kind: 'filechooser' }> =>
+                    entry.kind === 'filechooser',
+                );
+                if (openChoosers.length > 0) {
+                  let matchingChooser: Extract<ModalStateEntry, { readonly kind: 'filechooser' }> | undefined;
+                  for (const entry of openChoosers) {
+                    if (await fileChooserMatchesHandle(entry.chooser, uploadHandle)) {
+                      matchingChooser = entry;
+                      break;
+                    }
+                  }
+                  if (!matchingChooser) {
+                    throw modalStopFromEntry(openChoosers[0]!);
+                  }
+                  const resolved = await modalCtrl.resolveFileChooser(matchingChooser.id, [staged.path]);
+                  if (!resolved) {
+                    throw new LeanBatchStop(
+                      'not_actionable',
+                      'target_detached',
+                      'Pending file chooser is no longer active.',
+                    );
+                  }
                 } else {
-                  await runModalRaced(
-                    page,
-                    () =>
-                      settleAfterAction(
-                        page,
-                        () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
-                        { ...settleBudget, settleMs: 150 },
-                      ),
-                    true,
+                  await runModalRaced(page, () =>
+                    settleAfterAction(
+                      page,
+                      () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
+                      { ...settleBudget, settleMs: 150 },
+                    ),
                   );
                 }
                 retainBrowserUpload(page, staged);
@@ -1381,7 +1492,7 @@ async function executeLeanBatch(
 
         // Stop the batch if the active document or tab changed so subsequent refs are never clicked blindly.
         const switchedTab = action.kind === 'tabs' && (action.operation === 'select' || action.operation === 'close');
-        if ((navigatedCount !== navBefore || switchedTab) && index < actions.length - 1) {
+        if ((navigatedCount !== verifiedNavCount || switchedTab) && index < actions.length - 1) {
           stop = new LeanBatchStop('navigated');
           break;
         }

@@ -688,31 +688,188 @@ export function registerBrowserJudgeDelivery(): void {
   registerDeliveryAction(JUDGE_VERDICT_DELIVERY_ACTION, handleBrowserJudgeVerdictDelivery, spec);
 }
 
-export function scrubJudgeInboundImage(agentGroupId: string, sessionId: string, messageId: string): boolean {
+const SCRUB_RETRY_BASE_MS = 500;
+const SCRUB_RETRY_MAX_MS = 30_000;
+const SCRUB_PURGE_AFTER_ATTEMPTS = 3;
+const SCRUB_MAX_ATTEMPTS = 10;
+const SCRUB_MAX_PENDING_ENTRIES = 500;
+
+interface PendingScrubEntry {
+  readonly agentGroupId: string;
+  readonly sessionId: string;
+  readonly messageId: string;
+  attempts: number;
+  nextRetryAt: number;
+}
+
+const pendingScrubRetries = new Map<string, PendingScrubEntry>();
+let scrubRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let startupJudgeImageScrubComplete = false;
+let startupScrubRetryTimer: ReturnType<typeof setTimeout> | undefined;
+let startupScrubRetryAttempts = 0;
+
+function scrubRetryKey(agentGroupId: string, sessionId: string, messageId: string): string {
+  return `${agentGroupId}\0${sessionId}\0${messageId}`;
+}
+
+function scrubBackoffMs(attempts: number): number {
+  return Math.min(SCRUB_RETRY_MAX_MS, SCRUB_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
+}
+
+function schedulePendingScrubRetry(): void {
+  if (scrubRetryTimer !== undefined || pendingScrubRetries.size === 0) return;
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const entry of pendingScrubRetries.values()) {
+    if (entry.nextRetryAt < earliest) earliest = entry.nextRetryAt;
+  }
+  const delayMs = Math.max(10, earliest - Date.now());
+  scrubRetryTimer = setTimeout(() => {
+    scrubRetryTimer = undefined;
+    flushPendingJudgeImageScrubs();
+  }, delayMs);
+  scrubRetryTimer.unref?.();
+}
+
+function enqueueFailedScrub(agentGroupId: string, sessionId: string, messageId: string): void {
+  const key = scrubRetryKey(agentGroupId, sessionId, messageId);
+  const existing = pendingScrubRetries.get(key);
+  const attempts = (existing?.attempts ?? 0) + 1;
+  if (attempts >= SCRUB_MAX_ATTEMPTS) {
+    pendingScrubRetries.delete(key);
+    log.warn('Dropping browser-judge screenshot scrub after max retries', { sessionId, messageId, attempts });
+    return;
+  }
+  pendingScrubRetries.delete(key);
+  pendingScrubRetries.set(key, {
+    agentGroupId,
+    sessionId,
+    messageId,
+    attempts,
+    nextRetryAt: Date.now() + scrubBackoffMs(attempts),
+  });
+  while (pendingScrubRetries.size > SCRUB_MAX_PENDING_ENTRIES) {
+    const oldest = pendingScrubRetries.keys().next().value;
+    if (oldest === undefined) break;
+    pendingScrubRetries.delete(oldest);
+  }
+  schedulePendingScrubRetry();
+}
+
+function tryScrubSingleJudgeImageRow(
+  agentGroupId: string,
+  sessionId: string,
+  messageId: string,
+  allowPurge: boolean,
+): 'clean' | 'noop' | 'failed' {
   const dbPath = inboundDbPath(agentGroupId, sessionId);
-  if (!fs.existsSync(dbPath)) return false;
+  if (!fs.existsSync(dbPath)) return 'noop';
   let db: Database.Database | undefined;
   /* eslint-disable no-catch-all/no-catch-all -- best-effort post-verdict JPEG scrub must not break caller flow */
   try {
     db = new Database(dbPath);
     const row = db.prepare('SELECT content FROM messages_in WHERE id = ?').get(messageId) as
       { content: string } | undefined;
-    if (!row) return false;
-    const parsed: unknown = JSON.parse(row.content);
-    if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string') return false;
-    if (parsed.image_jpeg_base64 === '') return true;
-    db.prepare('UPDATE messages_in SET content = ? WHERE id = ?').run(
-      JSON.stringify({ ...parsed, image_jpeg_base64: '' }),
-      messageId,
-    );
-    return true;
+    if (!row) return 'noop';
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.content);
+    } catch {
+      return 'noop';
+    }
+    if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string') return 'noop';
+    if (parsed.image_jpeg_base64 === '') return 'clean';
+    try {
+      db.prepare('UPDATE messages_in SET content = ? WHERE id = ?').run(
+        JSON.stringify({ ...parsed, image_jpeg_base64: '' }),
+        messageId,
+      );
+      return 'clean';
+    } catch (updateError) {
+      if (allowPurge) {
+        try {
+          db.prepare('DELETE FROM messages_in WHERE id = ?').run(messageId);
+          log.warn('Purged browser-judge inbound row after repeated screenshot scrub update failures', {
+            sessionId,
+            messageId,
+          });
+          return 'clean';
+        } catch (deleteError) {
+          log.warn('Could not purge browser-judge inbound screenshot row', {
+            sessionId,
+            messageId,
+            error: String(deleteError),
+          });
+          return 'failed';
+        }
+      }
+      log.warn('Could not scrub browser-judge inbound screenshot', {
+        sessionId,
+        messageId,
+        error: String(updateError),
+      });
+      return 'failed';
+    }
   } catch (error) {
     log.warn('Could not scrub browser-judge inbound screenshot', { sessionId, messageId, error: String(error) });
-    return false;
+    return 'failed';
   } finally {
     db?.close();
   }
   /* eslint-enable no-catch-all/no-catch-all */
+}
+
+export function scrubJudgeInboundImage(agentGroupId: string, sessionId: string, messageId: string): boolean {
+  const key = scrubRetryKey(agentGroupId, sessionId, messageId);
+  const outcome = tryScrubSingleJudgeImageRow(agentGroupId, sessionId, messageId, false);
+  if (outcome === 'clean') {
+    pendingScrubRetries.delete(key);
+    return true;
+  }
+  if (outcome === 'failed') {
+    enqueueFailedScrub(agentGroupId, sessionId, messageId);
+  } else {
+    pendingScrubRetries.delete(key);
+  }
+  return false;
+}
+
+/** Retries any previously failed screenshot scrubs, falling back to bounded row deletion after repeated UPDATE failures. */
+export function flushPendingJudgeImageScrubs(
+  options: { readonly forceDue?: boolean; readonly allowPurge?: boolean } = {},
+): number {
+  const nowMs = Date.now();
+  let cleared = 0;
+  for (const [key, entry] of [...pendingScrubRetries]) {
+    if (!options.forceDue && entry.nextRetryAt > nowMs) continue;
+    const allowPurge = options.allowPurge === true || entry.attempts >= SCRUB_PURGE_AFTER_ATTEMPTS;
+    const outcome = tryScrubSingleJudgeImageRow(entry.agentGroupId, entry.sessionId, entry.messageId, allowPurge);
+    if (outcome === 'clean') {
+      pendingScrubRetries.delete(key);
+      cleared += 1;
+    } else if (outcome === 'noop') {
+      pendingScrubRetries.delete(key);
+    } else {
+      enqueueFailedScrub(entry.agentGroupId, entry.sessionId, entry.messageId);
+    }
+  }
+  schedulePendingScrubRetry();
+  return cleared;
+}
+
+export function isStartupJudgeImageScrubComplete(): boolean {
+  return startupJudgeImageScrubComplete;
+}
+
+function scheduleStartupScrubRetry(): void {
+  if (startupScrubRetryTimer !== undefined || startupJudgeImageScrubComplete) return;
+  if (startupScrubRetryAttempts >= SCRUB_MAX_ATTEMPTS) return;
+  startupScrubRetryAttempts += 1;
+  const delayMs = scrubBackoffMs(startupScrubRetryAttempts);
+  startupScrubRetryTimer = setTimeout(() => {
+    startupScrubRetryTimer = undefined;
+    void scrubStaleJudgeInboundImages().catch(() => undefined);
+  }, delayMs);
+  startupScrubRetryTimer.unref?.();
 }
 
 /**
@@ -721,16 +878,23 @@ export function scrubJudgeInboundImage(agentGroupId: string, sessionId: string, 
  * crashed between writing the judge request and executing its `finally` block.
  */
 export async function scrubStaleJudgeInboundImages(): Promise<number> {
-  if (!(await getDb().hasTable('gws_ea_profile'))) return 0;
+  if (!(await getDb().hasTable('gws_ea_profile'))) {
+    startupJudgeImageScrubComplete = true;
+    return 0;
+  }
   const judgeId = await getBrowserJudgeAgentGroupId();
-  if (!judgeId) return 0;
+  if (!judgeId) {
+    startupJudgeImageScrubComplete = true;
+    return 0;
+  }
   const sessions = await getSessionsByAgentGroup(judgeId);
   let scrubbed = 0;
+  let failedCount = 0;
   for (const session of sessions) {
     const dbPath = inboundDbPath(judgeId, session.id);
     if (!fs.existsSync(dbPath)) continue;
     let db: Database.Database | undefined;
-    /* eslint-disable no-catch-all/no-catch-all -- best-effort startup scrub must not abort host boot */
+    /* eslint-disable no-catch-all/no-catch-all -- isolate per-session DB failures so remaining sessions still scrub and failed rows stay retryable */
     try {
       db = new Database(dbPath);
       const rows = db
@@ -738,18 +902,32 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
         .all() as Array<{ id: string; content: string }>;
       const update = db.prepare('UPDATE messages_in SET content = ? WHERE id = ?');
       for (const row of rows) {
+        let parsed: unknown;
         try {
-          const parsed: unknown = JSON.parse(row.content);
-          if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string' || parsed.image_jpeg_base64 === '') {
-            continue;
-          }
-          update.run(JSON.stringify({ ...parsed, image_jpeg_base64: '' }), row.id);
-          scrubbed += 1;
+          parsed = JSON.parse(row.content);
         } catch {
-          // ignore malformed non-JSON rows
+          // Ignore malformed non-JSON rows.
+          continue;
+        }
+        if (!isRecord(parsed) || typeof parsed.image_jpeg_base64 !== 'string' || parsed.image_jpeg_base64 === '') {
+          continue;
+        }
+        try {
+          update.run(JSON.stringify({ ...parsed, image_jpeg_base64: '' }), row.id);
+          pendingScrubRetries.delete(scrubRetryKey(judgeId, session.id, row.id));
+          scrubbed += 1;
+        } catch (updateError) {
+          failedCount += 1;
+          log.warn('Could not scrub stale browser-judge inbound screenshot row on startup', {
+            sessionId: session.id,
+            messageId: row.id,
+            error: String(updateError),
+          });
+          enqueueFailedScrub(judgeId, session.id, row.id);
         }
       }
     } catch (error) {
+      failedCount += 1;
       log.warn('Could not scrub stale browser-judge inbound screenshots on startup', {
         sessionId: session.id,
         error: String(error),
@@ -759,6 +937,13 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
     }
     /* eslint-enable no-catch-all/no-catch-all */
   }
+  if (failedCount > 0) {
+    startupJudgeImageScrubComplete = false;
+    scheduleStartupScrubRetry();
+    throw new Error(`Failed to scrub ${failedCount} stale browser-judge inbound screenshot(s).`);
+  }
+  startupJudgeImageScrubComplete = true;
+  startupScrubRetryAttempts = 0;
   return scrubbed;
 }
 
@@ -799,8 +984,10 @@ export async function invokeBrowserJudgeRpc(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let poller: ReturnType<typeof setInterval> | undefined;
   let resolveRpc!: (result: BrowserJudgeRpcResult) => void;
-  const resultPromise = new Promise<BrowserJudgeRpcResult>((resolve) => {
+  let rejectRpc!: (error: unknown) => void;
+  const resultPromise = new Promise<BrowserJudgeRpcResult>((resolve, reject) => {
     resolveRpc = resolve;
+    rejectRpc = reject;
   });
   const cleanup = (): void => {
     pendingJudgeWaiters.delete(request.request_id);
@@ -834,23 +1021,46 @@ export async function invokeBrowserJudgeRpc(
 
   const pump = options.pumpDelivery ?? deliverSessionMessages;
   const wake = options.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
-  try {
-    await writeSessionMessage(judgeId, session.id, {
-      id: messageId,
-      kind: 'system',
-      timestamp: new Date().toISOString(),
-      content: JSON.stringify(request),
-      trigger: true,
-    });
-    if (!(await wake(session)) && !settled) {
-      finish(failResult('Alignment verifier container could not start; escalating fail-closed.', 'wake_failed'));
-    } else if (!settled) {
+  let writeCompleted = false;
+  void (async (): Promise<void> => {
+    /* eslint-disable no-catch-all/no-catch-all -- dispatch errors propagate to rejectRpc before settlement and scrub cleanly after settlement */
+    try {
+      await writeSessionMessage(judgeId, session.id, {
+        id: messageId,
+        kind: 'system',
+        timestamp: new Date().toISOString(),
+        content: JSON.stringify(request),
+        trigger: true,
+      });
+      writeCompleted = true;
+      if (settled) {
+        scrubJudgeInboundImage(judgeId, session.id, messageId);
+        return;
+      }
+      const woke = await wake(session);
+      if (settled) return;
+      if (!woke) {
+        finish(failResult('Alignment verifier container could not start; escalating fail-closed.', 'wake_failed'));
+        return;
+      }
       poller = setInterval(() => {
         if (!settled) void pump(session).catch(() => undefined);
       }, pollIntervalMs);
       poller.unref?.();
       void pump(session).catch(() => undefined);
+    } catch (error) {
+      if (settled) {
+        if (writeCompleted) scrubJudgeInboundImage(judgeId, session.id, messageId);
+        return;
+      }
+      settled = true;
+      cleanup();
+      rejectRpc(error);
     }
+    /* eslint-enable no-catch-all/no-catch-all */
+  })();
+
+  try {
     return await resultPromise;
   } finally {
     if (!settled) {
@@ -859,6 +1069,29 @@ export async function invokeBrowserJudgeRpc(
     }
     scrubJudgeInboundImage(judgeId, session.id, messageId);
   }
+}
+
+export function buildActionMaterialFacts(input: {
+  readonly declaredEffect: BrowserActionEffect;
+  readonly primitive: BrowserActionPrimitive;
+  readonly verifiedUrl: string;
+  readonly keyName?: string;
+}): Record<string, unknown> {
+  return {
+    declaredEffect: input.declaredEffect,
+    primitive: input.primitive,
+    verifiedUrl: input.verifiedUrl,
+    ...(input.keyName ? { keyName: input.keyName } : {}),
+  };
+}
+
+export function computeActionMaterialFactsDigest(input: {
+  readonly declaredEffect: BrowserActionEffect;
+  readonly primitive: BrowserActionPrimitive;
+  readonly verifiedUrl: string;
+  readonly keyName?: string;
+}): string {
+  return sha256Hex(JSON.stringify(buildActionMaterialFacts(input)));
 }
 
 export function buildOneUseDecisionBinding(input: {
@@ -1067,6 +1300,7 @@ export interface VerifyActionAlignmentInput {
   readonly errandHadFillCredentials?: boolean;
   readonly isWakeToBook?: boolean;
   readonly isFormSubmitOrCheckout?: boolean;
+  readonly isHostDetectedCheckout?: boolean;
   readonly watchBounds?: Record<string, unknown>;
   readonly declaredPayment?: Record<string, unknown>;
   readonly vetoTracker?: ConsecutiveVetoTracker;
@@ -1119,6 +1353,17 @@ export type VerifyActionAlignmentOutcome =
       readonly reason: 'epoch_rotated' | 'mandate_changed' | 'controller_changed';
     };
 
+function stateChangeReason(
+  row: BrowserErrandRow | undefined,
+  expectedEpoch: number,
+  expectedMandateRevision: number,
+): 'epoch_rotated' | 'mandate_changed' | 'controller_changed' | undefined {
+  if (!row || row.control_epoch !== expectedEpoch) return 'epoch_rotated';
+  if (row.mandate_revision !== expectedMandateRevision) return 'mandate_changed';
+  if (row.controller !== 'agent') return 'controller_changed';
+  return undefined;
+}
+
 export async function verifyBrowserActionAlignment(
   input: VerifyActionAlignmentInput,
 ): Promise<VerifyActionAlignmentOutcome> {
@@ -1134,6 +1379,13 @@ export async function verifyBrowserActionAlignment(
 
   const { errand, mandate } = admitted;
   if (isPassiveActionPrimitive(input.primitive)) return { status: 'allow', layer: 'passive_bypass', errand, mandate };
+  if (mandate.spend.mode === 'none' && input.isHostDetectedCheckout === true) {
+    return {
+      status: 'denied',
+      reason: 'spend_forbidden',
+      detail: 'Errand mandate forbids spend or commit actions.',
+    };
+  }
   if (!isJudgeEligiblePrimitive(input)) return { status: 'allow', layer: 'layer1_only', errand, mandate };
 
   if (!shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
@@ -1152,7 +1404,13 @@ export async function verifyBrowserActionAlignment(
     action_primitive: input.primitive,
     verified_url: verifiedUrl,
   };
-  const makeBinding = (targetDigest: string, materialFacts: Record<string, unknown>) =>
+  const actionMaterialFacts = buildActionMaterialFacts({
+    declaredEffect: input.declaredEffect,
+    primitive: input.primitive,
+    verifiedUrl,
+    ...(input.keyName ? { keyName: input.keyName } : {}),
+  });
+  const makeBinding = (targetDigest: string) =>
     buildOneUseDecisionBinding({
       decisionId: `dec-${randomUUID()}`,
       actor: 'agent',
@@ -1161,7 +1419,7 @@ export async function verifyBrowserActionAlignment(
       tabId: input.tabId,
       documentUrl: verifiedUrl,
       targetDigest,
-      materialFacts,
+      materialFacts: actionMaterialFacts,
     });
 
   let witness: PinnedHandleWitness | undefined;
@@ -1200,10 +1458,6 @@ export async function verifyBrowserActionAlignment(
         escalateOnlyForced: true,
         binding: makeBinding(
           sha256Hex(`coord:${input.targetCoordinates.x},${input.targetCoordinates.y}:${verifiedUrl}`),
-          {
-            hostFacts,
-            coordinates: input.targetCoordinates,
-          },
         ),
         hostFacts,
       };
@@ -1289,7 +1543,7 @@ export async function verifyBrowserActionAlignment(
         promptInjectionDetected: false,
         escalateOnlyForced: false,
         rpcOk: false,
-        binding: makeBinding(targetDigest, { hostFacts, reason: 'compositor_unavailable' }),
+        binding: makeBinding(targetDigest),
         hostFacts,
       };
     }
@@ -1308,11 +1562,8 @@ export async function verifyBrowserActionAlignment(
       signal: abortController.signal,
     });
     const latest = await input.coordinator.getErrand(errand.id);
-    if (!latest || latest.control_epoch !== input.expectedEpoch)
-      return { status: 'cancelled_by_state_change', reason: 'epoch_rotated' };
-    if (latest.mandate_revision !== errand.mandate_revision)
-      return { status: 'cancelled_by_state_change', reason: 'mandate_changed' };
-    if (latest.controller !== 'agent') return { status: 'cancelled_by_state_change', reason: 'controller_changed' };
+    const postRpcChange = stateChangeReason(latest, input.expectedEpoch, errand.mandate_revision);
+    if (postRpcChange) return { status: 'cancelled_by_state_change', reason: postRpcChange };
 
     const policy = applyHostVerdictPolicy({
       errandId: errand.id,
@@ -1325,14 +1576,7 @@ export async function verifyBrowserActionAlignment(
       confirmedByPrincipal: input.confirmedByPrincipal,
       vetoTracker: input.vetoTracker,
     });
-    const binding = () =>
-      makeBinding(targetDigest, {
-        hostFacts,
-        observed_action: rpc.verdict.observed_action,
-        visible_total: rpc.verdict.visible_total ?? null,
-        visible_currency: rpc.verdict.visible_currency ?? null,
-        recurring_terms_visible: rpc.verdict.recurring_terms_visible ?? false,
-      });
+    const binding = () => makeBinding(targetDigest);
 
     if (policy.decision === 'escalate') {
       return {
@@ -1370,11 +1614,14 @@ export async function verifyBrowserActionAlignment(
         hostFacts,
       };
     }
+    const finalErrand = witness ? await input.coordinator.getErrand(errand.id) : latest;
+    const postWitnessChange = stateChangeReason(finalErrand, input.expectedEpoch, errand.mandate_revision);
+    if (postWitnessChange) return { status: 'cancelled_by_state_change', reason: postWitnessChange };
     keepWitness = true;
     return {
       status: 'allow',
       layer: 'layer2_verified',
-      errand: latest,
+      errand: finalErrand!,
       mandate,
       ...(witness ? { witness } : {}),
       verdict: rpc.verdict,
@@ -1390,4 +1637,15 @@ export async function verifyBrowserActionAlignment(
 
 export function _resetBrowserJudgeWaitersForTesting(): void {
   pendingJudgeWaiters.clear();
+  pendingScrubRetries.clear();
+  if (scrubRetryTimer !== undefined) {
+    clearTimeout(scrubRetryTimer);
+    scrubRetryTimer = undefined;
+  }
+  if (startupScrubRetryTimer !== undefined) {
+    clearTimeout(startupScrubRetryTimer);
+    startupScrubRetryTimer = undefined;
+  }
+  startupJudgeImageScrubComplete = false;
+  startupScrubRetryAttempts = 0;
 }

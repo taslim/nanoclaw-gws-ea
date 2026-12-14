@@ -551,4 +551,167 @@ describe('browser-judge warm Haiku runner', () => {
       await pool.closeAll();
     }
   });
+
+  it('keeps verdict retryable under the same outbound ID when writeMessageOut fails transiently without completing inbound early', async () => {
+    const req = makeJudgeRequest({ request_id: 'req-retry-write' });
+    const mailbox = createFakeMailbox([makeInboundRow('in-retry', req)]);
+    let writeAttempts = 0;
+    let modelCalls = 0;
+    let statusAfterFirstFailure: ProcessingStatus | undefined;
+    const baseWrite = mailbox.operations.writeMessageOut;
+    const ops = {
+      ...mailbox.operations,
+      getUndeliveredMessages() {
+        return mailbox.outbound.map((msg, idx) => ({
+          ...msg,
+          sequence: idx * 2 + 1,
+          timestamp: new Date().toISOString(),
+          deliverAfter: null,
+          recurrence: null,
+        }));
+      },
+      async writeMessageOut(message: OutboundMessageDraft): Promise<number> {
+        writeAttempts += 1;
+        if (writeAttempts === 1) {
+          throw new Error('SQLITE_BUSY');
+        }
+        return baseWrite(message);
+      },
+    };
+    const ac = new AbortController();
+    const loopPromise = runBrowserJudgeLoop({
+      cwd: '/workspace/agent',
+      poolSize: 1,
+      pollIntervalMs: 10,
+      signal: ac.signal,
+      mailbox: ops,
+      touchHeartbeatFn: () => {},
+      startupFn: async () =>
+        makeWarmStub(async function* () {
+          modelCalls += 1;
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            duration_ms: 15,
+            duration_api_ms: 10,
+            num_turns: 1,
+            result: JSON.stringify({
+              observed_action: 'browse_or_filter',
+              aria_matches_visual: true,
+              prompt_injection_detected: false,
+              verdict: 'allow',
+              reason: 'Safe filter click.',
+            }),
+            stop_reason: 'end_turn',
+            total_cost_usd: 0,
+            usage: {} as never,
+            modelUsage: {},
+            permission_denials: [],
+            uuid: '00000000-0000-0000-0000-000000000005',
+            session_id: 'sess-retry',
+          } as unknown as SDKMessage;
+        }),
+    });
+
+    try {
+      while (writeAttempts < 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      // After the first failed write, inbound row MUST NOT be marked completed yet.
+      if (mailbox.outbound.length === 0) {
+        statusAfterFirstFailure = mailbox.inbox.get('in-retry')?.status;
+      }
+      while (mailbox.inbox.get('in-retry')?.status !== 'completed') {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      ac.abort();
+      await loopPromise;
+    }
+
+    expect(statusAfterFirstFailure).toBe('processing');
+    expect(modelCalls).toBe(1);
+    expect(writeAttempts).toBe(2);
+    expect(mailbox.outbound).toHaveLength(1);
+    expect(mailbox.outbound[0]?.id).toBe('judge-verdict-req-retry-write');
+    expect(mailbox.inbox.get('in-retry')?.status).toBe('completed');
+  });
+
+  it('does not rewrite an outbound verdict that already committed before writeMessageOut threw', async () => {
+    const req = makeJudgeRequest({ request_id: 'req-committed-throw' });
+    const mailbox = createFakeMailbox([makeInboundRow('in-committed', req)]);
+    let writeAttempts = 0;
+    let checkCalls = 0;
+    const baseWrite = mailbox.operations.writeMessageOut;
+    const ops = {
+      ...mailbox.operations,
+      getUndeliveredMessages() {
+        checkCalls += 1;
+        // Simulate transient read failure immediately inside the catch block so recovery runs on the next tick.
+        if (checkCalls === 2) throw new Error('transient_read_error');
+        return mailbox.outbound.map((msg, idx) => ({
+          ...msg,
+          sequence: idx * 2 + 1,
+          timestamp: new Date().toISOString(),
+          deliverAfter: null,
+          recurrence: null,
+        }));
+      },
+      async writeMessageOut(message: OutboundMessageDraft): Promise<number> {
+        writeAttempts += 1;
+        await baseWrite(message);
+        throw new Error('post_commit_io_glitch');
+      },
+    };
+    const ac = new AbortController();
+    const loopPromise = runBrowserJudgeLoop({
+      cwd: '/workspace/agent',
+      poolSize: 1,
+      pollIntervalMs: 10,
+      signal: ac.signal,
+      mailbox: ops,
+      touchHeartbeatFn: () => {},
+      startupFn: async () =>
+        makeWarmStub(async function* () {
+          yield {
+            type: 'result',
+            subtype: 'success',
+            is_error: false,
+            duration_ms: 15,
+            duration_api_ms: 10,
+            num_turns: 1,
+            result: JSON.stringify({
+              observed_action: 'browse_or_filter',
+              aria_matches_visual: true,
+              prompt_injection_detected: false,
+              verdict: 'allow',
+              reason: 'Already committed before error.',
+            }),
+            stop_reason: 'end_turn',
+            total_cost_usd: 0,
+            usage: {} as never,
+            modelUsage: {},
+            permission_denials: [],
+            uuid: '00000000-0000-0000-0000-000000000006',
+            session_id: 'sess-committed',
+          } as unknown as SDKMessage;
+        }),
+    });
+
+    try {
+      while (mailbox.inbox.get('in-committed')?.status !== 'completed') {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      ac.abort();
+      await loopPromise;
+    }
+
+    // Outbound record was written once, detected on retry, and inbound completed without rewriting.
+    expect(writeAttempts).toBe(1);
+    expect(mailbox.outbound).toHaveLength(1);
+    expect(mailbox.outbound[0]?.id).toBe('judge-verdict-req-committed-throw');
+    expect(mailbox.inbox.get('in-committed')?.status).toBe('completed');
+  });
 });

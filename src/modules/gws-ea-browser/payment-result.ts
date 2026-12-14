@@ -15,6 +15,14 @@ export interface PaymentConfirmationEvidence {
   readonly source: string;
   readonly reference: string;
   readonly summary: string;
+  readonly documentText?: string;
+}
+
+export interface PaymentBaseline {
+  readonly confirmations: Set<string>;
+  readonly progress: PaymentProgress;
+  readonly complete: boolean;
+  readonly coveredSources: ReadonlySet<string>;
 }
 
 type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
@@ -26,11 +34,14 @@ interface FrameDocumentRead {
   readonly address: string;
   readonly text: string;
   readonly references: readonly string[];
+  readonly hasCompleteOrderButton?: boolean;
 }
 
 interface FrameObservation {
   readonly progress: PaymentProgress;
   readonly confirmations: readonly PaymentConfirmationEvidence[];
+  readonly confirmationReadable: boolean;
+  readonly coveredSource?: string;
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -94,13 +105,83 @@ async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | unde
           }
         } catch {}
       }
-      return { address: location.href, text, refs };
-    })()`)) as { address?: string; text?: string; refs?: unknown };
+      const isHiddenOrInert = (node) => {
+        let cur = node;
+        while (cur) {
+          if (cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true') {
+              return true;
+            }
+            const root = cur.getRootNode ? cur.getRootNode() : null;
+            cur = cur.parentElement || (root && root.host) || null;
+          } else {
+            cur = cur.host || null;
+          }
+        }
+        return false;
+      };
+      const isButtonVisible = (el) => {
+        if (!el.isConnected || isHiddenOrInert(el)) return false;
+        const style = getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const accessibleName = (el) => {
+        const labelledBy = el.getAttribute('aria-labelledby');
+        if (labelledBy) {
+          const root = el.getRootNode ? el.getRootNode() : document;
+          const parts = [];
+          for (const id of labelledBy.split(/\\s+/)) {
+            if (!id) continue;
+            const ref = (root && typeof root.getElementById === 'function' ? root.getElementById(id) : null) || document.getElementById(id);
+            if (ref && ref.textContent) parts.push(ref.textContent);
+          }
+          const joined = parts.join(' ').replace(/\\s+/g, ' ').trim();
+          if (joined) return joined;
+        }
+        const ariaLabel = (el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        if (ariaLabel) return ariaLabel;
+        if (el.tagName === 'INPUT') {
+          const val = (el.value || '').replace(/\\s+/g, ' ').trim();
+          if (val) return val;
+          const type = (el.type || '').toLowerCase();
+          if (type === 'submit') return 'Submit';
+          if (type === 'reset') return 'Reset';
+          return '';
+        }
+        return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      };
+      const roots = [document];
+      for (let i = 0; i < roots.length; i++) {
+        for (const node of roots[i].querySelectorAll('*')) {
+          if (node.shadowRoot) roots.push(node.shadowRoot);
+        }
+      }
+      let hasCompleteOrderButton = false;
+      for (const root of roots) {
+        for (const btn of root.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], input[type="reset"]')) {
+          if (/^complete (?:your )?order$/i.test(accessibleName(btn)) && isButtonVisible(btn)) {
+            hasCompleteOrderButton = true;
+            break;
+          }
+        }
+        if (hasCompleteOrderButton) break;
+      }
+      return { address: location.href, text, refs, hasCompleteOrderButton };
+    })()`)) as { address?: string; text?: string; refs?: unknown; hasCompleteOrderButton?: unknown };
     if (!raw || typeof raw.address !== 'string' || typeof raw.text !== 'string') return undefined;
     const refs = Array.isArray(raw.refs)
       ? raw.refs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : [];
-    return { address: raw.address, text: raw.text, references: refs };
+    return {
+      address: raw.address,
+      text: raw.text,
+      references: refs,
+      ...(typeof raw.hasCompleteOrderButton === 'boolean'
+        ? { hasCompleteOrderButton: raw.hasCompleteOrderButton }
+        : {}),
+    };
     // eslint-disable-next-line no-catch-all/no-catch-all -- cross-origin/navigating frame read fails closed as unreadable
   } catch {
     return undefined;
@@ -131,11 +212,11 @@ function extractConfirmations(url: string, doc: FrameDocumentRead): PaymentConfi
     .slice(0, 6)
     .join(' · ')
     .slice(0, 300);
-  return [...refs].map((reference) => ({ source: url, reference, summary }));
+  return [...refs].map((reference) => ({ source: url, reference, summary, documentText: doc.text }));
 }
 
-async function readProgress(frame: Frame, merchant: boolean, text: string): Promise<PaymentProgress> {
-  const lines = text.split('\n').map((line) => line.trim());
+async function readProgress(frame: Frame, merchant: boolean, doc: FrameDocumentRead): Promise<PaymentProgress> {
+  const lines = doc.text.split('\n').map((line) => line.trim());
   const decline = findDeclineLine(lines);
   const processing = lines.some((line) => /^processing (?:your )?payment[.…]*$/iu.test(line));
   const paid = lines.some((line) => /^payment (?:was )?(?:successful|succeeded|complete|received)[.!]?$/iu.test(line));
@@ -143,26 +224,52 @@ async function readProgress(frame: Frame, merchant: boolean, text: string): Prom
   if (!merchant) return { kind: paid || processing ? 'processor' : 'quiet' };
   if (processing) return { kind: 'processing' };
   if (!paid) return { kind: 'quiet' };
-  const more = await frame
-    .getByRole('button', { name: /^complete (?:your )?order$/iu })
-    .first()
-    .isVisible()
-    .catch(() => false);
-  return { kind: more ? 'details' : 'paid' };
+  if (typeof doc.hasCompleteOrderButton === 'boolean') {
+    return { kind: doc.hasCompleteOrderButton ? 'details' : 'paid' };
+  }
+  try {
+    const more = await frame
+      .getByRole('button', { name: /^complete (?:your )?order$/iu })
+      .first()
+      .isVisible();
+    return { kind: more ? 'details' : 'paid' };
+    // eslint-disable-next-line no-catch-all/no-catch-all -- failed button visibility check must fail closed as unreadable, never paid
+  } catch {
+    return { kind: 'unreadable' };
+  }
 }
 
 async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<FrameObservation> {
+  if (frame.isDetached()) {
+    return { progress: { kind: 'quiet' }, confirmations: [], confirmationReadable: true };
+  }
   const url = frame.url();
   const scope = isRelevantCheckoutFrame(url, checkout);
-  if (!scope.relevant) return { progress: { kind: 'quiet' }, confirmations: [] };
+  if (!scope.relevant) {
+    return { progress: { kind: 'quiet' }, confirmations: [], confirmationReadable: true };
+  }
   const doc = await readFrameDocument(frame);
-  if (!doc || doc.address !== url) return { progress: { kind: 'unreadable' }, confirmations: [] };
-  const progress = await readProgress(frame, scope.merchant, doc.text).catch((error: unknown) => {
-    if (frame.isDetached() || frame.url() !== url) return { kind: 'unreadable' } as const;
-    throw error;
-  });
-  if (frame.url() !== url || frame.isDetached()) return { progress: { kind: 'unreadable' }, confirmations: [] };
-  return { progress, confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc) : [] };
+  if (!doc || doc.address !== url) {
+    return {
+      progress: { kind: 'unreadable' },
+      confirmations: [],
+      confirmationReadable: !scope.confirmationAllowed,
+    };
+  }
+  const progress = await readProgress(frame, scope.merchant, doc);
+  if (frame.url() !== url || frame.isDetached()) {
+    return {
+      progress: { kind: 'unreadable' },
+      confirmations: [],
+      confirmationReadable: !scope.confirmationAllowed,
+    };
+  }
+  return {
+    progress,
+    confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc) : [],
+    confirmationReadable: true,
+    ...(scope.confirmationAllowed ? { coveredSource: url } : {}),
+  };
 }
 
 function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {
@@ -178,18 +285,32 @@ function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {
 
 async function observePayment(page: Page, checkout: CheckoutScope) {
   const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout)));
+  const coveredSources = new Set<string>();
+  for (const observation of observations) {
+    if (observation.coveredSource) coveredSources.add(observation.coveredSource);
+  }
   return {
     progress: combineProgress(observations.map((observation) => observation.progress)),
     confirmations: observations.flatMap((observation) => observation.confirmations),
+    complete: observations.every((observation) => observation.confirmationReadable),
+    coveredSources,
   };
 }
 
-export async function readPaymentBaseline(
-  page: Page,
-  checkout: CheckoutScope,
-): Promise<{ readonly confirmations: Set<string>; readonly progress: PaymentProgress }> {
-  const { confirmations, progress } = await observePayment(page, checkout);
-  return { confirmations: new Set(confirmations.map((entry) => entry.reference)), progress };
+export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): Promise<PaymentBaseline> {
+  let observed = await observePayment(page, checkout);
+  if (!observed.complete && !page.isClosed()) {
+    await delay(50);
+    if (!page.isClosed()) {
+      observed = await observePayment(page, checkout);
+    }
+  }
+  return {
+    confirmations: new Set(observed.confirmations.map((entry) => entry.reference)),
+    progress: observed.progress,
+    complete: observed.complete,
+    coveredSources: observed.coveredSources,
+  };
 }
 
 export async function readPaymentConfirmations(

@@ -1108,8 +1108,8 @@ export class ErrandCockpitManager {
       cockpit.activeTabId = targetTabId;
       cockpit.pageGeneration += 1;
       cockpit.switchState = { status: 'idle' };
+      if (oldPage !== targetPage) void setPageTakeoverNavigation(oldPage, false);
       if (cockpit.activeControlClientId !== undefined) {
-        if (oldPage !== targetPage) void setPageTakeoverNavigation(oldPage, false);
         void setPageTakeoverNavigation(targetPage, true);
       }
       this.bindPageListeners(cockpit, targetPage);
@@ -2413,6 +2413,7 @@ export class ErrandCockpitManager {
     cockpit.detachPageListeners();
     cockpit.detachTabListeners();
     cockpit.activeControlClientId = undefined;
+    if (!cockpit.page.isClosed()) void setPageTakeoverNavigation(cockpit.page, false);
     clearPendingInput(cockpit);
     const existingClients = [...cockpit.clients.values()];
     for (const client of existingClients) {

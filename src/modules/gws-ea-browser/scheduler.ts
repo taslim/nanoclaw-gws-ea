@@ -279,6 +279,7 @@ export class BrowserWatchScheduler {
       const region = watchRegionLocator(first);
 
       let recordedCheck = false;
+      let interrupted = false;
       try {
         let result: BrowserWatchCheckResult;
         try {
@@ -301,13 +302,27 @@ export class BrowserWatchScheduler {
           result = { status: 'failed' };
         }
 
+        if (this.controller.signal.aborted) {
+          interrupted = true;
+          return;
+        }
+
         if (result.status === 'checked') {
           for (const watch of activeWatches) {
+            if (this.controller.signal.aborted) {
+              interrupted = true;
+              return;
+            }
             await recordGenericWatchCheck(db, watch, id, result, {
               calendar: this.deps.calendar,
               ...(this.deps.notifyPrincipal ? { notifyPrincipal: this.deps.notifyPrincipal } : {}),
             });
           }
+        }
+
+        if (this.controller.signal.aborted) {
+          interrupted = true;
+          return;
         }
 
         const blocks = result.status === 'blocked' ? state.consecutive_blocks + 1 : 0;
@@ -373,11 +388,13 @@ export class BrowserWatchScheduler {
         if (!recordedCheck) {
           const fallbackAt = new Date().toISOString();
           const retryAt = new Date(Date.now() + policy.floorMs).toISOString();
+          const fallbackOutcome = interrupted ? 'interrupted' : 'failed';
           await db
             .transaction(async () => {
               await db.run(
-                "UPDATE gws_ea_browser_watch_checks SET finished_at = COALESCE(finished_at, ?), outcome = COALESCE(outcome, 'failed') WHERE id = ?",
+                'UPDATE gws_ea_browser_watch_checks SET finished_at = COALESCE(finished_at, ?), outcome = COALESCE(outcome, ?) WHERE id = ?',
                 fallbackAt,
+                fallbackOutcome,
                 id,
               );
               await db.run(

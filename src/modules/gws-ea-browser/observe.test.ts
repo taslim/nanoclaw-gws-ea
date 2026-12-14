@@ -7,6 +7,7 @@ import {
   configureBrowserSiteInfo,
   disposeBrowserRefs,
   invalidateBrowserRefs,
+  observeErrandPage,
   observePage,
   pinBrowserRefs,
   resetPageObservation,
@@ -840,3 +841,178 @@ it('resets refs and cached site metadata so post-takeover reads return a full sn
 
 // These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.
 // Isolated secret scans return [] automatically when fake pages have no CDP context.
+
+it('scopes errand observations only to verified visible modal dialogs and returns the full snapshot for modeless dialogs', async () => {
+  type FakeModalEl = {
+    readonly matches: (selector: string) => boolean;
+    readonly getAttribute: (name: string) => string | null;
+    readonly getBoundingClientRect: () => { readonly width: number; readonly height: number };
+    readonly style: { readonly display: string; readonly visibility: string; readonly opacity: string };
+  };
+
+  const makeEl = (options: {
+    readonly isModal: boolean;
+    readonly ariaModal?: boolean;
+    readonly visible?: boolean;
+  }): FakeModalEl => ({
+    matches: (selector: string) => {
+      if (selector.includes('dialog:modal') && options.isModal) return true;
+      if (selector.includes('[aria-modal="true"]') && options.ariaModal) return true;
+      return false;
+    },
+    getAttribute: (name: string) => (name === 'aria-modal' && options.ariaModal ? 'true' : null),
+    getBoundingClientRect: () => (options.visible === false ? { width: 0, height: 0 } : { width: 320, height: 200 }),
+    style:
+      options.visible === false
+        ? { display: 'none', visibility: 'hidden', opacity: '0' }
+        : { display: 'block', visibility: 'visible', opacity: '1' },
+  });
+
+  const runWithDialogs = async (tree: readonly unknown[], elementsByRef: Readonly<Record<string, FakeModalEl>>) => {
+    const previousWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      getComputedStyle: (el: FakeModalEl) => el.style,
+    };
+    try {
+      const page = {
+        url: () => 'https://example.com/shop',
+        on() {},
+        frames: () => [],
+        locator: () => ({ ariaSnapshotJSON: async () => tree }),
+        getByRef: (ref: string) => ({
+          evaluate: async (fn: (el: unknown) => unknown) => {
+            const target = elementsByRef[ref];
+            if (!target) throw new Error(`missing ref ${ref}`);
+            return fn(target);
+          },
+        }),
+      } as unknown as Page;
+      return await observeErrandPage(page);
+    } finally {
+      if (previousWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = previousWindow;
+    }
+  };
+
+  // 1. Modeless native <dialog open> (show(), no aria-modal, dialog:modal === false) must NOT scope the snapshot.
+  const modeless = await runWithDialogs(
+    [
+      { role: 'button', name: 'Main checkout', ref: 'e1' },
+      {
+        role: 'dialog',
+        name: 'Tips',
+        ref: 'e2',
+        children: [{ role: 'button', name: 'Got it', ref: 'e3' }],
+      },
+    ],
+    { e2: makeEl({ isModal: false, ariaModal: false }) },
+  );
+  expect(modeless.modalActive).toBe(false);
+  expect(modeless.snapshot).not.toContain('[MODAL ACTIVE');
+  expect(modeless.snapshot).toContain('Main checkout');
+  expect(modeless.snapshot).toContain('Got it');
+
+  // 2. True native modal <dialog> (showModal() -> dialog:modal === true) scopes to its own ref.
+  const nativeModal = await runWithDialogs(
+    [
+      { role: 'button', name: 'Background button', ref: 'e1' },
+      {
+        role: 'dialog',
+        name: 'Confirm',
+        ref: 'e2',
+        children: [{ role: 'button', name: 'Continue', ref: 'e3' }],
+      },
+    ],
+    { e2: makeEl({ isModal: true, ariaModal: false }) },
+  );
+  expect(nativeModal.modalActive).toBe(true);
+  expect(nativeModal.snapshot).toContain('[MODAL ACTIVE ref=e2]');
+  expect(nativeModal.snapshot).toContain('Continue');
+  expect(nativeModal.snapshot).not.toContain('Background button');
+
+  // 3. When a true modal (e2) is followed by a later modeless dialog (e4), bind and scope to e2, not e4.
+  const mixed = await runWithDialogs(
+    [
+      { role: 'button', name: 'Background', ref: 'e1' },
+      {
+        role: 'dialog',
+        name: 'Real modal',
+        ref: 'e2',
+        children: [{ role: 'button', name: 'Accept', ref: 'e3' }],
+      },
+      {
+        role: 'dialog',
+        name: 'Modeless toast',
+        ref: 'e4',
+        children: [{ role: 'button', name: 'Dismiss', ref: 'e5' }],
+      },
+    ],
+    {
+      e2: makeEl({ isModal: true }),
+      e4: makeEl({ isModal: false }),
+    },
+  );
+  expect(mixed.modalActive).toBe(true);
+  expect(mixed.snapshot).toContain('[MODAL ACTIVE ref=e2]');
+  expect(mixed.snapshot).toContain('Accept');
+  expect(mixed.snapshot).not.toContain('Dismiss');
+});
+
+it('suppresses errand screenshots when the document navigates during capture and returns them when unchanged', async () => {
+  const navListeners: Array<(frame: Frame) => void> = [];
+  const mainFrame = { url: () => 'https://example.com/start' } as unknown as Frame;
+  let loaderId = 'loader-1';
+  let navigateDuringScreenshot: 'none' | 'framenavigated' | 'loader' = 'none';
+
+  const page = {
+    url: () => 'https://example.com/start',
+    on(event: string, fn: (frame: Frame) => void) {
+      if (event === 'framenavigated') navListeners.push(fn);
+    },
+    once() {},
+    frames: () => [mainFrame],
+    mainFrame: () => mainFrame,
+    context: () => ({
+      newCDPSession: async () => ({
+        once() {},
+        detach: async () => undefined,
+        send: async () => ({ frameTree: { frame: { loaderId } } }),
+      }),
+    }),
+    locator: () => ({
+      ariaSnapshotJSON: async () => [{ role: 'button', name: 'Proceed', ref: 'e1' }],
+    }),
+    screenshot: async () => {
+      if (navigateDuringScreenshot === 'framenavigated') {
+        navigateDuringScreenshot = 'none';
+        navListeners.forEach((fn) => fn(mainFrame));
+      } else if (navigateDuringScreenshot === 'loader') {
+        navigateDuringScreenshot = 'none';
+        loaderId = 'loader-2';
+      }
+      return Buffer.from('fake-jpeg-bytes');
+    },
+  } as unknown as Page;
+
+  const secretSpy = vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
+  try {
+    // Stable document with no secrets returns the captured screenshot.
+    const clean = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
+    expect(clean.screenshot_suppressed).toBeUndefined();
+    expect(clean.screenshot_jpeg_base64).toBe(Buffer.from('fake-jpeg-bytes').toString('base64'));
+
+    // Frame navigation during page.screenshot suppresses the image as secret_document.
+    navigateDuringScreenshot = 'framenavigated';
+    const racedNav = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
+    expect(racedNav.screenshot_jpeg_base64).toBeUndefined();
+    expect(racedNav.screenshot_suppressed).toBe('secret_document');
+
+    // Main document loader change during page.screenshot suppresses the image as secret_document.
+    navigateDuringScreenshot = 'loader';
+    const racedLoader = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
+    expect(racedLoader.screenshot_jpeg_base64).toBeUndefined();
+    expect(racedLoader.screenshot_suppressed).toBe('secret_document');
+  } finally {
+    secretSpy.mockRestore();
+  }
+});

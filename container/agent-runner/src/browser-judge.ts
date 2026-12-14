@@ -11,7 +11,7 @@ import {
 import { clearStaleProcessingAcks } from './db/container-state.js';
 import { touchHeartbeat } from './heartbeat.js';
 import { getAgentMailbox } from './mailbox/index.js';
-import type { InboundMessage, MailboxOperations } from './mailbox/types.js';
+import type { InboundMessage, MailboxOperations, OutboundMessageDraft } from './mailbox/types.js';
 
 export const JUDGE_VERDICT_DELIVERY_ACTION = 'judge_verdict';
 export const DEFAULT_BROWSER_JUDGE_MODEL = 'haiku';
@@ -136,7 +136,8 @@ export interface BrowserJudgeLoopConfig {
   readonly mailbox?: Pick<
     MailboxOperations,
     'getPendingMessages' | 'markMessages' | 'writeMessageOut' | 'clearStaleProcessingAcks'
-  >;
+  > &
+    Partial<Pick<MailboxOperations, 'getUndeliveredMessages' | 'getDeliveryStatus'>>;
   readonly startupFn?: JudgeStartupFn;
   readonly touchHeartbeatFn?: () => void;
   readonly now?: () => number;
@@ -739,6 +740,51 @@ export async function runBrowserJudgeLoop(config: BrowserJudgeLoopConfig): Promi
   pool.fill();
   log(`Browser judge loop ready (model=${sdkOptions.model}, pool=${poolSize})`);
 
+  interface PendingVerdictDelivery {
+    readonly inboundId: string;
+    readonly outbound: OutboundMessageDraft;
+  }
+  const pendingDeliveries = new Map<string, PendingVerdictDelivery>();
+
+  const outboundVerdictExists = (outboundId: string): boolean => {
+    try {
+      if (mailbox.getUndeliveredMessages?.().some((msg) => msg.id === outboundId)) return true;
+    } catch {
+      // Fall through to delivery status check.
+    }
+    try {
+      const status = mailbox.getDeliveryStatus?.(outboundId);
+      if (status !== null && status !== undefined) return true;
+    } catch {
+      // Treat unreadable status as unverified so we retry rather than drop.
+    }
+    return false;
+  };
+
+  const flushPendingDelivery = async (entry: PendingVerdictDelivery): Promise<boolean> => {
+    if (!outboundVerdictExists(entry.outbound.id)) {
+      try {
+        await mailbox.writeMessageOut(entry.outbound);
+      } catch (error) {
+        if (!outboundVerdictExists(entry.outbound.id)) {
+          log(
+            `Judge verdict write ${entry.outbound.id} failed (will retry): ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return false;
+        }
+      }
+    }
+    try {
+      mailbox.markMessages([entry.inboundId], 'completed');
+      return true;
+    } catch (error) {
+      log(
+        `Judge completion mark for ${entry.inboundId} failed (will retry): ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
+  };
+
   let lastBeat = now();
   let isFirstPoll = true;
   try {
@@ -749,13 +795,21 @@ export async function runBrowserJudgeLoop(config: BrowserJudgeLoopConfig): Promi
         lastBeat = currentMs;
       }
 
+      for (const [inboundId, entry] of [...pendingDeliveries]) {
+        if (config.signal?.aborted) break;
+        if (await flushPendingDelivery(entry)) {
+          pendingDeliveries.delete(inboundId);
+        }
+      }
+      if (config.signal?.aborted) break;
+
       const allPending = mailbox.getPendingMessages(10, isFirstPoll);
       isFirstPoll = false;
       const ignoredIds = allPending.filter((row) => !isJudgeSystemMessage(row)).map((row) => row.id);
       if (ignoredIds.length > 0) {
         mailbox.markMessages(ignoredIds, 'completed');
       }
-      const pending = allPending.filter(isJudgeSystemMessage);
+      const pending = allPending.filter((row) => isJudgeSystemMessage(row) && !pendingDeliveries.has(row.id));
 
       if (pending.length === 0) {
         await sleepAbortable(pollIntervalMs, config.signal);
@@ -768,15 +822,37 @@ export async function runBrowserJudgeLoop(config: BrowserJudgeLoopConfig): Promi
         beat();
         lastBeat = now();
 
-        try {
-          const req = parseBrowserJudgeRequest(row.content);
-          if (!req) {
-            mailbox.markMessages([row.id], 'completed');
-            continue;
-          }
+        const req = parseBrowserJudgeRequest(row.content);
+        if (!req) {
+          mailbox.markMessages([row.id], 'completed');
+          beat();
+          lastBeat = now();
+          continue;
+        }
 
-          const reply = await evaluateBrowserJudgeRequest(req, pool, now);
-          await mailbox.writeMessageOut({
+        let reply: BrowserJudgeReplyPayload;
+        try {
+          reply = await evaluateBrowserJudgeRequest(req, pool, now);
+        } catch (error) {
+          log(`Judge request ${row.id} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
+          reply = {
+            action: JUDGE_VERDICT_DELIVERY_ACTION,
+            requestId: req.request_id,
+            errand_id: req.errand_id,
+            control_epoch: req.control_epoch,
+            ok: false,
+            verdict: failClosedVerdict(
+              'Alignment verifier failed unexpectedly; escalating for principal confirmation.',
+            ),
+            warm: false,
+            duration_ms: 0,
+            error: error instanceof Error ? error.message : String(error),
+          };
+        }
+
+        const entry: PendingVerdictDelivery = {
+          inboundId: row.id,
+          outbound: {
             id: `judge-verdict-${req.request_id}`,
             inReplyTo: row.id,
             kind: 'system',
@@ -784,14 +860,16 @@ export async function runBrowserJudgeLoop(config: BrowserJudgeLoopConfig): Promi
             channelType: null,
             threadId: null,
             content: JSON.stringify(reply),
-          });
-          mailbox.markMessages([row.id], 'completed');
-        } catch (error) {
-          log(`Judge request ${row.id} failed unexpectedly: ${error instanceof Error ? error.message : String(error)}`);
-          mailbox.markMessages([row.id], 'completed');
+          },
+        };
+        if (!(await flushPendingDelivery(entry))) {
+          pendingDeliveries.set(row.id, entry);
         }
         beat();
         lastBeat = now();
+      }
+      if (pendingDeliveries.size > 0) {
+        await sleepAbortable(pollIntervalMs, config.signal);
       }
     }
   } finally {

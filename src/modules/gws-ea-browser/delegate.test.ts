@@ -191,12 +191,22 @@ describe('browser errand delegation regressions', () => {
     });
 
     const readBack = await handleManageBrowserErrand({ errand_id: errandId, operation: 'read' }, mainSession);
-    expect(readBack.latest_report).toMatchObject({
-      status: 'completed',
-      summary: 'Saved April invoice.',
-      facts: { invoice_number: 'INV-42' },
-      files: ['/workspace/receipts/april.pdf', '/workspace/receipts/summary.png'],
-    });
+    const readReport = readBack.latest_report as {
+      status: string;
+      summary: string;
+      facts: Record<string, string>;
+      files: string[];
+    };
+    expect(readReport.status).toBe('completed');
+    expect(readReport.summary).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readReport.summary).toContain('Saved April invoice.');
+    expect(readReport.facts.invoice_number).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readReport.facts.invoice_number).toContain('INV-42');
+    expect(readReport.files).toHaveLength(2);
+    expect(readReport.files[0]).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readReport.files[0]).toContain('/workspace/receipts/april.pdf');
+    expect(readReport.files[1]).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readReport.files[1]).toContain('/workspace/receipts/summary.png');
 
     const inbox = await withExistingMailboxSession('main', mainSession.id, (mailbox) => mailbox.getInboundHistory(20));
     const reportMsg = inbox?.find((entry) => entry.content.includes('Saved April invoice.'));
@@ -446,7 +456,9 @@ describe('browser errand delegation regressions', () => {
     );
     const errandId = String(started.errand_id);
     const coordinator = new ErrandControlCoordinator(getDb());
-    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout');
+    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout', {
+      intentId: 'pi-captured-unconfirmed',
+    });
     if (!marked.ok) throw new Error('expected unknown effect');
 
     const settlementInput = {
@@ -502,7 +514,9 @@ describe('browser errand delegation regressions', () => {
       earlier,
     );
 
-    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout');
+    const marked = await coordinator.markEffectUnknown(errandId, 'submit_timeout', {
+      intentId: 'pi-captured-unconfirmed',
+    });
     if (!marked.ok) throw new Error('expected unknown effect');
 
     const settlementInput = {

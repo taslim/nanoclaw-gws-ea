@@ -500,4 +500,123 @@ describe('BrowserWatchScheduler generic watch execution', () => {
     );
     expect(repaired?.outcome).toBe('interrupted');
   });
+
+  it('does not evaluate a late checked result after stop() and releases claims as interrupted', async () => {
+    await seedWatch({
+      id: 'watch-stop-inflight',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/stop' },
+    });
+
+    vi.mocked(requestWake).mockClear();
+    let resolveCheck!: (value: BrowserWatchCheckResult) => void;
+    let checkStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      checkStarted = resolve;
+    });
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      check: () => {
+        checkStarted();
+        return new Promise<BrowserWatchCheckResult>((resolve) => {
+          resolveCheck = resolve;
+        });
+      },
+    });
+
+    const tickPromise = scheduler.tick();
+    await started;
+
+    const stopPromise = scheduler.stop();
+    resolveCheck({
+      status: 'checked',
+      playwrightVersion: '1.64.0',
+      schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/stop' },
+      regionText: null,
+    });
+    await Promise.all([tickPromise, stopPromise]);
+
+    const watch = await getBrowserWatch('watch-stop-inflight');
+    expect(watch?.status).toBe('armed');
+    expect(watch?.pending_request_id).toBeNull();
+    expect(parseWatchBaseline(watch!)?.schemaOffer?.availability).toBe('SoldOut');
+    expect(requestWake).not.toHaveBeenCalled();
+
+    const notices = await getDb().all(
+      'SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = ?',
+      'watch-stop-inflight',
+    );
+    expect(notices).toEqual([]);
+
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('interrupted');
+    expect(checkRow?.finished_at).not.toBeNull();
+  });
+
+  it('stops between watch evaluations on abort, releasing remaining claims while keeping committed triggers deliverable', async () => {
+    const sharedAddress = 'https://tickets.example/event/shared';
+    await seedWatch({
+      id: 'watch-stop-1',
+      address: sharedAddress,
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: sharedAddress },
+    });
+    await seedWatch({
+      id: 'watch-stop-2',
+      address: sharedAddress,
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: sharedAddress },
+    });
+
+    vi.mocked(requestWake).mockClear();
+    let stopPromise: Promise<void> | undefined;
+    let calendarCalls = 0;
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: async () => {
+        calendarCalls += 1;
+        if (calendarCalls === 1) {
+          // Abort while watch-stop-1 is being evaluated; watch-stop-1 commits, watch-stop-2 must be skipped.
+          stopPromise = scheduler.stop();
+        }
+        return freeCalendar();
+      },
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: sharedAddress },
+        regionText: null,
+      }),
+    });
+
+    await scheduler.tick();
+    await stopPromise;
+
+    const first = await getBrowserWatch('watch-stop-1');
+    const second = await getBrowserWatch('watch-stop-2');
+    expect(calendarCalls).toBe(1);
+    expect(first?.status).toBe('triggered');
+    expect(second?.status).toBe('armed');
+    expect(second?.pending_request_id).toBeNull();
+    expect(requestWake).not.toHaveBeenCalled();
+
+    const firstNotice = await getDb().get<{ delivered_at: string | null }>(
+      "SELECT delivered_at FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-stop-1'",
+    );
+    expect(firstNotice).toBeDefined();
+    expect(firstNotice?.delivered_at).toBeNull();
+
+    const secondNotices = await getDb().all(
+      "SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-stop-2'",
+    );
+    expect(secondNotices).toEqual([]);
+
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('interrupted');
+    expect(checkRow?.finished_at).not.toBeNull();
+  });
 });

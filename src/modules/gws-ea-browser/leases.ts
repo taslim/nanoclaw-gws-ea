@@ -110,6 +110,10 @@ export interface SiteLease {
   updated_at: string;
 }
 
+export type TryAcquireForTakeoverResult =
+  | { readonly acquired: true; readonly site: string }
+  | { readonly acquired: false; readonly site: string; readonly reason: 'no_active_takeover' | 'site_busy' };
+
 /** True when another job owns a site lease, credential hold, or active takeover on `site` in `identityContext`. */
 export async function isSiteHeldByOther(
   db: DbDriver,
@@ -225,6 +229,41 @@ export class SiteLeaseStore {
         resolvedContext,
       );
       return { acquired: false, site, releasedSites, waitingJobs };
+    });
+  }
+
+  /**
+   * Non-waiting site acquisition for principal-driven cross-site redirects during an active takeover.
+   * Refuses if the errand is no longer under principal control or another errand holds the site in the
+   * same profile, with zero waiter enrollment and zero idle-lease eviction.
+   */
+  async tryAcquireForTakeover(
+    jobId: string,
+    url: string,
+    identityContext?: BrowserIdentityContext,
+  ): Promise<TryAcquireForTakeoverResult> {
+    const site = browserSite(url);
+    const resolvedContext = await resolveJobIdentityContext(this.db, jobId, identityContext);
+    if (resolvedContext === 'guest') return { acquired: true, site };
+    return this.db.transaction(async () => {
+      if (!(await this.db.hasTable(ERRANDS_TABLE))) {
+        return { acquired: false, site, reason: 'no_active_takeover' };
+      }
+      const active = await this.db.get<{ id: string }>(
+        `SELECT id FROM ${ERRANDS_TABLE}
+         WHERE (id = ? OR thread_id = ?) AND controller = 'principal'
+         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+         LIMIT 1`,
+        jobId,
+        jobId,
+        jobId,
+      );
+      if (!active) return { acquired: false, site, reason: 'no_active_takeover' };
+      if (await isSiteHeldByOther(this.db, jobId, site, resolvedContext)) {
+        return { acquired: false, site, reason: 'site_busy' };
+      }
+      await upsertActiveSiteLease(this.db, jobId, site, new Date().toISOString(), resolvedContext);
+      return { acquired: true, site };
     });
   }
 

@@ -201,11 +201,19 @@ const POLICY: Policy = {
       effect_attempt_id: 'a SQL column fragment in a host-only conditional UPDATE clause',
       hold_expires_at: 'a SQL column fragment in a host-only conditional UPDATE clause',
     },
+    'gws-ea-browser/executor.ts': {
+      checkout_or_spend_commit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
+      form_submit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
+    },
     'gws-ea-browser/judge.ts': {
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
     },
     'gws-ea-browser/migration.ts': {
       cancel_requested: 'a SQL column fragment in a host-only migration statement',
+      account_key: 'a SQL column fragment in a host-only migration statement',
+      unconfirmed_at: 'a SQL column fragment in a host-only migration statement',
+      gws_ea_browser_purchase_attempts: 'a SQL table name in a host-only migration error',
+      gws_ea_browser_errands: 'a SQL table name in a host-only migration error',
     },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',

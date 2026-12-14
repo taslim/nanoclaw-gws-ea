@@ -1,14 +1,30 @@
+import fs from 'node:fs';
 import http from 'node:http';
-import { chromium, type Browser, type Page } from 'playwright-core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { tmpdir } from 'node:os';
+import { chromium, type Browser, type Frame, type Locator, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { observePage, pinBrowserRefs } from './observe.js';
+import { closeDb, initTestDb, runMigrations } from '../../db/index.js';
+import '../gws-ea-privacy/index.js';
+import { addPrivateValue } from '../gws-ea-privacy/db.js';
+import type { BrowserExecutionContext } from './actions.js';
+import { BrowserStore } from './db.js';
+import './index.js';
+import * as loginStores from './login-store.js';
+import * as managementPolicy from './management-url-policy.js';
+import * as navigationGuard from './navigation-guard.js';
+import * as observeModule from './observe.js';
+import { observePage, pinBrowserRefs, type PinnedBrowserRef } from './observe.js';
+import * as signedOutModule from './signed-out.js';
+import { testLoginStore } from './testing/login-store.js';
 import {
   captureWatchRegionLocator,
   extractNonAuthConsentCookies,
   extractStructuredAvailability,
   normalizeWatchRegion,
+  prepareGenericWatchSetup,
   readWatchRegionText,
+  refreshWatchBaseline,
   watchCheckFailure,
 } from './watch-runtime.js';
 
@@ -133,6 +149,48 @@ describe.skipIf(!chromePath)('generic watch DOM extraction, subtractive selector
           <meta property="product:price:amount" content="120.00" />
           <meta property="product:price:currency" content="USD" />
         </head><body><main><h1>Item</h1></main></body></html>`);
+        return;
+      }
+      if (url.pathname === '/multi-schema') {
+        const order = url.searchParams.get('order') ?? 'normal';
+        const swapped = url.searchParams.get('swapped') === '1';
+        const friday = {
+          '@type': 'Offer',
+          name: 'Friday Show',
+          availability: swapped ? 'https://schema.org/SoldOut' : 'https://schema.org/InStock',
+          price: '50.00',
+          priceCurrency: 'USD',
+          url: 'https://tickets.example/fri',
+        };
+        const saturday = {
+          '@type': 'Offer',
+          name: 'Saturday Show',
+          availability: swapped ? 'https://schema.org/InStock' : 'https://schema.org/SoldOut',
+          price: '75.00',
+          priceCurrency: 'USD',
+          url: 'https://tickets.example/sat',
+        };
+        const offerList = order === 'reversed' ? [saturday, friday] : [friday, saturday];
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><head>
+          <script type="application/ld+json">${JSON.stringify({
+            '@context': 'https://schema.org',
+            '@type': 'Event',
+            name: 'Weekend Jazz',
+            offers: offerList,
+          })}</script>
+        </head><body><main><h1>Weekend Jazz</h1></main></body></html>`);
+        return;
+      }
+      if (url.pathname === '/hidden-regions') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(`<!doctype html><html><body>
+          <main>
+            <section aria-label="Dinner slots" hidden><p>Hidden slots</p></section>
+            <section aria-label="Dinner slots"><p>First visible slots</p></section>
+            <section aria-label="Dinner slots"><p>Second visible slots</p></section>
+          </main>
+        </body></html>`);
         return;
       }
       if (url.pathname === '/region') {
@@ -333,5 +391,367 @@ describe.skipIf(!chromePath)('generic watch DOM extraction, subtractive selector
     const cookies = await extractNonAuthConsentCookies(fakePage, 'tickets.example');
     expect(cookies).toHaveLength(1);
     expect(cookies[0]?.name).toBe('gdpr_consent_v2');
+  });
+
+  it('keeps multi-offer availability bound per offer while remaining insensitive to offer order', async () => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}/multi-schema?order=normal&swapped=0`);
+      const baseline = await extractStructuredAvailability(page);
+      expect(baseline).not.toBeNull();
+
+      await page.goto(`${baseUrl}/multi-schema?order=reversed&swapped=0`);
+      const reordered = await extractStructuredAvailability(page);
+      expect(reordered).toEqual(baseline);
+
+      await page.goto(`${baseUrl}/multi-schema?order=normal&swapped=1`);
+      const swapped = await extractStructuredAvailability(page);
+      expect(swapped).not.toEqual(baseline);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('pins the first visible region when a hidden region with the same name precedes two visible ones', async () => {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(`${baseUrl}/hidden-regions`);
+      const observed = await observePage(page);
+      const matches = [...observed.snapshot.matchAll(/region "Dinner slots" \[ref=(e\d+)\]/gu)];
+      expect(matches).toHaveLength(2);
+      const firstVisibleRef = { ref: matches[0]![1], generation: observed.generation };
+      const pinned = await pinBrowserRefs(page, [firstVisibleRef]);
+      const captured = await captureWatchRegionLocator(page, pinned.get(firstVisibleRef.ref)!);
+      expect(captured).toBeDefined();
+      expect(captured?.nth).toBe(0);
+
+      const text = await readWatchRegionText(page, captured!);
+      expect(text).toContain('First visible slots');
+      expect(text).not.toContain('Second visible slots');
+    } finally {
+      await context.close();
+    }
+  });
+});
+
+describe('watch runtime unit verification for region capture, frame URLs, replay match, and URL privacy', () => {
+  const vaultRoot = `${tmpdir()}/watch-runtime-unit-${process.pid}`;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await closeDb().catch(() => undefined);
+    fs.rmSync(vaultRoot, { recursive: true, force: true });
+  });
+
+  it('keeps multi-offer availability associated with each offer and ignores source reordering', async () => {
+    const makePage = (offers: readonly Record<string, string | null>[]): Page =>
+      ({
+        url: () => 'https://tickets.example/weekend',
+        frames: () => [],
+        evaluate: async () => ({ kind: 'ld', offers }),
+      }) as unknown as Page;
+
+    const fridayInStock = {
+      availability: 'InStock',
+      price: '50.00',
+      currency: 'USD',
+      url: 'https://tickets.example/fri',
+      parentUrl: null,
+      id: null,
+      name: 'Friday',
+      starts: null,
+      ends: null,
+      category: null,
+    };
+    const saturdaySoldOut = {
+      availability: 'SoldOut',
+      price: '50.00',
+      currency: 'USD',
+      url: 'https://tickets.example/sat',
+      parentUrl: null,
+      id: null,
+      name: 'Saturday',
+      starts: null,
+      ends: null,
+      category: null,
+    };
+
+    const first = await extractStructuredAvailability(makePage([fridayInStock, saturdaySoldOut]));
+    const reordered = await extractStructuredAvailability(makePage([saturdaySoldOut, fridayInStock]));
+    expect(reordered).toEqual(first);
+
+    const swapped = await extractStructuredAvailability(
+      makePage([
+        { ...fridayInStock, availability: 'SoldOut' },
+        { ...saturdaySoldOut, availability: 'InStock' },
+      ]),
+    );
+    expect(swapped).not.toEqual(first);
+  });
+
+  it('rejects captureWatchRegionLocator when locateWatchRegion resolves to a different element handle', async () => {
+    const pinnedHandle = {
+      evaluate: vi
+        .fn()
+        .mockResolvedValueOnce({ role: 'region', name: 'Dinner slots', landmarks: [] })
+        .mockResolvedValueOnce(false),
+      dispose: vi.fn(async () => undefined),
+    };
+    const wrongHandle = { dispose: vi.fn(async () => undefined) };
+    const fakeLocator = {
+      evaluateAll: vi.fn(async () => 0),
+      nth: () => fakeLocator,
+      count: async () => 1,
+      elementHandle: async () => wrongHandle,
+    } as unknown as Locator;
+    const fakeFrame = {
+      url: () => 'https://tickets.example/event',
+      isDetached: () => false,
+      getByRole: () => fakeLocator,
+    } as unknown as Frame;
+    const fakePage = {
+      url: () => 'https://tickets.example/event',
+      frames: () => [fakeFrame],
+      mainFrame: () => fakeFrame,
+    } as unknown as Page;
+
+    const captured = await captureWatchRegionLocator(fakePage, {
+      ref: 'e1',
+      generation: 1,
+      frame: fakeFrame,
+      element: pinnedHandle as unknown as PinnedBrowserRef['element'],
+    });
+    expect(captured).toBeUndefined();
+    expect(wrongHandle.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  function makeFakeFrame(url: string, text: string | null, elementId = 'el-1'): Frame {
+    const handle = {
+      evaluate: vi.fn(async (_fn: unknown, arg?: unknown) => {
+        if (arg !== undefined) return arg === handle;
+        return { role: 'region', name: 'Dinner slots', landmarks: [] };
+      }),
+      dispose: vi.fn(async () => undefined),
+      id: elementId,
+    };
+    const makeLocator = (): Locator =>
+      ({
+        evaluateAll: async () => (text !== null ? 0 : -1),
+        nth: () => makeLocator(),
+        count: async () => (text !== null ? 1 : 0),
+        elementHandle: async () => (text !== null ? handle : null),
+        ariaSnapshot: async () => {
+          if (text === null) throw new Error('missing');
+          return `- region "Dinner slots":\n  - text: ${text}`;
+        },
+        innerText: async () => text ?? '',
+      }) as unknown as Locator;
+    return {
+      url: () => url,
+      isDetached: () => false,
+      getByRole: () => makeLocator(),
+    } as unknown as Frame;
+  }
+
+  function makeFakePage(mainUrl: string, frames: readonly Frame[]): Page {
+    const mainFrame = frames[0];
+    return {
+      url: () => mainUrl,
+      isClosed: () => false,
+      frames: () => [...frames],
+      mainFrame: () => mainFrame,
+      goto: async () => null,
+      evaluate: async () => null,
+      locator: () => ({ innerText: async () => 'Normal page' }),
+      context: () => ({ cookies: async () => [], addCookies: async () => undefined }),
+      on() {},
+    } as unknown as Page;
+  }
+
+  function makeSetupContext(livePage: Page, onConnection = vi.fn(async () => ({}) as never)): BrowserExecutionContext {
+    const store = new BrowserStore();
+    return {
+      kind: 'request',
+      job: {
+        id: 'errand-runtime-1',
+        thread_id: 'thread-runtime-1',
+        source_agent_group_id: 'main',
+        browser_session_id: 'sess-1',
+        cancelled: 0,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      },
+      session: { id: 'sess-1', agent_group_id: 'browser' } as BrowserExecutionContext['session'],
+      request: { id: 'req-runtime-1' },
+      signal: new AbortController().signal,
+      deadline: Date.now() + 60_000,
+      store,
+      runtime: {
+        pageForJob: async () => livePage,
+        connection: onConnection,
+        closeJob: async () => undefined,
+        withActivity: <T>(op: () => Promise<T>) => op(),
+        onDisconnected: () => () => undefined,
+      },
+      page: async () => livePage,
+      assertActive: async () => undefined,
+      wakeWaiters: async () => undefined,
+      remaining: () => 60_000,
+      markCommitStarted: async () => undefined,
+    };
+  }
+
+  it('preserves iframe frameUrl during setup and updates main-frame URL on redirect', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(managementPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async <T>(_policy: unknown, op: () => Promise<T>): Promise<T> => op(),
+    } as unknown as Awaited<ReturnType<typeof navigationGuard.ensureLeanNavigationGuard>>);
+
+    // Case 1: region lives in /widget iframe on /event page -> persisted frameUrl must be /widget, not /event.
+    const liveMain = makeFakeFrame('https://tickets.example/event', null, 'main');
+    const liveWidget = makeFakeFrame('https://tickets.example/widget', '7:30 PM', 'widget');
+    const livePage = makeFakePage('https://tickets.example/event', [liveMain, liveWidget]);
+    const liveHandle = await liveWidget.getByRole('region', { name: 'Dinner slots', exact: true }).elementHandle();
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e1', { ref: 'e1', generation: 1, frame: liveWidget, element: liveHandle! }]]),
+    );
+
+    const signedOutMain = makeFakeFrame('https://tickets.example/event', null, 'so-main');
+    const signedOutWidget = makeFakeFrame('https://tickets.example/widget', '7:30 PM', 'so-widget');
+    const signedOutPage = makeFakePage('https://tickets.example/event', [signedOutMain, signedOutWidget]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementationOnce(async (_conn, op) =>
+      op(signedOutPage),
+    );
+
+    const iframeResult = await prepareGenericWatchSetup(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/event',
+      region: { ref: 'e1', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(iframeResult.status).toBe('ready');
+    if (iframeResult.status === 'ready') {
+      expect(iframeResult.region?.locator.frameUrl).toBe('https://tickets.example/widget');
+    }
+
+    // Case 2: region lives in main frame and signed-out replay redirects -> persisted frameUrl is landed main URL.
+    const redirectLiveMain = makeFakeFrame('https://tickets.example/old-event', '7:30 PM', 'live-main');
+    const redirectLivePage = makeFakePage('https://tickets.example/old-event', [redirectLiveMain]);
+    const redirectHandle = await redirectLiveMain
+      .getByRole('region', { name: 'Dinner slots', exact: true })
+      .elementHandle();
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e2', { ref: 'e2', generation: 1, frame: redirectLiveMain, element: redirectHandle! }]]),
+    );
+
+    const landedMain = makeFakeFrame('https://tickets.example/new-event', '7:30 PM', 'landed-main');
+    const landedPage = makeFakePage('https://tickets.example/new-event', [landedMain]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementationOnce(async (_conn, op) => op(landedPage));
+
+    const redirectResult = await prepareGenericWatchSetup(makeSetupContext(redirectLivePage), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/old-event',
+      region: { ref: 'e2', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(redirectResult.status).toBe('ready');
+    if (redirectResult.status === 'ready') {
+      expect(redirectResult.region?.locator.frameUrl).toBe('https://tickets.example/new-event');
+    }
+  });
+
+  it('rejects region setup when signed-out replay text differs from live text, but allows baseline refresh without a new selection', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(managementPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    vi.spyOn(navigationGuard, 'ensureLeanNavigationGuard').mockResolvedValue({
+      runWithPolicy: async <T>(_policy: unknown, op: () => Promise<T>): Promise<T> => op(),
+    } as unknown as Awaited<ReturnType<typeof navigationGuard.ensureLeanNavigationGuard>>);
+
+    const liveMain = makeFakeFrame('https://tickets.example/event', '7:30 PM', 'live');
+    const livePage = makeFakePage('https://tickets.example/event', [liveMain]);
+    const liveHandle = await liveMain.getByRole('region', { name: 'Dinner slots', exact: true }).elementHandle();
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e1', { ref: 'e1', generation: 1, frame: liveMain, element: liveHandle! }]]),
+    );
+
+    const signedOutMain = makeFakeFrame('https://tickets.example/event', 'Choose a date', 'signed-out');
+    const signedOutPage = makeFakePage('https://tickets.example/event', [signedOutMain]);
+    vi.spyOn(signedOutModule, 'withSignedOutBrowserPage').mockImplementation(async (_conn, op) => op(signedOutPage));
+
+    const setupResult = await prepareGenericWatchSetup(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/event',
+      region: { ref: 'e1', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(setupResult).toEqual({ status: 'refused', reason: 'not_at_address' });
+
+    const refreshResult = await refreshWatchBaseline(makeSetupContext(livePage), {
+      site: 'tickets.example',
+      address: 'https://tickets.example/event',
+      region: {
+        frameUrl: 'https://tickets.example/event',
+        role: 'region',
+        name: 'Dinner slots',
+        nth: 0,
+        landmarks: [],
+      },
+      consentCookies: [],
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(refreshResult.status).toBe('ready');
+    if (refreshResult.status === 'ready') {
+      expect(refreshResult.region?.text).toContain('Choose a date');
+    }
+  });
+
+  it('refuses a live replay URL carrying undisclosed personal data before acquiring a site lease or navigating, on setup and rearm', async () => {
+    const db = await initTestDb();
+    await runMigrations(db);
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(vaultRoot).store);
+    vi.spyOn(managementPolicy, 'blocksManagedLogins').mockResolvedValue(false);
+    await addPrivateValue({ kind: 'phone', label: 'Mobile', value: '+14155550199' });
+
+    const piiUrl = 'https://tickets.example/event/1?phone=%2B14155550199';
+    const liveMain = makeFakeFrame(piiUrl, '7:30 PM', 'live');
+    const livePage = makeFakePage(piiUrl, [liveMain]);
+    const liveHandle = await liveMain.getByRole('region', { name: 'Dinner slots', exact: true }).elementHandle();
+    vi.spyOn(observeModule, 'pinBrowserRefs').mockResolvedValueOnce(
+      new Map([['e1', { ref: 'e1', generation: 1, frame: liveMain, element: liveHandle! }]]),
+    );
+
+    const connectionSpy = vi.fn(async () => ({}) as never);
+    const setupResult = await prepareGenericWatchSetup(makeSetupContext(livePage, connectionSpy), {
+      site: 'tickets.example',
+      requestedUrl: 'https://tickets.example/event/1',
+      region: { ref: 'e1', generation: 1 },
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(setupResult).toMatchObject({ status: 'refused', reason: 'personal_data' });
+    expect(connectionSpy).not.toHaveBeenCalled();
+    const leases = await db.all('SELECT * FROM gws_ea_browser_site_leases');
+    expect(leases).toEqual([]);
+
+    const refreshResult = await refreshWatchBaseline(makeSetupContext(livePage, connectionSpy), {
+      site: 'tickets.example',
+      address: piiUrl,
+      consentCookies: [],
+      ignoreText: [],
+      subtractiveSelectors: [],
+    });
+    expect(refreshResult).toMatchObject({ status: 'refused', reason: 'personal_data' });
+    expect(connectionSpy).not.toHaveBeenCalled();
   });
 });

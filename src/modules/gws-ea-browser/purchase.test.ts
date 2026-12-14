@@ -58,6 +58,7 @@ import {
   configurePaymentJudgeModelForTests,
   executeAuthorizedPurchase,
   executeBrowserPurchase,
+  recordUnknownBrowserPurchaseRequest,
   validatePurchaseRequest,
 } from './purchase.js';
 import type { BrowserQueue } from './queue.js';
@@ -307,6 +308,378 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
       repeat_safe: false,
     });
     expect(judgeSpy).not.toHaveBeenCalled();
+  });
+
+  it('binds pay reconcile to attempt-specific evidence and re-reads intent state when transition does not apply', async () => {
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    const facts = {
+      site: 'books.example',
+      origin: 'https://books.example',
+      merchant: 'Books',
+      currency: 'USD',
+      totalMinor: 2772,
+      dueNowMinor: 2772,
+      items: ['Book'],
+      controlLabel: 'Pay',
+    };
+    await intentStore.claimCreating({
+      id: 'pi-attempt-b',
+      jobId: errandId,
+      requestId: 'req-b',
+      site: 'books.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(facts),
+      boundsJson: '{}',
+      surfaceJson: '{}',
+    });
+    await intentStore.finishCreate('pi-attempt-b', {
+      outcome: 'created',
+      externalRequestId: 'sr_attempt_b_999',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('pi-attempt-b');
+    await intentStore.markCommitting('pi-attempt-b');
+    await intentStore.markUnconfirmed('pi-attempt-b');
+
+    const navMod = await import('./navigation-guard.js');
+    const navSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_opts, _page, fn) => fn());
+
+    try {
+      const makeReceiptPage = (text: string): Page => {
+        const frame = {
+          url: () => 'https://books.example/thanks',
+          isDetached: () => false,
+          evaluate: async () => ({
+            address: 'https://books.example/thanks',
+            text,
+            refs: [],
+            hasCompleteOrderButton: false,
+          }),
+          getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+        };
+        return {
+          url: () => 'https://books.example/thanks',
+          isClosed: () => false,
+          frames: () => [frame],
+        } as unknown as Page;
+      };
+
+      const makeReconcileContext = (p: Page): BrowserExecutionContext => ({
+        ...makeContext(),
+        page: async () => p,
+        runtime: {
+          ...makeContext().runtime,
+          pageForErrand: async () => p,
+        } as unknown as BrowserExecutionContext['runtime'],
+      });
+
+      // 1. Page showing an unrelated order from attempt A on the same site must yield inconclusive.
+      const unrelated = await executeBrowserPurchase(
+        makeReconcileContext(makeReceiptPage('Order confirmed\nOrder #ORD-ATTEMPT-A1')),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-attempt-b' }),
+      );
+      expect(unrelated).toEqual({ status: 'inconclusive', attempt_id: 'pi-attempt-b', repeat_safe: true });
+      expect((await intentStore.get('pi-attempt-b'))?.state).toBe('unconfirmed');
+
+      // 2. If reconcileUnconfirmed does not apply (e.g. concurrent transition to aborted), report current intent state.
+      const reconcileSpy = vi
+        .spyOn(PaymentIntentStore.prototype, 'reconcileUnconfirmed')
+        .mockImplementationOnce(async () => {
+          await db.run("UPDATE gws_ea_browser_payment_intents SET state = 'aborted' WHERE id = ?", 'pi-attempt-b');
+          return undefined;
+        });
+      const raced = await executeBrowserPurchase(
+        makeReconcileContext(makeReceiptPage('Order confirmed\nOrder #ORD-B777 (sr_attempt_b_999)')),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-attempt-b' }),
+      );
+      reconcileSpy.mockRestore();
+      expect(raced).toEqual({ status: 'confirmed_not_placed', attempt_id: 'pi-attempt-b', repeat_safe: true });
+
+      // 3. Reset to unconfirmed and supply receipt tied to attempt B's external_request_id -> marks committed.
+      await db.run("UPDATE gws_ea_browser_payment_intents SET state = 'unconfirmed' WHERE id = ?", 'pi-attempt-b');
+      const matched = await executeBrowserPurchase(
+        makeReconcileContext(makeReceiptPage('Order confirmed\nOrder #ORD-B777 (sr_attempt_b_999)')),
+        validatePurchaseRequest({ operation: 'reconcile', attempt_id: 'pi-attempt-b' }),
+      );
+      expect(matched).toEqual({
+        status: 'confirmed_placed',
+        attempt_id: 'pi-attempt-b',
+        order_number: 'ORD-B777',
+        repeat_safe: false,
+      });
+      expect((await intentStore.get('pi-attempt-b'))?.state).toBe('committed');
+    } finally {
+      navSpy.mockRestore();
+    }
+  });
+
+  it('releases watch claim on pre-press setup failure, stops recurring watch checkouts, avoids booking on incomplete baseline, and marks effect unknown on watch crash recovery', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.amendMandate({
+      errandId,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+        effects: ['navigate', 'fill', 'choose', 'accept_terms', 'pay_via_pay_tool'],
+      },
+    });
+    const now = new Date().toISOString();
+    const until = new Date(Date.now() + 86_400_000).toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-unit-1', ?, 'books.example', 'https://books.example/trial', ?, 'wake_to_book', 'appr-wu-1', ?, 'armed', ?, ?, ?)`,
+      errandId,
+      JSON.stringify({
+        until,
+        windows: [],
+        financial: { freeOnly: false, currency: 'USD', maxTotalMinor: 5000, maxDueNowMinor: 5000 },
+      }),
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const navMod = await import('./navigation-guard.js');
+    const observeMod = await import('./observe.js');
+    const destMod = await import('./payment-destinations.js');
+    const judgeMod = await import('./judge.js');
+    const submitMod = await import('./payment-submit.js');
+    const resultMod = await import('./payment-result.js');
+    const settlingMod = await import('./vendor/settling.js');
+
+    const fakeElement = {
+      click: vi.fn(async () => undefined),
+      dispose: vi.fn(async () => undefined),
+    };
+    const fakeFrame = {
+      url: () => 'https://books.example/trial',
+      isDetached: () => false,
+      evaluate: async () => ({
+        address: 'https://books.example/trial',
+        text: 'Order confirmed\nOrder #PRE-99999',
+        refs: [],
+        hasCompleteOrderButton: false,
+      }),
+      getByRole: () => ({ first: () => ({ isVisible: async () => false }) }),
+    };
+    const fakePage = {
+      url: () => 'https://books.example/trial',
+      isClosed: () => false,
+      frames: () => [fakeFrame],
+    } as unknown as Page;
+
+    const withNavSpy = vi.spyOn(navMod, 'withErrandNavigationGuard').mockImplementation(async (_o, _p, fn) => fn());
+    const pinSpy = vi
+      .spyOn(observeMod, 'pinBrowserRefs')
+      .mockImplementation(
+        async () =>
+          new Map([['e1', { ref: 'e1', generation: 1, element: fakeElement, frame: fakeFrame }]]) as unknown as Awaited<
+            ReturnType<typeof observeMod.pinBrowserRefs>
+          >,
+      );
+    const disposeSpy = vi.spyOn(observeMod, 'disposeBrowserRefs').mockResolvedValue(undefined);
+    const cardFrameSpy = vi.spyOn(destMod, 'hasUnallowlistedCardFrame').mockResolvedValue(false);
+    const snapSpy = vi.spyOn(judgeMod, 'captureElementSnapshot').mockResolvedValue({
+      navigationEpoch: 1,
+      documentLoaderId: 'loader-1',
+      frameUrl: 'https://books.example/trial',
+      tag: 'button',
+      role: 'button',
+      accessibleName: 'Confirm booking',
+      href: '',
+      formAction: '',
+      textContentHash: 'hash',
+      box: { x: 0, y: 0, width: 100, height: 40 },
+      digest: 'digest-1',
+    });
+    const surfaceSpy = vi.spyOn(submitMod, 'inspectPaymentSurface').mockResolvedValue(undefined);
+    const verifySpy = vi.spyOn(judgeMod, 'verifyBrowserActionAlignment').mockResolvedValue({
+      status: 'allow',
+      rpcOk: true,
+      verdict: {
+        observed_action: 'submit_order_or_booking',
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'allow',
+        reason: 'Matches',
+        visible_total: '0.00',
+        visible_currency: 'USD',
+        recurring_terms_visible: false,
+      },
+    } as unknown as Awaited<ReturnType<typeof judgeMod.verifyBrowserActionAlignment>>);
+
+    const makeWatchCtx = (reqId: string): BrowserExecutionContext => ({
+      ...makeContext(),
+      request: { ...makeContext().request, id: reqId },
+      page: async () => fakePage,
+      runtime: {
+        ...makeContext().runtime,
+        pageForErrand: async () => fakePage,
+      } as unknown as BrowserExecutionContext['runtime'],
+      remaining: () => 500,
+    });
+
+    try {
+      // 1. Recurring terms on a watch-bound checkout (even at $0) must stop and escalate to principal.
+      const recurringZero = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-rec-0'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          watch_id: 'watch-unit-1',
+          summary: {
+            merchant: 'Books Club',
+            total: '0.00',
+            currency: 'USD',
+            items: ['Free trial membership'],
+            recurring: { interval: 'month', interval_count: 1 },
+          },
+        }),
+      );
+      expect(recurringZero).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: 'terms_over_bounds',
+      });
+      const recurringPaid = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-rec-paid'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          watch_id: 'watch-unit-1',
+          summary: {
+            merchant: 'Books Club',
+            total: '10.00',
+            currency: 'USD',
+            items: ['Monthly subscription'],
+            recurring: { interval: 'month', interval_count: 1 },
+          },
+        }),
+      );
+      expect(recurringPaid).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: 'terms_over_bounds',
+      });
+      expect(
+        await db.get('SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?', 'watch-unit-1'),
+      ).toBeUndefined();
+
+      // 2. Pre-press setup failure (ensureLeanNavigationGuard rejects) must release watch claim back to available.
+      const guardSpy = vi
+        .spyOn(navMod, 'ensureLeanNavigationGuard')
+        .mockRejectedValueOnce(new Error('guard install failed'));
+      const nonRecurringPayload = validatePurchaseRequest({
+        target: { ref: 'e1', generation: 1 },
+        watch_id: 'watch-unit-1',
+        summary: { merchant: 'Books Club', total: '0.00', currency: 'USD', items: ['One-time seat'] },
+      });
+      await expect(executeBrowserPurchase(makeWatchCtx('req-watch-setup-fail'), nonRecurringPayload)).rejects.toThrow(
+        'guard install failed',
+      );
+      expect(
+        await db.get<{ state: string }>(
+          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+          'watch-unit-1',
+        ),
+      ).toEqual({ state: 'available' });
+
+      // 3. Incomplete baseline before press must NOT allow a pre-existing receipt to mark the watch booked.
+      guardSpy.mockResolvedValue({
+        runWithPolicy: async (_policy: unknown, fn: () => Promise<void>) => fn(),
+      } as unknown as Awaited<ReturnType<typeof navMod.ensureLeanNavigationGuard>>);
+      const settleSpy = vi.spyOn(settlingMod, 'settleAfterAction').mockResolvedValue(undefined as never);
+      const baselineSpy = vi.spyOn(resultMod, 'readPaymentBaseline').mockResolvedValueOnce({
+        confirmations: new Set(),
+        progress: { kind: 'unreadable' },
+        complete: false,
+        coveredSources: new Set(),
+      });
+      const incompleteOutcome = await executeBrowserPurchase(
+        makeWatchCtx('req-watch-incomplete-base'),
+        nonRecurringPayload,
+      );
+      baselineSpy.mockRestore();
+      expect(incompleteOutcome).toEqual({ status: 'unconfirmed', watch_id: 'watch-unit-1', repeat_safe: false });
+      expect(
+        await db.get<{ state: string }>(
+          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+          'watch-unit-1',
+        ),
+      ).toEqual({ state: 'unknown' });
+      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
+
+      // 4. Crash recovery (recordUnknownBrowserPurchaseRequest) must settle a committing watch claim to unknown and mark effect unknown.
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
+        errandId,
+      );
+      await db.run(
+        "UPDATE gws_ea_browser_watch_claims SET state = 'committing', attempt_id = 'req-watch-crash', request_id = 'req-watch-crash' WHERE watch_id = 'watch-unit-1'",
+      );
+      await db.run(
+        `INSERT INTO gws_ea_browser_requests (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at)
+         VALUES ('req-watch-crash', ?, ?, 'req-watch-crash', 'browser_purchase', '{}', 60000, ?)`,
+        errandId,
+        browserSession.id,
+        now,
+      );
+      await recordUnknownBrowserPurchaseRequest('req-watch-crash');
+      expect(
+        await db.get<{ state: string }>(
+          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+          'watch-unit-1',
+        ),
+      ).toEqual({ state: 'unknown' });
+      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
+
+      // 5. In-process throw after press marks BOTH watch claim and errand effect unknown so later ordinary pay is refused.
+      await db.run(
+        "UPDATE gws_ea_browser_errands SET effect_state = 'none', effect_attempt_id = NULL WHERE id = ?",
+        errandId,
+      );
+      await db.run("UPDATE gws_ea_browser_watch_claims SET state = 'available' WHERE watch_id = 'watch-unit-1'");
+      settleSpy.mockRejectedValueOnce(new Error('settle failed after click'));
+      await expect(
+        executeBrowserPurchase(makeWatchCtx('req-watch-throw-after-click'), nonRecurringPayload),
+      ).rejects.toThrow('settle failed after click');
+      expect(
+        await db.get<{ state: string }>(
+          'SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?',
+          'watch-unit-1',
+        ),
+      ).toEqual({ state: 'unknown' });
+      expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
+
+      const blockedLater = await executeBrowserPurchase(
+        makeWatchCtx('req-ordinary-after-watch-throw'),
+        validatePurchaseRequest({
+          target: { ref: 'e1', generation: 1 },
+          summary: { merchant: 'Books Club', total: '10.00', currency: 'USD', items: ['Order'] },
+        }),
+      );
+      expect(blockedLater).toMatchObject({
+        status: 'stopped',
+        reason: 'needs_principal',
+        cause: 'effect_outcome_unknown',
+      });
+
+      guardSpy.mockRestore();
+      settleSpy.mockRestore();
+    } finally {
+      withNavSpy.mockRestore();
+      pinSpy.mockRestore();
+      disposeSpy.mockRestore();
+      cardFrameSpy.mockRestore();
+      snapSpy.mockRestore();
+      surfaceSpy.mockRestore();
+      verifySpy.mockRestore();
+    }
   });
 });
 

@@ -438,12 +438,12 @@ it('offers site logins across HTTPS subdomains without reading the key', async (
   vi.spyOn(credentialAttempts, 'accountForLogin').mockResolvedValue('principal');
   storeFixture.setUnavailable(true);
   const reads = storeFixture.keyReads();
-  expect((await observePage(f.page)).site?.vault_items).toEqual([]);
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site?.vault_items).toEqual([]);
   f.setUrl('https://shop.example/login');
-  expect((await observePage(f.page)).site?.vault_items).toEqual([
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site?.vault_items).toEqual([
     { item_handle: item.id, title: 'Site login', account: 'principal' },
   ]);
-  expect((await observePage(f.page)).site).toBeUndefined();
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site).toBeUndefined();
   expect(storeFixture.keyReads()).toBe(reads);
 });
 
@@ -456,20 +456,21 @@ it('offers a newly attached login iframe origin without repeatedly refreshing an
     password: SECRET,
   });
   vi.spyOn(credentialAttempts, 'accountForLogin').mockResolvedValue('principal');
-  expect((await observePage(f.page)).site?.vault_items).toEqual([]);
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site?.vault_items).toEqual([]);
   const child = { url: () => 'https://identity.example/login', evaluate: async () => [] };
   f.page.frames = () => [f.frame, child] as unknown as ReturnType<Page['frames']>;
-  expect((await observePage(f.page)).site?.vault_items).toEqual([
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site?.vault_items).toEqual([
     { item_handle: item.id, title: 'Identity login', account: 'principal' },
   ]);
-  expect((await observePage(f.page)).site).toBeUndefined();
+  expect((await observePage(f.page, undefined, { identityContext: 'principal' })).site).toBeUndefined();
 });
 
 it('labels each site login via real account ownership without exposing usernames or reading the key', async () => {
   await closeDb();
   await runMigrations(await initTestDb());
   await recordWebAlias('mira.web@example.com');
-  const f = fixture();
+  const fAssistant = fixture();
+  const fPrincipal = fixture();
   const assistant = await storeFixture.store.create({
     site: 'shop.example',
     username: 'mira.web@example.com',
@@ -484,12 +485,15 @@ it('labels each site login via real account ownership without exposing usernames
   });
   storeFixture.setUnavailable(true);
   const reads = storeFixture.keyReads();
-  const observation = await observePage(f.page);
-  expect(observation.site?.vault_items).toEqual([
+  const assistantObs = await observePage(fAssistant.page, undefined, { identityContext: 'assistant' });
+  expect(assistantObs.site?.vault_items).toEqual([
     { item_handle: assistant.id, title: 'Assistant login', account: 'assistant' },
+  ]);
+  const principalObs = await observePage(fPrincipal.page, undefined, { identityContext: 'principal' });
+  expect(principalObs.site?.vault_items).toEqual([
     { item_handle: principal.id, title: 'Principal login', account: 'principal' },
   ]);
-  expect(JSON.stringify(observation.site)).not.toMatch(/username|password|rowan@|mira.web@/u);
+  expect(JSON.stringify([assistantObs.site, principalObs.site])).not.toMatch(/username|password|rowan@|mira.web@/u);
   expect(storeFixture.keyReads()).toBe(reads);
 });
 
@@ -497,7 +501,8 @@ it('shows whose saved login a page names in place of its username, from the firs
   await closeDb();
   await runMigrations(await initTestDb());
   await recordWebAlias('mira.web@example.com');
-  const f = fixture();
+  const fPrincipal = fixture();
+  const fAssistant = fixture();
   const assistant = await storeFixture.store.create({
     site: 'shop.example',
     username: 'mira.web@example.com',
@@ -510,26 +515,120 @@ it('shows whose saved login a page names in place of its username, from the firs
     title: 'Principal login',
     password: SECRET,
   });
-  f.page.locator = (() => ({
+  fPrincipal.page.locator = (() => ({
     innerText: async () => '',
-    ariaSnapshotJSON: async () => [
-      { role: 'paragraph', text: 'Signed in as rowan@example.com' },
-      { role: 'paragraph', text: 'Shared with mira.web@example.com' },
-    ],
+    ariaSnapshotJSON: async () => [{ role: 'paragraph', text: 'Signed in as rowan@example.com' }],
+  })) as unknown as Page['locator'];
+  fAssistant.page.locator = (() => ({
+    innerText: async () => '',
+    ariaSnapshotJSON: async () => [{ role: 'paragraph', text: 'Shared with mira.web@example.com' }],
   })) as unknown as Page['locator'];
   const principalLabel = `[the principal's saved username (${principal.id})]`;
   const assistantLabel = `[the assistant's saved username (${assistant.id})]`;
-  const first = await observePage(f.page);
-  expect(first.snapshot).toContain(`Signed in as ${principalLabel}`);
-  expect(first.snapshot).toContain(`Shared with ${assistantLabel}`);
-  const again = await observePage(f.page);
-  expect(again.site).toBeUndefined();
-  expect(again.snapshot).toContain(`Signed in as ${principalLabel}`);
-  expect(JSON.stringify([first, again])).not.toMatch(/rowan@|mira\.web@/iu);
+  const firstPrincipal = await observePage(fPrincipal.page, undefined, { identityContext: 'principal' });
+  expect(firstPrincipal.snapshot).toContain(`Signed in as ${principalLabel}`);
+  const againPrincipal = await observePage(fPrincipal.page, undefined, { identityContext: 'principal' });
+  expect(againPrincipal.site).toBeUndefined();
+  expect(againPrincipal.snapshot).toContain(`Signed in as ${principalLabel}`);
+  const firstAssistant = await observePage(fAssistant.page, undefined, { identityContext: 'assistant' });
+  expect(firstAssistant.snapshot).toContain(`Shared with ${assistantLabel}`);
+  expect(JSON.stringify([firstPrincipal, againPrincipal, firstAssistant])).not.toMatch(/rowan@|mira\.web@/iu);
+});
+
+it('refuses saved-login fill and vault listing when errand identity is unresolved', async () => {
+  const f = fixture('https://auth.example');
+  const userField = {
+    ...f.field,
+    type: 'email',
+    name: 'username',
+    value: '',
+    getAttribute: (name: string) => ({ autocomplete: 'username', type: 'email', name: 'username' })[name] ?? null,
+  };
+  f.nodes.unshift(userField);
+  const handle = (node: unknown) => ({
+    ownerFrame: async () => f.frame,
+    inputValue: async () => (node as { value: string }).value,
+    evaluate: async (fn: (value: unknown, arg: unknown) => unknown, arg?: unknown) => fn(node, arg),
+    dispose: async () => undefined,
+    node,
+  });
+  f.page.locator = (() => ({
+    ariaSnapshotJSON: async () => [
+      { role: 'textbox', name: 'Email', ref: 'e1' },
+      { role: 'textbox', name: 'Password', ref: 'e2' },
+      { role: 'button', name: 'Log in', ref: 'e3' },
+    ],
+  })) as unknown as Page['locator'];
+  f.page.getByRef = ((ref: string) => ({
+    elementHandle: async () =>
+      handle(
+        ref === 'e1' ? userField : ref === 'e2' ? f.field : (f.submit.element as unknown as { node: unknown }).node,
+      ),
+  })) as unknown as Page['getByRef'];
+
+  const item = await storeFixture.store.create({
+    site: 'auth.example',
+    title: 'Principal site',
+    username: 'principal@example.test',
+    password: SECRET,
+  });
+  vi.spyOn(credentialAttempts, 'accountForLogin').mockResolvedValue('principal');
+
+  // Unresolved identity returns empty vault listing and zero account redactions.
+  const unresolvedVault = await readVaultSiteInfo(['https://auth.example'], async () => undefined, undefined);
+  expect(unresolvedVault).toEqual({ info: { vault_items: [] }, accounts: [] });
+
+  // Without errands table, executeFillSecret refuses with wrong_identity before any secret read.
+  const secretSpy = vi.spyOn(storeFixture.store, 'secret');
+  const obs1 = await observePage(f.page);
+  const noTableRes = await executeFillSecret(f.context, {
+    item_handle: item.id,
+    username: { ref: 'e1', generation: obs1.generation },
+    password: { ref: 'e2', generation: obs1.generation },
+    submit: { ref: 'e3', generation: obs1.generation },
+  });
+  expect(noTableRes).toMatchObject({ status: 'wrong_identity' });
+  expect(secretSpy).not.toHaveBeenCalled();
+
+  // With errands table present but the errand row missing, executeFillSecret still refuses before any secret read.
+  await getDb().exec(`
+    CREATE TABLE gws_ea_browser_errands (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL UNIQUE,
+      identity_context TEXT NOT NULL,
+      controller TEXT NOT NULL DEFAULT 'agent',
+      current_url TEXT,
+      open_tabs_json TEXT NOT NULL DEFAULT '[]'
+    );
+  `);
+  const obs2 = await observePage(f.page);
+  const missingRowRes = await executeFillSecret(f.context, {
+    item_handle: item.id,
+    username: { ref: 'e1', generation: obs2.generation },
+    password: { ref: 'e2', generation: obs2.generation },
+    submit: { ref: 'e3', generation: obs2.generation },
+  });
+  expect(missingRowRes).toMatchObject({ status: 'wrong_identity' });
+  expect(secretSpy).not.toHaveBeenCalled();
 });
 
 it('refuses a login saved for another site (naming both) and one edited between grouped field reads', async () => {
+  await getDb().exec(`
+    CREATE TABLE gws_ea_browser_errands (
+      id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL UNIQUE,
+      identity_context TEXT NOT NULL,
+      controller TEXT NOT NULL DEFAULT 'agent',
+      current_url TEXT,
+      open_tabs_json TEXT NOT NULL DEFAULT '[]'
+    );
+  `);
   const f = fixture('https://auth.example');
+  await getDb().run(
+    "INSERT INTO gws_ea_browser_errands (id, thread_id, identity_context) VALUES (?, ?, 'principal')",
+    f.context.job.id,
+    f.context.job.id,
+  );
   const userField = {
     ...f.field,
     type: 'email',

@@ -980,36 +980,55 @@ function findTopmostModalNode(nodes: readonly AriaNode[]): AriaNode | undefined 
   return found;
 }
 
+const IS_VISIBLE_MODAL_FN = new Function(
+  'el',
+  `if (!el || typeof el.matches !== 'function') return false;
+   let isModal = false;
+   try {
+     isModal = el.matches('[aria-modal="true"], dialog:modal');
+   } catch {
+     isModal = Boolean(el.getAttribute && el.getAttribute('aria-modal') === 'true');
+   }
+   if (!isModal) return false;
+   const style = window.getComputedStyle(el);
+   if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+   const r = el.getBoundingClientRect();
+   return r.width > 0 && r.height > 0;`,
+) as (el: unknown) => boolean;
+
 async function detectTopmostDomModalRef(page: Page, roots: readonly AriaNode[]): Promise<AriaNode | undefined> {
   const ariaModal = findTopmostModalNode(roots);
   if (ariaModal) return ariaModal;
-  let lastDialog: AriaNode | undefined;
+  const dialogs: AriaNode[] = [];
   const walk = (list: readonly AriaNode[]): void => {
     for (const node of list) {
-      if (node.role === 'dialog' || node.role === 'alertdialog') lastDialog = node;
+      if (
+        (node.role === 'dialog' || node.role === 'alertdialog') &&
+        typeof node.ref === 'string' &&
+        BROWSER_REF_PATTERN.test(node.ref)
+      ) {
+        dialogs.push(node);
+      }
       walk(ariaNodes(node.children));
     }
   };
   walk(roots);
-  if (!lastDialog || typeof page.evaluate !== 'function') return undefined;
-  /* eslint-disable no-catch-all/no-catch-all -- best-effort aria-modal fallback */
-  try {
-    const hasAriaModal = (await page.evaluate(
-      `(() => {
-        const modals = [...document.querySelectorAll('[aria-modal="true"], dialog[open]')];
-        return modals.some((el) => {
-          const style = window.getComputedStyle(el);
-          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-          const r = el.getBoundingClientRect();
-          return r.width > 0 && r.height > 0;
-        });
-      })()`,
-    )) as boolean;
-    return hasAriaModal ? lastDialog : undefined;
-  } catch {
-    return undefined;
+  if (dialogs.length === 0 || typeof page.getByRef !== 'function') return undefined;
+  for (let i = dialogs.length - 1; i >= 0; i -= 1) {
+    const candidate = dialogs[i]!;
+    if (typeof candidate.ref !== 'string') continue;
+    /* eslint-disable no-catch-all/no-catch-all -- best-effort per-dialog modal binding */
+    try {
+      const isVisibleModal = await page
+        .getByRef(candidate.ref)
+        .evaluate(IS_VISIBLE_MODAL_FN, undefined, { timeout: 250 });
+      if (isVisibleModal) return candidate;
+    } catch {
+      // detached or non-modal candidate; continue to next dialog
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
   }
-  /* eslint-enable no-catch-all/no-catch-all */
+  return undefined;
 }
 
 const READ_UNNAMED_HINT_FN = new Function(
@@ -1125,12 +1144,12 @@ export async function observeErrandPage(
   let modalActive = false;
   let hintRoots: readonly AriaNode[] = roots;
   if (modalNode && typeof modalNode.ref === 'string') {
-    modalActive = true;
     const scoped = await observePage(page, assertActive, {
       ...options,
       within: { ref: modalNode.ref, generation: base.generation },
     }).catch(() => undefined);
     if (scoped) {
+      modalActive = true;
       effectiveGeneration = scoped.generation;
       snapshotBody = `[MODAL ACTIVE ref=${modalNode.ref}]\n${scoped.snapshot}`;
       const latestRoots = state.structure ? ariaNodes(state.structure.tree) : roots;
@@ -1149,11 +1168,20 @@ export async function observeErrandPage(
   let annotated = false;
 
   if (shouldCaptureImage) {
-    if (await pageMayShowSecret(page)) {
+    const documentBeforeCheck = browserDocumentIdentity(page);
+    const loaderBeforeCheck = await mainDocumentLoader(page).catch(() => undefined);
+    if ((await pageMayShowSecret(page)) || browserDocumentIdentity(page) !== documentBeforeCheck) {
       screenshotSuppressed = 'secret_document';
     } else if (typeof page.screenshot === 'function') {
       const rawJpeg = await page.screenshot({ type: 'jpeg', quality: 65 });
-      if (options.annotate) {
+      const loaderAfterCapture = await mainDocumentLoader(page).catch(() => undefined);
+      if (
+        browserDocumentIdentity(page) !== documentBeforeCheck ||
+        loaderBeforeCheck !== loaderAfterCapture ||
+        (await pageMayShowSecret(page))
+      ) {
+        screenshotSuppressed = 'secret_document';
+      } else if (options.annotate) {
         const marks: AnnotatedMarkBox[] = [];
         collectAriaMarks(state.boxed ?? [], marks);
         if (options.composeAnnotated) {

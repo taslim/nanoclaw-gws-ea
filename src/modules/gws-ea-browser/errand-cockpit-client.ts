@@ -298,14 +298,23 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     return null;
   }
 
+  function pendingWebsiteModal() {
+    if (isTerminalController() || pausedForPrivacy) return null;
+    if (dialogModal && dialogModal.dataset.modalId) return dialogModal;
+    if (fileModal && fileModal.dataset.modalId) return fileModal;
+    return null;
+  }
+
   function openModal(el, opener) {
     if (!el) return;
     const trigger =
-      opener instanceof HTMLElement
-        ? opener
-        : document.activeElement instanceof HTMLElement && !el.contains(document.activeElement)
-          ? document.activeElement
-          : null;
+      opener === null
+        ? null
+        : opener instanceof HTMLElement
+          ? opener
+          : document.activeElement instanceof HTMLElement && !el.contains(document.activeElement)
+            ? document.activeElement
+            : null;
     if (activeFocusTrapEl && activeFocusTrapEl !== el) closeModal(activeFocusTrapEl, false);
     if (trigger) modalOpeners.set(el, trigger);
     el.hidden = false;
@@ -323,6 +332,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (activeFocusTrapEl === el) {
       activeFocusTrapEl = null;
       if (!restoreFocus) return;
+      const pendingModal = pendingWebsiteModal();
+      if (pendingModal && pendingModal !== el) {
+        openModal(pendingModal, null);
+        return;
+      }
       if (isVisibleFocusable(opener)) {
         opener.focus();
       } else if (el === actionsSheet || el === finishConfirmModal || el === paymentModal) {

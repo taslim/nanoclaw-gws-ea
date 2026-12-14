@@ -42,7 +42,7 @@ import {
 } from './observe.js';
 import { pageMayShowSecret } from './page-privacy.js';
 import { hasUnallowlistedCardFrame, isPaymentFrameOriginBound } from './payment-destinations.js';
-import { isJobLive, PaymentIntentStore } from './payment-intent-store.js';
+import { isJobLive, PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
 import {
   claimWatchBookingInTx,
   executeProviderPaymentCommit,
@@ -54,7 +54,12 @@ import {
   type StartPaymentIntentHooks,
   type StartPaymentIntentOptions,
 } from './payment-orchestrator.js';
-import { readPaymentBaseline, readPaymentConfirmations, waitForPaymentResult } from './payment-result.js';
+import {
+  readPaymentBaseline,
+  readPaymentConfirmations,
+  waitForPaymentResult,
+  type PaymentConfirmationEvidence,
+} from './payment-result.js';
 import { inspectPaymentSurface } from './payment-submit.js';
 import {
   checkSpendMandateAllowance,
@@ -411,6 +416,7 @@ async function executeWatchBoundBookingCommit(
       attemptId: context.request.id,
       requestId: context.request.id,
       expectedSite: facts.site,
+      ...(facts.paymentEntry?.recurring ? { recurring: facts.paymentEntry.recurring } : {}),
     }),
   );
   if (!claimed) {
@@ -423,10 +429,11 @@ async function executeWatchBoundBookingCommit(
     };
   }
 
-  const guardInstance = await ensureLeanNavigationGuard(page);
-  const { confirmations: beforeConfirmations, progress: beforePayment } = await readPaymentBaseline(page, facts);
   let pressed = false;
   try {
+    const guardInstance = await ensureLeanNavigationGuard(page);
+    const baseline = await readPaymentBaseline(page, facts);
+    const { confirmations: beforeConfirmations, progress: beforePayment } = baseline;
     await guardInstance.runWithPolicy(
       {
         async beforeNavigate(url) {
@@ -452,6 +459,7 @@ async function executeWatchBoundBookingCommit(
       },
     );
     const result = await waitForPaymentResult(context, page, facts, beforePayment, async (confirmations) => {
+      if (!baseline.complete) return undefined;
       const fresh = confirmations.find((entry) => !beforeConfirmations.has(entry.reference));
       if (!fresh) return undefined;
       return {
@@ -508,7 +516,13 @@ async function executeWatchBoundBookingCommit(
     }
     return { status: 'unconfirmed', watch_id: watchId, repeat_safe: false };
   } catch (error) {
-    await settleWatchClaim(db, watchId, context.request.id, pressed ? 'unknown' : 'available');
+    await settleWatchClaim(db, watchId, context.request.id, pressed ? 'unknown' : 'available').catch((err: unknown) => {
+      log.warn('watch-claim-settle', {
+        watchId,
+        errandId: context.job.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     if (pressed && (await db.hasTable('gws_ea_browser_errands'))) {
       await new ErrandControlCoordinator(db)
         .markEffectUnknown(context.job.id, 'watch_booking_interrupted', { watchId, attemptId: context.request.id })
@@ -522,6 +536,29 @@ async function executeWatchBoundBookingCommit(
     }
     throw error;
   }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+}
+
+function textContainsAttemptToken(text: string | undefined, token: string): boolean {
+  if (!text) return false;
+  return new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegExp(token)}(?:$|[^A-Za-z0-9_-])`, 'u').test(text);
+}
+
+function confirmationMatchesAttempt(entry: PaymentConfirmationEvidence, intent: PaymentIntentRow): boolean {
+  const tokens = [intent.id, intent.idempotency_key, intent.external_request_id]
+    .filter((token): token is string => typeof token === 'string' && token.trim().length > 0)
+    .map((token) => token.trim());
+  if (tokens.length === 0) return false;
+  return tokens.some(
+    (token) =>
+      textContainsAttemptToken(entry.reference, token) ||
+      textContainsAttemptToken(entry.source, token) ||
+      textContainsAttemptToken(entry.summary, token) ||
+      textContainsAttemptToken(entry.documentText, token),
+  );
 }
 
 async function reconcilePaymentAttempt(
@@ -541,29 +578,45 @@ async function reconcilePaymentAttempt(
   if (intent.state === 'aborted') {
     return { status: 'confirmed_not_placed', attempt_id: intent.id, repeat_safe: true };
   }
+  if (intent.state !== 'unconfirmed') {
+    return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
+  }
   const facts = parseStoredPaymentFacts(intent.facts_json);
   if (!facts) return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
   const confirmations = await readPaymentConfirmations(page, facts);
-  const first = confirmations[0];
-  if (first) {
-    await intentStore.reconcileUnconfirmed(intent.id, 'placed');
-    if (await db.hasTable('gws_ea_browser_errands')) {
-      await new ErrandControlCoordinator(db)
-        .recordIndependentEffectProof(context.job.id, {
-          source: 'page',
-          intentId: intent.id,
-          reference: first.reference,
-        })
-        .catch(() => undefined);
-    }
-    return {
-      status: 'confirmed_placed',
-      attempt_id: intent.id,
-      order_number: first.reference,
-      repeat_safe: false,
-    };
+  const matched = confirmations.find((entry) => confirmationMatchesAttempt(entry, intent));
+  if (!matched) {
+    return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
   }
-  return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
+  const reconciled = await intentStore.reconcileUnconfirmed(intent.id, 'placed');
+  if (!reconciled) {
+    const latest = await intentStore.get(intent.id);
+    if (latest?.state === 'committed') {
+      return { status: 'confirmed_placed', attempt_id: intent.id, repeat_safe: true };
+    }
+    if (latest?.state === 'aborted') {
+      return { status: 'confirmed_not_placed', attempt_id: intent.id, repeat_safe: true };
+    }
+    return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
+  }
+  if (facts.watchId) {
+    await settleWatchClaim(db, facts.watchId, intent.id, 'booked');
+  }
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    await new ErrandControlCoordinator(db)
+      .recordIndependentEffectProof(context.job.id, {
+        source: 'page',
+        intentId: intent.id,
+        reference: matched.reference,
+      })
+      .catch(() => undefined);
+  }
+  return {
+    status: 'confirmed_placed',
+    attempt_id: intent.id,
+    order_number: matched.reference,
+    repeat_safe: false,
+  };
 }
 
 /**
@@ -720,7 +773,12 @@ export async function executeBrowserPurchase(
             };
           }
 
-          if (await hasUnallowlistedCardFrame(page, checkoutSite)) {
+          if (
+            await hasUnallowlistedCardFrame(page, checkoutSite, {
+              signal: context.signal,
+              remaining: context.remaining,
+            })
+          ) {
             return {
               status: 'stopped',
               reason: 'blocked_policy',
@@ -777,9 +835,10 @@ export async function executeBrowserPurchase(
             }
             matchedWatchBounds = boundsOf(matchedWatch);
             if (
-              matchedWatchBounds.financial &&
-              (declared.currency.toUpperCase() !== matchedWatchBounds.financial.currency.toUpperCase() ||
-                declared.totalMinor > matchedWatchBounds.financial.maxTotalMinor)
+              declared.recurring ||
+              (matchedWatchBounds.financial &&
+                (declared.currency.toUpperCase() !== matchedWatchBounds.financial.currency.toUpperCase() ||
+                  declared.totalMinor > matchedWatchBounds.financial.maxTotalMinor))
             ) {
               return {
                 status: 'stopped',
@@ -920,6 +979,7 @@ export async function executeBrowserPurchase(
 
           const errandMandate = errand ? parseErrandMandate(errand.mandate_json) : undefined;
           const allowWatchBoundCommit =
+            !declared.recurring &&
             errand?.identity_context !== 'principal' &&
             (declared.totalMinor === 0 || errandMandate?.spend.mode !== 'confirm_all');
           const watchCoversSavedCard =
@@ -989,9 +1049,21 @@ export async function executeBrowserPurchase(
 async function recoverPurchaseRequest(request: BrowserRequest): Promise<Record<string, unknown> | undefined> {
   await recordUnknownBrowserPurchaseRequest(request.id);
   const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return undefined;
-  const unconfirmed = (await new PaymentIntentStore(db).listUnconfirmedForJob(request.job_id))[0];
-  return unconfirmed ? { status: 'unconfirmed', attempt_id: unconfirmed.id, repeat_safe: false } : undefined;
+  if (await db.hasTable('gws_ea_browser_payment_intents')) {
+    const unconfirmed = (await new PaymentIntentStore(db).listUnconfirmedForJob(request.job_id))[0];
+    if (unconfirmed) return { status: 'unconfirmed', attempt_id: unconfirmed.id, repeat_safe: false };
+  }
+  if (await db.hasTable('gws_ea_browser_watch_claims')) {
+    const unknownClaim = await db.get<{ watch_id: string }>(
+      `SELECT watch_id FROM gws_ea_browser_watch_claims
+       WHERE errand_id = ? AND request_id = ? AND state = 'unknown'
+       LIMIT 1`,
+      request.job_id,
+      request.id,
+    );
+    if (unknownClaim) return { status: 'unconfirmed', watch_id: unknownClaim.watch_id, repeat_safe: false };
+  }
+  return undefined;
 }
 
 export const purchaseAction: BrowserQueuedAction = {
@@ -1086,16 +1158,38 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
 
 export async function recordUnknownBrowserPurchaseRequest(requestId: string): Promise<void> {
   const db = getDb();
-  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return;
+  if (!(await db.hasTable('gws_ea_browser_requests'))) return;
   const req = await db.get<{ job_id: string }>('SELECT job_id FROM gws_ea_browser_requests WHERE id = ?', requestId);
   if (!req) return;
-  const active = await new PaymentIntentStore(db).activeForJob(req.job_id);
-  if (active?.state === 'committing') {
-    await new PaymentIntentStore(db).markUnconfirmed(active.id);
-    if (await db.hasTable('gws_ea_browser_errands')) {
-      await new ErrandControlCoordinator(db)
-        .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId: active.id })
-        .catch(() => undefined);
+  if (await db.hasTable('gws_ea_browser_payment_intents')) {
+    const active = await new PaymentIntentStore(db).activeForJob(req.job_id);
+    if (active?.state === 'committing') {
+      await new PaymentIntentStore(db).markUnconfirmed(active.id);
+      if (await db.hasTable('gws_ea_browser_errands')) {
+        await new ErrandControlCoordinator(db)
+          .markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId: active.id })
+          .catch(() => undefined);
+      }
+    }
+  }
+  if (await db.hasTable('gws_ea_browser_watch_claims')) {
+    const claim = await db.get<{ watch_id: string; attempt_id: string }>(
+      `SELECT watch_id, attempt_id FROM gws_ea_browser_watch_claims
+       WHERE errand_id = ? AND request_id = ? AND state = 'committing'
+       LIMIT 1`,
+      req.job_id,
+      requestId,
+    );
+    if (claim) {
+      await settleWatchClaim(db, claim.watch_id, claim.attempt_id, 'unknown');
+      if (await db.hasTable('gws_ea_browser_errands')) {
+        await new ErrandControlCoordinator(db)
+          .markEffectUnknown(req.job_id, 'watch_booking_interrupted', {
+            watchId: claim.watch_id,
+            attemptId: claim.attempt_id,
+          })
+          .catch(() => undefined);
+      }
     }
   }
 }

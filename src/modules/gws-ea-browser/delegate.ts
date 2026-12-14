@@ -14,7 +14,7 @@ import type { PendingApproval, Session } from '../../types.js';
 import { finishApprovalWithdrawal, registerApprovalHandler, requestApproval } from '../approvals/index.js';
 import { forwardAttachedFiles, type ForwardedAttachment } from '../agent-to-agent/agent-route.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
-import { getMatter, placeInMatter } from '../gws-ea-matters/db.js';
+import { getMatter, placeInMatter, updateMatter } from '../gws-ea-matters/db.js';
 import { privateValueReference } from '../gws-ea-privacy/index.js';
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { getBrowserAgentGroupId, isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
@@ -231,6 +231,132 @@ async function sendAndWake(
   });
 }
 
+const BROWSER_REPORT_UNTRUSTED_LIMIT = 24_000;
+const BROWSER_REPORT_STATUSES = new Set(['completed', 'blocked', 'update']);
+
+function frameBrowserUntrustedValue(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return untrusted(value, BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
+  if (depth >= 12) return untrusted(JSON.stringify(value), BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
+  if (Array.isArray(value)) return value.map((item) => frameBrowserUntrustedValue(item, depth + 1));
+  if (isRecord(value)) {
+    const framed: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      framed[key] = frameBrowserUntrustedValue(entry, depth + 1);
+    }
+    return framed;
+  }
+  return value;
+}
+
+function frameStoredBrowserReport(rawJson: string): unknown {
+  const parsed: unknown = JSON.parse(rawJson);
+  if (!isRecord(parsed)) return frameBrowserUntrustedValue(parsed);
+  const framed: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(parsed)) {
+    if (key === 'status' && typeof entry === 'string' && BROWSER_REPORT_STATUSES.has(entry)) {
+      framed[key] = entry;
+      continue;
+    }
+    if (
+      key === 'reported_at' &&
+      typeof entry === 'string' &&
+      /^\d{4}-\d{2}-\d{2}T/u.test(entry) &&
+      !Number.isNaN(Date.parse(entry))
+    ) {
+      framed[key] = entry;
+      continue;
+    }
+    framed[key] = frameBrowserUntrustedValue(entry);
+  }
+  return framed;
+}
+
+function frameStoredBrowserFacts(rawJson: string): unknown {
+  const parsed: unknown = JSON.parse(rawJson);
+  return frameBrowserUntrustedValue(parsed);
+}
+
+async function sendInitialBriefOrCancel(input: {
+  readonly coordinator: ErrandControlCoordinator;
+  readonly browserSession: Session;
+  readonly errandId: string;
+  readonly callerAgentGroupId: string;
+  readonly threadId: string;
+  readonly matterId?: string | null;
+  readonly message: {
+    readonly id: string;
+    readonly timestamp: string;
+    readonly platformId: string;
+    readonly threadId: string;
+    readonly sourceSessionId?: string;
+    readonly text: string;
+    readonly sender: string;
+    readonly attachments?: readonly ForwardedAttachment[];
+  };
+}): Promise<void> {
+  try {
+    await sendAndWake(input.browserSession, input.message);
+  } catch (error) {
+    let briefPersisted = false;
+    /* eslint-disable no-catch-all/no-catch-all -- confirm whether brief write persisted before cancelling errand */
+    try {
+      briefPersisted = Boolean(
+        await withExistingMailboxSession(input.browserSession.agent_group_id, input.browserSession.id, (mailbox) =>
+          mailbox.hasMessage(input.message.id),
+        ),
+      );
+    } catch {
+      briefPersisted = false;
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+    if (briefPersisted) {
+      const wake = delegateHooks.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
+      await wake(input.browserSession).catch((wakeError: unknown) => {
+        log.warn('Could not wake browser errand session', {
+          sessionId: input.browserSession.id,
+          error: String(wakeError),
+        });
+      });
+      return;
+    }
+
+    const cleanupFailures: string[] = [];
+    /* eslint-disable no-catch-all/no-catch-all -- preserve brief write error while surfacing cleanup failures */
+    try {
+      const cancelled = await input.coordinator.cancelErrand({
+        errandId: input.errandId,
+        callerAgentGroupId: input.callerAgentGroupId,
+        isPrincipal: true,
+      });
+      if (!cancelled.ok) {
+        cleanupFailures.push(`cancelErrand returned ${cancelled.code}: ${cancelled.message}`);
+      }
+    } catch (cleanupError) {
+      cleanupFailures.push(`cancelErrand threw: ${String(cleanupError)}`);
+    }
+    if (input.matterId) {
+      try {
+        await updateMatter({ id: input.matterId, unlink: [{ kind: 'job', reference: input.threadId }] });
+      } catch (unlinkError) {
+        cleanupFailures.push(`matter unlink threw: ${String(unlinkError)}`);
+      }
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+    if (cleanupFailures.length > 0) {
+      log.error('Failed to clean up browser errand after initial brief write failed', {
+        errandId: input.errandId,
+        cleanupFailures,
+      });
+      const writeMessage = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `${writeMessage} (cleanup of errand ${input.errandId} also failed: ${cleanupFailures.join('; ')})`,
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+}
+
 /** Wakes a live browser errand's agent session after a principal decision, handback, or hold settlement. */
 export async function wakeErrandAgentSession(
   errand: BrowserErrandRow,
@@ -295,13 +421,20 @@ export async function spawnPrincipalErrandWithSession(
     `Mandate: ${JSON.stringify(mandate)}`,
     `Starting URL: ${startUrl}`,
   ].join('\n');
-  await sendAndWake(browserSession, {
-    id: `errand-brief-${fresh.id}`,
-    timestamp: at,
-    platformId: source.source_agent_group_id,
+  await sendInitialBriefOrCancel({
+    coordinator,
+    browserSession,
+    errandId: fresh.id,
+    callerAgentGroupId: source.source_agent_group_id,
     threadId,
-    text: brief,
-    sender: source.source_agent_group_id,
+    message: {
+      id: `errand-brief-${fresh.id}`,
+      timestamp: at,
+      platformId: source.source_agent_group_id,
+      threadId,
+      text: brief,
+      sender: source.source_agent_group_id,
+    },
   });
   void prewarmBrowserJudge().catch(() => undefined);
   return fresh;
@@ -501,15 +634,23 @@ export async function handleStartBrowserErrand(
         ? [`Staged files: ${files.join(', ')}`]
         : []),
   ].join('\n');
-  await sendAndWake(browserSession, {
-    id: briefMessageId,
-    timestamp: at,
-    platformId: session.agent_group_id,
+  await sendInitialBriefOrCancel({
+    coordinator,
+    browserSession,
+    errandId,
+    callerAgentGroupId: session.agent_group_id,
     threadId,
-    sourceSessionId: session.id,
-    text: brief,
-    sender: session.agent_group_id,
-    ...(forwardedAttachments.length > 0 ? { attachments: forwardedAttachments } : {}),
+    matterId: canLinkMatter ? matterId : null,
+    message: {
+      id: briefMessageId,
+      timestamp: at,
+      platformId: session.agent_group_id,
+      threadId,
+      sourceSessionId: session.id,
+      text: brief,
+      sender: session.agent_group_id,
+      ...(forwardedAttachments.length > 0 ? { attachments: forwardedAttachments } : {}),
+    },
   });
   if (identityContext === 'principal' || identityContext === 'assistant')
     void prewarmBrowserJudge().catch(() => undefined);
@@ -603,8 +744,8 @@ export async function handleManageBrowserErrand(
             },
           }
         : {}),
-      ...(errand.latest_report_json ? { latest_report: JSON.parse(errand.latest_report_json) as unknown } : {}),
-      ...(errand.latest_facts_json ? { latest_facts: JSON.parse(errand.latest_facts_json) as unknown } : {}),
+      ...(errand.latest_report_json ? { latest_report: frameStoredBrowserReport(errand.latest_report_json) } : {}),
+      ...(errand.latest_facts_json ? { latest_facts: frameStoredBrowserFacts(errand.latest_facts_json) } : {}),
     };
   }
 
@@ -768,6 +909,7 @@ interface RecordedDisposal {
   readonly createdAt: string;
   readonly effectAttemptId?: string;
   readonly reconcileIntentIds?: readonly string[];
+  readonly releasedWaitingErrandIds?: readonly string[];
 }
 
 async function findDisposalByApproval(
@@ -777,30 +919,38 @@ async function findDisposalByApproval(
   disposition: 'already_submitted' | 'did_not_submit',
   expectedAttemptId?: string,
 ): Promise<RecordedDisposal | undefined> {
-  const latest = await db.get<{ payload_json: string; created_at: string }>(
-    "SELECT payload_json, created_at FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC LIMIT 1",
+  const events = await db.all<{ payload_json: string; created_at: string }>(
+    "SELECT payload_json, created_at FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'unknown_effect_disposed' ORDER BY created_at DESC, id DESC",
     errandId,
   );
-  if (!latest) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(latest.payload_json);
-    if (!isRecord(parsed)) return undefined;
-    if (parsed.approval_id !== approvalId || parsed.disposition !== disposition) return undefined;
-    if (expectedAttemptId !== undefined && parsed.effect_attempt_id !== expectedAttemptId) return undefined;
-    const rawReconcileIds = parsed.reconcile_intent_ids;
-    const reconcileIntentIds =
-      Array.isArray(rawReconcileIds) && rawReconcileIds.every((item): item is string => typeof item === 'string')
-        ? rawReconcileIds
-        : undefined;
-    return {
-      createdAt: latest.created_at,
-      ...(typeof parsed.effect_attempt_id === 'string' ? { effectAttemptId: parsed.effect_attempt_id } : {}),
-      ...(reconcileIntentIds !== undefined ? { reconcileIntentIds } : {}),
-    };
-  } catch (error) {
-    if (error instanceof SyntaxError) return undefined;
-    throw error;
+  for (const event of events) {
+    try {
+      const parsed: unknown = JSON.parse(event.payload_json);
+      if (!isRecord(parsed)) continue;
+      if (parsed.approval_id !== approvalId || parsed.disposition !== disposition) continue;
+      if (expectedAttemptId !== undefined && parsed.effect_attempt_id !== expectedAttemptId) continue;
+      const rawReconcileIds = parsed.reconcile_intent_ids;
+      const reconcileIntentIds =
+        Array.isArray(rawReconcileIds) && rawReconcileIds.every((item): item is string => typeof item === 'string')
+          ? rawReconcileIds
+          : undefined;
+      const rawReleasedIds = parsed.released_waiting_errand_ids;
+      const releasedWaitingErrandIds =
+        Array.isArray(rawReleasedIds) && rawReleasedIds.every((item): item is string => typeof item === 'string')
+          ? rawReleasedIds
+          : undefined;
+      return {
+        createdAt: event.created_at,
+        ...(typeof parsed.effect_attempt_id === 'string' ? { effectAttemptId: parsed.effect_attempt_id } : {}),
+        ...(reconcileIntentIds !== undefined ? { reconcileIntentIds } : {}),
+        ...(releasedWaitingErrandIds !== undefined ? { releasedWaitingErrandIds } : {}),
+      };
+    } catch (error) {
+      if (error instanceof SyntaxError) continue;
+      throw error;
+    }
   }
+  return undefined;
 }
 
 async function captureAttemptPaymentIntentIds(
@@ -819,9 +969,9 @@ async function captureAttemptPaymentIntentIds(
       ...jobIds,
       attemptId,
     );
-    if (boundIntent) {
-      return boundIntent.state === 'unconfirmed' || boundIntent.state === 'revoking' ? [boundIntent.id] : [];
-    }
+    return boundIntent && (boundIntent.state === 'unconfirmed' || boundIntent.state === 'revoking')
+      ? [boundIntent.id]
+      : [];
   }
   const rows =
     options?.createdAtCeiling !== undefined
@@ -902,13 +1052,13 @@ export async function applyPrincipalHoldSettlement(input: {
     withdrawnApprovals = resolved.withdrawnSettleApprovals ?? [];
   } else {
     const current = approvalId ? await coordinator.getErrand(input.errandId) : undefined;
-    const expectedEffectState = input.disposition === 'confirm_placed' ? 'confirmed' : 'none';
     const recordedDisposal =
-      approvalId !== undefined && current !== undefined && current.effect_state === expectedEffectState
+      approvalId !== undefined && current !== undefined
         ? await findDisposalByApproval(db, input.errandId, approvalId, disposalDisposition, input.expectedAttemptId)
         : undefined;
     if (!recordedDisposal || !current) return resolved;
     settledErrand = current;
+    releasedWaitingErrandIds = recordedDisposal.releasedWaitingErrandIds ?? [];
     capturedIntentIds =
       recordedDisposal.reconcileIntentIds !== undefined
         ? recordedDisposal.reconcileIntentIds
@@ -953,10 +1103,18 @@ export async function applyPrincipalHoldSettlement(input: {
   const remainingDecision = await coordinator.getOpenDecision(input.errandId);
   errandCockpit.broadcastErrandDecision(input.errandId, remainingDecision ?? null);
   errandCockpit.broadcastErrandState(settledErrand);
-  if (releasedWaitingErrandIds.length > 0) {
-    await delegateHooks.wakeWaitingErrands?.(releasedWaitingErrandIds).catch(() => undefined);
+  if (releasedWaitingErrandIds.length > 0 && delegateHooks.wakeWaitingErrands) {
+    await delegateHooks
+      .wakeWaitingErrands(releasedWaitingErrandIds)
+      .then(() => coordinator.acknowledgeProfileWaitersWoken(releasedWaitingErrandIds))
+      .catch(() => undefined);
   }
-  if (input.disposition === 'confirm_not_placed') {
+  if (
+    input.disposition === 'confirm_not_placed' &&
+    settledErrand.effect_state === 'none' &&
+    settledErrand.controller !== 'completed' &&
+    settledErrand.controller !== 'cancelled'
+  ) {
     await wakeErrandAgentSession(
       settledErrand,
       'unknown_hold_cleared',

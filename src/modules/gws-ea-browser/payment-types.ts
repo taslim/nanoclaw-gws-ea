@@ -473,30 +473,35 @@ export function checkPaymentVerdictAlignment(
     };
   }
   const visibleTotal = typeof verdict.visible_total === 'string' ? verdict.visible_total.trim() : '';
-  if (visibleTotal) {
-    const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
-    if (conflicting) {
-      return {
-        ok: false,
-        reason: 'currency_drift',
-        detail: `Checkout total (${visibleTotal}) uses ${conflicting}, which does not match declared currency (${expectedCurrency}).`,
-      };
-    }
-    const parsedMinor = parseVisibleTotalMinor(visibleTotal, expectedCurrency);
-    if (parsedMinor === undefined) {
-      return {
-        ok: false,
-        reason: 'unparseable_total',
-        detail: `Checkout total (${visibleTotal}) could not be parsed for ${expectedCurrency}.`,
-      };
-    }
-    if (parsedMinor > expected.totalMinor) {
-      return {
-        ok: false,
-        reason: 'total_increased',
-        detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
-      };
-    }
+  if (!visibleTotal) {
+    return {
+      ok: false,
+      reason: 'unparseable_total',
+      detail: `Checkout visual verification did not report a readable total for ${expectedCurrency}.`,
+    };
+  }
+  const conflicting = detectConflictingCurrencyHint(visibleTotal, expectedCurrency);
+  if (conflicting) {
+    return {
+      ok: false,
+      reason: 'currency_drift',
+      detail: `Checkout total (${visibleTotal}) uses ${conflicting}, which does not match declared currency (${expectedCurrency}).`,
+    };
+  }
+  const parsedMinor = parseVisibleTotalMinor(visibleTotal, expectedCurrency);
+  if (parsedMinor === undefined) {
+    return {
+      ok: false,
+      reason: 'unparseable_total',
+      detail: `Checkout total (${visibleTotal}) could not be parsed for ${expectedCurrency}.`,
+    };
+  }
+  if (parsedMinor > expected.totalMinor) {
+    return {
+      ok: false,
+      reason: 'total_increased',
+      detail: `Checkout total (${visibleTotal}) exceeds declared/approved total (${formatMoney(expected.totalMinor, expectedCurrency)} ${expectedCurrency}).`,
+    };
   }
   return { ok: true };
 }

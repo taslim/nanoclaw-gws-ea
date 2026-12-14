@@ -445,13 +445,19 @@ export async function executeFillSecret(
       const login = await store.get(payload.item_handle);
       const loginAccount = await credentialAttempts.accountForLogin(login);
       const identityContext = await resolveErrandIdentityContext(context);
+      if (identityContext === undefined) {
+        return {
+          status: 'wrong_identity',
+          reason: 'Could not verify the errand account context; saved logins cannot be filled.',
+        };
+      }
       if (identityContext === 'guest') {
         return {
           status: 'wrong_identity',
           reason: 'Guest errands cannot fill saved logins. Start an assistant or principal errand instead.',
         };
       }
-      if (identityContext !== undefined && identityContext !== loginAccount) {
+      if (identityContext !== loginAccount) {
         return {
           status: 'wrong_identity',
           reason: `This saved login belongs to ${loginAccount}, but this errand runs in ${identityContext} context.`,
@@ -503,7 +509,7 @@ export async function readVaultSiteInfo(
   assertActive: () => Promise<void>,
   identityContext?: BrowserIdentityContext,
 ): Promise<VaultSiteInfo> {
-  if (identityContext === 'guest') {
+  if (identityContext === undefined || identityContext === 'guest') {
     return { info: { vault_items: [] }, accounts: [] };
   }
   try {
@@ -517,7 +523,7 @@ export async function readVaultSiteInfo(
         if (items.has(item.id)) continue;
         await assertActive();
         const account = await credentialAttempts.accountForLogin(item);
-        if (identityContext !== undefined && account !== identityContext) continue;
+        if (account !== identityContext) continue;
         items.set(item.id, { item_handle: item.id, title: item.title, account });
         accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
       }

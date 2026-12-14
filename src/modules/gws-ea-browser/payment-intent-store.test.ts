@@ -394,6 +394,19 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
 
     const revoking = await intentStore.reconcileUnconfirmed('pi-unc-b', 'not_placed');
     expect(revoking?.state).toBe('revoking');
+    expect(revoking?.abort_reason).toBe('reconciled_not_placed');
+
+    // Principal-settled not_placed revoking rows must never revert back to unconfirmed.
+    expect(await intentStore.markUnconfirmed('pi-unc-b')).toBeUndefined();
+    expect((await intentStore.get('pi-unc-b'))?.state).toBe('revoking');
+
+    // First-discovery revoking rows (not principal-settled) still allow moving to unconfirmed.
+    const jobC = await seedJob('first-discovery-revoking');
+    await intentStore.claimCreating(baseClaim(jobC, { id: 'pi-rev-c' }));
+    await intentStore.abortToRevokingOrAborted('pi-rev-c', ['creating'], 'principal_takeover_or_narrowed', {
+      forceRevoking: true,
+    });
+    expect((await intentStore.markUnconfirmed('pi-rev-c'))?.state).toBe('unconfirmed');
   });
 
   it('rechecks expires_at in expiry aborts, guards attachStatusCard on active waiting states, and lists unpromoted approved_ready rows', async () => {

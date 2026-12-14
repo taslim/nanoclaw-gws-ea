@@ -704,7 +704,13 @@ export class PaymentIntentStore {
     timestamp: string = new Date().toISOString(),
   ): Promise<PaymentIntentRow | undefined> {
     const result = await this.db.run(
-      `UPDATE ${TABLE} SET state = 'unconfirmed', updated_at = ? WHERE id = ? AND state IN ('committing', 'revoking')`,
+      `UPDATE ${TABLE}
+       SET state = 'unconfirmed', updated_at = ?
+       WHERE id = ?
+         AND (
+           state = 'committing'
+           OR (state = 'revoking' AND COALESCE(abort_reason, '') <> 'reconciled_not_placed')
+         )`,
       timestamp,
       intentId,
     );

@@ -46,6 +46,7 @@ import {
   BROWSER_PAYMENT_STATUS_ACTION,
   MAX_PAYMENT_CHANGED_INTENTS,
   buildAuthorizationRequest,
+  claimWatchBookingInTx,
   executeProviderPaymentCommit,
   pollExternalPaymentIntentsOnce,
   reconcilePaymentIntentOutcome,
@@ -1544,5 +1545,139 @@ describe('payment-orchestrator', () => {
         { currency: 'USD', totalMinor: 2499 },
       ),
     ).toMatchObject({ ok: false, reason: 'unparseable_total' });
+    // Missing or blank visible_total must fail closed instead of skipping total verification.
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: null, visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 2772 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '   ', visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 2772 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'unparseable_total' });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '$27.72', visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 2772 },
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      checkPaymentVerdictAlignment(
+        { ...baseVerdict, visible_total: '$27.73', visible_currency: 'USD' },
+        { currency: 'USD', totalMinor: 2772 },
+      ),
+    ).toMatchObject({ ok: false, reason: 'total_increased' });
+  });
+
+  it('does not recreate an unconfirmed hold after principal settles not_placed when provider cancel returns already_terminal', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, cancelAuthorization, pollAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks } = makeHooks();
+
+    const db = getDb();
+    const intentStore = new PaymentIntentStore(db);
+    await intentStore.claimCreating({
+      id: 'intent-settled-not-placed',
+      jobId: job.id,
+      requestId: 'req-settled-not-placed',
+      site: 'shop.example',
+      providerId: 'link',
+      instrumentKind: 'card',
+      factsJson: JSON.stringify(sampleFacts()),
+      boundsJson: '{}',
+      surfaceJson: JSON.stringify(sampleSurface()),
+    });
+    await intentStore.finishCreate('intent-settled-not-placed', {
+      outcome: 'created',
+      externalRequestId: 'sr_settled_np',
+      status: 'approved',
+    });
+    await intentStore.claimIssuing('intent-settled-not-placed');
+    await intentStore.markCommitting('intent-settled-not-placed');
+    await intentStore.markUnconfirmed('intent-settled-not-placed');
+
+    // Remote cancel returns already_terminal and poll cannot confirm cancellation (e.g. still approved).
+    cancelAuthorization.mockResolvedValueOnce({ ok: true, status: 'already_terminal' });
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved' });
+
+    await reconcilePaymentIntentOutcome('intent-settled-not-placed', 'not_placed', db, queue);
+
+    const afterReconcile = await intentStore.get('intent-settled-not-placed');
+    expect(afterReconcile?.state).toBe('revoking');
+    expect(afterReconcile?.abort_reason).toBe('reconciled_not_placed');
+    expect(await intentStore.hasUnconfirmedOnSite('shop.example')).toBe(false);
+
+    // Retry payment at the same site must NOT hit waiting_on_earlier.
+    const retry = await startPaymentIntent(makeContext('req-retry-site'), sampleFacts(), {}, sampleSurface(), hooks);
+    expect(retry).toMatchObject({ status: 'awaiting_external_approval', site: 'shop.example' });
+
+    // Once the provider later reports the old authorization expired, the sweeper finishes cleanup to aborted.
+    cancelAuthorization.mockResolvedValueOnce({ ok: true, status: 'already_terminal' });
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'expired' });
+    await sweepBrowserPaymentIntents(queue);
+    expect((await intentStore.get('intent-settled-not-placed'))?.state).toBe('aborted');
+  });
+
+  it('retries bound approved_ready intents on normal poll ticks after a failed enqueueCommit', async () => {
+    const queue = makeFakeQueue();
+    registerPaymentOrchestratorHandlers(() => queue);
+    const { provider, pollAuthorization } = makeExternalProvider();
+    useProvider(provider);
+    const { hooks, enqueueCommit } = makeHooks();
+
+    await startPaymentIntent(makeContext('req-enqueue-retry'), sampleFacts(), {}, sampleSurface(), hooks);
+    const intent = await new PaymentIntentStore(getDb()).activeForJob(job.id);
+    expect(intent).toBeDefined();
+
+    // First approval poll binds authority_id in DB, then enqueueCommit throws transiently.
+    pollAuthorization.mockResolvedValueOnce({ ok: true, status: 'approved' });
+    enqueueCommit.mockRejectedValueOnce(new Error('transient queue failure'));
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+
+    const bound = await new PaymentIntentStore(getDb()).get(intent!.id);
+    expect(bound?.state).toBe('approved_ready');
+    expect(bound?.authority_id).toBe(intent!.id);
+    expect(enqueueCommit).toHaveBeenCalledTimes(1);
+
+    // Next normal poll tick must retry enqueueCommit for the bound approved_ready row without a host restart.
+    await pollExternalPaymentIntentsOnce(queue, hooks.enqueueCommit);
+    expect(enqueueCommit).toHaveBeenCalledTimes(2);
+    expect(enqueueCommit).toHaveBeenLastCalledWith(queue, intent!.id);
+  });
+
+  it('refuses watch booking claim when recurring payment terms are present', async () => {
+    const db = getDb();
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, approval_id, approval_finished_at,
+         status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-rec-1', ?, 'shop.example', 'https://shop.example/checkout', ?, 'wake_to_book', 'appr-w1', ?, 'armed', ?, ?, ?)`,
+      job.id,
+      JSON.stringify({ until: new Date(Date.now() + 86_400_000).toISOString(), windows: [] }),
+      now,
+      now,
+      now,
+      now,
+    );
+
+    const claimed = await db.transaction(() =>
+      claimWatchBookingInTx(db, {
+        errandId: job.id,
+        watchId: 'watch-rec-1',
+        attemptId: 'att-rec-1',
+        requestId: 'req-rec-1',
+        expectedSite: 'shop.example',
+        recurring: { interval: 'month', intervalCount: 1 },
+      }),
+    );
+    expect(claimed).toBe(false);
+    const row = await db.get('SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = ?', 'watch-rec-1');
+    expect(row).toBeUndefined();
   });
 });

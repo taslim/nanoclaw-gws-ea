@@ -52,6 +52,7 @@ import {
   executeFillCredentials,
   hasCredentialTransactionCue,
   readBoundTransactionTextInPage,
+  readOnlyRequest,
   recoverCredentialAttempts,
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
@@ -494,6 +495,30 @@ describe('the browser credential request', () => {
       expect(await unknown.result).toEqual({ status: 'inconclusive' });
       expect(unknown.page).not.toHaveBeenCalled();
       expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
+    });
+
+    it('treats hover as non-read-only so hovered tooltips or menus cannot confirm a watched rotation', () => {
+      const authority = '11111111-1111-4111-8111-111111111111';
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
+            payload_json: JSON.stringify({ actions: [{ kind: 'hover', ref: 'e1', generation: 1 }] }),
+          },
+          authority,
+        ),
+      ).toBe(false);
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
+            payload_json: JSON.stringify({
+              actions: [{ kind: 'observe' }, { kind: 'wait', ms: 500 }, { kind: 'scroll', direction: 'down' }],
+            }),
+          },
+          authority,
+        ),
+      ).toBe(true);
     });
   });
 
@@ -1454,7 +1479,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await attempts.get(orphanId)).toMatchObject({ phase: 'rejected' });
   });
 
-  it('reuses an open release card only for the current principal and pending status, issuing a fresh card when principal changes', async () => {
+  it('revokes former principal authority and withdraws superseded release cards when the principal changes', async () => {
     const orphanPrepared = await attempts.prepareSignup({
       jobId: 'errand-orphan-principal-switch',
       origin: ORIGIN,
@@ -1476,9 +1501,9 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(firstCards).toHaveLength(1);
     expect(firstCards[0]).toMatchObject({ approver_user_id: PRINCIPAL, status: 'pending' });
 
-    // Changing the selected principal must issue a fresh pending card for the new principal rather than reusing the old card.
+    // Changing the selected principal revokes the former principal's release authority on existing pending cards.
     const secondPrincipal = 'gchat:principal-2';
-    const at = new Date().toISOString();
+    const at = new Date(Date.now() + 1_000).toISOString();
     await createMessagingGroup({
       id: 'mg-principal-2-dm',
       channel_type: 'gchat',
@@ -1497,13 +1522,47 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       resolved_at: at,
     });
 
+    // Even before a fresh release card is requested, the former principal approving their old card must be refused.
+    await handleApprovalsResponse({
+      questionId: firstCards[0]!.approval_id,
+      value: 'approve',
+      userId: PRINCIPAL,
+      channelType: DM.channelType,
+      platformId: DM.platformId,
+      threadId: null,
+    });
+    expect(await attempts.get(orphanId)).toMatchObject({ phase: 'unknown' });
+    expect(notes().at(-1)).toContain('only the principal can decide that');
+
+    // A second attempt whose old card is still pending has that old card withdrawn when a fresh card is issued for the new principal.
+    const supersededPrepared = await attempts.prepareSignup({
+      jobId: 'errand-orphan-principal-withdraw',
+      origin: ORIGIN,
+      username: 'v2_orphan_withdraw',
+    });
+    if (supersededPrepared.status !== 'prepared') throw new Error(supersededPrepared.status);
+    const supersededId = supersededPrepared.attempt.id;
+    await attempts.disclose(supersededId, { jobId: 'errand-orphan-principal-withdraw', origin: ORIGIN });
+    await attempts.markUnknown(supersededId, { signal: 'interrupted' });
+    // Seed a pending card held by the former principal for this attempt.
+    await createPendingApproval({
+      ...firstCards[0]!,
+      approval_id: 'appr-former-principal-stale',
+      payload: JSON.stringify({ attemptId: supersededId, jobId: 'errand-orphan-principal-withdraw' }),
+      approver_user_id: PRINCIPAL,
+      status: 'pending',
+    });
+
     expect(
-      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: supersededId }, main, {
+        attempts,
+      }),
     ).toEqual({ status: 'awaiting_principal' });
-    const afterSwitchCards = (await pending()).filter((row) => row.payload.includes(orphanId));
-    expect(afterSwitchCards).toHaveLength(2);
-    const secondCard = afterSwitchCards.find((row) => row.approver_user_id === secondPrincipal);
+    const afterSwitchCards = (await pending()).filter((row) => row.payload.includes(supersededId));
+    expect(afterSwitchCards).toHaveLength(1);
+    const secondCard = afterSwitchCards[0];
     expect(secondCard).toMatchObject({ approver_user_id: secondPrincipal, status: 'pending' });
+    expect(secondCard!.approval_id).not.toBe('appr-former-principal-stale');
 
     // A non-pending row for the current principal must not suppress creating a fresh pending card.
     await getDb().run(
@@ -1511,13 +1570,27 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       secondCard!.approval_id,
     );
     expect(
-      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: supersededId }, main, {
+        attempts,
+      }),
     ).toEqual({ status: 'awaiting_principal' });
     const pendingForSecond = (await pending()).filter(
-      (row) => row.payload.includes(orphanId) && row.approver_user_id === secondPrincipal && row.status === 'pending',
+      (row) =>
+        row.payload.includes(supersededId) && row.approver_user_id === secondPrincipal && row.status === 'pending',
     );
     expect(pendingForSecond).toHaveLength(1);
     expect(pendingForSecond[0]!.approval_id).not.toBe(secondCard!.approval_id);
+
+    // The current principal approving their fresh card releases the attempt cleanly.
+    await handleApprovalsResponse({
+      questionId: pendingForSecond[0]!.approval_id,
+      value: 'approve',
+      userId: secondPrincipal,
+      channelType: 'gchat',
+      platformId: 'spaces/dm-principal-2',
+      threadId: null,
+    });
+    expect(await attempts.get(supersededId)).toMatchObject({ phase: 'rejected' });
   });
 });
 

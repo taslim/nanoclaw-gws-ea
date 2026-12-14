@@ -532,6 +532,22 @@ async function hasUnresolvedWatchClaim(
   return row !== undefined;
 }
 
+async function hasUnresolvedPaymentIntent(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+): Promise<boolean> {
+  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return false;
+  const jobIds = await resolveErrandJobIds(db, errand);
+  const placeholders = jobIds.map(() => '?').join(', ');
+  const row = await db.get<{ id: string }>(
+    `SELECT id FROM gws_ea_browser_payment_intents
+     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'revoking', 'unconfirmed')
+     LIMIT 1`,
+    ...jobIds,
+  );
+  return row !== undefined;
+}
+
 async function settleUnknownWatchClaimInTx(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
@@ -1142,6 +1158,12 @@ export class ErrandControlCoordinator {
       }
       if (request.effect !== 'observe' && request.effect !== 'wake' && !mandate.effects.includes(request.effect)) {
         return { admitted: false, reason: 'effect_forbidden' };
+      }
+      if (
+        (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
+        (await hasUnresolvedPaymentIntent(this.db, errand))
+      ) {
+        return { admitted: false, reason: 'effect_outcome_unknown' };
       }
       if (
         errand.identity_context === 'principal' &&
@@ -1824,6 +1846,7 @@ export class ErrandControlCoordinator {
         try {
           const parsed: unknown = JSON.parse(errand.effect_proof_json);
           if (isRecord(parsed)) confirmedProof = parsed;
+          // eslint-disable-next-line no-catch-all/no-catch-all -- malformed stored proof JSON falls back to unconfirmed
         } catch {
           confirmedProof = undefined;
         }
@@ -2095,7 +2118,11 @@ export class ErrandControlCoordinator {
         const nextEpoch = expectedEpoch + 1;
         eventEpoch = nextEpoch;
         const nextController: BrowserErrandController = errand.controller === 'cancelled' ? 'cancelled' : 'completed';
-        const keepLeaseForTeardown = errand.input_draining === 1;
+        const keepLeaseForTeardown =
+          errand.input_draining === 1 ||
+          errand.principal_profile_lease !== null ||
+          PRINCIPAL_HOLD_CONTROLLERS.has(errand.controller) ||
+          errand.controller === 'principal_claiming';
         const nextProfileLease: PersistentIdentityContext | null = keepLeaseForTeardown
           ? errand.principal_profile_lease
           : null;
@@ -2105,9 +2132,12 @@ export class ErrandControlCoordinator {
                effect_proof_json = ?,
                controller = ?,
                control_epoch = ?,
+               claim_return_to = NULL,
                private_mode = 0,
+               judge_in_flight = 0,
                principal_touched = 0,
                reconciliation_required = 0,
+               input_draining = ?,
                principal_profile_lease = ?,
                waiting_for_profile = 0,
                hold_expires_at = NULL,
@@ -2116,6 +2146,7 @@ export class ErrandControlCoordinator {
           JSON.stringify(proof ?? { source: 'principal_disposition', at }),
           nextController,
           nextEpoch,
+          keepLeaseForTeardown ? 1 : 0,
           nextProfileLease,
           at,
           ...whereParams,
@@ -2148,6 +2179,9 @@ export class ErrandControlCoordinator {
           ...(typeof proof?.approval_id === 'string' ? { approval_id: proof.approval_id } : {}),
           ...(options?.capturedPaymentIntentIds !== undefined
             ? { reconcile_intent_ids: [...options.capturedPaymentIntentIds] }
+            : {}),
+          ...(releasedWaitingErrandIds.length > 0
+            ? { released_waiting_errand_ids: [...releasedWaitingErrandIds] }
             : {}),
         },
         at,
@@ -2423,17 +2457,7 @@ export class ErrandControlCoordinator {
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.effect_state === 'unknown') return { ok: false, reason: 'effect_outcome_unknown' };
       if (await hasUnresolvedWatchClaim(this.db, errand)) return { ok: false, reason: 'effect_outcome_unknown' };
-      if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
-        const jobIds = await resolveErrandJobIds(this.db, errand);
-        const placeholders = jobIds.map(() => '?').join(', ');
-        const unresolvedIntent = await this.db.get<{ id: string }>(
-          `SELECT id FROM gws_ea_browser_payment_intents
-           WHERE job_id IN (${placeholders}) AND state IN ('committing', 'revoking', 'unconfirmed')
-           LIMIT 1`,
-          ...jobIds,
-        );
-        if (unresolvedIntent) return { ok: false, reason: 'effect_outcome_unknown' };
-      }
+      if (await hasUnresolvedPaymentIntent(this.db, errand)) return { ok: false, reason: 'effect_outcome_unknown' };
       const mergedFactsJson = mergeErrandFactsJson(errand.latest_facts_json, input.factsJson);
       if (errand.controller === 'completed') {
         await this.db.run(

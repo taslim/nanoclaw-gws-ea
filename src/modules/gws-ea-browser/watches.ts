@@ -29,7 +29,7 @@ import {
   watchStartAt,
   type WatchReleaseRule,
 } from './watch-policy.js';
-import { prepareGenericWatchSetup, refreshWatchBaseline } from './watch-runtime.js';
+import { prepareGenericWatchSetup, refreshWatchBaseline, sameWatchAddress } from './watch-runtime.js';
 import {
   APPROVAL_ACTION,
   boundsOf,
@@ -498,7 +498,7 @@ export async function createBrowserWatch(
   }
 
   const watch = (await getBrowserWatch(id, db))!;
-  const approvalPayload = { watchId: id, jobId: watch.job_id, bounds: boundsOf(watch) };
+  const approvalPayload = { watchId: id, jobId: watch.job_id, address: watch.address, bounds: boundsOf(watch) };
   const decision = await guard(watchSetupGuard, {
     actor: { kind: 'agent', agentGroupId: context.session.agent_group_id, sessionId: context.session.id },
     payload: approvalPayload,
@@ -577,6 +577,7 @@ export async function rearmBrowserWatch(
     ? await prepareGenericWatchSetup(context, {
         site: watch.site,
         requestedUrl: watch.address,
+        ...(watch.on_match === 'wake_to_book' ? { pinnedAddress: watch.address } : {}),
         region: input.region,
         ignoreText: nextIgnoreText,
         subtractiveSelectors: nextSubtractive,
@@ -592,6 +593,14 @@ export async function rearmBrowserWatch(
 
   if (refreshed.status === 'refused') {
     return { ...refreshed, watch_id: watch.id };
+  }
+  if (watch.on_match === 'wake_to_book' && !sameWatchAddress(watch.address, refreshed.address)) {
+    return {
+      status: 'refused',
+      reason: 'address_changed',
+      watch_id: watch.id,
+      message: watchMessage('addressChanged'),
+    };
   }
 
   const now = Date.now();
@@ -631,8 +640,8 @@ export async function rearmBrowserWatch(
          status = ?,
          next_check_at = ?,
          updated_at = ?
-     WHERE id = ? AND status IN (${rearmable.map(() => '?').join(',')})`,
-    refreshed.address,
+     WHERE id = ? AND status = ?`,
+    watch.on_match === 'wake_to_book' ? watch.address : refreshed.address,
     refreshed.region ? JSON.stringify(refreshed.region.locator) : watch.region_json,
     serializeWatchBaseline(baselinePayload),
     refreshed.playwrightVersion,
@@ -645,7 +654,7 @@ export async function rearmBrowserWatch(
     nextCheckAt,
     at,
     watch.id,
-    ...rearmable,
+    watch.status,
   );
   if (!updated.changes) {
     const current = await getBrowserWatch(watch.id, db);
@@ -684,6 +693,7 @@ registerApprovalHandler(
         !watch ||
         (watch.approval_id !== null && watch.approval_id !== approval.approval_id) ||
         JSON.stringify(payload.bounds) !== JSON.stringify(boundsOf(watch)) ||
+        (typeof payload.address === 'string' && !sameWatchAddress(payload.address, watch.address)) ||
         Date.parse(boundsOf(watch).until) <= Date.now()
       ) {
         return;

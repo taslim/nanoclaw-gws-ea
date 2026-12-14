@@ -10,7 +10,7 @@ import { registerDeliveryAction } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { Session } from '../../types.js';
 import { DENY, HOLD, defineGuardedAction, guard, type GuardActor } from '../../guard/index.js';
-import { registerApprovalHandler, requestApproval } from '../approvals/index.js';
+import { registerApprovalHandler, requestApproval, withdrawApproval } from '../approvals/index.js';
 import type { ApprovalHandlerContext } from '../approvals/primitive.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess, isMainAgentGroup } from './access.js';
@@ -274,7 +274,7 @@ export const credentialReleaseGuard = defineGuardedAction({
   action: 'gws_ea_browser.credential_release',
   grantActionName: CREDENTIAL_RELEASE_APPROVAL,
   grantCoversRequest: (grant, input) => grant.payload === JSON.stringify(input.payload),
-  async decide({ actor, payload }) {
+  async decide({ actor, payload, grant }) {
     if (actor.kind !== 'agent' || !(await hasBrowserAccess(actor.agentGroupId)))
       return DENY(credentialAuthorityMessage('releaseAccess'));
     const attempt = typeof payload.attemptId === 'string' ? await credentialAttempts.get(payload.attemptId) : undefined;
@@ -283,9 +283,9 @@ export const credentialReleaseGuard = defineGuardedAction({
     if (!(await mayReleaseCredential(actor.agentGroupId, attempt)))
       return DENY(credentialAuthorityMessage('jobRequired'));
     const principal = await principalApproverUserId();
-    return principal
-      ? HOLD(credentialAuthorityMessage('principalDecision'), principal)
-      : DENY(noVerifiedPrincipalMessage());
+    if (!principal) return DENY(noVerifiedPrincipalMessage());
+    if (grant && grant.approver_user_id !== principal) return DENY(credentialAuthorityMessage('principalOnly'));
+    return HOLD(credentialAuthorityMessage('principalDecision'), principal);
   },
 });
 
@@ -333,12 +333,13 @@ async function credentialReleaseRequest(
     );
   if (!matchesThread && !orphanedHold) return { status: 'not_releasable' };
   const payload = { attemptId: attempt.id, jobId: attempt.job_id };
+  const serializedPayload = JSON.stringify(payload);
   const decision = await guard(credentialReleaseGuard, { actor: agentActor(session), payload });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
   const open = await db.get<{ present: number }>(
     "SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ? AND status = 'pending' LIMIT 1",
     CREDENTIAL_RELEASE_APPROVAL,
-    JSON.stringify(payload),
+    serializedPayload,
     decision.approverUserId,
   );
   if (open) return { status: 'awaiting_principal' };
@@ -353,6 +354,15 @@ async function credentialReleaseRequest(
     details: { facts: { site: attempt.site, account: attempt.username } },
   });
   if (approvalId === null) throw forbidden(credentialAuthorityMessage('cannotAsk'));
+  const superseded = await db.all<{ approval_id: string }>(
+    "SELECT approval_id FROM pending_approvals WHERE action = ? AND payload = ? AND status = 'pending' AND approval_id <> ?",
+    CREDENTIAL_RELEASE_APPROVAL,
+    serializedPayload,
+    approvalId,
+  );
+  for (const stale of superseded) {
+    await withdrawApproval(stale.approval_id, credentialAuthorityMessage('principalOnly'));
+  }
   return { status: 'awaiting_principal' };
 }
 
@@ -390,7 +400,8 @@ async function applyCredentialRelease(
   queue: BrowserQueue,
   attempts: CredentialAttempts,
 ): Promise<void> {
-  if (!(await isVerifiedPrincipalUser(userId)) || approval.approver_user_id !== userId) {
+  const currentPrincipal = await principalApproverUserId();
+  if (!(await isVerifiedPrincipalUser(userId)) || approval.approver_user_id !== userId || currentPrincipal !== userId) {
     await notify(credentialAuthorityMessage('principalOnly'));
     return;
   }
@@ -1536,8 +1547,8 @@ function watchResponse(
 }
 
 /** Browser actions that cannot change what a site shows: anything else since the activation makes its response unattributable. */
-const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait', 'scroll', 'hover']);
-function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
+const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait', 'scroll']);
+export function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
   const payload: unknown = JSON.parse(request.payload_json);
   if (!isRecord(payload)) return false;
   if (request.action === 'fill_credentials')

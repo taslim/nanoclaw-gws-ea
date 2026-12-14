@@ -323,6 +323,10 @@ export class BrowserQueue {
         await this.finish(started, stopped('timeout', true));
         return;
       }
+      this.running.set(request.id, operation);
+      const jobOps = this.runningByJob.get(request.job_id) ?? new Set<BrowserOperation>();
+      jobOps.add(operation);
+      this.runningByJob.set(request.job_id, jobOps);
       if (
         !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
         typeof this.store.db.hasTable === 'function' &&
@@ -374,10 +378,22 @@ export class BrowserQueue {
           }
         }
       }
-      this.running.set(request.id, operation);
-      const jobOps = this.runningByJob.get(request.job_id) ?? new Set<BrowserOperation>();
-      jobOps.add(operation);
-      this.runningByJob.set(request.job_id, jobOps);
+      if (operation.signal.aborted) {
+        const reason = operation.signal.reason;
+        await operation.finish();
+        await this.finish(
+          started,
+          reason === 'takeover_yield'
+            ? {
+                status: 'stopped',
+                reason: 'needs_principal',
+                cause: 'not_agent_controlled',
+                repeat_safe: true,
+              }
+            : stopped(typeof reason === 'string' ? reason : 'interrupted', true),
+        );
+        return;
+      }
       diagnostics = new BrowserDiagnosticAttempt({
         jobId: request.job_id,
         requestId: request.id,

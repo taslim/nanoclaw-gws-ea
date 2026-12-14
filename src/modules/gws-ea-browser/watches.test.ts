@@ -49,7 +49,13 @@ import {
   watchSubtractiveSelectors,
 } from './watch-state.js';
 import { renderWatchCard } from './watch-wording.js';
-import { createBrowserWatch, rearmBrowserWatch, validateWatchRequest, watchPageAction } from './watches.js';
+import {
+  applyPrincipalWatchAction,
+  createBrowserWatch,
+  rearmBrowserWatch,
+  validateWatchRequest,
+  watchPageAction,
+} from './watches.js';
 
 let prevAdapter: ChannelDeliveryAdapter | undefined;
 let session: Session;
@@ -270,16 +276,54 @@ describe('watch_page validation and security URL gates', () => {
       until: '2026-10-18T18:00:00.000Z',
     };
     const card = renderWatchCard(
-      { id: 'verbose', site: 'reservations.example.test', bounds_json: JSON.stringify(verboseBounds) } as WatchRow,
+      {
+        id: 'verbose',
+        site: 'reservations.example.test',
+        address: 'https://reservations.example.test/venues/the-very-long-restaurant/tables',
+        bounds_json: JSON.stringify(verboseBounds),
+      } as WatchRow,
       'America/Los_Angeles',
       () => 'Asia/Tokyo',
     );
     expect(cardQuestionTooLong(watchCardTitle(false), `${card}\n\n${ERRAND_PAYMENT_ORIGIN_LINE}`)).toBeUndefined();
     expect(card).toContain('Site: "reservations.example.test"');
+    expect(card).toContain('Page: "https://reservations.example.test/venues/the-very-long-restaurant/tables"');
     expect(card).toContain('Party size: 4');
     expect(card.match(/^Window:/gmu)).toHaveLength(3);
     expect(card).toContain('Maximum total: up to $250.00 (USD)');
     expect(card).toContain('I will monitor until');
+  });
+
+  it('distinguishes same-site wake_to_book approval cards by page address even without a venue', () => {
+    const sharedBounds = {
+      site: 'tickets.example',
+      windows: [{ start: '2026-10-16T19:00:00Z', end: '2026-10-16T21:00:00Z' }],
+      financial: { freeOnly: false, currency: 'USD', maxTotalMinor: 4_500, maxDueNowMinor: 4_500 },
+      until: '2026-10-16T18:00:00Z',
+    };
+    const cardA = renderWatchCard(
+      {
+        id: 'watch-a',
+        site: 'tickets.example',
+        address: 'https://tickets.example/event/1',
+        bounds_json: JSON.stringify(sharedBounds),
+      } as WatchRow,
+      'UTC',
+      () => 'UTC',
+    );
+    const cardB = renderWatchCard(
+      {
+        id: 'watch-b',
+        site: 'tickets.example',
+        address: 'https://tickets.example/event/2',
+        bounds_json: JSON.stringify(sharedBounds),
+      } as WatchRow,
+      'UTC',
+      () => 'UTC',
+    );
+    expect(cardA).toContain('Page: "https://tickets.example/event/1"');
+    expect(cardB).toContain('Page: "https://tickets.example/event/2"');
+    expect(cardA).not.toBe(cardB);
   });
 
   it('never drops authorized windows when a watch exceeds the 2,000-character card limit', async () => {
@@ -524,6 +568,118 @@ describe('wake_to_confirm and upfront-approved wake_to_book lifecycle', () => {
     });
     expect(cancelled).toEqual({ status: 'cancelled', watch_id: watchId });
     expect((await getBrowserWatch(watchId))?.status).toBe('cancelled');
+  });
+
+  it('refuses changing the replay address when rearming a wake_to_book watch, while allowing recapture on the approved page', async () => {
+    const setupSpy = vi.spyOn(watchRuntime, 'prepareGenericWatchSetup').mockResolvedValue(readySetup);
+    const created = await createBrowserWatch(makeContext('req-pin-book'), {
+      site: 'https://tickets.example/event/1',
+      until: '2026-10-25T18:00:00Z',
+      on_match: 'wake_to_book',
+      financial: { currency: 'USD', max_total: '45.00' },
+    });
+    const watchId = String(created.watch_id);
+    const approval = (await getPendingApproval((await getBrowserWatch(watchId))!.approval_id!))!;
+    await handleApprovalsResponse({
+      questionId: approval.approval_id,
+      value: 'approve',
+      userId: 'U_PRINCIPAL',
+      channelType: 'slack',
+      platformId: 'D_PRINCIPAL',
+      threadId: null,
+    });
+
+    // Attempting to rearm with a region captured on /event/2 is refused and preserves /event/1.
+    setupSpy.mockResolvedValueOnce({
+      ...readySetup,
+      address: 'https://tickets.example/event/2',
+      region: {
+        locator: {
+          frameUrl: 'https://tickets.example/event/2',
+          role: 'region',
+          name: 'Slots',
+          nth: 0,
+          landmarks: [],
+        },
+        text: 'Sold out',
+      },
+    });
+    const rejected = await rearmBrowserWatch(makeContext('req-rearm-other-page'), {
+      watch_id: watchId,
+      region: { ref: 'e5', generation: 2 },
+    });
+    expect(rejected).toMatchObject({ status: 'refused', reason: 'address_changed', watch_id: watchId });
+    expect((await getBrowserWatch(watchId))?.address).toBe('https://tickets.example/event/1');
+
+    // Recapturing a region on the approved /event/1 page succeeds.
+    setupSpy.mockResolvedValueOnce({
+      ...readySetup,
+      address: 'https://tickets.example/event/1',
+      region: {
+        locator: {
+          frameUrl: 'https://tickets.example/event/1',
+          role: 'region',
+          name: 'Slots',
+          nth: 0,
+          landmarks: [],
+        },
+        text: 'Sold out',
+      },
+    });
+    const recaptured = await rearmBrowserWatch(makeContext('req-rearm-same-page'), {
+      watch_id: watchId,
+      region: { ref: 'e6', generation: 3 },
+      ignore_text: ['Flash sale'],
+    });
+    expect(recaptured).toMatchObject({ status: 'armed', watch_id: watchId, rearm_count: 1 });
+    expect((await getBrowserWatch(watchId))?.address).toBe('https://tickets.example/event/1');
+  });
+
+  it('does not overwrite a principal approval or pause that commits during rearm baseline refresh', async () => {
+    vi.spyOn(watchRuntime, 'prepareGenericWatchSetup').mockResolvedValue(readySetup);
+
+    // Case 1: rearm starts while awaiting_principal, principal approves mid-refresh -> stays armed.
+    const created = await createBrowserWatch(makeContext('req-race-approve'), {
+      site: 'https://tickets.example/event/1',
+      until: '2026-10-25T18:00:00Z',
+      on_match: 'wake_to_book',
+      financial: { currency: 'USD', max_total: '45.00' },
+    });
+    const watchId = String(created.watch_id);
+    const approval = (await getPendingApproval((await getBrowserWatch(watchId))!.approval_id!))!;
+
+    const refreshSpy = vi.spyOn(watchRuntime, 'refreshWatchBaseline').mockImplementationOnce(async () => {
+      await handleApprovalsResponse({
+        questionId: approval.approval_id,
+        value: 'approve',
+        userId: 'U_PRINCIPAL',
+        channelType: 'slack',
+        platformId: 'D_PRINCIPAL',
+        threadId: null,
+      });
+      return readySetup;
+    });
+
+    const approveRace = await rearmBrowserWatch(makeContext('req-rearm-during-approve'), {
+      watch_id: watchId,
+      ignore_text: ['Promo'],
+    });
+    expect(approveRace).toEqual({ status: 'armed', watch_id: watchId });
+    expect((await getBrowserWatch(watchId))?.status).toBe('armed');
+
+    // Case 2: rearm starts while armed, principal pauses mid-refresh -> stays blocked.
+    refreshSpy.mockImplementationOnce(async () => {
+      const paused = await applyPrincipalWatchAction({ errandId, watchId, op: 'pause' });
+      expect(paused).toEqual({ ok: true, watchId, status: 'blocked' });
+      return readySetup;
+    });
+
+    const pauseRace = await rearmBrowserWatch(makeContext('req-rearm-during-pause'), {
+      watch_id: watchId,
+      ignore_text: ['Ticker'],
+    });
+    expect(pauseRace).toEqual({ status: 'blocked', watch_id: watchId });
+    expect((await getBrowserWatch(watchId))?.status).toBe('blocked');
   });
 });
 
