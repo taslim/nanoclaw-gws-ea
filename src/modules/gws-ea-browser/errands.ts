@@ -443,6 +443,32 @@ async function appendEvent(
   );
 }
 
+export interface DecisionWakeCursor {
+  readonly decidedAt: string | null;
+  readonly id: string;
+}
+
+export interface ExpiredDecisionResult {
+  readonly errand: BrowserErrandRow;
+  readonly decision: BrowserDecisionRow;
+}
+
+export async function resolveErrandJobIds(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+): Promise<readonly string[]> {
+  const ids = new Set<string>([errand.id, errand.thread_id]);
+  if (await db.hasTable('gws_ea_browser_jobs')) {
+    const job = await db.get<{ id: string }>(
+      'SELECT id FROM gws_ea_browser_jobs WHERE id = ? OR thread_id = ? LIMIT 1',
+      errand.id,
+      errand.thread_id,
+    );
+    if (job) ids.add(job.id);
+  }
+  return [...ids];
+}
+
 async function releaseWaitingErrandsForProfile(
   db: DbDriver,
   context: PersistentIdentityContext | null,
@@ -487,23 +513,24 @@ async function closeOpenDecisions(
 
 async function revokePrePressIntents(
   db: DbDriver,
-  errandId: string,
+  jobIds: readonly string[],
   abortReason: string,
   at: string,
 ): Promise<string[]> {
-  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  if (jobIds.length === 0 || !(await db.hasTable('gws_ea_browser_payment_intents'))) return [];
+  const placeholders = jobIds.map(() => '?').join(', ');
   const rows = await db.all<{ id: string }>(
-    `SELECT id FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${PRE_PRESS_PAYMENT_INTENT_STATES_SQL})`,
-    errandId,
+    `SELECT id FROM gws_ea_browser_payment_intents WHERE job_id IN (${placeholders}) AND state IN (${PRE_PRESS_PAYMENT_INTENT_STATES_SQL})`,
+    ...jobIds,
   );
   if (rows.length > 0) {
     await db.run(
       `UPDATE gws_ea_browser_payment_intents
        SET state = 'revoking', cancel_requested = 1, abort_reason = ?, updated_at = ?
-       WHERE job_id = ? AND state IN (${PRE_PRESS_PAYMENT_INTENT_STATES_SQL})`,
+       WHERE job_id IN (${placeholders}) AND state IN (${PRE_PRESS_PAYMENT_INTENT_STATES_SQL})`,
       abortReason,
       at,
-      errandId,
+      ...jobIds,
     );
   }
   return rows.map((row) => row.id);
@@ -572,6 +599,16 @@ export class ErrandControlCoordinator {
     );
   }
 
+  listPendingTerminalTeardowns(limit = 50): Promise<BrowserErrandRow[]> {
+    return this.db.all<BrowserErrandRow>(
+      `SELECT * FROM gws_ea_browser_errands
+       WHERE controller IN ('completed', 'cancelled') AND input_draining = 1
+       ORDER BY updated_at ASC, id ASC
+       LIMIT ?`,
+      limit,
+    );
+  }
+
   async updateErrandLocation(
     errandId: string,
     input: { readonly currentUrl?: string | null; readonly openTabsJson?: string; readonly now?: Date },
@@ -597,6 +634,10 @@ export class ErrandControlCoordinator {
     );
   }
 
+  getDecision(decisionId: string): Promise<BrowserDecisionRow | undefined> {
+    return this.db.get<BrowserDecisionRow>('SELECT * FROM gws_ea_browser_decisions WHERE id = ?', decisionId);
+  }
+
   getOpenDecision(errandId: string): Promise<BrowserDecisionRow | undefined> {
     return this.db.get<BrowserDecisionRow>(
       "SELECT * FROM gws_ea_browser_decisions WHERE errand_id = ? AND status = 'open' LIMIT 1",
@@ -608,20 +649,147 @@ export class ErrandControlCoordinator {
     await this.db.run(
       `UPDATE gws_ea_browser_decisions
        SET wake_delivered_at = ?
-       WHERE id = ? AND status = 'answered' AND wake_delivered_at IS NULL`,
+       WHERE id = ? AND status IN ('answered', 'expired') AND wake_delivered_at IS NULL`,
       now.toISOString(),
       decisionId,
     );
   }
 
-  listUndeliveredAnsweredDecisions(limit = 50): Promise<BrowserDecisionRow[]> {
+  listUndeliveredAnsweredDecisions(limit = 50, after?: DecisionWakeCursor): Promise<BrowserDecisionRow[]> {
+    if (after) {
+      const afterDecidedAt = after.decidedAt ?? '';
+      return this.db.all<BrowserDecisionRow>(
+        `SELECT * FROM gws_ea_browser_decisions
+         WHERE status = 'answered' AND wake_delivered_at IS NULL
+           AND (COALESCE(decided_at, '') > ? OR (COALESCE(decided_at, '') = ? AND id > ?))
+         ORDER BY COALESCE(decided_at, '') ASC, id ASC
+         LIMIT ?`,
+        afterDecidedAt,
+        afterDecidedAt,
+        after.id,
+        limit,
+      );
+    }
     return this.db.all<BrowserDecisionRow>(
       `SELECT * FROM gws_ea_browser_decisions
        WHERE status = 'answered' AND wake_delivered_at IS NULL
-       ORDER BY decided_at ASC, id ASC
+       ORDER BY COALESCE(decided_at, '') ASC, id ASC
        LIMIT ?`,
       limit,
     );
+  }
+
+  listUndeliveredDecisionWakes(limit = 50, after?: DecisionWakeCursor): Promise<BrowserDecisionRow[]> {
+    if (after) {
+      const afterDecidedAt = after.decidedAt ?? '';
+      return this.db.all<BrowserDecisionRow>(
+        `SELECT * FROM gws_ea_browser_decisions
+         WHERE status IN ('answered', 'expired') AND wake_delivered_at IS NULL
+           AND (COALESCE(decided_at, '') > ? OR (COALESCE(decided_at, '') = ? AND id > ?))
+         ORDER BY COALESCE(decided_at, '') ASC, id ASC
+         LIMIT ?`,
+        afterDecidedAt,
+        afterDecidedAt,
+        after.id,
+        limit,
+      );
+    }
+    return this.db.all<BrowserDecisionRow>(
+      `SELECT * FROM gws_ea_browser_decisions
+       WHERE status IN ('answered', 'expired') AND wake_delivered_at IS NULL
+       ORDER BY COALESCE(decided_at, '') ASC, id ASC
+       LIMIT ?`,
+      limit,
+    );
+  }
+
+  async expireOpenDecisions(now: Date = new Date()): Promise<ExpiredDecisionResult[]> {
+    const nowMs = now.getTime();
+    const at = now.toISOString();
+    const candidates = await this.db.all<BrowserDecisionRow>(
+      "SELECT * FROM gws_ea_browser_decisions WHERE status = 'open' AND expires_at IS NOT NULL ORDER BY created_at ASC, id ASC",
+    );
+    const expired: ExpiredDecisionResult[] = [];
+    for (const candidate of candidates) {
+      if (candidate.expires_at === null || Date.parse(candidate.expires_at) > nowMs) continue;
+      const result = await this.expireSingleOpenDecision(candidate.id, nowMs, at, true);
+      if (result) expired.push(result);
+    }
+    return expired;
+  }
+
+  async expireDecisionByApprovalId(
+    approvalId: string,
+    now: Date = new Date(),
+  ): Promise<ExpiredDecisionResult | undefined> {
+    const decision = await this.db.get<BrowserDecisionRow>(
+      "SELECT * FROM gws_ea_browser_decisions WHERE approval_id = ? AND status = 'open' LIMIT 1",
+      approvalId,
+    );
+    if (!decision) return undefined;
+    return this.expireSingleOpenDecision(decision.id, now.getTime(), now.toISOString(), false);
+  }
+
+  private expireSingleOpenDecision(
+    decisionId: string,
+    nowMs: number,
+    at: string,
+    requireDeadlinePassed: boolean,
+  ): Promise<ExpiredDecisionResult | undefined> {
+    return this.db.transaction(async () => {
+      const decision = await this.db.get<BrowserDecisionRow>(
+        "SELECT * FROM gws_ea_browser_decisions WHERE id = ? AND status = 'open'",
+        decisionId,
+      );
+      if (!decision) return undefined;
+      if (requireDeadlinePassed && (decision.expires_at === null || Date.parse(decision.expires_at) > nowMs)) {
+        return undefined;
+      }
+      const errand = await this.getErrand(decision.errand_id);
+      if (!errand) return undefined;
+
+      const updatedDecisionRow = await this.db.run(
+        `UPDATE gws_ea_browser_decisions
+         SET status = 'expired', decided_at = ?, wake_delivered_at = NULL
+         WHERE id = ? AND status = 'open'`,
+        at,
+        decision.id,
+      );
+      if (updatedDecisionRow.changes === 0) return undefined;
+
+      if (errand.controller === 'awaiting_decision') {
+        await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET controller = 'agent', updated_at = ?
+           WHERE id = ? AND controller = 'awaiting_decision'`,
+          at,
+          errand.id,
+        );
+      } else if (errand.controller === 'principal_claiming' && errand.claim_return_to === 'awaiting_decision') {
+        await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET claim_return_to = 'agent', updated_at = ?
+           WHERE id = ? AND controller = 'principal_claiming' AND claim_return_to = 'awaiting_decision'`,
+          at,
+          errand.id,
+        );
+      }
+
+      await appendEvent(
+        this.db,
+        errand.id,
+        errand.control_epoch,
+        'decision_expired',
+        'host',
+        { decision_id: decision.id },
+        at,
+      );
+
+      const updatedErrand = await this.getErrand(errand.id);
+      const updatedDecision = await this.getDecision(decision.id);
+      if (!updatedErrand || !updatedDecision) return undefined;
+      return { errand: updatedErrand, decision: updatedDecision };
+    });
   }
 
   private async mustGetErrand(id: string, op: string): Promise<BrowserErrandRow> {
@@ -856,6 +1024,30 @@ export class ErrandControlCoordinator {
         return { ok: false, reason: 'decision_not_open' };
       }
       if (decision.expires_at !== null && !(Date.parse(decision.expires_at) > nowMs)) {
+        await this.db.run(
+          `UPDATE gws_ea_browser_decisions
+           SET status = 'expired', decided_at = ?, wake_delivered_at = NULL
+           WHERE id = ? AND status = 'open'`,
+          at,
+          decision.id,
+        );
+        await this.db.run(
+          `UPDATE gws_ea_browser_errands
+           SET controller = 'agent', updated_at = ?
+           WHERE id = ? AND control_epoch = ? AND controller = 'awaiting_decision'`,
+          at,
+          errand.id,
+          input.expectedEpoch,
+        );
+        await appendEvent(
+          this.db,
+          errand.id,
+          errand.control_epoch,
+          'decision_expired',
+          'host',
+          { decision_id: decision.id },
+          at,
+        );
         return { ok: false, reason: 'decision_not_open' };
       }
 
@@ -976,10 +1168,19 @@ export class ErrandControlCoordinator {
         } else if (openDecision.expires_at !== null && !(Date.parse(openDecision.expires_at) > nowMs)) {
           await this.db.run(
             `UPDATE gws_ea_browser_decisions
-             SET status = 'expired', decided_at = ?
+             SET status = 'expired', decided_at = ?, wake_delivered_at = NULL
              WHERE id = ? AND status = 'open'`,
             at,
             openDecision.id,
+          );
+          await appendEvent(
+            this.db,
+            errand.id,
+            expectedEpoch,
+            'decision_expired',
+            'host',
+            { decision_id: openDecision.id },
+            at,
           );
           returnTo = 'agent';
         } else {
@@ -1003,6 +1204,14 @@ export class ErrandControlCoordinator {
           openDecisionToRebind.id,
         );
       }
+      await this.db.run(
+        `UPDATE gws_ea_browser_decisions
+         SET control_epoch = ?
+         WHERE errand_id = ? AND status IN ('answered', 'expired') AND wake_delivered_at IS NULL AND control_epoch < ?`,
+        expectedEpoch,
+        errand.id,
+        expectedEpoch,
+      );
       await appendEvent(
         this.db,
         errand.id,
@@ -1032,10 +1241,15 @@ export class ErrandControlCoordinator {
       if (errand.judge_in_flight === 1) return { ok: false, reason: 'judge_in_flight' };
       if (errand.input_draining === 1) return { ok: false, reason: 'input_draining' };
       if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
-        const states = options.scopedPostPress3ds ? PRE_PRESS_PAYMENT_INTENT_STATES_SQL : ALL_ACTIVE_PAYMENT_STATES_SQL;
+        const blockedStates = options.scopedPostPress3ds
+          ? PRE_PRESS_PAYMENT_INTENT_STATES_SQL
+          : ALL_ACTIVE_PAYMENT_STATES_SQL;
+        const jobIds = await resolveErrandJobIds(this.db, errand);
+        const jobPlaceholders = jobIds.map(() => '?').join(', ');
         const activeIntent = await this.db.get<{ id: string }>(
-          `SELECT id FROM gws_ea_browser_payment_intents WHERE job_id = ? AND state IN (${states}) LIMIT 1`,
-          errand.id,
+          `SELECT id FROM gws_ea_browser_payment_intents
+           WHERE job_id IN (${jobPlaceholders}) AND state IN (${blockedStates}) LIMIT 1`,
+          ...jobIds,
         );
         if (activeIntent) return { ok: false, reason: 'active_pre_press_payment', intentId: activeIntent.id };
       }
@@ -1573,7 +1787,7 @@ export class ErrandControlCoordinator {
     errandId: string,
     expectedEpoch: number,
     now: Date = new Date(),
-    options?: { readonly possibleSubmission?: boolean },
+    options?: { readonly possibleSubmission?: boolean; readonly deferTeardown?: boolean },
   ): Promise<HandbackResult> {
     const at = now.toISOString();
     return this.db.transaction(async () => {
@@ -1582,12 +1796,14 @@ export class ErrandControlCoordinator {
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (!PRINCIPAL_HOLD_CONTROLLERS.has(errand.controller)) return { ok: false, reason: 'invalid_state' };
       const nextEpoch = errand.control_epoch + 1;
-      const markPossibleSubmission = options?.possibleSubmission === true && errand.controller === 'principal';
+      const markPossibleSubmission = options?.possibleSubmission === true;
+      const deferTeardown = options?.deferTeardown === true;
       const nextEffectState: BrowserEffectState = markPossibleSubmission ? 'unknown' : errand.effect_state;
       const nextEffectAttemptId: string | null = markPossibleSubmission
         ? `eff-${randomUUID()}`
         : errand.effect_attempt_id;
       const nextEffectProofJson: string | null = markPossibleSubmission ? null : errand.effect_proof_json;
+      const nextProfileLease: PersistentIdentityContext | null = deferTeardown ? errand.principal_profile_lease : null;
 
       const update = await this.db.run(
         `UPDATE gws_ea_browser_errands
@@ -1596,28 +1812,29 @@ export class ErrandControlCoordinator {
              private_mode = 0,
              principal_touched = 0,
              reconciliation_required = 0,
+             input_draining = ?,
              effect_state = ?,
              effect_attempt_id = ?,
              effect_proof_json = ?,
-             principal_profile_lease = NULL,
+             principal_profile_lease = ?,
              hold_expires_at = NULL,
              updated_at = ?
          WHERE id = ? AND control_epoch = ? AND controller = ?`,
         nextEpoch,
+        deferTeardown ? 1 : 0,
         nextEffectState,
         nextEffectAttemptId,
         nextEffectProofJson,
+        nextProfileLease,
         at,
         errand.id,
         expectedEpoch,
         errand.controller,
       );
       if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
-      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
-        this.db,
-        errand.principal_profile_lease,
-        at,
-      );
+      const releasedWaitingErrandIds = deferTeardown
+        ? []
+        : await releaseWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(
         this.db,
         errand.id,
@@ -1630,6 +1847,38 @@ export class ErrandControlCoordinator {
         at,
       );
       return { ok: true, errand: await this.mustGetErrand(errand.id, 'handbackFinished'), releasedWaitingErrandIds };
+    });
+  }
+
+  /** Completes deferred terminal teardown after tabs are verified closed, releasing any retained profile lease. */
+  async completeTerminalTeardown(errandId: string, now: Date = new Date()): Promise<HandbackResult> {
+    const at = now.toISOString();
+    return this.db.transaction(async () => {
+      const errand = await this.getErrand(errandId);
+      if (!errand) return { ok: false, reason: 'not_found' };
+      if (!TERMINAL_CONTROLLERS.has(errand.controller)) return { ok: false, reason: 'invalid_state' };
+      if (errand.input_draining === 0 && errand.principal_profile_lease === null) {
+        return { ok: true, errand, releasedWaitingErrandIds: [] };
+      }
+
+      await this.db.run(
+        `UPDATE gws_ea_browser_errands
+         SET input_draining = 0,
+             principal_profile_lease = NULL,
+             updated_at = ?
+         WHERE id = ? AND controller IN ('completed', 'cancelled')`,
+        at,
+        errand.id,
+      );
+      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
+        this.db,
+        errand.principal_profile_lease,
+        at,
+      );
+      await appendEvent(this.db, errand.id, errand.control_epoch, 'terminal_teardown_completed', 'host', {}, at);
+      const updated = await this.getErrand(errand.id);
+      if (!updated) throw new Error(`Errand ${errand.id} missing after completeTerminalTeardown`);
+      return { ok: true, errand: updated, releasedWaitingErrandIds };
     });
   }
 
@@ -1680,9 +1929,11 @@ export class ErrandControlCoordinator {
       let revokedIntentIds: string[] = [];
       let supersededDecisionIds: string[] = [];
       const cancelledWatchIds: string[] = [];
+      const jobIds = await resolveErrandJobIds(this.db, errand);
+      const jobPlaceholders = jobIds.map(() => '?').join(', ');
 
       if (spendTightened || payToolDisallowed || timeBoundsNarrowed) {
-        revokedIntentIds = await revokePrePressIntents(this.db, errand.id, 'mandate_narrowed', at);
+        revokedIntentIds = await revokePrePressIntents(this.db, jobIds, 'mandate_narrowed', at);
       }
 
       if (tightened) {
@@ -1704,8 +1955,8 @@ export class ErrandControlCoordinator {
         }
         if (await this.db.hasTable('gws_ea_browser_watches')) {
           const activeWatches = await this.db.all<{ id: string; bounds_json: string; on_match?: string }>(
-            "SELECT * FROM gws_ea_browser_watches WHERE job_id = ? AND status IN ('awaiting_principal','armed','checking','triggered','preparing')",
-            errand.id,
+            `SELECT * FROM gws_ea_browser_watches WHERE job_id IN (${jobPlaceholders}) AND status IN ('awaiting_principal','armed','checking','triggered','preparing')`,
+            ...jobIds,
           );
           for (const row of activeWatches) {
             if (!shouldCancelWatchForMandate(row, validated.normalized)) continue;
@@ -1798,6 +2049,8 @@ export class ErrandControlCoordinator {
     readonly expectedEpoch?: number;
     readonly allowedControllers?: ReadonlySet<BrowserErrandController>;
     readonly requireExpiredHold?: boolean;
+    readonly possibleSubmission?: boolean;
+    readonly deferTeardown?: boolean;
     readonly now?: Date;
   }): Promise<
     | {
@@ -1832,6 +2085,15 @@ export class ErrandControlCoordinator {
         return { ok: true, errand, releasedWaitingErrandIds: [], revokedIntentIds: [] };
       }
       const nextEpoch = errand.control_epoch + 1;
+      const markPossibleSubmission = input.possibleSubmission === true && input.isPrincipal === true;
+      const deferTeardown = input.deferTeardown === true;
+      const nextEffectState: BrowserEffectState = markPossibleSubmission ? 'unknown' : errand.effect_state;
+      const nextEffectAttemptId: string | null = markPossibleSubmission
+        ? `eff-${randomUUID()}`
+        : errand.effect_attempt_id;
+      const nextEffectProofJson: string | null = markPossibleSubmission ? null : errand.effect_proof_json;
+      const nextProfileLease: PersistentIdentityContext | null = deferTeardown ? errand.principal_profile_lease : null;
+
       const whereClauses = ['id = ?', 'control_epoch = ?', 'controller = ?'];
       const whereParams: unknown[] = [errand.id, errand.control_epoch, errand.controller];
       if (input.requireExpiredHold) {
@@ -1845,13 +2107,21 @@ export class ErrandControlCoordinator {
              claim_return_to = NULL,
              private_mode = 0,
              judge_in_flight = 0,
-             input_draining = 0,
-             principal_profile_lease = NULL,
+             input_draining = ?,
+             effect_state = ?,
+             effect_attempt_id = ?,
+             effect_proof_json = ?,
+             principal_profile_lease = ?,
              waiting_for_profile = 0,
              hold_expires_at = NULL,
              updated_at = ?
          WHERE ${whereClauses.join(' AND ')}`,
         nextEpoch,
+        deferTeardown ? 1 : 0,
+        nextEffectState,
+        nextEffectAttemptId,
+        nextEffectProofJson,
+        nextProfileLease,
         at,
         ...whereParams,
       );
@@ -1859,22 +2129,31 @@ export class ErrandControlCoordinator {
         return { ok: false, code: 'stale_epoch', message: 'Browser errand state changed concurrently' };
       }
       await closeOpenDecisions(this.db, errand.id, 'withdrawn', at);
-      const revokedIntentIds = await revokePrePressIntents(this.db, errand.id, 'errand_cancelled', at);
+      const jobIds = await resolveErrandJobIds(this.db, errand);
+      const jobPlaceholders = jobIds.map(() => '?').join(', ');
+      const revokedIntentIds = await revokePrePressIntents(this.db, jobIds, 'errand_cancelled', at);
       if (await this.db.hasTable('gws_ea_browser_jobs')) {
-        await this.db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, errand.id);
+        await this.db.run(
+          `UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id IN (${jobPlaceholders})`,
+          at,
+          ...jobIds,
+        );
       }
-      const releasedWaitingErrandIds = await releaseWaitingErrandsForProfile(
-        this.db,
-        errand.principal_profile_lease,
-        at,
-      );
+      const releasedWaitingErrandIds = deferTeardown
+        ? []
+        : await releaseWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       await appendEvent(
         this.db,
         errand.id,
         nextEpoch,
         'errand_cancelled',
         input.isPrincipal ? 'principal' : input.callerAgentGroupId,
-        { revoked_intent_ids: revokedIntentIds },
+        {
+          revoked_intent_ids: revokedIntentIds,
+          ...(markPossibleSubmission
+            ? { prior_effect_state: errand.effect_state, effect_attempt_id: nextEffectAttemptId }
+            : {}),
+        },
         at,
       );
       return {

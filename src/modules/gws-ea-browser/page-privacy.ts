@@ -64,8 +64,22 @@ const SHARED_FIELD_HELPERS_SOURCE = `
     ]
       .filter(Boolean)
       .join(' ');
+  const squash = (text) => (text || '').replace(/\\s+/gu, ' ').trim();
   const labelsOf = (element) =>
-    element.labels ? Array.from(element.labels, (label) => label.textContent || '').join(' ') : '';
+    element.labels ? squash(Array.from(element.labels, (label) => label.textContent || '').join(' ')) : '';
+  const labelledByOf = (element) => {
+    const root = typeof element.getRootNode === 'function' ? element.getRootNode() : null;
+    if (!root || typeof root.getElementById !== 'function') return '';
+    return squash(
+      (element.getAttribute ? element.getAttribute('aria-labelledby') || '' : '')
+        .split(/\\s+/u)
+        .filter(Boolean)
+        .map((id) => root.getElementById(id))
+        .filter(Boolean)
+        .map((node) => squash(node.textContent))
+        .join(' '),
+    );
+  };
   const nativeValueDescriptor = (element) => {
     if (element instanceof HTMLInputElement) return Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
     if (element instanceof HTMLTextAreaElement)
@@ -80,18 +94,67 @@ const SHARED_FIELD_HELPERS_SOURCE = `
     const value = desc.get.call(element);
     return typeof value === 'string' ? value : '';
   };
+  const readNativeFieldValues = (element) => {
+    if (element instanceof HTMLSelectElement) {
+      const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
+      const selectedDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')
+          : undefined;
+      const optionValueDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'value')
+          : undefined;
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        !optionValueDesc ||
+        typeof optionValueDesc.get !== 'function'
+      ) {
+        return [];
+      }
+      const collected = [];
+      for (const option of Array.from(optionsDesc.get.call(element))) {
+        if (!selectedDesc.get.call(option)) continue;
+        const value = optionValueDesc.get.call(option);
+        if (typeof value === 'string' && value !== '') collected.push(value);
+      }
+      return collected;
+    }
+    const value = readNativeFieldValue(element);
+    return value ? [value] : [];
+  };
   const clearNativeFieldValue = (element) => {
     if (element instanceof HTMLSelectElement) {
       const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
-      const selectedDesc = Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected');
+      const selectedDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')
+          : undefined;
       const selectedIndexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
-      const options =
-        optionsDesc && typeof optionsDesc.get === 'function' ? Array.from(optionsDesc.get.call(element)) : [];
-      for (const option of options) {
-        if (selectedDesc && typeof selectedDesc.set === 'function') selectedDesc.set.call(option, false);
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        typeof selectedDesc.set !== 'function' ||
+        !selectedIndexDesc ||
+        typeof selectedIndexDesc.get !== 'function' ||
+        typeof selectedIndexDesc.set !== 'function'
+      ) {
+        return false;
       }
-      if (selectedIndexDesc && typeof selectedIndexDesc.set === 'function') selectedIndexDesc.set.call(element, -1);
-      return readNativeFieldValue(element) === '';
+      const options = Array.from(optionsDesc.get.call(element));
+      for (const option of options) {
+        selectedDesc.set.call(option, false);
+      }
+      selectedIndexDesc.set.call(element, -1);
+      const remainingSelected = Array.from(optionsDesc.get.call(element)).some((option) =>
+        Boolean(selectedDesc.get.call(option)),
+      );
+      return !remainingSelected && selectedIndexDesc.get.call(element) === -1 && readNativeFieldValue(element) === '';
     }
     const desc = nativeValueDescriptor(element);
     if (!desc || typeof desc.set !== 'function') return false;
@@ -113,9 +176,9 @@ const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fiel
   const out = [];
   for (const field of fields) {
     if (!isField(field)) continue;
-    const value = readNativeFieldValue(field);
-    if (!value) continue;
-    const said = [describe(field), labelsOf(field)].join(' ');
+    const fieldValues = readNativeFieldValues(field);
+    if (fieldValues.length === 0) continue;
+    const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
     const sensitive =
       isMasked(field) ||
       isCredential(field) ||
@@ -123,7 +186,9 @@ const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fiel
       isCardEntry(field, said) ||
       READ_SECRET_HINT.test(said) ||
       (isTakeover && paymentFrame && textEntry(field));
-    if (sensitive) out.push(value);
+    if (sensitive) {
+      for (const value of fieldValues) out.push(value);
+    }
   }
   return out;
 }`;
@@ -135,9 +200,9 @@ const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
   let allCleared = true;
   for (const field of fields) {
     if (!isField(field)) continue;
-    const value = readNativeFieldValue(field);
-    if (!value) continue;
-    const said = [describe(field), labelsOf(field)].join(' ');
+    const fieldValues = readNativeFieldValues(field);
+    if (fieldValues.length === 0) continue;
+    const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
     const isTakeoverSecret =
       isCardEntry(field, said) ||
       isCredential(field) ||
@@ -145,7 +210,7 @@ const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
       (paymentFrame && textEntry(field)) ||
       (textEntry(field) && (isOneTimeCode(field) || TAKEOVER_SECRET_HINT.test(said)));
     if (!isTakeoverSecret) continue;
-    values.push(value);
+    for (const value of fieldValues) values.push(value);
     if (clearNativeFieldValue(field)) {
       clearedCount += 1;
     } else {

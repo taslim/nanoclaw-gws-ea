@@ -105,8 +105,7 @@ export function resolveKeyDescriptor(rawKey: unknown): KeyDescriptor | undefined
     const codePoint = rawKey.codePointAt(0) ?? 0;
     if (codePoint >= 0x21 && codePoint <= 0x7e) {
       const upper = rawKey.toUpperCase();
-      const vk =
-        (upper >= 'A' && upper <= 'Z') || (upper >= '0' && upper <= '9') ? (upper.codePointAt(0) ?? 0) : codePoint;
+      const vk = (upper >= 'A' && upper <= 'Z') || (upper >= '0' && upper <= '9') ? (upper.codePointAt(0) ?? 0) : 0;
       const domCode =
         upper >= 'A' && upper <= 'Z' ? `Key${upper}` : upper >= '0' && upper <= '9' ? `Digit${upper}` : '';
       return { key: rawKey, code: domCode, windowsVirtualKeyCode: vk, text: rawKey };

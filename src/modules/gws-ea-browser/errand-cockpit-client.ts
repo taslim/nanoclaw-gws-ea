@@ -16,7 +16,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   const connectingLabel = $('takeover-connecting-label'), toastEl = $('takeover-toast');
   const overlay = $('takeover-overlay'), overlayTitle = $('takeover-overlay-title');
   const overlayMessage = $('takeover-overlay-message'), overlayAction = $('takeover-overlay-action');
-  const backBtn = $('takeover-back'), reloadBtn = $('takeover-reload');
+  const backBtns = $$('#takeover-back, [data-mobile-back]'), reloadBtns = $$('#takeover-reload, [data-mobile-reload]');
   const panToggle = $('takeover-pan-toggle'), zoomPill = $('takeover-zoom-pill');
   const inputDock = $('takeover-input-dock'), keysCloseBtn = $('takeover-keys-close');
   const textForm = $('takeover-text-form'), textInput = $('takeover-text-input');
@@ -65,9 +65,11 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let currentUrl = root.dataset.currentUrl || '';
   let disposed = false;
   let currentWs;
+  let wsGeneration = 0;
   let reconnectTimer;
   let reconnectAttempt = 0;
   let statusPollTimer;
+  let statusGeneration = 0;
   let statusPollDelayMs = 2000;
   let toastTimer;
   let actionInFlight = false;
@@ -79,6 +81,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let pendingFrame = null;
   let bufferedFrameMeta = null;
   let displayedFrameMeta = null;
+  let displayedView = null;
   let zoomMode = 'fit';
   let customScale = 1;
   let panMode = false;
@@ -90,6 +93,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   let activeSelectId = '';
   let activeSelectMultiple = false;
   let activeFocusTrapEl = null;
+  const modalOpeners = new WeakMap();
 
   const frameBuffer = document.createElement('canvas');
   frameBuffer.width = 1280;
@@ -127,6 +131,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function clearStatusPoll() {
+    statusGeneration += 1;
     if (statusPollTimer !== undefined) {
       clearTimeout(statusPollTimer);
       statusPollTimer = undefined;
@@ -170,15 +175,21 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   async function refreshStatusFromServer() {
+    const gen = ++statusGeneration;
     try {
       const res = await fetch(basePath + '/status', {
         method: 'GET',
         credentials: 'same-origin',
         cache: 'no-store',
       });
-      if (!res.ok) return null;
+      if (disposed || gen !== statusGeneration) return { stale: true, data: null };
+      if (!res.ok) return { stale: false, data: null };
       const data = await res.json();
-      if (!data || typeof data !== 'object') return null;
+      if (disposed || gen !== statusGeneration) return { stale: true, data: null };
+      if (!data || typeof data !== 'object') return { stale: false, data: null };
+      if (typeof data.controlEpoch === 'number' && data.controlEpoch < controlEpoch) {
+        return { stale: true, data: null };
+      }
       if (typeof data.controller === 'string') controller = data.controller;
       if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
       if (controller !== 'principal') role = 'watch';
@@ -192,10 +203,10 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (data.live === false) noLiveTab = true;
       else if (data.live === true) noLiveTab = false;
       updateModeChrome();
-      maybeOpenPendingPaymentModal();
-      return data;
+      syncPendingPaymentModal();
+      return { stale: false, data };
     } catch {
-      return null;
+      return { stale: disposed || gen !== statusGeneration, data: null };
     }
   }
 
@@ -208,9 +219,20 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     openModal(paymentModal);
   }
 
-  function maybeOpenPendingPaymentModal() {
-    if (controller === 'principal_claiming' && pendingPaymentAmount && paymentModal && paymentModal.hidden) {
-      openPendingPaymentModal(pendingPaymentAmount);
+  function syncPendingPaymentModal() {
+    if (!paymentModal) return;
+    if (controller === 'principal_claiming' && pendingPaymentAmount) {
+      if (paymentModal.hidden) {
+        openPendingPaymentModal(pendingPaymentAmount);
+      } else if (paymentMessage) {
+        paymentMessage.textContent =
+          'A Link payment (' + pendingPaymentAmount + ') is waiting on this checkout. Cancel it before taking manual control?';
+      }
+    } else {
+      pendingPaymentAmount = '';
+      if (!paymentModal.hidden) {
+        closeModal(paymentModal);
+      }
     }
   }
 
@@ -220,25 +242,63 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       .filter((el) => !el.hidden && el.offsetParent !== null);
   }
 
-  function openModal(el) {
+  function isVisibleFocusable(el) {
+    if (!(el instanceof HTMLElement) || !el.isConnected || el.hidden) return false;
+    if (el === document.body || el === document.documentElement || el.tabIndex < 0) return false;
+    if ('disabled' in el && el.disabled) return false;
+    if (el.closest('[hidden]')) return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    return el.getClientRects().length > 0;
+  }
+
+  function localFocusFallback() {
+    for (const btn of actionsToggleBtns) {
+      if (isVisibleFocusable(btn)) return btn;
+    }
+    if (isVisibleFocusable(primaryActionBtn)) return primaryActionBtn;
+    return null;
+  }
+
+  function openModal(el, opener) {
     if (!el) return;
-    if (activeFocusTrapEl && activeFocusTrapEl !== el) closeModal(activeFocusTrapEl);
+    const trigger =
+      opener instanceof HTMLElement
+        ? opener
+        : document.activeElement instanceof HTMLElement && !el.contains(document.activeElement)
+          ? document.activeElement
+          : null;
+    if (activeFocusTrapEl && activeFocusTrapEl !== el) closeModal(activeFocusTrapEl, false);
+    if (trigger) modalOpeners.set(el, trigger);
     el.hidden = false;
     activeFocusTrapEl = el;
     const focusables = focusableInside(el);
     if (focusables[0] instanceof HTMLElement) focusables[0].focus();
   }
 
-  function closeModal(el) {
+  function closeModal(el, restoreFocus = true) {
     if (!el) return;
+    const opener = modalOpeners.get(el);
+    modalOpeners.delete(el);
     el.hidden = true;
     if (el === selectModal) activeSelectId = '';
-    if (activeFocusTrapEl === el) { activeFocusTrapEl = null; canvas.focus(); }
+    if (activeFocusTrapEl === el) {
+      activeFocusTrapEl = null;
+      if (!restoreFocus) return;
+      if (isVisibleFocusable(opener)) {
+        opener.focus();
+      } else if (el === actionsSheet || el === finishConfirmModal || el === paymentModal) {
+        const fallback = localFocusFallback();
+        if (fallback) fallback.focus();
+        else canvas.focus();
+      } else {
+        canvas.focus();
+      }
+    }
   }
 
   function closeControlOverlays() {
     closeModal(selectModal);
-    closeModal(paymentModal);
     closeModal(actionsSheet);
     closeModal(finishConfirmModal);
   }
@@ -406,6 +466,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     const sw = (viewW / frameW) * frameBuffer.width;
     const sh = (viewH / frameH) * frameBuffer.height;
     ctx.drawImage(frameBuffer, sx, sy, sw, sh, dx, dy, dw, dh);
+    displayedView = { cssW, cssH, drawX, drawY, drawW, drawH, panX, panY, viewW, viewH, frameW, frameH };
     if (bufferedFrameMeta) displayedFrameMeta = bufferedFrameMeta;
   }
 
@@ -414,12 +475,41 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     renderRafId = requestAnimationFrame(() => { renderRafId = undefined; if (!disposed) renderFrame(); });
   }
 
+  function renderFrameNow() {
+    if (renderRafId !== undefined) {
+      cancelAnimationFrame(renderRafId);
+      renderRafId = undefined;
+    }
+    if (!disposed && hasFrame) {
+      renderFrame();
+    }
+  }
+
   function mapClientToChrome(clientX, clientY) {
-    const { rect, drawX, drawY, drawW, drawH, viewW, viewH } = viewMetrics();
+    const rect = canvas.getBoundingClientRect();
+    const view = displayedView;
+    if (!view || view.drawW <= 0 || view.drawH <= 0) {
+      const m = viewMetrics();
+      if (m.drawW <= 0 || m.drawH <= 0) return { x: 0, y: 0 };
+      const normX = clamp((clientX - rect.left - m.drawX) / m.drawW, 0, 1);
+      const normY = clamp((clientY - rect.top - m.drawY) / m.drawH, 0, 1);
+      return {
+        x: clamp(Math.round(panX + normX * m.viewW), 0, frameW),
+        y: clamp(Math.round(panY + normY * m.viewH), 0, frameH),
+      };
+    }
+    const scaleX = view.cssW > 0 && rect.width > 0 ? rect.width / view.cssW : 1;
+    const scaleY = view.cssH > 0 && rect.height > 0 ? rect.height / view.cssH : 1;
+    const drawX = view.drawX * scaleX;
+    const drawY = view.drawY * scaleY;
+    const drawW = view.drawW * scaleX;
+    const drawH = view.drawH * scaleY;
     if (drawW <= 0 || drawH <= 0) return { x: 0, y: 0 };
+    const normX = clamp((clientX - rect.left - drawX) / drawW, 0, 1);
+    const normY = clamp((clientY - rect.top - drawY) / drawH, 0, 1);
     return {
-      x: clamp(Math.round(panX + clamp((clientX - rect.left - drawX) / drawW, 0, 1) * viewW), 0, frameW),
-      y: clamp(Math.round(panY + clamp((clientY - rect.top - drawY) / drawH, 0, 1) * viewH), 0, frameH),
+      x: clamp(Math.round(view.panX + normX * view.viewW), 0, view.frameW),
+      y: clamp(Math.round(view.panY + normY * view.viewH), 0, view.frameH),
     };
   }
 
@@ -428,8 +518,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     decoding = true;
     const frameItem = pendingFrame;
     pendingFrame = null;
+    let bitmap = null;
     try {
-      const bitmap = await createImageBitmap(frameItem.blob);
+      bitmap = await createImageBitmap(frameItem.blob);
+      if (disposed || frameItem.wsGen !== wsGeneration) {
+        return;
+      }
       if (frameBufferCtx) {
         if (frameBuffer.width !== bitmap.width || frameBuffer.height !== bitmap.height) {
           frameBuffer.width = bitmap.width;
@@ -441,15 +535,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         if (connectingLabel) connectingLabel.hidden = true;
         scheduleRender();
       }
-      bitmap.close();
       if (frameItem.meta && frameItem.meta.seq > 0) {
         sendWs({ type: 'frame_ack', seq: frameItem.meta.seq });
       }
     } catch {
       // ignore corrupt frame
     } finally {
+      if (bitmap) bitmap.close();
       decoding = false;
-      if (pendingFrame) void decodeLatestBlob();
+      if (!disposed && pendingFrame) void decodeLatestBlob();
     }
   }
 
@@ -509,7 +603,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         ...(customText ? { customText } : {}),
       });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed decision status.');
         return;
       }
@@ -527,11 +621,12 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   function scheduleStatusPoll(delayMs) {
     clearStatusPoll();
     if (disposed || controller === 'completed' || controller === 'cancelled') return;
+    const scheduledGen = statusGeneration;
     statusPollTimer = setTimeout(async () => {
       statusPollTimer = undefined;
-      if (disposed) return;
-      const data = await refreshStatusFromServer();
-      if (disposed) return;
+      if (disposed || scheduledGen !== statusGeneration) return;
+      const { stale, data } = await refreshStatusFromServer();
+      if (disposed || stale) return;
       if (controller === 'completed' || controller === 'cancelled') return;
       if (data && data.live === true) {
         noLiveTab = false;
@@ -583,6 +678,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         // ignore
       }
     }
+    const gen = ++wsGeneration;
     incomingFrameMeta = null;
     pendingFrame = null;
     const modeQuery = requestedMode === 'control' ? '?mode=control' : '?mode=watch';
@@ -592,17 +688,17 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     currentWs = ws;
 
     ws.addEventListener('open', () => {
-      if (disposed || currentWs !== ws) return;
+      if (disposed || currentWs !== ws || gen !== wsGeneration) return;
       incomingFrameMeta = null;
       pendingFrame = null;
     });
 
     ws.addEventListener('message', (event) => {
-      if (currentWs !== ws) return;
+      if (disposed || currentWs !== ws || gen !== wsGeneration) return;
       if (event.data instanceof Blob) {
         const meta = incomingFrameMeta;
         incomingFrameMeta = null;
-        pendingFrame = { blob: event.data, meta };
+        pendingFrame = { blob: event.data, meta, wsGen: gen };
         void decodeLatestBlob();
         return;
       }
@@ -621,12 +717,14 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           };
           break;
         case 'errand_state':
+          statusGeneration += 1;
           if (typeof msg.controller === 'string') controller = msg.controller;
           if (typeof msg.controlEpoch === 'number') controlEpoch = msg.controlEpoch;
           if (typeof msg.role === 'string') role = msg.role === 'control' ? 'control' : 'watch';
           pausedForPrivacy = Boolean(msg.pausedForPrivacy);
           if (controller !== 'principal_claiming') pendingPaymentAmount = '';
           if (role !== 'control') closeControlOverlays();
+          syncPendingPaymentModal();
           if (msg.live === false) {
             enterNoLiveTabState();
           } else {
@@ -639,7 +737,9 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           if (hostEl && typeof msg.host === 'string') hostEl.textContent = msg.host;
           if (pathEl && typeof msg.path === 'string') pathEl.textContent = msg.path;
           if (typeof msg.url === 'string') currentUrl = msg.url;
-          if (backBtn instanceof HTMLButtonElement) backBtn.disabled = !msg.canGoBack;
+          for (const btn of backBtns) {
+            if (btn instanceof HTMLButtonElement) btn.disabled = !msg.canGoBack;
+          }
           if (Array.isArray(msg.tabs)) renderTabs(msg.tabs);
           break;
         case 'mask':
@@ -671,22 +771,27 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           }
           break;
         case 'replaced':
+          statusGeneration += 1;
           role = 'watch';
           pausedForPrivacy = true;
+          pendingPaymentAmount = '';
           closeControlOverlays();
+          syncPendingPaymentModal();
           updateModeChrome();
           break;
         case 'ended':
           clearStatusPoll();
           controller = msg.status === 'cancelled' ? 'cancelled' : 'completed';
+          pendingPaymentAmount = '';
           closeControlOverlays();
+          syncPendingPaymentModal();
           updateModeChrome();
           break;
       }
     });
 
     ws.addEventListener('close', (ev) => {
-      if (disposed || currentWs !== ws) return;
+      if (disposed || currentWs !== ws || gen !== wsGeneration) return;
       incomingFrameMeta = null;
       pendingFrame = null;
       if (ev.code === 4410 || ev.code === 4401) {
@@ -785,11 +890,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
   }
 
   function enterPrincipalControl(data) {
+    statusGeneration += 1;
     if (typeof data.controlEpoch === 'number') controlEpoch = data.controlEpoch;
     pendingPaymentAmount = '';
     controller = 'principal';
     role = 'control';
     pausedForPrivacy = false;
+    syncPendingPaymentModal();
     updateModeChrome();
     connect('control');
   }
@@ -806,14 +913,18 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       if (controller !== 'principal') role = 'watch';
       changed = true;
     }
-    if (changed) updateModeChrome();
+    if (changed) {
+      statusGeneration += 1;
+      syncPendingPaymentModal();
+      updateModeChrome();
+    }
   }
 
   async function requestClaim(btn) {
     await withActionLock(btn, async () => {
       const res = await postJson('/claim', { epoch: controlEpoch });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
@@ -823,6 +934,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
         return;
       }
       if (res.data.status === 'confirm_cancel_payment') {
+        statusGeneration += 1;
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
         controller = 'principal_claiming';
         pendingPaymentAmount = res.data.amountLabel || 'pending';
@@ -840,12 +952,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     await withActionLock(btn, async () => {
       const res = await postJson('/claim-abort', { epoch: controlEpoch });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
       closeModal(paymentModal);
       if (res.ok) {
+        statusGeneration += 1;
         pendingPaymentAmount = '';
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
         if (typeof res.data.controller === 'string') controller = res.data.controller;
@@ -861,7 +974,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     await withActionLock(btn, async () => {
       const res = await postJson(path, { epoch: controlEpoch });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
@@ -878,7 +991,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     await withActionLock(btn, async () => {
       const res = await postJson('/handback', { epoch: controlEpoch, mode });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
@@ -890,6 +1003,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
       closeModal(actionsSheet);
       closeModal(finishConfirmModal);
       if (mode === 'continue') {
+        statusGeneration += 1;
         role = 'watch';
         controller = 'reconciling';
         if (typeof res.data.controlEpoch === 'number') controlEpoch = res.data.controlEpoch;
@@ -926,7 +1040,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     void withActionLock(paymentCancelConfirmBtn, async () => {
       const res = await postJson('/claim-confirm', { epoch: controlEpoch });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
@@ -948,11 +1062,15 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   for (const btn of actionsToggleBtns) {
     if (actionsSheet) {
-      btn.addEventListener('click', () => openModal(actionsSheet));
+      btn.addEventListener('click', () => openModal(actionsSheet, btn));
     }
   }
   on(actionsCloseBtn, 'click', () => closeModal(actionsSheet));
-  on(finishedBtn, 'click', () => { closeModal(actionsSheet); openModal(finishConfirmModal); });
+  on(finishedBtn, 'click', () => {
+    const sheetOpener = actionsSheet ? modalOpeners.get(actionsSheet) : null;
+    closeModal(actionsSheet, false);
+    openModal(finishConfirmModal, sheetOpener);
+  });
   on(finishConfirmBtn, 'click', () => void requestHandback('finished', finishConfirmBtn));
   on(finishBackBtn, 'click', () => closeModal(finishConfirmModal));
   on(keepPausedBtn, 'click', () => void requestHandback('keep_paused', keepPausedBtn));
@@ -961,7 +1079,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     void withActionLock(openPrincipalBtn, async () => {
       const res = await postJson('/open-principal', { url: currentUrl });
       if (res.networkError) {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Connection lost — refreshed session status.');
         return;
       }
@@ -1021,7 +1139,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     event.preventDefault();
     const modalId = fileModal?.dataset.modalId || '';
     if (!modalId || !(fileInput instanceof HTMLInputElement) || !fileInput.files || !fileInput.files.length) return;
-    const submitBtn = fileForm.querySelector('button[type="submit"]');
+    const submitBtn = fileForm.querySelectorAll('button[type="submit"]')[0] || null;
     void withActionLock(submitBtn instanceof HTMLButtonElement ? submitBtn : null, async () => {
       const formData = new FormData();
       formData.append('modalId', modalId);
@@ -1034,14 +1152,16 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
           body: formData,
         });
         if (res.ok) {
-          if (fileModal) fileModal.dataset.modalId = '';
-          closeModal(fileModal);
+          if (fileModal && fileModal.dataset.modalId === modalId) {
+            fileModal.dataset.modalId = '';
+            closeModal(fileModal);
+          }
           showToast('File selected.');
         } else {
           showToast('Could not upload file (check 25 MB limit).');
         }
       } catch {
-        await refreshStatusFromServer();
+        void refreshStatusFromServer();
         showToast('Upload failed due to a network error. Please try again.');
       }
     });
@@ -1291,16 +1411,22 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     for (const t of keysToggles) t.setAttribute('aria-expanded', 'false');
     canvas.focus();
   });
-  on(backBtn, 'click', () => sendWs({ type: 'back' }));
-  on(reloadBtn, 'click', () => sendWs({ type: 'reload' }));
-  on(zoomPill, 'click', () => { zoomMode = 'fit'; customScale = 1; panX = 0; panY = 0; scheduleRender(); });
+  for (const btn of backBtns) on(btn, 'click', () => {
+    if (actionsSheet && !actionsSheet.hidden && actionsSheet.contains(btn)) closeModal(actionsSheet);
+    sendWs({ type: 'back' });
+  });
+  for (const btn of reloadBtns) on(btn, 'click', () => {
+    if (actionsSheet && !actionsSheet.hidden && actionsSheet.contains(btn)) closeModal(actionsSheet);
+    sendWs({ type: 'reload' });
+  });
+  on(zoomPill, 'click', () => { zoomMode = 'fit'; customScale = 1; panX = 0; panY = 0; renderFrameNow(); });
   for (const btn of zoomButtons) on(btn, 'click', () => {
     const next = btn.getAttribute('data-zoom') || 'fit';
     zoomMode = next;
     customScale = next === '2' ? 2 : 1;
     for (const z of zoomButtons) z.setAttribute('aria-pressed', z === btn ? 'true' : 'false');
     if (panToggle) panToggle.hidden = next === 'fit';
-    scheduleRender();
+    renderFrameNow();
   });
   on(panToggle, 'click', () => {
     panMode = !panMode;
@@ -1316,12 +1442,13 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
 
   window.addEventListener('pagehide', () => {
     disposed = true;
+    wsGeneration += 1;
     clearStatusPoll();
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
     if (currentWs) currentWs.close(1000, 'Page closed');
   });
 
   updateModeChrome();
-  maybeOpenPendingPaymentModal();
+  syncPendingPaymentModal();
   connect(role);
 `;

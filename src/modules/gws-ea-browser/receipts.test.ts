@@ -39,6 +39,8 @@ import {
   canonicalAllowedReceiptAttachmentMime,
   composeForwardedReceiptMime,
   forwardPrivateReceiptToPrincipal,
+  splitMultipartParts,
+  splitRawMimeMessage,
   type BrowserReceiptDbRow,
 } from '../gws-ea-inbox/receipt-forward.js';
 import { loadRoutingContext, routeMail } from '../gws-ea-inbox/route-mail.js';
@@ -56,6 +58,7 @@ import {
   hasReceiptInScope,
   interceptBrowserReceiptMail,
   listUnmatchedReceipts,
+  pruneExpiredUnmatchedReceipts,
   readReceiptAttachmentFile,
   RECEIPT_FILE_CSP,
   RECEIPT_PREVIEW_CSP,
@@ -2024,5 +2027,732 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     expect(fallbackOut).not.toContain('<script>bad()</script>');
     expect(fallbackOut).toContain('Order #9921 confirmed for Lagos Jazz Night.');
     expect(fallbackOut).toContain(`https://${HOST}/browser/errand-nest-1`);
+  });
+
+  it('recognizes MIME boundaries only on RFC 2046 delimiter lines with permitted trailing whitespace', () => {
+    const boundary = 'b_42';
+    const rawBody = Buffer.from(
+      [
+        `--${boundary} \t `,
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        `Keep inline mention of --${boundary} in the middle of a line.`,
+        `--${boundary}_extended is also ordinary text, not a boundary.`,
+        'Final confirmation line stays intact.',
+        `--${boundary}\t`,
+        'Content-Type: text/html; charset=UTF-8',
+        '',
+        `<p>Inline --${boundary}-- text stays intact too.</p>`,
+        `--${boundary}--  `,
+      ].join('\r\n'),
+      'utf8',
+    );
+    const parts = splitMultipartParts(rawBody, boundary);
+    expect(parts).toHaveLength(2);
+    expect(parts[0]!.bodyBytes.toString('utf8')).toContain('Final confirmation line stays intact.');
+    expect(parts[0]!.bodyBytes.toString('utf8')).toContain(`--${boundary}_extended`);
+    expect(parts[1]!.bodyBytes.toString('utf8')).toContain(`Inline --${boundary}-- text stays intact too.`);
+  });
+
+  it('keeps failed receipt removals tracked and retryable in quota eviction and expiry pruning', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-rm-fail',
+      threadId: 'thr-rm-fail',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Removal failure errand',
+      goal: 'Test rm failures',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-rm-fail', { currentUrl: 'https://tix.example/order' });
+
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+    const pdfA = Buffer.alloc(1_800, 0x41);
+    const { gmail } = makeFakeGmail(new Map());
+    const firstMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-rm-first',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'First receipt',
+        text: 'Order confirmed',
+        html: '<p>First receipt</p>',
+        authHeader: auth,
+        attachments: [{ filename: 'first.pdf', mimeType: 'application/pdf', bytes: pdfA }],
+      }),
+    );
+    const firstOutcome = await interceptBrowserReceiptMail({
+      mail: firstMail,
+      verdict: authenticateSender(firstMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 3_500,
+    });
+    expect(firstOutcome.kind).toBe('captured');
+    if (firstOutcome.kind !== 'captured') throw new Error('expected captured');
+    const firstBefore = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      firstOutcome.receiptId,
+    );
+    const firstAtt = (JSON.parse(firstBefore!.attachments_json) as ReceiptAttachmentMeta[])[0]!;
+    expect(firstBefore!.disk_bytes).toBeGreaterThanOrEqual(pdfA.byteLength);
+
+    // Second receipt needs eviction, but rm fails: first receipt stays tracked and second declines staging.
+    const secondMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-rm-second',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Second receipt',
+        text: 'Order confirmed',
+        html: '<p>Second receipt</p>',
+        authHeader: auth,
+        attachments: [{ filename: 'second.pdf', mimeType: 'application/pdf', bytes: Buffer.alloc(1_800, 0x42) }],
+      }),
+    );
+    const secondOutcome = await interceptBrowserReceiptMail({
+      mail: secondMail,
+      verdict: authenticateSender(secondMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:05:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 3_500,
+      removeDir: async () => {
+        throw new Error('EBUSY');
+      },
+    });
+    expect(secondOutcome.kind).toBe('captured');
+    if (secondOutcome.kind !== 'captured') throw new Error('expected captured');
+
+    const firstAfter = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      firstOutcome.receiptId,
+    );
+    expect(firstAfter!.disk_bytes).toBe(firstBefore!.disk_bytes);
+    expect(firstAfter!.sanitized_html_path).toBe(firstBefore!.sanitized_html_path);
+    expect(
+      await readReceiptAttachmentFile('errand-rm-fail', firstOutcome.receiptId, firstAtt.id, tmpRoot),
+    ).toBeDefined();
+
+    const secondRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      secondOutcome.receiptId,
+    );
+    expect(secondRow!.disk_bytes).toBe(0);
+    expect(secondRow!.sanitized_html_path).toBeNull();
+    expect((JSON.parse(secondRow!.attachments_json) as ReceiptAttachmentMeta[])[0]!.savedLocally).toBe(false);
+
+    // Expiry pruning also keeps a row tracked when directory removal fails, then deletes once removal succeeds.
+    const expiredDir = path.join(tmpRoot, 'receipts', 'rcpt-exp-rm-1');
+    fs.mkdirSync(expiredDir, { recursive: true });
+    const expiredRawPath = path.join(expiredDir, 'raw.eml');
+    fs.writeFileSync(expiredRawPath, 'raw');
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, raw_mime_path, raw_mime_bytes, disk_bytes,
+         scrubbed_text, created_at, expires_at
+       ) VALUES ('rcpt-exp-rm-1', NULL, 'unmatched', 'gm-exp-rm-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Expired', '2026-11-01T00:00:00.000Z', ?, 3, 3, '',
+         '2026-11-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+      expiredRawPath,
+    );
+    const pruneNow = new Date('2026-12-13T15:10:00.000Z');
+    expect(
+      await pruneExpiredUnmatchedReceipts(pruneNow, tmpRoot, async () => {
+        throw new Error('EACCES');
+      }),
+    ).toBe(0);
+    expect(await db.get('SELECT id FROM gws_ea_browser_receipts WHERE id = ?', 'rcpt-exp-rm-1')).toBeDefined();
+
+    expect(await pruneExpiredUnmatchedReceipts(pruneNow, tmpRoot)).toBe(1);
+    expect(await db.get('SELECT id FROM gws_ea_browser_receipts WHERE id = ?', 'rcpt-exp-rm-1')).toBeUndefined();
+    expect(fs.existsSync(expiredDir)).toBe(false);
+  });
+
+  it('resolves duplicate capture races before evicting existing receipt files', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-dup-evict',
+      threadId: 'thr-dup-evict',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Duplicate eviction guard',
+      goal: 'Guard existing files',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-dup-evict', { currentUrl: 'https://tix.example/order' });
+
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+    const { gmail: baseGmail } = makeFakeGmail(new Map());
+    const keeperMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-keeper-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed',
+        text: 'Order confirmed',
+        html: '<p>Keeper receipt</p>',
+        authHeader: auth,
+        attachments: [{ filename: 'keeper.pdf', mimeType: 'application/pdf', bytes: Buffer.alloc(2_000, 0x4b) }],
+      }),
+    );
+    const keeperOutcome = await interceptBrowserReceiptMail({
+      mail: keeperMail,
+      verdict: authenticateSender(keeperMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: baseGmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 3_500,
+    });
+    expect(keeperOutcome.kind).toBe('captured');
+    if (keeperOutcome.kind !== 'captured') throw new Error('expected captured');
+    const keeperRowBefore = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      keeperOutcome.receiptId,
+    );
+    const keeperAtt = (JSON.parse(keeperRowBefore!.attachments_json) as ReceiptAttachmentMeta[])[0]!;
+
+    // Competing duplicate inserts the same gmail_message_id while the losing capture awaits raw MIME.
+    const racingGmail: GmailApi = {
+      ...baseGmail,
+      getMessage: async () => {
+        await db.run(
+          `INSERT INTO gws_ea_browser_receipts (
+             id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+             recipient_address, subject, received_at, scrubbed_text, main_notified_at, created_at
+           ) VALUES ('rcpt-dup-winner', 'errand-dup-evict', 'matched', 'gm-dup-race-1', 'tix.example',
+             'tickets@tix.example', 'soji.web@assistant.example', 'Dup', '2026-12-13T15:05:00.000Z',
+             'Dup', '2026-12-13T15:05:00.000Z', '2026-12-13T15:05:00.000Z')`,
+        );
+        return undefined;
+      },
+    };
+    const loserMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-dup-race-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed',
+        text: 'Dup',
+        html: `<p>${'X'.repeat(2_000)}</p>`,
+        authHeader: auth,
+      }),
+    );
+    const loserOutcome = await interceptBrowserReceiptMail({
+      mail: loserMail,
+      verdict: authenticateSender(loserMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail: racingGmail,
+      at: new Date('2026-12-13T15:05:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 3_500,
+    });
+    expect(loserOutcome).toEqual({ kind: 'captured', receiptId: 'rcpt-dup-winner', errandId: 'errand-dup-evict' });
+
+    // Existing keeper receipt must NOT have been evicted by the losing duplicate.
+    const keeperRowAfter = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      keeperOutcome.receiptId,
+    );
+    expect(keeperRowAfter!.disk_bytes).toBe(keeperRowBefore!.disk_bytes);
+    expect(
+      await readReceiptAttachmentFile('errand-dup-evict', keeperOutcome.receiptId, keeperAtt.id, tmpRoot),
+    ).toBeDefined();
+  });
+
+  it('determines same-merchant uniqueness across all eligible errands beyond 50 rows', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    const baseMs = Date.parse('2026-12-10T10:00:00.000Z');
+
+    // Errand A is the oldest (52nd most recently updated) on tix.example.
+    await coordinator.createErrand({
+      id: 'errand-win-a',
+      threadId: 'thr-win-a',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Older Tix errand',
+      goal: 'Order A',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-win-a', { currentUrl: 'https://tix.example/checkout/a' });
+    await db.run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ?, updated_at = ? WHERE id = ?',
+      JSON.stringify({ orderId: 'TIX-OLD-5100' }),
+      new Date(baseMs).toISOString(),
+      'errand-win-a',
+    );
+
+    // 50 newer errands on unrelated sites sit between A and B.
+    for (let i = 1; i <= 50; i += 1) {
+      const id = `errand-other-${i}`;
+      await coordinator.createErrand({
+        id,
+        threadId: `thr-other-${i}`,
+        sourceAgentGroupId: 'ag-main',
+        isMainDelegator: true,
+        title: `Other ${i}`,
+        goal: `Other ${i}`,
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      });
+      await coordinator.updateErrandLocation(id, { currentUrl: `https://shop-${i}.example/item` });
+      await db.run(
+        'UPDATE gws_ea_browser_errands SET updated_at = ? WHERE id = ?',
+        new Date(baseMs + i * 60_000).toISOString(),
+        id,
+      );
+    }
+
+    // Errand B is the newest on tix.example.
+    await coordinator.createErrand({
+      id: 'errand-win-b',
+      threadId: 'thr-win-b',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Newer Tix errand',
+      goal: 'Order B',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-win-b', { currentUrl: 'https://tix.example/checkout/b' });
+    await db.run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ?, updated_at = ? WHERE id = ?',
+      JSON.stringify({ orderId: 'TIX-NEW-5200' }),
+      new Date(baseMs + 60 * 60_000).toISOString(),
+      'errand-win-b',
+    );
+
+    const { gmail } = makeFakeGmail(new Map());
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // Unreferenced confirmation must stay unmatched rather than misattributing to B.
+    const unrefMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-window-unref',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed',
+        text: 'Your order is confirmed.',
+        html: '<p>Confirmed</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const unrefOutcome = await interceptBrowserReceiptMail({
+      mail: unrefMail,
+      verdict: authenticateSender(unrefMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(unrefOutcome.kind).toBe('unmatched-recorded');
+
+    // Referenced confirmation for the 52nd errand (A) still matches A accurately.
+    const refOldMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-window-ref-a',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-OLD-5100',
+        text: 'Order confirmed for TIX-OLD-5100.',
+        html: '<p>Confirmed TIX-OLD-5100</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const refOldOutcome = await interceptBrowserReceiptMail({
+      mail: refOldMail,
+      verdict: authenticateSender(refOldMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(refOldOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-win-a' });
+  });
+
+  it('rejects earlier payment-intent references when confirming a newer unresolved attempt', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-att-iso',
+      threadId: 'thr-att-iso',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Multi-attempt Tix purchase',
+      goal: 'Buy tickets',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-att-iso', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-att-iso', 'ag-main', 'mg-dm', 'thr-att-iso', 'claude', 'active', 'idle', '2026-12-13T14:00:00.000Z', '2026-12-13T14:00:00.000Z')`,
+    );
+    // Earlier attempt A with TIX-11111, newer unresolved attempt B with TIX-22222.
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
+         cancel_requested, idempotency_key, external_request_id, facts_json, bounds_json, surface_json,
+         created_at, updated_at
+       ) VALUES (
+         'pi-old-1', 'errand-att-iso', 'req-old-1', 1, 'tix.example', 'link', 'external', 'card', 'unconfirmed',
+         0, 'idem-old-1', 'TIX-11111', ?, '{}', '{}', '2026-12-13T14:00:00.000Z', '2026-12-13T14:00:00.000Z'
+       )`,
+      JSON.stringify({ orderId: 'TIX-11111' }),
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
+         cancel_requested, idempotency_key, external_request_id, facts_json, bounds_json, surface_json,
+         created_at, updated_at
+       ) VALUES (
+         'pi-cur-2', 'errand-att-iso', 'req-cur-2', 2, 'tix.example', 'link', 'external', 'card', 'unconfirmed',
+         0, 'idem-cur-2', 'TIX-22222', ?, '{}', '{}', '2026-12-13T14:10:00.000Z', '2026-12-13T14:10:00.000Z'
+       )`,
+      JSON.stringify({ orderId: 'TIX-22222' }),
+    );
+    // Even if latest_facts_json still carries the stale reference, it belongs to an earlier attempt.
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'pi-cur-2', latest_facts_json = ?
+       WHERE id = 'errand-att-iso'`,
+      JSON.stringify({ orderId: 'TIX-11111' }),
+    );
+
+    const { gmail } = makeFakeGmail(new Map());
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // Late receipt for earlier attempt A (TIX-11111) must NOT confirm current attempt B.
+    const oldReceipt = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-old-attempt-rcpt',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-11111',
+        text: 'Order confirmed for reference TIX-11111.',
+        html: '<p>Confirmed TIX-11111</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const oldOutcome = await interceptBrowserReceiptMail({
+      mail: oldReceipt,
+      verdict: authenticateSender(oldReceipt.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(oldOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-att-iso' });
+    expect((await coordinator.getErrand('errand-att-iso'))?.effect_state).toBe('unknown');
+
+    // Receipt for current attempt B (TIX-22222) DOES confirm attempt B.
+    const curReceipt = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-cur-attempt-rcpt',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-22222',
+        text: 'Order confirmed for reference TIX-22222.',
+        html: '<p>Confirmed TIX-22222</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const curOutcome = await interceptBrowserReceiptMail({
+      mail: curReceipt,
+      verdict: authenticateSender(curReceipt.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(curOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-att-iso' });
+    expect((await coordinator.getErrand('errand-att-iso'))?.effect_state).toBe('confirmed');
+  });
+
+  it('reclaims an abandoned same-process sending claim after a transient DB failure and reconciles without resending', async () => {
+    const db = getDb();
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Boarding pass',
+      html: '<p>Gate 4</p>',
+      text: 'Gate 4',
+    });
+
+    await db.run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, created_at
+       ) VALUES ('rcpt-db-fail-1', NULL, 'unmatched', 'gm-db-fail-1', 'tix.example', 'tickets@tix.example',
+         'soji.web@assistant.example', 'Boarding pass', '2026-12-13T15:00:00.000Z', 'Gate 4',
+         '2026-12-13T15:00:00.000Z')`,
+    );
+
+    let sendCalls = 0;
+    const sentIndex: Array<{ id: string; threadId: string; rfcMessageId: string }> = [];
+    let failDbUpdates = false;
+    const originalRun = db.run.bind(db);
+    const runSpy = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+      if (failDbUpdates && sql.includes('UPDATE gws_ea_browser_receipt_forwards')) {
+        throw new Error('SQLITE_BUSY');
+      }
+      return originalRun(sql, ...params);
+    });
+
+    const { gmail } = makeFakeGmail(new Map([['gm-db-fail-1', rawMime]]), {
+      sentIndex,
+      onSendRawMedia: async (mime) => {
+        sendCalls += 1;
+        const msgId = /Message-ID:\s*(<[^>\r\n]+>)/iu.exec(mime.toString('latin1'))?.[1] ?? '<sent-db-fail@x>';
+        sentIndex.push({ id: 'sent-db-fail-1', threadId: 'thr-db-fail-1', rfcMessageId: msgId });
+        // Simulate DB outage right after Gmail accepts the message, breaking both sent and failed updates.
+        failDbUpdates = true;
+        return { id: 'sent-db-fail-1', threadId: 'thr-db-fail-1' };
+      },
+    });
+
+    try {
+      await expect(
+        forwardPrivateReceiptToPrincipal({
+          receiptId: 'rcpt-db-fail-1',
+          to: 'taslim@principal.example',
+          gmail,
+          browserRootDir: tmpRoot,
+        }),
+      ).rejects.toThrow('SQLITE_BUSY');
+
+      const stuckRow = await db.get<{ status: string }>(
+        'SELECT status FROM gws_ea_browser_receipt_forwards WHERE receipt_id = ?',
+        'rcpt-db-fail-1',
+      );
+      expect(stuckRow?.status).toBe('sending');
+
+      // DB recovers: retry in the SAME process reclaims the abandoned claim and reconciles by Message-ID.
+      failDbUpdates = false;
+      const retry = await forwardPrivateReceiptToPrincipal({
+        receiptId: 'rcpt-db-fail-1',
+        to: 'taslim@principal.example',
+        gmail,
+        browserRootDir: tmpRoot,
+      });
+      expect(sendCalls).toBe(1);
+      expect(retry).toMatchObject({
+        ok: true,
+        receiptId: 'rcpt-db-fail-1',
+        gmailMessageId: 'sent-db-fail-1',
+        alreadyForwarded: true,
+      });
+    } finally {
+      runSpy.mockRestore();
+    }
+  });
+
+  it('reports omitted attachment filenames from excluded multipart subtrees and preserves rebuilt multipart/related roots', () => {
+    const baseRow: BrowserReceiptDbRow = {
+      id: 'rcpt-mime-2',
+      errand_id: 'errand-mime-2',
+      matched_status: 'matched',
+      gmail_message_id: 'gm-mime-2',
+      rfc822_message_id: '<mime2@tix.example>',
+      merchant_domain: 'tix.example',
+      sender_address: 'tickets@tix.example',
+      recipient_address: 'soji.web@assistant.example',
+      subject: 'Your tickets',
+      received_at: '2026-12-13T15:00:00.000Z',
+      raw_mime_path: null,
+      raw_mime_bytes: 0,
+      disk_bytes: 0,
+      sanitized_html_path: null,
+      scrubbed_text: 'Your tickets are attached.',
+      links_json: '[]',
+      attachments_json: '[]',
+      proof_attempt_id: null,
+      proof_recorded_at: null,
+      main_notified_at: null,
+      forward_target_email: null,
+      forward_rfc822_message_id: null,
+      forward_message_id: null,
+      forwarded_at: null,
+      created_at: '2026-12-13T15:00:00.000Z',
+      expires_at: null,
+    };
+
+    // 1. Nested multipart/mixed holding two PDFs exceeds remaining budget: both filenames are reported.
+    const nestedTwoPdfsRaw = Buffer.from(
+      [
+        'From: tickets@tix.example',
+        'To: soji.web@assistant.example',
+        'Subject: Your tickets',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/mixed; boundary="outer_mix"',
+        '',
+        '--outer_mix',
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        'Enjoy the concert.',
+        '--outer_mix',
+        'Content-Type: multipart/mixed; boundary="inner_pdfs"',
+        '',
+        '--inner_pdfs',
+        'Content-Type: application/pdf; name="ticket-1.pdf"',
+        'Content-Disposition: attachment; filename="ticket-1.pdf"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.alloc(1_500, 0x25).toString('base64'),
+        '--inner_pdfs',
+        'Content-Type: application/pdf; name="ticket-2.pdf"',
+        'Content-Disposition: attachment; filename="ticket-2.pdf"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.alloc(1_500, 0x26).toString('base64'),
+        '--inner_pdfs--',
+        '--outer_mix--',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const omittedSubtree = composeForwardedReceiptMime({
+      row: baseRow,
+      rawMime: nestedTwoPdfsRaw,
+      fromAddress: 'soji@assistant.example',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-nested@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+      maxBodyBytes: 500,
+    });
+    expect(omittedSubtree.omittedAttachments).toEqual(['ticket-1.pdf', 'ticket-2.pdf']);
+    const omittedSubtreeStr = omittedSubtree.mime.toString('utf8');
+    expect(omittedSubtreeStr).toContain('ticket-1.pdf');
+    expect(omittedSubtreeStr).toContain('ticket-2.pdf');
+
+    // 2. Rebuilt multipart/related preserves `start` and `type` when the original HTML root follows a QR image.
+    const relatedStartAfterQr = Buffer.from(
+      [
+        'From: tickets@tix.example',
+        'To: soji.web@assistant.example',
+        'Subject: Your tickets',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/related; type="text/html"; start="<body@tix.example>"; boundary="rel_start"',
+        '',
+        '--rel_start',
+        'Content-Type: image/png; name="qr.png"',
+        'Content-Transfer-Encoding: base64',
+        'Content-ID: <qr@tix.example>',
+        'Content-Disposition: inline; filename="qr.png"',
+        '',
+        VALID_PNG.toString('base64'),
+        '--rel_start',
+        'Content-Type: text/html; charset=UTF-8',
+        'Content-ID: <body@tix.example>',
+        '',
+        '<p>Show this QR</p><img src="cid:qr@tix.example">',
+        '--rel_start',
+        'Content-Type: image/svg+xml; name="drop.svg"',
+        'Content-Disposition: inline; filename="drop.svg"',
+        '',
+        '<svg onload="alert(1)"/>',
+        '--rel_start--',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const rebuiltRel = composeForwardedReceiptMime({
+      row: baseRow,
+      rawMime: relatedStartAfterQr,
+      fromAddress: 'soji@assistant.example',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-rel-root@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+    });
+    const outerParsed = splitRawMimeMessage(rebuiltRel.mime);
+    expect(outerParsed?.boundary).toBeDefined();
+    const outerChildren = splitMultipartParts(outerParsed!.bodyBytes, outerParsed!.boundary!);
+    const relatedChild = outerChildren.find((child) => child.mimeType === 'multipart/related');
+    expect(relatedChild).toBeDefined();
+    expect(relatedChild!.contentType).toContain('type="text/html"');
+    expect(relatedChild!.contentType).toContain('start="<body@tix.example>"');
+
+    // 3. When the original `start` root is dropped and the surviving HTML has no Content-ID, HTML moves to index 0.
+    const relatedDroppedRoot = Buffer.from(
+      [
+        'From: tickets@tix.example',
+        'To: soji.web@assistant.example',
+        'Subject: Your tickets',
+        'MIME-Version: 1.0',
+        'Content-Type: multipart/related; type="image/svg+xml"; start="<evil@tix.example>"; boundary="rel_drop"',
+        '',
+        '--rel_drop',
+        'Content-Type: image/svg+xml; name="evil.svg"',
+        'Content-ID: <evil@tix.example>',
+        '',
+        '<svg/>',
+        '--rel_drop',
+        'Content-Type: image/png; name="qr.png"',
+        'Content-Transfer-Encoding: base64',
+        'Content-ID: <qr@tix.example>',
+        '',
+        VALID_PNG.toString('base64'),
+        '--rel_drop',
+        'Content-Type: text/html; charset=UTF-8',
+        '',
+        '<p>Fallback body</p><img src="cid:qr@tix.example">',
+        '--rel_drop--',
+      ].join('\r\n'),
+      'utf8',
+    );
+    const rebuiltDropped = composeForwardedReceiptMime({
+      row: baseRow,
+      rawMime: relatedDroppedRoot,
+      fromAddress: 'soji@assistant.example',
+      toAddress: 'taslim@principal.example',
+      rfc822MessageId: '<fwd-rel-fallback@assistant.example>',
+      date: new Date('2026-12-13T15:05:00.000Z'),
+    });
+    const outerDropped = splitRawMimeMessage(rebuiltDropped.mime);
+    const droppedChildren = splitMultipartParts(outerDropped!.bodyBytes, outerDropped!.boundary!);
+    const relatedReplacement = droppedChildren.find((child) => child.mimeType === 'multipart/related');
+    expect(relatedReplacement).toBeDefined();
+    expect(relatedReplacement!.contentType).toContain('type="text/html"');
+    const replacementParts = splitMultipartParts(relatedReplacement!.bodyBytes, relatedReplacement!.boundary!);
+    expect(replacementParts[0]!.mimeType).toBe('text/html');
+    expect(replacementParts[1]!.mimeType).toBe('image/png');
   });
 });

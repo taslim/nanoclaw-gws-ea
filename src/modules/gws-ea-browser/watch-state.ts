@@ -729,10 +729,7 @@ export async function detachBrowserWatchCards(
   db: DbDriver = getDb(),
 ): Promise<PendingApproval[]> {
   if (!(await db.hasTable('gws_ea_browser_watches'))) return [];
-  const allowedStatuses =
-    status === 'cancelled'
-      ? "'awaiting_principal','armed','checking','triggered','preparing','blocked'"
-      : "'awaiting_principal','armed','checking','triggered','preparing'";
+  const allowedStatuses = "'awaiting_principal','armed','checking','triggered','preparing','blocked'";
   const watches = await db.all<WatchRow>(
     `SELECT * FROM gws_ea_browser_watches WHERE job_id = ?${watchId === undefined ? '' : ' AND id = ?'} AND status IN (${allowedStatuses})`,
     ...[jobId, ...(watchId ? [watchId] : [])],
@@ -768,7 +765,6 @@ export async function detachBrowserWatchCards(
   }
   return withdrawn;
 }
-
 export async function finishDetachedWatchCardWithdrawals(
   db: DbDriver,
   approvals: readonly PendingApproval[],
@@ -796,7 +792,7 @@ export async function finishDetachedWatchCardWithdrawals(
 export async function expireBrowserWatches(db: DbDriver = getDb()): Promise<void> {
   if (!(await db.hasTable('gws_ea_browser_watches'))) return;
   const watches = await db.all<WatchRow>(
-    "SELECT * FROM gws_ea_browser_watches WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing')",
+    "SELECT * FROM gws_ea_browser_watches WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing','blocked')",
   );
   let expiredAny = false;
   for (const watch of watches) {

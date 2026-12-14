@@ -6,7 +6,31 @@ import type { BrowserIdentityContext, PersistentIdentityContext } from './errand
 import { getLoginStore } from './login-store.js';
 import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
+const ERRANDS_TABLE = 'gws_ea_browser_errands';
 const PERSISTENT_IDENTITY_CONTEXTS: readonly PersistentIdentityContext[] = ['assistant', 'principal'];
+
+/**
+ * Resolves the browser identity context for `jobId` from `gws_ea_browser_errands` when the caller
+ * does not supply one explicitly, falling back to `'principal'` for legacy jobs without an errand row.
+ */
+export async function resolveJobIdentityContext(
+  db: DbDriver,
+  jobId: string,
+  explicit?: BrowserIdentityContext,
+): Promise<BrowserIdentityContext> {
+  if (explicit !== undefined) return explicit;
+  if (!(await db.hasTable(ERRANDS_TABLE))) return 'principal';
+  const row = await db.get<{ identity_context: BrowserIdentityContext }>(
+    `SELECT identity_context FROM ${ERRANDS_TABLE}
+     WHERE id = ? OR thread_id = ?
+     ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+     LIMIT 1`,
+    jobId,
+    jobId,
+    jobId,
+  );
+  return row?.identity_context ?? 'principal';
+}
 
 function releaseContextsFor(identityContext?: BrowserIdentityContext): readonly PersistentIdentityContext[] {
   if (identityContext === 'guest') return [];
@@ -180,16 +204,17 @@ export class SiteLeaseStore {
   async acquire(
     jobId: string,
     url: string,
-    identityContext: BrowserIdentityContext = 'principal',
+    identityContext?: BrowserIdentityContext,
   ): Promise<{ acquired: boolean; site: string; releasedSites: string[]; waitingJobs: string[] }> {
     const site = browserSite(url);
-    if (identityContext === 'guest') {
+    const resolvedContext = await resolveJobIdentityContext(this.db, jobId, identityContext);
+    if (resolvedContext === 'guest') {
       return { acquired: true, site, releasedSites: [], waitingJobs: [] };
     }
     return this.db.transaction(async () => {
       const at = new Date().toISOString();
-      if (!(await isSiteHeldByOther(this.db, jobId, site, identityContext))) {
-        await upsertActiveSiteLease(this.db, jobId, site, at, identityContext);
+      if (!(await isSiteHeldByOther(this.db, jobId, site, resolvedContext))) {
+        await upsertActiveSiteLease(this.db, jobId, site, at, resolvedContext);
         return { acquired: true, site, releasedSites: [], waitingJobs: [] };
       }
       const { releasedSites, waitingJobs } = await enrollSiteWaiterAndEvictIdle(
@@ -197,7 +222,7 @@ export class SiteLeaseStore {
         jobId,
         site,
         at,
-        identityContext,
+        resolvedContext,
       );
       return { acquired: false, site, releasedSites, waitingJobs };
     });
@@ -268,33 +293,31 @@ export class SiteLeaseStore {
       return [...waiting];
     });
   }
-  async markIdle(jobId: string, site: string, identityContext: BrowserIdentityContext = 'principal'): Promise<void> {
-    if (identityContext === 'guest') return;
+  async markIdle(jobId: string, site: string, identityContext?: BrowserIdentityContext): Promise<void> {
+    const resolvedContext = await resolveJobIdentityContext(this.db, jobId, identityContext);
+    if (resolvedContext === 'guest') return;
     await this.db.transaction(async () => {
       const result = await this.db.run(
         "UPDATE gws_ea_browser_site_leases SET state = 'idle', updated_at = ? WHERE identity_context = ? AND job_id = ? AND site = ? AND state <> 'purchase'",
         new Date().toISOString(),
-        identityContext,
+        resolvedContext,
         jobId,
         site,
       );
-      if (!result.changes && !(await this.owned(jobId, site, identityContext))) {
+      if (!result.changes && !(await this.owned(jobId, site, resolvedContext))) {
         throw new Error('Site lease is not owned by this job');
       }
     });
   }
 
-  async holdForPurchase(
-    jobId: string,
-    site: string,
-    identityContext: BrowserIdentityContext = 'principal',
-  ): Promise<void> {
-    if (identityContext === 'guest') return;
+  async holdForPurchase(jobId: string, site: string, identityContext?: BrowserIdentityContext): Promise<void> {
+    const resolvedContext = await resolveJobIdentityContext(this.db, jobId, identityContext);
+    if (resolvedContext === 'guest') return;
     await this.db.transaction(async () => {
       const result = await this.db.run(
         "UPDATE gws_ea_browser_site_leases SET state = 'purchase', updated_at = ? WHERE identity_context = ? AND job_id = ? AND site = ?",
         new Date().toISOString(),
-        identityContext,
+        resolvedContext,
         jobId,
         site,
       );
@@ -302,12 +325,13 @@ export class SiteLeaseStore {
     });
   }
 
-  async owned(jobId: string, site: string, identityContext: BrowserIdentityContext = 'principal'): Promise<boolean> {
-    if (identityContext === 'guest') return true;
+  async owned(jobId: string, site: string, identityContext?: BrowserIdentityContext): Promise<boolean> {
+    const resolvedContext = await resolveJobIdentityContext(this.db, jobId, identityContext);
+    if (resolvedContext === 'guest') return true;
     return (
       (await this.db.get(
         'SELECT site FROM gws_ea_browser_site_leases WHERE identity_context = ? AND site = ? AND job_id = ?',
-        identityContext,
+        resolvedContext,
         site,
         jobId,
       )) !== undefined

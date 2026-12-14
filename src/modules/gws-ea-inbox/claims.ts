@@ -1,6 +1,7 @@
 import { getDomain } from 'tldts';
 import { getDb } from '../../db/connection.js';
 import { isRecord } from '../../gws-ea/validation.js';
+import { RECEIPT_CUE_PATTERN } from '../gws-ea-browser/receipts.js';
 import { activeInbox } from './runtime.js';
 import { dkimAlignedToSite } from './authentication.js';
 import { reserveSignInMessage } from './db.js';
@@ -75,20 +76,16 @@ function addressedTo(claim: SignInClaim, mail: ParsedMail): boolean {
   return [...mail.to, ...mail.cc].some((mailbox) => mailbox.address.toLowerCase() === account);
 }
 
-const RECEIPT_TEXT_CUE =
-  /\b(?:order\s+confirm(?:ed|ation)?|booking\s+confirm(?:ed|ation)?|reservation\s+confirm(?:ed|ation)?|your\s+tickets?|e-?ticket|receipt|invoice|itinerary|view\s+ticket|boarding\s+pass|thank\s+you\s+for\s+your\s+(?:order|purchase|booking))\b/iu;
-
 const RECEIPT_PDF_FILENAME_CUE = /(?:receipt|invoice|e-?ticket|ticket|itinerary|booking|order|boarding[-_ ]?pass)/iu;
+
+const SIGN_IN_CREDENTIAL_CUE =
+  /\b(?:otp|one[- ]time|verification\s+(?:code|link)|verify\s+your\s+(?:email|account)|confirm\s+your\s+(?:email|account|registration)|activate\s+your\s+account|complete\s+your\s+(?:registration|sign[- ]?up)|(?:sign[- ]?in|log[- ]?in)\s+(?:code|link|pin|token)|(?:code|link)\s+to\s+(?:sign[- ]?in|log[- ]?in)|authentication\s+code|passcode|security\s+code|magic\s+link)\b/iu;
 
 /** Prevents an active sign-in claim from swallowing a simultaneously arriving order/ticket receipt email. */
 function looksLikeReceiptWithoutSignIn(mail: ParsedMail): boolean {
   const combined = `${mail.subject}\n${mail.text}`;
-  const hasSignInCue =
-    /\b(?:otp|one[- ]time|verification\s+(?:code|link)|verify\s+your\s+(?:email|account)|confirm\s+your\s+(?:email|account|registration)|activate\s+your\s+account|complete\s+your\s+(?:registration|sign[- ]?up)|sign[- ]?in|log[- ]?in\s+(?:code|link)|authentication\s+code|passcode|security\s+code|magic\s+link)\b/iu.test(
-      combined,
-    );
-  if (hasSignInCue) return false;
-  const hasReceiptTextCue = RECEIPT_TEXT_CUE.test(combined);
+  if (SIGN_IN_CREDENTIAL_CUE.test(combined)) return false;
+  const hasReceiptTextCue = RECEIPT_CUE_PATTERN.test(combined);
   const hasReceiptAttachment = mail.attachments.some((att) => {
     if (/\.(?:pkpass|ics)$/iu.test(att.filename)) return true;
     if (/\.pdf$/iu.test(att.filename)) {

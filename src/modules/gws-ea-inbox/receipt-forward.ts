@@ -38,6 +38,8 @@ const MAX_FORWARD_MIME_PARTS = 64;
 
 const PROCESS_ID = randomUUID();
 const inFlightForwards = new Map<string, Promise<ForwardReceiptResult>>();
+const liveClaimTokens = new Set<string>();
+const SAFE_MIME_TYPE_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u;
 
 const ALLOWED_RECEIPT_EXTENSIONS: ReadonlyMap<string, string> = new Map([
   ['pdf', 'application/pdf'],
@@ -301,36 +303,64 @@ export function splitRawMimeMessage(raw: Buffer): RawMimePart | undefined {
   };
 }
 
-export function splitMultipartParts(body: Buffer, boundary: string): RawMimePart[] {
-  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
-  const parts: RawMimePart[] = [];
-  let searchFrom = 0;
+interface BoundaryLineMatch {
+  readonly lineStart: number;
+  readonly isClosing: boolean;
+  readonly nextLineStart: number;
+}
 
-  while (searchFrom < body.length) {
-    const start = body.indexOf(delimiter, searchFrom);
-    if (start === -1) break;
-    const afterDelimiter = start + delimiter.length;
-    if (body[afterDelimiter] === DASH_BYTE && body[afterDelimiter + 1] === DASH_BYTE) {
-      break;
-    }
-    let partStart = afterDelimiter;
-    if (body[partStart] === 0x0d && body[partStart + 1] === 0x0a) partStart += 2;
-    else if (body[partStart] === 0x0a) partStart += 1;
-    else {
-      searchFrom = afterDelimiter;
+function findBoundaryLine(body: Buffer, delimiter: Buffer, from: number): BoundaryLineMatch | undefined {
+  let cursor = from;
+  while (cursor < body.length) {
+    const pos = body.indexOf(delimiter, cursor);
+    if (pos === -1) return undefined;
+    // RFC 2046 §5.1.1: a boundary delimiter MUST start at the beginning of a line.
+    if (pos > 0 && body[pos - 1] !== 0x0a) {
+      cursor = pos + 1;
       continue;
     }
+    let end = pos + delimiter.length;
+    const isClosing = body[end] === DASH_BYTE && body[end + 1] === DASH_BYTE;
+    if (isClosing) end += 2;
+    // RFC 2046 §5.1.1 permits trailing LWSP (SP / HTAB) transport-padding before CRLF/LF.
+    while (end < body.length && (body[end] === 0x20 || body[end] === 0x09)) {
+      end += 1;
+    }
+    if (body[end] === 0x0d && body[end + 1] === 0x0a) {
+      return { lineStart: pos, isClosing, nextLineStart: end + 2 };
+    }
+    if (body[end] === 0x0a) {
+      return { lineStart: pos, isClosing, nextLineStart: end + 1 };
+    }
+    if (isClosing && end === body.length) {
+      return { lineStart: pos, isClosing: true, nextLineStart: end };
+    }
+    cursor = pos + 1;
+  }
+  return undefined;
+}
 
-    const next = body.indexOf(delimiter, partStart);
-    if (next === -1) break;
-    let partEnd = next;
-    if (partEnd >= 2 && body[partEnd - 2] === 0x0d && body[partEnd - 1] === 0x0a) partEnd -= 2;
-    else if (partEnd >= 1 && body[partEnd - 1] === 0x0a) partEnd -= 1;
+export function splitMultipartParts(body: Buffer, boundary: string): RawMimePart[] {
+  if (!boundary) return [];
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const parts: RawMimePart[] = [];
+  let current = findBoundaryLine(body, delimiter, 0);
+
+  while (current && !current.isClosing) {
+    const partStart = current.nextLineStart;
+    const next = findBoundaryLine(body, delimiter, partStart);
+    if (!next) break;
+    let partEnd = next.lineStart;
+    if (partEnd >= partStart + 2 && body[partEnd - 2] === 0x0d && body[partEnd - 1] === 0x0a) {
+      partEnd -= 2;
+    } else if (partEnd >= partStart + 1 && body[partEnd - 1] === 0x0a) {
+      partEnd -= 1;
+    }
 
     const slice = body.subarray(partStart, partEnd);
     const parsed = splitRawMimeMessage(slice);
     if (parsed) parts.push(parsed);
-    searchFrom = next;
+    current = next;
   }
 
   return parts;
@@ -421,9 +451,34 @@ function entityBytes(part: RawMimePart, isRoot: boolean, overrideMimeType?: stri
   return Buffer.concat([Buffer.from(`${headers.join('\r\n')}\r\n\r\n`, 'latin1'), part.bodyBytes]);
 }
 
-function rebuildMultipartEntity(subtype: string, childBuffers: readonly Buffer[]): Buffer {
+function normalizeContentId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().replace(/^<|>$/gu, '').trim();
+  return trimmed || undefined;
+}
+
+function ensureContentIdHeader(entity: Buffer, contentId: string): Buffer {
+  const safeCid = oneLine(contentId).replace(/["\\<>]/gu, '');
+  if (!safeCid) return entity;
+  return Buffer.concat([Buffer.from(`Content-ID: <${safeCid}>\r\n`, 'latin1'), entity]);
+}
+
+function rebuildMultipartEntity(
+  subtype: string,
+  childBuffers: readonly Buffer[],
+  options: {
+    readonly contentTypeParams?: readonly string[];
+    readonly contentId?: string;
+  } = {},
+): Buffer {
   const boundary = `=_safe_${randomBytes(10).toString('hex')}`;
-  const chunks: Buffer[] = [Buffer.from(`Content-Type: ${subtype}; boundary="${boundary}"\r\n\r\n`, 'latin1')];
+  const params = [...(options.contentTypeParams ?? []), `boundary="${boundary}"`].join('; ');
+  const headerLines = [`Content-Type: ${subtype}; ${params}`];
+  if (options.contentId) {
+    const safeCid = oneLine(options.contentId).replace(/["\\<>]/gu, '');
+    if (safeCid) headerLines.push(`Content-ID: <${safeCid}>`);
+  }
+  const chunks: Buffer[] = [Buffer.from(`${headerLines.join('\r\n')}\r\n\r\n`, 'latin1')];
   for (const child of childBuffers) {
     chunks.push(Buffer.from(`--${boundary}\r\n`, 'latin1'));
     chunks.push(child);
@@ -433,15 +488,19 @@ function rebuildMultipartEntity(subtype: string, childBuffers: readonly Buffer[]
   return Buffer.concat(chunks);
 }
 
+interface KeptMimeNode {
+  readonly kind: 'kept';
+  readonly bytes: Buffer;
+  readonly mimeType: string;
+  readonly contentId?: string;
+  readonly hasBody: boolean;
+  readonly verbatim: boolean;
+  readonly droppedUnsafe: boolean;
+  readonly attachmentLabels: readonly string[];
+}
+
 type FilteredMimeNode =
-  | {
-      readonly kind: 'kept';
-      readonly bytes: Buffer;
-      readonly hasBody: boolean;
-      readonly verbatim: boolean;
-      readonly droppedUnsafe: boolean;
-      readonly label?: string;
-    }
+  | KeptMimeNode
   | {
       readonly kind: 'dropped';
       readonly droppedUnsafe: boolean;
@@ -487,15 +546,18 @@ function filterMimeNode(
         return {
           kind: 'kept',
           bytes: entityBytes(part, isRoot),
+          mimeType: part.mimeType,
+          ...(part.contentId ? { contentId: part.contentId } : {}),
           hasBody: signedBody.hasBody,
           verbatim: true,
           droppedUnsafe: false,
+          attachmentLabels: signedBody.attachmentLabels,
         };
       }
 
       // Signature cannot be preserved verbatim (modified content or unexpected sibling parts).
       // Unwrap and keep only safe non-signature children.
-      const kept: Array<Extract<FilteredMimeNode, { readonly kind: 'kept' }>> = [];
+      const kept: KeptMimeNode[] = [];
       let droppedUnsafe = signedBody.droppedUnsafe;
       if (signedBody.kind === 'kept') kept.push(signedBody);
       for (let i = 1; i < children.length; i += 1) {
@@ -507,13 +569,19 @@ function filterMimeNode(
       }
       if (kept.length === 0) return { kind: 'dropped', droppedUnsafe };
       if (kept.length === 1) {
+        const only = kept[0]!;
+        const inheritedCid = only.contentId ?? part.contentId;
+        const bytes =
+          !isRoot && !only.contentId && part.contentId ? ensureContentIdHeader(only.bytes, part.contentId) : only.bytes;
         return {
           kind: 'kept',
-          bytes: kept[0]!.bytes,
-          hasBody: kept[0]!.hasBody,
+          bytes,
+          mimeType: only.mimeType,
+          ...(inheritedCid ? { contentId: inheritedCid } : {}),
+          hasBody: only.hasBody,
           verbatim: false,
           droppedUnsafe,
-          ...(kept[0]!.label ? { label: kept[0]!.label } : {}),
+          attachmentLabels: only.attachmentLabels,
         };
       }
       return {
@@ -521,30 +589,35 @@ function filterMimeNode(
         bytes: rebuildMultipartEntity(
           'multipart/mixed',
           kept.map((entry) => entry.bytes),
+          !isRoot && part.contentId ? { contentId: part.contentId } : {},
         ),
+        mimeType: 'multipart/mixed',
+        ...(part.contentId ? { contentId: part.contentId } : {}),
         hasBody: kept.some((entry) => entry.hasBody),
         verbatim: false,
         droppedUnsafe,
+        attachmentLabels: kept.flatMap((entry) => entry.attachmentLabels),
       };
     }
 
     const childInsideRelated = insideRelated || part.mimeType === 'multipart/related';
-    const kept: Array<Extract<FilteredMimeNode, { readonly kind: 'kept' }>> = [];
+    const keptEntries: Array<{ readonly originalIndex: number; readonly node: KeptMimeNode }> = [];
     let allVerbatim = true;
     let droppedUnsafe = false;
 
-    for (const child of children) {
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i]!;
       const filtered = filterMimeNode(child, depth + 1, false, childInsideRelated, budget);
       if (filtered.droppedUnsafe) droppedUnsafe = true;
       if (filtered.kind === 'kept') {
-        kept.push(filtered);
+        keptEntries.push({ originalIndex: i, node: filtered });
         if (!filtered.verbatim) allVerbatim = false;
       } else {
         allVerbatim = false;
       }
     }
 
-    if (kept.length === 0) {
+    if (keptEntries.length === 0) {
       return { kind: 'dropped', droppedUnsafe };
     }
 
@@ -552,40 +625,119 @@ function filterMimeNode(
       part.mimeType === 'multipart/related' ||
       part.mimeType === 'multipart/alternative' ||
       part.mimeType === 'multipart/mixed';
+    const attachmentLabels = keptEntries.flatMap((entry) => entry.node.attachmentLabels);
 
     if (allVerbatim && preserveSubtype) {
       return {
         kind: 'kept',
         bytes: entityBytes(part, isRoot),
-        hasBody: kept.some((entry) => entry.hasBody),
+        mimeType: part.mimeType,
+        ...(part.contentId ? { contentId: part.contentId } : {}),
+        hasBody: keptEntries.some((entry) => entry.node.hasBody),
         verbatim: true,
         droppedUnsafe: false,
+        attachmentLabels,
       };
     }
 
-    if (kept.length === 1) {
+    if (keptEntries.length === 1) {
+      const only = keptEntries[0]!.node;
+      const inheritedCid = only.contentId ?? part.contentId;
+      const bytes =
+        !isRoot && !only.contentId && part.contentId ? ensureContentIdHeader(only.bytes, part.contentId) : only.bytes;
       return {
         kind: 'kept',
-        bytes: kept[0]!.bytes,
-        hasBody: kept[0]!.hasBody,
+        bytes,
+        mimeType: only.mimeType,
+        ...(inheritedCid ? { contentId: inheritedCid } : {}),
+        hasBody: only.hasBody,
         verbatim: false,
         droppedUnsafe,
-        ...(kept[0]!.label ? { label: kept[0]!.label } : {}),
+        attachmentLabels: only.attachmentLabels,
       };
     }
 
-    const hasBody = kept.some((entry) => entry.hasBody);
-    const rebuiltSubtype =
-      preserveSubtype && (part.mimeType !== 'multipart/related' || hasBody) ? part.mimeType : 'multipart/mixed';
+    const hasBody = keptEntries.some((entry) => entry.node.hasBody);
+    if (part.mimeType === 'multipart/related') {
+      if (!hasBody) {
+        return {
+          kind: 'kept',
+          bytes: rebuildMultipartEntity(
+            'multipart/mixed',
+            keptEntries.map((entry) => entry.node.bytes),
+            !isRoot && part.contentId ? { contentId: part.contentId } : {},
+          ),
+          mimeType: 'multipart/mixed',
+          ...(part.contentId ? { contentId: part.contentId } : {}),
+          hasBody: false,
+          verbatim: false,
+          droppedUnsafe,
+          attachmentLabels,
+        };
+      }
+
+      // RFC 2387: preserve the original `start` root when it survives, or select a surviving body replacement.
+      const origStart = normalizeContentId(extractMimeParam(part.contentType, 'start'));
+      const origRootEntry =
+        origStart !== undefined
+          ? keptEntries.find((entry) => entry.node.contentId === origStart)
+          : keptEntries.find((entry) => entry.originalIndex === 0);
+      const selectedRoot =
+        origRootEntry && origRootEntry.node.hasBody ? origRootEntry : keptEntries.find((entry) => entry.node.hasBody)!;
+
+      const orderedEntries = [...keptEntries];
+      const rootParams: string[] = [];
+      if (SAFE_MIME_TYPE_RE.test(selectedRoot.node.mimeType)) {
+        rootParams.push(`type="${selectedRoot.node.mimeType}"`);
+      }
+      const selectedCid = selectedRoot.node.contentId
+        ? oneLine(selectedRoot.node.contentId).replace(/["\\<>]/gu, '')
+        : undefined;
+      if (selectedCid) {
+        if (origStart !== undefined || orderedEntries[0] !== selectedRoot) {
+          rootParams.push(`start="<${selectedCid}>"`);
+        }
+      } else if (orderedEntries[0] !== selectedRoot) {
+        const idx = orderedEntries.indexOf(selectedRoot);
+        if (idx > 0) {
+          orderedEntries.splice(idx, 1);
+          orderedEntries.unshift(selectedRoot);
+        }
+      }
+
+      return {
+        kind: 'kept',
+        bytes: rebuildMultipartEntity(
+          'multipart/related',
+          orderedEntries.map((entry) => entry.node.bytes),
+          {
+            contentTypeParams: rootParams,
+            ...(!isRoot && part.contentId ? { contentId: part.contentId } : {}),
+          },
+        ),
+        mimeType: 'multipart/related',
+        ...(part.contentId ? { contentId: part.contentId } : {}),
+        hasBody: true,
+        verbatim: false,
+        droppedUnsafe,
+        attachmentLabels,
+      };
+    }
+
+    const rebuiltSubtype = preserveSubtype ? part.mimeType : 'multipart/mixed';
     return {
       kind: 'kept',
       bytes: rebuildMultipartEntity(
         rebuiltSubtype,
-        kept.map((entry) => entry.bytes),
+        keptEntries.map((entry) => entry.node.bytes),
+        !isRoot && part.contentId ? { contentId: part.contentId } : {},
       ),
+      mimeType: rebuiltSubtype,
+      ...(part.contentId ? { contentId: part.contentId } : {}),
       hasBody,
       verbatim: false,
       droppedUnsafe,
+      attachmentLabels,
     };
   }
 
@@ -593,9 +745,12 @@ function filterMimeNode(
     return {
       kind: 'kept',
       bytes: entityBytes(part, isRoot),
+      mimeType: part.mimeType,
+      ...(part.contentId ? { contentId: part.contentId } : {}),
       hasBody: true,
       verbatim: true,
       droppedUnsafe: false,
+      attachmentLabels: [],
     };
   }
 
@@ -605,9 +760,12 @@ function filterMimeNode(
     return {
       kind: 'kept',
       bytes: entityBytes(part, isRoot, exactMatch ? undefined : inlineRasterMime),
+      mimeType: inlineRasterMime,
+      ...(part.contentId ? { contentId: part.contentId } : {}),
       hasBody: false,
       verbatim: exactMatch,
       droppedUnsafe: false,
+      attachmentLabels: [],
     };
   }
 
@@ -617,10 +775,12 @@ function filterMimeNode(
     return {
       kind: 'kept',
       bytes: entityBytes(part, isRoot, exactMatch ? undefined : allowedAttachmentMime),
+      mimeType: allowedAttachmentMime,
+      ...(part.contentId ? { contentId: part.contentId } : {}),
       hasBody: false,
       verbatim: exactMatch,
       droppedUnsafe: false,
-      label: part.filename || allowedAttachmentMime,
+      attachmentLabels: [part.filename || allowedAttachmentMime],
     };
   }
 
@@ -785,9 +945,9 @@ export function composeForwardedReceiptMime(input: {
   let unsafePartsOmitted = false;
 
   const parsed = splitRawMimeMessage(input.rawMime);
-  const attachPartIfWithinBudget = (partBytes: Buffer, label?: string): boolean => {
+  const attachPartIfWithinBudget = (partBytes: Buffer, labels: readonly string[] = []): boolean => {
     if (usedBytes + partBytes.byteLength > maxBodyBytes) {
-      if (label) omittedAttachments.push(label);
+      if (labels.length > 0) omittedAttachments.push(...labels);
       return false;
     }
     forwardedParts.push(partBytes);
@@ -806,13 +966,13 @@ export function composeForwardedReceiptMime(input: {
       if (filtered.droppedUnsafe) unsafePartsOmitted = true;
       if (filtered.kind !== 'kept') continue;
       if (filtered.hasBody) {
-        if (attachPartIfWithinBudget(filtered.bytes)) {
+        if (attachPartIfWithinBudget(filtered.bytes, filtered.attachmentLabels)) {
           includedBody = true;
         } else {
           bodyOmitted = true;
         }
       } else {
-        attachPartIfWithinBudget(filtered.bytes, filtered.label);
+        attachPartIfWithinBudget(filtered.bytes, filtered.attachmentLabels);
       }
     }
   } else {
@@ -820,13 +980,13 @@ export function composeForwardedReceiptMime(input: {
     if (filtered.droppedUnsafe) unsafePartsOmitted = true;
     if (filtered.kind === 'kept') {
       if (filtered.hasBody) {
-        if (attachPartIfWithinBudget(filtered.bytes)) {
+        if (attachPartIfWithinBudget(filtered.bytes, filtered.attachmentLabels)) {
           includedBody = true;
         } else {
           bodyOmitted = true;
         }
       } else {
-        attachPartIfWithinBudget(filtered.bytes, filtered.label);
+        attachPartIfWithinBudget(filtered.bytes, filtered.attachmentLabels);
       }
     } else {
       bodyOmitted = true;
@@ -957,114 +1117,132 @@ async function claimReceiptForwardAttempt(input: {
 }): Promise<ForwardClaimOutcome> {
   const db = getDb();
   const claimToken = randomUUID();
-  return db.transaction(async () => {
-    const existing = await db.get<ReceiptForwardRow>(
-      `SELECT * FROM gws_ea_browser_receipt_forwards WHERE receipt_id = ? AND target_email = ?`,
-      input.row.id,
-      input.targetEmail,
-    );
+  let acquired = false;
+  try {
+    return await db.transaction(async () => {
+      const existing = await db.get<ReceiptForwardRow>(
+        `SELECT * FROM gws_ea_browser_receipt_forwards WHERE receipt_id = ? AND target_email = ?`,
+        input.row.id,
+        input.targetEmail,
+      );
 
-    if (existing) {
-      if (existing.status === 'sent' && existing.gmail_message_id) {
+      if (existing) {
+        if (existing.status === 'sent' && existing.gmail_message_id) {
+          return {
+            kind: 'already_sent',
+            gmailMessageId: existing.gmail_message_id,
+            rfc822MessageId: existing.rfc822_message_id,
+            forwardedAt: existing.forwarded_at ?? input.atIso,
+          };
+        }
+        if (
+          existing.status === 'sending' &&
+          existing.process_id === PROCESS_ID &&
+          liveClaimTokens.has(existing.claim_token)
+        ) {
+          return { kind: 'in_progress' };
+        }
+        const updated = await db.run(
+          `UPDATE gws_ea_browser_receipt_forwards
+           SET status = 'sending', claim_token = ?, process_id = ?, attempt_started_at = ?
+           WHERE receipt_id = ? AND target_email = ?
+             AND (status = 'failed' OR (status = 'sending' AND claim_token = ?))`,
+          claimToken,
+          PROCESS_ID,
+          input.atIso,
+          input.row.id,
+          input.targetEmail,
+          existing.claim_token,
+        );
+        if (updated.changes !== 1) return { kind: 'in_progress' };
+        liveClaimTokens.add(claimToken);
+        acquired = true;
         return {
-          kind: 'already_sent',
-          gmailMessageId: existing.gmail_message_id,
+          kind: 'claimed',
           rfc822MessageId: existing.rfc822_message_id,
-          forwardedAt: existing.forwarded_at ?? input.atIso,
+          claimToken,
+          needsReconcile: true,
         };
       }
-      if (existing.status === 'sending' && existing.process_id === PROCESS_ID) {
-        return { kind: 'in_progress' };
-      }
-      const updated = await db.run(
-        `UPDATE gws_ea_browser_receipt_forwards
-         SET status = 'sending', claim_token = ?, process_id = ?, attempt_started_at = ?
-         WHERE receipt_id = ? AND target_email = ?
-           AND (status = 'failed' OR (status = 'sending' AND process_id <> ?))`,
-        claimToken,
-        PROCESS_ID,
-        input.atIso,
+
+      // Backfill legacy forward columns on gws_ea_browser_receipts if present for this recipient.
+      const latestReceipt = await db.get<
+        Pick<
+          BrowserReceiptDbRow,
+          'forward_target_email' | 'forward_rfc822_message_id' | 'forward_message_id' | 'forwarded_at'
+        >
+      >(
+        `SELECT forward_target_email, forward_rfc822_message_id, forward_message_id, forwarded_at
+         FROM gws_ea_browser_receipts WHERE id = ?`,
         input.row.id,
-        input.targetEmail,
-        PROCESS_ID,
       );
-      if (updated.changes !== 1) return { kind: 'in_progress' };
+
+      if (
+        latestReceipt &&
+        latestReceipt.forward_target_email === input.targetEmail &&
+        latestReceipt.forward_message_id
+      ) {
+        const legacyRfcId = latestReceipt.forward_rfc822_message_id ?? newMessageId(input.idDomain);
+        const legacyForwardedAt = latestReceipt.forwarded_at ?? input.atIso;
+        await db.run(
+          `INSERT OR IGNORE INTO gws_ea_browser_receipt_forwards (
+             receipt_id, target_email, rfc822_message_id, gmail_message_id,
+             status, claim_token, process_id, attempt_started_at, forwarded_at
+           ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)`,
+          input.row.id,
+          input.targetEmail,
+          legacyRfcId,
+          latestReceipt.forward_message_id,
+          claimToken,
+          PROCESS_ID,
+          legacyForwardedAt,
+          legacyForwardedAt,
+        );
+        return {
+          kind: 'already_sent',
+          gmailMessageId: latestReceipt.forward_message_id,
+          rfc822MessageId: legacyRfcId,
+          forwardedAt: legacyForwardedAt,
+        };
+      }
+
+      const legacyPendingRfcId =
+        latestReceipt?.forward_target_email === input.targetEmail && latestReceipt.forward_rfc822_message_id
+          ? latestReceipt.forward_rfc822_message_id
+          : undefined;
+      const rfc822MessageId = legacyPendingRfcId ?? newMessageId(input.idDomain);
+
+      try {
+        await db.run(
+          `INSERT INTO gws_ea_browser_receipt_forwards (
+             receipt_id, target_email, rfc822_message_id, gmail_message_id,
+             status, claim_token, process_id, attempt_started_at, forwarded_at
+           ) VALUES (?, ?, ?, NULL, 'sending', ?, ?, ?, NULL)`,
+          input.row.id,
+          input.targetEmail,
+          rfc822MessageId,
+          claimToken,
+          PROCESS_ID,
+          input.atIso,
+        );
+      } catch (error) {
+        if (isUniqueViolation(error)) return { kind: 'in_progress' };
+        throw error;
+      }
+
+      liveClaimTokens.add(claimToken);
+      acquired = true;
       return {
         kind: 'claimed',
-        rfc822MessageId: existing.rfc822_message_id,
-        claimToken,
-        needsReconcile: true,
-      };
-    }
-
-    // Backfill legacy forward columns on gws_ea_browser_receipts if present for this recipient.
-    const latestReceipt = await db.get<
-      Pick<
-        BrowserReceiptDbRow,
-        'forward_target_email' | 'forward_rfc822_message_id' | 'forward_message_id' | 'forwarded_at'
-      >
-    >(
-      `SELECT forward_target_email, forward_rfc822_message_id, forward_message_id, forwarded_at
-       FROM gws_ea_browser_receipts WHERE id = ?`,
-      input.row.id,
-    );
-
-    if (latestReceipt && latestReceipt.forward_target_email === input.targetEmail && latestReceipt.forward_message_id) {
-      const legacyRfcId = latestReceipt.forward_rfc822_message_id ?? newMessageId(input.idDomain);
-      const legacyForwardedAt = latestReceipt.forwarded_at ?? input.atIso;
-      await db.run(
-        `INSERT OR IGNORE INTO gws_ea_browser_receipt_forwards (
-           receipt_id, target_email, rfc822_message_id, gmail_message_id,
-           status, claim_token, process_id, attempt_started_at, forwarded_at
-         ) VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?)`,
-        input.row.id,
-        input.targetEmail,
-        legacyRfcId,
-        latestReceipt.forward_message_id,
-        claimToken,
-        PROCESS_ID,
-        legacyForwardedAt,
-        legacyForwardedAt,
-      );
-      return {
-        kind: 'already_sent',
-        gmailMessageId: latestReceipt.forward_message_id,
-        rfc822MessageId: legacyRfcId,
-        forwardedAt: legacyForwardedAt,
-      };
-    }
-
-    const legacyPendingRfcId =
-      latestReceipt?.forward_target_email === input.targetEmail && latestReceipt.forward_rfc822_message_id
-        ? latestReceipt.forward_rfc822_message_id
-        : undefined;
-    const rfc822MessageId = legacyPendingRfcId ?? newMessageId(input.idDomain);
-
-    try {
-      await db.run(
-        `INSERT INTO gws_ea_browser_receipt_forwards (
-           receipt_id, target_email, rfc822_message_id, gmail_message_id,
-           status, claim_token, process_id, attempt_started_at, forwarded_at
-         ) VALUES (?, ?, ?, NULL, 'sending', ?, ?, ?, NULL)`,
-        input.row.id,
-        input.targetEmail,
         rfc822MessageId,
         claimToken,
-        PROCESS_ID,
-        input.atIso,
-      );
-    } catch (error) {
-      if (isUniqueViolation(error)) return { kind: 'in_progress' };
-      throw error;
-    }
-
-    return {
-      kind: 'claimed',
-      rfc822MessageId,
-      claimToken,
-      needsReconcile: legacyPendingRfcId !== undefined,
-    };
-  });
+        needsReconcile: legacyPendingRfcId !== undefined,
+      };
+    });
+  } catch (error) {
+    if (acquired) liveClaimTokens.delete(claimToken);
+    throw error;
+  }
 }
 
 async function markForwardSent(input: {
@@ -1270,6 +1448,8 @@ async function executeReceiptForward(input: {
       }).catch(() => undefined);
     }
     throw error;
+  } finally {
+    liveClaimTokens.delete(claim.claimToken);
   }
 }
 

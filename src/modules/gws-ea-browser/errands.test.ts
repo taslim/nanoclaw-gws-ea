@@ -847,7 +847,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     });
     if (!dExp.ok) throw new Error(dExp.reason);
 
-    // At or past expiry fails closed.
+    // At expiry closes the decision, returns the errand to agent, and queues an expiry wake.
     expect(
       await coordinator.answerDecision({
         errandId,
@@ -857,41 +857,70 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
         now: tExp,
       }),
     ).toEqual({ ok: false, reason: 'decision_not_open' });
+    expect((await coordinator.getDecision(dExp.decision.id))?.status).toBe('expired');
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    expect((await coordinator.listUndeliveredDecisionWakes()).map((d) => d.id)).toEqual([dExp.decision.id]);
+    await coordinator.markDecisionWakeDelivered(dExp.decision.id, tExp);
+
+    // Past expiry also closes and returns the errand to agent.
+    const dAfter = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Pick after' },
+      expiresAt: tExp.toISOString(),
+      now: t0,
+    });
+    if (!dAfter.ok) throw new Error(dAfter.reason);
     expect(
       await coordinator.answerDecision({
         errandId,
-        decisionId: dExp.decision.id,
+        decisionId: dAfter.decision.id,
         expectedEpoch: 1,
         answer: { choice: 'yes' },
         now: tAfter,
       }),
     ).toEqual({ ok: false, reason: 'decision_not_open' });
+    expect((await coordinator.getDecision(dAfter.decision.id))?.status).toBe('expired');
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    await coordinator.markDecisionWakeDelivered(dAfter.decision.id, tAfter);
 
-    // Malformed expires_at also fails closed.
-    await db.run(
-      'UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE id = ?',
-      'not-a-timestamp',
-      dExp.decision.id,
-    );
+    // Malformed expires_at also fails closed and unstrands the errand.
+    const dMalformed = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Pick malformed' },
+      expiresAt: 'not-a-timestamp',
+      now: t0,
+    });
+    if (!dMalformed.ok) throw new Error(dMalformed.reason);
     expect(
       await coordinator.answerDecision({
         errandId,
-        decisionId: dExp.decision.id,
+        decisionId: dMalformed.decision.id,
         expectedEpoch: 1,
         answer: { choice: 'yes' },
         now: t0,
       }),
     ).toEqual({ ok: false, reason: 'decision_not_open' });
+    expect((await coordinator.getDecision(dMalformed.decision.id))?.status).toBe('expired');
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    await coordinator.markDecisionWakeDelivered(dMalformed.decision.id, t0);
 
-    // Restore valid future expiry and answer cleanly.
-    await db.run(
-      'UPDATE gws_ea_browser_decisions SET expires_at = ? WHERE id = ?',
-      tExp.toISOString(),
-      dExp.decision.id,
-    );
+    // Valid future expiry answers cleanly.
+    const dValid = await coordinator.openDecision({
+      errandId,
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Pick valid' },
+      expiresAt: tExp.toISOString(),
+      now: t0,
+    });
+    if (!dValid.ok) throw new Error(dValid.reason);
     const answered = await coordinator.answerDecision({
       errandId,
-      decisionId: dExp.decision.id,
+      decisionId: dValid.decision.id,
       expectedEpoch: 1,
       answer: { choice: 'yes' },
       now: t0,
@@ -899,13 +928,13 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(answered.ok).toBe(true);
     if (!answered.ok) return;
     expect(answered.decision.wake_delivered_at).toBeNull();
-    expect((await coordinator.listUndeliveredAnsweredDecisions()).map((d) => d.id)).toEqual([dExp.decision.id]);
+    expect((await coordinator.listUndeliveredAnsweredDecisions()).map((d) => d.id)).toEqual([dValid.decision.id]);
 
     // Same-answer replay succeeds while wake_delivered_at is NULL, while different answer is rejected.
     expect(
       await coordinator.answerDecision({
         errandId,
-        decisionId: dExp.decision.id,
+        decisionId: dValid.decision.id,
         expectedEpoch: 1,
         answer: { choice: 'no' },
         now: t0,
@@ -913,7 +942,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     ).toEqual({ ok: false, reason: 'invalid_state' });
     const replayed = await coordinator.answerDecision({
       errandId,
-      decisionId: dExp.decision.id,
+      decisionId: dValid.decision.id,
       expectedEpoch: 1,
       answer: { choice: 'yes' },
       now: t0,
@@ -921,12 +950,12 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(replayed.ok).toBe(true);
 
     // Once wake is delivered, replay is rejected and listUndeliveredAnsweredDecisions is empty.
-    await coordinator.markDecisionWakeDelivered(dExp.decision.id, t0);
+    await coordinator.markDecisionWakeDelivered(dValid.decision.id, t0);
     expect(await coordinator.listUndeliveredAnsweredDecisions()).toEqual([]);
     expect(
       await coordinator.answerDecision({
         errandId,
-        decisionId: dExp.decision.id,
+        decisionId: dValid.decision.id,
         expectedEpoch: 1,
         answer: { choice: 'yes' },
         now: t0,
@@ -1003,8 +1032,11 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(c2Row).toMatchObject({ controller: 'agent', control_epoch: 1 });
 
     // Pause c1 and verify resumeFromPause refuses after hold expiry; same for freeze.
-    await coordinator.pausePrincipalControl(c1.errand.id, 2, t0);
-    expect(await coordinator.resumeFromPause(c1.errand.id, 2, tExpired)).toEqual({
+    const paused = await coordinator.pausePrincipalControl(c1.errand.id, 2, t0);
+    expect(paused.ok).toBe(true);
+    if (!paused.ok) return;
+    expect(paused.errand.controller).toBe('principal_paused');
+    expect(await coordinator.resumeFromPause(c1.errand.id, paused.errand.control_epoch, tExpired)).toEqual({
       ok: false,
       reason: 'invalid_state',
     });
@@ -1046,13 +1078,279 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     }
 
     // Resume from freeze also refuses expired holds.
-    await coordinator.requestTakeControl(c2.errand.id, 1, t0);
+    const claimed2 = await coordinator.requestTakeControl(c2.errand.id, 1, t0);
+    expect(claimed2.ok).toBe(true);
+    if (!claimed2.ok) return;
     await coordinator.markInputDrained(c2.errand.id, t0);
-    await coordinator.confirmPrincipalControl(c2.errand.id, 2, { now: t0, holdTtlMs: 60_000 });
-    await coordinator.freezeOnDisconnect(c2.errand.id, 2, t0);
-    expect(await coordinator.resumeFromFreeze(c2.errand.id, 3, tExpired)).toEqual({
+    const confirmed2 = await coordinator.confirmPrincipalControl(c2.errand.id, claimed2.errand.control_epoch, {
+      now: t0,
+      holdTtlMs: 60_000,
+    });
+    expect(confirmed2.ok).toBe(true);
+    if (!confirmed2.ok) return;
+    const frozen = await coordinator.freezeOnDisconnect(c2.errand.id, confirmed2.errand.control_epoch, t0);
+    expect(frozen.ok).toBe(true);
+    if (!frozen.ok) return;
+    expect(frozen.errand.controller).toBe('principal_frozen');
+    expect(await coordinator.resumeFromFreeze(c2.errand.id, frozen.errand.control_epoch, tExpired)).toEqual({
       ok: false,
       reason: 'invalid_state',
     });
+  });
+
+  it('preserves possibleSubmission when finishing frozen/paused errands or cancelling, and keeps existing effect when omitted', async () => {
+    const main = await seedGroupsAndSession('possible-sub', { groupId: 'main' });
+    const frozenErrand = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 'ps-frozen', browserSessionId: null, identityContext: 'guest' }),
+    );
+    const pausedErrand = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 'ps-paused', browserSessionId: null, identityContext: 'guest' }),
+    );
+    const pausedNoFlag = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 'ps-paused-none', browserSessionId: null, identityContext: 'guest' }),
+    );
+    const cancelFlag = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 'ps-cancel-flag', browserSessionId: null, identityContext: 'guest' }),
+    );
+    const cancelNoFlag = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 'ps-cancel-none', browserSessionId: null, identityContext: 'guest' }),
+    );
+    if (!frozenErrand.ok || !pausedErrand.ok || !pausedNoFlag.ok || !cancelFlag.ok || !cancelNoFlag.ok) {
+      throw new Error('seed failed');
+    }
+
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    for (const row of [
+      frozenErrand.errand,
+      pausedErrand.errand,
+      pausedNoFlag.errand,
+      cancelFlag.errand,
+      cancelNoFlag.errand,
+    ]) {
+      await coordinator.requestTakeControl(row.id, 1, t0);
+      await coordinator.markInputDrained(row.id, t0);
+      await coordinator.confirmPrincipalControl(row.id, 2, { now: t0 });
+    }
+
+    // Frozen errand finished with possibleSubmission: true records unknown effect and accepts independent proof.
+    const frozen = await coordinator.freezeOnDisconnect(frozenErrand.errand.id, 2, t0);
+    if (!frozen.ok) throw new Error(frozen.reason);
+    const finishedFrozen = await coordinator.handbackFinished(frozenErrand.errand.id, frozen.errand.control_epoch, t0, {
+      possibleSubmission: true,
+    });
+    expect(finishedFrozen.ok).toBe(true);
+    if (!finishedFrozen.ok) return;
+    expect(finishedFrozen.errand.controller).toBe('completed');
+    expect(finishedFrozen.errand.effect_state).toBe('unknown');
+    expect(finishedFrozen.errand.effect_attempt_id).toMatch(/^eff-/u);
+    const frozenProof = await coordinator.recordIndependentEffectProof(
+      frozenErrand.errand.id,
+      { source: 'gmail_receipt', receipt_id: 'rcpt-frozen' },
+      t0,
+      {
+        expectedEpoch: finishedFrozen.errand.control_epoch,
+        expectedEffectAttemptId: finishedFrozen.errand.effect_attempt_id ?? undefined,
+      },
+    );
+    expect(frozenProof.ok).toBe(true);
+
+    // Paused errand finished with possibleSubmission: true records unknown effect; omitted preserves 'none'.
+    const paused = await coordinator.pausePrincipalControl(pausedErrand.errand.id, 2, t0);
+    if (!paused.ok) throw new Error(paused.reason);
+    const finishedPaused = await coordinator.handbackFinished(pausedErrand.errand.id, paused.errand.control_epoch, t0, {
+      possibleSubmission: true,
+    });
+    expect(finishedPaused.ok).toBe(true);
+    if (!finishedPaused.ok) return;
+    expect(finishedPaused.errand.effect_state).toBe('unknown');
+
+    const paused2 = await coordinator.pausePrincipalControl(pausedNoFlag.errand.id, 2, t0);
+    if (!paused2.ok) throw new Error(paused2.reason);
+    const finishedPausedNone = await coordinator.handbackFinished(
+      pausedNoFlag.errand.id,
+      paused2.errand.control_epoch,
+      t0,
+    );
+    expect(finishedPausedNone.ok).toBe(true);
+    if (!finishedPausedNone.ok) return;
+    expect(finishedPausedNone.errand.effect_state).toBe('none');
+
+    // Principal cancellation with possibleSubmission: true records unknown effect, stale epoch mutates neither, omitted preserves existing effect.
+    const staleCancel = await coordinator.cancelErrand({
+      errandId: cancelFlag.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+      expectedEpoch: 1,
+      possibleSubmission: true,
+      now: t0,
+    });
+    expect(staleCancel).toMatchObject({ ok: false, code: 'stale_epoch' });
+    expect((await coordinator.getErrand(cancelFlag.errand.id))?.effect_state).toBe('none');
+
+    const cancelledWithFlag = await coordinator.cancelErrand({
+      errandId: cancelFlag.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+      expectedEpoch: 2,
+      possibleSubmission: true,
+      now: t0,
+    });
+    expect(cancelledWithFlag.ok).toBe(true);
+    if (!cancelledWithFlag.ok) return;
+    expect(cancelledWithFlag.errand.controller).toBe('cancelled');
+    expect(cancelledWithFlag.errand.effect_state).toBe('unknown');
+    expect(cancelledWithFlag.errand.effect_attempt_id).toMatch(/^eff-/u);
+    expect(
+      (
+        await coordinator.recordIndependentEffectProof(
+          cancelFlag.errand.id,
+          { source: 'gmail_receipt', receipt_id: 'rcpt-cancel' },
+          t0,
+          {
+            expectedEpoch: cancelledWithFlag.errand.control_epoch,
+            expectedEffectAttemptId: cancelledWithFlag.errand.effect_attempt_id ?? undefined,
+          },
+        )
+      ).ok,
+    ).toBe(true);
+
+    const cancelledNoFlag = await coordinator.cancelErrand({
+      errandId: cancelNoFlag.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+      expectedEpoch: 2,
+      now: t0,
+    });
+    expect(cancelledNoFlag.ok).toBe(true);
+    if (!cancelledNoFlag.ok) return;
+    expect(cancelledNoFlag.errand.effect_state).toBe('none');
+  });
+
+  it('cancels armed watches and revokes pre-press intents on errands created without an explicit id when spend narrows to none', async () => {
+    const main = await seedGroupsAndSession('generated-id-watch', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main, { id: undefined }));
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    // Generated errand id differs from the thread_id.
+    expect(created.errand.id).toMatch(/^errand-/u);
+    expect(created.errand.id).not.toBe(main.threadId);
+
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (
+         id, job_id, site, address, bounds_json, on_match, status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-generated-id', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'wake_to_book', 'armed', ?, ?, ?)`,
+      created.errand.id,
+      now,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
+         cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-generated-id', ?, 'req-generated', 1, 'tix.africa', 'link', 'external', 'card', 'approved_ready', 0, 'idem-generated', '{}', '{}', '{}', ?, ?)`,
+      created.errand.id,
+      now,
+      now,
+    );
+
+    const narrowed = await coordinator.amendMandate({
+      errandId: created.errand.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: baseMandate({ spend: { mode: 'none' } }),
+    });
+    expect(narrowed.ok).toBe(true);
+    if (!narrowed.ok) return;
+    expect(narrowed.cancelledWatchIds).toEqual(['watch-generated-id']);
+    expect(narrowed.revokedIntentIds).toEqual(['pi-generated-id']);
+    expect(
+      await db.get<{ status: string }>("SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-generated-id'"),
+    ).toEqual({ status: 'cancelled' });
+    expect(
+      await db.get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-generated-id'"),
+    ).toEqual({ state: 'revoking' });
+  });
+
+  it('expires overdue open decisions via expireOpenDecisions, rebinds undelivered wakes on abortPrincipalClaim, and supports deferred terminal teardown', async () => {
+    const main = await seedGroupsAndSession('exp-rebind-teardown', { groupId: 'main' });
+    const e1 = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 't-exp-1', browserSessionId: null, identityContext: 'principal' }),
+    );
+    const e2 = await coordinator.createErrand(
+      baseCreate(main, { id: undefined, threadId: 't-exp-2', browserSessionId: null, identityContext: 'principal' }),
+    );
+    if (!e1.ok || !e2.ok) throw new Error('seed failed');
+
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const tExp = new Date('2026-12-14T10:05:00.000Z');
+    const tLater = new Date('2026-12-14T10:06:00.000Z');
+
+    // Open a decision with deadline and expire it proactively via expireOpenDecisions.
+    const opened = await coordinator.openDecision({
+      errandId: e1.errand.id,
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Confirm slot?' },
+      expiresAt: tExp.toISOString(),
+      now: t0,
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+    const expired = await coordinator.expireOpenDecisions(tLater);
+    expect(expired).toHaveLength(1);
+    expect(expired[0]?.decision.id).toBe(opened.decision.id);
+    expect(expired[0]?.decision.status).toBe('expired');
+    expect(expired[0]?.errand.controller).toBe('agent');
+
+    // Undelivered decision wake survives claim + abortPrincipalClaim via epoch rebinding.
+    const claimed = await coordinator.requestTakeControl(e1.errand.id, 1, tLater);
+    expect(claimed.ok).toBe(true);
+    const aborted = await coordinator.abortPrincipalClaim(e1.errand.id, 2, 'principal_kept_payment', tLater);
+    expect(aborted.ok).toBe(true);
+    const rebound = await coordinator.getDecision(opened.decision.id);
+    expect(rebound?.control_epoch).toBe(2);
+    expect(rebound?.wake_delivered_at).toBeNull();
+    await coordinator.markDecisionWakeDelivered(opened.decision.id, tLater);
+
+    // Deferred terminal teardown retains principal_profile_lease until completeTerminalTeardown runs.
+    const claimAgain = await coordinator.requestTakeControl(e1.errand.id, 2, tLater);
+    if (!claimAgain.ok) throw new Error(claimAgain.reason);
+    await coordinator.markInputDrained(e1.errand.id, tLater);
+    const confirmed = await coordinator.confirmPrincipalControl(e1.errand.id, claimAgain.errand.control_epoch, {
+      now: tLater,
+    });
+    if (!confirmed.ok) throw new Error(confirmed.reason);
+
+    // e2 attempts admission while e1 holds profile -> waiting_for_profile.
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    // e1 finishes with deferTeardown: true -> profile lease stays held and e2 stays blocked until completeTerminalTeardown.
+    const deferredFinish = await coordinator.handbackFinished(e1.errand.id, confirmed.errand.control_epoch, tLater, {
+      deferTeardown: true,
+    });
+    expect(deferredFinish.ok).toBe(true);
+    if (!deferredFinish.ok) return;
+    expect(deferredFinish.errand.controller).toBe('completed');
+    expect(deferredFinish.errand.input_draining).toBe(1);
+    expect(deferredFinish.errand.principal_profile_lease).toBe('principal');
+    expect(deferredFinish.releasedWaitingErrandIds).toEqual([]);
+    expect((await coordinator.listPendingTerminalTeardowns()).map((r) => r.id)).toEqual([e1.errand.id]);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    const finalized = await coordinator.completeTerminalTeardown(e1.errand.id, tLater);
+    expect(finalized.ok).toBe(true);
+    if (!finalized.ok) return;
+    expect(finalized.errand.input_draining).toBe(0);
+    expect(finalized.errand.principal_profile_lease).toBeNull();
+    expect(finalized.releasedWaitingErrandIds).toEqual([e2.errand.id]);
+    expect(await coordinator.listPendingTerminalTeardowns()).toEqual([]);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: true });
   });
 });

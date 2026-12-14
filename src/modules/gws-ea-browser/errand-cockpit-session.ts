@@ -153,6 +153,7 @@ interface LatestFrame {
   readonly width: number;
   readonly height: number;
   readonly jpeg: Buffer;
+  readonly watchEligible: boolean;
 }
 
 type CockpitClientRole = 'watch' | 'control';
@@ -180,11 +181,19 @@ interface CockpitClient {
   dispatchedPointerY: number;
 }
 
+interface InputFence {
+  readonly clientId: number;
+  readonly controlEpoch: number;
+  readonly page: Page;
+  readonly targetGeneration: number;
+}
+
 interface PendingMove {
   readonly x: number;
   readonly y: number;
   readonly button: MouseButtonName | 'none';
   readonly mask: number;
+  readonly fence: InputFence;
 }
 
 interface PendingWheel {
@@ -192,6 +201,14 @@ interface PendingWheel {
   readonly y: number;
   readonly deltaX: number;
   readonly deltaY: number;
+  readonly fence: InputFence;
+}
+
+interface QueuedInputTask {
+  readonly fence: InputFence;
+  readonly mode: 'strict' | 'release' | 'click';
+  readonly run: (cdp: CDPSession) => Promise<void>;
+  readonly onDrop?: () => void;
 }
 
 interface LiveErrandCockpit {
@@ -205,6 +222,11 @@ interface LiveErrandCockpit {
   screencastStarting: boolean;
   privateMode: boolean;
   secretMasked: boolean;
+  latestErrand: BrowserErrandRow | undefined;
+  minControlEpoch: number;
+  frameFenceGeneration: number;
+  switchGeneration: number;
+  switching: boolean;
   targetGeneration: number;
   frameSeq: number;
   minAcceptedClickSeq: number;
@@ -213,7 +235,7 @@ interface LiveErrandCockpit {
   activeControlClientId: number | undefined;
   controlDisconnecting: boolean;
   readonly pendingInteractions: Set<Promise<void>>;
-  readonly inputQueue: Array<(cdp: CDPSession) => Promise<void>>;
+  readonly inputQueue: Array<QueuedInputTask>;
   pendingMove: PendingMove | undefined;
   pendingWheel: PendingWheel | undefined;
   inputDraining: boolean;
@@ -540,6 +562,11 @@ export class ErrandCockpitManager {
       screencastStarting: false,
       privateMode: false,
       secretMasked: false,
+      latestErrand: undefined,
+      minControlEpoch: 0,
+      frameFenceGeneration: 0,
+      switchGeneration: 0,
+      switching: false,
       targetGeneration: 0,
       frameSeq: 0,
       minAcceptedClickSeq: 0,
@@ -587,8 +614,14 @@ export class ErrandCockpitManager {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
     cockpit.secretMasked = masked;
+    cockpit.frameFenceGeneration += 1;
+    cockpit.latestFrame = undefined;
     for (const client of cockpit.clients.values()) {
       if (clientRole(cockpit, client.clientId) === 'watch') {
+        if (masked && client.pushTimer) {
+          clearTimeout(client.pushTimer);
+          client.pushTimer = undefined;
+        }
         sendJson(client.ws, { type: 'mask', masked, ...(masked ? { reason: 'secret_fill' } : {}) });
       }
     }
@@ -658,6 +691,7 @@ export class ErrandCockpitManager {
   async evictPriorController(errandId: string, newEpoch: number): Promise<void> {
     const cockpit = this.cockpits.get(errandId);
     if (!cockpit) return;
+    cockpit.minControlEpoch = Math.max(cockpit.minControlEpoch, newEpoch);
     await this.drainInput(errandId);
     const active =
       cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
@@ -672,6 +706,15 @@ export class ErrandCockpitManager {
   broadcastErrandState(errand: BrowserErrandRow): void {
     const cockpit = this.cockpits.get(errand.id);
     if (!cockpit) return;
+    if (
+      !cockpit.latestErrand ||
+      errand.control_epoch > cockpit.latestErrand.control_epoch ||
+      (errand.control_epoch === cockpit.latestErrand.control_epoch &&
+        errand.updated_at >= cockpit.latestErrand.updated_at)
+    ) {
+      cockpit.latestErrand = errand;
+    }
+    cockpit.minControlEpoch = Math.max(cockpit.minControlEpoch, errand.control_epoch);
     const wasPrivateMode = cockpit.privateMode;
     cockpit.privateMode = errand.private_mode === 1;
 
@@ -707,6 +750,7 @@ export class ErrandCockpitManager {
     }
 
     if (wasPrivateMode && !cockpit.privateMode) {
+      cockpit.frameFenceGeneration += 1;
       cockpit.latestFrame = undefined;
       void this.captureBootstrapScreenshot(cockpit);
     }
@@ -813,32 +857,61 @@ export class ErrandCockpitManager {
         refuseUpgrade(socket);
         return;
       }
-      const cockpit = this.cockpits.get(errandId);
-      if (!cockpit || cockpit.page.isClosed()) {
+      const closeNonLiveWs = (ws: WebSocket, currentErrand: BrowserErrandRow): void => {
+        ws.on('error', () => undefined);
+        sendJson(ws, errandStatePayload(currentErrand, 'watch', false, { live: false }));
+        if (currentErrand.controller === 'completed' || currentErrand.controller === 'cancelled') {
+          sendJson(ws, { type: 'ended', status: currentErrand.controller });
+          closeSocketBounded(ws, 4410, 'Errand ended');
+        } else {
+          closeSocketBounded(ws, 4404, 'Errand tab not live');
+        }
+      };
+
+      const initialCockpit = this.cockpits.get(errandId);
+      if (!initialCockpit || initialCockpit.page.isClosed()) {
         socket.off('error', ignoreErr);
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          ws.on('error', () => undefined);
-          sendJson(ws, errandStatePayload(errand, 'watch', false, { live: false }));
-          if (errand.controller === 'completed' || errand.controller === 'cancelled') {
-            sendJson(ws, { type: 'ended', status: errand.controller });
-            closeSocketBounded(ws, 4410, 'Errand ended');
-          } else {
-            closeSocketBounded(ws, 4404, 'Errand tab not live');
-          }
-        });
+        wss.handleUpgrade(request, socket, head, (ws) => closeNonLiveWs(ws, errand));
         return;
       }
       const openDecision = await coordinator.getOpenDecision(errandId);
       if (socket.destroyed) return;
+      const freshErrand = await coordinator.getErrand(errandId);
+      if (socket.destroyed) return;
+      if (!freshErrand) {
+        socket.off('error', ignoreErr);
+        refuseUpgrade(socket);
+        return;
+      }
+      const currentCockpit = this.cockpits.get(errandId);
+      if (!currentCockpit || currentCockpit.page.isClosed()) {
+        socket.off('error', ignoreErr);
+        wss.handleUpgrade(request, socket, head, (ws) => closeNonLiveWs(ws, freshErrand));
+        return;
+      }
+
       const requestedMode = new URLSearchParams((request.url ?? '').split('?', 2)[1] ?? '').get('mode');
-      const wantsControl =
-        requestedMode === 'control' &&
-        errand.controller === 'principal' &&
-        cockpit.activeControlClientId === undefined &&
-        !cockpit.controlDisconnecting;
       socket.off('error', ignoreErr);
       wss.handleUpgrade(request, socket, head, (ws) => {
-        this.attachClient(cockpit, errand, openDecision, ws, identity, policyDigest, wantsControl);
+        const liveCockpit = this.cockpits.get(errandId);
+        if (!liveCockpit || liveCockpit.page.isClosed()) {
+          closeNonLiveWs(ws, freshErrand);
+          return;
+        }
+        const known = liveCockpit.latestErrand;
+        const authoritative =
+          known &&
+          (known.control_epoch > freshErrand.control_epoch ||
+            (known.control_epoch === freshErrand.control_epoch && known.updated_at > freshErrand.updated_at))
+            ? known
+            : freshErrand;
+        const grantControl =
+          requestedMode === 'control' &&
+          authoritative.controller === 'principal' &&
+          authoritative.control_epoch >= liveCockpit.minControlEpoch &&
+          liveCockpit.activeControlClientId === undefined &&
+          !liveCockpit.controlDisconnecting;
+        this.attachClient(liveCockpit, authoritative, openDecision, ws, identity, policyDigest, grantControl);
       });
     } catch {
       socket.off('error', ignoreErr);
@@ -862,6 +935,8 @@ export class ErrandCockpitManager {
       cockpit.targetGeneration += 1;
       cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
       cockpit.activeSelectId = undefined;
+      cockpit.pendingMove = undefined;
+      cockpit.pendingWheel = undefined;
       void this.broadcastPageMeta(cockpit);
       void this.captureBootstrapScreenshot(cockpit);
     };
@@ -879,10 +954,12 @@ export class ErrandCockpitManager {
   }
 
   private async switchCockpitPage(cockpit: LiveErrandCockpit, nextPage: Page, nextTabId: string): Promise<void> {
-    if (nextPage.isClosed() || (cockpit.page === nextPage && cockpit.activeTabId === nextTabId)) return;
+    if (nextPage.isClosed()) return;
+    if (!cockpit.switching && cockpit.page === nextPage && cockpit.activeTabId === nextTabId) return;
+
+    const switchGen = ++cockpit.switchGeneration;
+    cockpit.switching = true;
     const previousPage = cockpit.page;
-    cockpit.page = nextPage;
-    cockpit.activeTabId = nextTabId;
     cockpit.detachPageListeners();
     const oldCdp = cockpit.cdp;
     cockpit.cdp = undefined;
@@ -890,6 +967,8 @@ export class ErrandCockpitManager {
     cockpit.screencastActive = false;
     cockpit.screencastStarting = false;
     cockpit.activeSelectId = undefined;
+    cockpit.pendingMove = undefined;
+    cockpit.pendingWheel = undefined;
     cockpit.targetGeneration += 1;
     cockpit.minAcceptedClickSeq = cockpit.frameSeq + 1;
     if (oldCdp) {
@@ -897,14 +976,37 @@ export class ErrandCockpitManager {
       await oldCdp.send('Overlay.hideHighlight').catch(() => undefined);
       await oldCdp.detach().catch(() => undefined);
     }
-    if (cockpit.page !== nextPage || nextPage.isClosed()) return;
+
+    if (
+      this.cockpits.get(cockpit.errandId) !== cockpit ||
+      cockpit.switchGeneration !== switchGen ||
+      nextPage.isClosed()
+    ) {
+      if (cockpit.switchGeneration === switchGen) cockpit.switching = false;
+      return;
+    }
+
+    cockpit.page = nextPage;
+    cockpit.activeTabId = nextTabId;
+    cockpit.switching = false;
     if (cockpit.activeControlClientId !== undefined) {
-      void setPageTakeoverNavigation(previousPage, false);
+      if (previousPage !== nextPage) void setPageTakeoverNavigation(previousPage, false);
       void setPageTakeoverNavigation(nextPage, true);
     }
     this.bindPageListeners(cockpit, nextPage);
+
+    const nextModal = getModalController(nextPage)?.publicStates()[0] ?? null;
+    broadcast(cockpit, { type: 'modal', modal: nextModal });
     if (cockpit.clients.size > 0) {
       await this.ensureScreencast(cockpit);
+      if (
+        this.cockpits.get(cockpit.errandId) !== cockpit ||
+        cockpit.switchGeneration !== switchGen ||
+        cockpit.page !== nextPage ||
+        nextPage.isClosed()
+      ) {
+        return;
+      }
       await this.broadcastPageMeta(cockpit);
       await this.captureBootstrapScreenshot(cockpit);
     }
@@ -1064,6 +1166,7 @@ export class ErrandCockpitManager {
 
   private async ensureCdp(cockpit: LiveErrandCockpit): Promise<CDPSession | undefined> {
     const allocatedPage = cockpit.page;
+    const allocatedGen = cockpit.targetGeneration;
     if (allocatedPage.isClosed()) return undefined;
     if (cockpit.cdp) return cockpit.cdp;
     if (cockpit.cdpPromise) return cockpit.cdpPromise;
@@ -1072,6 +1175,7 @@ export class ErrandCockpitManager {
       if (
         this.cockpits.get(cockpit.errandId) !== cockpit ||
         cockpit.page !== allocatedPage ||
+        cockpit.targetGeneration !== allocatedGen ||
         allocatedPage.isClosed()
       ) {
         await cdp.detach().catch(() => undefined);
@@ -1150,6 +1254,7 @@ export class ErrandCockpitManager {
       width,
       height,
       jpeg,
+      watchEligible: !cockpit.secretMasked,
     };
     this.schedulePushForAllClients(cockpit);
   }
@@ -1159,7 +1264,15 @@ export class ErrandCockpitManager {
     const capturedPage = cockpit.page;
     const capturedTabId = cockpit.activeTabId;
     const capturedGen = cockpit.targetGeneration;
-    if (!capturedCdp || capturedPage.isClosed() || cockpit.clients.size === 0) return;
+    const capturedFenceGen = cockpit.frameFenceGeneration;
+    if (
+      !capturedCdp ||
+      capturedPage.isClosed() ||
+      cockpit.clients.size === 0 ||
+      (cockpit.secretMasked && cockpit.activeControlClientId === undefined)
+    ) {
+      return;
+    }
     /* eslint-disable no-catch-all/no-catch-all -- transient screenshot failures are superseded by screencast frames */
     try {
       const shot = await capturedCdp.send('Page.captureScreenshot', { format: 'jpeg', quality: SCREENCAST_QUALITY });
@@ -1170,6 +1283,8 @@ export class ErrandCockpitManager {
         cockpit.cdp !== capturedCdp ||
         cockpit.activeTabId !== capturedTabId ||
         cockpit.targetGeneration !== capturedGen ||
+        cockpit.frameFenceGeneration !== capturedFenceGen ||
+        (cockpit.secretMasked && cockpit.activeControlClientId === undefined) ||
         capturedPage.isClosed() ||
         cockpit.clients.size === 0
       ) {
@@ -1184,6 +1299,7 @@ export class ErrandCockpitManager {
         width: ERRAND_VIEWPORT_WIDTH,
         height: ERRAND_VIEWPORT_HEIGHT,
         jpeg,
+        watchEligible: !cockpit.secretMasked,
       };
       this.schedulePushForAllClients(cockpit);
     } catch {
@@ -1206,7 +1322,8 @@ export class ErrandCockpitManager {
       this.cockpits.get(cockpit.errandId) !== cockpit ||
       cockpit.cdp !== cdp ||
       cockpit.page.isClosed() ||
-      cockpit.clients.size === 0
+      cockpit.clients.size === 0 ||
+      (cockpit.secretMasked && cockpit.activeControlClientId === undefined)
     ) {
       return;
     }
@@ -1226,11 +1343,17 @@ export class ErrandCockpitManager {
     for (const client of cockpit.clients.values()) this.schedulePushForClient(cockpit, client);
   }
 
-  private canReceiveFrames(cockpit: LiveErrandCockpit, client: CockpitClient): boolean {
+  private canReceiveFrames(cockpit: LiveErrandCockpit, client: CockpitClient, frame: LatestFrame): boolean {
     if (client.ws.readyState !== WebSocket.OPEN) return false;
     const isController =
       cockpit.activeControlClientId !== undefined && client.clientId === cockpit.activeControlClientId;
-    if (!isController && (cockpit.privateMode || cockpit.activeControlClientId !== undefined || cockpit.secretMasked)) {
+    if (
+      !isController &&
+      (cockpit.privateMode ||
+        cockpit.activeControlClientId !== undefined ||
+        cockpit.secretMasked ||
+        !frame.watchEligible)
+    ) {
       return false;
     }
     return true;
@@ -1241,7 +1364,7 @@ export class ErrandCockpitManager {
     if (
       !frame ||
       frame.seq <= client.lastSentSeq ||
-      !this.canReceiveFrames(cockpit, client) ||
+      !this.canReceiveFrames(cockpit, client, frame) ||
       client.inFlightSend ||
       client.pushTimer !== undefined
     ) {
@@ -1252,7 +1375,7 @@ export class ErrandCockpitManager {
     const flush = (): void => {
       client.pushTimer = undefined;
       const latest = cockpit.latestFrame;
-      if (!latest || latest.seq <= client.lastSentSeq || !this.canReceiveFrames(cockpit, client)) return;
+      if (!latest || latest.seq <= client.lastSentSeq || !this.canReceiveFrames(cockpit, client, latest)) return;
       if (client.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) {
         client.pushTimer = setTimeout(flush, 100);
         client.pushTimer.unref();
@@ -1289,11 +1412,26 @@ export class ErrandCockpitManager {
 
   private async broadcastPageMeta(cockpit: LiveErrandCockpit): Promise<void> {
     if (cockpit.page.isClosed() || cockpit.clients.size === 0) return;
-    const history = cockpit.cdp
-      ? await cockpit.cdp.send('Page.getNavigationHistory').catch(() => undefined)
+    const capturedPage = cockpit.page;
+    const capturedCdp = cockpit.cdp;
+    const capturedTabId = cockpit.activeTabId;
+    const capturedGen = cockpit.targetGeneration;
+    const history = capturedCdp
+      ? await capturedCdp.send('Page.getNavigationHistory').catch(() => undefined)
       : undefined;
+    if (
+      this.cockpits.get(cockpit.errandId) !== cockpit ||
+      cockpit.page !== capturedPage ||
+      cockpit.cdp !== capturedCdp ||
+      cockpit.activeTabId !== capturedTabId ||
+      cockpit.targetGeneration !== capturedGen ||
+      capturedPage.isClosed() ||
+      cockpit.clients.size === 0
+    ) {
+      return;
+    }
     const prevEntry = history && history.currentIndex > 0 ? history.entries[history.currentIndex - 1] : undefined;
-    const rawUrl = cockpit.page.url();
+    const rawUrl = capturedPage.url();
     const isErrorPage = rawUrl.startsWith('chrome-error://');
     let safeUrl = '';
     let host = '';
@@ -1305,12 +1443,12 @@ export class ErrandCockpitManager {
       const parsed = new URL(rawUrl);
       if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
         const asciiHost = stripUnsafeChars(parsed.hostname);
-        const sanitized = sanitizeBrowserUrl(cockpit.page, rawUrl);
+        const sanitized = sanitizeBrowserUrl(capturedPage, rawUrl);
         if (
-          pageHostnameIsPrivate(cockpit.page, asciiHost) ||
+          pageHostnameIsPrivate(capturedPage, asciiHost) ||
           !sanitized ||
           !URL.canParse(sanitized) ||
-          pageHostnameIsPrivate(cockpit.page, stripUnsafeChars(new URL(sanitized).hostname))
+          pageHostnameIsPrivate(capturedPage, stripUnsafeChars(new URL(sanitized).hostname))
         ) {
           safeUrl = '[redacted]';
           host = '[redacted]';
@@ -1335,7 +1473,7 @@ export class ErrandCockpitManager {
       canGoBack: Boolean(prevEntry?.url && prevEntry.url !== 'about:blank'),
       viewportWidth: ERRAND_VIEWPORT_WIDTH,
       viewportHeight: ERRAND_VIEWPORT_HEIGHT,
-      activeTabId: cockpit.activeTabId,
+      activeTabId: capturedTabId,
       tabs: this.getTabs(cockpit.errandId),
     });
   }
@@ -1416,63 +1554,68 @@ export class ErrandCockpitManager {
         const expectedEpoch = client.controlEpoch;
         const expectedPage = cockpit.page;
         this.recordInteraction(cockpit, client.controlEpoch, true);
-        this.enqueueInput(cockpit, client, async (cdp) => {
-          const recheckClick = (): boolean => {
-            if (
-              this.cockpits.get(cockpit.errandId) !== cockpit ||
-              cockpit.activeControlClientId !== client.clientId ||
-              client.controlEpoch !== expectedEpoch ||
-              cockpit.cdp !== cdp ||
-              cockpit.page.isClosed()
-            ) {
+        this.enqueueInput(
+          cockpit,
+          client,
+          async (cdp) => {
+            const recheckClick = (): boolean => {
+              if (
+                this.cockpits.get(cockpit.errandId) !== cockpit ||
+                cockpit.activeControlClientId !== client.clientId ||
+                client.controlEpoch !== expectedEpoch ||
+                cockpit.cdp !== cdp ||
+                cockpit.page.isClosed()
+              ) {
+                client.heldButtons.delete(msg.button);
+                return false;
+              }
+              const stale =
+                cockpit.page !== expectedPage ||
+                cockpit.targetGeneration !== expectedGen ||
+                (msg.frameSeq !== undefined && msg.frameSeq < cockpit.minAcceptedClickSeq) ||
+                (msg.frameCapturedAtMs !== undefined && Date.now() - msg.frameCapturedAtMs > this.maxClickFrameAgeMs);
+              if (stale) {
+                client.heldButtons.delete(msg.button);
+                sendJson(client.ws, {
+                  type: 'toast',
+                  code: 'stale_frame',
+                  message: 'Page changed before that tap — try again on the current view.',
+                });
+                return false;
+              }
+              return true;
+            };
+            if (!recheckClick()) return;
+            const interceptedSelect = await this.inspectNativeSelectAt(cockpit, msg.x, msg.y);
+            if (!recheckClick()) return;
+            if (interceptedSelect) {
               client.heldButtons.delete(msg.button);
-              return false;
+              cockpit.activeSelectId = interceptedSelect.selectId;
+              sendJson(client.ws, { type: 'select_overlay', ...interceptedSelect });
+              return;
             }
-            const stale =
-              cockpit.page !== expectedPage ||
-              cockpit.targetGeneration !== expectedGen ||
-              (msg.frameSeq !== undefined && msg.frameSeq < cockpit.minAcceptedClickSeq) ||
-              (msg.frameCapturedAtMs !== undefined && Date.now() - msg.frameCapturedAtMs > this.maxClickFrameAgeMs);
-            if (stale) {
-              client.heldButtons.delete(msg.button);
-              sendJson(client.ws, {
-                type: 'toast',
-                code: 'stale_frame',
-                message: 'Page changed before that tap — try again on the current view.',
-              });
-              return false;
-            }
-            return true;
-          };
-          if (!recheckClick()) return;
-          const interceptedSelect = await this.inspectNativeSelectAt(cockpit, msg.x, msg.y);
-          if (!recheckClick()) return;
-          if (interceptedSelect) {
-            client.heldButtons.delete(msg.button);
-            cockpit.activeSelectId = interceptedSelect.selectId;
-            sendJson(client.ws, { type: 'select_overlay', ...interceptedSelect });
-            return;
-          }
-          client.dispatchedPointerX = msg.x;
-          client.dispatchedPointerY = msg.y;
-          await cdp.send(
-            'Input.dispatchMouseEvent',
-            buildMouseMoveParams({ x: msg.x, y: msg.y, button: 'none', buttons: beforeMask }),
-          );
-          if (!recheckClick()) return;
-          client.dispatchedButtons.add(msg.button);
-          await cdp.send(
-            'Input.dispatchMouseEvent',
-            buildMouseButtonParams({
-              type: 'mousePressed',
-              x: msg.x,
-              y: msg.y,
-              button: msg.button,
-              buttons: afterMask,
-              clickCount: msg.clickCount,
-            }),
-          );
-        });
+            client.dispatchedPointerX = msg.x;
+            client.dispatchedPointerY = msg.y;
+            await cdp.send(
+              'Input.dispatchMouseEvent',
+              buildMouseMoveParams({ x: msg.x, y: msg.y, button: 'none', buttons: beforeMask }),
+            );
+            if (!recheckClick()) return;
+            client.dispatchedButtons.add(msg.button);
+            await cdp.send(
+              'Input.dispatchMouseEvent',
+              buildMouseButtonParams({
+                type: 'mousePressed',
+                x: msg.x,
+                y: msg.y,
+                button: msg.button,
+                buttons: afterMask,
+                clickCount: msg.clickCount,
+              }),
+            );
+          },
+          { mode: 'click', onDrop: () => client.heldButtons.delete(msg.button) },
+        );
         break;
       }
       case 'pointermove':
@@ -1481,92 +1624,148 @@ export class ErrandCockpitManager {
           y: msg.y,
           button: primaryHeldButton(client.heldButtons),
           mask: computeButtonMask(client.heldButtons),
+          fence: this.captureInputFence(cockpit, client),
         };
         this.pumpInput(cockpit, client);
         break;
       case 'pointerup': {
         client.heldButtons.delete(msg.button);
         const afterMask = computeButtonMask(client.heldButtons);
-        this.enqueueInput(cockpit, client, async (cdp) => {
-          client.dispatchedPointerX = msg.x;
-          client.dispatchedPointerY = msg.y;
-          client.dispatchedButtons.delete(msg.button);
-          await cdp.send(
-            'Input.dispatchMouseEvent',
-            buildMouseButtonParams({
-              type: 'mouseReleased',
-              x: msg.x,
-              y: msg.y,
-              button: msg.button,
-              buttons: afterMask,
-              clickCount: msg.clickCount,
-            }),
-          );
-        });
+        const fence = this.captureInputFence(cockpit, client);
+        this.enqueueInput(
+          cockpit,
+          client,
+          async (cdp) => {
+            const sameDocument = this.isInputFenceValid(cockpit, client, fence, cdp);
+            const hadDispatched = client.dispatchedButtons.delete(msg.button);
+            if (!sameDocument && !hadDispatched) return;
+            client.dispatchedPointerX = msg.x;
+            client.dispatchedPointerY = msg.y;
+            await cdp.send(
+              'Input.dispatchMouseEvent',
+              buildMouseButtonParams({
+                type: 'mouseReleased',
+                x: msg.x,
+                y: msg.y,
+                button: msg.button,
+                buttons: afterMask,
+                clickCount: msg.clickCount,
+              }),
+            );
+          },
+          { mode: 'release', fence },
+        );
         break;
       }
-      case 'wheel':
-        cockpit.pendingWheel = cockpit.pendingWheel
-          ? {
-              x: msg.x,
-              y: msg.y,
-              deltaX: clampWheel(cockpit.pendingWheel.deltaX + msg.deltaX),
-              deltaY: clampWheel(cockpit.pendingWheel.deltaY + msg.deltaY),
-            }
-          : { x: msg.x, y: msg.y, deltaX: msg.deltaX, deltaY: msg.deltaY };
+      case 'wheel': {
+        const fence = this.captureInputFence(cockpit, client);
+        cockpit.pendingWheel =
+          cockpit.pendingWheel && this.fencesEqual(cockpit.pendingWheel.fence, fence)
+            ? {
+                x: msg.x,
+                y: msg.y,
+                deltaX: clampWheel(cockpit.pendingWheel.deltaX + msg.deltaX),
+                deltaY: clampWheel(cockpit.pendingWheel.deltaY + msg.deltaY),
+                fence,
+              }
+            : { x: msg.x, y: msg.y, deltaX: msg.deltaX, deltaY: msg.deltaY, fence };
         this.pumpInput(cockpit, client);
         break;
+      }
       case 'key': {
         const { descriptor, action, modifiers } = msg;
+        const fence = this.captureInputFence(cockpit, client);
         this.recordInteraction(cockpit, client.controlEpoch, descriptor.key === 'Enter' || descriptor.key === ' ');
         if (action === 'down') {
           client.heldKeys.set(descriptor.code, { descriptor, modifiers });
-          this.enqueueInput(cockpit, client, async (cdp) => {
-            client.dispatchedKeys.set(descriptor.code, { descriptor, modifiers });
-            await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
-          });
+          this.enqueueInput(
+            cockpit,
+            client,
+            async (cdp) => {
+              client.dispatchedKeys.set(descriptor.code, { descriptor, modifiers });
+              await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
+            },
+            { mode: 'strict', fence, onDrop: () => client.heldKeys.delete(descriptor.code) },
+          );
         } else if (action === 'up') {
           client.heldKeys.delete(descriptor.code);
-          this.enqueueInput(cockpit, client, async (cdp) => {
-            client.dispatchedKeys.delete(descriptor.code);
-            await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
-          });
-        } else {
-          this.enqueueInput(cockpit, client, async (cdp) => {
-            client.dispatchedKeys.set(descriptor.code, { descriptor, modifiers });
-            await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
-            if (descriptor.text !== undefined && cockpit.activeControlClientId === client.clientId) {
-              await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('char', descriptor, modifiers));
-            }
-            if (client.dispatchedKeys.delete(descriptor.code)) {
+          this.enqueueInput(
+            cockpit,
+            client,
+            async (cdp) => {
+              const sameDocument = this.isInputFenceValid(cockpit, client, fence, cdp);
+              const hadDispatched = client.dispatchedKeys.delete(descriptor.code);
+              if (!sameDocument && !hadDispatched) return;
               await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
-            }
-          });
+            },
+            { mode: 'release', fence },
+          );
+        } else {
+          this.enqueueInput(
+            cockpit,
+            client,
+            async (cdp) => {
+              client.dispatchedKeys.set(descriptor.code, { descriptor, modifiers });
+              await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
+              if (descriptor.text !== undefined && this.isInputFenceValid(cockpit, client, fence, cdp)) {
+                await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('char', descriptor, modifiers));
+              }
+              if (client.dispatchedKeys.delete(descriptor.code) && this.isReleaseAllowed(cockpit, client, fence, cdp)) {
+                await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
+              }
+            },
+            { mode: 'strict', fence },
+          );
         }
         break;
       }
-      case 'text':
+      case 'text': {
+        const fence = this.captureInputFence(cockpit, client);
         this.recordInteraction(cockpit, client.controlEpoch, false);
-        this.enqueueInput(cockpit, client, async (cdp) => {
-          await cdp.send('Input.insertText', { text: msg.text });
-        });
+        this.enqueueInput(
+          cockpit,
+          client,
+          async (cdp) => {
+            await cdp.send('Input.insertText', { text: msg.text });
+          },
+          { mode: 'strict', fence },
+        );
         break;
-      case 'command':
+      }
+      case 'command': {
+        const fence = this.captureInputFence(cockpit, client);
         this.recordInteraction(cockpit, client.controlEpoch, false);
-        this.enqueueInput(cockpit, client, async (cdp) => {
-          await cdp.send('Input.dispatchKeyEvent', buildEditingCommandParams(msg.name));
-          await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' });
-        });
+        this.enqueueInput(
+          cockpit,
+          client,
+          async (cdp) => {
+            await cdp.send('Input.dispatchKeyEvent', buildEditingCommandParams(msg.name));
+            if (this.isReleaseAllowed(cockpit, client, fence, cdp)) {
+              await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' });
+            }
+          },
+          { mode: 'strict', fence },
+        );
         break;
-      case 'select_choose':
+      }
+      case 'select_choose': {
         if (cockpit.activeSelectId !== msg.selectId) return;
         cockpit.activeSelectId = undefined;
+        const fence = this.captureInputFence(cockpit, client);
         this.recordInteraction(cockpit, client.controlEpoch, false);
-        this.enqueueInput(cockpit, client, async () => {
-          await this.applyNativeSelectChoice(cockpit, msg.selectId, msg.indices);
-          await this.captureBootstrapScreenshot(cockpit);
-        });
+        this.enqueueInput(
+          cockpit,
+          client,
+          async (cdp) => {
+            await this.applyNativeSelectChoice(cockpit, msg.selectId, msg.indices);
+            if (this.isInputFenceValid(cockpit, client, fence, cdp)) {
+              await this.captureBootstrapScreenshot(cockpit);
+            }
+          },
+          { mode: 'strict', fence },
+        );
         break;
+      }
       case 'modal_dialog_reply': {
         this.recordInteraction(cockpit, client.controlEpoch, msg.accept);
         this.enqueueToolbar(cockpit, client, async (isStillOwner) => {
@@ -1678,27 +1877,76 @@ export class ErrandCockpitManager {
     /* eslint-enable no-catch-all/no-catch-all */
   }
 
-  private takeCoalescedTask(
+  private captureInputFence(cockpit: LiveErrandCockpit, client: CockpitClient): InputFence {
+    return {
+      clientId: client.clientId,
+      controlEpoch: client.controlEpoch,
+      page: cockpit.page,
+      targetGeneration: cockpit.targetGeneration,
+    };
+  }
+
+  private fencesEqual(a: InputFence, b: InputFence): boolean {
+    return (
+      a.clientId === b.clientId &&
+      a.controlEpoch === b.controlEpoch &&
+      a.page === b.page &&
+      a.targetGeneration === b.targetGeneration
+    );
+  }
+
+  private isReleaseAllowed(
     cockpit: LiveErrandCockpit,
     client: CockpitClient,
-  ): ((cdp: CDPSession) => Promise<void>) | undefined {
+    fence: InputFence,
+    cdp: CDPSession,
+  ): boolean {
+    return (
+      this.cockpits.get(cockpit.errandId) === cockpit &&
+      cockpit.activeControlClientId === fence.clientId &&
+      client.clientId === fence.clientId &&
+      client.controlEpoch === fence.controlEpoch &&
+      cockpit.page === fence.page &&
+      cockpit.cdp === cdp &&
+      !cockpit.page.isClosed()
+    );
+  }
+
+  private isInputFenceValid(
+    cockpit: LiveErrandCockpit,
+    client: CockpitClient,
+    fence: InputFence,
+    cdp: CDPSession,
+  ): boolean {
+    return this.isReleaseAllowed(cockpit, client, fence, cdp) && cockpit.targetGeneration === fence.targetGeneration;
+  }
+
+  private takeCoalescedTask(cockpit: LiveErrandCockpit, client: CockpitClient): QueuedInputTask | undefined {
     if (cockpit.pendingMove) {
       const m = cockpit.pendingMove;
       cockpit.pendingMove = undefined;
-      return async (cdp) => {
-        client.dispatchedPointerX = m.x;
-        client.dispatchedPointerY = m.y;
-        await cdp.send(
-          'Input.dispatchMouseEvent',
-          buildMouseMoveParams({ x: m.x, y: m.y, button: m.button, buttons: m.mask }),
-        );
+      return {
+        fence: m.fence,
+        mode: 'strict',
+        run: async (cdp) => {
+          client.dispatchedPointerX = m.x;
+          client.dispatchedPointerY = m.y;
+          await cdp.send(
+            'Input.dispatchMouseEvent',
+            buildMouseMoveParams({ x: m.x, y: m.y, button: m.button, buttons: m.mask }),
+          );
+        },
       };
     }
     if (cockpit.pendingWheel) {
       const w = cockpit.pendingWheel;
       cockpit.pendingWheel = undefined;
-      return async (cdp) => {
-        await cdp.send('Input.dispatchMouseEvent', buildWheelParams(w));
+      return {
+        fence: w.fence,
+        mode: 'strict',
+        run: async (cdp) => {
+          await cdp.send('Input.dispatchMouseEvent', buildWheelParams(w));
+        },
       };
     }
     return undefined;
@@ -1708,15 +1956,27 @@ export class ErrandCockpitManager {
     cockpit: LiveErrandCockpit,
     client: CockpitClient,
     task: (cdp: CDPSession) => Promise<void>,
+    options?: {
+      readonly mode?: 'strict' | 'release' | 'click';
+      readonly fence?: InputFence;
+      readonly onDrop?: () => void;
+    },
   ): void {
-    if (cockpit.inputQueue.length >= MAX_QUEUED_INPUT_EVENTS)
-      return closeSocketBounded(client.ws, 1008, 'Input backlog exceeded');
+    if (cockpit.inputQueue.length >= MAX_QUEUED_INPUT_EVENTS) {
+      closeSocketBounded(client.ws, 1008, 'Input backlog exceeded');
+      return;
+    }
     let coalesced = this.takeCoalescedTask(cockpit, client);
     while (coalesced) {
       cockpit.inputQueue.push(coalesced);
       coalesced = this.takeCoalescedTask(cockpit, client);
     }
-    cockpit.inputQueue.push(task);
+    cockpit.inputQueue.push({
+      fence: options?.fence ?? this.captureInputFence(cockpit, client),
+      mode: options?.mode ?? 'strict',
+      run: task,
+      ...(options?.onDrop ? { onDrop: options.onDrop } : {}),
+    });
     this.pumpInput(cockpit, client);
   }
 
@@ -1729,9 +1989,17 @@ export class ErrandCockpitManager {
         while (cockpit.activeControlClientId === client.clientId && !cockpit.page.isClosed()) {
           const cdp = cockpit.cdp;
           if (!cdp) break;
-          const next = cockpit.inputQueue.shift() ?? this.takeCoalescedTask(cockpit, client);
-          if (!next) break;
-          await next(cdp).catch(() => undefined);
+          const nextTask = cockpit.inputQueue.shift() ?? this.takeCoalescedTask(cockpit, client);
+          if (!nextTask) break;
+          if (nextTask.mode === 'strict' && !this.isInputFenceValid(cockpit, client, nextTask.fence, cdp)) {
+            nextTask.onDrop?.();
+            continue;
+          }
+          if (nextTask.mode === 'release' && !this.isReleaseAllowed(cockpit, client, nextTask.fence, cdp)) {
+            nextTask.onDrop?.();
+            continue;
+          }
+          await nextTask.run(cdp).catch(() => undefined);
         }
       } finally {
         cockpit.inputDraining = false;
@@ -1831,6 +2099,8 @@ export class ErrandCockpitManager {
   }
 
   private async teardownCockpit(cockpit: LiveErrandCockpit, closeReason: string): Promise<void> {
+    cockpit.switchGeneration += 1;
+    cockpit.frameFenceGeneration += 1;
     cockpit.detachPageListeners();
     cockpit.detachTabListeners();
     cockpit.activeControlClientId = undefined;
