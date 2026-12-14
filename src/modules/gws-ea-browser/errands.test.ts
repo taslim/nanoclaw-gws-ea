@@ -1803,4 +1803,145 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
     ).toMatchObject({ admitted: true });
   });
+
+  it('re-arms the unknown barrier when a later distinct watch booking or payment goes unconfirmed after an earlier confirmation', async () => {
+    const main = await seedGroupsAndSession('multi-watch-unknown', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-multi-watch-unknown',
+        threadId: 'thr-multi-watch-unknown',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 10000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    // 1. First watch booking confirms cleanly from effect_state = 'none'.
+    const confirmedFirst = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', watchId: 'watch-1', attemptId: 'req-1', reference: 'RES-1' },
+      new Date('2026-06-01T10:00:00.000Z'),
+      { allowFromNone: true },
+    );
+    expect(confirmedFirst.ok).toBe(true);
+    if (!confirmedFirst.ok) return;
+    expect(confirmedFirst.errand.effect_state).toBe('confirmed');
+
+    // A stale duplicate markEffectUnknown for the same confirmed watch booking stays confirmed.
+    const dupUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'late_duplicate',
+      { watchId: 'watch-1', attemptId: 'req-1' },
+      new Date('2026-06-01T10:00:01.000Z'),
+    );
+    expect(dupUnknown.ok).toBe(true);
+    if (!dupUnknown.ok) return;
+    expect(dupUnknown.errand.effect_state).toBe('confirmed');
+
+    // 2. A later distinct watch booking goes unconfirmed -> restores effect_state = 'unknown' and records prior proof.
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
+       VALUES ('watch-2', ?, 'unknown', 'req-2', 'req-2', '2026-06-01T10:01:00.000Z', '2026-06-01T10:01:00.000Z')`,
+      errandId,
+    );
+    const secondUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'watch_booking_unconfirmed',
+      { watchId: 'watch-2', attemptId: 'req-2' },
+      new Date('2026-06-01T10:01:05.000Z'),
+    );
+    expect(secondUnknown.ok).toBe(true);
+    if (!secondUnknown.ok) return;
+    expect(secondUnknown.errand.effect_state).toBe('unknown');
+    expect(secondUnknown.errand.effect_attempt_id).toBe('req-2');
+
+    const events = await coordinator.listEvents(errandId);
+    const lastUnknownEvent = [...events].reverse().find((ev) => ev.kind === 'effect_marked_unknown');
+    expect(lastUnknownEvent).toBeDefined();
+    expect(JSON.parse(lastUnknownEvent!.payload_json)).toMatchObject({
+      reason: 'watch_booking_unconfirmed',
+      watchId: 'watch-2',
+      effect_attempt_id: 'req-2',
+      prior_confirmed_proof: { source: 'page', watchId: 'watch-1', attemptId: 'req-1', reference: 'RES-1' },
+    });
+
+    // Commit effects and completion are blocked while effect_state / watch claim is unknown.
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: false,
+      reason: 'effect_outcome_unknown',
+    });
+    expect(
+      await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'payment_commit', effect: 'pay_via_pay_tool' }),
+    ).toMatchObject({ admitted: false, reason: 'effect_outcome_unknown' });
+    expect(await coordinator.completeErrand({ errandId, reportJson: '{}' })).toEqual({
+      ok: false,
+      reason: 'effect_outcome_unknown',
+    });
+
+    // 3. Disposing the unknown effect as did_not_submit clears both effect_state and the matching watch claim.
+    const disposed = await coordinator.disposeUnknownEffect(
+      errandId,
+      1,
+      'did_not_submit',
+      new Date('2026-06-01T10:02:00.000Z'),
+      undefined,
+      { expectedAttemptId: 'req-2' },
+    );
+    expect(disposed.ok).toBe(true);
+    const claimRow = await db.get<{ state: string }>(
+      "SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = 'watch-2'",
+    );
+    expect(claimRow?.state).toBe('available');
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: true,
+    });
+  });
+
+  it('blocks commit admission and errand completion whenever a watch claim is committing or unknown even if effect_state is confirmed', async () => {
+    const main = await seedGroupsAndSession('watch-claim-barrier', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-watch-claim-barrier',
+        threadId: 'thr-watch-claim-barrier',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', watchId: 'watch-a', attemptId: 'req-a', reference: 'RES-A' },
+      new Date('2026-06-01T11:00:00.000Z'),
+      { allowFromNone: true },
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
+       VALUES ('watch-b', ?, 'unknown', 'req-b', 'req-b', '2026-06-01T11:01:00.000Z', '2026-06-01T11:01:00.000Z')`,
+      errandId,
+    );
+
+    // Non-commit read/navigation effects remain allowed for reconciliation, while commit effects and completion stay blocked.
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'navigate' })).toMatchObject({
+      admitted: true,
+    });
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: false,
+      reason: 'effect_outcome_unknown',
+    });
+    expect(await coordinator.completeErrand({ errandId, reportJson: '{}' })).toEqual({
+      ok: false,
+      reason: 'effect_outcome_unknown',
+    });
+  });
 });

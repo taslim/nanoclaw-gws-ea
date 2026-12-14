@@ -474,6 +474,7 @@ async function executeWatchBoundBookingCommit(
             {
               source: 'page',
               watchId,
+              attemptId: context.request.id,
               reference: result.placed.reference,
             },
             new Date(),
@@ -496,7 +497,7 @@ async function executeWatchBoundBookingCommit(
     await settleWatchClaim(db, watchId, context.request.id, 'unknown');
     if (await db.hasTable('gws_ea_browser_errands')) {
       await new ErrandControlCoordinator(db)
-        .markEffectUnknown(context.job.id, 'watch_booking_unconfirmed', { watchId })
+        .markEffectUnknown(context.job.id, 'watch_booking_unconfirmed', { watchId, attemptId: context.request.id })
         .catch((err: unknown) => {
           log.warn('watch-claim-unknown', {
             watchId,
@@ -508,6 +509,17 @@ async function executeWatchBoundBookingCommit(
     return { status: 'unconfirmed', watch_id: watchId, repeat_safe: false };
   } catch (error) {
     await settleWatchClaim(db, watchId, context.request.id, pressed ? 'unknown' : 'available');
+    if (pressed && (await db.hasTable('gws_ea_browser_errands'))) {
+      await new ErrandControlCoordinator(db)
+        .markEffectUnknown(context.job.id, 'watch_booking_interrupted', { watchId, attemptId: context.request.id })
+        .catch((err: unknown) => {
+          log.warn('watch-claim-unknown', {
+            watchId,
+            errandId: context.job.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    }
     throw error;
   }
 }

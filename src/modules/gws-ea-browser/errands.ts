@@ -516,6 +516,56 @@ export async function resolveErrandJobIds(
   return [...ids];
 }
 
+async function hasUnresolvedWatchClaim(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+): Promise<boolean> {
+  if (!(await db.hasTable('gws_ea_browser_watch_claims'))) return false;
+  const jobIds = await resolveErrandJobIds(db, errand);
+  const placeholders = jobIds.map(() => '?').join(', ');
+  const row = await db.get<{ watch_id: string }>(
+    `SELECT watch_id FROM gws_ea_browser_watch_claims
+     WHERE errand_id IN (${placeholders}) AND state IN ('committing', 'unknown')
+     LIMIT 1`,
+    ...jobIds,
+  );
+  return row !== undefined;
+}
+
+async function settleUnknownWatchClaimInTx(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+  nextState: 'available' | 'booked',
+  at: string,
+  match: { readonly attemptId?: string | null; readonly watchId?: string | null },
+): Promise<void> {
+  if (!(await db.hasTable('gws_ea_browser_watch_claims'))) return;
+  const attemptId = match.attemptId?.trim() || undefined;
+  const watchId = match.watchId?.trim() || undefined;
+  if (!attemptId && !watchId) return;
+  const jobIds = await resolveErrandJobIds(db, errand);
+  const placeholders = jobIds.map(() => '?').join(', ');
+  const matchClauses: string[] = [];
+  const matchParams: unknown[] = [];
+  if (attemptId) {
+    matchClauses.push('attempt_id = ?');
+    matchParams.push(attemptId);
+  }
+  if (watchId) {
+    matchClauses.push('watch_id = ?');
+    matchParams.push(watchId);
+  }
+  await db.run(
+    `UPDATE gws_ea_browser_watch_claims
+     SET state = ?, updated_at = ?
+     WHERE errand_id IN (${placeholders}) AND state = 'unknown' AND (${matchClauses.join(' OR ')})`,
+    nextState,
+    at,
+    ...jobIds,
+    ...matchParams,
+  );
+}
+
 async function findWaitingErrandsForProfile(
   db: DbDriver,
   context: PersistentIdentityContext | null,
@@ -1079,8 +1129,8 @@ export class ErrandControlCoordinator {
         }
       }
       if (
-        errand.effect_state === 'unknown' &&
-        (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect))
+        (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
+        (errand.effect_state === 'unknown' || (await hasUnresolvedWatchClaim(this.db, errand)))
       ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }
@@ -1769,14 +1819,36 @@ export class ErrandControlCoordinator {
     return this.db.transaction(async () => {
       const errand = await this.getErrand(errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
+      let confirmedProof: Record<string, unknown> | undefined;
+      if (errand.effect_state === 'confirmed' && errand.effect_proof_json) {
+        try {
+          const parsed: unknown = JSON.parse(errand.effect_proof_json);
+          if (isRecord(parsed)) confirmedProof = parsed;
+        } catch {
+          confirmedProof = undefined;
+        }
+      }
+      const detailIntentId =
+        typeof details.intentId === 'string' && details.intentId.trim() ? details.intentId.trim() : undefined;
+      const detailWatchId =
+        typeof details.watchId === 'string' && details.watchId.trim() ? details.watchId.trim() : undefined;
+      const detailAttemptId =
+        typeof details.attemptId === 'string' && details.attemptId.trim() ? details.attemptId.trim() : undefined;
+      const sameConfirmedSubmission =
+        errand.effect_state === 'confirmed' &&
+        confirmedProof !== undefined &&
+        (detailIntentId !== undefined
+          ? confirmedProof.intentId === detailIntentId
+          : detailWatchId !== undefined &&
+            confirmedProof.watchId === detailWatchId &&
+            (detailAttemptId === undefined ||
+              confirmedProof.attemptId === undefined ||
+              confirmedProof.attemptId === detailAttemptId));
       let attemptId = errand.effect_attempt_id;
-      if (errand.effect_state !== 'confirmed') {
-        attemptId =
-          typeof details.intentId === 'string' && details.intentId.trim()
-            ? details.intentId.trim()
-            : `eff-${randomUUID()}`;
+      if (!sameConfirmedSubmission) {
+        attemptId = detailIntentId ?? detailAttemptId ?? `eff-${randomUUID()}`;
         await this.db.run(
-          "UPDATE gws_ea_browser_errands SET effect_state = 'unknown', effect_attempt_id = ?, effect_proof_json = NULL, updated_at = ? WHERE id = ? AND effect_state <> 'confirmed'",
+          "UPDATE gws_ea_browser_errands SET effect_state = 'unknown', effect_attempt_id = ?, effect_proof_json = NULL, updated_at = ? WHERE id = ?",
           attemptId,
           at,
           errand.id,
@@ -1789,7 +1861,14 @@ export class ErrandControlCoordinator {
         errand.control_epoch,
         'effect_marked_unknown',
         'host',
-        { reason, ...details, ...(attemptId ? { effect_attempt_id: attemptId } : {}) },
+        {
+          reason,
+          ...details,
+          ...(attemptId ? { effect_attempt_id: attemptId } : {}),
+          ...(!sameConfirmedSubmission && confirmedProof !== undefined
+            ? { prior_confirmed_proof: confirmedProof }
+            : {}),
+        },
         at,
       );
       return { ok: true, errand: await this.mustGetErrand(errand.id, 'markEffectUnknown') };
@@ -1929,6 +2008,15 @@ export class ErrandControlCoordinator {
           openUnknown.id,
         );
       }
+      const proofIntentId =
+        typeof proof.intentId === 'string' && proof.intentId.trim() ? proof.intentId.trim() : undefined;
+      const proofAttemptId =
+        typeof proof.attemptId === 'string' && proof.attemptId.trim() ? proof.attemptId.trim() : undefined;
+      const proofWatchId = typeof proof.watchId === 'string' && proof.watchId.trim() ? proof.watchId.trim() : undefined;
+      await settleUnknownWatchClaimInTx(this.db, errand, 'booked', at, {
+        attemptId: proofIntentId ?? proofAttemptId ?? errand.effect_attempt_id,
+        watchId: proofWatchId,
+      });
       const withdrawnSettleApprovals = await detachSettleHoldApprovalsInTx(this.db, errand.id);
       await appendEvent(
         this.db,
@@ -2040,6 +2128,13 @@ export class ErrandControlCoordinator {
           ? []
           : await findWaitingErrandsForProfile(this.db, errand.principal_profile_lease, at);
       }
+      await settleUnknownWatchClaimInTx(
+        this.db,
+        errand,
+        disposition === 'did_not_submit' ? 'available' : 'booked',
+        at,
+        { attemptId: errand.effect_attempt_id },
+      );
       const withdrawnSettleApprovals = await detachSettleHoldApprovalsInTx(this.db, errand.id);
       await appendEvent(
         this.db,
@@ -2327,6 +2422,7 @@ export class ErrandControlCoordinator {
       const errand = await this.getErrand(input.errandId);
       if (!errand) return { ok: false, reason: 'not_found' };
       if (errand.effect_state === 'unknown') return { ok: false, reason: 'effect_outcome_unknown' };
+      if (await hasUnresolvedWatchClaim(this.db, errand)) return { ok: false, reason: 'effect_outcome_unknown' };
       if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
         const jobIds = await resolveErrandJobIds(this.db, errand);
         const placeholders = jobIds.map(() => '?').join(', ');

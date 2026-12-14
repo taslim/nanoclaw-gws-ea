@@ -1924,6 +1924,14 @@ export async function reconcilePaymentIntentOutcome(
   const reconciled =
     (await intentStore.reconcileUnconfirmed(paymentIntentId, outcome)) ?? (await intentStore.get(paymentIntentId));
   if (!reconciled) return;
+  const facts = parseStoredPaymentFacts(reconciled.facts_json);
+  if (facts?.watchId) {
+    if (reconciled.state === 'committed') {
+      await settleWatchClaim(db, facts.watchId, reconciled.id, 'booked');
+    } else if (reconciled.state === 'revoking' || reconciled.state === 'aborted') {
+      await settleWatchClaim(db, facts.watchId, reconciled.id, 'available');
+    }
+  }
   if (reconciled.state === 'revoking')
     await revokeIntentInProvider(db, reconciled, { queue: queue ?? orchestratorQueue?.() });
   else if (reconciled.state === 'aborted')
