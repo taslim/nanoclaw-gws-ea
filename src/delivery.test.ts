@@ -123,6 +123,55 @@ afterEach(async () => {
 });
 
 describe('deliverSessionMessages — concurrent invocations', () => {
+  it('keeps older retries, scheduled sends, and unsequenced rows eligible when newer sends finish', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const db = new Database(outboundDbPath('ag-1', session.id));
+    const insert = db.prepare(
+      `INSERT INTO messages_out (id, seq, timestamp, deliver_after, kind, platform_id, channel_type, content)
+       VALUES (?, ?, ?, ?, 'chat', 'telegram:123', 'telegram', ?)`,
+    );
+    const sent: string[] = [];
+    setDeliveryAdapter({
+      async deliver(_ct, _pid, _tid, _kind, content) {
+        const { text } = JSON.parse(content) as { text: string };
+        sent.push(text);
+        if (text === 'retry' && sent.length === 3) throw new Error('offline');
+        return text;
+      },
+    });
+    try {
+      const stamp = '2026-01-01T00:00:00.000Z';
+      const queue = (id: string, seq: number | null, after: string | null = null) =>
+        insert.run(id, seq, stamp, after, JSON.stringify({ text: id }));
+      queue('before', 99);
+      queue('delayed', 101, '2999-01-01T00:00:00.000Z');
+      queue('retry', 103);
+      queue('newer', 105);
+      // A later sequence may sort before a retry. It must not advance the cursor past it.
+      db.prepare("UPDATE messages_out SET timestamp = '2025-12-31' WHERE id = 'newer'").run();
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+      expect(sent).toEqual(['newer', 'before', 'retry', 'retry']);
+
+      // All three query branches have the same timestamp. Preserve insertion order.
+      db.prepare("UPDATE messages_out SET deliver_after = ? WHERE id = 'delayed'").run(stamp);
+      queue('legacy', null);
+      queue('last', 107);
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+      expect(sent.slice(4)).toEqual(['delayed', 'legacy', 'last']);
+
+      db.exec('DELETE FROM messages_out');
+      queue('replacement', 1);
+      await deliverSessionMessages(session);
+      expect(sent.slice(7)).toEqual(['replacement']);
+    } finally {
+      db.close();
+    }
+  });
+
   it('logs mailbox failures with session context and retries on the next poll', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
@@ -219,6 +268,32 @@ describe('deliverSessionMessages — concurrent invocations', () => {
 });
 
 describe('deliverSessionMessages — malformed row containment', () => {
+  it('does not send a legacy null id twice after recording its best-effort id', async () => {
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    const db = new Database(outboundDbPath('ag-1', session.id));
+    try {
+      db.exec(`INSERT INTO messages_out (id, seq, timestamp, kind, platform_id, channel_type, content)
+        VALUES ('initial', 1, datetime('now'), 'chat', 'telegram:123', 'telegram', '{"text":"first"}')`);
+      const sent: string[] = [];
+      setDeliveryAdapter({
+        async deliver(_ct, _pid, _tid, _kind, content) {
+          sent.push(content);
+          return 'sent';
+        },
+      });
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+      db.exec(`INSERT INTO messages_out (id, seq, timestamp, kind, platform_id, channel_type, content)
+        VALUES (NULL, NULL, datetime('now'), 'chat', 'telegram:123', 'telegram', '{"text":"legacy"}')`);
+      await deliverSessionMessages(session);
+      await deliverSessionMessages(session);
+      expect(sent).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
   it('a row that fails strict parsing does not block the rest of the queue', async () => {
     await seedAgentAndChannel();
     const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');

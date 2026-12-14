@@ -213,6 +213,10 @@ export interface OutboundMailbox {
 }
 
 export interface MailboxSession extends InboundMailbox, OutboundMailbox {
+  /** Apply terminal acknowledgments to outstanding inbound messages. */
+  syncProcessingAcks(): void;
+  /** Due rows with no recorded outcome, in delivery order, and whether the session has recorded any outcome yet. */
+  getPendingDeliveries(): { pending: OutboundMessage[]; firstDelivery: boolean };
   /** The latest chat to this agent marked delivered; failed and pending rows do not count. */
   getLatestDeliveredAgentReport(targetAgentGroupId: string): MailboxHistoryMessage | undefined;
 }

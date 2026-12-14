@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { parseIsoTimestamp } from '../model.js';
 import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
@@ -33,6 +33,39 @@ describe('SQLite mailbox canonical serialization', () => {
       content: '{"action":"relay_code","code":"123456"}',
     });
     expect(outbound.getOutboundMessage('missing')).toBeUndefined();
+  });
+
+  it('reopens a settled mailbox at its delivery boundary without reloading either history', async () => {
+    const mailbox = new SqliteAgentMailbox();
+    const key = { agentGroupId: 'mailbox-settled-test', sessionId: 'job' };
+    mailbox.prepare(key);
+    try {
+      await mailbox.session(key, async (session) => {
+        await session.writeDirect({
+          id: 'sent',
+          kind: 'chat',
+          channelType: 'test',
+          platformId: 'room',
+          threadId: null,
+          content: '{}',
+        });
+        session.markDelivered('sent', null);
+        expect(session.getPendingDeliveries()).toEqual({ pending: [], firstDelivery: false });
+      });
+      const prepared = vi.spyOn(Database.prototype, 'prepare');
+      try {
+        await mailbox.session(key, (session) => {
+          expect(session.getPendingDeliveries()).toEqual({ pending: [], firstDelivery: false });
+        });
+        const queries = prepared.mock.calls.map(([sql]) => sql);
+        expect(queries).toContainEqual(expect.stringMatching(/FROM messages_out WHERE seq > \?/));
+        expect(queries).not.toContainEqual(expect.stringMatching(/SELECT message_out_id FROM delivered\s*$/));
+      } finally {
+        prepared.mockRestore();
+      }
+    } finally {
+      await mailbox.destroy(key);
+    }
   });
 
   it('reads the latest delivered chat to the requested agent', async () => {
@@ -484,5 +517,36 @@ describe('SQLite mailbox canonical serialization', () => {
     ]);
     const history = wrapSqliteOutbound(outboundDb, undefined, undefined, inboundDb).getOutboundHistory(10);
     expect(history.map((row) => row.platformMessageId)).toEqual([undefined, '1767225601.000100']);
+  });
+
+  it('allocates and inserts writeDirect rows atomically inside an immediate transaction', async () => {
+    const outboundDb = new Database(':memory:');
+    databases.push(outboundDb);
+    outboundDb.exec(OUTBOUND_SCHEMA);
+    let inTransactionDuringSeq = false;
+    const outbound = wrapSqliteOutbound(
+      outboundDb,
+      () => outboundDb,
+      () => {
+        inTransactionDuringSeq = outboundDb.inTransaction;
+        const max = (outboundDb.prepare('SELECT COALESCE(MAX(seq), 0) AS m FROM messages_out').get() as { m: number })
+          .m;
+        return max % 2 === 0 ? max + 2 : max + 1;
+      },
+    );
+    await outbound.writeDirect({
+      id: 'direct-1',
+      kind: 'chat',
+      platformId: 'room',
+      channelType: 'test',
+      threadId: null,
+      content: '{"text":"atomic"}',
+    });
+    expect(inTransactionDuringSeq).toBe(true);
+    expect(outboundDb.inTransaction).toBe(false);
+    expect(outboundDb.prepare('SELECT id, seq FROM messages_out WHERE id = ?').get('direct-1')).toEqual({
+      id: 'direct-1',
+      seq: 2,
+    });
   });
 });

@@ -5,6 +5,7 @@ import { log } from '../../log.js';
 import { sessionMailboxDir, sessionMailboxPath } from './paths.js';
 export { inboundDbPath, outboundDbPath, sessionMailboxDir, sessionMailboxPath } from './paths.js';
 import {
+  applyProcessingAcks,
   countDueMessages,
   countUnreadContext,
   deleteOrphanProcessingClaims,
@@ -16,6 +17,7 @@ import {
   getMessageForRetry,
   getMostRecentPeerSourceSessionId,
   getProcessingClaims,
+  getTerminalProcessingAcks,
   insertMessage,
   markDelivered,
   markDeliveryFailed,
@@ -29,6 +31,9 @@ import {
   replaceDestinations,
   retryWithBackoff,
   settleHeldMessages,
+  sqliteTimestamp,
+  syncProcessingAcks,
+  type OutboundMessage as OutboundRow,
   upsertSessionRouting,
 } from './session-db.js';
 import {
@@ -65,32 +70,10 @@ import type {
   MailboxTimelineMessage,
   OutboundMailbox,
   OutboundMessage,
-  ProcessingAck,
   TaskRecord,
   TaskStats,
   WaitingMessage,
 } from '../types.js';
-
-const SQLITE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
-
-function sqliteTimestamp(value: string): string {
-  const source = SQLITE_TIMESTAMP.test(value) ? `${value.replace(' ', 'T')}Z` : value;
-  const milliseconds = Date.parse(source);
-  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : value;
-}
-
-function applyProcessingAcks(db: Database.Database, acks: ProcessingAck[]): void {
-  if (acks.length === 0) return;
-  const complete = db.prepare(
-    "UPDATE messages_in SET status = 'completed' WHERE id = ? AND status NOT IN ('completed', 'failed')",
-  );
-  const fail = db.prepare(
-    "UPDATE messages_in SET status = 'failed' WHERE id = ? AND status NOT IN ('completed', 'failed')",
-  );
-  db.transaction(() => {
-    for (const ack of acks) (ack.status === 'script-skip:error' ? fail : complete).run(ack.messageId);
-  })();
-}
 
 type TaskSqlRow = {
   row_id: string;
@@ -445,20 +428,7 @@ export function wrapSqliteOutbound(
       const row = readable().prepare('SELECT * FROM messages_out WHERE id = ?').get(id);
       return row === undefined ? undefined : outboundMessage(row);
     },
-    getTerminalProcessingAcks: () =>
-      (
-        readable()
-          .prepare(
-            "SELECT message_id, status, status_changed FROM processing_ack WHERE status IN ('completed', 'failed', 'script-skip:error')",
-          )
-          .all() as Array<{ message_id: string; status: ProcessingAck['status']; status_changed: string }>
-      ).map((row) =>
-        parseProcessingAckRecord({
-          messageId: row.message_id,
-          status: row.status,
-          statusChanged: sqliteTimestamp(row.status_changed),
-        }),
-      ),
+    getTerminalProcessingAcks: () => getTerminalProcessingAcks(readable()),
     getProcessingClaims: () =>
       getProcessingClaims(readable()).map((row) => {
         const record = parseProcessingAckRecord({
@@ -487,56 +457,22 @@ export function wrapSqliteOutbound(
     getDueMessages: (excludeIds) =>
       getDueOutboundMessages(readable())
         .filter((row) => !excludeIds?.has(String(row.id)))
-        .map((row) => {
-          try {
-            return outboundDelivery(
-              parseOutboundRecord({
-                id: row.id,
-                sequence: row.seq,
-                inReplyTo: row.in_reply_to,
-                timestamp: sqliteTimestamp(row.timestamp),
-                deliverAfter: row.deliver_after === null ? null : sqliteTimestamp(row.deliver_after),
-                recurrence: row.recurrence,
-                kind: row.kind,
-                platformId: row.platform_id,
-                channelType: row.channel_type,
-                threadId: row.thread_id,
-                content: row.content,
-              }),
-            );
-          } catch (err) {
-            // One malformed row must not block the whole delivery queue: fall
-            // back to a best-effort read so the row goes through the normal
-            // per-message retry → mark-failed containment instead of throwing
-            // out of the entire drain on every poll.
-            log.warn('Malformed outbound row — delivering best-effort', { id: String(row.id), err });
-            const text = (value: unknown): string =>
-              typeof value === 'string' ? value : value == null ? '' : String(value);
-            const nullableText = (value: unknown): string | null => (value == null ? null : String(value));
-            return {
-              id: text(row.id),
-              timestamp: sqliteTimestamp(text(row.timestamp)),
-              kind: text(row.kind),
-              platformId: nullableText(row.platform_id),
-              channelType: nullableText(row.channel_type),
-              threadId: nullableText(row.thread_id),
-              content: text(row.content),
-              inReplyTo: nullableText(row.in_reply_to),
-            };
-          }
-        }),
+        .map(deliveryMessage),
     writeDirect: async (message) => {
       const writer = writable();
-      const sequence = nextSequence();
-      const record = createDirectOutboundRecord(message, sequence, new Date().toISOString());
+      const insert = writer.prepare(
+        `INSERT OR IGNORE INTO messages_out
+           (id, seq, in_reply_to, timestamp, deliver_after, recurrence, kind, platform_id, channel_type, thread_id, content)
+         VALUES
+           (@id, @sequence, @inReplyTo, @timestamp, @deliverAfter, @recurrence, @kind, @platformId, @channelType, @threadId, @content)`,
+      );
       writer
-        .prepare(
-          `INSERT OR IGNORE INTO messages_out
-             (id, seq, in_reply_to, timestamp, deliver_after, recurrence, kind, platform_id, channel_type, thread_id, content)
-           VALUES
-             (@id, @sequence, @inReplyTo, @timestamp, @deliverAfter, @recurrence, @kind, @platformId, @channelType, @threadId, @content)`,
-        )
-        .run(record);
+        .transaction(() => {
+          const sequence = nextSequence();
+          const record = createDirectOutboundRecord(message, sequence, new Date().toISOString());
+          insert.run(record);
+        })
+        .immediate();
     },
     getOutboundHistory: (limit) =>
       (
@@ -570,9 +506,13 @@ export function wrapSqliteOutbound(
   };
 }
 
+// Closed sessions can outlive their containers. Evicting a hint costs one full scan.
+const MAX_DELIVERY_CURSORS = 1024;
+
 export class SqliteAgentMailbox implements AgentMailbox {
   /** Inbound DB paths whose legacy-shape migrations already ran this process. */
   private readonly migrated = new Set<string>();
+  private readonly settledThrough = new Map<string, { seq: number; id: string }>();
 
   async exists(key: MailboxSessionKey): Promise<boolean> {
     return fs.existsSync(sessionMailboxPath(key, 'inbound')) && fs.existsSync(sessionMailboxPath(key, 'outbound'));
@@ -589,6 +529,7 @@ export class SqliteAgentMailbox implements AgentMailbox {
   async destroy(key: MailboxSessionKey): Promise<void> {
     const inbound = sessionMailboxPath(key, 'inbound');
     this.migrated.delete(inbound);
+    this.settledThrough.delete(inbound);
     for (const side of ['inbound', 'outbound'] as const) {
       const db = sessionMailboxPath(key, side);
       for (const suffix of ['', '-journal', '-shm', '-wal']) fs.rmSync(`${db}${suffix}`, { force: true });
@@ -601,6 +542,56 @@ export class SqliteAgentMailbox implements AgentMailbox {
 
   async runnerEnvironment(_key: MailboxSessionKey): Promise<Record<string, string>> {
     return {};
+  }
+
+  private pendingDeliveries(inbound: Database.Database, outbound: Database.Database) {
+    const recorded = inbound.prepare('SELECT 1 FROM delivered WHERE message_out_id = ?');
+    let through = this.settledThrough.get(inbound.name);
+    // Both writers append above MAX(seq). Validate the boundary on both files after a reset.
+    if (
+      through &&
+      (!recorded.get(through.id) ||
+        !outbound.prepare('SELECT 1 FROM messages_out WHERE seq = ? AND id = ?').get(through.seq, through.id))
+    ) {
+      this.settledThrough.delete(inbound.name);
+      through = undefined;
+    }
+    const initialDeliveredIds = through ? undefined : getDeliveredIds(inbound);
+    const settled = (id: string) => initialDeliveredIds?.has(id) ?? recorded.get(id) !== undefined;
+    const rows = getDueOutboundMessages(outbound, through?.seq);
+    const unrecorded = () => rows.filter(({ id }) => !settled(String(id)) && !(id === null && settled('')));
+    // A retry may leave many newer rows in range. Use one read transaction for the batch.
+    const pending = through && rows.length > 1 ? inbound.transaction(unrecorded)() : unrecorded();
+    let firstPendingSeq = Infinity;
+    for (const row of pending) {
+      if (row.deliver_after === null && row.seq !== null) firstPendingSeq = Math.min(firstPendingSeq, row.seq);
+    }
+    // Timestamp order can disagree with sequence order. Advance only up
+    // to the first gap, including rows parked or waiting for a retry.
+    for (const { seq, id, deliver_after } of rows) {
+      if (
+        deliver_after === null &&
+        typeof id === 'string' &&
+        seq !== null &&
+        Number.isSafeInteger(seq) &&
+        seq < firstPendingSeq &&
+        seq > (through?.seq ?? 0)
+      ) {
+        through = { seq, id };
+      }
+    }
+    if (through) {
+      this.settledThrough.delete(inbound.name);
+      this.settledThrough.set(inbound.name, through);
+      if (this.settledThrough.size > MAX_DELIVERY_CURSORS) {
+        const oldest = this.settledThrough.keys().next().value;
+        if (oldest !== undefined) this.settledThrough.delete(oldest);
+      }
+    }
+    return {
+      pending: pending.map(deliveryMessage),
+      firstDelivery: initialDeliveredIds?.size === 0,
+    };
   }
 
   async session<T>(key: MailboxSessionKey, action: (mailbox: MailboxSession) => T | Promise<T>): Promise<T> {
@@ -625,6 +616,8 @@ export class SqliteAgentMailbox implements AgentMailbox {
       return await action({
         ...wrapSqliteInbound(inbound),
         ...wrapSqliteOutbound(readableOutbound, writableOutbound, undefined, inbound),
+        syncProcessingAcks: () => syncProcessingAcks(inbound, readableOutbound()),
+        getPendingDeliveries: () => this.pendingDeliveries(inbound, readableOutbound()),
         getLatestDeliveredAgentReport: (targetAgentGroupId) => {
           const delivered = inbound.prepare(
             "SELECT 1 FROM delivered WHERE message_out_id = ? AND status = 'delivered' AND platform_message_id IS NOT NULL",
@@ -648,6 +641,27 @@ export class SqliteAgentMailbox implements AgentMailbox {
       outbound?.close();
       outboundWriter?.close();
     }
+  }
+}
+
+function deliveryMessage(row: OutboundRow): OutboundMessage {
+  try {
+    return outboundMessage(row);
+  } catch (err) {
+    // Preserve per-message retry and failure handling even for a malformed row.
+    log.warn('Malformed outbound row — delivering best-effort', { id: String(row.id), err });
+    const text = (value: unknown): string => (value == null ? '' : String(value));
+    const nullableText = (value: unknown): string | null => (value == null ? null : String(value));
+    return {
+      id: text(row.id),
+      timestamp: sqliteTimestamp(text(row.timestamp)),
+      kind: text(row.kind),
+      platformId: nullableText(row.platform_id),
+      channelType: nullableText(row.channel_type),
+      threadId: nullableText(row.thread_id),
+      content: text(row.content),
+      inReplyTo: nullableText(row.in_reply_to),
+    };
   }
 }
 

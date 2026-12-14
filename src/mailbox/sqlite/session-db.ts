@@ -7,10 +7,18 @@
  */
 import Database from 'better-sqlite3';
 
-import { createInboundRecord, parseIsoTimestamp } from '../model.js';
+import { createInboundRecord, parseIsoTimestamp, parseProcessingAckRecord } from '../model.js';
 import type { InboundWrite } from '../model.js';
-import type { HeldReleaseOptions, MessageRetry } from '../types.js';
-import { INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
+import type { HeldReleaseOptions, MessageRetry, ProcessingAck } from '../types.js';
+import { INBOUND_INDEXES, INBOUND_SCHEMA, OUTBOUND_SCHEMA } from './schema.js';
+
+const SQLITE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+export function sqliteTimestamp(value: string): string {
+  const source = SQLITE_TIMESTAMP.test(value) ? `${value.replace(' ', 'T')}Z` : value;
+  const milliseconds = Date.parse(source);
+  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : value;
+}
 
 /** Apply the inbound or outbound schema to a DB file. Idempotent. */
 export function ensureSchema(dbPath: string, schema: 'inbound' | 'outbound'): void {
@@ -182,14 +190,41 @@ export function getMessageForRetry(db: Database.Database, messageId: string, sta
     .get(messageId, status) as MessageRetry | undefined;
 }
 
-export function syncProcessingAcks(inDb: Database.Database, outDb: Database.Database): void {
-  const completed = outDb
-    .prepare(
-      "SELECT message_id, status FROM processing_ack WHERE status IN ('completed', 'failed', 'script-skip:error')",
+export function getTerminalProcessingAcks(outDb: Database.Database, ids?: readonly string[]): ProcessingAck[] {
+  const filter = ids ? `AND message_id IN (${ids.map(() => '?').join(',')})` : '';
+  return outDb
+    .prepare<string[], { message_id: string; status: string; status_changed: string }>(
+      `SELECT message_id, status, status_changed FROM processing_ack
+        WHERE status IN ('completed', 'failed', 'script-skip:error') ${filter}`,
     )
-    .all() as Array<{ message_id: string; status: string }>;
+    .all(...(ids ?? []))
+    .map((row) =>
+      parseProcessingAckRecord({
+        messageId: row.message_id,
+        status: row.status,
+        statusChanged: sqliteTimestamp(row.status_changed),
+      }),
+    );
+}
 
-  if (completed.length === 0) return;
+export function syncProcessingAcks(inDb: Database.Database, outDb: Database.Database): void {
+  const ids = inDb
+    .prepare<[], string>("SELECT id FROM messages_in WHERE status NOT IN ('completed', 'failed')")
+    .pluck()
+    .all();
+  if (ids.length === 0) return;
+  // Keep batches below SQLite's variable limit and on one runner snapshot.
+  // Release that snapshot before taking a write lock on the other file.
+  const acks = outDb.transaction(() => {
+    const result: ProcessingAck[] = [];
+    for (let i = 0; i < ids.length; i += 500) result.push(...getTerminalProcessingAcks(outDb, ids.slice(i, i + 500)));
+    return result;
+  })();
+  applyProcessingAcks(inDb, acks);
+}
+
+export function applyProcessingAcks(inDb: Database.Database, acks: ProcessingAck[]): void {
+  if (acks.length === 0) return;
 
   // `script-skip:error` (pre-task script crashed) lands as a FAILED run —
   // semantically true, and it lets recurrence derive the trailing failed
@@ -201,8 +236,8 @@ export function syncProcessingAcks(inDb: Database.Database, outDb: Database.Data
     "UPDATE messages_in SET status = 'failed' WHERE id = ? AND status NOT IN ('completed', 'failed')",
   );
   inDb.transaction(() => {
-    for (const { message_id, status } of completed) {
-      (status === 'script-skip:error' ? failStmt : completeStmt).run(message_id);
+    for (const { messageId, status } of acks) {
+      (status === 'script-skip:error' ? failStmt : completeStmt).run(messageId);
     }
   })();
 }
@@ -278,14 +313,24 @@ export interface OutboundMessage {
   content: string;
 }
 
-export function getDueOutboundMessages(db: Database.Database): OutboundMessage[] {
+export function getDueOutboundMessages(db: Database.Database, afterSeq?: number): OutboundMessage[] {
+  // A single OR across these ranges scans the table. IN combines three
+  // covering index lookups and visits a scheduled row with a new seq once.
+  const candidates =
+    afterSeq === undefined
+      ? ''
+      : `rowid IN (
+    SELECT rowid FROM messages_out WHERE seq > ?
+    UNION ALL SELECT rowid FROM messages_out WHERE seq IS NULL
+    UNION ALL SELECT rowid FROM messages_out WHERE deliver_after IS NOT NULL
+  ) AND`;
   return db
-    .prepare(
+    .prepare<number[], OutboundMessage>(
       `SELECT * FROM messages_out
-       WHERE (deliver_after IS NULL OR datetime(deliver_after) <= datetime('now'))
-       ORDER BY timestamp ASC`,
+       WHERE ${candidates} (deliver_after IS NULL OR datetime(deliver_after) <= datetime('now'))
+       ORDER BY timestamp, rowid`,
     )
-    .all() as OutboundMessage[];
+    .all(...(afterSeq === undefined ? [] : [afterSeq]));
 }
 
 // ---------------------------------------------------------------------------
@@ -343,7 +388,6 @@ export function migrateMessagesInTable(db: Database.Database): void {
   if (!cols.has('series_id')) {
     db.prepare('ALTER TABLE messages_in ADD COLUMN series_id TEXT').run();
     db.prepare('UPDATE messages_in SET series_id = id WHERE series_id IS NULL').run();
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_in_series ON messages_in(series_id)').run();
   }
   if (!cols.has('trigger')) {
     // All pre-existing rows got written with the old "every inbound wakes
@@ -360,8 +404,7 @@ export function migrateMessagesInTable(db: Database.Database): void {
     // All existing rows are normal messages, so default 0.
     db.prepare('ALTER TABLE messages_in ADD COLUMN on_wake INTEGER NOT NULL DEFAULT 0').run();
   }
-  // Inboxes created before this index existed (see INBOUND_SCHEMA).
-  db.prepare('CREATE INDEX IF NOT EXISTS idx_messages_in_trigger_seq ON messages_in("trigger", seq)').run();
+  db.exec(INBOUND_INDEXES);
 }
 
 /**

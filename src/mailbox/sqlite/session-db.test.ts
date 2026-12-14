@@ -13,6 +13,7 @@ import {
   countDueMessages,
   countUnreadContext,
   ensureSchema,
+  getDueOutboundMessages,
   getInboundSourceSessionId,
   insertMessage,
   migrateMessagesInTable,
@@ -24,11 +25,66 @@ import {
 const TEST_DIR = '/tmp/nanoclaw-session-db-test';
 const DB_PATH = path.join(TEST_DIR, 'inbound.db');
 
+function checkInboundPlans(db: Database.Database): void {
+  const plan = (sql: string) =>
+    db
+      .prepare<[], { detail: string }>('EXPLAIN QUERY PLAN ' + sql)
+      .all()
+      .map(({ detail }) => detail);
+  expect(plan("SELECT * FROM messages_in WHERE status = 'pending' ORDER BY seq")).toEqual([
+    expect.stringMatching(/USING INDEX idx_messages_in_pending/),
+  ]);
+  expect(plan("SELECT id FROM messages_in WHERE status NOT IN ('completed', 'failed')")).toEqual([
+    expect.stringMatching(/USING (COVERING )?INDEX idx_messages_in_unsettled/),
+  ]);
+  expect(
+    plan(
+      "SELECT id, content, recurrence, series_id FROM messages_in WHERE status IN ('completed', 'failed') AND recurrence IS NOT NULL ORDER BY rowid",
+    ),
+  ).toContainEqual(expect.stringMatching(/USING INDEX idx_messages_in_recurring/));
+  expect(plan("SELECT COUNT(*) FROM messages_in WHERE status = 'pending' AND trigger = 1")).toEqual([
+    expect.stringMatching(/USING (COVERING )?INDEX .*\(status=\? AND trigger=\?\)/),
+  ]);
+}
+
 afterEach(() => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
 
 describe('migrateMessagesInTable', () => {
+  it('uses the session indexes on initial creation without switching either file to WAL', () => {
+    fs.mkdirSync(TEST_DIR, { recursive: true });
+    ensureSchema(DB_PATH, 'inbound');
+    const outPath = path.join(TEST_DIR, 'outbound.db');
+    ensureSchema(outPath, 'outbound');
+    const inbound = new Database(DB_PATH);
+    const queries: string[] = [];
+    const outbound = new Database(outPath, { readonly: true, verbose: (sql) => queries.push(String(sql)) });
+    try {
+      for (const db of [inbound, outbound]) expect(db.pragma('journal_mode', { simple: true })).toBe('delete');
+      checkInboundPlans(inbound);
+      getDueOutboundMessages(outbound, 3500);
+      const plan = outbound
+        .prepare<[], { detail: string }>(`EXPLAIN QUERY PLAN ${queries.at(-1)}`)
+        .all()
+        .map(({ detail }) => detail);
+      expect(plan).toContainEqual(expect.stringMatching(/SEARCH messages_out .*\(seq>\?\)/));
+      expect(plan).toContainEqual(expect.stringMatching(/SEARCH messages_out .*\(seq=\?\)/));
+      expect(plan).toContainEqual(expect.stringMatching(/USING (COVERING )?INDEX idx_messages_out_scheduled/));
+      expect(plan).not.toContainEqual(expect.stringContaining('SCAN messages_out'));
+      expect(
+        outbound
+          .prepare(
+            "EXPLAIN QUERY PLAN SELECT message_id, status_changed FROM processing_ack WHERE status = 'processing'",
+          )
+          .get(),
+      ).toMatchObject({ detail: expect.stringMatching(/SEARCH processing_ack USING INDEX/) });
+    } finally {
+      inbound.close();
+      outbound.close();
+    }
+  });
+
   it('backfills series_id = id on legacy rows and is idempotent', () => {
     if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
     fs.mkdirSync(TEST_DIR, { recursive: true });
@@ -62,6 +118,7 @@ describe('migrateMessagesInTable', () => {
       series_id: string;
     };
     expect(row.series_id).toBe('legacy-1');
+    checkInboundPlans(db);
     db.close();
   });
 

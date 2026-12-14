@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { getAgentMailbox } from '../mailbox/index.js';
-import type { OutboundMessage } from '../mailbox/types.js';
+import type { OutboundMessage, OutboundWindow } from '../mailbox/types.js';
 import { getCurrentReplyRoute } from './session-state.js';
 
 export interface MessageOutRow {
@@ -138,8 +138,12 @@ export function getRoutingBySeq(
   );
 }
 
-export function getUndeliveredMessages(): MessageOutRow[] {
-  return getAgentMailbox().operations.getUndeliveredMessages().map(messageRow);
+export function maxOutboundSeq(): number {
+  return getAgentMailbox().operations.maxOutboundSeq();
+}
+
+export function getUndeliveredMessages(window?: OutboundWindow): MessageOutRow[] {
+  return getAgentMailbox().operations.getUndeliveredMessages(window).map(messageRow);
 }
 
 /** Null until the host delivers the message or gives up on it, and on mailboxes that do not report it. */

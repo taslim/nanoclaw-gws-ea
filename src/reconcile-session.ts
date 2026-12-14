@@ -40,7 +40,7 @@ import { heartbeatPath, withExistingMailboxSession } from './session-manager.js'
 import { getContainerStartedAtMs, isContainerRunning, killContainer } from './container-runner.js';
 import { requestWake } from './request-wake.js';
 import type { Session } from './types.js';
-import type { ContainerState, InboundMailbox, MessageRetry, OutboundMailbox } from './mailbox/index.js';
+import type { ContainerState, InboundMailbox, MailboxSession, MessageRetry, OutboundMailbox } from './mailbox/index.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -189,7 +189,7 @@ async function reconcileSessionMailbox(session: Session, agentGroupId: string): 
     let dueCount = 0;
     let shouldWake = false;
     const failedBeforeWake = await withExistingMailboxSession(agentGroupId, session.id, async (mailbox) => {
-      mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
+      mailbox.syncProcessingAcks();
       dueCount = mailbox.countDueMessages();
       shouldWake = dueCount > 0 && !isContainerRunning(session.id);
       return shouldWake ? [] : maintainSessionMailbox(mailbox, session, agentGroupId);
@@ -222,7 +222,7 @@ async function reconcileSessionMailbox(session: Session, agentGroupId: string): 
 
 /** Returns the inbound messages given up on after their last retry. */
 async function maintainSessionMailbox(
-  mailbox: InboundMailbox & OutboundMailbox,
+  mailbox: MailboxSession,
   session: Session,
   agentGroupId: string,
 ): Promise<MessageRetry[]> {
@@ -241,7 +241,7 @@ async function maintainSessionMailbox(
     // skips closed sessions, so closing now would strand the reply unreported.
     if (
       shouldCloseTaskSession(session.thread_id, isContainerRunning(session.id), liveTasks) &&
-      mailbox.getDueMessages(mailbox.getDeliveredIds()).length === 0
+      mailbox.getPendingDeliveries().pending.length === 0
     ) {
       await updateSession(session.id, { status: 'closed' });
       log.info('Closed spent task session', { sessionId: session.id, threadId: session.thread_id });

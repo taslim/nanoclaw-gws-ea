@@ -38,6 +38,12 @@ export interface MailboxSessionKey {
 
 export type InboundMessage = InboundRecord;
 export type OutboundMessage = OutboundRecord;
+/** Due outbound rows in (after, upto], with no upper limit by default. */
+export interface OutboundWindow {
+  readonly after: number;
+  readonly upto?: number;
+  readonly kind?: 'chat';
+}
 export type Destination = DestinationRecord;
 export type SessionRouting = SessionRoutingRecord;
 export type OutboundMessageDraft = OutboundWrite;
@@ -54,7 +60,8 @@ export interface MailboxOperations {
   getMessageIdBySeq(sequence: number): string | null;
   getRoutingBySeq(sequence: number): SessionRouting | null;
   getLatestInboundRoute(channelType: string, platformId: string): { threadId: string | null; inReplyTo: string } | null;
-  getUndeliveredMessages(): OutboundMessage[];
+  maxOutboundSeq(): number;
+  getUndeliveredMessages(window?: OutboundWindow): OutboundMessage[];
   /**
    * The host's delivery outcome for an outbound message, null until it has one.
    * Optional: without it, a question whose card fails to post waits out its timeout.

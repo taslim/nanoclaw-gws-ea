@@ -158,6 +158,40 @@ afterEach(async () => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
 
+it('reconciles every outstanding status across batches without replaying terminal history', async () => {
+  const session = await seedChatSession();
+  const inbound = new Database(inboundDbPath(session.agent_group_id, session.id));
+  const outbound = new Database(outboundDbPath(session.agent_group_id, session.id));
+  try {
+    const message = inbound.prepare(
+      "INSERT INTO messages_in(id, seq, kind, timestamp, status, content) VALUES (?, ?, 'task', ?, ?, '{}')",
+    );
+    const ack = outbound.prepare('INSERT INTO processing_ack(message_id, status, status_changed) VALUES (?, ?, ?)');
+    inbound.transaction(() =>
+      outbound.transaction(() => {
+        // A stale, malformed acknowledgement for a terminal row must never enter this pass.
+        message.run('settled', 0, now(), 'failed');
+        ack.run('settled', 'completed', 'invalid');
+        for (let i = 1; i <= 1200; i++) {
+          message.run(String(i), i * 2, now(), ['held', 'paused', 'pending', 'processing'][i % 4]);
+          ack.run(String(i), ['script-skip:error', 'failed', 'completed'][i % 3], now());
+        }
+      })(),
+    )();
+
+    await reconcileSession(session.id);
+    await reconcileSession(session.id);
+    const statuses = inbound.prepare('SELECT status FROM messages_in ORDER BY seq').pluck().all();
+    expect(statuses).toEqual([
+      'failed',
+      ...Array.from({ length: 1200 }, (_, i) => ((i + 1) % 3 === 0 ? 'failed' : 'completed')),
+    ]);
+  } finally {
+    inbound.close();
+    outbound.close();
+  }
+});
+
 describe('inbound-failed hooks', () => {
   it('hear once per pass about every message given up on, with where each came from', async () => {
     const session = await seedChatSession();
