@@ -61,6 +61,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   const stack: LeanNavigationPolicy[] = [];
   const submissionHolds = new Map<string, PlacedHold | undefined>();
   let leaseContext: ErrandLeaseContext | undefined;
+  let admittedSite: string | undefined;
   let takeoverActive = false;
   let disposed = false;
 
@@ -115,6 +116,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
         const stripReferrer = snapshot.some((entry) => entry.stripReferrer === true);
         const capturedPageUrl = page.url();
         const capturedLeaseContext = leaseContext;
+        const capturedAdmittedSite = admittedSite;
         const capturedTakeoverActive = takeoverActive;
         return {
           ...(hold ? { hold, blockPopups: true } : {}),
@@ -128,12 +130,23 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
               return { allow: false };
             }
             if (!top) {
-              if (capturedTakeoverActive) return { allow: true };
+              if (capturedTakeoverActive) {
+                if (
+                  document.topLevel &&
+                  document.popup !== true &&
+                  (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+                ) {
+                  admittedSite = registrableSite(document.url) ?? admittedSite;
+                }
+                return { allow: true };
+              }
               if (document.method.toUpperCase() !== 'GET') return { allow: false };
               if (capturedLeaseContext?.identityContext === 'guest') return { allow: true };
               const isTopOrPopup = document.topLevel || document.popup === true;
               const site = registrableSite(isTopOrPopup ? document.url : capturedPageUrl);
-              if (site === undefined || !capturedLeaseContext) return { allow: false };
+              if (site === undefined || !capturedLeaseContext || site !== capturedAdmittedSite) {
+                return { allow: false };
+              }
               const owned = await capturedLeaseContext.leases.owned(
                 capturedLeaseContext.errandId,
                 site,
@@ -147,6 +160,13 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
               if (verdict !== 'allow') return { allow: false };
+            }
+            if (
+              document.topLevel &&
+              document.popup !== true &&
+              (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+            ) {
+              admittedSite = registrableSite(document.url) ?? admittedSite;
             }
             return { allow: true };
           },
@@ -185,6 +205,7 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
       leaseContext = context;
     },
     async runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T> {
+      if (policy.leasedSite !== undefined) admittedSite = policy.leasedSite;
       stack.push(policy);
       try {
         if (!(await pageTargetsReady(page))) throw new ErrandFramesUnreadyError();

@@ -693,7 +693,10 @@ it('fillBoundBrowserSecrets acquires an assistant errand lease in the assistant 
       CREATE TABLE gws_ea_browser_errands (
         id TEXT PRIMARY KEY,
         thread_id TEXT NOT NULL UNIQUE,
-        identity_context TEXT NOT NULL
+        identity_context TEXT NOT NULL,
+        controller TEXT NOT NULL DEFAULT 'agent',
+        current_url TEXT,
+        open_tabs_json TEXT NOT NULL DEFAULT '[]'
       );
     `);
     const f = fixture('https://shop.example');

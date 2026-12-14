@@ -302,7 +302,8 @@ export async function fillBoundBrowserSecrets(
     const rebound = await bindBrowserSecretFields(page, fields, submit, binding.site);
     if (!sameNativeCredentialBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
     const identityContext = await resolveErrandIdentityContext(context);
-    const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin, identityContext);
+    const leases = new SiteLeaseStore(context.store.db);
+    const lease = await leases.acquire(context.job.id, binding.origin, identityContext);
     await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:sign-in-lease`);
     if (!lease.acquired) return { status: 'site_busy' };
     assertBrowserSecretDiagnosticsSafe();
@@ -329,6 +330,7 @@ export async function fillBoundBrowserSecrets(
       }
     }
     const guard = await ensureLeanNavigationGuard(page);
+    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
     const fill = async (): Promise<void> => {
       assertBrowserSecretDiagnosticsSafe();
       const filled = await fillNativeCredentialGroup(binding.frame, current.native, values, context.assertActive);
@@ -352,6 +354,7 @@ export async function fillBoundBrowserSecrets(
     });
     await guard.runWithPolicy(
       {
+        ...(binding.frame === page.mainFrame() ? { leasedSite: binding.site } : {}),
         async beforeNavigate(url, document) {
           if (!httpsOrigin(url.href) || carriesSecret(url, secrets)) {
             departed = true;
