@@ -516,7 +516,7 @@ export class ErrandCockpitManager {
   private readonly readPolicy: () => Promise<WebPolicy>;
   private readonly isPrincipal: (email: string | undefined) => Promise<boolean>;
   private readonly onControlDisconnect: (errandId: string, expectedEpoch: number) => Promise<void> | void;
-  private readonly onPrincipalInteracted?: (
+  private readonly onPrincipalInteracted: (
     errandId: string,
     expectedEpoch: number,
     possibleSubmission: boolean,
@@ -534,7 +534,21 @@ export class ErrandCockpitManager {
       (async (errandId, expectedEpoch) => {
         await freezeErrandOnDisconnect({ errandId, expectedEpoch });
       });
-    this.onPrincipalInteracted = options.onPrincipalInteracted;
+    this.onPrincipalInteracted =
+      options.onPrincipalInteracted ??
+      (async (errandId, expectedEpoch, possibleSubmission) => {
+        /* eslint-disable no-catch-all/no-catch-all -- best-effort interaction tracking must not leak unhandled rejections */
+        try {
+          const db = getDb();
+          if (!(await db.hasTable('gws_ea_browser_errands'))) return;
+          await new ErrandControlCoordinator(db).recordPrincipalInteraction(errandId, expectedEpoch, {
+            possibleSubmission,
+          });
+        } catch (error) {
+          log.warn('Failed to record principal cockpit interaction', { errandId, error: String(error) });
+        }
+        /* eslint-enable no-catch-all/no-catch-all */
+      });
   }
 
   hasLiveErrand(errandId: string): boolean {
@@ -1307,6 +1321,15 @@ export class ErrandCockpitManager {
       cockpit.cdp = cdp;
       cockpit.cdpPage = allocatedPage;
       cockpit.cdpPageGeneration = allocatedPageGen;
+      const activeController =
+        cockpit.activeControlClientId !== undefined ? cockpit.clients.get(cockpit.activeControlClientId) : undefined;
+      if (
+        activeController &&
+        this.isActiveController(cockpit, activeController) &&
+        (cockpit.inputQueue.length > 0 || cockpit.pendingMove !== undefined || cockpit.pendingWheel !== undefined)
+      ) {
+        this.pumpInput(cockpit, activeController);
+      }
       return cdp;
     })();
     cockpit.cdpPromise = pending;
@@ -1767,7 +1790,7 @@ export class ErrandCockpitManager {
               buildMouseMoveParams({ x: msg.x, y: msg.y, button: 'none', buttons: beforeMask }),
             );
             if (!recheckClick()) return;
-            void this.onPrincipalInteracted?.(cockpit.errandId, expectedEpoch, true);
+            void this.onPrincipalInteracted(cockpit.errandId, expectedEpoch, true);
             client.dispatchedButtons.set(msg.button, {
               target: { page: expectedPage, cdp, pageGeneration: expectedPageGen },
               x: msg.x,
@@ -1860,7 +1883,7 @@ export class ErrandCockpitManager {
                 descriptor,
                 modifiers,
               });
-              void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, possibleSubmit);
+              void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, possibleSubmit);
               await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
             },
             { mode: 'strict', fence, onDrop: () => client.heldKeys.delete(descriptor.code) },
@@ -1875,7 +1898,7 @@ export class ErrandCockpitManager {
               if (!dispatched || !this.isDispatchedTargetActive(cockpit, dispatched.target, cdp)) return;
               client.dispatchedKeys.delete(descriptor.code);
               const sameDocument = this.isInputFenceValid(cockpit, client, fence, cdp);
-              void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, sameDocument && possibleSubmit);
+              void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, sameDocument && possibleSubmit);
               await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('keyUp', descriptor, modifiers));
             },
             { mode: 'release', fence },
@@ -1891,7 +1914,7 @@ export class ErrandCockpitManager {
                 pageGeneration: fence.pageGeneration,
               };
               client.dispatchedKeys.set(descriptor.code, { target, descriptor, modifiers });
-              void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, possibleSubmit);
+              void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, possibleSubmit);
               await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('rawKeyDown', descriptor, modifiers));
               if (descriptor.text !== undefined && this.isInputFenceValid(cockpit, client, fence, cdp)) {
                 await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams('char', descriptor, modifiers));
@@ -1917,7 +1940,7 @@ export class ErrandCockpitManager {
           cockpit,
           client,
           async (cdp) => {
-            void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, false);
+            void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, false);
             await cdp.send('Input.insertText', { text: msg.text });
           },
           { mode: 'strict', fence },
@@ -1930,7 +1953,7 @@ export class ErrandCockpitManager {
           cockpit,
           client,
           async (cdp) => {
-            void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, false);
+            void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, false);
             await cdp.send('Input.dispatchKeyEvent', buildEditingCommandParams(msg.name));
             if (this.isReleaseAllowed(cockpit, client, fence, cdp)) {
               await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' });
@@ -1948,7 +1971,7 @@ export class ErrandCockpitManager {
           cockpit,
           client,
           async (cdp) => {
-            void this.onPrincipalInteracted?.(cockpit.errandId, fence.controlEpoch, false);
+            void this.onPrincipalInteracted(cockpit.errandId, fence.controlEpoch, false);
             await this.applyNativeSelectChoice(cockpit, msg.selectId, msg.indices);
             if (this.isInputFenceValid(cockpit, client, fence, cdp)) {
               await this.captureBootstrapScreenshot(cockpit);
@@ -1964,7 +1987,7 @@ export class ErrandCockpitManager {
           const page = cockpit.page;
           const controller = getModalController(page);
           if (!controller || !isStillOwner()) return;
-          void this.onPrincipalInteracted?.(cockpit.errandId, expectedEpoch, msg.accept);
+          void this.onPrincipalInteracted(cockpit.errandId, expectedEpoch, msg.accept);
           const handled = await controller.resolveDialog(msg.id, { accept: msg.accept, promptText: msg.promptText });
           if (handled && isStillOwner()) this.broadcastModalState(cockpit, controller.publicStates()[0] ?? null);
         });

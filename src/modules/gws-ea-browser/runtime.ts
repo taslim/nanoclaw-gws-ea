@@ -182,6 +182,8 @@ export class BrowserRuntime {
   private readonly guestDisposals = new Map<string, Promise<void>>();
   private readonly activeGuestCreations = new Map<string, Set<ActiveGuestCreation>>();
   private readonly guestCreationTails = new WeakMap<ChromeConnection, Promise<void>>();
+  private readonly retiredGuestConnections = new WeakSet<ChromeConnection>();
+  private readonly guestTailRetireCallbacks = new WeakMap<ChromeConnection, Set<() => void>>();
   private lastGuestCreationTail: Promise<void> = Promise.resolve();
   private tail: Promise<void> = Promise.resolve();
   private stopped = false;
@@ -358,6 +360,7 @@ export class BrowserRuntime {
         slot.attached = undefined;
         slot.windows = undefined;
         if (slot.profile === 'assistant') {
+          this.retireGuestConnection(attached);
           for (const [errandId, guest] of this.guestContexts.entries()) {
             if (guest.status === 'live') {
               this.guestContexts.set(errandId, {
@@ -399,6 +402,42 @@ export class BrowserRuntime {
     }
   }
 
+  private retireGuestConnection(connection: ChromeConnection | undefined): void {
+    if (!connection) return;
+    this.retiredGuestConnections.add(connection);
+    const callbacks = this.guestTailRetireCallbacks.get(connection);
+    if (!callbacks) return;
+    this.guestTailRetireCallbacks.delete(connection);
+    for (const cb of callbacks) cb();
+  }
+
+  private holdGuestTailUntilSettled(
+    connection: ChromeConnection,
+    pending: Promise<unknown>,
+    release: () => void,
+  ): void {
+    if (this.retiredGuestConnections.has(connection) || !connection.browser.isConnected()) {
+      release();
+      return;
+    }
+    let released = false;
+    let callbacks = this.guestTailRetireCallbacks.get(connection);
+    if (!callbacks) {
+      callbacks = new Set();
+      this.guestTailRetireCallbacks.set(connection, callbacks);
+    }
+    const finish = (): void => {
+      if (released) return;
+      released = true;
+      connection.browser.off('disconnected', finish);
+      callbacks.delete(finish);
+      release();
+    };
+    callbacks.add(finish);
+    connection.browser.once('disconnected', finish);
+    void pending.then(finish, finish);
+  }
+
   private async createGuestSlot(
     errandId: string,
     connection: ChromeConnection,
@@ -415,6 +454,7 @@ export class BrowserRuntime {
 
     let context: BrowserContext | undefined;
     let finishSlotCreation: (() => void) | undefined;
+    let pendingTailWait: Promise<unknown> | undefined;
     try {
       await raceWithAbort(prior, creation.abort.signal);
       if (creation.cancelled || this.stopped) throw new GuestContextLostError();
@@ -426,28 +466,44 @@ export class BrowserRuntime {
         if (existing.status === 'lost') throw new GuestContextLostError();
         return existing;
       }
-      const before = new Set(
-        (await raceWithAbort(connection.session.send('Target.getBrowserContexts'), creation.abort.signal))
-          .browserContextIds,
-      );
-      let abortedBeforeCapture = false;
+      const beforePromise = connection.session.send('Target.getBrowserContexts');
+      pendingTailWait = beforePromise;
+      const before = new Set((await raceWithAbort(beforePromise, creation.abort.signal)).browserContextIds);
+      pendingTailWait = undefined;
+
+      let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
+      let lateContextToClose: BrowserContext | undefined;
       const newContextPromise = connection.browser.newContext({ viewport: ERRAND_VIEWPORT, acceptDownloads: false });
-      void newContextPromise.then(
-        (lateContext) => {
-          if (abortedBeforeCapture) {
-            void waitBestEffort(lateContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+      const newContextSettled = newContextPromise.then(
+        async (lateContext) => {
+          if (captureState === 'aborted') {
+            await waitBestEffort(lateContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+          } else if (captureState === 'pending') {
+            lateContextToClose = lateContext;
           }
         },
         () => undefined,
       );
+      pendingTailWait = newContextSettled;
       try {
         context = await raceWithAbort(newContextPromise, creation.abort.signal);
+        captureState = 'captured';
+        lateContextToClose = undefined;
       } catch (error) {
-        abortedBeforeCapture = true;
+        captureState = 'aborted';
+        if (lateContextToClose) {
+          context = lateContextToClose;
+          lateContextToClose = undefined;
+        }
         throw error;
       }
-      const after = (await raceWithAbort(connection.session.send('Target.getBrowserContexts'), creation.abort.signal))
-        .browserContextIds;
+      pendingTailWait = undefined;
+
+      const afterPromise = connection.session.send('Target.getBrowserContexts');
+      pendingTailWait = afterPromise;
+      const after = (await raceWithAbort(afterPromise, creation.abort.signal)).browserContextIds;
+      pendingTailWait = undefined;
+
       const created = after.filter((id) => !before.has(id));
       if (created.length !== 1 || !created[0]) throw new Error('Guest browser context identity is ambiguous');
       const browserContextId = created[0];
@@ -463,7 +519,11 @@ export class BrowserRuntime {
       throw error;
     } finally {
       finishSlotCreation?.();
-      releaseOwn();
+      if (!pendingTailWait) {
+        releaseOwn();
+      } else {
+        this.holdGuestTailUntilSettled(connection, pendingTailWait, releaseOwn);
+      }
     }
   }
 
@@ -519,7 +579,10 @@ export class BrowserRuntime {
     if (guest?.status === 'live') return guest.tabs;
     for (const profile of PERSISTENT_PROFILES) {
       const slot = this.slots[profile];
-      if (slot.attached?.browser.isConnected() && slot.windows?.existingPageForJob(errandId)) {
+      if (
+        slot.attached?.browser.isConnected() &&
+        (slot.windows?.existingPageForJob(errandId) || (slot.windows?.allPagesForErrand(errandId).length ?? 0) > 0)
+      ) {
         return slot.windows;
       }
     }
@@ -606,6 +669,7 @@ export class BrowserRuntime {
     if (activeCreations) {
       for (const creation of activeCreations) {
         creation.cancelled = true;
+        creation.abort.abort();
         if (creation.slotCreation) pendingCreations.push(creation.slotCreation);
       }
     }
@@ -625,8 +689,14 @@ export class BrowserRuntime {
     }
     for (const profile of PERSISTENT_PROFILES) {
       const slot = this.slots[profile];
-      if (slot.windows?.existingPageForJob(jobId) || slot.windows?.jobs().includes(jobId)) {
-        await slot.windows.closeJob(jobId);
+      const windows = slot.windows;
+      if (
+        windows &&
+        (windows.existingPageForJob(jobId) ||
+          windows.jobs().includes(jobId) ||
+          windows.allPagesForErrand(jobId).length > 0)
+      ) {
+        await windows.closeJob(jobId);
         this.scheduleIdleStop(slot);
       }
     }
@@ -740,6 +810,7 @@ export class BrowserRuntime {
           creation.abort.abort();
         }
       }
+      this.retireGuestConnection(this.slots.assistant.attached);
       const pendingCreationTail = this.lastGuestCreationTail;
       this.lastGuestCreationTail = Promise.resolve();
       await waitBestEffort(pendingCreationTail, GUEST_SHUTDOWN_WAIT_MS);
@@ -759,6 +830,7 @@ export class BrowserRuntime {
 
   private async stopSlotChrome(slot: ProfileSlot): Promise<void> {
     const hadAttached = slot.attached !== undefined;
+    if (slot.profile === 'assistant') this.retireGuestConnection(slot.attached);
     slot.closing = true;
     ++slot.generation;
     this.cancelIdleStop(slot);

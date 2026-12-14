@@ -749,4 +749,116 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(secondDone).toBe(true);
     expect(contextClosed).toBe(true);
   });
+
+  it('aborts a stalled same-job guest newContext in closeJob while holding the connection tail until settled', async () => {
+    keptJobs.add('errand-stalled-newctx');
+    keptJobs.add('errand-next-guest');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45101,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49601 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markFirstNewContextStarted!: () => void;
+    const firstNewContextStarted = new Promise<void>((resolve) => {
+      markFirstNewContextStarted = resolve;
+    });
+    let releaseFirstNewContext!: () => void;
+    const firstNewContextGate = new Promise<void>((resolve) => {
+      releaseFirstNewContext = resolve;
+    });
+    let getContextsCalls = 0;
+    let newContextCalls = 0;
+    const lateContextClose = vi.fn(async () => undefined);
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              getContextsCalls += 1;
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            newContextCalls += 1;
+            if (newContextCalls === 1) {
+              markFirstNewContextStarted();
+              await firstNewContextGate;
+              contextIds.push('guest-ctx-late');
+              return {
+                close: async () => {
+                  await lateContextClose();
+                  const idx = contextIds.indexOf('guest-ctx-late');
+                  if (idx !== -1) contextIds.splice(idx, 1);
+                },
+                addInitScript: async () => undefined,
+              };
+            }
+            contextIds.push(`guest-ctx-${newContextCalls}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const firstCreating = runtime.pageForErrand('errand-stalled-newctx', 'guest');
+    const firstRejection = expect(firstCreating).rejects.toThrow(GuestContextLostError);
+    await firstNewContextStarted;
+    expect(getContextsCalls).toBe(1);
+
+    // closeJob aborts the stalled newContext immediately without waiting for firstNewContextGate.
+    await runtime.closeJob('errand-stalled-newctx');
+    await firstRejection;
+
+    // A second guest setup on the same connection must wait for the first newContext + close to settle
+    // before taking its Target.getBrowserContexts before-snapshot.
+    let secondResolved = false;
+    const secondCreating = runtime.pageForErrand('errand-next-guest', 'guest').then((page) => {
+      secondResolved = true;
+      return page;
+    });
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(secondResolved).toBe(false);
+    expect(getContextsCalls).toBe(1);
+
+    releaseFirstNewContext();
+    const secondPage = await secondCreating;
+    expect(secondPage.isClosed()).toBe(false);
+    expect(lateContextClose).toHaveBeenCalledOnce();
+    expect(getContextsCalls).toBe(3);
+  });
 });
