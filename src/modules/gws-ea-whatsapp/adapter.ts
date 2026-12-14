@@ -302,7 +302,8 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         .catch(report)
         .finally(() => {
           scheduleReplay();
-        });
+        })
+        .catch((error: unknown) => log.error('Could not record WhatsApp replay error', { err: error }));
     }, 1000);
     replayTimer.unref();
   }

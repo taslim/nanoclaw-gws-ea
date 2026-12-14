@@ -120,7 +120,7 @@ describe('durable WhatsApp inbound and trusted context', () => {
       ];
       const pendingGroup = h.socket().emit('messages.upsert', { type: 'notify', messages: groupMessages });
       await vi.waitFor(() => expect(h.download).toHaveBeenCalledOnce(), { interval: 5, timeout: 500 });
-      const lookupSpy = vi.spyOn(h.socket().signalRepository.lidMapping, 'getLIDForPN');
+      const unroutedSpy = vi.spyOn(WhatsAppIndex.prototype, 'unrouted');
       for (let i = 0; i < 4; i++) {
         await h.socket().emit('messages.upsert', {
           type: 'notify',
@@ -128,12 +128,12 @@ describe('durable WhatsApp inbound and trusted context', () => {
         });
         await vi.advanceTimersByTimeAsync(1100);
       }
+      // Single-flight replay prevents re-queuing blocked group messages on every DM tick.
+      expect(unroutedSpy.mock.calls.length).toBeLessThanOrEqual(1);
       release();
       await pendingGroup;
       await vi.advanceTimersByTimeAsync(1100);
       expect(h.messages().map((m) => m.id)).toEqual(['dm-0', 'dm-1', 'dm-2', 'dm-3', 'grp-0', 'grp-1', 'grp-2']);
-      // Single-flight replay prevents re-queuing blocked group messages on every DM tick.
-      expect(lookupSpy).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
