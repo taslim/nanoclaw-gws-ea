@@ -23,6 +23,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { runBrowserJudgeLoop } from './browser-judge.js';
 import { trustGatewayCaForChromium } from './browser-trust.js';
 import { loadConfig } from './config.js';
 import { buildSystemPromptAddendum } from './destinations.js';
@@ -58,6 +59,19 @@ async function main(): Promise<void> {
   await mailbox.start(await readMailboxContext());
 
   log(`Starting v2 agent-runner (provider: ${providerName})`);
+
+  if (config.capabilities.has('browser-judge')) {
+    try {
+      await runBrowserJudgeLoop({
+        cwd: CWD,
+        model: config.model,
+        env: { ...process.env },
+      });
+    } finally {
+      await mailbox.stop();
+    }
+    return;
+  }
 
   // Every provider shares one persistent memory tree. Legacy imports are an
   // operator-run migration and never happen in this normal startup path. A

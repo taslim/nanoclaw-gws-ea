@@ -140,3 +140,14 @@ export const gwsEaPrincipalPronounsMigration: ModuleMigration = {
     );
   },
 };
+
+/** Sealed alignment verifier group for gated browser actions. */
+export const gwsEaBrowserJudgePointerMigration: ModuleMigration = {
+  version: 11,
+  name: 'module:gws-ea-profile:browser-judge-pointer',
+  async up(db) {
+    await db.exec(
+      'ALTER TABLE gws_ea_profile ADD COLUMN browser_judge_agent_group_id TEXT REFERENCES agent_groups(id);',
+    );
+  },
+};
