@@ -40,7 +40,8 @@ export class WhatsAppContacts {
     private readonly now: () => number,
   ) {
     this.db = new Database(privateDatabaseFile(directory, 'contacts.sqlite'));
-    this.db.pragma('journal_mode = DELETE');
+    this.db.pragma('journal_mode = WAL');
+    // Group operation claims must survive a power loss before an unrepeatable socket call.
     this.db.pragma('synchronous = FULL');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS replies(account TEXT NOT NULL,person TEXT NOT NULL,at TEXT NOT NULL,PRIMARY KEY(account,person));

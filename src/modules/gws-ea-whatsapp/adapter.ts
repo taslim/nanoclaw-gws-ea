@@ -29,7 +29,7 @@ import { WhatsAppContacts, type WhatsAppOutreachRequest } from './contacts.js';
 import { createWhatsAppOutreach, type WhatsAppGroupOutreach } from './outreach.js';
 import { createWhatsAppGroupEvents, type WhatsAppGroup } from './events.js';
 import { normalizedJid, resolvePerson } from './identity.js';
-import { createWhatsAppInbound } from './inbound.js';
+import { createWhatsAppInbound, WhatsAppRoutes } from './inbound.js';
 import { downloadWhatsAppMedia } from './media-download.js';
 import { WhatsAppIndex } from './index-store.js';
 import { observeWhatsAppConnection, observeWhatsAppGroup } from './observers.js';
@@ -187,6 +187,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let replayTimer: ReturnType<typeof setTimeout> | undefined;
   let failures = 0;
+  const routes = new WhatsAppRoutes();
   let inbound: ReturnType<typeof createWhatsAppInbound> | undefined;
   let mediaAbort = new AbortController();
   const contacts = new WhatsAppContacts(
@@ -388,6 +389,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
       },
     });
     inbound = createWhatsAppInbound({
+      routes,
       socket: () => current,
       index,
       setup: config,
