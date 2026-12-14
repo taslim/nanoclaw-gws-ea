@@ -447,20 +447,29 @@ function describe(date: CalendarDate): string {
   return `${date.day} ${MONTHS[date.month - 1]} ${date.year} is a ${WEEKDAYS[weekdayOn(date)]}`;
 }
 
+export function weekdayPairs(text: string): readonly Pair[] {
+  return pairsOf(tokenize(ownWords(text)));
+}
+
 /**
  * The first weekday in `text` written beside a date it does not fall on, read
- * from `today` (the writer's date), or undefined when every pair agrees.
+ * from `today` when the year is missing, or undefined when every pair agrees.
  */
-export function findWeekdayMismatch(text: string, today: CalendarDate): WeekdayMismatch | undefined {
-  const own = ownWords(text);
-  for (const pair of pairsOf(tokenize(own))) {
+export function findWeekdayMismatch(
+  text: string,
+  today: CalendarDate | undefined,
+  pairs = weekdayPairs(text),
+): WeekdayMismatch | undefined {
+  for (const pair of pairs) {
     const asWritten = [
       { day: pair.day, month: pair.month },
       ...(pair.alternative === undefined ? [] : [pair.alternative]),
     ];
-    const readings = asWritten.flatMap(({ day, month }) =>
-      pair.year === undefined ? readingsOf(day, month, today) : [{ year: pair.year, month, day }].filter(exists),
-    );
+    const readings = asWritten.flatMap(({ day, month }) => {
+      if (pair.year !== undefined) return [{ year: pair.year, month, day }].filter(exists);
+      if (!today) throw new Error('A yearless weekday and date need the writer’s date');
+      return readingsOf(day, month, today);
+    });
     if (readings.length === 0 || readings.some((date) => weekdayOn(date) === pair.weekday)) continue;
     return {
       written: text.slice(pair.start, pair.end),

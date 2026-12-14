@@ -3,8 +3,12 @@
  * every wrong pair it must catch, and every sentence it must leave alone.
  * Written on Wednesday 7 October 2026.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { closeDb, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import '../gws-ea-profile/index.js';
+import '../gws-ea-whereabouts/index.js';
+import { weekdayRefusal } from './refusal.js';
 import { findWeekdayMismatch } from './weekday-check.js';
 
 const TODAY = { year: 2026, month: 10, day: 7 };
@@ -97,6 +101,27 @@ const RIGHT: readonly string[] = [
 ];
 
 describe('the weekday and date check', () => {
+  it("uses the principal's timeline only for yearless pairs, preserving the first mismatch", async () => {
+    vi.useFakeTimers({ now: new Date('2026-10-07T12:00:00Z'), toFake: ['Date'] });
+    try {
+      await runMigrations(await initTestDb());
+      const transactions = vi.spyOn(getDb(), 'transaction');
+      expect(await weekdayRefusal(['All set.'])).toBeUndefined();
+      expect(await weekdayRefusal(['Friday at 10:30', '> Thu, 16 Oct'])).toBeUndefined();
+      expect(await weekdayRefusal(['Thursday 2026-10-15', 'Fri 16 Oct 2026'])).toBeUndefined();
+      expect(await weekdayRefusal(['Friday 2026-10-15'])).toContain('but 15 October 2026 is a Thursday');
+      expect(transactions).not.toHaveBeenCalled();
+
+      expect(await weekdayRefusal(['Thu, 15 Oct', 'Tues 12/05', 'Friday 2026-10-15'])).toContain(
+        'it says "Tues 12/05"',
+      );
+      expect(transactions).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await closeDb();
+    }
+  });
+
   it.each(WRONG)('catches %j', (sentence, written) => {
     expect(findWeekdayMismatch(sentence, TODAY)?.written).toBe(written);
   });
