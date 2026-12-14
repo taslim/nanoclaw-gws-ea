@@ -1,7 +1,6 @@
 import { query as sdkQuery, type HookCallback, type PreCompactHookInput } from '@anthropic-ai/claude-agent-sdk';
 
 import { acknowledgmentReminder } from '../acknowledge.js';
-import { chromiumTrustReady } from '../browser-trust.js';
 import { planningAgentsEnabled, runnerCapabilities } from '../config.js';
 import { clearContainerToolInFlight, setContainerToolInFlight } from '../db/container-state.js';
 import { sessionsSealed } from '../memory/sealed.js';
@@ -192,7 +191,6 @@ export function createPreToolUseHook(policy: ClaudeCapabilityPolicy, planning?: 
         },
       };
     }
-    if (toolName === 'Bash') await chromiumTrustReady();
     // Bash exposes its timeout via the tool_input.timeout field (ms). Any other
     // tool: no declared timeout.
     const declaredTimeoutMs =

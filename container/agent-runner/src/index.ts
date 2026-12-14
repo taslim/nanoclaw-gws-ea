@@ -23,7 +23,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { prepareBrowserTrust } from './browser-trust.js';
+import { trustGatewayCaForChromium } from './browser-trust.js';
 import { loadConfig } from './config.js';
 import { buildSystemPromptAddendum } from './destinations.js';
 import { getTaskSeriesId } from './db/session-routing.js';
@@ -67,7 +67,7 @@ async function main(): Promise<void> {
   const memoryHook = prepareSessionMemory(sealed);
 
   // The agent browser trusts only NSS, not the gateway CA env vars.
-  await prepareBrowserTrust(providerName, config.capabilities, { log });
+  trustGatewayCaForChromium({ log });
 
   // Runtime-generated system-prompt addendum: agent identity (name) plus
   // the live destinations map, worded for the delivery tools the group's
