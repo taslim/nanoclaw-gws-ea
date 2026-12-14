@@ -291,3 +291,81 @@ it('leaves waiting sign-in claims open when payment-received or bank-transfer re
     await claimSignInMail(makeTextMail('real-otp', 'Your sign-in code', 'Your verification code is 991234.'), at),
   ).toMatchObject({ id: 'claim-payment-cue', gmail_message_id: 'real-otp' });
 });
+
+it('admits passwordless sign-in prompts that mention receipt terms while still rejecting ticket-view sign-in footers', async () => {
+  const makeTextMail = (id: string, subject: string, text: string) =>
+    parseGmailMessage({
+      id,
+      threadId: id,
+      internalDate: String(at.getTime() + 10),
+      payload: {
+        mimeType: 'text/plain',
+        headers: [
+          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass header.d=shop.example' },
+          { name: 'From', value: 'accounts@shop.example' },
+          { name: 'To', value: 'morgan@example.com' },
+          { name: 'Subject', value: subject },
+        ],
+        body: { data: Buffer.from(text, 'utf8').toString('base64url') },
+      },
+    });
+
+  await createSignInClaim({
+    ...input,
+    id: 'claim-passwordless-1',
+    binding: { attempt: 'attempt-pwless-1', username: 'morgan@example.com' },
+  });
+
+  // Ticket/order emails with sign-in footers must still be rejected even without attachments.
+  expect(
+    await claimSignInMail(
+      makeTextMail('footer-no-att', 'Your tickets are ready', 'Sign in to view your tickets before the event.'),
+      at,
+    ),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(
+      makeTextMail(
+        'footer-click-view',
+        'Order confirmed',
+        'Thank you for your order. Click here to sign in to view your tickets.',
+      ),
+      at,
+    ),
+  ).toBeUndefined();
+  expect(
+    await claimSignInMail(
+      makeTextMail('footer-subj-tickets', 'Sign in to view your tickets', 'Click Continue below to view your tickets.'),
+      at,
+    ),
+  ).toBeUndefined();
+
+  // Passwordless sign-in prompt asking the user to continue reaches the waiting claim despite receipt term.
+  expect(
+    await claimSignInMail(
+      makeTextMail(
+        'pwless-continue',
+        'Sign in to your account',
+        'Click Continue below. You can view your invoice after you sign in.',
+      ),
+      at,
+    ),
+  ).toMatchObject({ id: 'claim-passwordless-1', gmail_message_id: 'pwless-continue' });
+
+  // Explicit sign-in action CTA also reaches a fresh waiting claim despite mentioning a receipt.
+  await createSignInClaim({
+    ...input,
+    id: 'claim-passwordless-2',
+    binding: { attempt: 'attempt-pwless-2', username: 'morgan@example.com' },
+  });
+  expect(
+    await claimSignInMail(
+      makeTextMail(
+        'pwless-action',
+        'Account access',
+        'Click the button below to sign in to your account. You can download your receipt afterward.',
+      ),
+      at,
+    ),
+  ).toMatchObject({ id: 'claim-passwordless-2', gmail_message_id: 'pwless-action' });
+});

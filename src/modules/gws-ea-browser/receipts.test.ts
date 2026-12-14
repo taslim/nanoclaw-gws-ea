@@ -388,7 +388,7 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
            effect_attempt_id = 'attempt-tix-1',
            latest_facts_json = ?
        WHERE id = ?`,
-      JSON.stringify({ paymentReference: 'TIX-88412' }),
+      JSON.stringify({ effectAttemptId: 'attempt-tix-1', paymentReference: 'TIX-88412' }),
       'errand-tix-1',
     );
 
@@ -1193,7 +1193,7 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       `UPDATE gws_ea_browser_errands
        SET effect_state = 'unknown', effect_attempt_id = 'att-a-1', latest_facts_json = ?, updated_at = '2026-12-13T14:10:00.000Z'
        WHERE id = 'errand-a'`,
-      JSON.stringify({ orderId: 'TIX-11111' }),
+      JSON.stringify({ effectAttemptId: 'att-a-1', orderId: 'TIX-11111' }),
     );
 
     await coordinator.createErrand({
@@ -1211,7 +1211,7 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       `UPDATE gws_ea_browser_errands
        SET effect_state = 'unknown', effect_attempt_id = 'att-b-1', latest_facts_json = ?, updated_at = '2026-12-13T14:20:00.000Z'
        WHERE id = 'errand-b'`,
-      JSON.stringify({ orderId: 'TIX-22222' }),
+      JSON.stringify({ effectAttemptId: 'att-b-1', orderId: 'TIX-22222' }),
     );
 
     const { gmail } = makeFakeGmail(new Map());
@@ -2560,7 +2560,7 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
       `UPDATE gws_ea_browser_errands
        SET effect_state = 'unknown', effect_attempt_id = 'att-res-1', latest_facts_json = ?
        WHERE id = 'errand-res-outage'`,
-      JSON.stringify({ orderId: 'TIX-77701' }),
+      JSON.stringify({ effectAttemptId: 'att-res-1', orderId: 'TIX-77701' }),
     );
 
     const pdfBytes = Buffer.from('%PDF-1.4\n%reservation-recovery-ticket\n', 'utf8');
@@ -2814,7 +2814,11 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     // Errand metadata contains both the stale older ref and the new principal attempt's own ref.
     await db.run(
       `UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = 'errand-no-fallback-proof'`,
-      JSON.stringify({ previousOrderId: 'TIX-OLD-301', orderId: 'TIX-NEW-402' }),
+      JSON.stringify({
+        effectAttemptId: principalAttempt.errand.effect_attempt_id,
+        previousOrderId: 'TIX-OLD-301',
+        orderId: 'TIX-NEW-402',
+      }),
     );
 
     const { gmail } = makeFakeGmail(new Map());
@@ -2997,5 +3001,567 @@ describe('private receipt capture, opaque preview, and verbatim raw-MIME forward
     });
     expect(outcome2).toMatchObject({ kind: 'captured', errandId: 'errand-sep-job-2' });
     expect((await coordinator.getErrand('errand-sep-job-2'))?.effect_state).toBe('confirmed');
+  });
+
+  it('matches only complete merchant reference tokens and accepts exact tokens before sentence punctuation', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-exact-tok',
+      threadId: 'thr-exact-tok',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Exact reference token test',
+      goal: 'Buy concert ticket',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-exact-tok', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-exact-1', latest_facts_json = ?
+       WHERE id = 'errand-exact-tok'`,
+      JSON.stringify({ effectAttemptId: 'att-exact-1', orderId: 'TIX-1234' }),
+    );
+
+    const { gmail } = makeFakeGmail(new Map());
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // Compound reference TIX-1234-2 must NOT match expected reference TIX-1234.
+    const compoundMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-exact-compound',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-1234-2',
+        text: 'Order confirmed for reference TIX-1234-2.',
+        html: '<p>Confirmed TIX-1234-2</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const compoundOutcome = await interceptBrowserReceiptMail({
+      mail: compoundMail,
+      verdict: authenticateSender(compoundMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(compoundOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-exact-tok' });
+    expect((await coordinator.getErrand('errand-exact-tok'))?.effect_state).toBe('unknown');
+
+    // Exact reference followed by sentence punctuation DOES confirm the active attempt.
+    const exactMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-exact-punct',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed: TIX-1234!',
+        text: 'Order confirmed for reference TIX-1234. Enjoy the event.',
+        html: '<p>Confirmed TIX-1234.</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const exactOutcome = await interceptBrowserReceiptMail({
+      mail: exactMail,
+      verdict: authenticateSender(exactMail.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(exactOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-exact-tok' });
+    expect((await coordinator.getErrand('errand-exact-tok'))?.effect_state).toBe('confirmed');
+  });
+
+  it('rejects unscoped or earlier-attempt errand facts when confirming a newer principal attempt', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-fact-scope',
+      threadId: 'thr-fact-scope',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Principal retry without payment intents',
+      goal: 'Submit booking',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-fact-scope', { currentUrl: 'https://tix.example/checkout' });
+
+    const claimed = await coordinator.requestTakeControl('errand-fact-scope', 1, new Date('2026-12-13T14:00:00.000Z'));
+    expect(claimed.ok).toBe(true);
+    await coordinator.markInputDrained('errand-fact-scope', new Date('2026-12-13T14:01:00.000Z'));
+    const confirmed = await coordinator.confirmPrincipalControl('errand-fact-scope', 2, {
+      now: new Date('2026-12-13T14:02:00.000Z'),
+    });
+    expect(confirmed.ok).toBe(true);
+
+    // Attempt A starts and records its own order reference.
+    const attemptA = await coordinator.recordPrincipalInteraction('errand-fact-scope', 2, {
+      possibleSubmission: true,
+      now: new Date('2026-12-13T14:05:00.000Z'),
+    });
+    expect(attemptA.ok).toBe(true);
+    if (!attemptA.ok) throw new Error('expected attemptA ok');
+    const attemptAId = attemptA.errand.effect_attempt_id!;
+
+    await db.run(
+      `UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = 'errand-fact-scope'`,
+      JSON.stringify({
+        orderId: 'TIX-UNSCOPED-100',
+        attemptRecord: { effectAttemptId: attemptAId, orderId: 'TIX-ATT-A100' },
+      }),
+    );
+
+    // Attempt B starts; latest_facts_json is not cleared and still holds attempt A's and unscoped references.
+    const attemptB = await coordinator.recordPrincipalInteraction('errand-fact-scope', 2, {
+      possibleSubmission: true,
+      now: new Date('2026-12-13T14:10:00.000Z'),
+    });
+    expect(attemptB.ok).toBe(true);
+    if (!attemptB.ok) throw new Error('expected attemptB ok');
+    const attemptBId = attemptB.errand.effect_attempt_id!;
+    expect(attemptBId).not.toBe(attemptAId);
+
+    const { gmail } = makeFakeGmail(new Map());
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // Receipt carrying attempt A's exact order reference must NOT confirm attempt B.
+    const mailA = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-scope-att-a',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-ATT-A100',
+        text: 'Order confirmed for reference TIX-ATT-A100.',
+        html: '<p>Confirmed TIX-ATT-A100</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const outA = await interceptBrowserReceiptMail({
+      mail: mailA,
+      verdict: authenticateSender(mailA.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:00:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(outA).toMatchObject({ kind: 'captured', errandId: 'errand-fact-scope' });
+    expect((await coordinator.getErrand('errand-fact-scope'))?.effect_state).toBe('unknown');
+
+    // Unscoped fact reference must also NOT confirm attempt B.
+    const mailUnscoped = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-scope-unscoped',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-UNSCOPED-100',
+        text: 'Order confirmed for reference TIX-UNSCOPED-100.',
+        html: '<p>Confirmed TIX-UNSCOPED-100</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const outUnscoped = await interceptBrowserReceiptMail({
+      mail: mailUnscoped,
+      verdict: authenticateSender(mailUnscoped.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(outUnscoped).toMatchObject({ kind: 'captured', errandId: 'errand-fact-scope' });
+    expect((await coordinator.getErrand('errand-fact-scope'))?.effect_state).toBe('unknown');
+
+    // Facts scoped to attempt B DO confirm attempt B.
+    await db.run(
+      `UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = 'errand-fact-scope'`,
+      JSON.stringify({
+        effectAttemptId: attemptBId,
+        orderId: 'TIX-ATT-B200',
+        previous: { effectAttemptId: attemptAId, orderId: 'TIX-ATT-A100' },
+      }),
+    );
+    const mailB = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-scope-att-b',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-ATT-B200',
+        text: 'Order confirmed for reference TIX-ATT-B200.',
+        html: '<p>Confirmed TIX-ATT-B200</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const outB = await interceptBrowserReceiptMail({
+      mail: mailB,
+      verdict: authenticateSender(mailB.headers, {
+        principalAddresses: principalRecognizer(['taslim@principal.example']),
+      }),
+      gmail,
+      at: new Date('2026-12-13T15:02:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(outB).toMatchObject({ kind: 'captured', errandId: 'errand-fact-scope' });
+    expect((await coordinator.getErrand('errand-fact-scope'))?.effect_state).toBe('confirmed');
+  });
+
+  it('keeps reservations pending when rollback or replay cleanup fails, and cleans stale files before over-quota metadata-only finalization', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-cleanup-guard',
+      threadId: 'thr-cleanup-guard',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Cleanup ownership guard',
+      goal: 'Keep staged files owned by pending reservation',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-cleanup-guard', { currentUrl: 'https://tix.example/order' });
+
+    const html = `<p>${'C'.repeat(400)}</p>`;
+    const rawMime = buildRawReceiptMime({
+      from: 'tickets@tix.example',
+      to: 'soji.web@assistant.example',
+      subject: 'Order receipt',
+      html,
+      text: 'Order receipt saved.',
+      extraHeaders: ['Auto-Submitted: auto-generated'],
+    });
+    const mail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-cleanup-guard-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order receipt',
+        text: 'Order receipt saved.',
+        html,
+        authHeader: 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example',
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const verdict = authenticateSender(mail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const { gmail } = makeFakeGmail(new Map([['gm-cleanup-guard-1', rawMime]]));
+
+    // 1. Fresh staging writes files, finalizing UPDATE fails, AND rollback removeDir fails:
+    //    reservation must stay pending (NOT deleted) so stale files remain tracked.
+    const originalRun = db.run.bind(db);
+    const runSpy = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+      if (sql.includes('UPDATE gws_ea_browser_receipts')) {
+        throw new Error('SQLITE_BUSY_FINALIZE');
+      }
+      return originalRun(sql, ...params);
+    });
+    try {
+      await expect(
+        interceptBrowserReceiptMail({
+          mail,
+          verdict,
+          gmail,
+          at: new Date('2026-12-13T15:00:00.000Z'),
+          isAutomatedMail: true,
+          checkRateLimit: async () => false,
+          browserRootDir: tmpRoot,
+          removeDir: async () => {
+            throw new Error('EBUSY_ROLLBACK');
+          },
+        }),
+      ).rejects.toThrow('SQLITE_BUSY_FINALIZE');
+    } finally {
+      runSpy.mockRestore();
+    }
+
+    const pendingRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+      'gm-cleanup-guard-1',
+    );
+    expect(pendingRow).toBeDefined();
+    expect(pendingRow!.disk_bytes).toBeLessThan(0);
+    const staleDir = path.join(tmpRoot, 'receipts', pendingRow!.id);
+    expect(fs.existsSync(path.join(staleDir, 'raw.eml'))).toBe(true);
+
+    // 2. Pending reservation cannot be forwarded before capture finishes.
+    const pendingForward = await forwardPrivateReceiptToPrincipal({
+      receiptId: pendingRow!.id,
+      to: 'taslim@principal.example',
+      gmail,
+      assistantAddress: 'soji@assistant.example',
+      browserRootDir: tmpRoot,
+    });
+    expect(pendingForward).toMatchObject({ ok: false, code: 'not_found' });
+
+    // 3. Replay with failing removeDir fails and keeps the reservation pending (both over-quota and write paths).
+    await expect(
+      interceptBrowserReceiptMail({
+        mail,
+        verdict,
+        gmail,
+        at: new Date('2026-12-13T15:01:00.000Z'),
+        isAutomatedMail: true,
+        checkRateLimit: async () => false,
+        browserRootDir: tmpRoot,
+        maxTotalBytes: 100,
+        removeDir: async () => {
+          throw new Error('EBUSY_REPLAY_OVER_QUOTA');
+        },
+      }),
+    ).rejects.toThrow('EBUSY_REPLAY_OVER_QUOTA');
+    const stillPending1 = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      pendingRow!.id,
+    );
+    expect(stillPending1!.disk_bytes).toBeLessThan(0);
+
+    await expect(
+      interceptBrowserReceiptMail({
+        mail,
+        verdict,
+        gmail,
+        at: new Date('2026-12-13T15:02:00.000Z'),
+        isAutomatedMail: true,
+        checkRateLimit: async () => false,
+        browserRootDir: tmpRoot,
+        removeDir: async () => {
+          throw new Error('EBUSY_REPLAY_WRITE');
+        },
+      }),
+    ).rejects.toThrow('EBUSY_REPLAY_WRITE');
+    const stillPending2 = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      pendingRow!.id,
+    );
+    expect(stillPending2!.disk_bytes).toBeLessThan(0);
+
+    // 4. Once cleanup succeeds, an over-quota replay removes the stale directory and finalizes metadata-only (disk_bytes = 0).
+    const finalizedOutcome = await interceptBrowserReceiptMail({
+      mail,
+      verdict,
+      gmail,
+      at: new Date('2026-12-13T15:03:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+      maxTotalBytes: 100,
+    });
+    expect(finalizedOutcome).toEqual({
+      kind: 'captured',
+      receiptId: pendingRow!.id,
+      errandId: 'errand-cleanup-guard',
+    });
+    expect(fs.existsSync(staleDir)).toBe(false);
+
+    const finalizedRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE id = ?',
+      pendingRow!.id,
+    );
+    expect(finalizedRow!.disk_bytes).toBe(0);
+    expect(finalizedRow!.raw_mime_path).toBeNull();
+
+    // 5. Finalized metadata-only receipt (disk_bytes = 0) IS forwardable via Gmail fallback.
+    const metaForward = await forwardPrivateReceiptToPrincipal({
+      receiptId: pendingRow!.id,
+      to: 'taslim@principal.example',
+      gmail,
+      assistantAddress: 'soji@assistant.example',
+      browserRootDir: tmpRoot,
+      now: () => new Date('2026-12-13T15:04:00.000Z'),
+    });
+    expect(metaForward).toMatchObject({ ok: true, receiptId: pendingRow!.id, to: 'taslim@principal.example' });
+  });
+
+  it('preserves the original proof epoch across reservation replay and pending-row adoption', async () => {
+    const db = getDb();
+    const coordinator = new ErrandControlCoordinator(db);
+    const auth = 'mx.google.com; dkim=pass header.d=tix.example; dmarc=pass header.from=tix.example';
+
+    // Case A: Replay path after takeover advances epoch 1 -> 2 without replacing effect_attempt_id.
+    await coordinator.createErrand({
+      id: 'errand-epoch-replay',
+      threadId: 'thr-epoch-replay',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Epoch preserved across replay',
+      goal: 'Buy concert ticket',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-epoch-replay', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-ep-1', latest_facts_json = ?
+       WHERE id = 'errand-epoch-replay'`,
+      JSON.stringify({ effectAttemptId: 'att-ep-1', orderId: 'TIX-EP-1001' }),
+    );
+
+    const replayMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-epoch-replay-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-EP-1001',
+        text: 'Order confirmed for reference TIX-EP-1001.',
+        html: '<p>Confirmed TIX-EP-1001</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const replayVerdict = authenticateSender(replayMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+    const { gmail } = makeFakeGmail(new Map());
+
+    const origRun = db.run.bind(db);
+    let failWrites = false;
+    const spy = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
+      if (sql.includes('INSERT INTO gws_ea_browser_receipts')) {
+        const res = await origRun(sql, ...params);
+        failWrites = true;
+        return res;
+      }
+      if (
+        failWrites &&
+        (sql.includes('UPDATE gws_ea_browser_receipts') || sql.includes('DELETE FROM gws_ea_browser_receipts'))
+      ) {
+        throw new Error('SQLITE_BUSY_EPOCH');
+      }
+      return origRun(sql, ...params);
+    });
+    try {
+      await expect(
+        interceptBrowserReceiptMail({
+          mail: replayMail,
+          verdict: replayVerdict,
+          gmail,
+          at: new Date('2026-12-13T15:00:00.000Z'),
+          isAutomatedMail: true,
+          checkRateLimit: async () => false,
+          browserRootDir: tmpRoot,
+        }),
+      ).rejects.toThrow('SQLITE_BUSY_EPOCH');
+    } finally {
+      spy.mockRestore();
+    }
+
+    // Takeover advances epoch 1 -> 2 while keeping the same unresolved effect_attempt_id.
+    const takeover = await coordinator.requestTakeControl(
+      'errand-epoch-replay',
+      1,
+      new Date('2026-12-13T15:00:30.000Z'),
+    );
+    expect(takeover.ok).toBe(true);
+    expect((await coordinator.getErrand('errand-epoch-replay'))?.control_epoch).toBe(2);
+    expect((await coordinator.getErrand('errand-epoch-replay'))?.effect_attempt_id).toBe('att-ep-1');
+
+    // Replay finishes staging, but MUST reject the epoch-1 proof against the epoch-2 errand.
+    const replayOutcome = await interceptBrowserReceiptMail({
+      mail: replayMail,
+      verdict: replayVerdict,
+      gmail,
+      at: new Date('2026-12-13T15:01:00.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(replayOutcome).toMatchObject({ kind: 'captured', errandId: 'errand-epoch-replay' });
+    expect((await coordinator.getErrand('errand-epoch-replay'))?.effect_state).toBe('unknown');
+    const replayRow = await db.get<BrowserReceiptDbRow>(
+      'SELECT * FROM gws_ea_browser_receipts WHERE gmail_message_id = ?',
+      'gm-epoch-replay-1',
+    );
+    expect(replayRow!.proof_recorded_at).toBeNull();
+    expect(replayRow!.proof_attempt_id).toBeNull();
+
+    // Case B: Adoption of a pending row on the fresh path also honors the pending row's original epoch.
+    await coordinator.createErrand({
+      id: 'errand-epoch-adopt',
+      threadId: 'thr-epoch-adopt',
+      sourceAgentGroupId: 'ag-main',
+      isMainDelegator: true,
+      title: 'Epoch preserved across pending adoption',
+      goal: 'Buy second concert ticket',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    await coordinator.updateErrandLocation('errand-epoch-adopt', { currentUrl: 'https://tix.example/checkout' });
+    await db.run(
+      `UPDATE gws_ea_browser_errands
+       SET effect_state = 'unknown', effect_attempt_id = 'att-ep-2', latest_facts_json = ?
+       WHERE id = 'errand-epoch-adopt'`,
+      JSON.stringify({ effectAttemptId: 'att-ep-2', orderId: 'TIX-EP-2002' }),
+    );
+
+    const adoptMail = parseGmailMessage(
+      buildParsedGmailMessage({
+        id: 'gm-epoch-adopt-1',
+        from: 'tickets@tix.example',
+        to: 'soji.web@assistant.example',
+        subject: 'Order confirmed — TIX-EP-2002',
+        text: 'Order confirmed for reference TIX-EP-2002.',
+        html: '<p>Confirmed TIX-EP-2002</p>',
+        authHeader: auth,
+        extraHeaders: [{ name: 'Auto-Submitted', value: 'auto-generated' }],
+      }),
+    );
+    const adoptVerdict = authenticateSender(adoptMail.headers, {
+      principalAddresses: principalRecognizer(['taslim@principal.example']),
+    });
+
+    // Simulate a racing fresh caller that sees no existing row initially; during prepareReceiptCapture,
+    // an epoch-1 pending reservation appears and takeover advances the errand to epoch 2.
+    const racingAdoptGmail: GmailApi = {
+      ...gmail,
+      getMessage: async () => {
+        await db.run(
+          `INSERT INTO gws_ea_browser_receipts (
+             id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+             recipient_address, subject, received_at, disk_bytes, scrubbed_text, proof_attempt_id, created_at
+           ) VALUES ('rcpt-adopt-ep1', 'errand-epoch-adopt', 'matched', 'gm-epoch-adopt-1', 'tix.example',
+             'tickets@tix.example', 'soji.web@assistant.example', 'Order confirmed — TIX-EP-2002',
+             '2026-12-13T15:02:00.000Z', -1, 'Confirmed', ?, '2026-12-13T15:02:00.000Z')`,
+          JSON.stringify({ attemptId: 'att-ep-2', controlEpoch: 1 }),
+        );
+        await coordinator.requestTakeControl('errand-epoch-adopt', 1, new Date('2026-12-13T15:02:10.000Z'));
+        return undefined;
+      },
+    };
+    const adoptOutcome = await interceptBrowserReceiptMail({
+      mail: adoptMail,
+      verdict: adoptVerdict,
+      gmail: racingAdoptGmail,
+      at: new Date('2026-12-13T15:02:20.000Z'),
+      isAutomatedMail: true,
+      checkRateLimit: async () => false,
+      browserRootDir: tmpRoot,
+    });
+    expect(adoptOutcome).toEqual({
+      kind: 'captured',
+      receiptId: 'rcpt-adopt-ep1',
+      errandId: 'errand-epoch-adopt',
+    });
+    expect((await coordinator.getErrand('errand-epoch-adopt'))?.control_epoch).toBe(2);
+    expect((await coordinator.getErrand('errand-epoch-adopt'))?.effect_state).toBe('unknown');
   });
 });

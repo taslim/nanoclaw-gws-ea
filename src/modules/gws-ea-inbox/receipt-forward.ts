@@ -1447,7 +1447,7 @@ export async function forwardPrivateReceiptToPrincipal(input: ForwardReceiptInpu
     return { ok: false, code: 'not_found', message: 'Receipt not found.' };
   }
   const row = await db.get<BrowserReceiptDbRow>('SELECT * FROM gws_ea_browser_receipts WHERE id = ?', input.receiptId);
-  if (!row) {
+  if (!row || row.disk_bytes < 0) {
     return { ok: false, code: 'not_found', message: 'Receipt not found.' };
   }
 
