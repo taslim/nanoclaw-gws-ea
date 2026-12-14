@@ -1431,6 +1431,7 @@ async function notifyMainOfCapturedReceipt(input: {
       : '';
   const scrubbedSubject = scrubReceiptTextForMain(oneLine(input.subject) || 'Confirmation') || 'Confirmation';
 
+  /** to: main */
   const lines = [
     `A verified confirmation email arrived from ${input.senderAddress} (${input.merchantDomain}) for browser errand "${oneLine(input.errandTitle)}" (${input.errandId}).`,
     `Receipt handle: ${input.receiptId} — saved privately on ${browserPath} (full HTML links, inline QR images, and attachments stay off the chat).`,
