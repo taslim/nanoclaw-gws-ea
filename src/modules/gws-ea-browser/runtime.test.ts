@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
@@ -9,8 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as chrome from './chrome.js';
 import * as connection from './connection.js';
-import { browserPaths, ensureBrowserPaths } from './paths.js';
-import { BrowserRuntime } from './runtime.js';
+import { browserPaths, ensureBrowserPaths, legacyBrowserPaths, profileBrowserPaths } from './paths.js';
+import { BrowserRuntime, GuestContextLostError } from './runtime.js';
 
 let root: string;
 let file: string;
@@ -41,6 +41,7 @@ function setupOwnedChrome() {
     });
     return { child: child as ChildProcess, debuggerPort: 45679 };
   });
+  vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
   vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
   vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
   vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
@@ -118,5 +119,1163 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     expect(disconnected).toHaveBeenCalledTimes(2);
     await runtime.stop();
     expect(disconnected).toHaveBeenCalledTimes(2);
+  });
+
+  it('launches separate principal and assistant Chrome profiles and migrates legacy profile after retiring old Chrome', async () => {
+    keptJobs.add('errand-p');
+    keptJobs.add('errand-a');
+    keptJobs.add('errand-g');
+    const legacy = legacyBrowserPaths(file);
+    await mkdir(path.join(legacy.profileDir, 'Default'), { recursive: true });
+    await writeFile(path.join(legacy.profileDir, 'Default', 'Cookies'), 'legacy-cookie');
+
+    const retire = vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    const spawnedPaths: string[] = [];
+    const browsers: EventEmitter[] = [];
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async (input) => {
+      spawnedPaths.push(input.paths.profileDir);
+      const child = Object.assign(new EventEmitter(), {
+        pid: 30000 + spawnedPaths.length,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 46000 + spawnedPaths.length };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      browsers.push(events);
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-p', 'principal');
+    await runtime.pageForErrand('errand-a', 'assistant');
+
+    expect(retire).toHaveBeenCalledWith(expect.objectContaining({ profileDir: legacy.profileDir }), process.execPath);
+    const migratedPrincipal = profileBrowserPaths(file, 'principal');
+    const assistantPaths = profileBrowserPaths(file, 'assistant');
+    expect((await lstat(path.join(migratedPrincipal.profileDir, 'Default', 'Cookies'))).isFile()).toBe(true);
+    expect(spawnedPaths).toEqual([migratedPrincipal.profileDir, assistantPaths.profileDir]);
+    expect(runtime.state().profiles).toMatchObject({
+      principal: { state: 'running', debuggerPort: 46001 },
+      assistant: { state: 'running', debuggerPort: 46002 },
+    });
+
+    // Ephemeral guest errand runs in assistant Chrome and reports explicit GuestContextLostError after disconnect.
+    await runtime.pageForErrand('errand-g', 'guest');
+    expect(spawnedPaths).toHaveLength(2);
+    browsers[1]?.emit('disconnected');
+    expect(runtime.isGuestPageLost('errand-g')).toBe(true);
+    await expect(runtime.pageForErrand('errand-g', 'guest')).rejects.toThrow(GuestContextLostError);
+    // Routine cleanup preserves the loss tombstone across repeated requests until an explicit closeJob restart.
+    await runtime.releaseUnusedPages();
+    expect(runtime.isGuestPageLost('errand-g')).toBe(true);
+    expect(runtime.state().windows).toBe(1); // Only errand-p remains live; lost tombstone is excluded.
+    await expect(runtime.pageForErrand('errand-g', 'guest')).rejects.toThrow(GuestContextLostError);
+
+    // Explicit closeJob clears the tombstone so the errand can restart explicitly.
+    await runtime.closeJob('errand-g');
+    expect(runtime.isGuestPageLost('errand-g')).toBe(false);
+    const restarted = await runtime.pageForErrand('errand-g', 'guest');
+    expect(restarted.isClosed()).toBe(false);
+  });
+
+  it('waits for pending guest context downloads before closing the guest context in closeJob', async () => {
+    keptJobs.add('errand-dl');
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 41001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 47001 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+
+    const order: string[] = [];
+    let releaseDownload!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    vi.spyOn(connection, 'waitForContextDownloads').mockImplementation(async () => {
+      order.push('wait-downloads-start');
+      await downloadGate;
+      order.push('wait-downloads-end');
+    });
+    const contextClose = vi.fn(async () => {
+      order.push('context-close');
+    });
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-dl');
+            return { close: contextClose, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          order.push('page-close');
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-dl', 'guest');
+    order.length = 0;
+    const closing = runtime.closeJob('errand-dl');
+    await vi.waitFor(() => expect(order).toEqual(['page-close', 'wait-downloads-start']));
+    expect(contextClose).not.toHaveBeenCalled();
+    releaseDownload();
+    await closing;
+    expect(order).toEqual(['page-close', 'wait-downloads-start', 'wait-downloads-end', 'context-close']);
+  });
+
+  it('waits for in-flight guest context creation and leaves no live guest after closeJob even while another activity runs', async () => {
+    keptJobs.add('errand-cancel');
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 41002,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 47002 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+
+    let markPolicyStarted!: () => void;
+    const policyStarted = new Promise<void>((resolve) => {
+      markPolicyStarted = resolve;
+    });
+    let releasePolicy!: () => void;
+    const policyGate = new Promise<void>((resolve) => {
+      releasePolicy = resolve;
+    });
+    const contextClose = vi.fn(async () => undefined);
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-cancel');
+            return { close: contextClose, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockImplementation(async () => {
+      markPolicyStarted();
+      await policyGate;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    // Keep another activity open so releaseUnusedPages cannot mask leaked guest state.
+    let releaseOtherActivity!: () => void;
+    const otherActivity = runtime.withActivity(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseOtherActivity = resolve;
+        }),
+    );
+
+    const creating = runtime.pageForErrand('errand-cancel', 'guest');
+    const creatingRejection = expect(creating).rejects.toThrow(GuestContextLostError);
+    await policyStarted;
+
+    let closeDone = false;
+    const closing = runtime.closeJob('errand-cancel').then(() => {
+      closeDone = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(closeDone).toBe(false);
+
+    releasePolicy();
+    await closing;
+    await creatingRejection;
+
+    // Even while another activity is still running, the cancelled guest context is closed and unregistered.
+    expect(closeDone).toBe(true);
+    expect(contextClose).toHaveBeenCalledOnce();
+    expect(runtime.existingPageForJob('errand-cancel')).toBeUndefined();
+    expect(runtime.tabManagerForErrand('errand-cancel')).toBeUndefined();
+    expect(runtime.state().windows).toBe(0);
+
+    releaseOtherActivity();
+    await otherActivity;
+  });
+
+  it('bounds applyChromeContextPolicy commands and completes shutdown when Chrome hangs on a guest policy call', async () => {
+    // Direct unit check: applyChromeContextPolicy enforces timeoutMs on hung CDP commands.
+    const hungSession = {
+      send: vi.fn(() => new Promise<never>(() => undefined)),
+    } as unknown as connection.ChromeConnection['session'];
+    await expect(connection.applyChromeContextPolicy(hungSession, 'ctx-hung', { timeoutMs: 25 })).rejects.toThrow(
+      'Chrome context policy command timed out',
+    );
+
+    // End-to-end runtime check: shutdown() aborts a hung guest policy command and reaches Chrome + proxy cleanup.
+    let markPolicySent!: () => void;
+    const policySent = new Promise<void>((resolve) => {
+      markPolicySent = resolve;
+    });
+    const connectionClose = vi.fn(async () => undefined);
+    const contextClose = vi.fn(async () => undefined);
+
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        exitCode: null,
+        signalCode: null,
+      });
+      return { child, debuggerPort: 45679 } as unknown as chrome.OwnedChrome;
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              return Promise.resolve({ browserContextIds: [...contextIds] });
+            }
+            if (method === 'Browser.setPermission') {
+              markPolicySent();
+              return new Promise<never>(() => undefined);
+            }
+            return Promise.resolve({});
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-hung');
+            return { close: contextClose, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          await connectionClose();
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const creating = runtime.pageForErrand('errand-hung-policy', 'guest');
+    const creatingRejection = expect(creating).rejects.toThrow();
+    await policySent;
+
+    await runtime.shutdown();
+    await creatingRejection;
+
+    expect(contextClose).toHaveBeenCalledOnce();
+    expect(connectionClose).toHaveBeenCalledOnce();
+    expect(runtime.state().proxy.state).toBe('stopped');
+  });
+
+  it('does not block closeJob for a principal errand while an unrelated guest setup is stalled', async () => {
+    keptJobs.add('errand-principal');
+    keptJobs.add('errand-stalled-guest');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async (_input) => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 43001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 48001 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markGuestListStarted!: () => void;
+    const guestListStarted = new Promise<void>((resolve) => {
+      markGuestListStarted = resolve;
+    });
+    let releaseGuestList!: () => void;
+    const guestListGate = new Promise<void>((resolve) => {
+      releaseGuestList = resolve;
+    });
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              markGuestListStarted();
+              await guestListGate;
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const principalPage = await runtime.pageForErrand('errand-principal', 'principal');
+    const guestCreating = runtime.pageForErrand('errand-stalled-guest', 'guest');
+    await guestListStarted;
+
+    // Principal closeJob must complete immediately even though guest setup is stalled in Target.getBrowserContexts.
+    await runtime.closeJob('errand-principal');
+    expect(principalPage.isClosed()).toBe(true);
+    expect(runtime.existingPageForJob('errand-principal')).toBeUndefined();
+
+    releaseGuestList();
+    const guestPage = await guestCreating;
+    expect(guestPage.isClosed()).toBe(false);
+  });
+
+  it('recovers guest setup after stop() retires a Chrome generation with a hung pre-policy CDP call', async () => {
+    keptJobs.add('errand-hung-prepolicy');
+    keptJobs.add('errand-after-restart');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    let launchCount = 0;
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      launchCount += 1;
+      const child = Object.assign(new EventEmitter(), {
+        pid: 44000 + launchCount,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49000 + launchCount };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markHungCallStarted!: () => void;
+    const hungCallStarted = new Promise<void>((resolve) => {
+      markHungCallStarted = resolve;
+    });
+    let connectCount = 0;
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      connectCount += 1;
+      const gen = connectCount;
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              if (gen === 1) {
+                markHungCallStarted();
+                return new Promise<never>(() => undefined);
+              }
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push(`guest-ctx-gen${gen}-${contextIds.length}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const firstGuest = runtime.pageForErrand('errand-hung-prepolicy', 'guest');
+    const firstRejection = expect(firstGuest).rejects.toThrow(GuestContextLostError);
+    await hungCallStarted;
+
+    await runtime.stop();
+    await firstRejection;
+
+    // After restart, a new Chrome generation starts guest setup without waiting on the retired generation.
+    const nextGuestPage = await runtime.pageForErrand('errand-after-restart', 'guest');
+    expect(nextGuestPage.isClosed()).toBe(false);
+    expect(connectCount).toBe(2);
+  });
+
+  it('waits for in-progress guest disposal on concurrent closeJob calls for the same job', async () => {
+    keptJobs.add('errand-concurrent-close');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45001,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49501 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markDownloadWait!: () => void;
+    const downloadWaitStarted = new Promise<void>((resolve) => {
+      markDownloadWait = resolve;
+    });
+    let releaseDownloads!: () => void;
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownloads = resolve;
+    });
+    vi.spyOn(connection, 'waitForContextDownloads').mockImplementation(async () => {
+      markDownloadWait();
+      await downloadGate;
+    });
+    let contextClosed = false;
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') return { browserContextIds: [...contextIds] };
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-concurrent-close');
+            return {
+              close: async () => {
+                contextClosed = true;
+              },
+              addInitScript: async () => undefined,
+            };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.pageForErrand('errand-concurrent-close', 'guest');
+    let firstDone = false;
+    let secondDone = false;
+    const firstClose = runtime.closeJob('errand-concurrent-close').then(() => {
+      firstDone = true;
+    });
+    await downloadWaitStarted;
+
+    const secondClose = runtime.closeJob('errand-concurrent-close').then(() => {
+      secondDone = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstDone).toBe(false);
+    expect(secondDone).toBe(false);
+    expect(contextClosed).toBe(false);
+
+    releaseDownloads();
+    await Promise.all([firstClose, secondClose]);
+    expect(firstDone).toBe(true);
+    expect(secondDone).toBe(true);
+    expect(contextClosed).toBe(true);
+  });
+
+  it('aborts a stalled same-job guest newContext in closeJob while holding the connection tail until settled', async () => {
+    keptJobs.add('errand-stalled-newctx');
+    keptJobs.add('errand-next-guest');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45101,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49601 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markFirstNewContextStarted!: () => void;
+    const firstNewContextStarted = new Promise<void>((resolve) => {
+      markFirstNewContextStarted = resolve;
+    });
+    let releaseFirstNewContext!: () => void;
+    const firstNewContextGate = new Promise<void>((resolve) => {
+      releaseFirstNewContext = resolve;
+    });
+    let getContextsCalls = 0;
+    let newContextCalls = 0;
+    const lateContextClose = vi.fn(async () => undefined);
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              getContextsCalls += 1;
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            newContextCalls += 1;
+            if (newContextCalls === 1) {
+              markFirstNewContextStarted();
+              await firstNewContextGate;
+              contextIds.push('guest-ctx-late');
+              return {
+                close: async () => {
+                  await lateContextClose();
+                  const idx = contextIds.indexOf('guest-ctx-late');
+                  if (idx !== -1) contextIds.splice(idx, 1);
+                },
+                addInitScript: async () => undefined,
+              };
+            }
+            contextIds.push(`guest-ctx-${newContextCalls}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const firstCreating = runtime.pageForErrand('errand-stalled-newctx', 'guest');
+    const firstRejection = expect(firstCreating).rejects.toThrow(GuestContextLostError);
+    await firstNewContextStarted;
+    expect(getContextsCalls).toBe(1);
+
+    // closeJob aborts the stalled newContext immediately without waiting for firstNewContextGate.
+    await runtime.closeJob('errand-stalled-newctx');
+    await firstRejection;
+
+    // A second guest setup on the same connection must wait for the first newContext + close to settle
+    // before taking its Target.getBrowserContexts before-snapshot.
+    let secondResolved = false;
+    const secondCreating = runtime.pageForErrand('errand-next-guest', 'guest').then((page) => {
+      secondResolved = true;
+      return page;
+    });
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(secondResolved).toBe(false);
+    expect(getContextsCalls).toBe(1);
+
+    releaseFirstNewContext();
+    const secondPage = await secondCreating;
+    expect(secondPage.isClosed()).toBe(false);
+    expect(lateContextClose).toHaveBeenCalledOnce();
+    expect(getContextsCalls).toBe(3);
+  });
+
+  it('does not block a subsequent guest when closeJob aborts a stalled Target.getBrowserContexts read', async () => {
+    keptJobs.add('errand-stalled-list');
+    keptJobs.add('errand-unblocked-guest');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45201,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49701 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markFirstListStarted!: () => void;
+    const firstListStarted = new Promise<void>((resolve) => {
+      markFirstListStarted = resolve;
+    });
+    let rejectFirstList!: (error: Error) => void;
+    let getContextsCalls = 0;
+    let newContextCalls = 0;
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              getContextsCalls += 1;
+              if (getContextsCalls === 1) {
+                markFirstListStarted();
+                return new Promise<never>((_resolve, reject) => {
+                  rejectFirstList = reject;
+                });
+              }
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            newContextCalls += 1;
+            contextIds.push(`guest-ctx-${newContextCalls}`);
+            return { close: async () => undefined, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const firstCreating = runtime.pageForErrand('errand-stalled-list', 'guest');
+    const firstRejection = expect(firstCreating).rejects.toThrow(GuestContextLostError);
+    await firstListStarted;
+
+    await runtime.closeJob('errand-stalled-list');
+    await firstRejection;
+
+    // Guest 2 proceeds immediately without waiting on guest 1's stalled Target.getBrowserContexts read.
+    const secondPage = await runtime.pageForErrand('errand-unblocked-guest', 'guest');
+    expect(secondPage.isClosed()).toBe(false);
+    expect(newContextCalls).toBe(1);
+    expect(getContextsCalls).toBe(3);
+
+    // Late rejection from guest 1's abandoned CDP read must not cause an unhandled rejection.
+    rejectFirstList(new Error('Target.getBrowserContexts failed after abort'));
+    await Promise.resolve();
+  });
+
+  it('bounds Target.getBrowserContexts with a response deadline and cleans up on timeout', async () => {
+    keptJobs.add('errand-before-timeout');
+    keptJobs.add('errand-after-timeout');
+    keptJobs.add('errand-after-recovery');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45202,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49702 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markBeforeHung!: () => void;
+    const beforeHung = new Promise<void>((resolve) => {
+      markBeforeHung = resolve;
+    });
+    let markAfterHung!: () => void;
+    const afterHung = new Promise<void>((resolve) => {
+      markAfterHung = resolve;
+    });
+    let rejectHungBefore!: (error: Error) => void;
+    let rejectHungAfter!: (error: Error) => void;
+    let getContextsCalls = 0;
+    let newContextCalls = 0;
+    const contextClose = vi.fn(async () => undefined);
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              getContextsCalls += 1;
+              if (getContextsCalls === 1) {
+                markBeforeHung();
+                return new Promise<never>((_resolve, reject) => {
+                  rejectHungBefore = reject;
+                });
+              }
+              if (getContextsCalls === 3) {
+                markAfterHung();
+                return new Promise<never>((_resolve, reject) => {
+                  rejectHungAfter = reject;
+                });
+              }
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            newContextCalls += 1;
+            const id = `guest-ctx-${newContextCalls}`;
+            contextIds.push(id);
+            return {
+              close: async () => {
+                await contextClose();
+                const idx = contextIds.indexOf(id);
+                if (idx !== -1) contextIds.splice(idx, 1);
+              },
+              addInitScript: async () => undefined,
+            };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.connection('assistant');
+    vi.useFakeTimers();
+    try {
+      // 1. Before-snapshot hangs and hits the 10s response deadline.
+      let beforeError: unknown;
+      const beforeAttempt = runtime.pageForErrand('errand-before-timeout', 'guest').catch((error: unknown) => {
+        beforeError = error;
+      });
+      await beforeHung;
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(beforeError).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await beforeAttempt;
+      expect(beforeError).toBeInstanceOf(Error);
+      expect((beforeError as Error).message).toContain('Target.getBrowserContexts timed out');
+
+      // 2. After-snapshot hangs: hits the 10s deadline, closes the created context, and releases the tail.
+      let afterError: unknown;
+      const afterAttempt = runtime.pageForErrand('errand-after-timeout', 'guest').catch((error: unknown) => {
+        afterError = error;
+      });
+      await afterHung;
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(afterError).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await afterAttempt;
+      expect(afterError).toBeInstanceOf(Error);
+      expect((afterError as Error).message).toContain('Target.getBrowserContexts timed out');
+      expect(contextClose).toHaveBeenCalledOnce();
+
+      // 3. Subsequent guest succeeds cleanly without blocking on either timed-out read.
+      const recovered = await runtime.pageForErrand('errand-after-recovery', 'guest');
+      expect(recovered.isClosed()).toBe(false);
+
+      // Late rejections from both timed-out CDP reads must not surface as unhandled rejections.
+      rejectHungBefore(new Error('late before failure'));
+      rejectHungAfter(new Error('late after failure'));
+      await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks failed guest contexts when after-list times out and retries disposal on closeJob and sweep', async () => {
+    keptJobs.add('errand-after-close-reject');
+    keptJobs.add('errand-after-close-timeout');
+    keptJobs.add('errand-unblocked-after-orphan');
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 45203,
+        exitCode: null as number | null,
+        signalCode: null,
+      });
+      return { child: child as ChildProcess, debuggerPort: 49703 };
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'applyChromeContextPolicy').mockResolvedValue();
+
+    let markFirstAfterHung!: () => void;
+    const firstAfterHung = new Promise<void>((resolve) => {
+      markFirstAfterHung = resolve;
+    });
+    let markSecondAfterHung!: () => void;
+    const secondAfterHung = new Promise<void>((resolve) => {
+      markSecondAfterHung = resolve;
+    });
+    let rejectFirstAfter!: (error: Error) => void;
+    let rejectSecondAfter!: (error: Error) => void;
+    let getContextsCalls = 0;
+    let newContextCalls = 0;
+
+    let allowFirstClose = false;
+    let firstCloseCalls = 0;
+    const firstContextClose = vi.fn(async () => {
+      firstCloseCalls += 1;
+      if (!allowFirstClose) throw new Error('Target.disposeBrowserContext failed');
+    });
+
+    let allowSecondClose = false;
+    let secondCloseCalls = 0;
+    let rejectSecondClose!: (error: Error) => void;
+    const secondContextClose = vi.fn(async () => {
+      secondCloseCalls += 1;
+      if (!allowSecondClose) {
+        return new Promise<never>((_resolve, reject) => {
+          rejectSecondClose = reject;
+        });
+      }
+    });
+
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: async (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              getContextsCalls += 1;
+              if (getContextsCalls === 2) {
+                markFirstAfterHung();
+                return new Promise<never>((_resolve, reject) => {
+                  rejectFirstAfter = reject;
+                });
+              }
+              if (getContextsCalls === 6) {
+                markSecondAfterHung();
+                return new Promise<never>((_resolve, reject) => {
+                  rejectSecondAfter = reject;
+                });
+              }
+              return { browserContextIds: [...contextIds] };
+            }
+            return {};
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            newContextCalls += 1;
+            const id = `guest-ctx-orphan-${newContextCalls}`;
+            contextIds.push(id);
+            const closeImpl =
+              newContextCalls === 1
+                ? firstContextClose
+                : newContextCalls === 3
+                  ? secondContextClose
+                  : async () => undefined;
+            return {
+              close: async () => {
+                await closeImpl();
+                const idx = contextIds.indexOf(id);
+                if (idx !== -1) contextIds.splice(idx, 1);
+              },
+              addInitScript: async () => undefined,
+            };
+          },
+        }),
+        close: async () => {
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    await runtime.connection('assistant');
+    vi.useFakeTimers();
+    try {
+      // 1. After-list times out and initial context.close() rejects: context stays tracked for closeJob retry.
+      let rejectErr: unknown;
+      const firstAttempt = runtime.pageForErrand('errand-after-close-reject', 'guest').catch((error: unknown) => {
+        rejectErr = error;
+      });
+      await firstAfterHung;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await firstAttempt;
+      expect(rejectErr).toBeInstanceOf(Error);
+      expect((rejectErr as Error).message).toContain('Target.getBrowserContexts timed out');
+      expect(firstCloseCalls).toBe(1);
+
+      // Creation queue is released immediately so another guest proceeds even while the orphan is still open.
+      // That guest's post-activity sweep also retries the orphan; when it still fails, the orphan stays tracked.
+      const unblockedPage = await runtime.pageForErrand('errand-unblocked-after-orphan', 'guest');
+      expect(unblockedPage.isClosed()).toBe(false);
+      expect(firstCloseCalls).toBe(2);
+
+      // Subsequent closeJob retries disposal and untracks once context.close() resolves.
+      allowFirstClose = true;
+      await runtime.closeJob('errand-after-close-reject');
+      expect(firstCloseCalls).toBe(3);
+      await runtime.closeJob('errand-after-close-reject');
+      expect(firstCloseCalls).toBe(3);
+
+      // 2. After-list times out and initial context.close() hangs past GUEST_SHUTDOWN_WAIT_MS:
+      //    queue releases after the bounded wait, and a later sweep retries and completes disposal.
+      let timeoutErr: unknown;
+      const secondAttempt = runtime.pageForErrand('errand-after-close-timeout', 'guest').catch((error: unknown) => {
+        timeoutErr = error;
+      });
+      await secondAfterHung;
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(timeoutErr).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await secondAttempt;
+      expect(timeoutErr).toBeInstanceOf(Error);
+      expect((timeoutErr as Error).message).toContain('Target.getBrowserContexts timed out');
+      expect(secondCloseCalls).toBe(1);
+
+      // While the first close() is still in flight, a sweep waits without calling a redundant close()
+      // (which in Playwright resolves immediately while closing) and keeps the orphan tracked.
+      const pendingSweep = runtime.releaseUnusedPages();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await pendingSweep;
+      expect(secondCloseCalls).toBe(1);
+
+      // Once the original hanging close() rejects, the next sweep issues a fresh retry and untracks on success.
+      rejectSecondClose(new Error('late close failure'));
+      await vi.advanceTimersByTimeAsync(0);
+      allowSecondClose = true;
+      await runtime.releaseUnusedPages();
+      expect(secondCloseCalls).toBe(2);
+      await runtime.releaseUnusedPages();
+      expect(secondCloseCalls).toBe(2);
+
+      rejectFirstAfter(new Error('late first after failure'));
+      rejectSecondAfter(new Error('late second after failure'));
+      await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

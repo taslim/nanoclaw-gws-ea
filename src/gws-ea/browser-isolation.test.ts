@@ -275,4 +275,40 @@ describe('browser network-isolation observation', () => {
     expect(result.isolation.status).toBe('unknown');
     expect(result.ready).toBe(false);
   });
+
+  it('probes every running profile debugger port and fails if either assistant or principal Chrome is reachable', async () => {
+    const f = await fixture();
+    const commands: SanitizedCommand[] = [];
+    const result = await inspectBrowserIsolation(f.paths, f.instanceId, {
+      check: true,
+      ncl: async () => ({
+        schemaVersion: 1,
+        available: true,
+        proxy: { state: 'listening', port: 41444 },
+        chrome: { state: 'running', pid: 1001, debuggerPort: 45101 },
+        profiles: {
+          principal: { state: 'running', pid: 1001, debuggerPort: 45101 },
+          assistant: { state: 'running', pid: 1002, debuggerPort: 45102 },
+        },
+      }),
+      runCommand: async (command) => {
+        commands.push(command);
+        if (command.command !== 'docker') return chrome(command);
+        return {
+          stdout: '{"proxy":false,"debugger:principal":false,"debugger:assistant":true}',
+          stderr: '',
+          exitCode: 0,
+        };
+      },
+    });
+    const probe = commands.find((command) => command.command === 'docker');
+    expect(probe?.args.join(' ')).toContain('45101');
+    expect(probe?.args.join(' ')).toContain('45102');
+    expect(result.isolation).toMatchObject({
+      status: 'failed',
+      proxy: { status: 'passed' },
+      debugger: { status: 'failed' },
+    });
+    expect(result.ready).toBe(false);
+  });
 });

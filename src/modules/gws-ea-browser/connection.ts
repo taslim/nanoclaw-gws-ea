@@ -12,9 +12,12 @@ import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
 import { ensurePrivateDirectory, type BrowserPaths } from './paths.js';
 import { attachBrowserDiagnostics } from './diagnostics.js';
+import { attachModalController } from './vendor/modal-state.js';
+
+export const ERRAND_VIEWPORT = { width: 1280, height: 800 } as const;
 
 const allowedDownloads = new WeakSet<Page>();
-const downloadTails = new WeakMap<ChromeConnection, Promise<void>>();
+const downloadTails = new WeakMap<BrowserContext, Promise<void>>();
 
 export interface ChromeConnection {
   readonly browser: Browser;
@@ -163,7 +166,7 @@ export async function connectChrome(
       await documentGate(attached);
       check();
       const session = await attached.newBrowserCDPSession();
-      await applyChromeContextPolicy(session);
+      await applyChromeContextPolicy(session, undefined, { signal });
       check();
       let closing: Promise<void> | undefined;
       return {
@@ -225,13 +228,62 @@ export async function connectChrome(
   }
 }
 
-/** Permissions and download denial are scoped to this native context, never borrowed from another. */
-export async function applyChromeContextPolicy(session: CDPSession, browserContextId?: string): Promise<void> {
-  const scope = browserContextId ? { browserContextId } : {};
-  for (const name of ['clipboard-read', 'clipboard-write', 'local-network-access', 'notifications']) {
-    await session.send('Browser.setPermission', { permission: { name }, setting: 'denied', ...scope });
+const CHROME_POLICY_COMMAND_TIMEOUT_MS = 2_500;
+
+export interface ChromeContextPolicyOptions {
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+async function sendCdpCommandWithBounds<T>(operation: Promise<T>, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
+  void operation.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Chrome context policy command timed out')), timeoutMs);
+        timer.unref();
+        if (signal) {
+          onAbort = () => reject(new Error('Chrome context policy command aborted'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
   }
-  await session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope });
+}
+
+/** Permissions and download denial are scoped to this native context, never borrowed from another. */
+export async function applyChromeContextPolicy(
+  session: CDPSession,
+  browserContextId?: string,
+  options?: ChromeContextPolicyOptions,
+): Promise<void> {
+  const scope = browserContextId ? { browserContextId } : {};
+  const timeoutMs = options?.timeoutMs ?? CHROME_POLICY_COMMAND_TIMEOUT_MS;
+  const signal = options?.signal;
+  for (const name of ['clipboard-read', 'clipboard-write', 'local-network-access', 'notifications']) {
+    await sendCdpCommandWithBounds(
+      session.send('Browser.setPermission', { permission: { name }, setting: 'denied', ...scope }),
+      timeoutMs,
+      signal,
+    );
+  }
+  await sendCdpCommandWithBounds(
+    session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope }),
+    timeoutMs,
+    signal,
+  );
+}
+
+export interface CreateBackgroundPageHooks {
+  readonly onTargetCreated?: (targetId: string) => void;
+  readonly onPageMatched?: (page: Page) => void;
 }
 
 /**
@@ -242,6 +294,7 @@ export async function createBackgroundPage(
   connection: ChromeConnection,
   context: BrowserContext = connection.context,
   browserContextId?: string,
+  hooks?: CreateBackgroundPageHooks,
 ): Promise<Page> {
   let createdTargetId: string | undefined;
   let setupFailed = false;
@@ -278,6 +331,7 @@ export async function createBackgroundPage(
         ({ targetId }) => {
           createdTargetId = targetId;
           if (setupFailed) void closeCreatedTarget();
+          else hooks?.onTargetCreated?.(targetId);
           resolveTarget(targetId);
         },
         (error: unknown) => {
@@ -286,6 +340,7 @@ export async function createBackgroundPage(
         },
       );
     const [, page] = await Promise.all([created, appeared]);
+    hooks?.onPageMatched?.(page);
     attachBrowserDiagnostics(page);
     await secureJobPage(page);
     if (page.isClosed() || page.viewportSize() !== null) throw new Error('Native Chrome page unavailable');
@@ -335,14 +390,22 @@ export async function verifyChromePolicy(page: Page): Promise<void> {
   if (!blocked) throw new Error('Chrome external-protocol policy unavailable');
 }
 
-/** Install before exposing a job page. Native dialogs/choosers never reach the operator. */
-export async function secureJobPage(page: Page): Promise<void> {
+/**
+ * Applies the fixed 1280x800 CSS viewport (deviceScaleFactor: 1) used by errand perception,
+ * coordinate fallback, and phone takeover pinch/pan without resizing mid-errand.
+ */
+export async function applyFixedErrandViewport(page: Page): Promise<void> {
+  if (typeof page.setViewportSize === 'function') {
+    await page.setViewportSize({ width: ERRAND_VIEWPORT.width, height: ERRAND_VIEWPORT.height });
+  }
+}
+
+/** Install before exposing a job page. Native dialogs/choosers are captured by ModalState and never reach the operator. */
+export async function secureJobPage(page: Page, options: { readonly captureModals?: boolean } = {}): Promise<void> {
   await prepareMerchantPage(page);
   page.setDefaultTimeout(10_000);
   page.setDefaultNavigationTimeout(30_000);
-  page.on('dialog', (dialog) => {
-    void dialog.dismiss().catch(() => undefined);
-  });
+  attachModalController(page, { autoDismissDialogs: options.captureModals !== true });
   page.on('download', (download) => {
     if (!allowedDownloads.has(page)) void download.cancel().catch(() => undefined);
   });
@@ -354,41 +417,88 @@ export async function secureJobPage(page: Page): Promise<void> {
   });
 }
 
-/** Shared-context download permission is serialized; unsolicited downloads on every other page remain cancelled. */
+/** Context-scoped download permission is serialized; unsolicited downloads on every other page remain cancelled. */
 export async function withBrowserDownload<T>(
   connection: ChromeConnection,
   page: Page,
   directory: string,
   operation: () => Promise<T>,
+  browserContextId?: string,
 ): Promise<T> {
-  if (page.context() !== connection.context || page.isClosed()) throw new Error('Download page unavailable');
-  const prior = downloadTails.get(connection) ?? Promise.resolve();
+  const context = page.context();
+  if ((browserContextId === undefined && context !== connection.context) || page.isClosed()) {
+    throw new Error('Download page unavailable');
+  }
+  const prior = downloadTails.get(context) ?? Promise.resolve();
   let release!: () => void;
   const tail = new Promise<void>((resolve) => {
     release = resolve;
   });
-  downloadTails.set(connection, tail);
+  downloadTails.set(context, tail);
   await prior;
+  const scope = browserContextId ? { browserContextId } : {};
   try {
     await ensurePrivateDirectory(directory);
     allowedDownloads.add(page);
-    await connection.session.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: directory });
+    await connection.session.send('Browser.setDownloadBehavior', {
+      behavior: 'allowAndName',
+      downloadPath: directory,
+      ...scope,
+    });
     return await operation();
   } finally {
     allowedDownloads.delete(page);
     try {
-      await restoreDownloadBoundary(connection);
+      await restoreDownloadBoundary(connection, browserContextId);
     } finally {
       release();
-      if (downloadTails.get(connection) === tail) downloadTails.delete(connection);
+      if (downloadTails.get(context) === tail) downloadTails.delete(context);
     }
   }
 }
 
-async function restoreDownloadBoundary(connection: ChromeConnection): Promise<void> {
+/** Waits up to `timeoutMs` for any serialized download on `context` to restore its download boundary before disposal. */
+export async function waitForContextDownloads(context: BrowserContext, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const pending = downloadTails.get(context);
+    if (!pending) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    try {
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, remaining);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (timedOut) return;
+  }
+}
+
+async function restoreDownloadBoundary(connection: ChromeConnection, browserContextId?: string): Promise<void> {
+  const scope = browserContextId ? { browserContextId } : {};
   try {
-    await connection.session.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+    await connection.session.send('Browser.setDownloadBehavior', { behavior: 'deny', ...scope });
   } catch (error) {
+    if (browserContextId !== undefined && connection.browser.isConnected()) {
+      try {
+        const { browserContextIds } = await connection.session.send('Target.getBrowserContexts');
+        if (!browserContextIds.includes(browserContextId)) return;
+        // eslint-disable-next-line no-catch-all/no-catch-all -- If context liveness cannot be verified, fail closed and retire the connection.
+      } catch {
+        // Fall through to fail-closed connection close.
+      }
+    }
     await connection.close();
     throw new Error('Download permission could not be closed', { cause: error });
   }

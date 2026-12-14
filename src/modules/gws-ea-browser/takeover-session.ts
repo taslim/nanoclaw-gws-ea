@@ -24,6 +24,23 @@ import { resetPageObservation } from './observe.js';
 import { collectSecretFields, pageHostnameIsPrivate, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
 import { settleActiveTakeover, type TakeoverSessionHooks, type TakeoverTeardownResult } from './takeover-approval.js';
 import {
+  errandCockpit,
+  ErrandCockpitManager,
+  ERRAND_VIEWPORT_HEIGHT,
+  ERRAND_VIEWPORT_WIDTH,
+  type ErrandCockpitManagerOptions,
+  type WatchHighlightRect,
+} from './errand-cockpit-session.js';
+import {
+  buildEditingCommandParams,
+  buildKeyEventParams,
+  isAllowedEditingCommand,
+  KEY_DESCRIPTORS,
+  type AllowedEditingCommand,
+  type KeyDescriptor,
+  type MouseButtonName,
+} from './vendor/input-model.js';
+import {
   clearTakeoverGrace,
   getChallengeStopByTakeoverId,
   isTerminalTakeoverStatus,
@@ -31,11 +48,21 @@ import {
   type ChallengeStop,
 } from './takeover-store.js';
 
+export {
+  errandCockpit,
+  ErrandCockpitManager,
+  ERRAND_VIEWPORT_HEIGHT,
+  ERRAND_VIEWPORT_WIDTH,
+  type ErrandCockpitManagerOptions,
+  type WatchHighlightRect,
+};
+
 /** A 192-bit hex token: the ID ends the handoff link the principal taps, and markdown autolinking drops a link's trailing `_`. */
 export const TAKEOVER_ID_SOURCE = '[0-9a-f]{48}';
 export const TAKEOVER_ID_PATTERN = new RegExp(`^${TAKEOVER_ID_SOURCE}$`, 'u');
 
 const WS_PATH_PATTERN = new RegExp(`^\\/browser\\/(${TAKEOVER_ID_SOURCE})\\/ws$`, 'u');
+const ERRAND_WS_PATH_PATTERN = /^\/browser\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/ws$/u;
 const MAX_CLIENT_PAYLOAD_BYTES = 8_192;
 const MAX_WS_BUFFERED_BYTES = 512 * 1024;
 const BACKPRESSURE_ACK_DELAY_MS = 120;
@@ -57,39 +84,7 @@ const SCREENCAST_QUALITY = 75;
 const BIDI_MARKS = /[\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 const FATAL_UTF8 = new TextDecoder('utf-8', { fatal: true });
 
-type MouseButtonName = 'left' | 'middle' | 'right';
-type AllowedCommandName = 'selectAll' | 'undo' | 'redo';
-
-interface KeyDescriptor {
-  readonly key: string;
-  readonly code: string;
-  readonly windowsVirtualKeyCode: number;
-  readonly text?: string;
-}
-
-const KEY_DESCRIPTORS: Readonly<Record<string, KeyDescriptor>> = {
-  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
-  Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
-  Backspace: { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 },
-  Delete: { key: 'Delete', code: 'Delete', windowsVirtualKeyCode: 46 },
-  Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
-  Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  ' ': { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
-  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', windowsVirtualKeyCode: 38 },
-  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', windowsVirtualKeyCode: 40 },
-  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', windowsVirtualKeyCode: 37 },
-  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39 },
-  Home: { key: 'Home', code: 'Home', windowsVirtualKeyCode: 36 },
-  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
-  PageUp: { key: 'PageUp', code: 'PageUp', windowsVirtualKeyCode: 33 },
-  PageDown: { key: 'PageDown', code: 'PageDown', windowsVirtualKeyCode: 34 },
-  Shift: { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 },
-  Control: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
-  Alt: { key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
-  Meta: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
-};
-
-const ALLOWED_COMMANDS: ReadonlySet<string> = new Set<AllowedCommandName>(['selectAll', 'undo', 'redo']);
+type AllowedCommandName = AllowedEditingCommand;
 
 const BUTTON_MASKS: Readonly<Record<MouseButtonName, number>> = {
   left: 1,
@@ -303,17 +298,7 @@ async function dispatchKey(
   descriptor: KeyDescriptor,
   modifiers: number,
 ): Promise<void> {
-  await cdp.send('Input.dispatchKeyEvent', {
-    type,
-    ...(type === 'char' && descriptor.text !== undefined
-      ? { text: descriptor.text, unmodifiedText: descriptor.text }
-      : {}),
-    key: descriptor.key,
-    code: descriptor.code,
-    windowsVirtualKeyCode: descriptor.windowsVirtualKeyCode,
-    nativeVirtualKeyCode: descriptor.windowsVirtualKeyCode,
-    modifiers,
-  });
+  await cdp.send('Input.dispatchKeyEvent', buildKeyEventParams(type, descriptor, modifiers));
 }
 
 function decodeUtf8Frame(data: RawData): string | undefined {
@@ -389,7 +374,7 @@ function parseClientMessage(rawText: string, viewportWidth: number, viewportHeig
     }
     case 'key': {
       if (typeof parsed.key !== 'string') return undefined;
-      const descriptor = KEY_DESCRIPTORS[parsed.key];
+      const descriptor = Object.hasOwn(KEY_DESCRIPTORS, parsed.key) ? KEY_DESCRIPTORS[parsed.key] : undefined;
       if (!descriptor) return undefined;
       const action = parsed.action ?? 'press';
       if (action !== 'press' && action !== 'down' && action !== 'up') return undefined;
@@ -411,8 +396,8 @@ function parseClientMessage(rawText: string, viewportWidth: number, viewportHeig
       return { type: 'text', text: parsed.text };
     }
     case 'command': {
-      if (typeof parsed.name !== 'string' || !ALLOWED_COMMANDS.has(parsed.name)) return undefined;
-      return { type: 'command', name: parsed.name as AllowedCommandName };
+      if (!isAllowedEditingCommand(parsed.name)) return undefined;
+      return { type: 'command', name: parsed.name };
     }
     case 'back':
       return { type: 'back' };
@@ -575,20 +560,29 @@ export class TakeoverSessionManager {
     return {
       handle: (request: IncomingMessage, socket: Duplex, head: Buffer, identity: VerifiedWebIdentity) => {
         const rawPath = (request.url ?? '').split('?', 1)[0];
-        const match = WS_PATH_PATTERN.exec(rawPath);
-        if (!match) {
-          refuseUpgrade(socket);
+        const legacyMatch = WS_PATH_PATTERN.exec(rawPath);
+        if (legacyMatch) {
+          const takeoverId = legacyMatch[1];
+          const live = this.sessionsByTakeoverId.get(takeoverId);
+          if (live && live.stream.phase !== 'closed' && !live.page.isClosed()) {
+            wss.handleUpgrade(request, socket, head, (ws) => {
+              this.attachViewer(live, ws, wss, identity, policyDigest);
+            });
+            return;
+          }
+          if (errandCockpit.hasLiveErrand(takeoverId)) {
+            void errandCockpit.handleErrandUpgrade(wss, takeoverId, request, socket, head, identity, policyDigest);
+            return;
+          }
+          void this.handleNonLiveUpgrade(wss, takeoverId, request, socket, head);
           return;
         }
-        const takeoverId = match[1];
-        const live = this.sessionsByTakeoverId.get(takeoverId);
-        if (live && live.stream.phase !== 'closed' && !live.page.isClosed()) {
-          wss.handleUpgrade(request, socket, head, (ws) => {
-            this.attachViewer(live, ws, wss, identity, policyDigest);
-          });
+        const errandMatch = ERRAND_WS_PATH_PATTERN.exec(rawPath);
+        if (errandMatch) {
+          void errandCockpit.handleErrandUpgrade(wss, errandMatch[1], request, socket, head, identity, policyDigest);
           return;
         }
-        void this.handleNonLiveUpgrade(wss, takeoverId, request, socket, head);
+        refuseUpgrade(socket);
       },
       close: async () => {
         this.activeServers.delete(wss);
@@ -1205,10 +1199,7 @@ export class TakeoverSessionManager {
       }
       case 'command': {
         this.enqueueViewerInput(session, viewer, async (cdp) => {
-          await cdp.send('Input.dispatchKeyEvent', {
-            type: 'rawKeyDown',
-            commands: [message.name],
-          });
+          await cdp.send('Input.dispatchKeyEvent', buildEditingCommandParams(message.name));
           await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp' });
         });
         break;
@@ -1610,6 +1601,7 @@ export class TakeoverSessionManager {
       });
     }
 
+    await errandCockpit.closeAll();
     const servers = [...this.activeServers];
     this.activeServers.clear();
     await Promise.allSettled(servers.map((wss) => this.closeWebSocketServer(wss)));

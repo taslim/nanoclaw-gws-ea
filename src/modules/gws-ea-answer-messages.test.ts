@@ -201,6 +201,46 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'read-whole',
     reason: 'a browser notice: its JSON is the chat text the browser reads',
   },
+  'gws-ea-browser/errand-cockpit-session.ts evictPriorController: type': {
+    kind: 'host-only',
+    reason: 'a WebSocket eviction frame for the principal browser cockpit UI, not a tool answer',
+  },
+  'gws-ea-browser/errand-cockpit-session.ts handleClientMessage: code, type': {
+    kind: 'host-only',
+    reason: 'a WebSocket UI error frame for the principal browser cockpit, not a tool answer',
+  },
+  'gws-ea-browser/errand-cockpit-session.ts recheckClick: code, type': {
+    kind: 'host-only',
+    reason: 'a WebSocket UI toast frame for stale clicks in the principal browser cockpit, not a tool answer',
+  },
+  'gws-ea-browser/errands.ts validateBrowserErrandMandate: ok': {
+    kind: 'host-only',
+    reason: 'an internal mandate-validation result consumed by host handlers; message explains the violation',
+  },
+  'gws-ea-browser/errands.ts validateDelegatorPrivilege: code, ok': {
+    kind: 'host-only',
+    reason: 'an internal delegator-privilege result consumed by host handlers; message explains the denial',
+  },
+  'gws-ea-browser/errands.ts createErrand: code, ok': {
+    kind: 'host-only',
+    reason: 'an internal coordinator result consumed by host handlers; message explains why errand creation failed',
+  },
+  'gws-ea-browser/errands.ts amendMandate: code, ok': {
+    kind: 'host-only',
+    reason: 'an internal coordinator result consumed by host handlers; message explains why mandate amendment failed',
+  },
+  'gws-ea-browser/errands.ts cancelErrand: code, ok': {
+    kind: 'host-only',
+    reason: 'an internal coordinator result consumed by host handlers; message explains why cancellation failed',
+  },
+  'gws-ea-browser/vendor/modal-state.ts toPublicModalState: defaultValue, dialogType, id, kind, openedAt': {
+    kind: 'host-only',
+    reason: 'host modal-state view where message is the browser dialog prompt text, not a tool answer',
+  },
+  'gws-ea-browser/vendor/modal-state.ts (module): defaultValue, dialog, dialogType, id, kind, openedAt': {
+    kind: 'host-only',
+    reason: 'internal modal-state record where message is the browser dialog prompt text, not a tool answer',
+  },
   'gws-ea-browser/consent-approval.ts notifyConsentOutcome: job, site, status, stop_id, type, wording': {
     kind: 'read-whole',
     reason: 'a browser notice: its JSON is the chat text the browser reads',

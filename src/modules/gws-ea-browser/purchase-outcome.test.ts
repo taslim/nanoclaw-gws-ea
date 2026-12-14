@@ -667,7 +667,7 @@ describe('the begin rule', () => {
       new Date().toISOString(),
     );
     await getDb().run(
-      "INSERT INTO gws_ea_browser_site_leases VALUES(?,?,'purchase',?) ON CONFLICT(site) DO UPDATE SET job_id = excluded.job_id",
+      "INSERT INTO gws_ea_browser_site_leases (identity_context, site, job_id, state, updated_at) VALUES('principal', ?,?,'purchase',?) ON CONFLICT(identity_context, site) DO UPDATE SET job_id = excluded.job_id",
       SITE,
       job.id,
       new Date().toISOString(),

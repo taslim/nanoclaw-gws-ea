@@ -1,8 +1,11 @@
-import type { Page } from 'playwright-core';
+import { lstat, rename } from 'node:fs/promises';
+import path from 'node:path';
+import type { BrowserContext, Page } from 'playwright-core';
 
+import { isErrno } from '../../community-portal/errors.js';
+import { log } from '../../log.js';
 import { browserDiagnosticsUnsafe } from './authentication-signatures.js';
-import { prepareChromeProfile, retireChromeProfile, spawnChrome, stopChrome, type OwnedChrome } from './chrome.js';
-import { connectChrome, verifyChromePolicy, type ChromeConnection } from './connection.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import {
   browserAvailability,
   browserConfigured,
@@ -10,11 +13,110 @@ import {
   SYSTEM_CHROME,
   type BrowserAvailability,
 } from './availability.js';
+import { prepareChromeProfile, retireChromeProfile, spawnChrome, stopChrome, type OwnedChrome } from './chrome.js';
+import {
+  applyChromeContextPolicy,
+  connectChrome,
+  ERRAND_VIEWPORT,
+  verifyChromePolicy,
+  waitForContextDownloads,
+  type ChromeConnection,
+} from './connection.js';
+import type { BrowserIdentityContext, PersistentIdentityContext } from './errands.js';
+import { ensurePrivateDirectory, legacyBrowserPaths, profileBrowserPaths, type BrowserPaths } from './paths.js';
 import { startPublicBrowserProxy, type PublicBrowserProxy } from './proxy.js';
-import { JobWindows } from './windows.js';
-import { log } from '../../log.js';
+import { ErrandTabManager } from './windows.js';
 
 const CHROME_IDLE_GRACE_MS = 30_000;
+const GUEST_SHUTDOWN_WAIT_MS = 2_500;
+const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
+const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
+
+async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function closeContextBounded(
+  context: BrowserContext,
+  timeoutMs: number,
+): { readonly closed: Promise<boolean>; readonly settled: Promise<boolean> } {
+  const settled = Promise.resolve()
+    .then(() => context.close())
+    .then(
+      () => true,
+      () => false,
+    );
+  const closed = (async () => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        settled,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })();
+  return { closed, settled };
+}
+
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw new GuestContextLostError();
+  }
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new GuestContextLostError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } catch (error) {
+    void promise.catch(() => undefined);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function listBrowserContextIds(
+  connection: ChromeConnection,
+  signal: AbortSignal,
+  timeoutMs = GUEST_CONTEXT_LIST_TIMEOUT_MS,
+): Promise<readonly string[]> {
+  if (signal.aborted) throw new GuestContextLostError();
+  const promise = connection.session.send('Target.getBrowserContexts');
+  void promise.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort!: () => void;
+  const bounded = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Target.getBrowserContexts timed out')), timeoutMs);
+    timer.unref();
+    onAbort = () => reject(new GuestContextLostError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return (await Promise.race([promise, bounded])).browserContextIds;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+  }
+}
 
 export class BrowserUnavailableError extends Error {
   readonly code = 'browser_unavailable';
@@ -23,24 +125,134 @@ export class BrowserUnavailableError extends Error {
   }
 }
 
+export class GuestContextLostError extends Error {
+  readonly code = 'guest_page_lost';
+  constructor() {
+    super('Ephemeral guest browser context was lost after Chrome disconnected; restart the errand page explicitly.');
+  }
+}
+
 type AvailableBrowser = Extract<BrowserAvailability, { available: true }>;
+
+export type ChromeProfileRuntimeState =
+  | {
+      readonly state: 'running';
+      readonly pid: number | undefined;
+      readonly version: string;
+      readonly debuggerPort: number;
+    }
+  | { readonly state: 'starting' | 'stopped' | 'unavailable' };
+
+interface ProfileSlot {
+  readonly profile: PersistentIdentityContext;
+  attached: ChromeConnection | undefined;
+  windows: ErrandTabManager | undefined;
+  closing: boolean;
+  starting: boolean;
+  startup: AbortController | undefined;
+  retiring: Promise<void>;
+  generation: number;
+  idleTimer: NodeJS.Timeout | undefined;
+  recoveredProfile: string | undefined;
+  lastFailure: { reason: 'browser_unavailable'; at: string } | null;
+}
+
+type LiveGuestContextSlot = {
+  readonly status: 'live';
+  readonly context: BrowserContext;
+  readonly browserContextId: string;
+  readonly tabs: ErrandTabManager;
+};
+
+type LostGuestContextSlot = {
+  readonly status: 'lost';
+  disposed: boolean;
+  context?: BrowserContext;
+  tabs?: ErrandTabManager;
+};
+
+interface ActiveGuestCreation {
+  cancelled: boolean;
+  readonly abort: AbortController;
+  slotCreation?: Promise<void>;
+}
+
+interface OrphanedGuestContext {
+  readonly errandId: string;
+  readonly connection: ChromeConnection;
+  readonly context: BrowserContext;
+  deferActivityVersion: number | undefined;
+  pendingClose: Promise<boolean> | undefined;
+  readonly onContextClose: (() => void) | undefined;
+  disposed: boolean;
+}
+
+type GuestContextSlot = LiveGuestContextSlot | LostGuestContextSlot;
+
+function createProfileSlot(profile: PersistentIdentityContext): ProfileSlot {
+  return {
+    profile,
+    attached: undefined,
+    windows: undefined,
+    closing: false,
+    starting: false,
+    startup: undefined,
+    retiring: Promise.resolve(),
+    generation: 0,
+    idleTimer: undefined,
+    recoveredProfile: undefined,
+    lastFailure: null,
+  };
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+/**
+ * One-time atomic upgrade from legacy single `<root>/profile` to `<root>/profiles/principal/profile`.
+ * Must be called strictly AFTER `retireChromeProfile(legacyBrowserPaths(root), chromePath)` stops any
+ * pre-upgrade Chrome process. Assistant profile stays fresh so assistant-owned logins re-sign in cleanly.
+ */
+async function migrateLegacyProfileIfNeeded(root: string): Promise<void> {
+  const legacy = legacyBrowserPaths(root);
+  const principal = profileBrowserPaths(root, 'principal');
+  if (!(await pathExists(legacy.profileDir))) return;
+  if (await pathExists(principal.profileDir)) return;
+  await ensurePrivateDirectory(path.dirname(principal.root));
+  await ensurePrivateDirectory(principal.root);
+  await rename(legacy.profileDir, principal.profileDir);
+  if ((await pathExists(legacy.stagingDir)) && !(await pathExists(principal.stagingDir))) {
+    await rename(legacy.stagingDir, principal.stagingDir);
+  }
+}
 
 export class BrowserRuntime {
   private availability: BrowserAvailability = { available: false, reason: 'browser-root-unconfigured' };
   private proxy: PublicBrowserProxy | undefined;
-  private attached: ChromeConnection | undefined;
-  private windows: JobWindows | undefined;
+  private readonly slots: Record<PersistentIdentityContext, ProfileSlot> = {
+    principal: createProfileSlot('principal'),
+    assistant: createProfileSlot('assistant'),
+  };
+  private readonly guestContexts = new Map<string, GuestContextSlot>();
+  private readonly guestDisposals = new Map<string, Promise<void>>();
+  private readonly orphanedGuestContexts = new Map<string, Set<OrphanedGuestContext>>();
+  private readonly activeGuestCreations = new Map<string, Set<ActiveGuestCreation>>();
+  private readonly guestCreationTails = new WeakMap<ChromeConnection, Promise<void>>();
+  private readonly retiredGuestConnections = new WeakSet<ChromeConnection>();
+  private readonly guestTailRetireCallbacks = new WeakMap<ChromeConnection, Set<() => void>>();
+  private lastGuestCreationTail: Promise<void> = Promise.resolve();
   private tail: Promise<void> = Promise.resolve();
-  private closing = false;
-  private starting = false;
-  private startup: AbortController | undefined;
   private stopped = false;
-  private retiring: Promise<void> = Promise.resolve();
-  private generation = 0;
-  private idleTimer: NodeJS.Timeout | undefined;
   private activities = 0;
   private activityVersion = 0;
-  private recoveredProfile: string | undefined;
+  private migratedLegacyRoot: string | undefined;
   private lastFailure: { reason: 'browser_unavailable'; at: string } | null = null;
   private readonly disconnectListeners = new Set<() => void>();
 
@@ -60,9 +272,19 @@ export class BrowserRuntime {
     return result;
   }
 
+  private pathsForProfile(policy: AvailableBrowser, profile: PersistentIdentityContext): BrowserPaths {
+    return profileBrowserPaths(policy.paths.root, profile);
+  }
+
   /** Check availability on each use; a configured browser prewarms the proxy without starting Chrome. */
   async reconcile(): Promise<void> {
-    if (this.startup && !(await browserAvailability(this.root, this.chromePath)).available) this.startup?.abort();
+    if (
+      (this.slots.principal.startup || this.slots.assistant.startup) &&
+      !(await browserAvailability(this.root, this.chromePath)).available
+    ) {
+      this.slots.principal.startup?.abort();
+      this.slots.assistant.startup?.abort();
+    }
     return this.exclusive(() => this.reconcileAvailability());
   }
 
@@ -88,12 +310,24 @@ export class BrowserRuntime {
       (this.availability.paths.root !== current.paths.root || this.availability.chromePath !== current.chromePath)
     ) {
       await this.stopOwned();
-      this.recoveredProfile = undefined;
+      this.migratedLegacyRoot = undefined;
+      for (const profile of PERSISTENT_PROFILES) this.slots[profile].recoveredProfile = undefined;
     }
     this.availability = current;
-    if (this.recoveredProfile !== current.paths.profileDir) {
-      await retireChromeProfile(current.paths, current.chromePath);
-      this.recoveredProfile = current.paths.profileDir;
+
+    if (this.migratedLegacyRoot !== current.paths.root) {
+      await retireChromeProfile(legacyBrowserPaths(current.paths.root), current.chromePath);
+      await migrateLegacyProfileIfNeeded(current.paths.root);
+      this.migratedLegacyRoot = current.paths.root;
+    }
+
+    for (const profile of PERSISTENT_PROFILES) {
+      const slot = this.slots[profile];
+      const profilePaths = this.pathsForProfile(current, profile);
+      if (slot.recoveredProfile !== profilePaths.profileDir) {
+        await retireChromeProfile(profilePaths, current.chromePath);
+        slot.recoveredProfile = profilePaths.profileDir;
+      }
     }
     if (this.stopped) return;
     if (!this.proxy) this.proxy = await startPublicBrowserProxy();
@@ -105,21 +339,27 @@ export class BrowserRuntime {
   }
 
   /** Host internals only. No endpoint/session/browser object is ever serialized to a tool response. */
-  connection(): Promise<ChromeConnection> {
+  connection(profile: PersistentIdentityContext = 'principal'): Promise<ChromeConnection> {
     return this.exclusive(async () => {
       await this.reconcileAvailability();
       if (this.stopped || !this.availability.available || !this.proxy) throw new BrowserUnavailableError();
-      await this.retiring;
-      if (this.attached?.browser.isConnected()) return this.attached;
-      return this.launch(this.availability, this.proxy);
+      const slot = this.slots[profile];
+      await slot.retiring;
+      if (slot.attached?.browser.isConnected()) return slot.attached;
+      return this.launchSlot(slot, this.availability, this.proxy);
     });
   }
 
-  private async launch(policy: AvailableBrowser, proxy: PublicBrowserProxy): Promise<ChromeConnection> {
-    this.starting = true;
-    const generation = ++this.generation;
+  private async launchSlot(
+    slot: ProfileSlot,
+    policy: AvailableBrowser,
+    proxy: PublicBrowserProxy,
+  ): Promise<ChromeConnection> {
+    const profilePaths = this.pathsForProfile(policy, slot.profile);
+    slot.starting = true;
+    const generation = ++slot.generation;
     const startup = new AbortController();
-    this.startup = startup;
+    slot.startup = startup;
     const startupTimer = setTimeout(() => startup.abort(), 30_000);
     startupTimer.unref();
     let connection: ChromeConnection | undefined;
@@ -134,18 +374,18 @@ export class BrowserRuntime {
     startup.signal.addEventListener('abort', onAbort, { once: true });
     const check = (): void => {
       startup.signal.throwIfAborted();
-      if (this.stopped || generation !== this.generation) throw new BrowserUnavailableError();
+      if (this.stopped || generation !== slot.generation) throw new BrowserUnavailableError();
     };
     const onExit = (): void => startup.abort();
     try {
       const attaching = (async () => {
-        await retireChromeProfile(policy.paths, policy.chromePath);
+        await retireChromeProfile(profilePaths, policy.chromePath);
         check();
-        preparing = prepareChromeProfile(policy.paths);
+        preparing = prepareChromeProfile(profilePaths);
         await preparing;
         check();
         spawning = spawnChrome(
-          { chromePath: policy.chromePath, paths: policy.paths, proxyUrl: proxy.url },
+          { chromePath: policy.chromePath, paths: profilePaths, proxyUrl: proxy.url },
           startup.signal,
         );
         owned = await spawning;
@@ -153,9 +393,9 @@ export class BrowserRuntime {
         owned.child.once('error', onExit);
         try {
           check();
-          connection = await connectChrome(owned, policy.paths, startup.signal);
+          connection = await connectChrome(owned, profilePaths, startup.signal);
           check();
-          const windows = new JobWindows(connection);
+          const windows = new ErrandTabManager(connection);
           const probe = await windows.pageForJob('__host_launch_probe__');
           try {
             await verifyChromePolicy(probe);
@@ -174,20 +414,37 @@ export class BrowserRuntime {
       const attached = await Promise.race([attaching, aborted]);
       check();
       if (!attached.browser.isConnected()) throw new BrowserUnavailableError();
-      this.attached = attached;
-      this.windows = new JobWindows(attached);
+      slot.attached = attached;
+      slot.windows = new ErrandTabManager(attached);
+      slot.lastFailure = null;
       this.lastFailure = null;
       attached.browser.once('disconnected', () => {
-        if (this.closing || this.attached !== attached) return;
-        this.attached = undefined;
-        this.windows = undefined;
-        this.retiring = stopChrome(attached.child).catch(() => {
-          this.lastFailure = { reason: 'browser_unavailable', at: new Date().toISOString() };
+        if (slot.closing || slot.attached !== attached) return;
+        slot.attached = undefined;
+        slot.windows = undefined;
+        if (slot.profile === 'assistant') {
+          this.retireGuestConnection(attached);
+          this.pruneOrphanedGuestContexts(attached);
+          for (const [errandId, guest] of this.guestContexts.entries()) {
+            if (guest.status === 'live') {
+              this.guestContexts.set(errandId, {
+                status: 'lost',
+                disposed: false,
+                context: guest.context,
+                tabs: guest.tabs,
+              });
+            }
+          }
+        }
+        slot.retiring = stopChrome(attached.child).catch(() => {
+          const failure = { reason: 'browser_unavailable' as const, at: new Date().toISOString() };
+          slot.lastFailure = failure;
+          this.lastFailure = failure;
           log.warn('Browser process cleanup will be rechecked', { reason: 'browser_unavailable' });
         });
         for (const listener of [...this.disconnectListeners]) listener();
       });
-      this.scheduleIdleStop();
+      this.scheduleIdleStop(slot);
       return attached;
     } catch {
       startup.abort();
@@ -195,91 +452,527 @@ export class BrowserRuntime {
       if (!owned && spawning) owned = await spawning.catch(() => undefined);
       if (owned) await stopChrome(owned.child);
       void connection?.close().catch(() => undefined);
-      this.lastFailure = { reason: 'browser_unavailable', at: new Date().toISOString() };
+      const failure = { reason: 'browser_unavailable' as const, at: new Date().toISOString() };
+      slot.lastFailure = failure;
+      this.lastFailure = failure;
       throw new BrowserUnavailableError();
     } finally {
       clearTimeout(startupTimer);
       startup.signal.removeEventListener('abort', onAbort);
       owned?.child.removeListener('exit', onExit);
       owned?.child.removeListener('error', onExit);
-      if (this.startup === startup) this.startup = undefined;
-      this.starting = false;
+      if (slot.startup === startup) slot.startup = undefined;
+      slot.starting = false;
     }
   }
 
-  /** Returns the job's existing live page without launching Chrome or creating a window. */
-  existingPageForJob(jobId: string): Page | undefined {
-    if (this.stopped || !this.attached?.browser.isConnected()) return undefined;
-    return this.windows?.existingPageForJob(jobId);
+  private retireGuestConnection(connection: ChromeConnection | undefined): void {
+    if (!connection) return;
+    this.retiredGuestConnections.add(connection);
+    const callbacks = this.guestTailRetireCallbacks.get(connection);
+    if (!callbacks) return;
+    this.guestTailRetireCallbacks.delete(connection);
+    for (const cb of callbacks) cb();
   }
 
-  async pageForJob(jobId: string): Promise<Page> {
+  private isGuestConnectionActive(connection: ChromeConnection): boolean {
+    return (
+      !this.retiredGuestConnections.has(connection) &&
+      this.slots.assistant.attached === connection &&
+      connection.browser.isConnected()
+    );
+  }
+
+  private removeOrphanedGuestContext(entry: OrphanedGuestContext): void {
+    entry.disposed = true;
+    if (entry.onContextClose && typeof entry.context.off === 'function') {
+      entry.context.off('close', entry.onContextClose);
+    }
+    const entries = this.orphanedGuestContexts.get(entry.errandId);
+    if (!entries) return;
+    entries.delete(entry);
+    if (entries.size === 0) this.orphanedGuestContexts.delete(entry.errandId);
+  }
+
+  private pruneOrphanedGuestContexts(connection: ChromeConnection): void {
+    for (const entries of [...this.orphanedGuestContexts.values()]) {
+      for (const entry of [...entries]) {
+        if (entry.connection === connection) this.removeOrphanedGuestContext(entry);
+      }
+    }
+  }
+
+  private async closeOrTrackOrphanedGuestContext(
+    errandId: string,
+    connection: ChromeConnection,
+    context: BrowserContext,
+  ): Promise<void> {
+    let settledResult: boolean | undefined;
+    const { closed, settled } = closeContextBounded(context, GUEST_SHUTDOWN_WAIT_MS);
+    const trackedSettled = settled.then((resolved) => {
+      settledResult = resolved;
+      return resolved;
+    });
+    if (await closed) return;
+    if (!this.isGuestConnectionActive(connection)) return;
+    let entries = this.orphanedGuestContexts.get(errandId);
+    if (!entries) {
+      entries = new Set();
+      this.orphanedGuestContexts.set(errandId, entries);
+    }
+    const onContextClose = (): void => {
+      this.removeOrphanedGuestContext(entry);
+    };
+    const entry: OrphanedGuestContext = {
+      errandId,
+      connection,
+      context,
+      deferActivityVersion: this.activities === 1 ? this.activityVersion : undefined,
+      pendingClose: settledResult === undefined ? trackedSettled : undefined,
+      onContextClose: typeof context.once === 'function' ? onContextClose : undefined,
+      disposed: false,
+    };
+    if (entry.onContextClose && typeof context.once === 'function') {
+      context.once('close', entry.onContextClose);
+    }
+    entries.add(entry);
+    void trackedSettled.then((resolved) => {
+      if (entry.pendingClose === trackedSettled) entry.pendingClose = undefined;
+      if (resolved) this.removeOrphanedGuestContext(entry);
+    });
+  }
+
+  private async retryOrphanedGuestContext(entry: OrphanedGuestContext, allowRetired = false): Promise<void> {
+    if (entry.disposed) return;
+    if (!allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+      this.removeOrphanedGuestContext(entry);
+      return;
+    }
+    if (!entry.connection.browser.isConnected()) {
+      this.removeOrphanedGuestContext(entry);
+      return;
+    }
+    if (entry.pendingClose) {
+      await waitBestEffort(entry.pendingClose, GUEST_SHUTDOWN_WAIT_MS);
+      if (!entry.disposed && !allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+        this.removeOrphanedGuestContext(entry);
+      }
+      return;
+    }
+    const { closed, settled } = closeContextBounded(entry.context, GUEST_SHUTDOWN_WAIT_MS);
+    entry.pendingClose = settled;
+    void settled.then((resolved) => {
+      if (entry.pendingClose === settled) entry.pendingClose = undefined;
+      if (resolved) this.removeOrphanedGuestContext(entry);
+    });
+    const didClose = await closed;
+    if (didClose) {
+      this.removeOrphanedGuestContext(entry);
+    } else if (!entry.disposed && !allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+      this.removeOrphanedGuestContext(entry);
+    }
+  }
+
+  private async disposeOrphanedGuestContextsForErrand(errandId: string, sweepVersion?: number): Promise<boolean> {
+    const entries = this.orphanedGuestContexts.get(errandId);
+    if (!entries || entries.size === 0) return false;
+    let hadEntries = false;
+    for (const entry of [...entries]) {
+      if (sweepVersion !== undefined && entry.deferActivityVersion === sweepVersion) {
+        entry.deferActivityVersion = undefined;
+        continue;
+      }
+      entry.deferActivityVersion = undefined;
+      hadEntries = true;
+      await this.retryOrphanedGuestContext(entry);
+    }
+    return hadEntries;
+  }
+
+  private drainOrphanedGuestContexts(connection?: ChromeConnection): Promise<void>[] {
+    const disposals: Promise<void>[] = [];
+    for (const [errandId, entries] of [...this.orphanedGuestContexts.entries()]) {
+      for (const entry of [...entries]) {
+        if (connection && entry.connection !== connection) continue;
+        entries.delete(entry);
+        if (entry.connection.browser.isConnected()) {
+          disposals.push(this.retryOrphanedGuestContext(entry, true));
+        }
+      }
+      if (entries.size === 0) this.orphanedGuestContexts.delete(errandId);
+    }
+    return disposals;
+  }
+
+  private holdGuestTailUntilSettled(
+    connection: ChromeConnection,
+    pending: Promise<unknown>,
+    release: () => void,
+  ): void {
+    if (this.retiredGuestConnections.has(connection) || !connection.browser.isConnected()) {
+      release();
+      return;
+    }
+    let released = false;
+    let callbacks = this.guestTailRetireCallbacks.get(connection);
+    if (!callbacks) {
+      callbacks = new Set();
+      this.guestTailRetireCallbacks.set(connection, callbacks);
+    }
+    const finish = (): void => {
+      if (released) return;
+      released = true;
+      connection.browser.off('disconnected', finish);
+      callbacks.delete(finish);
+      release();
+    };
+    callbacks.add(finish);
+    connection.browser.once('disconnected', finish);
+    void pending.then(finish, finish);
+  }
+
+  private async createGuestSlot(
+    errandId: string,
+    connection: ChromeConnection,
+    creation: ActiveGuestCreation,
+  ): Promise<LiveGuestContextSlot> {
+    const prior = this.guestCreationTails.get(connection) ?? Promise.resolve();
+    let releaseOwn!: () => void;
+    const ownDone = new Promise<void>((resolve) => {
+      releaseOwn = resolve;
+    });
+    const currentTail = Promise.all([prior, ownDone]).then(() => undefined);
+    this.guestCreationTails.set(connection, currentTail);
+    this.lastGuestCreationTail = currentTail;
+
+    let context: BrowserContext | undefined;
+    let finishSlotCreation: (() => void) | undefined;
+    let pendingTailWait: Promise<unknown> | undefined;
+    try {
+      await raceWithAbort(prior, creation.abort.signal);
+      if (creation.cancelled || this.stopped) throw new GuestContextLostError();
+      creation.slotCreation = new Promise<void>((resolve) => {
+        finishSlotCreation = resolve;
+      });
+      const existing = this.guestContexts.get(errandId);
+      if (existing) {
+        if (existing.status === 'lost') throw new GuestContextLostError();
+        return existing;
+      }
+      const before = new Set(await listBrowserContextIds(connection, creation.abort.signal));
+
+      let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
+      let lateContextToClose: BrowserContext | undefined;
+      const newContextPromise = connection.browser.newContext({ viewport: ERRAND_VIEWPORT, acceptDownloads: false });
+      const newContextSettled = newContextPromise.then(
+        async (lateContext) => {
+          if (captureState === 'aborted') {
+            await this.closeOrTrackOrphanedGuestContext(errandId, connection, lateContext);
+          } else if (captureState === 'pending') {
+            lateContextToClose = lateContext;
+          }
+        },
+        () => undefined,
+      );
+      pendingTailWait = newContextSettled;
+      try {
+        context = await raceWithAbort(newContextPromise, creation.abort.signal);
+        captureState = 'captured';
+        lateContextToClose = undefined;
+      } catch (error) {
+        captureState = 'aborted';
+        if (lateContextToClose) {
+          context = lateContextToClose;
+          lateContextToClose = undefined;
+        }
+        throw error;
+      }
+      pendingTailWait = undefined;
+
+      const after = await listBrowserContextIds(connection, creation.abort.signal);
+
+      const created = after.filter((id) => !before.has(id));
+      if (created.length !== 1 || !created[0]) throw new Error('Guest browser context identity is ambiguous');
+      const browserContextId = created[0];
+      await raceWithAbort(prepareAuthenticationIsolation(context, true), creation.abort.signal);
+      await applyChromeContextPolicy(connection.session, browserContextId, { signal: creation.abort.signal });
+      if (creation.cancelled || this.stopped) throw new GuestContextLostError();
+      const tabs = new ErrandTabManager(connection, context, browserContextId);
+      const slot: LiveGuestContextSlot = { status: 'live', context, browserContextId, tabs };
+      this.guestContexts.set(errandId, slot);
+      return slot;
+    } catch (error) {
+      if (context) await this.closeOrTrackOrphanedGuestContext(errandId, connection, context);
+      throw error;
+    } finally {
+      finishSlotCreation?.();
+      if (!pendingTailWait) {
+        releaseOwn();
+      } else {
+        this.holdGuestTailUntilSettled(connection, pendingTailWait, releaseOwn);
+      }
+    }
+  }
+
+  private trackGuestDisposal(errandId: string, guest: GuestContextSlot): Promise<void> {
+    const prior = this.guestDisposals.get(errandId);
+    const run = async (): Promise<void> => {
+      await prior?.catch(() => undefined);
+      await this.disposeGuestSlot(guest);
+    };
+    const disposal = run().finally(() => {
+      if (this.guestDisposals.get(errandId) === disposal) {
+        this.guestDisposals.delete(errandId);
+      }
+    });
+    this.guestDisposals.set(errandId, disposal);
+    return disposal;
+  }
+
+  private async disposeGuestSlot(guest: GuestContextSlot): Promise<void> {
+    if (guest.status === 'live') {
+      await guest.tabs.close().catch(() => undefined);
+      await waitForContextDownloads(guest.context).catch(() => undefined);
+      await guest.context.close().catch(() => undefined);
+      return;
+    }
+    if (guest.disposed) return;
+    guest.disposed = true;
+    const tabs = guest.tabs;
+    const context = guest.context;
+    guest.tabs = undefined;
+    guest.context = undefined;
+    await tabs?.close().catch(() => undefined);
+    if (context) {
+      await waitForContextDownloads(context).catch(() => undefined);
+      await context.close().catch(() => undefined);
+    }
+  }
+
+  private liveGuestContextCount(): number {
+    let count = 0;
+    for (const guest of this.guestContexts.values()) {
+      if (guest.status === 'live') count += 1;
+    }
+    return count;
+  }
+
+  isGuestPageLost(errandId: string): boolean {
+    return this.guestContexts.get(errandId)?.status === 'lost';
+  }
+
+  tabManagerForErrand(errandId: string): ErrandTabManager | undefined {
+    const guest = this.guestContexts.get(errandId);
+    if (guest?.status === 'live') return guest.tabs;
+    for (const profile of PERSISTENT_PROFILES) {
+      const slot = this.slots[profile];
+      if (
+        slot.attached?.browser.isConnected() &&
+        (slot.windows?.existingPageForJob(errandId) || (slot.windows?.allPagesForErrand(errandId).length ?? 0) > 0)
+      ) {
+        return slot.windows;
+      }
+    }
+    return undefined;
+  }
+
+  existingPagesForErrand(errandId: string): readonly Page[] {
+    return this.tabManagerForErrand(errandId)?.allPagesForErrand(errandId) ?? [];
+  }
+
+  /** Returns the errand's existing live page without launching Chrome or creating a window. */
+  existingPageForJob(jobId: string): Page | undefined {
+    if (this.stopped) return undefined;
+    const guest = this.guestContexts.get(jobId);
+    if (guest) {
+      if (guest.status === 'lost') return undefined;
+      return guest.tabs.existingPageForJob(jobId);
+    }
+    for (const profile of PERSISTENT_PROFILES) {
+      const slot = this.slots[profile];
+      if (!slot.attached?.browser.isConnected()) continue;
+      const page = slot.windows?.existingPageForJob(jobId);
+      if (page) return page;
+    }
+    return undefined;
+  }
+
+  async pageForErrand(errandId: string, identityContext: BrowserIdentityContext): Promise<Page> {
     return this.withActivity(async () => {
-      await this.connection();
-      const windows = this.windows;
+      if (identityContext === 'guest') {
+        const creation: ActiveGuestCreation = { cancelled: false, abort: new AbortController() };
+        let tokens = this.activeGuestCreations.get(errandId);
+        if (!tokens) {
+          tokens = new Set();
+          this.activeGuestCreations.set(errandId, tokens);
+        }
+        tokens.add(creation);
+        try {
+          const existingGuest = this.guestContexts.get(errandId);
+          if (existingGuest?.status === 'lost') throw new GuestContextLostError();
+          const conn = await this.connection('assistant');
+          if (creation.cancelled || this.stopped) throw new GuestContextLostError();
+          const currentGuest = this.guestContexts.get(errandId);
+          if (currentGuest?.status === 'lost') throw new GuestContextLostError();
+          const guestSlot = currentGuest ?? (await this.createGuestSlot(errandId, conn, creation));
+          if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot) throw new GuestContextLostError();
+          let page: Page;
+          try {
+            page = await guestSlot.tabs.pageForJob(errandId);
+          } catch (error) {
+            if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot) throw new GuestContextLostError();
+            throw error;
+          }
+          await this.assertAvailable();
+          if (creation.cancelled || this.guestContexts.get(errandId) !== guestSlot || page.isClosed()) {
+            throw new GuestContextLostError();
+          }
+          return page;
+        } finally {
+          tokens.delete(creation);
+          if (tokens.size === 0 && this.activeGuestCreations.get(errandId) === tokens) {
+            this.activeGuestCreations.delete(errandId);
+          }
+        }
+      }
+      await this.connection(identityContext);
+      const slot = this.slots[identityContext];
+      const windows = slot.windows;
       if (!windows) throw new BrowserUnavailableError();
-      const page = await windows.pageForJob(jobId);
+      const page = await windows.pageForJob(errandId);
       await this.assertAvailable();
-      if (!this.windows || this.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
+      if (!slot.windows || slot.windows !== windows || page.isClosed()) throw new BrowserUnavailableError();
       return page;
     });
   }
 
+  async pageForJob(jobId: string, identityContext: BrowserIdentityContext = 'principal'): Promise<Page> {
+    return this.pageForErrand(jobId, identityContext);
+  }
+
   async closeJob(jobId: string): Promise<void> {
-    await this.windows?.closeJob(jobId);
-    this.scheduleIdleStop();
+    const activeCreations = this.activeGuestCreations.get(jobId);
+    const pendingCreations: Promise<void>[] = [];
+    if (activeCreations) {
+      for (const creation of activeCreations) {
+        creation.cancelled = true;
+        creation.abort.abort();
+        if (creation.slotCreation) pendingCreations.push(creation.slotCreation);
+      }
+    }
+    if (pendingCreations.length > 0) {
+      await Promise.allSettled(pendingCreations);
+    }
+    const existingDisposal = this.guestDisposals.get(jobId);
+    if (existingDisposal) {
+      await existingDisposal;
+    }
+    let closedGuest = false;
+    const guest = this.guestContexts.get(jobId);
+    if (guest) {
+      this.guestContexts.delete(jobId);
+      await this.trackGuestDisposal(jobId, guest);
+      closedGuest = true;
+    }
+    if (await this.disposeOrphanedGuestContextsForErrand(jobId)) {
+      closedGuest = true;
+    }
+    if (closedGuest) {
+      this.scheduleIdleStop(this.slots.assistant);
+      return;
+    }
+    for (const profile of PERSISTENT_PROFILES) {
+      const slot = this.slots[profile];
+      const windows = slot.windows;
+      if (
+        windows &&
+        (windows.existingPageForJob(jobId) ||
+          windows.jobs().includes(jobId) ||
+          windows.allPagesForErrand(jobId).length > 0)
+      ) {
+        await windows.closeJob(jobId);
+        this.scheduleIdleStop(slot);
+      }
+    }
   }
 
   async withActivity<T>(operation: () => Promise<T>): Promise<T> {
     if (this.stopped) throw new BrowserUnavailableError();
     ++this.activityVersion;
     this.activities++;
-    this.cancelIdleStop();
+    for (const profile of PERSISTENT_PROFILES) this.cancelIdleStop(this.slots[profile]);
     try {
       return await operation();
     } finally {
       this.activities--;
       await this.releaseUnusedPages().catch(() => {
         log.warn('Browser page cleanup will retry', { reason: 'browser_unavailable' });
-        this.scheduleIdleStop();
+        for (const profile of PERSISTENT_PROFILES) this.scheduleIdleStop(this.slots[profile]);
       });
     }
   }
 
   async releaseUnusedPages(): Promise<void> {
     await this.releasePages();
-    this.scheduleIdleStop();
+    for (const profile of PERSISTENT_PROFILES) this.scheduleIdleStop(this.slots[profile]);
   }
 
   private async releasePages(): Promise<void> {
     if (this.activities || this.stopped) return;
-    const windows = this.windows;
     const version = this.activityVersion;
-    for (const jobId of windows?.jobs() ?? []) {
-      if (await this.keepJobPage(jobId)) continue;
-      if (this.activities || this.stopped || this.windows !== windows || this.activityVersion !== version) return;
-      await windows?.closeJob(jobId);
+    for (const [errandId, guest] of [...this.guestContexts.entries()]) {
+      if (guest.status === 'lost') {
+        if (!guest.disposed) {
+          await this.trackGuestDisposal(errandId, guest);
+          if (this.activities || this.stopped || this.activityVersion !== version) return;
+        }
+        continue;
+      }
+      if (await this.keepJobPage(errandId)) continue;
+      if (this.activities || this.stopped || this.activityVersion !== version) return;
+      await this.closeJob(errandId);
+    }
+    for (const errandId of [...this.orphanedGuestContexts.keys()]) {
+      await this.disposeOrphanedGuestContextsForErrand(errandId, version);
+      if (this.activities || this.stopped || this.activityVersion !== version) return;
+    }
+    for (const profile of PERSISTENT_PROFILES) {
+      const slot = this.slots[profile];
+      const windows = slot.windows;
+      for (const jobId of windows?.jobs() ?? []) {
+        if (await this.keepJobPage(jobId)) continue;
+        if (this.activities || this.stopped || slot.windows !== windows || this.activityVersion !== version) return;
+        await windows?.closeJob(jobId);
+      }
     }
   }
 
-  private cancelIdleStop(): void {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = undefined;
+  private cancelIdleStop(slot: ProfileSlot): void {
+    if (slot.idleTimer) clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
   }
 
-  private scheduleIdleStop(): void {
-    if (this.stopped || this.activities || this.windows?.size || !this.attached || this.idleTimer) return;
+  private slotWindowCount(slot: ProfileSlot): number {
+    const persistentCount = slot.windows?.size ?? 0;
+    if (slot.profile !== 'assistant') return persistentCount;
+    return persistentCount + this.liveGuestContextCount();
+  }
+
+  private scheduleIdleStop(slot: ProfileSlot): void {
+    if (this.stopped || this.activities || this.slotWindowCount(slot) || !slot.attached || slot.idleTimer) return;
     const timer = setTimeout(() => {
       void this.exclusive(async () => {
-        if (this.idleTimer !== timer) return;
-        this.idleTimer = undefined;
-        if (!this.activities && !this.windows?.size) await this.stopOwnedChrome();
+        if (slot.idleTimer !== timer) return;
+        slot.idleTimer = undefined;
+        if (!this.activities && !this.slotWindowCount(slot)) await this.stopSlotChrome(slot);
       }).catch(() => {
-        this.lastFailure = { reason: 'browser_unavailable', at: new Date().toISOString() };
+        const failure = { reason: 'browser_unavailable' as const, at: new Date().toISOString() };
+        slot.lastFailure = failure;
+        this.lastFailure = failure;
         log.warn('Browser cleanup failed', { reason: 'browser_unavailable' });
       });
     }, CHROME_IDLE_GRACE_MS);
-    this.idleTimer = timer;
+    slot.idleTimer = timer;
     timer.unref();
   }
 
@@ -290,7 +983,7 @@ export class BrowserRuntime {
 
   /** Unlike shutdown(), the next reconcile or connection while Chrome is available restarts the proxy and Chrome. */
   stop(): Promise<void> {
-    this.startup?.abort();
+    for (const profile of PERSISTENT_PROFILES) this.slots[profile].startup?.abort();
     return this.exclusive(() => this.stopOwned());
   }
 
@@ -301,43 +994,90 @@ export class BrowserRuntime {
 
   closeAdmission(): void {
     this.stopped = true;
-    this.startup?.abort();
-    this.cancelIdleStop();
+    for (const profile of PERSISTENT_PROFILES) {
+      this.slots[profile].startup?.abort();
+      this.cancelIdleStop(this.slots[profile]);
+    }
   }
 
   private async stopOwned(): Promise<void> {
     try {
-      await this.stopOwnedChrome();
+      for (const tokens of this.activeGuestCreations.values()) {
+        for (const creation of tokens) {
+          creation.cancelled = true;
+          creation.abort.abort();
+        }
+      }
+      this.retireGuestConnection(this.slots.assistant.attached);
+      const pendingCreationTail = this.lastGuestCreationTail;
+      this.lastGuestCreationTail = Promise.resolve();
+      await waitBestEffort(pendingCreationTail, GUEST_SHUTDOWN_WAIT_MS);
+      const guestEntries = [...this.guestContexts.entries()];
+      this.guestContexts.clear();
+      const disposals: Promise<void>[] = [...this.guestDisposals.values()];
+      for (const [errandId, guest] of guestEntries) {
+        disposals.push(this.trackGuestDisposal(errandId, guest));
+      }
+      disposals.push(...this.drainOrphanedGuestContexts());
+      await waitBestEffort(Promise.allSettled(disposals), GUEST_SHUTDOWN_WAIT_MS);
+      await Promise.allSettled(PERSISTENT_PROFILES.map((profile) => this.stopSlotChrome(this.slots[profile])));
     } finally {
       await this.proxy?.close();
       this.proxy = undefined;
     }
   }
 
-  private async stopOwnedChrome(): Promise<void> {
-    const hadAttached = this.attached !== undefined;
-    this.closing = true;
-    ++this.generation;
-    this.cancelIdleStop();
+  private async stopSlotChrome(slot: ProfileSlot): Promise<void> {
+    const attached = slot.attached;
+    const hadAttached = attached !== undefined;
+    if (slot.profile === 'assistant') this.retireGuestConnection(attached);
+    slot.closing = true;
+    ++slot.generation;
+    this.cancelIdleStop(slot);
     try {
       try {
-        await this.attached?.close();
+        if (slot.profile === 'assistant' && attached) {
+          const orphanDisposals = this.drainOrphanedGuestContexts(attached);
+          if (orphanDisposals.length > 0) {
+            await waitBestEffort(Promise.allSettled(orphanDisposals), GUEST_SHUTDOWN_WAIT_MS);
+          }
+        }
+        await attached?.close();
       } finally {
         try {
-          await this.retiring;
+          await slot.retiring;
         } finally {
-          if (this.availability.available)
-            await retireChromeProfile(this.availability.paths, this.availability.chromePath);
+          if (this.availability.available) {
+            await retireChromeProfile(
+              this.pathsForProfile(this.availability, slot.profile),
+              this.availability.chromePath,
+            );
+          }
         }
       }
     } finally {
-      this.attached = undefined;
-      this.windows = undefined;
-      this.closing = false;
+      if (slot.profile === 'assistant' && attached) {
+        this.pruneOrphanedGuestContexts(attached);
+      }
+      slot.attached = undefined;
+      slot.windows = undefined;
+      slot.closing = false;
       if (hadAttached) {
         for (const listener of [...this.disconnectListeners]) listener();
       }
     }
+  }
+
+  private profileState(slot: ProfileSlot): ChromeProfileRuntimeState {
+    if (slot.attached) {
+      return {
+        state: 'running',
+        pid: slot.attached.child.pid,
+        version: slot.attached.browser.version(),
+        debuggerPort: slot.attached.debuggerPort,
+      };
+    }
+    return { state: slot.starting ? 'starting' : slot.lastFailure ? 'unavailable' : 'stopped' };
   }
 
   state(): {
@@ -346,27 +1086,36 @@ export class BrowserRuntime {
     ready: boolean;
     reason?: string;
     proxy: { state: 'listening'; port: number } | { state: 'stopped' };
-    chrome:
-      | { state: 'running'; pid: number | undefined; version: string; debuggerPort: number }
-      | { state: 'starting' | 'stopped' | 'unavailable' };
+    chrome: ChromeProfileRuntimeState;
+    profiles: Record<PersistentIdentityContext, ChromeProfileRuntimeState>;
     windows: number;
     lastFailure: { reason: 'browser_unavailable'; at: string } | null;
   } {
+    const principal = this.profileState(this.slots.principal);
+    const assistant = this.profileState(this.slots.assistant);
+    const chrome: ChromeProfileRuntimeState =
+      principal.state === 'running'
+        ? principal
+        : assistant.state === 'running'
+          ? assistant
+          : principal.state === 'starting' || assistant.state === 'starting'
+            ? { state: 'starting' }
+            : this.lastFailure
+              ? { state: 'unavailable' }
+              : { state: 'stopped' };
+
     return {
       configured: browserConfigured(this.root),
       available: this.availability.available,
       ready: this.admissionReady() && this.availability.available && this.proxy !== undefined && !this.stopped,
       ...(this.availability.available ? {} : { reason: browserUnavailableMessage(this.availability.reason) }),
       proxy: this.proxy ? { state: 'listening', port: this.proxy.port } : { state: 'stopped' },
-      chrome: this.attached
-        ? {
-            state: 'running',
-            pid: this.attached.child.pid,
-            version: this.attached.browser.version(),
-            debuggerPort: this.attached.debuggerPort,
-          }
-        : { state: this.starting ? 'starting' : this.lastFailure ? 'unavailable' : 'stopped' },
-      windows: this.windows?.size ?? 0,
+      chrome,
+      profiles: { principal, assistant },
+      windows:
+        (this.slots.principal.windows?.size ?? 0) +
+        (this.slots.assistant.windows?.size ?? 0) +
+        this.liveGuestContextCount(),
       lastFailure: this.lastFailure,
     };
   }

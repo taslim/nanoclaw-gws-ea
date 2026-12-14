@@ -5,7 +5,7 @@ import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import '../gws-ea-profile/index.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { BrowserStore } from './db.js';
-import { browserSiteLeasesMigration } from './migration.js';
+import { browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { SiteLeaseStore } from './leases.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Page } from 'playwright-core';
@@ -37,7 +37,9 @@ const SECRET = 'fixture-secret-must-stay-host-only';
 let directory: string;
 let storeFixture: ReturnType<typeof testLoginStore>;
 beforeEach(async () => {
-  await browserSiteLeasesMigration.up(await initSqliteTestDb());
+  const initDb = await initSqliteTestDb();
+  await browserSiteLeasesMigration.up(initDb);
+  await browserSiteLeasesProfileMigration.up(initDb);
   directory = await mkdtemp(path.join(os.tmpdir(), 'fill-store-'));
   storeFixture = testLoginStore(path.join(directory, 'browser'));
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(storeFixture.store);
@@ -669,6 +671,7 @@ vi.mock('./control-facts.js', async (original) => ({
 it('leases the iframe login site before resolving its secret so another errand waits', async () => {
   const db = new SqliteDriver(new Database(':memory:'));
   await browserSiteLeasesMigration.up(db);
+  await browserSiteLeasesProfileMigration.up(db);
   try {
     const f = fixture('https://identity.example');
     f.page.url = () => 'https://shop.example/login';
@@ -698,6 +701,46 @@ it('leases the iframe login site before resolving its secret so another errand w
     ).toEqual({ status: 'cleared_after_submit' });
     expect(otherAcquired).toBe(false);
     expect(await credentialAttempts.get(prepared.attempt.id)).toMatchObject({ phase: 'saved' });
+  } finally {
+    await db.close();
+  }
+});
+
+it('fillBoundBrowserSecrets acquires an assistant errand lease in the assistant namespace without colliding with principal', async () => {
+  const db = new SqliteDriver(new Database(':memory:'));
+  try {
+    await browserSiteLeasesMigration.up(db);
+    await browserSiteLeasesProfileMigration.up(db);
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_errands (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL UNIQUE,
+        identity_context TEXT NOT NULL
+      );
+    `);
+    const f = fixture('https://shop.example');
+    await db.run(
+      "INSERT INTO gws_ea_browser_errands (id, thread_id, identity_context) VALUES ('errand-asst-fill', ?, 'assistant')",
+      f.context.job.id,
+    );
+    const leases = new SiteLeaseStore(db);
+    const binding = await bindBrowserSecretFields(f.page, [{ field: 'password', target: f.target }], f.submit, f.site);
+    // Principal job already holds the site lease in the principal namespace.
+    expect(await leases.acquire('principal-holder', binding.origin, 'principal')).toMatchObject({ acquired: true });
+
+    const context: BrowserExecutionContext = {
+      ...f.context,
+      kind: 'request',
+      request: { id: 'assistant-fill' },
+      store: new BrowserStore(db),
+      wakeWaiters: async () => undefined,
+    };
+    expect(await fillBoundBrowserSecrets(context, binding, async () => [SECRET])).toEqual({
+      status: 'cleared_after_submit',
+    });
+    expect(await leases.owned(f.context.job.id, binding.site, 'assistant')).toBe(true);
+    expect(await leases.owned(f.context.job.id, binding.site, 'principal')).toBe(false);
+    expect(await leases.owned('principal-holder', binding.site, 'principal')).toBe(true);
   } finally {
     await db.close();
   }

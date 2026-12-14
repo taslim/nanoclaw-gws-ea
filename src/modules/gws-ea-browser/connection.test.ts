@@ -6,10 +6,10 @@ import { PassThrough } from 'node:stream';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { chromium, type Browser, type BrowserContext } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { connectChrome } from './connection.js';
+import { connectChrome, waitForContextDownloads, withBrowserDownload, type ChromeConnection } from './connection.js';
 import { stopChrome } from './chrome.js';
 import { browserPaths } from './paths.js';
 import * as authentication from './authentication-submit.js';
@@ -352,4 +352,144 @@ it('bounds forced retirement when the owned child never reports exit', async () 
   await vi.advanceTimersByTimeAsync(5_000);
   await rejected;
   expect(child.kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
+});
+
+describe('guest download boundary restoration and disposal ordering', () => {
+  it('waits for an in-flight context download to finish restoring via waitForContextDownloads', async () => {
+    const guestContext = {} as BrowserContext;
+    const close = vi.fn(async () => undefined);
+    let markDenyStarted!: () => void;
+    const denyStarted = new Promise<void>((resolve) => {
+      markDenyStarted = resolve;
+    });
+    let releaseDeny!: () => void;
+    const denyGate = new Promise<void>((resolve) => {
+      releaseDeny = resolve;
+    });
+    const send = vi.fn(async (method: string, params?: { behavior?: string }) => {
+      if (method === 'Browser.setDownloadBehavior' && params?.behavior === 'deny') {
+        markDenyStarted();
+        await denyGate;
+      }
+      return {};
+    });
+    const conn = {
+      browser: { isConnected: () => true },
+      context: {} as BrowserContext,
+      session: { send },
+      close,
+    } as unknown as ChromeConnection;
+    const page = {
+      context: () => guestContext,
+      isClosed: () => false,
+    } as unknown as Page;
+
+    let releaseOp!: () => void;
+    let running!: Promise<string>;
+    const opStarted = new Promise<void>((resolve) => {
+      running = withBrowserDownload(
+        conn,
+        page,
+        join(tmpdir(), 'browser-download-wait-test'),
+        async () => {
+          resolve();
+          await new Promise<void>((done) => {
+            releaseOp = done;
+          });
+          return 'ok';
+        },
+        'guest-ctx-1',
+      );
+    });
+    await opStarted;
+
+    let waited = false;
+    const waiting = waitForContextDownloads(guestContext, 5_000).then(() => {
+      waited = true;
+    });
+    await Promise.resolve();
+    expect(waited).toBe(false);
+
+    releaseOp();
+    await denyStarted;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(waited).toBe(false);
+
+    releaseDeny();
+    const [, result] = await Promise.all([waiting, running]);
+    expect(result).toBe('ok');
+    expect(waited).toBe(true);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('does not close the shared Chrome connection when a guest context is already disposed before deny restore', async () => {
+    const guestContext = {} as BrowserContext;
+    const close = vi.fn(async () => undefined);
+    const send = vi.fn(async (method: string, params?: { behavior?: string }) => {
+      if (method === 'Browser.setDownloadBehavior' && params?.behavior === 'deny') {
+        throw new Error('Protocol error: Failed to find browser context with id');
+      }
+      if (method === 'Target.getBrowserContexts') {
+        return { browserContextIds: ['other-guest-ctx'] };
+      }
+      return {};
+    });
+    const conn = {
+      browser: { isConnected: () => true },
+      context: {} as BrowserContext,
+      session: { send },
+      close,
+    } as unknown as ChromeConnection;
+    const page = {
+      context: () => guestContext,
+      isClosed: () => false,
+    } as unknown as Page;
+
+    await expect(
+      withBrowserDownload(
+        conn,
+        page,
+        join(tmpdir(), 'browser-download-disposed-test'),
+        async () => 'done',
+        'guest-gone',
+      ),
+    ).resolves.toBe('done');
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('still fails closed and closes the connection when the guest context still exists and deny restore fails', async () => {
+    const guestContext = {} as BrowserContext;
+    const close = vi.fn(async () => undefined);
+    const send = vi.fn(async (method: string, params?: { behavior?: string }) => {
+      if (method === 'Browser.setDownloadBehavior' && params?.behavior === 'deny') {
+        throw new Error('Protocol error: Internal failure');
+      }
+      if (method === 'Target.getBrowserContexts') {
+        return { browserContextIds: ['guest-still-live'] };
+      }
+      return {};
+    });
+    const conn = {
+      browser: { isConnected: () => true },
+      context: {} as BrowserContext,
+      session: { send },
+      close,
+    } as unknown as ChromeConnection;
+    const page = {
+      context: () => guestContext,
+      isClosed: () => false,
+    } as unknown as Page;
+
+    await expect(
+      withBrowserDownload(
+        conn,
+        page,
+        join(tmpdir(), 'browser-download-live-fail-test'),
+        async () => 'done',
+        'guest-still-live',
+      ),
+    ).rejects.toThrow('Download permission could not be closed');
+    expect(close).toHaveBeenCalledOnce();
+  });
 });

@@ -48,6 +48,7 @@ function fixture(
   targets: Record<string, TargetFacts>,
   fixtures: PageFixture[],
   lookup?: (targetId: string) => Promise<never> | undefined,
+  windows: Record<string, number> = {},
 ) {
   let paused: ((event: unknown) => void) | undefined;
   const answers = new Map<string, string>();
@@ -70,6 +71,9 @@ function fixture(
       }
       if (method === 'Target.getTargets')
         return { targetInfos: Object.entries(targets).map(([targetId, target]) => ({ targetId, ...target })) };
+      if (method === 'Browser.getWindowForTarget' && params.targetId && params.targetId in windows) {
+        return { windowId: windows[params.targetId] };
+      }
       if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest') {
         const id = String(params.requestId);
         const outcome = method === 'Fetch.continueRequest' ? 'continued' : 'refused';
@@ -160,7 +164,7 @@ function fixture(
     }
     return settled;
   };
-  return { browser: browser as unknown as Browser & EventEmitter, pause, lookups, opens, pageSessions };
+  return { browser: browser as unknown as Browser & EventEmitter, pause, lookups, opens, pageSessions, gateSession };
 }
 
 function guardedPage() {
@@ -203,7 +207,10 @@ it('refuses saved-login requests before page, worker, subresource or approved jo
       [{ tree: tree('main') }, { tree: tree('other') }],
     );
     const approved = guardedPage();
-    (await documentGate(browser)).register('main', approved.page);
+    const sibling = guardedPage();
+    const gate = await documentGate(browser);
+    gate.register('main', approved.page);
+    gate.register('other', sibling.page);
     for (const [frame, resource, method] of [
       ['main', 'Document', 'GET'],
       ['main', 'Fetch', 'POST'],
@@ -258,15 +265,30 @@ it('places main, cross-site, nested and same-process frames, and windows, with t
   ]);
 });
 
-it('continues the documents of pages nobody guards or opened, and of the windows they open', async () => {
+it('refuses unattributed opener-less pages whenever guarded pages exist, and attributes same-window rel=noopener popups via windowId', async () => {
   const { browser, pause } = fixture(
-    { main: { type: 'page' }, other: { type: 'page' }, window: { type: 'page', openerId: 'other' } },
-    [{ tree: tree('main') }, { tree: tree('other', 'other-child') }, { tree: tree('window') }],
+    {
+      main: { type: 'page' },
+      sameWinPopup: { type: 'page' },
+      foreign: { type: 'page' },
+      window: { type: 'page', openerId: 'foreign' },
+    },
+    [
+      { tree: tree('main') },
+      { tree: tree('sameWinPopup') },
+      { tree: tree('foreign', 'foreign-child') },
+      { tree: tree('window') },
+    ],
+    undefined,
+    { main: 10, sameWinPopup: 10, foreign: 20 },
   );
   const guarded = guardedPage();
-  (await documentGate(browser)).register('main', guarded.page);
-  for (const frame of ['other', 'other-child', 'window']) expect(await pause(frame)).toBe('continued');
-  expect(guarded.decide).not.toHaveBeenCalled();
+  (await documentGate(browser)).register('main', guarded.page, { windowId: 10 });
+  // Same-window rel=noopener popup is attributed unambiguously to main's guard.
+  expect(await pause('sameWinPopup')).toBe('continued');
+  expect(guarded.decide).toHaveBeenCalledTimes(1);
+  // Foreign/unattributed opener-less pages fail closed whenever any guarded page exists.
+  for (const frame of ['foreign', 'foreign-child', 'window']) expect(await pause(frame)).toBe('refused');
 });
 
 it('places a frame with the page that hosts it when another guarded page cannot be read', async () => {
@@ -462,23 +484,29 @@ it('holds script submissions in newly created frames and windows from their firs
   );
   let held = true;
   const guarded = guardedPage();
-  (await documentGate(browser)).register('main', {
+  const otherGuarded = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('main', {
     capture: () => {
       const refusing = held;
       return { ...guarded.page.capture(), hold: () => (refusing ? () => undefined : undefined) };
     },
   });
+  gate.register('other', otherGuarded.page);
   for (const [frame, resource] of [
     ['main', 'XHR'],
     ['newFrame', 'Fetch'],
     ['popup', 'Ping'],
   ] as const)
     expect(await pause(frame, resource, {}, 'POST')).toBe('refused');
+  // Popup document creation is also blocked while a submission hold is active on the opener.
+  expect(await pause('popup', 'Document', {}, 'GET')).toBe('refused');
   expect(await pause('newFrame', 'Fetch')).toBe('refused');
   expect(await pause('newFrame', 'Fetch', {}, 'HEAD')).toBe('refused');
   expect(await pause('other', 'Fetch', {}, 'POST')).toBe('continued');
   held = false;
   expect(await pause('newFrame', 'Fetch', {}, 'POST')).toBe('continued');
+  expect(await pause('popup', 'Document', {}, 'GET')).toBe('continued');
 });
 
 it("asks only the placed page's hold about each script request, with its body, and reports a refusal to it alone", async () => {
@@ -493,12 +521,15 @@ it("asks only the placed page's hold about each script request, with its body, a
       request.body === undefined || `${request.url} ${request.body}`.includes('held-value'),
   );
   const guarded = guardedPage();
-  (await documentGate(browser)).register('main', {
+  const otherGuarded = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('main', {
     capture: () => ({
       ...guarded.page.capture(),
       hold: (request) => (refuses(request) ? (resource) => refused(request, resource) : undefined),
     }),
   });
+  gate.register('other', otherGuarded.page);
   const before = lookups.length;
   expect(await pause('newFrame', 'Fetch', {}, 'GET', 'https://cdn.example/app.js')).toBe('continued');
   // A request no hold refuses continues without being placed.
@@ -524,7 +555,7 @@ it("asks only the placed page's hold about each script request, with its body, a
   expect(await pause('other', 'XHR', {}, 'POST', beacon, { hasPostData: true, postData: 'held-value' })).toBe(
     'continued',
   );
-  expect(refuses).toHaveBeenCalledTimes(6);
+  expect(refuses).toHaveBeenCalledTimes(5);
   expect(refused).toHaveBeenCalledTimes(3);
 });
 
@@ -540,8 +571,10 @@ it('enforces scriptHold on XHR/Fetch/Ping across main, child frames, and workers
   );
   const refused = vi.fn();
   const guarded = guardedPage();
+  const otherGuarded = guardedPage();
   let blocking = true;
-  (await documentGate(browser)).register('main', {
+  const gate = await documentGate(browser);
+  gate.register('main', {
     capture: () => ({
       ...guarded.page.capture(),
       ...(blocking
@@ -551,6 +584,7 @@ it('enforces scriptHold on XHR/Fetch/Ping across main, child frames, and workers
         : {}),
     }),
   });
+  gate.register('other', otherGuarded.page);
 
   // Main frame, OOPIF child, and worker POST Fetch/XHR/Ping to Stripe are refused.
   expect(await pause('main', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('refused');
@@ -567,4 +601,145 @@ it('enforces scriptHold on XHR/Fetch/Ping across main, child frames, and workers
 
   blocking = false;
   expect(await pause('main', 'Fetch', {}, 'POST', 'https://api.stripe.com/v1/tokens')).toBe('continued');
+});
+
+it('marks popup main documents with popup:true while keeping topLevel:false and keeping child iframes exempt', async () => {
+  const { browser, pause } = fixture(
+    {
+      main: { type: 'page' },
+      popup: { type: 'page', openerId: 'main' },
+      popupChild: { type: 'iframe', parentFrameId: 'popup' },
+      sameWinPopup: { type: 'page' },
+    },
+    [{ tree: tree('main', 'main-child') }, { tree: tree('popup') }, { tree: tree('sameWinPopup') }],
+    undefined,
+    { main: 10, sameWinPopup: 10 },
+  );
+  const guarded = guardedPage();
+  (await documentGate(browser)).register('main', guarded.page, { windowId: 10 });
+
+  for (const frame of ['main', 'main-child', 'popup', 'popupChild', 'sameWinPopup']) {
+    expect(await pause(frame)).toBe('continued');
+  }
+  expect(guarded.decide.mock.calls.map(([doc]) => [doc.topLevel, doc.popup === true])).toEqual([
+    [true, false],
+    [false, false],
+    [false, true],
+    [false, false],
+    [false, true],
+  ]);
+});
+
+it('keeps popup blocks under submission holds without a second target lookup, while child frames still reach decide', async () => {
+  let popupLookups = 0;
+  const { browser, pause } = fixture(
+    {
+      main: { type: 'page' },
+      popup: { type: 'page', openerId: 'main' },
+      child: { type: 'iframe', parentFrameId: 'main' },
+    },
+    [{ tree: tree('main') }, { tree: tree('popup') }],
+    (id) => {
+      if (id === 'popup') {
+        popupLookups += 1;
+        if (popupLookups > 1) return Promise.reject(new Error('Transient CDP timeout'));
+      }
+      return undefined;
+    },
+  );
+  const guarded = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('main', {
+    capture: () => ({ ...guarded.page.capture(), blockPopups: true }),
+  });
+
+  expect(await pause('popup', 'Document', {}, 'GET', 'https://other.example/')).toBe('refused');
+  expect(popupLookups).toBe(1);
+  expect(await pause('child', 'Document', {}, 'GET', 'https://other.example/frame')).toBe('continued');
+  expect(guarded.decide).toHaveBeenCalledTimes(1);
+});
+
+it('invalidates cached window attribution when a second guard joins the same window', async () => {
+  const { browser, pause } = fixture(
+    {
+      mainA: { type: 'page' },
+      mainB: { type: 'page' },
+      sameWinPopup: { type: 'page' },
+    },
+    [{ tree: tree('mainA') }, { tree: tree('mainB') }, { tree: tree('sameWinPopup') }],
+    undefined,
+    { mainA: 10, mainB: 10, sameWinPopup: 10 },
+  );
+  const guardA = guardedPage();
+  const guardB = guardedPage();
+  const gate = await documentGate(browser);
+  gate.register('mainA', guardA.page, { windowId: 10 });
+
+  expect(await pause('sameWinPopup')).toBe('continued');
+  expect(guardA.decide).toHaveBeenCalledTimes(1);
+
+  // Registering a second guard in window 10 makes window attribution ambiguous and invalidates the cache.
+  gate.register('mainB', guardB.page, { windowId: 10 });
+  expect(await pause('sameWinPopup')).toBe('refused');
+  expect(guardA.decide).toHaveBeenCalledTimes(1);
+  expect(guardB.decide).not.toHaveBeenCalled();
+});
+
+it('refuses an opener-less page when a window guard registers while its lookup is pending', async () => {
+  let releaseTargetLookup!: () => void;
+  const targetLookupGate = new Promise<void>((resolve) => {
+    releaseTargetLookup = resolve;
+  });
+  let pausedHandler: ((event: unknown) => void) | undefined;
+  const answers = new Map<string, string>();
+  const waiters = new Map<string, (answer: string) => void>();
+  const gateSession = {
+    on: (name: string, handler: (event: unknown) => void) => {
+      if (name === 'Fetch.requestPaused') pausedHandler = handler;
+    },
+    send: async (method: string, params: { targetId?: string; requestId?: string } = {}) => {
+      if (method === 'Target.getTargetInfo') {
+        if (params.targetId === 'openerless') {
+          await targetLookupGate;
+          return { targetInfo: { targetId: 'openerless', type: 'page' } };
+        }
+        return { targetInfo: { targetId: String(params.targetId), type: 'page' } };
+      }
+      if (method === 'Browser.getWindowForTarget') return { windowId: 10 };
+      if (method === 'Fetch.continueRequest' || method === 'Fetch.failRequest') {
+        const id = String(params.requestId);
+        const outcome = method === 'Fetch.continueRequest' ? 'continued' : 'refused';
+        answers.set(id, outcome);
+        const resolve = waiters.get(id);
+        if (resolve) {
+          waiters.delete(id);
+          resolve(outcome);
+        }
+      }
+      return {};
+    },
+  };
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [],
+    newBrowserCDPSession: async () => gateSession,
+  }) as unknown as Browser;
+
+  const gate = await documentGate(browser);
+  const settled = new Promise<string>((resolve) => {
+    waiters.set('req-1', resolve);
+  });
+  pausedHandler?.({
+    requestId: 'req-1',
+    frameId: 'openerless',
+    resourceType: 'Document',
+    request: { url: 'https://shop.example/', method: 'GET', headers: {} },
+  });
+  await Promise.resolve();
+  // A guard registers in window 10 while the opener-less page's lookup is still in flight.
+  const lateGuard = guardedPage();
+  gate.register('late-main', lateGuard.page, { windowId: 10 });
+  releaseTargetLookup();
+
+  expect(await settled).toBe('refused');
+  expect(lateGuard.decide).not.toHaveBeenCalled();
 });

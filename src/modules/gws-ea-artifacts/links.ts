@@ -1,11 +1,12 @@
 import { getDb } from '../../db/connection.js';
+import { getSession } from '../../db/sessions.js';
 import type { OutboundGuardDecision, OutboundSend } from '../../delivery.js';
 import { isRecord, normalizePrincipalEmail } from '../../gws-ea/validation.js';
 import type { ChatMember } from '../gws-ea-chats/roster.js';
 import { EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID } from '../gws-ea-inbox/runtime.js';
 import { resolveAudience } from '../gws-ea-privacy/audience.js';
 import { linkTargets, messageStrings } from '../gws-ea-privacy/outbound.js';
-import { listPrincipalAddresses } from '../gws-ea-profile/db.js';
+import { listPrincipalAddresses, readMainAgentGroupId } from '../gws-ea-profile/db.js';
 import { mountCovers, normalizeWebPathname, principalPages } from '../gws-ea-web/mounts.js';
 import { principalPageUrl } from '../gws-ea-web/page-link.js';
 import { readWebPolicy, type WebPolicyFile } from '../gws-ea-web/policy.js';
@@ -19,6 +20,8 @@ interface ArtifactLinkCheckRequest {
   readonly terminalCardEdit?: boolean;
   /** True only when the outbound message originated on the host (`send.sourceSessionId === undefined`). */
   readonly hostAuthored?: boolean;
+  /** True when the outbound message originated from the assistant's main agent group. */
+  readonly sourceIsMain?: boolean;
 }
 type ArtifactLinkCheck = { readonly allowed: true } | { readonly allowed: false; readonly reason: string };
 const URLS = /https?:\/\/[^\s<>"'`\\]+/giu;
@@ -108,6 +111,7 @@ export async function checkArtifactLinksOpenable(request: ArtifactLinkCheckReque
         (await page.allowSubpathLink(url.pathname, {
           ...(request.terminalCardEdit === true ? { terminalCardEdit: true } : {}),
           ...(request.hostAuthored === true ? { hostAuthored: true } : {}),
+          ...(request.sourceIsMain === true ? { sourceIsMain: true } : {}),
         }));
       if (!principalOnly || (written !== exact && !canonicalSubpathAllowed))
         return {
@@ -219,11 +223,17 @@ export async function judgeArtifactSend(send: OutboundSend): Promise<OutboundGua
         : [];
     audience = await artifactAudienceForMembers(members);
   }
+  let sourceIsMain = false;
+  if (send.sourceSessionId !== undefined && (await getDb().hasTable('gws_ea_profile'))) {
+    const [sourceSession, mainGroupId] = await Promise.all([getSession(send.sourceSessionId), readMainAgentGroupId()]);
+    sourceIsMain = Boolean(sourceSession && mainGroupId && sourceSession.agent_group_id === mainGroupId);
+  }
   const checked = await checkArtifactLinksOpenable({
     texts,
     ...audience,
     ...(isTerminalApprovalCardEdit(send) ? { terminalCardEdit: true } : {}),
     ...(send.sourceSessionId === undefined ? { hostAuthored: true } : {}),
+    ...(sourceIsMain ? { sourceIsMain: true } : {}),
   });
   return checked.allowed ? { effect: 'allow' } : { effect: 'refuse', reason: checked.reason };
 }

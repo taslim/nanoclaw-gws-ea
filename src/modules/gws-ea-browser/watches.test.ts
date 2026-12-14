@@ -546,7 +546,7 @@ describe('watch persistence, claims, and approval flows', () => {
       expiresAt: bounds.until,
     });
     await getDb().run(
-      "INSERT INTO gws_ea_browser_site_leases VALUES('resy.com',?,'active',?)",
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES('resy.com',?,'active',?)",
       jobId,
       new Date().toISOString(),
     );

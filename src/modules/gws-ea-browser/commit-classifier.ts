@@ -1,7 +1,8 @@
 import { captureBrowserDiagnosticRefusal, withoutBrowserDiagnosticRefusals } from './diagnostics.js';
 import type { ElementHandle, Frame, Page, Request } from 'playwright-core';
-import { getDomain } from 'tldts';
 import { SiteLeaseStore } from './leases.js';
+import { registrableSite } from './navigation-guard.js';
+export { registrableSite } from './navigation-guard.js';
 import { documentGate, type CapturedHold, type HeldRequest, type PausedDocument } from './document-gate.js';
 import {
   pageTargetId,
@@ -367,14 +368,6 @@ export async function hasPageSubmissionHold(page: Page): Promise<boolean> {
   const existing = navigationGuards.get(page);
   if (!existing) return false;
   return (await existing).hasSubmissionHold();
-}
-
-/** The registrable domain an address belongs to, or undefined for anything but a public HTTP(S) address. */
-export function registrableSite(raw: string): string | undefined {
-  if (!URL.canParse(raw)) return undefined;
-  const url = new URL(raw);
-  if (!['http:', 'https:'].includes(url.protocol)) return undefined;
-  return getDomain(url.hostname, { allowPrivateDomains: true }) ?? undefined;
 }
 
 /**

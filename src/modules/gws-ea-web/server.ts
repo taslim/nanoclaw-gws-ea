@@ -194,7 +194,7 @@ function sandboxedOpaque(csp: readonly string[]): boolean {
  * An authored-content response without an opaque-origin sandbox is dropped before any byte is sent, whatever its
  * status: a browser runs an error document's scripts too.
  */
-function requireSandbox(response: ServerResponse, mount: ArtifactReadersMount): void {
+function requireSandbox(response: ServerResponse, mount: ArtifactReadersMount | PrincipalPageMount): void {
   const writeHead = response.writeHead.bind(response);
   response.writeHead = ((
     statusCode: number,
@@ -242,7 +242,10 @@ export function createWebHandler(
           .then((verified) => {
             if (!verified) finish(response, 404);
             else if (!allowed) finish(response, 405);
-            else listener(request, response);
+            else {
+              if (mount.authoredContent?.(pathname)) requireSandbox(response, mount);
+              listener(request, response);
+            }
           })
           .catch((_error: unknown) => {
             if (response.headersSent) response.destroy();

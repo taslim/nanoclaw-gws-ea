@@ -1,11 +1,15 @@
+import vm from 'node:vm';
 import type { Page } from 'playwright-core';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import * as controlFacts from './control-facts.js';
 import {
+  ControlFactsUnavailableError,
   hasProcessorHint,
   hostedCheckoutHost,
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
+  PAGE_VOCABULARY,
   paymentDestinationSitesForCardFrames,
 } from './control-facts.js';
 import type { HeldRequest } from './document-gate.js';
@@ -21,6 +25,8 @@ import {
   registerPageRedaction,
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
+  scrubTakeoverSecretInputs,
+  scrubTakeoverSecretInputsAcrossPages,
 } from './page-privacy.js';
 import {
   createPlacedHold,
@@ -643,5 +649,407 @@ describe('holdOnPaymentDestinations request & document enforcement', () => {
         'stripe.com',
       ),
     ).toBe(true);
+  });
+});
+
+describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubbing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('matches sensitive takeover field tokens without matching shipping_address via pin substring', () => {
+    for (const safe of ['shipping_address', 'shipping', 'shopping_cart', 'pinning_note', 'opinion']) {
+      expect(PAGE_VOCABULARY.takeoverSecretHint.test(safe), safe).toBe(false);
+    }
+    for (const sensitive of [
+      'pin',
+      'user_pin',
+      'atm-pin',
+      'Enter PIN',
+      'password',
+      'user_passcode',
+      'passphrase',
+      'otp',
+      'one_time_code',
+      '2fa',
+      'mfa_token',
+      'ssn',
+      'routing_number',
+      'account_number',
+      'account_num',
+      'security_code',
+    ]) {
+      expect(PAGE_VOCABULARY.takeoverSecretHint.test(sensitive), sensitive).toBe(true);
+    }
+  });
+
+  it('uses isolated scrub results, marks unreadableFrame when clearing fails or loader read fails, and rethrows programming errors', async () => {
+    const page1 = fakePage('loader-clear');
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['s3cr3t-shadow'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const cleared = await scrubTakeoverSecretInputs(page1);
+    expect(cleared).toEqual({ scrubbedCount: 1, unreadableFrame: false, permanentlyTainted: true });
+    expect(redactPageText(page1, 'val=s3cr3t-shadow')).toBe('val=[redacted]');
+    expect(await pageMayShowSecret(page1)).toBe(true);
+
+    // When a detected field stays non-empty after clear attempt, unreadableFrame is true so caller closes the page.
+    const page2 = fakePage('loader-stuck');
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['stuck-secret'],
+      clearedCount: 0,
+      allCleared: false,
+    });
+    const stuck = await scrubTakeoverSecretInputs(page2);
+    expect(stuck).toEqual({ scrubbedCount: 0, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(page2, 'val=stuck-secret')).toBe('val=[redacted]');
+
+    // When loader tree read fails with a CDP error after secret discovery, recover via unreadableFrame without throwing.
+    const cdpFailPage = {
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {
+            throw new Error('Protocol error (Page.getFrameTree): Target closed');
+          },
+          once: () => undefined,
+          detach: async () => undefined,
+        }),
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: ['cdp-secret'],
+      clearedCount: 1,
+      allCleared: true,
+    });
+    const recovered = await scrubTakeoverSecretInputs(cdpFailPage);
+    expect(recovered).toEqual({ scrubbedCount: 1, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(cdpFailPage, 'cdp-secret')).toBe('[redacted]');
+    // Unbound secret remains tracked because loader binding failed.
+    expect(await pageMayShowSecret(cdpFailPage)).toBe(true);
+
+    // Genuine programming errors from loader lookup are never swallowed as unreadableFrame.
+    const bugPage = {
+      context: () => ({
+        newCDPSession: async () => {
+          throw new TypeError('unexpected null deref');
+        },
+      }),
+      once: () => undefined,
+      frames: () => [],
+      url: () => 'https://merchant.example/login',
+    } as unknown as Page;
+    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+      values: [],
+      clearedCount: 0,
+      allCleared: true,
+    });
+    await expect(scrubTakeoverSecretInputs(bugPage)).rejects.toThrow(TypeError);
+  });
+
+  it('scrubs every live tab across an errand via scrubTakeoverSecretInputsAcrossPages', async () => {
+    const tab1 = Object.assign(fakePage('loader-tab-1'), { isClosed: () => false });
+    const tab2 = Object.assign(fakePage('loader-tab-2'), { isClosed: () => false });
+    const brokenTab = Object.assign(fakePage('loader-tab-3'), { isClosed: () => false });
+    const closedTab = Object.assign(fakePage('loader-tab-4'), { isClosed: () => true });
+
+    const spy = vi.spyOn(controlFacts, 'scrubPageSecretFields').mockImplementation(async (page) => {
+      if (page === tab1) return { values: [], clearedCount: 0, allCleared: true };
+      if (page === tab2) return { values: ['secondary-tab-pw'], clearedCount: 1, allCleared: true };
+      throw new ControlFactsUnavailableError();
+    });
+
+    const result = await scrubTakeoverSecretInputsAcrossPages([tab1, tab2, tab2, brokenTab, closedTab]);
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(result).toEqual({ scrubbedCount: 1, unreadableFrame: true, permanentlyTainted: true });
+    expect(redactPageText(tab2, 'pw=secondary-tab-pw')).toBe('pw=[redacted]');
+  });
+
+  it('scrubs sensitive multi-selects with empty leading option, checks remaining selected options, and resolves aria-labelledby hints', async () => {
+    interface MockElementConfig {
+      readonly backendNodeId: number;
+      readonly localName: 'input' | 'select';
+      readonly attrs?: Record<string, string>;
+      readonly value?: string;
+      readonly options?: Array<{ value: string; selected: boolean; sticky?: boolean }>;
+    }
+
+    function createIsolatedScrubPage(
+      elementsById: Record<string, { textContent: string }>,
+      configs: readonly MockElementConfig[],
+    ): {
+      readonly page: Page;
+      readonly fieldMap: Map<number, Record<string, unknown>>;
+    } {
+      const sandbox = vm.createContext({
+        Object,
+        Array,
+        Set,
+        Map,
+        RegExp,
+        Boolean,
+        String,
+        Number,
+      });
+      vm.runInContext(
+        `
+        class MockRoot {
+          constructor(byId) { this._byId = byId; }
+          getElementById(id) { return this._byId[id] || null; }
+        }
+        class Element {
+          constructor(attrs = {}, root = null) {
+            this._attrs = { ...attrs };
+            this._root = root;
+            this.id = attrs.id || '';
+            this.name = attrs.name || '';
+            this.labels = [];
+            this.textContent = '';
+          }
+          getAttribute(name) { return Object.prototype.hasOwnProperty.call(this._attrs, name) ? this._attrs[name] : null; }
+          getRootNode() { return this._root; }
+          checkVisibility() { return true; }
+        }
+        class HTMLElement extends Element {}
+        class HTMLInputElement extends HTMLElement {
+          constructor(attrs = {}, value = '', root = null) {
+            super(attrs, root);
+            this.type = attrs.type || 'text';
+            this.inputMode = attrs.inputmode || '';
+            this.maxLength = -1;
+            this._value = value;
+          }
+          get value() { return this._value; }
+          set value(next) { this._value = String(next); }
+        }
+        class HTMLTextAreaElement extends HTMLElement {
+          constructor(attrs = {}, value = '', root = null) {
+            super(attrs, root);
+            this._value = value;
+          }
+          get value() { return this._value; }
+          set value(next) { this._value = String(next); }
+        }
+        class HTMLOptionElement extends HTMLElement {
+          constructor(value, selected, sticky = false) {
+            super({});
+            this._value = value;
+            this._selected = selected;
+            this._sticky = sticky;
+          }
+          get value() { return this._value; }
+          get selected() { return this._selected; }
+          set selected(next) { if (!this._sticky) this._selected = Boolean(next); }
+        }
+        class HTMLSelectElement extends HTMLElement {
+          constructor(attrs = {}, options = [], root = null) {
+            super(attrs, root);
+            this.multiple = Boolean(attrs.multiple);
+            this._options = options;
+          }
+          get options() { return this._options; }
+          get selectedIndex() { return this._options.findIndex((o) => o._selected); }
+          set selectedIndex(idx) {
+            if (idx === -1) {
+              for (const option of this._options) {
+                if (!option._sticky) option._selected = false;
+              }
+            }
+          }
+          get value() {
+            const first = this._options.find((o) => o._selected);
+            return first ? first._value : '';
+          }
+        }
+        class HTMLButtonElement extends HTMLElement {}
+        class HTMLFieldSetElement extends HTMLElement {}
+        class HTMLFormElement extends HTMLElement {}
+        class HTMLOutputElement extends HTMLElement {}
+        class HTMLObjectElement extends HTMLElement {}
+        class HTMLAnchorElement extends HTMLElement {}
+        class HTMLAreaElement extends HTMLElement {}
+        class HTMLDialogElement extends HTMLElement {}
+        class HTMLLabelElement extends HTMLElement {}
+        class HTMLLegendElement extends HTMLElement {}
+        class HTMLScriptElement extends HTMLElement {}
+        class HTMLStyleElement extends HTMLElement {}
+        class HTMLIFrameElement extends HTMLElement {}
+        class ShadowRoot {}
+        class Text {}
+        globalThis.Element = Element;
+        globalThis.HTMLElement = HTMLElement;
+        globalThis.HTMLInputElement = HTMLInputElement;
+        globalThis.HTMLTextAreaElement = HTMLTextAreaElement;
+        globalThis.HTMLOptionElement = HTMLOptionElement;
+        globalThis.HTMLSelectElement = HTMLSelectElement;
+        globalThis.HTMLButtonElement = HTMLButtonElement;
+        globalThis.HTMLFieldSetElement = HTMLFieldSetElement;
+        globalThis.HTMLFormElement = HTMLFormElement;
+        globalThis.HTMLOutputElement = HTMLOutputElement;
+        globalThis.HTMLObjectElement = HTMLObjectElement;
+        globalThis.HTMLAnchorElement = HTMLAnchorElement;
+        globalThis.HTMLAreaElement = HTMLAreaElement;
+        globalThis.HTMLDialogElement = HTMLDialogElement;
+        globalThis.HTMLLabelElement = HTMLLabelElement;
+        globalThis.HTMLLegendElement = HTMLLegendElement;
+        globalThis.HTMLScriptElement = HTMLScriptElement;
+        globalThis.HTMLStyleElement = HTMLStyleElement;
+        globalThis.HTMLIFrameElement = HTMLIFrameElement;
+        globalThis.ShadowRoot = ShadowRoot;
+        globalThis.Text = Text;
+        globalThis.MockRoot = MockRoot;
+        globalThis.document = { documentElement: new HTMLElement(), body: new HTMLElement() };
+        globalThis.window = globalThis;
+        `,
+        sandbox,
+      );
+
+      const makeRoot = vm.runInContext('(byId) => new MockRoot(byId)', sandbox) as (
+        byId: Record<string, { textContent: string }>,
+      ) => unknown;
+      const makeInput = vm.runInContext(
+        '(attrs, value, root) => new HTMLInputElement(attrs, value, root)',
+        sandbox,
+      ) as (attrs: Record<string, string>, value: string, root: unknown) => Record<string, unknown>;
+      const makeOption = vm.runInContext(
+        '(value, selected, sticky) => new HTMLOptionElement(value, selected, sticky)',
+        sandbox,
+      ) as (value: string, selected: boolean, sticky: boolean) => unknown;
+      const makeSelect = vm.runInContext(
+        '(attrs, options, root) => new HTMLSelectElement(attrs, options, root)',
+        sandbox,
+      ) as (attrs: Record<string, string>, options: unknown[], root: unknown) => Record<string, unknown>;
+
+      const root = makeRoot(elementsById);
+      const fieldMap = new Map<number, Record<string, unknown>>();
+      const objectsById = new Map<string, unknown>();
+      for (const cfg of configs) {
+        const node =
+          cfg.localName === 'select'
+            ? makeSelect(
+                cfg.attrs ?? {},
+                (cfg.options ?? []).map((opt) => makeOption(opt.value, opt.selected, Boolean(opt.sticky))),
+                root,
+              )
+            : makeInput(cfg.attrs ?? {}, cfg.value ?? '', root);
+        fieldMap.set(cfg.backendNodeId, node);
+      }
+
+      const mainFrame = { isDetached: () => false };
+      const session = {
+        send: async (method: string, params: Record<string, unknown> = {}) => {
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: 'frame-1', loaderId: 'loader-1', url: 'https://merchant.example/' } } };
+          }
+          if (method === 'Page.createIsolatedWorld') {
+            return { executionContextId: 101 };
+          }
+          if (method === 'Runtime.evaluate') {
+            const value: unknown = vm.runInContext(String(params.expression), sandbox);
+            return { result: { value } };
+          }
+          if (method === 'DOM.getDocument') {
+            return {
+              root: {
+                backendNodeId: 1,
+                localName: 'html',
+                children: configs.map((cfg) => ({ backendNodeId: cfg.backendNodeId, localName: cfg.localName })),
+              },
+            };
+          }
+          if (method === 'DOM.resolveNode') {
+            const backendNodeId = Number(params.backendNodeId);
+            const objectId = `obj-${backendNodeId}`;
+            objectsById.set(objectId, fieldMap.get(backendNodeId));
+            return { object: { objectId } };
+          }
+          if (method === 'Runtime.callFunctionOn') {
+            const fn = vm.runInContext(`(${String(params.functionDeclaration)})`, sandbox) as (
+              ...args: unknown[]
+            ) => unknown;
+            const rawArgs = (params.arguments as Array<{ value?: unknown; objectId?: string }>) ?? [];
+            const resolvedArgs = rawArgs.map((arg) =>
+              arg.objectId !== undefined ? objectsById.get(arg.objectId) : arg.value,
+            );
+            return { result: { value: fn(...resolvedArgs) } };
+          }
+          return {};
+        },
+        detach: async () => undefined,
+      };
+      const page = {
+        mainFrame: () => mainFrame,
+        frames: () => [mainFrame],
+        context: () => ({ newCDPSession: async () => session }),
+      } as unknown as Page;
+      return { page, fieldMap };
+    }
+
+    // 1. Multi-select with empty first selected option + non-empty later selected options, plus aria-labelledby "Security code" vs "Shipping address".
+    const { page, fieldMap } = createIsolatedScrubPage(
+      {
+        'sec-lbl': { textContent: 'Security code' },
+        'ship-lbl': { textContent: 'Shipping address' },
+      },
+      [
+        {
+          backendNodeId: 10,
+          localName: 'select',
+          attrs: { name: 'cc-exp-month', multiple: 'true' },
+          options: [
+            { value: '', selected: true },
+            { value: '09-secret', selected: true },
+            { value: '12-secret', selected: true },
+          ],
+        },
+        {
+          backendNodeId: 11,
+          localName: 'input',
+          attrs: { type: 'text', 'aria-labelledby': 'sec-lbl' },
+          value: '8842',
+        },
+        {
+          backendNodeId: 12,
+          localName: 'input',
+          attrs: { type: 'text', name: 'shipping_address', 'aria-labelledby': 'ship-lbl' },
+          value: '123 Main St',
+        },
+      ],
+    );
+
+    const scrubbed = await controlFacts.scrubPageSecretFields(page);
+    expect(scrubbed).toEqual({
+      values: ['09-secret', '12-secret', '8842'],
+      clearedCount: 2,
+      allCleared: true,
+    });
+    const selectEl = fieldMap.get(10) as { options: Array<{ selected: boolean }>; selectedIndex: number };
+    expect(selectEl.options.every((opt) => !opt.selected)).toBe(true);
+    expect(selectEl.selectedIndex).toBe(-1);
+    expect((fieldMap.get(11) as { value: string }).value).toBe('');
+    expect((fieldMap.get(12) as { value: string }).value).toBe('123 Main St');
+
+    // 2. Sticky later selected option behind an empty first option must fail verification (allCleared: false).
+    const stickyHarness = createIsolatedScrubPage({}, [
+      {
+        backendNodeId: 20,
+        localName: 'select',
+        attrs: { name: 'user_pin', multiple: 'true' },
+        options: [
+          { value: '', selected: true },
+          { value: 'sticky-9999', selected: true, sticky: true },
+        ],
+      },
+    ]);
+    const stickyResult = await controlFacts.scrubPageSecretFields(stickyHarness.page);
+    expect(stickyResult).toEqual({
+      values: ['sticky-9999'],
+      clearedCount: 0,
+      allCleared: false,
+    });
   });
 });

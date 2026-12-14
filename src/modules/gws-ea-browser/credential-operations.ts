@@ -67,7 +67,7 @@ import {
   type CredentialEvidence,
 } from './credential-types.js';
 import { assertBrowserSecretDiagnosticsSafe, settleFilledSecrets } from './fill.js';
-import { SiteLeaseStore } from './leases.js';
+import { resolveJobIdentityContext, SiteLeaseStore } from './leases.js';
 import {
   BrowserRefError,
   disposeBrowserRefs,
@@ -942,7 +942,8 @@ async function boundStep(
 
 /** The bound group's site, leased to this job before anything is filled. */
 async function leaseSite(context: BrowserExecutionContext, group: CredentialGroup): Promise<void> {
-  const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, group.frame.url());
+  const identityContext = await resolveJobIdentityContext(context.store.db, context.job.id);
+  const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, group.frame.url(), identityContext);
   await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:credential-lease`);
   if (!lease.acquired) throw new BrowserSiteBusyError();
 }

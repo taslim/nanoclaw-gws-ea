@@ -62,10 +62,10 @@ export function buildChromeLaunch(input: ChromeLaunchInput & { debuggerPort: num
       '--disable-background-timer-throttling',
       `--proxy-server=${input.proxyUrl}`,
       '--proxy-bypass-list=<-loopback>',
+      '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
       '--disable-quic',
       '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
       '--deny-permission-prompts',
-      '--block-new-web-contents',
       '--noerrdialogs',
       '--disable-session-crashed-bubble',
       '--disable-sync',
@@ -113,7 +113,6 @@ export async function prepareChromeProfile(paths: BrowserPaths): Promise<void> {
       geolocation: 2,
       media_stream_mic: 2,
       media_stream_camera: 2,
-      popups: 2,
       // File System Access pickers open a native panel that chooser interception never sees.
       // Verified on Chrome 155: blocked, both pickers reject with NotAllowedError before any panel.
       file_system_read_guard: 2,

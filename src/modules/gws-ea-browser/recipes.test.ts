@@ -11,7 +11,7 @@ import { createServer, type Server } from 'node:http';
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
 import { closeDb, initDb } from '../../db/connection.js';
 import { BrowserStore } from './db.js';
-import { browserRecipesMigration, browserSiteLeasesMigration } from './migration.js';
+import { browserRecipesMigration, browserSiteLeasesMigration, browserSiteLeasesProfileMigration } from './migration.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { executeBrowserBatch } from './executor.js';
 
@@ -190,6 +190,7 @@ describe.skipIf(!chromePath)('recorded recipes in native Chrome', { timeout: 30_
       "CREATE TABLE gws_ea_browser_jobs(id TEXT PRIMARY KEY); INSERT INTO gws_ea_browser_jobs VALUES('job-1');",
     );
     await browserSiteLeasesMigration.up(db);
+    await browserSiteLeasesProfileMigration.up(db);
     await browserRecipesMigration.up(db);
     await db.exec('CREATE TABLE gws_ea_browser_requests(answer_json TEXT,job_id TEXT,started_at TEXT,action TEXT)');
     browserContext = await browser.newContext();

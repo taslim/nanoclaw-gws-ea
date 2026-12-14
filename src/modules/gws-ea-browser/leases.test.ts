@@ -13,7 +13,12 @@ import {
   SiteLeaseStore,
   takeoverSiteHeldByOther,
 } from './leases.js';
-import { browserSiteLeasesMigration, browserTakeoverMigration, browserTakeoverStopKindMigration } from './migration.js';
+import {
+  browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
+  browserTakeoverMigration,
+  browserTakeoverStopKindMigration,
+} from './migration.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import * as loginStores from './login-store.js';
 import { testLoginStore } from './testing/login-store.js';
@@ -26,6 +31,7 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'browser-leases-'));
   db = new SqliteDriver(new Database(path.join(root, 'leases.db')));
   await browserSiteLeasesMigration.up(db);
+  await browserSiteLeasesProfileMigration.up(db);
   const fixture = testLoginStore(path.join(root, 'browser'));
   vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(fixture.store);
   attempts = new CredentialAttempts({ store: fixture.store });
@@ -39,18 +45,28 @@ afterEach(async () => {
 });
 
 describe('persistent browser site leases', () => {
-  it('serializes a registrable domain but runs different domains concurrently', async () => {
-    expect(await leases.acquire('first', 'https://shop.example.co.uk/')).toMatchObject({
+  it('serializes a registrable domain within a profile, isolates assistant vs principal, and exempts ephemeral guest', async () => {
+    expect(await leases.acquire('first', 'https://shop.example.co.uk/', 'principal')).toMatchObject({
       acquired: true,
       site: 'example.co.uk',
     });
-    expect(await leases.acquire('second', 'https://www.example.co.uk/')).toMatchObject({
+    expect(await leases.acquire('second', 'https://www.example.co.uk/', 'principal')).toMatchObject({
       acquired: false,
       site: 'example.co.uk',
     });
-    expect(await leases.acquire('second', 'https://another.example/')).toMatchObject({ acquired: true });
-    expect(await leases.release('first')).toEqual(['second']);
-    expect(await leases.acquire('second', 'https://www.example.co.uk/')).toMatchObject({ acquired: true });
+    // Assistant profile holds an independent lease namespace on the exact same domain.
+    expect(await leases.acquire('assistant-1', 'https://www.example.co.uk/', 'assistant')).toMatchObject({
+      acquired: true,
+      site: 'example.co.uk',
+    });
+    // Ephemeral guest contexts bypass persistent site leases completely.
+    expect(await leases.acquire('guest-1', 'https://www.example.co.uk/', 'guest')).toMatchObject({
+      acquired: true,
+      site: 'example.co.uk',
+    });
+    expect(await leases.acquire('second', 'https://another.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.release('first', undefined, undefined, 'principal')).toEqual(['second']);
+    expect(await leases.acquire('second', 'https://www.example.co.uk/', 'principal')).toMatchObject({ acquired: true });
   });
   it('releases idle leases when a job waits elsewhere but retains purchase holds', async () => {
     await leases.acquire('first', 'https://alpha.example/');
@@ -386,5 +402,103 @@ describe('persistent browser site leases', () => {
       expect(await leases.owned('first', 'late.example')).toBe(false);
       expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'first'")).toEqual([]);
     });
+  });
+
+  it('releases assistant leases and wakes assistant waiters when identityContext is omitted while keeping explicit contexts isolated', async () => {
+    expect(await leases.acquire('asst-1', 'https://tickets.example/', 'assistant')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('asst-waiter', 'https://tickets.example/', 'assistant')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.acquire('prin-1', 'https://tickets.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('prin-waiter', 'https://tickets.example/', 'principal')).toMatchObject({
+      acquired: false,
+    });
+
+    // Explicit principal release leaves assistant lease untouched.
+    expect(await leases.release('asst-1', 'tickets.example', undefined, 'principal')).toEqual([]);
+    expect(await leases.owned('asst-1', 'tickets.example', 'assistant')).toBe(true);
+
+    // Omitting identityContext releases assistant leases and wakes assistant waiters without touching principal.
+    expect(await leases.release('asst-1')).toEqual(['asst-waiter']);
+    expect(await leases.owned('asst-1', 'tickets.example', 'assistant')).toBe(false);
+    expect(await leases.owned('prin-1', 'tickets.example', 'principal')).toBe(true);
+
+    // releaseNonPurchaseSites with omitted identityContext releases assistant non-purchase leases too.
+    expect(await leases.acquire('asst-waiter', 'https://tickets.example/', 'assistant')).toMatchObject({
+      acquired: true,
+    });
+    expect(await leases.acquire('asst-2', 'https://tickets.example/', 'assistant')).toMatchObject({ acquired: false });
+    expect(await leases.releaseNonPurchaseSites('asst-waiter', ['tickets.example'])).toEqual(['asst-2']);
+    expect(await leases.owned('asst-waiter', 'tickets.example', 'assistant')).toBe(false);
+
+    // Omitting identityContext deduplicates waiters woken across both persistent contexts for the same job.
+    expect(await leases.acquire('dual-owner', 'https://both.example/', 'assistant')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('dual-owner', 'https://both.example/', 'principal')).toMatchObject({ acquired: true });
+    expect(await leases.acquire('shared-waiter', 'https://both.example/', 'assistant')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.acquire('shared-waiter', 'https://both.example/', 'principal')).toMatchObject({
+      acquired: false,
+    });
+    expect(await leases.release('dual-owner')).toEqual(['shared-waiter']);
+  });
+
+  it('derives assistant and guest identity contexts from gws_ea_browser_errands when acquire omits identityContext', async () => {
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_errands (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL UNIQUE,
+        identity_context TEXT NOT NULL
+      );
+    `);
+    await db.run(
+      "INSERT INTO gws_ea_browser_errands (id, thread_id, identity_context) VALUES ('errand-asst', 'thread-asst', 'assistant')",
+    );
+    await db.run(
+      "INSERT INTO gws_ea_browser_errands (id, thread_id, identity_context) VALUES ('errand-prin', 'thread-prin', 'principal')",
+    );
+    await db.run(
+      "INSERT INTO gws_ea_browser_errands (id, thread_id, identity_context) VALUES ('errand-guest', 'thread-guest', 'guest')",
+    );
+
+    // Principal holds the site in the principal namespace.
+    expect(await leases.acquire('thread-prin', 'https://shop.example/checkout')).toMatchObject({
+      acquired: true,
+      site: 'shop.example',
+    });
+
+    // Assistant errand omitting identityContext acquires in the assistant namespace without colliding with principal.
+    expect(await leases.acquire('thread-asst', 'https://shop.example/checkout')).toMatchObject({
+      acquired: true,
+      site: 'shop.example',
+    });
+    expect(await leases.owned('thread-asst', 'shop.example', 'assistant')).toBe(true);
+    expect(await leases.owned('thread-asst', 'shop.example', 'principal')).toBe(false);
+
+    // Release principal and verify assistant lease does NOT block another principal errand on the same site.
+    await leases.release('thread-prin', 'shop.example', undefined, 'principal');
+    expect(await leases.acquire('other-principal-job', 'https://shop.example/checkout')).toMatchObject({
+      acquired: true,
+      site: 'shop.example',
+    });
+    expect(await leases.owned('other-principal-job', 'shop.example', 'principal')).toBe(true);
+    expect(await leases.owned('thread-asst', 'shop.example')).toBe(true);
+
+    // markIdle and holdForPurchase also resolve the assistant namespace automatically.
+    await leases.markIdle('thread-asst', 'shop.example');
+    await leases.holdForPurchase('thread-asst', 'shop.example');
+    expect(
+      await db.get<{ identity_context: string; state: string }>(
+        "SELECT identity_context, state FROM gws_ea_browser_site_leases WHERE job_id = 'thread-asst' AND site = 'shop.example'",
+      ),
+    ).toEqual({ identity_context: 'assistant', state: 'purchase' });
+
+    // Guest errand omitting identityContext bypasses persistent leases completely.
+    expect(await leases.acquire('thread-guest', 'https://shop.example/checkout')).toMatchObject({
+      acquired: true,
+      site: 'shop.example',
+    });
+    expect(await db.all("SELECT * FROM gws_ea_browser_site_leases WHERE job_id = 'thread-guest'")).toEqual([]);
+    expect(await db.all("SELECT * FROM gws_ea_browser_site_waiters WHERE job_id = 'thread-guest'")).toEqual([]);
   });
 });

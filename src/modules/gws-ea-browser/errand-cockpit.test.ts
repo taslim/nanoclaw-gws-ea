@@ -1,0 +1,4964 @@
+import { EventEmitter } from 'node:events';
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import type { CDPSession, Dialog, FileChooser, Page } from 'playwright-core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocket, WebSocketServer } from 'ws';
+
+import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
+import { createPendingApproval, getPendingApproval } from '../../db/sessions.js';
+import '../gws-ea-profile/index.js';
+import './index.js';
+import { readShell } from '../gws-ea-web/kit/index.js';
+import type { WebPolicyFile } from '../gws-ea-web/policy.js';
+import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
+import * as loginStores from './login-store.js';
+import { ErrandControlCoordinator } from './errands.js';
+import { ErrandCockpitManager, errandCockpit } from './errand-cockpit-session.js';
+import {
+  abortErrandTakeoverClaim,
+  answerErrandDecision,
+  beginErrandTakeoverClaim,
+  claimErrandControlOnDevice,
+  configureErrandControlHooks,
+  configureTakeoverWebHost,
+  confirmErrandClaimWithPaymentCancel,
+  freezeErrandOnDisconnect,
+  handbackErrand,
+  openErrandDecision,
+  recoverBrowserErrandsOnStartup,
+  resetErrandControlHooks,
+  resolveErrandWebUrl,
+  resumeErrandControl,
+} from './takeover-approval.js';
+import { browserTakeoverWebMount } from './takeover-mount.js';
+import { BROWSER_JSON_FORMS_SCRIPT } from './takeover-page-view.js';
+import { createTakeoverPageHandler } from './takeover-page.js';
+import { takeoverSessions } from './takeover-session.js';
+import { claimTakeover, recordChallengeStop } from './takeover-store.js';
+import { testLoginStore } from './testing/login-store.js';
+import type { ErrandTabManager, ErrandTabSummary } from './windows.js';
+import {
+  buildEditingCommandParams,
+  buildKeyEventParams,
+  buildMouseButtonParams,
+  isAllowedEditingCommand,
+  resolveKeyDescriptor,
+} from './vendor/input-model.js';
+import { attachModalController } from './vendor/modal-state.js';
+
+const HOST = 'aya.example.com';
+const PRINCIPAL = 'morgan@example.com';
+const TINY_JPEG_B64 =
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
+
+interface FakeCdp extends EventEmitter {
+  readonly calls: Array<{ readonly method: string; readonly params?: unknown }>;
+  send: (method: string, params?: unknown) => Promise<Record<string, unknown>>;
+  detach: () => Promise<void>;
+}
+
+function makeFakePage(initialUrl = 'https://tickets.example/checkout'): {
+  readonly page: Page;
+  readonly cdp: FakeCdp;
+  readonly emitter: EventEmitter;
+  emitFrame: (seq?: number) => void;
+  setUrl: (nextUrl: string) => void;
+  setClosed: (closed: boolean) => void;
+} {
+  let currentUrl = initialUrl;
+  let closed = false;
+  const emitter = new EventEmitter();
+  const cdp = Object.assign(new EventEmitter(), {
+    calls: [] as Array<{ readonly method: string; readonly params?: unknown }>,
+    async send(method: string, params?: unknown): Promise<Record<string, unknown>> {
+      cdp.calls.push({ method, params });
+      if (method === 'Page.captureScreenshot') return { data: TINY_JPEG_B64 };
+      if (method === 'Page.getNavigationHistory') {
+        return { currentIndex: 0, entries: [{ id: 1, url: currentUrl }] };
+      }
+      return {};
+    },
+    async detach(): Promise<void> {
+      return undefined;
+    },
+  }) as FakeCdp;
+
+  const mainFrame = {};
+  const page = {
+    url: () => currentUrl,
+    isClosed: () => closed,
+    mainFrame: () => mainFrame,
+    frames: () => [mainFrame],
+    on: (ev: string, fn: (...args: unknown[]) => void) => emitter.on(ev, fn),
+    off: (ev: string, fn: (...args: unknown[]) => void) => emitter.off(ev, fn),
+    once: (ev: string, fn: (...args: unknown[]) => void) => emitter.once(ev, fn),
+    evaluate: vi.fn().mockResolvedValue(null),
+    context: () => ({
+      newCDPSession: async () => cdp as unknown as CDPSession,
+    }),
+    close: async () => {
+      closed = true;
+      emitter.emit('close');
+    },
+  } as unknown as Page;
+
+  let sessionId = 1;
+  return {
+    page,
+    cdp,
+    emitter,
+    emitFrame(customSessionId?: number) {
+      cdp.emit('Page.screencastFrame', {
+        data: TINY_JPEG_B64,
+        metadata: { deviceWidth: 1280, deviceHeight: 800 },
+        sessionId: customSessionId ?? sessionId++,
+      });
+    },
+    setUrl(nextUrl: string) {
+      currentUrl = nextUrl;
+      emitter.emit('framenavigated', mainFrame);
+    },
+    setClosed(next: boolean) {
+      closed = next;
+    },
+  };
+}
+
+interface HttpReply {
+  readonly status: number;
+  readonly headers: IncomingHttpHeaders;
+  readonly body: string;
+}
+
+function httpCall(
+  port: number,
+  options: {
+    readonly method?: string;
+    readonly path: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: Buffer | string;
+  },
+): Promise<HttpReply> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method: options.method ?? 'GET',
+        path: options.path,
+        headers: {
+          host: HOST,
+          ...options.headers,
+        },
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk: Buffer) => {
+          body += chunk.toString('utf8');
+        });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+      },
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) req.write(options.body);
+    req.end();
+  });
+}
+
+function makeMultipartBody(
+  boundary: string,
+  fields: Record<string, string>,
+  files: ReadonlyArray<{ readonly field?: string; readonly filename: string; readonly data: Buffer | string }>,
+): Buffer {
+  const parts: Buffer[] = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`, 'utf8'),
+    );
+  }
+  for (const file of files) {
+    parts.push(
+      Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="${file.field ?? 'file'}"; filename="${file.filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`,
+        'utf8',
+      ),
+    );
+    parts.push(Buffer.isBuffer(file.data) ? file.data : Buffer.from(file.data, 'utf8'));
+    parts.push(Buffer.from('\r\n', 'utf8'));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'));
+  return Buffer.concat(parts);
+}
+
+async function waitForMessage(
+  messages: unknown[],
+  predicate: (item: unknown) => boolean,
+  timeoutMs = 2_000,
+): Promise<unknown> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const found = messages.find(predicate);
+    if (found !== undefined) return found;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`Timed out waiting for WS message; received ${JSON.stringify(messages)}`);
+}
+
+describe('InputModel (vendored BSD-3 translation)', () => {
+  it('maps mouse, keyboard, and allowlisted editing commands cleanly without host clipboard access', () => {
+    expect(isAllowedEditingCommand('selectAll')).toBe(true);
+    expect(isAllowedEditingCommand('deleteWordBackward')).toBe(true);
+    expect(isAllowedEditingCommand('paste')).toBe(false);
+    expect(isAllowedEditingCommand('copy')).toBe(false);
+    expect(buildEditingCommandParams('deleteWordBackward')).toEqual({
+      type: 'keyDown',
+      commands: ['deleteWordBackward'],
+    });
+    const desc = resolveKeyDescriptor('a');
+    expect(desc).toEqual({ key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, text: 'a' });
+    expect(buildKeyEventParams('char', desc!, 8)).toMatchObject({
+      type: 'char',
+      text: 'a',
+      modifiers: 8,
+    });
+    expect(
+      buildMouseButtonParams({ type: 'mousePressed', x: 100, y: 200, button: 'left', buttons: 1, clickCount: 1 }),
+    ).toEqual({
+      type: 'mousePressed',
+      x: 100,
+      y: 200,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+  });
+});
+
+describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and Non-Live Views', () => {
+  let root: string;
+  let server: Server | undefined;
+  let port: number;
+  let coordinator: ErrandControlCoordinator;
+  let webPolicy: WebPolicyFile;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), 'gws-ea-cockpit-test-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    await db.run('INSERT INTO gws_ea_principal_addresses (email, added_at) VALUES (?, ?)', PRINCIPAL, now);
+    await db.run(
+      "UPDATE gws_ea_profile SET assistant_first_name = 'Juno', principal_first_name = 'Morgan', main_agent_group_id = 'main', principal_timezone = 'America/Los_Angeles' WHERE singleton = 1",
+    );
+    coordinator = new ErrandControlCoordinator(db);
+    configureTakeoverWebHost(async () => HOST);
+
+    webPolicy = {
+      schemaVersion: 1,
+      enabled: true,
+      hostname: HOST,
+      listenPort: 0,
+      accessIssuer: 'https://team.cloudflareaccess.com',
+      accessAud: 'aud',
+      cloudflare: { accountId: 'acc', applicationId: 'app', operatorConfigFile: path.join(root, 'cf.json') },
+    };
+
+    const pageHandler = createTakeoverPageHandler({
+      hostname: HOST,
+      identity: async (req) => {
+        const hdr = req.headers['cf-access-jwt-assertion'];
+        return typeof hdr === 'string' && hdr ? hdr : undefined;
+      },
+      stagingDir: path.join(root, 'staging'),
+      readShell: async () =>
+        readShell([
+          { ...browserTakeoverWebMount, path: '/', title: 'Home', icon: 'home', name: 'home' },
+          browserTakeoverWebMount,
+        ]),
+    });
+
+    const upgradeHandler = takeoverSessions.createUpgradeHandler(webPolicy);
+    server = createServer(pageHandler);
+    server.on('upgrade', (req, socket, head) => {
+      upgradeHandler.handle(req, socket, head, {
+        email: PRINCIPAL,
+        expiresAtMs: Date.now() + 60_000,
+      });
+    });
+
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP port');
+    port = address.port;
+  });
+
+  afterEach(async () => {
+    resetErrandControlHooks();
+    configureTakeoverWebHost(undefined);
+    await errandCockpit.closeAll();
+    await takeoverSessions.closeAll();
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = undefined;
+    }
+    await closeDb();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('supports two concurrent watch-only clients with immediate Chrome ack, Overlay.highlightRect, secret masking, and private-mode pause', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-watch-1',
+      threadId: 'thread-watch-1',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Tix Africa Checkout',
+      goal: 'Prepare bank transfer',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://tix.africa/checkout');
+    errandCockpit.attachErrand('errand-watch-1', fake.page);
+
+    const connectWs = async (mode = 'watch'): Promise<{ ws: WebSocket; msgs: unknown[]; bins: number[] }> => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-watch-1/ws?mode=${mode}`, {
+        headers: { host: HOST },
+      });
+      const msgs: unknown[] = [];
+      const bins: number[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) bins.push(Buffer.isBuffer(data) ? data.length : 1);
+        else msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return { ws, msgs, bins };
+    };
+
+    const viewer1 = await connectWs('watch');
+    const viewer2 = await connectWs('watch');
+
+    await waitForMessage(viewer1.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    await waitForMessage(viewer2.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+    // Chrome screencast frame is immediately acked without waiting on viewer send callbacks.
+    const origSend = WebSocket.prototype.send;
+    const heldViewerCallbacks: Array<() => void> = [];
+    const sendSpy = vi.spyOn(WebSocket.prototype, 'send').mockImplementation(function (
+      this: WebSocket,
+      data: unknown,
+      optionsOrCb?: unknown,
+      maybeCb?: unknown,
+    ) {
+      const isBinarySend =
+        Buffer.isBuffer(data) &&
+        typeof optionsOrCb === 'object' &&
+        optionsOrCb !== null &&
+        (optionsOrCb as { binary?: boolean }).binary === true &&
+        typeof maybeCb === 'function';
+      if (isBinarySend) {
+        const cb = maybeCb as (err?: Error) => void;
+        return (origSend as (...args: unknown[]) => void).call(this, data, optionsOrCb, (err?: Error) => {
+          heldViewerCallbacks.push(() => cb(err));
+        });
+      }
+      return (origSend as (...args: unknown[]) => void).call(this, data, optionsOrCb, maybeCb);
+    } as typeof WebSocket.prototype.send);
+
+    try {
+      fake.emitFrame(99);
+      // ACK for sessionId 99 must already have been sent to Chrome before any viewer send callback is released.
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Page.screencastFrameAck' && (c.params as { sessionId?: number })?.sessionId === 99,
+        ),
+      ).toBe(true);
+      const deadline = Date.now() + 500;
+      while (heldViewerCallbacks.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(heldViewerCallbacks.length).toBeGreaterThan(0);
+    } finally {
+      sendSpy.mockRestore();
+      for (const release of heldViewerCallbacks) release();
+    }
+
+    // Watch client input is dropped safely with a toast.
+    viewer1.ws.send(JSON.stringify({ type: 'pointerdown', x: 50, y: 50, button: 'left', clickCount: 1 }));
+    await waitForMessage(viewer1.msgs, (m) => (m as { code?: string }).code === 'watch_only');
+    expect(fake.cdp.calls.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(0);
+
+    // CDP Overlay.highlightRect works in Watch mode.
+    await errandCockpit.highlightWatchRect('errand-watch-1', { x: 10, y: 20, width: 120, height: 40 });
+    expect(fake.cdp.calls.some((c) => c.method === 'Overlay.highlightRect')).toBe(true);
+
+    // Secret-fill masking suppresses Watch frames (even when Chrome emits new frames) and notifies Watch clients.
+    errandCockpit.setSecretFillMask('errand-watch-1', true);
+    await waitForMessage(
+      viewer1.msgs,
+      (m) => (m as { type?: string; masked?: boolean }).type === 'mask' && (m as { masked?: boolean }).masked === true,
+    );
+    const viewer1BinsBeforeMask = viewer1.bins.length;
+    const viewer2BinsBeforeMask = viewer2.bins.length;
+    fake.emitFrame(100);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(viewer1.bins.length).toBe(viewer1BinsBeforeMask);
+    expect(viewer2.bins.length).toBe(viewer2BinsBeforeMask);
+
+    errandCockpit.setSecretFillMask('errand-watch-1', false);
+    await waitForMessage(
+      viewer1.msgs,
+      (m) => (m as { type?: string; masked?: boolean }).type === 'mask' && (m as { masked?: boolean }).masked === false,
+    );
+
+    // Entering private_mode pauses secondary viewers.
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+      onClearWatchOverlay: (id) => errandCockpit.clearWatchOverlay(id),
+    });
+    const claimRes = await beginErrandTakeoverClaim({ errandId: 'errand-watch-1', expectedEpoch: 1 });
+    expect(claimRes.status).toBe('claimed');
+    expect(fake.cdp.calls.some((c) => c.method === 'Overlay.hideHighlight')).toBe(true);
+
+    const controllerSock = await connectWs('control');
+    await waitForMessage(viewer1.msgs, (m) => (m as { pausedForPrivacy?: boolean }).pausedForPrivacy === true);
+
+    // Editing commands & IME text dispatch on control socket.
+    controllerSock.ws.send(JSON.stringify({ type: 'command', name: 'deleteWordBackward' }));
+    controllerSock.ws.send(JSON.stringify({ type: 'text', text: 'hello world' }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(fake.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(true);
+    expect(fake.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(true);
+
+    // Stale frame-age click is rejected with stale_frame toast.
+    controllerSock.ws.send(
+      JSON.stringify({
+        type: 'pointerdown',
+        x: 50,
+        y: 50,
+        button: 'left',
+        clickCount: 1,
+        frameCapturedAtMs: Date.now() - 60_000,
+      }),
+    );
+    await waitForMessage(controllerSock.msgs, (m) => (m as { code?: string }).code === 'stale_frame');
+
+    viewer1.ws.close();
+    viewer2.ws.close();
+    controllerSock.ws.close();
+  });
+
+  it('handles pre-press Link payment cancel/abort, post-press 3DS takeover, device eviction, disconnect freeze, and effect_state = unknown persistence', async () => {
+    const db = getDb();
+    const created = await coordinator.createErrand({
+      id: 'errand-pay-1',
+      threadId: 'thread-pay-1',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Concert Purchase',
+      goal: 'Buy 2 tickets',
+      identityContext: 'principal',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 20_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    // Seed parent job row for legacy payment_intents FK in PR 1.
+    const now = '2026-12-13T10:00:00.000Z';
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-pay-1', 'browser', NULL, 'thread-pay-1', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-pay-1', 'thread-pay-1', 'sess-pay-1', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-pre-1', 'errand-pay-1', 'req-1', 1, 'tix.africa', 'link', 'external', 'card',
+        'awaiting_approval', 0, 'idem-1', '{"currency":"NGN","totalText":"50,860"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+
+    const remoteCancel = vi.fn().mockResolvedValue({ cancelled: true });
+    const domClean = vi.fn().mockResolvedValue(undefined);
+    const evicted = vi.fn();
+    configureErrandControlHooks({
+      onCancelRemotePayment: remoteCancel,
+      onCleanPaymentDom: domClean,
+      onControlEvict: evicted,
+    });
+
+    // 1. Pre-press Link payment prompts confirm_cancel_payment.
+    const claim = await beginErrandTakeoverClaim({ errandId: 'errand-pay-1', expectedEpoch: 1 });
+    expect(claim.status).toBe('confirm_cancel_payment');
+    if (claim.status !== 'confirm_cancel_payment') throw new Error('expected confirm prompt');
+
+    // 2. Declining ("Keep Link payment") returns cleanly to agent.
+    const aborted = await abortErrandTakeoverClaim({
+      errandId: 'errand-pay-1',
+      expectedEpoch: claim.errand.control_epoch,
+    });
+    expect(aborted.ok).toBe(true);
+    if (aborted.ok) expect(aborted.errand.controller).toBe('agent');
+
+    // 3. Re-claim and confirm ("Cancel Link payment & take control").
+    const claim2 = await beginErrandTakeoverClaim({
+      errandId: 'errand-pay-1',
+      expectedEpoch: aborted.ok ? aborted.errand.control_epoch : 1,
+    });
+    expect(claim2.status).toBe('confirm_cancel_payment');
+    if (claim2.status !== 'confirm_cancel_payment') throw new Error('expected prompt');
+
+    const confirmed = await confirmErrandClaimWithPaymentCancel({
+      errandId: 'errand-pay-1',
+      expectedEpoch: claim2.errand.control_epoch,
+    });
+    expect(confirmed.status).toBe('claimed');
+    expect(remoteCancel).toHaveBeenCalledTimes(1);
+    expect(domClean).toHaveBeenCalledTimes(1);
+    if (confirmed.status !== 'claimed') throw new Error('expected claimed');
+
+    // 4. "Take control on this device" rotates control_epoch and evicts the live prior control WS with 4409 + replaced.
+    const fakePay = makeFakePage('https://tix.africa/pay');
+    errandCockpit.attachErrand('errand-pay-1', fakePay.page);
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+      onControlEvict: async (id, epoch) => {
+        evicted(id, epoch);
+        await errandCockpit.evictPriorController(id, epoch);
+      },
+    });
+    const priorWs = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-pay-1/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const priorMsgs: unknown[] = [];
+    const priorClose = new Promise<number>((resolve) => priorWs.once('close', (code) => resolve(code)));
+    priorWs.on('message', (data, isBinary) => {
+      if (!isBinary) priorMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      priorWs.once('open', () => resolve());
+      priorWs.once('error', reject);
+    });
+    await waitForMessage(
+      priorMsgs,
+      (m) =>
+        (m as { type?: string; role?: string }).type === 'errand_state' && (m as { role?: string }).role === 'control',
+    );
+
+    const promoted = await claimErrandControlOnDevice({
+      errandId: 'errand-pay-1',
+      expectedEpoch: confirmed.errand.control_epoch,
+    });
+    expect(promoted.ok).toBe(true);
+    if (!promoted.ok) throw new Error('expected promote');
+    expect(promoted.errand.control_epoch).toBe(confirmed.errand.control_epoch + 1);
+    expect(evicted).toHaveBeenCalledWith('errand-pay-1', promoted.errand.control_epoch);
+    await waitForMessage(priorMsgs, (m) => (m as { type?: string }).type === 'replaced');
+    expect(await priorClose).toBe(4409);
+
+    // 5. Disconnect transitions to principal_frozen (never returns to agent); Resume control returns to principal.
+    const frozen = await freezeErrandOnDisconnect({
+      errandId: 'errand-pay-1',
+      expectedEpoch: promoted.errand.control_epoch,
+    });
+    expect(frozen.ok).toBe(true);
+    if (!frozen.ok) throw new Error('expected freeze');
+    expect(frozen.errand.controller).toBe('principal_frozen');
+
+    const resumed = await resumeErrandControl({
+      errandId: 'errand-pay-1',
+      expectedEpoch: frozen.errand.control_epoch,
+    });
+    expect(resumed.ok).toBe(true);
+    if (!resumed.ok) throw new Error('expected resume');
+    expect(resumed.errand.controller).toBe('principal');
+
+    // 6. Handback with possibleSubmission persists effect_state = 'unknown' and enters reconciling.
+    const handedBack = await handbackErrand({
+      errandId: 'errand-pay-1',
+      expectedEpoch: resumed.errand.control_epoch,
+      mode: 'continue',
+      possibleSubmission: true,
+    });
+    expect(handedBack.ok).toBe(true);
+    if (!handedBack.ok) throw new Error('expected handback');
+    expect(handedBack.errand.controller).toBe('reconciling');
+    expect(handedBack.errand.effect_state).toBe('unknown');
+
+    // 7. Post-press committing payment allows scoped 3DS takeover without cancel prompt and sets effect_state = 'unknown' on escalation.
+    const created3ds = await coordinator.createErrand({
+      id: 'errand-pay-3ds',
+      threadId: 'thread-pay-3ds',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: '3DS Verification',
+      goal: 'Complete 3DS challenge',
+      identityContext: 'principal',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 20_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!created3ds.ok) throw new Error(created3ds.message);
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-pay-3ds', 'browser', NULL, 'thread-pay-3ds', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-pay-3ds', 'thread-pay-3ds', 'sess-pay-3ds', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-post-1', 'errand-pay-3ds', 'req-3ds', 1, 'tix.africa', 'link', 'external', 'card',
+        'committing', 0, 'idem-3ds', '{"currency":"NGN","totalText":"50,860"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+    const claim3ds = await beginErrandTakeoverClaim({ errandId: 'errand-pay-3ds', expectedEpoch: 1 });
+    expect(claim3ds.status).toBe('claimed');
+    if (claim3ds.status !== 'claimed') throw new Error('expected 3ds claimed');
+    expect(claim3ds.scoped3ds).toBe(true);
+    expect(claim3ds.errand.controller).toBe('principal');
+    const finished3ds = await handbackErrand({
+      errandId: 'errand-pay-3ds',
+      expectedEpoch: claim3ds.errand.control_epoch,
+      mode: 'finished',
+    });
+    expect(finished3ds.ok).toBe(true);
+
+    // Also verify pre-press race where remote cancel reports alreadySubmitted escalates to scoped 3DS + effect_state = 'unknown'.
+    const createdRace = await coordinator.createErrand({
+      id: 'errand-pay-race',
+      threadId: 'thread-pay-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Race Purchase',
+      goal: 'Cancel racing payment',
+      identityContext: 'principal',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 20_000 },
+        effects: ['navigate', 'pay_via_pay_tool'],
+      },
+    });
+    if (!createdRace.ok) throw new Error(createdRace.message);
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-pay-race', 'browser', NULL, 'thread-pay-race', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-pay-race', 'thread-pay-race', 'sess-pay-race', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+      ) VALUES (
+        'intent-race-1', 'errand-pay-race', 'req-race', 1, 'tix.africa', 'link', 'external', 'card',
+        'issuing', 0, 'idem-race', '{"currency":"NGN","totalText":"50,860"}', '{}', '{}', '2026-12-13T12:00:00.000Z', ?, ?
+      )`,
+      now,
+      now,
+    );
+    configureErrandControlHooks({
+      onCancelRemotePayment: vi.fn().mockResolvedValue({ cancelled: false, alreadySubmitted: true }),
+    });
+    const claimRace = await beginErrandTakeoverClaim({ errandId: 'errand-pay-race', expectedEpoch: 1 });
+    expect(claimRace.status).toBe('confirm_cancel_payment');
+    if (claimRace.status !== 'confirm_cancel_payment') throw new Error('expected confirm_cancel_payment');
+    const confirmedRace = await confirmErrandClaimWithPaymentCancel({
+      errandId: 'errand-pay-race',
+      expectedEpoch: claimRace.errand.control_epoch,
+    });
+    expect(confirmedRace.status).toBe('claimed');
+    if (confirmedRace.status === 'claimed') {
+      expect(confirmedRace.scoped3ds).toBe(true);
+      expect(confirmedRace.errand.effect_state).toBe('unknown');
+    }
+  });
+
+  it('serves /browser index, synchronized decisions, non-live views, open-principal, web_unavailable fallback, and hardened /filechooser', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-ui-1',
+      threadId: 'thread-ui-1',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Hotel Reservation',
+      goal: 'Book king room',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    await coordinator.updateErrandLocation('errand-ui-1', { currentUrl: 'https://hotel.example/book' });
+
+    // Open a decision and check web_unavailable fallback vs available link.
+    configureTakeoverWebHost(async () => undefined);
+    expect(await resolveErrandWebUrl('errand-ui-1')).toBeUndefined();
+    const openedNoWeb = await openErrandDecision({
+      errandId: 'errand-ui-1',
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: {
+        title: 'Choose room rate',
+        question: 'Refundable ($240) or Non-refundable ($200)?',
+        options: [
+          { label: 'Refundable ($240)', value: 'refundable' },
+          { label: 'Non-refundable ($200)', value: 'non_refundable' },
+        ],
+      },
+    });
+    expect(openedNoWeb.ok).toBe(true);
+    if (!openedNoWeb.ok) throw new Error(openedNoWeb.reason);
+    expect(openedNoWeb.webUrl).toBeUndefined();
+    configureTakeoverWebHost(async () => HOST);
+
+    // Home mount summary & attention read strictly from SQLite.
+    const summary = await browserTakeoverWebMount.summary!();
+    expect(summary.line).toContain('needs you');
+    const attention = await browserTakeoverWebMount.attention!();
+    expect(attention.some((item) => item.href === '/browser/errand-ui-1')).toBe(true);
+
+    // GET /browser index renders Needs you section.
+    const indexRes = await httpCall(port, {
+      path: '/browser',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(indexRes.status).toBe(200);
+    expect(indexRes.body).toContain('Hotel Reservation');
+    expect(indexRes.body).toContain('Needs you');
+
+    // GET /browser/<errandId> renders live cockpit with decision, textarea IME bar, editing commands, no color/date inputs.
+    const fake = makeFakePage('https://hotel.example/book');
+    errandCockpit.attachErrand('errand-ui-1', fake.page);
+    const cockpitRes = await httpCall(port, {
+      path: '/browser/errand-ui-1',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(cockpitRes.status).toBe(200);
+    expect(cockpitRes.body).toContain('Open in a new Principal errand');
+    expect(cockpitRes.body).toContain('Choose room rate');
+    expect(cockpitRes.body).toContain('role="img"');
+    expect(cockpitRes.body).toContain('<textarea id="takeover-text-input"');
+    expect(cockpitRes.body).toContain('data-edit-command="deleteWordBackward"');
+    expect(cockpitRes.body).not.toContain('type="color"');
+    expect(cockpitRes.body).not.toContain('type="date"');
+
+    // POST /decide resolves custom/free-text decision and wakes agent.
+    const woke = vi.fn();
+    configureErrandControlHooks({ onWakeErrandAgent: woke });
+    const decideRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/decide',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        decisionId: openedNoWeb.decision.id,
+        epoch: openedNoWeb.errand.control_epoch,
+        choice: 'custom',
+        customText: 'Book refundable if breakfast is included',
+      }),
+    });
+    expect(decideRes.status).toBe(200);
+    expect(woke).toHaveBeenCalledTimes(1);
+
+    // POST /open-principal spawns a distinct Principal errand rather than migrating tabs.
+    const openPrincipalRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/open-principal',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ url: 'https://hotel.example/book' }),
+    });
+    expect(openPrincipalRes.status).toBe(200);
+    const openPrincipalData = JSON.parse(openPrincipalRes.body) as { ok: boolean; errandId: string; href: string };
+    expect(openPrincipalData.ok).toBe(true);
+    expect(openPrincipalData.errandId).not.toBe('errand-ui-1');
+    const spawned = await coordinator.getErrand(openPrincipalData.errandId);
+    expect(spawned?.identity_context).toBe('principal');
+
+    // Take control and exercise hardened POST /filechooser.
+    const afterDecide = await coordinator.getErrand('errand-ui-1');
+    const claim = await beginErrandTakeoverClaim({
+      errandId: 'errand-ui-1',
+      expectedEpoch: afterDecide!.control_epoch,
+    });
+    if (claim.status !== 'claimed') throw new Error('expected claimed');
+    const controlEpoch = claim.errand.control_epoch;
+
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    const setFilesSpy = vi.fn().mockResolvedValue(undefined);
+    const fakeChooser = {
+      isMultiple: () => false,
+      setFiles: setFilesSpy,
+    } as unknown as FileChooser;
+    fake.emitter.emit('filechooser', fakeChooser);
+    const pendingModal = modalController.publicStates()[0];
+    expect(pendingModal?.kind).toBe('filechooser');
+    const modalId = pendingModal!.id;
+
+    const boundary = '----GwsTestBoundary12345';
+    // Reject cross-origin upload.
+    const crossOrigin = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/filechooser',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: 'https://evil.example',
+        'sec-fetch-site': 'cross-site',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: makeMultipartBody(boundary, { modalId, epoch: String(controlEpoch) }, [
+        { filename: 'id.pdf', data: 'PDFDATA' },
+      ]),
+    });
+    expect(crossOrigin.status).toBe(404);
+
+    // Reject host-path field.
+    const hostPath = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/filechooser',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: makeMultipartBody(boundary, { modalId, epoch: String(controlEpoch), path: '/etc/passwd' }, [
+        { filename: 'id.pdf', data: 'PDFDATA' },
+      ]),
+    });
+    expect(hostPath.status).toBe(404);
+
+    // Reject wrong epoch.
+    const badEpoch = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/filechooser',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: makeMultipartBody(boundary, { modalId, epoch: String(controlEpoch + 99) }, [
+        { filename: 'id.pdf', data: 'PDFDATA' },
+      ]),
+    });
+    expect(badEpoch.status).toBe(404);
+
+    // Happy path raw bytes upload stages with 0o600 and calls chooser.setFiles.
+    const goodUpload = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-ui-1/filechooser',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: makeMultipartBody(boundary, { modalId, epoch: String(controlEpoch) }, [
+        { filename: 'passport.pdf', data: 'RAW-UPLOAD-BYTES' },
+      ]),
+    });
+    expect(goodUpload.status).toBe(200);
+    expect(setFilesSpy).toHaveBeenCalledTimes(1);
+    const [stagedPaths] = setFilesSpy.mock.calls[0] as [string[]];
+    expect(stagedPaths).toHaveLength(1);
+    expect(await readFile(stagedPaths[0], 'utf8')).toBe('RAW-UPLOAD-BYTES');
+    expect((await stat(stagedPaths[0])).mode & 0o777).toBe(0o600);
+
+    // Startup crash recovery moves principal -> principal_interrupted and renders dedicated non-live view.
+    const interrupted = await recoverBrowserErrandsOnStartup();
+    expect(interrupted).toContain('errand-ui-1');
+    const interruptedView = await httpCall(port, {
+      path: '/browser/errand-ui-1',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(interruptedView.status).toBe(200);
+    expect(interruptedView.body).toContain('host restarted');
+    expect(interruptedView.body).toContain('I finished');
+  });
+
+  it('synchronizes web decision answers with bound chat approval cards cleanly and keeps cockpit client XSS-sink free', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-dec-sync',
+      threadId: 'thread-dec-sync',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Confirm Terms',
+      goal: 'Tick terms checkbox',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    await createPendingApproval({
+      approval_id: 'appr-dec-sync-1',
+      request_id: 'req-dec-sync-1',
+      action: 'gws_ea_browser.decision',
+      payload: JSON.stringify({ errandId: 'errand-dec-sync' }),
+      created_at: '2026-12-13T10:00:00.000Z',
+      title: 'Accept terms?',
+      options_json: JSON.stringify(['Approve', 'Decline']),
+    });
+    expect(await getPendingApproval('appr-dec-sync-1')).toBeDefined();
+
+    const opened = await openErrandDecision({
+      errandId: 'errand-dec-sync',
+      expectedEpoch: 1,
+      kind: 'judge_confirm',
+      approvalId: 'appr-dec-sync-1',
+      prompt: { title: 'Accept terms?', question: 'Website requires agreeing to refund policy.' },
+    });
+    if (!opened.ok) throw new Error(opened.reason);
+
+    const clearedEvents: Array<unknown> = [];
+    configureErrandControlHooks({
+      onDecisionChange: (_id, dec) => clearedEvents.push(dec),
+    });
+    const answered = await answerErrandDecision({
+      errandId: 'errand-dec-sync',
+      decisionId: opened.decision.id,
+      expectedEpoch: opened.errand.control_epoch,
+      answer: { choice: 'approve' },
+      source: 'web',
+    });
+    expect(answered.ok).toBe(true);
+    expect(clearedEvents).toEqual([null]);
+    expect(await getPendingApproval('appr-dec-sync-1')).toBeUndefined();
+
+    // Verify sleeping paused/blocked watch offers Rearm watch after pausing via /watch-action.
+    const db = getDb();
+    const watchErrand = await coordinator.createErrand({
+      id: 'errand-watch-ui',
+      threadId: 'thread-watch-ui',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Dinner Watch',
+      goal: 'Watch table availability',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!watchErrand.ok) throw new Error(watchErrand.message);
+    const now = '2026-12-13T10:00:00.000Z';
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-watch-ui', 'browser', NULL, 'thread-watch-ui', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-watch-ui', 'thread-watch-ui', 'sess-watch-ui', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-ui-1', 'errand-watch-ui', 'resy.example', 'https://resy.example/r', '{}', 'armed', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      now,
+      now,
+    );
+    const pauseRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-watch-ui/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-ui-1', op: 'pause' }),
+    });
+    expect(pauseRes.status).toBe(200);
+    const pausedView = await httpCall(port, {
+      path: '/browser/errand-watch-ui',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(pausedView.status).toBe(200);
+    expect(pausedView.body).toContain('Rearm watch');
+
+    // Client cockpit and JSON-form scripts must parse cleanly and never introduce HTML injection sinks or template interpolation.
+    expect(() => new Function(ERRAND_COCKPIT_SCRIPT)).not.toThrow();
+    expect(() => new Function(BROWSER_JSON_FORMS_SCRIPT)).not.toThrow();
+    expect(ERRAND_COCKPIT_SCRIPT).not.toMatch(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/u);
+    expect(ERRAND_COCKPIT_SCRIPT).not.toContain('${');
+    expect(BROWSER_JSON_FORMS_SCRIPT).not.toMatch(/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/u);
+    expect(BROWSER_JSON_FORMS_SCRIPT).not.toContain('${');
+
+    // Watch action fencing: 404 for unknown watch, 409 on stale rearm after cancel, and approval detachment on cancel.
+    const missingWatchRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-watch-ui/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'nonexistent-watch', op: 'pause' }),
+    });
+    expect(missingWatchRes.status).toBe(404);
+
+    await createPendingApproval({
+      approval_id: 'appr-watch-ui-1',
+      request_id: 'req-watch-ui-1',
+      action: 'browser_watch_setup',
+      payload: JSON.stringify({ watchId: 'watch-ui-1' }),
+      created_at: now,
+      title: 'Approve table watch?',
+      options_json: JSON.stringify(['Approve', 'Decline']),
+    });
+
+    const cancelWatchRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-watch-ui/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-ui-1', op: 'cancel' }),
+    });
+    expect(cancelWatchRes.status).toBe(200);
+    expect(await getPendingApproval('appr-watch-ui-1')).toBeUndefined();
+
+    const staleRearmRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-watch-ui/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-ui-1', op: 'rearm' }),
+    });
+    expect(staleRearmRes.status).toBe(409);
+  });
+
+  it('handles duplicate-name multi-file uploads, inline boundary-like file content, Unicode attachment headers, and >50 errand attention visibility', async () => {
+    const db = getDb();
+    const created = await coordinator.createErrand({
+      id: 'errand-upload-edge',
+      threadId: 'thread-upload-edge',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Upload & Attention Edge Cases',
+      goal: 'Test edge cases',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    // Claim control and attach live page with a multiple file chooser.
+    const fake = makeFakePage('https://upload.example/form?token=supersecret123#frag');
+    errandCockpit.attachErrand('errand-upload-edge', fake.page);
+    const claim = await beginErrandTakeoverClaim({ errandId: 'errand-upload-edge', expectedEpoch: 1 });
+    if (claim.status !== 'claimed') throw new Error('expected claimed');
+
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    const setFilesSpy = vi.fn().mockResolvedValue(undefined);
+    const fakeChooser = {
+      isMultiple: () => true,
+      setFiles: setFilesSpy,
+    } as unknown as FileChooser;
+    fake.emitter.emit('filechooser', fakeChooser);
+    const modalId = modalController.publicStates()[0]!.id;
+
+    // Upload two files with the exact same filename, one containing inline boundary-like bytes.
+    const boundary = '----GwsEdgeBoundary999';
+    const inlineBoundaryContent = `line1\nprefix --${boundary}-- suffix\r\n--${boundary}not-a-boundary\r\nend`;
+    const multiUpload = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-upload-edge/filechooser',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+      },
+      body: makeMultipartBody(boundary, { modalId, epoch: String(claim.errand.control_epoch) }, [
+        { filename: 'receipt.pdf', data: inlineBoundaryContent },
+        { filename: 'receipt.pdf', data: 'SECOND-RECEIPT-BYTES' },
+      ]),
+    });
+    expect(multiUpload.status).toBe(200);
+    expect(setFilesSpy).toHaveBeenCalledTimes(1);
+    const [paths] = setFilesSpy.mock.calls[0] as [string[]];
+    expect(paths).toHaveLength(2);
+    expect(paths[0]).not.toBe(paths[1]);
+    expect(path.basename(paths[0])).toBe('receipt.pdf');
+    expect(path.basename(paths[1])).toBe('receipt.pdf');
+    expect(await readFile(paths[0], 'utf8')).toBe(inlineBoundaryContent);
+    expect(await readFile(paths[1], 'utf8')).toBe('SECOND-RECEIPT-BYTES');
+
+    // Verify broadcastPageMeta sanitizes query credentials even when unregistered in page redactor.
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-upload-edge/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const msgs: unknown[] = [];
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    const stateMsg = (await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state')) as {
+      url?: string;
+      path?: string;
+    };
+    expect(stateMsg.url).not.toContain('supersecret123');
+    expect(stateMsg.url).not.toContain('#frag');
+    expect(stateMsg.path).not.toContain('supersecret123');
+    ws.close();
+
+    // Verify SSR cockpit includes desktop Session actions button, Shift+Escape aria-label, and mobile #cockpit-root CSS.
+    const cockpitHtml = await httpCall(port, {
+      path: '/browser/errand-upload-edge',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(cockpitHtml.status).toBe(200);
+    expect(cockpitHtml.body).toContain('id="cockpit-actions-toggle-desktop"');
+    expect(cockpitHtml.body).toContain('Shift+Escape');
+    expect(cockpitHtml.body).toContain('#cockpit-root');
+
+    // Verify >50 newer active errands never hide an older errand with an open decision.
+    const oldErrand = await coordinator.createErrand({
+      id: 'errand-old-decision',
+      threadId: 'thread-old-decision',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Old Pending Decision',
+      goal: 'Wait for choice',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      now: new Date('2026-12-01T00:00:00.000Z'),
+    });
+    if (!oldErrand.ok) throw new Error(oldErrand.message);
+    const opened = await openErrandDecision({
+      errandId: 'errand-old-decision',
+      expectedEpoch: 1,
+      kind: 'decide',
+      prompt: { title: 'Pick seat', question: 'Window or aisle?' },
+      now: new Date('2026-12-01T00:01:00.000Z'),
+    });
+    expect(opened.ok).toBe(true);
+
+    for (let i = 0; i < 55; i += 1) {
+      const ts = new Date(Date.parse('2026-12-13T00:00:00.000Z') + i * 1_000);
+      await coordinator.createErrand({
+        id: `errand-bulk-${i}`,
+        threadId: `thread-bulk-${i}`,
+        sourceAgentGroupId: 'main',
+        isMainDelegator: true,
+        title: `Bulk Errand ${i}`,
+        goal: 'Browse',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+        now: ts,
+      });
+    }
+
+    const attention = await browserTakeoverWebMount.attention!();
+    expect(attention.some((item) => item.href === '/browser/errand-old-decision')).toBe(true);
+    const indexRes = await httpCall(port, {
+      path: '/browser',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(indexRes.status).toBe(200);
+    expect(indexRes.body).toContain('Old Pending Decision');
+
+    // Ensure vendor licenses and notices are intact.
+    const vendorDir = path.join(process.cwd(), 'src/modules/gws-ea-browser/vendor');
+    const noticeText = await readFile(path.join(vendorDir, 'NOTICE'), 'utf8');
+    const apacheText = await readFile(path.join(vendorDir, 'LICENSE-APACHE-2.0'), 'utf8');
+    expect(noticeText).toContain('LICENSE-APACHE-2.0');
+    expect(noticeText).toContain('Redistribution and use in source and binary forms');
+    expect(apacheText).toContain('Apache License');
+    expect(apacheText).toContain('Version 2.0, January 2004');
+
+    // Suppress unused variable warning on db if not directly used below.
+    expect(db).toBeDefined();
+  });
+
+  it('enforces privateMode frame block during controller disconnect and click revalidation across navigation', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-race-checks',
+      threadId: 'thread-race-checks',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Race Checks',
+      goal: 'Verify cockpit fences',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/step1');
+    let releaseSelectInspect!: () => void;
+    let inspectingStarted!: () => void;
+    const inspectStartedPromise = new Promise<void>((r) => {
+      inspectingStarted = r;
+    });
+    const evaluateMock = fake.page.evaluate as unknown as ReturnType<typeof vi.fn<() => Promise<unknown>>>;
+    evaluateMock.mockImplementationOnce(async () => {
+      inspectingStarted();
+      await new Promise<void>((r) => {
+        releaseSelectInspect = r;
+      });
+      return null;
+    });
+
+    errandCockpit.attachErrand('errand-race-checks', fake.page);
+
+    // Connect watcher first.
+    const watcher = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-race-checks/ws?mode=watch`, {
+      headers: { host: HOST },
+    });
+    const watcherBins: number[] = [];
+    const watcherMsgs: unknown[] = [];
+    watcher.on('message', (data, isBinary) => {
+      if (isBinary) watcherBins.push(Buffer.isBuffer(data) ? data.length : 1);
+      else watcherMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      watcher.once('open', () => resolve());
+      watcher.once('error', reject);
+    });
+    await waitForMessage(watcherMsgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+    // Claim control and connect controller.
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+    });
+    const claim = await beginErrandTakeoverClaim({ errandId: 'errand-race-checks', expectedEpoch: 1 });
+    if (claim.status !== 'claimed') throw new Error('expected claimed');
+    const ctrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-race-checks/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const ctrlMsgs: unknown[] = [];
+    ctrl.on('message', (data, isBinary) => {
+      if (!isBinary) ctrlMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ctrl.once('open', () => resolve());
+      ctrl.once('error', reject);
+    });
+    await waitForMessage(
+      ctrlMsgs,
+      (m) =>
+        (m as { type?: string; role?: string }).type === 'errand_state' && (m as { role?: string }).role === 'control',
+    );
+
+    // Send pointerdown that pauses inside inspectNativeSelectAt; navigate mid-flight -> must emit stale_frame and NOT mousePressed.
+    const pressesBefore = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+    ).length;
+    ctrl.send(JSON.stringify({ type: 'pointerdown', x: 100, y: 100, button: 'left', clickCount: 1 }));
+    await inspectStartedPromise;
+    fake.setUrl('https://shop.example/step2');
+    releaseSelectInspect();
+    await waitForMessage(ctrlMsgs, (m) => (m as { code?: string }).code === 'stale_frame');
+    const pressesAfter = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+    ).length;
+    expect(pressesAfter).toBe(pressesBefore);
+
+    // Watch client must receive zero frames even while controller disconnects in privateMode.
+    const binsBeforeDisconnect = watcherBins.length;
+    ctrl.close();
+    await new Promise((r) => setTimeout(r, 40));
+    fake.emitFrame(201);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(watcherBins.length).toBe(binsBeforeDisconnect);
+
+    watcher.close();
+  });
+
+  it('revalidates control ownership across async upgrade gap and preserves grant when unchanged', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-upgrade-race',
+      threadId: 'thread-upgrade-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Upgrade Race',
+      goal: 'Verify control admission',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/pay');
+    errandCockpit.attachErrand('errand-upgrade-race', fake.page);
+    configureErrandControlHooks({
+      onStateChange: (e) => errandCockpit.broadcastErrandState(e),
+    });
+
+    const claimed = await beginErrandTakeoverClaim({ errandId: 'errand-upgrade-race', expectedEpoch: 1 });
+    if (claimed.status !== 'claimed') throw new Error('expected claimed');
+
+    // Pause getOpenDecision once so handback completes before upgrade finishes.
+    let decisionEntered!: () => void;
+    let releaseDecision!: () => void;
+    const enteredPromise = new Promise<void>((r) => {
+      decisionEntered = r;
+    });
+    const origGetOpenDecision = ErrandControlCoordinator.prototype.getOpenDecision;
+    const decisionSpy = vi
+      .spyOn(ErrandControlCoordinator.prototype, 'getOpenDecision')
+      .mockImplementationOnce(async function (this: ErrandControlCoordinator, id: string) {
+        decisionEntered();
+        await new Promise<void>((r) => {
+          releaseDecision = r;
+        });
+        return origGetOpenDecision.call(this, id);
+      });
+
+    try {
+      const staleCtrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-upgrade-race/ws?mode=control`, {
+        headers: { host: HOST },
+      });
+      const staleMsgs: unknown[] = [];
+      staleCtrl.on('message', (data, isBinary) => {
+        if (!isBinary) staleMsgs.push(JSON.parse(data.toString('utf8')));
+      });
+      const openPromise = new Promise<void>((resolve, reject) => {
+        staleCtrl.once('open', () => resolve());
+        staleCtrl.once('error', reject);
+      });
+
+      await enteredPromise;
+      const handedBack = await handbackErrand({
+        errandId: 'errand-upgrade-race',
+        expectedEpoch: claimed.errand.control_epoch,
+        mode: 'continue',
+        possibleSubmission: true,
+      });
+      expect(handedBack.ok).toBe(true);
+      releaseDecision();
+      await openPromise;
+
+      const stateMsg = (await waitForMessage(staleMsgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+        role?: string;
+        controller?: string;
+        controlEpoch?: number;
+      };
+      expect(stateMsg.role).toBe('watch');
+      expect(stateMsg.controller).toBe('reconciling');
+      expect(stateMsg.controlEpoch).toBe(handedBack.ok ? handedBack.errand.control_epoch : -1);
+
+      // Stale socket must not be able to dispatch browser input.
+      staleCtrl.send(JSON.stringify({ type: 'text', text: 'must-not-type' }));
+      await waitForMessage(staleMsgs, (m) => (m as { code?: string }).code === 'watch_only');
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(false);
+      staleCtrl.close();
+    } finally {
+      decisionSpy.mockRestore();
+    }
+
+    // Positive path: fresh claim with unchanged epoch and no control socket grants control.
+    const latest = await coordinator.getErrand('errand-upgrade-race');
+    const reclaimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-upgrade-race',
+      expectedEpoch: latest!.control_epoch,
+    });
+    if (reclaimed.status !== 'claimed') throw new Error('expected reclaimed');
+    const goodCtrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-upgrade-race/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const goodMsgs: unknown[] = [];
+    goodCtrl.on('message', (data, isBinary) => {
+      if (!isBinary) goodMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      goodCtrl.once('open', () => resolve());
+      goodCtrl.once('error', reject);
+    });
+    const granted = (await waitForMessage(goodMsgs, (m) => (m as { type?: string }).type === 'errand_state')) as {
+      role?: string;
+      controller?: string;
+    };
+    expect(granted.role).toBe('control');
+    expect(granted.controller).toBe('principal');
+    goodCtrl.close();
+  });
+
+  it('fences tab switches, broadcasts new tab modal state, and discards stale navigation history', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-tab-race',
+      threadId: 'thread-tab-race',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Tab Switch Race',
+      goal: 'Verify tab switch ordering and modals',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const tabA = makeFakePage('https://a.example/step1');
+    const tabB = makeFakePage('https://b.example/step2');
+    const tabC = makeFakePage('https://c.example/step3');
+    attachModalController(tabA.page, { autoDismissDialogs: false });
+    attachModalController(tabB.page, { autoDismissDialogs: false });
+    attachModalController(tabC.page, { autoDismissDialogs: false });
+
+    // Open a file chooser on tab A.
+    tabA.emitter.emit('filechooser', { isMultiple: () => false, setFiles: vi.fn() } as unknown as FileChooser);
+
+    let detachAStarted!: () => void;
+    let releaseDetachA!: () => void;
+    const detachAStartedPromise = new Promise<void>((r) => {
+      detachAStarted = r;
+    });
+    let detachACompleted = false;
+    tabA.cdp.detach = async () => {
+      detachAStarted();
+      await new Promise<void>((r) => {
+        releaseDetachA = r;
+      });
+      detachACompleted = true;
+    };
+
+    let historyAStarted!: () => void;
+    let releaseHistoryA!: () => void;
+    const historyAStartedPromise = new Promise<void>((r) => {
+      historyAStarted = r;
+    });
+    let blockNextHistoryA = false;
+    const origSendA = tabA.cdp.send.bind(tabA.cdp);
+    tabA.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.getNavigationHistory' && blockNextHistoryA) {
+        blockNextHistoryA = false;
+        historyAStarted();
+        await new Promise<void>((r) => {
+          releaseHistoryA = r;
+        });
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: 'https://a.example/prev' },
+            { id: 2, url: 'https://a.example/step1' },
+          ],
+        };
+      }
+      return origSendA(method, params);
+    };
+
+    let activeViewerTabId = 'tab-a';
+    const pages = new Map<string, Page>([
+      ['tab-a', tabA.page],
+      ['tab-b', tabB.page],
+      ['tab-c', tabC.page],
+    ]);
+    const tabListeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+    const makeSummaries = (): ErrandTabSummary[] => [
+      {
+        tabId: 'tab-a',
+        url: tabA.page.url(),
+        openerTabId: null,
+        activeForAgent: true,
+        activeForViewer: activeViewerTabId === 'tab-a',
+      },
+      {
+        tabId: 'tab-b',
+        url: tabB.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-b',
+      },
+      {
+        tabId: 'tab-c',
+        url: tabC.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-c',
+      },
+    ];
+    const fakeTabManager = {
+      tabsForErrand: () => makeSummaries(),
+      activeTabForViewer: () => pages.get(activeViewerTabId),
+      pageForTab: (_id: string, tabId: string) => pages.get(tabId),
+      selectViewerTab: (id: string, tabId: string) => {
+        activeViewerTabId = tabId;
+        const summary = makeSummaries();
+        for (const fn of tabListeners) fn(id, summary);
+      },
+      onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+        tabListeners.add(fn);
+        return () => tabListeners.delete(fn);
+      },
+    } as unknown as ErrandTabManager;
+
+    errandCockpit.attachErrand('errand-tab-race', tabA.page, { tabManager: fakeTabManager, tabId: 'tab-a' });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-tab-race/ws?mode=watch`, {
+      headers: { host: HOST },
+    });
+    const msgs: unknown[] = [];
+    ws.on('message', (data, isBinary) => {
+      if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    await waitForMessage(
+      msgs,
+      (m) =>
+        (m as { type?: string; modal?: { kind?: string } }).type === 'modal' &&
+        (m as { modal?: { kind?: string } }).modal?.kind === 'filechooser',
+    );
+    await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+    // Start a slow history lookup on tab A, then switch A -> B (slow detach) -> C.
+    blockNextHistoryA = true;
+    tabA.setUrl('https://a.example/step1-updated');
+    await historyAStartedPromise;
+
+    msgs.length = 0;
+    fakeTabManager.selectViewerTab('errand-tab-race', 'tab-b');
+    await detachAStartedPromise;
+    fakeTabManager.selectViewerTab('errand-tab-race', 'tab-c');
+
+    // Switching to tab C immediately clears tab A's modal and publishes tab C metadata.
+    await waitForMessage(
+      msgs,
+      (m) => (m as { type?: string; modal?: unknown }).type === 'modal' && (m as { modal?: unknown }).modal === null,
+    );
+    const tabCState = (await waitForMessage(
+      msgs,
+      (m) =>
+        (m as { type?: string; activeTabId?: string }).type === 'state' &&
+        (m as { activeTabId?: string }).activeTabId === 'tab-c',
+    )) as { canGoBack?: boolean; url?: string };
+    expect(tabCState.canGoBack).toBe(false);
+    expect(tabCState.url).toBe('https://c.example/step3');
+
+    // Release slow detach A and slow history lookup A -> neither may overwrite C or publish A's canGoBack!
+    releaseDetachA();
+    releaseHistoryA();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(detachACompleted).toBe(true);
+    expect(errandCockpit.getActivePage('errand-tab-race')).toBe(tabC.page);
+    const leakedBackStates = msgs.filter(
+      (m) =>
+        (m as { type?: string; canGoBack?: boolean }).type === 'state' &&
+        (m as { canGoBack?: boolean }).canGoBack === true,
+    );
+    expect(leakedBackStates).toHaveLength(0);
+    ws.close();
+  });
+
+  it('fences queued and coalesced input on navigation while preserving dispatched releases and dropping stale ones', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-input-fence',
+      threadId: 'thread-input-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Input Fence',
+      goal: 'Fence queued input across navigation',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/form1');
+    let pauseFirstText = true;
+    let firstTextStarted!: () => void;
+    let releaseFirstText!: () => void;
+    const firstTextStartedPromise = new Promise<void>((r) => {
+      firstTextStarted = r;
+    });
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.insertText' && pauseFirstText) {
+        pauseFirstText = false;
+        firstTextStarted();
+        await new Promise<void>((r) => {
+          releaseFirstText = r;
+        });
+      }
+      return origSend(method, params);
+    };
+
+    errandCockpit.attachErrand('errand-input-fence', fake.page);
+    const claimed = await beginErrandTakeoverClaim({ errandId: 'errand-input-fence', expectedEpoch: 1 });
+    if (claimed.status !== 'claimed') throw new Error('expected claimed');
+
+    const ctrl = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-input-fence/ws?mode=control`, {
+      headers: { host: HOST },
+    });
+    const ctrlMsgs: unknown[] = [];
+    ctrl.on('message', (data, isBinary) => {
+      if (!isBinary) ctrlMsgs.push(JSON.parse(data.toString('utf8')));
+    });
+    await new Promise<void>((resolve, reject) => {
+      ctrl.once('open', () => resolve());
+      ctrl.once('error', reject);
+    });
+    await waitForMessage(
+      ctrlMsgs,
+      (m) =>
+        (m as { type?: string; role?: string }).type === 'errand_state' && (m as { role?: string }).role === 'control',
+    );
+    await waitForMessage(ctrlMsgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+    // First hold down a mouse button and key BEFORE navigation so they are dispatched.
+    ctrl.send(JSON.stringify({ type: 'pointerdown', x: 40, y: 40, button: 'left', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+      ),
+    ).toBe(true);
+
+    // Send a text input that pauses in CDP, then queue stale text, command, move, wheel, and release events.
+    ctrl.send(JSON.stringify({ type: 'text', text: 'first' }));
+    await firstTextStartedPromise;
+
+    ctrl.send(JSON.stringify({ type: 'text', text: 'stale-text-for-old-doc' }));
+    ctrl.send(JSON.stringify({ type: 'command', name: 'selectAll' }));
+    ctrl.send(JSON.stringify({ type: 'pointermove', x: 99, y: 99 }));
+    ctrl.send(JSON.stringify({ type: 'wheel', x: 99, y: 99, deltaX: 0, deltaY: 120 }));
+    // Release for already-dispatched left button & Shift key MUST still run after navigation;
+    // release for never-dispatched right button MUST be dropped!
+    ctrl.send(JSON.stringify({ type: 'pointerup', x: 40, y: 40, button: 'left', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'pointerup', x: 40, y: 40, button: 'right', clickCount: 1 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+    ctrl.send(JSON.stringify({ type: 'key', key: 'Control', action: 'up', modifiers: 0 }));
+    // Allow the WebSocket server to receive and enqueue all messages under the old generation before navigating.
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Navigate while queued items are waiting behind the paused text call.
+    fake.setUrl('https://shop.example/form2');
+    releaseFirstText();
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'stale-text-for-old-doc',
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) =>
+          c.method === 'Input.dispatchKeyEvent' &&
+          Array.isArray((c.params as { commands?: unknown[] })?.commands) &&
+          (c.params as { commands?: string[] }).commands?.includes('selectAll'),
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseWheel',
+      ),
+    ).toBe(false);
+    expect(
+      fake.cdp.calls.some(
+        (c) =>
+          c.method === 'Input.dispatchMouseEvent' &&
+          (c.params as { type?: string; x?: number })?.type === 'mouseMoved' &&
+          (c.params as { x?: number }).x === 99,
+      ),
+    ).toBe(false);
+
+    // Dispatched left button and Shift key were released; undispatched right button and Control key were NOT released.
+    const releases = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+    );
+    expect(releases.some((c) => (c.params as { button?: string })?.button === 'left')).toBe(true);
+    expect(releases.some((c) => (c.params as { button?: string })?.button === 'right')).toBe(false);
+
+    const keyUps = fake.cdp.calls.filter(
+      (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+    );
+    expect(keyUps.some((c) => (c.params as { key?: string })?.key === 'Shift')).toBe(true);
+    expect(keyUps.some((c) => (c.params as { key?: string })?.key === 'Control')).toBe(false);
+
+    ctrl.close();
+  });
+
+  it('keeps frames captured during secret fill ineligible for Watch across unmask and pending screenshots', async () => {
+    const created = await coordinator.createErrand({
+      id: 'errand-secret-fence',
+      threadId: 'thread-secret-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Secret Fence',
+      goal: 'Fence secret fill frames',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    const fake = makeFakePage('https://shop.example/login');
+    const SECRET_BYTES = Buffer.from('SECRET-FILL-FRAME');
+    const FRESH_BYTES = Buffer.from('FRESH-UNMASKED-FRAME');
+    let screenshotCount = 0;
+    const pendingPostUnmaskReleases: Array<() => void> = [];
+    let postUnmaskShotStarted!: () => void;
+    const postUnmaskShotPromise = new Promise<void>((r) => {
+      postUnmaskShotStarted = r;
+    });
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.captureScreenshot') {
+        screenshotCount += 1;
+        if (screenshotCount >= 2) {
+          if (screenshotCount === 2) postUnmaskShotStarted();
+          await new Promise<void>((r) => {
+            pendingPostUnmaskReleases.push(r);
+          });
+          return { data: FRESH_BYTES.toString('base64') };
+        }
+      }
+      return origSend(method, params);
+    };
+
+    errandCockpit.attachErrand('errand-secret-fence', fake.page);
+
+    const connectWatcher = async (): Promise<{ ws: WebSocket; msgs: unknown[]; bins: Buffer[] }> => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/browser/errand-secret-fence/ws?mode=watch`, {
+        headers: { host: HOST },
+      });
+      const msgs: unknown[] = [];
+      const bins: Buffer[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) bins.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer));
+        else msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return { ws, msgs, bins };
+    };
+
+    const watcher1 = await connectWatcher();
+    await waitForMessage(watcher1.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    await waitForMessage(watcher1.bins, () => true);
+    const w1BinsBeforeMask = watcher1.bins.length;
+
+    // Mask for secret fill, emit a distinct screencast frame during fill, then unmask while replacement screenshots are pending.
+    errandCockpit.setSecretFillMask('errand-secret-fence', true);
+    fake.cdp.emit('Page.screencastFrame', {
+      data: SECRET_BYTES.toString('base64'),
+      metadata: { deviceWidth: 1280, deviceHeight: 800 },
+      sessionId: 501,
+    });
+    errandCockpit.setSecretFillMask('errand-secret-fence', false);
+    await postUnmaskShotPromise;
+
+    // Attach a brand-new watcher AND send frame_ack from watcher1 while post-unmask screenshots are still pending.
+    const watcher2 = await connectWatcher();
+    await waitForMessage(watcher2.msgs, (m) => (m as { type?: string }).type === 'errand_state');
+    watcher1.ws.send(JSON.stringify({ type: 'frame_ack', seq: 999 }));
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Neither watcher may receive the frame captured during secret fill.
+    expect(watcher1.bins.length).toBe(w1BinsBeforeMask);
+    expect(watcher2.bins.length).toBe(0);
+
+    // Once the fresh post-unmask screenshots finish, both watchers receive ONLY the fresh frame (never secret bytes).
+    while (pendingPostUnmaskReleases.length > 0) pendingPostUnmaskReleases.shift()!();
+    await waitForMessage(watcher2.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(watcher1.bins.length).toBeGreaterThan(w1BinsBeforeMask);
+    expect(watcher2.bins.length).toBeGreaterThan(0);
+    expect(watcher1.bins.some((b) => b.equals(SECRET_BYTES))).toBe(false);
+    expect(watcher2.bins.some((b) => b.equals(SECRET_BYTES))).toBe(false);
+    expect(watcher2.bins.some((b) => b.equals(FRESH_BYTES))).toBe(true);
+
+    watcher1.ws.close();
+    watcher2.ws.close();
+  });
+
+  it('gates watch rearm against host blocks, exposes mobile session controls, and counts active challenge stops on agent errands in Home summary', async () => {
+    const db = getDb();
+    const now = '2026-12-13T10:00:00.000Z';
+    const created = await coordinator.createErrand({
+      id: 'errand-sanitize-watch',
+      threadId: 'thread-sanitize-watch',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Watch & Summary',
+      goal: 'Verify watch pause/block, mobile session controls, and summary',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+
+    // Seed matching job + active challenge stop while errand is still controller='agent'.
+    await db.run(
+      `INSERT INTO sessions (id, agent_group_id, messaging_group_id, thread_id, agent_provider, status, container_status, last_active, created_at)
+       VALUES ('sess-sanitize-watch', 'browser', NULL, 'thread-sanitize-watch', 'claude', 'active', 'idle', ?, ?)`,
+      now,
+      now,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES ('errand-sanitize-watch', 'thread-sanitize-watch', 'sess-sanitize-watch', 'main', 0, ?, ?)`,
+      now,
+      now,
+    );
+    const loginFixture = testLoginStore(path.join(root, 'browser-vault'));
+    const loginSpy = vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(loginFixture.store);
+    try {
+      const stop = await recordChallengeStop(db, {
+        jobId: 'errand-sanitize-watch',
+        site: 'airline.example',
+        url: 'https://airline.example/verify',
+        fallbackUrl: 'https://airline.example/verify',
+        documentLoader: 'loader-1',
+      });
+      const claimedStop = await claimTakeover(db, { stopId: stop.id, jobId: 'errand-sanitize-watch' });
+      expect(claimedStop.ok).toBe(true);
+    } finally {
+      loginSpy.mockRestore();
+    }
+
+    // Home summary MUST count the active security check on the agent-controlled errand as needing attention.
+    const summary = await browserTakeoverWebMount.summary!();
+    const attention = await browserTakeoverWebMount.attention!();
+    expect(attention.some((item) => item.detail.includes('Security check'))).toBe(true);
+    expect(summary.line).toBe('1 needs you');
+
+    const detailRes = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(detailRes.status).toBe(200);
+    // Mobile Session actions sheet exposes remote Page back & Reload controls.
+    expect(detailRes.body).toContain('id="cockpit-mobile-back"');
+    expect(detailRes.body).toContain('data-mobile-back');
+    expect(detailRes.body).toContain('id="cockpit-mobile-reload"');
+    expect(detailRes.body).toContain('data-mobile-reload');
+
+    // Host-blocked watch vs principal-paused watch rearm gating.
+    const futureUntil = new Date(Date.now() + 3_600_000).toISOString();
+    const pastUntil = new Date(Date.now() - 3_600_000).toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-host-blocked', 'errand-sanitize-watch', 'resy.example', 'https://resy.example/r', ?, 'blocked', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      JSON.stringify({ until: futureUntil }),
+      now,
+      now,
+    );
+
+    // Host-blocked watch must NOT render Rearm watch and MUST reject rearm with 409.
+    const blockedView = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(blockedView.status).toBe(200);
+    expect(blockedView.body).not.toContain('Rearm watch');
+
+    const hostRearmRes = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-host-blocked', op: 'rearm' }),
+    });
+    expect(hostRearmRes.status).toBe(409);
+
+    // Principal-paused watch CAN be rearmed while before its deadline, and rejected once past its deadline.
+    await db.run(
+      `INSERT INTO gws_ea_browser_watches (id, job_id, site, address, bounds_json, status, booking_parameters_json, next_check_at, created_at, updated_at)
+       VALUES ('watch-principal-pause', 'errand-sanitize-watch', 'tock.example', 'https://tock.example/r', ?, 'armed', '{}', '2026-12-13T12:00:00.000Z', ?, ?)`,
+      JSON.stringify({ until: futureUntil }),
+      now,
+      '2026-12-13T10:01:00.000Z',
+    );
+    const pauseOk = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'pause' }),
+    });
+    expect(pauseOk.status).toBe(200);
+
+    const pausedHtml = await httpCall(port, {
+      path: '/browser/errand-sanitize-watch',
+      headers: { 'cf-access-jwt-assertion': PRINCIPAL },
+    });
+    expect(pausedHtml.body).toContain('Rearm watch');
+
+    const rearmOk = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'rearm' }),
+    });
+    expect(rearmOk.status).toBe(200);
+
+    // Pause again, expire deadline, verify rearm is rejected with 409.
+    const pauseAgain = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'pause' }),
+    });
+    expect(pauseAgain.status).toBe(200);
+    await db.run(
+      'UPDATE gws_ea_browser_watches SET bounds_json = ? WHERE id = ?',
+      JSON.stringify({ until: pastUntil }),
+      'watch-principal-pause',
+    );
+    const expiredRearm = await httpCall(port, {
+      method: 'POST',
+      path: '/browser/errand-sanitize-watch/watch-action',
+      headers: {
+        'cf-access-jwt-assertion': PRINCIPAL,
+        origin: `https://${HOST}`,
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ watchId: 'watch-principal-pause', op: 'rearm' }),
+    });
+    expect(expiredRearm.status).toBe(409);
+  });
+});
+
+describe('ErrandCockpitClient behavioral regressions', () => {
+  interface MockElement {
+    id: string;
+    tagName: string;
+    hidden: boolean;
+    disabled: boolean;
+    tabIndex: number;
+    isConnected: boolean;
+    textContent: string;
+    value: string;
+    multiple: boolean;
+    files: Array<{ readonly name: string }>;
+    dataset: Record<string, string>;
+    attrs: Record<string, string>;
+    children: MockElement[];
+    parent: MockElement | null;
+    visible: boolean;
+    width: number;
+    height: number;
+    listeners: Map<string, Array<(ev: unknown) => void>>;
+    addEventListener(type: string, fn: (ev: unknown) => void): void;
+    dispatchEvent(type: string, ev?: Record<string, unknown>): void;
+    setAttribute(name: string, value: string): void;
+    getAttribute(name: string): string | null;
+    querySelectorAll(selector: string): MockElement[];
+    closest(selector: string): MockElement | null;
+    contains(other: MockElement | null): boolean;
+    getClientRects(): Array<{ width: number; height: number }>;
+    getBoundingClientRect(): { left: number; top: number; width: number; height: number };
+    setPointerCapture(): void;
+    focus(): void;
+    offsetParent: MockElement | null;
+    getContext?: () => Record<string, unknown>;
+  }
+
+  function mountCockpitClient(initialDataset: Record<string, string>) {
+    const byId = new Map<string, MockElement>();
+    const allElements: MockElement[] = [];
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+    let activeElement: MockElement | null = null;
+
+    class FakeHTMLElement {
+      id = '';
+      tagName = 'DIV';
+      hidden = false;
+      disabled = false;
+      tabIndex = 0;
+      isConnected = true;
+      textContent = '';
+      value = '';
+      multiple = false;
+      files: Array<{ readonly name: string }> = [];
+      dataset: Record<string, string> = {};
+      attrs: Record<string, string> = {};
+      children: MockElement[] = [];
+      parent: MockElement | null = null;
+      visible = true;
+      width = 1280;
+      height = 800;
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+      get offsetParent(): MockElement | null {
+        return this.visible && !this.hidden ? (this as unknown as MockElement) : null;
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string, ev: Record<string, unknown> = {}): void {
+        const event = { preventDefault: () => undefined, target: this, ...ev };
+        for (const fn of this.listeners.get(type) ?? []) fn(event);
+      }
+      setAttribute(name: string, value: string): void {
+        this.attrs[name] = value;
+      }
+      getAttribute(name: string): string | null {
+        return this.attrs[name] ?? null;
+      }
+      querySelectorAll(selector: string): MockElement[] {
+        const out: MockElement[] = [];
+        const walk = (node: MockElement): void => {
+          for (const child of node.children) {
+            if (matchesSimpleSelector(child, selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this as unknown as MockElement);
+        return out;
+      }
+      closest(selector: string): MockElement | null {
+        let cur: MockElement | null = this as unknown as MockElement;
+        while (cur) {
+          if (selector === '[hidden]' && cur.hidden) return cur;
+          cur = cur.parent;
+        }
+        return null;
+      }
+      contains(other: MockElement | null): boolean {
+        let cur = other;
+        while (cur) {
+          if (cur === (this as unknown as MockElement)) return true;
+          cur = cur.parent;
+        }
+        return false;
+      }
+      getClientRects(): Array<{ width: number; height: number }> {
+        return this.visible && !this.hidden && !this.closest('[hidden]') ? [{ width: 40, height: 32 }] : [];
+      }
+      getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
+        return { left: 0, top: 0, width: this.width, height: this.height };
+      }
+      setPointerCapture(): void {
+        return undefined;
+      }
+      focus(): void {
+        activeElement = this as unknown as MockElement;
+      }
+    }
+    class FakeHTMLCanvasElement extends FakeHTMLElement {
+      override tagName = 'CANVAS';
+      drawCalls: unknown[][] = [];
+      getContext() {
+        return {
+          fillStyle: '',
+          fillRect: () => undefined,
+          drawImage: (...args: unknown[]) => {
+            this.drawCalls.push(args);
+          },
+        };
+      }
+    }
+    class FakeHTMLButtonElement extends FakeHTMLElement {
+      override tagName = 'BUTTON';
+    }
+    class FakeHTMLInputElement extends FakeHTMLElement {
+      override tagName = 'INPUT';
+    }
+    class FakeHTMLTextAreaElement extends FakeHTMLElement {
+      override tagName = 'TEXTAREA';
+    }
+
+    function matchesSimpleSelector(el: MockElement, selector: string): boolean {
+      for (const part of selector.split(',').map((s) => s.trim())) {
+        if (part.startsWith('#') && el.id === part.slice(1)) return true;
+        if (part.startsWith('[') && part.endsWith(']')) {
+          const inner = part.slice(1, -1);
+          if (inner in el.attrs) return true;
+        }
+        if (part.startsWith('button') && el.tagName === 'BUTTON' && !el.disabled) return true;
+        if (part.startsWith('input') && el.tagName === 'INPUT' && !el.disabled) return true;
+      }
+      return false;
+    }
+
+    function makeEl<T extends FakeHTMLElement>(
+      Ctor: new () => T,
+      id: string,
+      opts?: {
+        attrs?: Record<string, string>;
+        hidden?: boolean;
+        disabled?: boolean;
+        parent?: MockElement;
+        width?: number;
+        height?: number;
+      },
+    ): MockElement {
+      const el = new Ctor() as unknown as MockElement;
+      el.id = id;
+      if (opts?.attrs) el.attrs = { ...opts.attrs };
+      if (opts?.hidden !== undefined) el.hidden = opts.hidden;
+      if (opts?.disabled !== undefined) el.disabled = opts.disabled;
+      if (opts?.width !== undefined) el.width = opts.width;
+      if (opts?.height !== undefined) el.height = opts.height;
+      if (opts?.parent) {
+        el.parent = opts.parent;
+        opts.parent.children.push(el);
+      }
+      if (id) byId.set(id, el);
+      allElements.push(el);
+      return el;
+    }
+
+    const root = makeEl(FakeHTMLElement, 'cockpit-root');
+    root.dataset = {
+      errandId: 'errand-client-1',
+      wsPath: '/browser/errand-client-1/ws',
+      controller: 'agent',
+      controlEpoch: '1',
+      initialRole: 'watch',
+      ...initialDataset,
+    };
+    const frame = makeEl(FakeHTMLElement, 'takeover-frame');
+    const stage = makeEl(FakeHTMLElement, 'takeover-stage');
+    const canvas = makeEl(FakeHTMLCanvasElement, 'takeover-canvas', { width: 640, height: 400 });
+    makeEl(FakeHTMLElement, 'takeover-host');
+    makeEl(FakeHTMLElement, 'takeover-path');
+    makeEl(FakeHTMLElement, 'takeover-status-banner', { hidden: true });
+    makeEl(FakeHTMLElement, 'takeover-status-banner-text');
+    makeEl(FakeHTMLElement, 'takeover-connecting-label');
+    const toastEl = makeEl(FakeHTMLElement, 'takeover-toast', { hidden: true });
+    const overlay = makeEl(FakeHTMLElement, 'takeover-overlay', { hidden: true });
+    const overlayTitle = makeEl(FakeHTMLElement, 'takeover-overlay-title', { parent: overlay });
+    const overlayMessage = makeEl(FakeHTMLElement, 'takeover-overlay-message', { parent: overlay });
+    const overlayAction = makeEl(FakeHTMLButtonElement, 'takeover-overlay-action', { parent: overlay });
+    const desktopBackBtn = makeEl(FakeHTMLButtonElement, 'takeover-back', { disabled: true });
+    const desktopReloadBtn = makeEl(FakeHTMLButtonElement, 'takeover-reload');
+    const zoomFitBtn = makeEl(FakeHTMLButtonElement, '', { attrs: { 'data-zoom': 'fit' } });
+    const zoom100Btn = makeEl(FakeHTMLButtonElement, '', { attrs: { 'data-zoom': '1' } });
+    const primaryActionBtn = makeEl(FakeHTMLButtonElement, 'cockpit-primary-action');
+    const actionsToggleMobile = makeEl(FakeHTMLButtonElement, 'cockpit-actions-toggle', {
+      attrs: { 'data-actions-toggle': '' },
+    });
+    const actionsToggleDesktop = makeEl(FakeHTMLButtonElement, 'cockpit-actions-toggle-desktop', {
+      attrs: { 'data-actions-toggle': '' },
+    });
+    const actionsSheet = makeEl(FakeHTMLElement, 'cockpit-actions-sheet', { hidden: true });
+    const mobileBackBtn = makeEl(FakeHTMLButtonElement, 'cockpit-mobile-back', {
+      attrs: { 'data-mobile-back': '' },
+      disabled: true,
+      parent: actionsSheet,
+    });
+    const mobileReloadBtn = makeEl(FakeHTMLButtonElement, 'cockpit-mobile-reload', {
+      attrs: { 'data-mobile-reload': '' },
+      parent: actionsSheet,
+    });
+    const actionsCloseBtn = makeEl(FakeHTMLButtonElement, 'cockpit-actions-close', { parent: actionsSheet });
+    const paymentModal = makeEl(FakeHTMLElement, 'cockpit-payment-modal', { hidden: true });
+    makeEl(FakeHTMLElement, 'cockpit-payment-message', { parent: paymentModal });
+    makeEl(FakeHTMLButtonElement, 'cockpit-payment-keep', { parent: paymentModal });
+    makeEl(FakeHTMLButtonElement, 'cockpit-payment-cancel-confirm', { parent: paymentModal });
+    const dialogModal = makeEl(FakeHTMLElement, 'cockpit-dialog-modal', { hidden: true });
+    const dialogTitle = makeEl(FakeHTMLElement, 'cockpit-dialog-title', { parent: dialogModal });
+    const dialogMessage = makeEl(FakeHTMLElement, 'cockpit-dialog-message', { parent: dialogModal });
+    const dialogPromptWrap = makeEl(FakeHTMLElement, 'cockpit-dialog-prompt-wrap', {
+      hidden: true,
+      parent: dialogModal,
+    });
+    const dialogPromptInput = makeEl(FakeHTMLInputElement, 'cockpit-dialog-prompt-input', {
+      parent: dialogPromptWrap,
+    });
+    const dialogAcceptBtn = makeEl(FakeHTMLButtonElement, 'cockpit-dialog-accept', { parent: dialogModal });
+    const dialogDismissBtn = makeEl(FakeHTMLButtonElement, 'cockpit-dialog-dismiss', { parent: dialogModal });
+    const fileModal = makeEl(FakeHTMLElement, 'cockpit-file-modal', { hidden: true });
+    const fileForm = makeEl(FakeHTMLElement, 'cockpit-file-form', { parent: fileModal });
+    const fileInput = makeEl(FakeHTMLInputElement, 'cockpit-file-input', { parent: fileForm });
+
+    interface FakeSocket {
+      url: string;
+      readyState: number;
+      binaryType: string;
+      sent: Array<Record<string, unknown>>;
+      listeners: Map<string, Array<(ev: unknown) => void>>;
+      addEventListener(type: string, fn: (ev: unknown) => void): void;
+      send(raw: string): void;
+      close(): void;
+      emitMessage(data: unknown): void;
+      emitClose(code: number): void;
+    }
+    const sockets: FakeSocket[] = [];
+    class MockWebSocket implements FakeSocket {
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      readyState = 1;
+      binaryType = 'blob';
+      sent: Array<Record<string, unknown>> = [];
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      constructor(public url: string) {
+        sockets.push(this);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      send(raw: string): void {
+        this.sent.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+      close(): void {
+        this.readyState = 3;
+      }
+      emitMessage(data: unknown): void {
+        for (const fn of this.listeners.get('message') ?? []) fn({ data });
+      }
+      emitClose(code: number): void {
+        this.readyState = 3;
+        for (const fn of this.listeners.get('close') ?? []) fn({ code });
+      }
+    }
+
+    const fetchMock = vi.fn<
+      (
+        url: string,
+        init?: Record<string, unknown>,
+      ) => Promise<{
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }>
+    >();
+    const createImageBitmapMock =
+      vi.fn<(blob: unknown) => Promise<{ width: number; height: number; close: ReturnType<typeof vi.fn> }>>();
+    const rafQueue = new Map<number, () => void>();
+    let nextRafId = 1;
+
+    const fakeDoc = {
+      body: { id: 'body', tabIndex: -1 },
+      documentElement: { id: 'html', tabIndex: -1 },
+      get activeElement() {
+        return activeElement;
+      },
+      getElementById: (id: string) => byId.get(id) ?? null,
+      querySelectorAll: (selector: string) => allElements.filter((el) => matchesSimpleSelector(el, selector)),
+      createElement: (tag: string) => (tag === 'canvas' ? new FakeHTMLCanvasElement() : new FakeHTMLElement()),
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = docListeners.get(type) ?? [];
+        list.push(fn);
+        docListeners.set(type, list);
+      },
+    };
+    const fakeWin = {
+      devicePixelRatio: 1,
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(type) ?? [];
+        list.push(fn);
+        winListeners.set(type, list);
+      },
+    };
+
+    const runner = new Function(
+      'document',
+      'window',
+      'location',
+      'matchMedia',
+      'getComputedStyle',
+      'HTMLElement',
+      'HTMLCanvasElement',
+      'HTMLButtonElement',
+      'HTMLInputElement',
+      'HTMLTextAreaElement',
+      'FormData',
+      'Blob',
+      'WebSocket',
+      'fetch',
+      'createImageBitmap',
+      'requestAnimationFrame',
+      'cancelAnimationFrame',
+      ERRAND_COCKPIT_SCRIPT,
+    );
+    runner(
+      fakeDoc,
+      fakeWin,
+      { protocol: 'https:', host: HOST, reload: vi.fn(), assign: vi.fn() },
+      () => ({ matches: false }),
+      (el: MockElement) => ({ display: el.visible && !el.hidden ? 'block' : 'none', visibility: 'visible' }),
+      FakeHTMLElement,
+      FakeHTMLCanvasElement,
+      FakeHTMLButtonElement,
+      FakeHTMLInputElement,
+      FakeHTMLTextAreaElement,
+      class {
+        append(): void {
+          return undefined;
+        }
+      },
+      Blob,
+      MockWebSocket,
+      fetchMock,
+      createImageBitmapMock,
+      (cb: () => void) => {
+        const id = nextRafId++;
+        rafQueue.set(id, cb);
+        return id;
+      },
+      (id: number) => {
+        rafQueue.delete(id);
+      },
+    );
+
+    return {
+      root,
+      frame,
+      stage,
+      canvas: canvas as MockElement & { drawCalls: unknown[][] },
+      desktopBackBtn,
+      desktopReloadBtn,
+      mobileBackBtn,
+      mobileReloadBtn,
+      zoomFitBtn,
+      zoom100Btn,
+      primaryActionBtn,
+      actionsToggleMobile,
+      actionsToggleDesktop,
+      actionsSheet,
+      actionsCloseBtn,
+      paymentModal,
+      toastEl,
+      overlay,
+      overlayTitle,
+      overlayMessage,
+      overlayAction,
+      dialogModal,
+      dialogTitle,
+      dialogMessage,
+      dialogPromptWrap,
+      dialogPromptInput,
+      dialogAcceptBtn,
+      dialogDismissBtn,
+      fileModal,
+      fileForm,
+      fileInput,
+      sockets,
+      fetchMock,
+      createImageBitmapMock,
+      getActiveElement: () => activeElement,
+      flushRaf: () => {
+        const entries = [...rafQueue.values()];
+        rafQueue.clear();
+        for (const fn of entries) fn();
+      },
+      dispose: () => {
+        for (const fn of winListeners.get('pagehide') ?? []) fn({});
+      },
+    };
+  }
+
+  it('closes only the submitted filechooser, discards stale status polls & socket bitmaps, syncs payment modal, keeps zoom coordinates in step, and restores modal focus', async () => {
+    const client = mountCockpitClient({
+      controller: 'principal_claiming',
+      controlEpoch: '7',
+      initialRole: 'watch',
+      pendingPaymentAmount: '$42.00',
+    });
+
+    try {
+      // 1. Payment modal opens on principal_claiming + pendingPaymentAmount, stays open on same claim, and closes when claim ends.
+      expect(client.paymentModal.hidden).toBe(false);
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_claiming', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.paymentModal.hidden).toBe(false);
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'agent', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.paymentModal.hidden).toBe(true);
+
+      // 2. Mobile Page back & Reload mirror desktop state and dispatch WS commands.
+      expect(client.desktopBackBtn.disabled).toBe(true);
+      expect(client.mobileBackBtn.disabled).toBe(true);
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'state', canGoBack: true, host: 'a.example', path: '/p' }));
+      expect(client.desktopBackBtn.disabled).toBe(false);
+      expect(client.mobileBackBtn.disabled).toBe(false);
+
+      // 3. Session actions dialog restores focus to opener, or local fallback when opener becomes hidden.
+      client.actionsToggleDesktop.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(false);
+      client.actionsCloseBtn.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(true);
+      expect(client.getActiveElement()).toBe(client.actionsToggleDesktop);
+
+      client.actionsToggleDesktop.dispatchEvent('click');
+      client.actionsToggleDesktop.visible = false;
+      client.actionsCloseBtn.dispatchEvent('click');
+      expect(client.getActiveElement()).toBe(client.actionsToggleMobile);
+
+      // Clicking mobile Back & Reload inside Session actions closes sheet and sends WS commands.
+      client.actionsToggleMobile.dispatchEvent('click');
+      client.mobileBackBtn.dispatchEvent('click');
+      expect(client.actionsSheet.hidden).toBe(true);
+      expect(client.sockets[0].sent.some((m) => m.type === 'back')).toBe(true);
+      client.actionsToggleMobile.dispatchEvent('click');
+      client.mobileReloadBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent.some((m) => m.type === 'reload')).toBe(true);
+
+      // 4. Stale status poll response (epoch 7) cannot overwrite newer control transition (epoch 8).
+      let resolveStaleStatus!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.sockets[0].emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_frozen', controlEpoch: 7, role: 'watch' }),
+      );
+      expect(client.primaryActionBtn.dataset.action).toBe('resume');
+      client.fetchMock.mockReset();
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/resume')) throw new Error('network blip');
+        throw new Error('unexpected');
+      });
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveStaleStatus = resolve;
+          }),
+      );
+      client.fetchMock.mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, controlEpoch: 8 }),
+        json: async () => ({ ok: true, controlEpoch: 8 }),
+      }));
+
+      // First click triggers /resume network error -> starts in-flight GET /status (epoch 7).
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      // Second click succeeds -> enters principal control at epoch 8 on socket[1]!
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.frame.dataset.role).toBe('control');
+      expect(client.sockets).toHaveLength(2);
+
+      // Now stale epoch-7 /status resolves -> MUST be discarded!
+      resolveStaleStatus({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'principal_frozen', controlEpoch: 7, live: false }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.frame.dataset.role).toBe('control');
+
+      // 5. Socket-bound frame decoding & acks: socket A bitmap resolving after socket B replaces it is closed & ignored.
+      let resolveBitmapA!: (bm: { width: number; height: number; close: ReturnType<typeof vi.fn> }) => void;
+      const closeBitmapA = vi.fn();
+      client.createImageBitmapMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveBitmapA = resolve;
+          }),
+      );
+      const sockB = client.sockets[1];
+      sockB.emitMessage(
+        JSON.stringify({ type: 'frame_meta', seq: 10, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+      );
+      sockB.emitMessage(new Blob([new Uint8Array([1, 2, 3])]));
+
+      // Replace sockB with sockC via another resume/control connect.
+      client.fetchMock.mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ ok: true, controlEpoch: 9 }),
+        json: async () => ({ ok: true, controlEpoch: 9 }),
+      }));
+      sockB.emitMessage(
+        JSON.stringify({ type: 'errand_state', controller: 'principal_frozen', controlEpoch: 8, role: 'watch' }),
+      );
+      client.primaryActionBtn.dispatchEvent('click');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.sockets).toHaveLength(3);
+      const sockC = client.sockets[2];
+
+      const drawsBeforeStale = client.canvas.drawCalls.length;
+      resolveBitmapA({ width: 1280, height: 800, close: closeBitmapA });
+      await new Promise((r) => setTimeout(r, 10));
+      client.flushRaf();
+      expect(closeBitmapA).toHaveBeenCalledTimes(1);
+      expect(client.canvas.drawCalls.length).toBe(drawsBeforeStale);
+      expect(sockC.sent.some((m) => m.type === 'frame_ack' && m.seq === 10)).toBe(false);
+
+      // Current socket C frame paints and acknowledges normally.
+      const closeBitmapC = vi.fn();
+      client.createImageBitmapMock.mockResolvedValueOnce({ width: 1280, height: 800, close: closeBitmapC });
+      sockC.emitMessage(
+        JSON.stringify({ type: 'frame_meta', seq: 11, capturedAtMs: Date.now(), width: 1280, height: 800 }),
+      );
+      sockC.emitMessage(new Blob([new Uint8Array([4, 5, 6])]));
+      await new Promise((r) => setTimeout(r, 10));
+      client.flushRaf();
+      expect(closeBitmapC).toHaveBeenCalledTimes(1);
+      expect(sockC.sent.some((m) => m.type === 'frame_ack' && m.seq === 11)).toBe(true);
+
+      // 6. Desktop zoom change redraws synchronously so immediate click maps to the rendered 100% zoom frame (640px wide -> x=320 at midpoint).
+      const drawsBeforeZoom = client.canvas.drawCalls.length;
+      client.zoom100Btn.dispatchEvent('click');
+      expect(client.canvas.drawCalls.length).toBe(drawsBeforeZoom + 1);
+      client.canvas.dispatchEvent('pointerdown', {
+        pointerId: 1,
+        clientX: 320,
+        clientY: 200,
+        button: 0,
+        detail: 1,
+        pointerType: 'mouse',
+      });
+      const zoomedDown = sockC.sent.find((m) => m.type === 'pointerdown');
+      expect(zoomedDown).toMatchObject({ type: 'pointerdown', x: 320, y: 200 });
+
+      // 7. File chooser upload response only closes the chooser that submitted it.
+      sockC.emitMessage(
+        JSON.stringify({ type: 'modal', modal: { kind: 'filechooser', id: 'chooser-A', isMultiple: false } }),
+      );
+      expect(client.fileModal.hidden).toBe(false);
+      expect(client.fileModal.dataset.modalId).toBe('chooser-A');
+      client.fileInput.files = [{ name: 'doc.pdf' }];
+
+      let resolveUploadA!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUploadA = resolve;
+          }),
+      );
+      client.fileForm.dispatchEvent('submit');
+
+      // Chooser B arrives before upload A's HTTP response returns!
+      sockC.emitMessage(
+        JSON.stringify({ type: 'modal', modal: { kind: 'filechooser', id: 'chooser-B', isMultiple: false } }),
+      );
+      expect(client.fileModal.dataset.modalId).toBe('chooser-B');
+
+      resolveUploadA({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.fileModal.hidden).toBe(false);
+      expect(client.fileModal.dataset.modalId).toBe('chooser-B');
+
+      // Normal single-chooser path for chooser B closes on HTTP 200.
+      client.fileInput.files = [{ name: 'doc2.pdf' }];
+      client.fetchMock.mockResolvedValueOnce({ ok: true, status: 200, text: async () => '{}', json: async () => ({}) });
+      client.fileForm.dispatchEvent('submit');
+      await new Promise((r) => setTimeout(r, 10));
+      expect(client.fileModal.hidden).toBe(true);
+      expect(client.fileModal.dataset.modalId).toBe('');
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it('keeps no-tab polling alive across superseded and older-epoch status reads and reconnects when any read reports live', async () => {
+    vi.useFakeTimers();
+    const client = mountCockpitClient({
+      controller: 'agent',
+      controlEpoch: '5',
+      initialRole: 'watch',
+    });
+
+    try {
+      // Enter no-live-tab state via 4404 close: schedules initial 2000ms status poll.
+      client.sockets[0].emitClose(4404);
+      expect(client.sockets).toHaveLength(1);
+
+      // 1. A failed action triggers /status while the poll timer is pending -> advances statusGeneration,
+      //    returns live: false, and MUST NOT kill the scheduled no-tab poll.
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+
+      // 2. Scheduled poll fires and receives an OLDER controlEpoch (4 < 5): discarded for freshness,
+      //    MUST NOT stop the polling recovery loop.
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 4, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+      expect(client.sockets).toHaveLength(1);
+
+      // 3. Next poll starts and hangs while a failed action starts a superseding /status read returning live: false.
+      //    Even though the poll's response is superseded (stale), the recovery loop MUST schedule the next poll.
+      let resolveSupersededPoll!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSupersededPoll = resolve;
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(3600);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(3);
+
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(4);
+
+      resolveSupersededPoll({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Next scheduled poll fires after backoff (3600 * 1.8 = 6480ms), proving the loop stayed alive!
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(6500);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(5);
+      expect(client.sockets).toHaveLength(1);
+
+      // 4. While the next poll timer is pending, a failed action's /status read reports live: true ->
+      //    MUST immediately reconnect the WebSocket and stop polling.
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.sockets).toHaveLength(2);
+
+      // No further status polls fire once socket reconnect started.
+      const statusCallsAfterReconnect = client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status')).length;
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(
+        statusCallsAfterReconnect,
+      );
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers from 4410 when errand is active, keeps 4401/terminal out of recovery, and never reconnects after ended', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. 4410 without confirmed terminal state checks /status and polls until live: true.
+      const activeClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        activeClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+        });
+        activeClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(activeClient.frame.dataset.connection).toBe('ended');
+        expect(activeClient.sockets).toHaveLength(1);
+
+        activeClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+        });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(activeClient.sockets).toHaveLength(2);
+
+        // 4401 stops recovery without probing /status or reconnecting.
+        const statusCallsBefore4401 = activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status')).length;
+        activeClient.sockets[1].emitClose(4401);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(activeClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(
+          statusCallsBefore4401,
+        );
+        expect(activeClient.sockets).toHaveLength(2);
+      } finally {
+        activeClient.dispose();
+      }
+
+      // 2. 4410 when /status confirms terminal stops recovery with no further polls.
+      const terminalClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        terminalClient.fetchMock.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'completed', controlEpoch: 5, live: false }),
+        });
+        terminalClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(terminalClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(terminalClient.sockets).toHaveLength(1);
+      } finally {
+        terminalClient.dispose();
+      }
+
+      // 3. After an `ended` message, even a non-4410 close (1006) never schedules a reconnect.
+      const endedClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        endedClient.sockets[0].emitMessage(JSON.stringify({ type: 'ended', status: 'completed' }));
+        endedClient.sockets[0].emitClose(1006);
+        await vi.advanceTimersByTimeAsync(20000);
+        expect(endedClient.sockets).toHaveLength(1);
+        expect(endedClient.fetchMock).not.toHaveBeenCalled();
+      } finally {
+        endedClient.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops 4410 polling when a subsequent /status poll returns 403 and keeps recovery alive when a 4410 /status read is superseded', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Initial 4410 /status returns 503 (starts polling); subsequent poll returns 403 -> stops polling.
+      const deniedClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        deniedClient.fetchMock
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 503,
+            text: async () => '',
+            json: async () => ({}),
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 403,
+            text: async () => '',
+            json: async () => ({}),
+          });
+        deniedClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(deniedClient.overlay.hidden).toBe(false);
+        expect(deniedClient.overlayMessage.textContent).toContain('Waiting for the browser to open…');
+        expect(deniedClient.overlayAction.textContent).toBe('Check now');
+
+        // Next scheduled poll gets 403 and stops recovery permanently, replacing "Waiting for the browser to open…".
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+        expect(deniedClient.overlay.hidden).toBe(false);
+        expect(deniedClient.overlayTitle.textContent).toBe('Access expired');
+        expect(deniedClient.overlayMessage.textContent).not.toContain('Waiting for the browser to open…');
+        expect(deniedClient.overlayAction.textContent).toBe('Reload page');
+
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+        expect(deniedClient.sockets).toHaveLength(1);
+      } finally {
+        deniedClient.dispose();
+      }
+
+      // 1b. Initial 4410 /status returning 404 after noLiveTab was already shown updates the overlay to unavailable.
+      const missingClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        missingClient.sockets[0].emitMessage(
+          JSON.stringify({ type: 'errand_state', controller: 'agent', controlEpoch: 5, role: 'watch', live: false }),
+        );
+        expect(missingClient.overlayMessage.textContent).toContain('Waiting for the browser to open…');
+        missingClient.fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          text: async () => '',
+          json: async () => ({}),
+        });
+        missingClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(missingClient.overlay.hidden).toBe(false);
+        expect(missingClient.overlayTitle.textContent).toBe('Session unavailable');
+        expect(missingClient.overlayMessage.textContent).not.toContain('Waiting for the browser to open…');
+        expect(missingClient.overlayAction.textContent).toBe('Reload page');
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(missingClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+      } finally {
+        missingClient.dispose();
+      }
+
+      // 2. Superseded (stale) 4410 /status read schedules recovery poll when recovery is still unowned.
+      const staleClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        let resolveFirstStatus!: (value: {
+          ok: boolean;
+          status: number;
+          text: () => Promise<string>;
+          json: () => Promise<unknown>;
+        }) => void;
+        const firstStatusPromise = new Promise<{
+          ok: boolean;
+          status: number;
+          text: () => Promise<string>;
+          json: () => Promise<unknown>;
+        }>((resolve) => {
+          resolveFirstStatus = resolve;
+        });
+
+        let statusCallIndex = 0;
+        staleClient.fetchMock.mockImplementation(async (url: string) => {
+          if (url.endsWith('/claim')) {
+            throw new Error('network error');
+          }
+          if (url.endsWith('/status')) {
+            statusCallIndex += 1;
+            if (statusCallIndex === 1) return firstStatusPromise;
+            if (statusCallIndex === 2) {
+              // Claim network-error refresh supersedes gen 1 and fails with 503 without scheduling a poll.
+              return { ok: false, status: 503, text: async () => '', json: async () => ({}) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () => '',
+              json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
+        });
+
+        staleClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(statusCallIndex).toBe(1);
+
+        // Claim POST fails with network error, firing a superseding /status read that returns 503.
+        staleClient.primaryActionBtn.dispatchEvent('click');
+        await vi.advanceTimersByTimeAsync(10);
+        expect(statusCallIndex).toBe(2);
+
+        // Now the first 4410 /status resolves as stale while recovery is unowned -> must schedule a poll.
+        resolveFirstStatus({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(staleClient.sockets).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(statusCallIndex).toBe(3);
+        expect(staleClient.sockets).toHaveLength(2);
+      } finally {
+        staleClient.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps website dialog modal open and retryable until the host confirms modal resolution', () => {
+    const client = mountCockpitClient({ controller: 'principal', controlEpoch: '5', initialRole: 'control' });
+    try {
+      const dialogPayload = {
+        kind: 'dialog',
+        id: 'dlg-retry-1',
+        dialogType: 'prompt',
+        message: 'Enter verification code',
+        defaultValue: '',
+      };
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: dialogPayload }));
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+
+      // Submitting OK sends modal_dialog_reply and disables buttons without clearing/hiding the modal prematurely.
+      client.dialogPromptInput.value = '123456';
+      client.dialogAcceptBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent).toEqual([
+        { type: 'modal_dialog_reply', id: 'dlg-retry-1', accept: true, promptText: '123456' },
+      ]);
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogAcceptBtn.disabled).toBe(true);
+      expect(client.dialogDismissBtn.disabled).toBe(true);
+
+      // Host reports recording failure and re-broadcasts the still-pending dialog -> buttons re-enable and input stays intact.
+      client.sockets[0].emitMessage(
+        JSON.stringify({
+          type: 'toast',
+          code: 'dialog_record_failed',
+          message: 'Could not record dialog response — please try again.',
+        }),
+      );
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: dialogPayload }));
+      expect(client.toastEl.textContent).toBe('Could not record dialog response — please try again.');
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogPromptInput.value).toBe('123456');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+      expect(client.dialogDismissBtn.disabled).toBe(false);
+
+      // Retrying sends another reply; host confirming modal: null closes and clears the dialog.
+      client.dialogAcceptBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent).toHaveLength(2);
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: null }));
+      expect(client.dialogModal.hidden).toBe(true);
+      expect(client.dialogModal.dataset.modalId).toBe('');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+    } finally {
+      client.dispose();
+    }
+  });
+});
+
+describe('ErrandCockpitManager standalone unit behavior', () => {
+  it('exposes live status and detaches cleanly', async () => {
+    const mgr = new ErrandCockpitManager();
+    const fake = makeFakePage('https://shop.example/');
+    mgr.attachErrand('solo-1', fake.page);
+    expect(mgr.hasLiveErrand('solo-1')).toBe(true);
+    await mgr.detachErrand('solo-1');
+    expect(mgr.hasLiveErrand('solo-1')).toBe(false);
+  });
+
+  it('rejects new and in-flight input from an evicted controller during drain while still sending synthetic releases', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-evict-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-evict-drain',
+      threadId: 'thread-evict-drain',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Eviction drain fence',
+      goal: 'Test drain rejection',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-evict-drain',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/pay');
+    attachModalController(fake.page);
+
+    let resolveSelectInspect!: () => void;
+    let blockNextSelectInspect = false;
+    (fake.page.evaluate as unknown as ReturnType<typeof vi.fn<() => Promise<unknown>>>).mockImplementation(async () => {
+      if (blockNextSelectInspect) {
+        blockNextSelectInspect = false;
+        await new Promise<void>((resolve) => {
+          resolveSelectInspect = resolve;
+        });
+      }
+      return null;
+    });
+
+    let resolveHistory!: () => void;
+    let blockNextHistory = false;
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Page.getNavigationHistory' && blockNextHistory) {
+        blockNextHistory = false;
+        await new Promise<void>((resolve) => {
+          resolveHistory = resolve;
+        });
+        fake.cdp.calls.push({ method, params });
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 1, url: 'https://shop.example/start' },
+            { id: 2, url: 'https://shop.example/pay' },
+          ],
+        };
+      }
+      return origSend(method, params);
+    };
+
+    mgr.attachErrand('errand-evict-drain', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-evict-drain',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-evict-drain/ws?mode=control`);
+      const msgs: unknown[] = [];
+      let closeCode: number | undefined;
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      const closedPromise = new Promise<void>((resolve) => {
+        ws.once('close', (code) => {
+          closeCode = code;
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'errand_state');
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // Hold a mouse button and a key down before eviction so synthetic releases have state to clear.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 100, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(true);
+      expect(
+        fake.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      // Open a pending file chooser whose cancellation blocks during drainInput.
+      let resolveChooser!: () => void;
+      const fakeChooser = {
+        isMultiple: () => false,
+        setFiles: async () => {
+          await new Promise<void>((resolve) => {
+            resolveChooser = resolve;
+          });
+        },
+      } as unknown as FileChooser;
+      fake.emitter.emit('filechooser', fakeChooser);
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'modal');
+
+      // Queue an in-flight click (blocked in inspectNativeSelectAt) and an in-flight toolbar back (blocked in getNavigationHistory).
+      blockNextSelectInspect = true;
+      blockNextHistory = true;
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 250, y: 250, button: 'right', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'back' }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const callsBeforeEvict = fake.cdp.calls.length;
+      // Start eviction to next epoch: raises minControlEpoch before awaiting drainInput + file chooser cancellation.
+      const evictPromise = mgr.evictPriorController('errand-evict-drain', controlEpoch + 1);
+
+      // Unblock the in-flight click and toolbar back; both must fail dispatch fences because client epoch < minControlEpoch.
+      resolveSelectInspect();
+      resolveHistory();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // While drain awaits file chooser cancellation, send brand-new inputs from the evicted socket.
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      ws.send(JSON.stringify({ type: 'text', text: 'evicted-input' }));
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 300, y: 300, button: 'middle', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'reload' }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const callsDuringEvict = fake.cdp.calls.slice(callsBeforeEvict);
+      // No new or in-flight inputs may reach CDP.
+      expect(
+        callsDuringEvict.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(false);
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Enter',
+        ),
+      ).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Input.insertText')).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Page.navigateToHistoryEntry')).toBe(false);
+      expect(callsDuringEvict.some((c) => c.method === 'Page.reload')).toBe(false);
+
+      // Synthetic releases for the previously held left button and Shift key MUST still be sent.
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchMouseEvent' &&
+            (c.params as { type?: string; button?: string })?.type === 'mouseReleased' &&
+            (c.params as { button?: string })?.button === 'left',
+        ),
+      ).toBe(true);
+      expect(
+        callsDuringEvict.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'keyUp' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      resolveChooser();
+      await evictPromise;
+      await closedPromise;
+      expect(msgs.some((m) => (m as { type?: string }).type === 'replaced')).toBe(true);
+      expect(closeCode).toBe(4409);
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('discards out-of-order stale errand updates before modifying controller ownership or broadcasting', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-stale-broadcast-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-stale-state',
+      threadId: 'thread-stale-state',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Stale broadcast guard',
+      goal: 'Ensure stale updates are ignored',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-stale-state',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/checkout');
+    mgr.attachErrand('errand-stale-state', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-stale-state',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const connect = async (mode: 'control' | 'watch') => {
+        const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-stale-state/ws?mode=${mode}`);
+        const msgs: unknown[] = [];
+        const bins: number[] = [];
+        ws.on('message', (data, isBinary) => {
+          if (isBinary) bins.push(Buffer.isBuffer(data) ? data.length : 1);
+          else msgs.push(JSON.parse(data.toString('utf8')));
+        });
+        await new Promise<void>((resolve, reject) => {
+          ws.once('open', () => resolve());
+          ws.once('error', reject);
+        });
+        await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'errand_state');
+        return { ws, msgs, bins };
+      };
+
+      const ctrl = await connect('control');
+      const watcher = await connect('watch');
+      await waitForMessage(ctrl.msgs, (m) => (m as { type?: string }).type === 'state');
+
+      const latest = {
+        ...claimed.errand,
+        control_epoch: controlEpoch,
+        controller: 'principal' as const,
+        private_mode: 1,
+        updated_at: '2026-12-13T10:05:00.000Z',
+      };
+      mgr.broadcastErrandState(latest);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const ctrlStateCountBefore = ctrl.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length;
+      const watcherStateCountBefore = watcher.msgs.filter(
+        (m) => (m as { type?: string }).type === 'errand_state',
+      ).length;
+      const watcherBinsBefore = watcher.bins.length;
+
+      // 1. Older epoch arriving out of order (e.g. stale decision expiry resuming agent at an older epoch).
+      mgr.broadcastErrandState({
+        ...latest,
+        control_epoch: controlEpoch - 1,
+        controller: 'agent',
+        private_mode: 0,
+        updated_at: '2026-12-13T10:06:00.000Z',
+      });
+      // 2. Same epoch with older updated_at arriving out of order.
+      mgr.broadcastErrandState({
+        ...latest,
+        control_epoch: controlEpoch,
+        controller: 'agent',
+        private_mode: 0,
+        updated_at: '2026-12-13T10:04:00.000Z',
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Neither socket may receive a stale errand_state broadcast.
+      expect(ctrl.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length).toBe(
+        ctrlStateCountBefore,
+      );
+      expect(watcher.msgs.filter((m) => (m as { type?: string }).type === 'errand_state').length).toBe(
+        watcherStateCountBefore,
+      );
+
+      // Private mode must remain active (watcher gets zero frames) and controller must still own input.
+      fake.emitFrame(501);
+      ctrl.ws.send(JSON.stringify({ type: 'text', text: 'still-owner' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(watcher.bins.length).toBe(watcherBinsBefore);
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'still-owner',
+        ),
+      ).toBe(true);
+      expect(ctrl.msgs.some((m) => (m as { type?: string; code?: string }).code === 'watch_only')).toBe(false);
+
+      ctrl.ws.close();
+      watcher.ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes onPrincipalInteracted only after the dispatch fence passes, not when queued Enter is dropped by navigation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-interacted-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-key-fence',
+      threadId: 'thread-key-fence',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Key dispatch fence',
+      goal: 'Record submission only on dispatch',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-key-fence',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+    const controlEpoch = claimed.errand.control_epoch;
+
+    const interactions: Array<{ errandId: string; epoch: number; possibleSubmission: boolean }> = [];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: (errandId, epoch, possibleSubmission) => {
+        interactions.push({ errandId, epoch, possibleSubmission });
+      },
+    });
+    const fake = makeFakePage('https://shop.example/form');
+
+    let resolveSlowText!: () => void;
+    let blockNextText = true;
+    let rejectNextKey = false;
+    const origSend = fake.cdp.send.bind(fake.cdp);
+    fake.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.insertText' && blockNextText) {
+        blockNextText = false;
+        fake.cdp.calls.push({ method, params });
+        await new Promise<void>((resolve) => {
+          resolveSlowText = resolve;
+        });
+        return {};
+      }
+      if (method === 'Input.dispatchKeyEvent' && rejectNextKey) {
+        rejectNextKey = false;
+        fake.cdp.calls.push({ method, params });
+        throw new Error('CDP transport closed mid-send');
+      }
+      return origSend(method, params);
+    };
+
+    mgr.attachErrand('errand-key-fence', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-key-fence',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-key-fence/ws?mode=control`);
+      const msgs: unknown[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // Enqueue slow text followed by Enter press, Space down, and a click.
+      ws.send(JSON.stringify({ type: 'text', text: 'slow' }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', action: 'down' }));
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 80, y: 80, button: 'left', clickCount: 1 }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Only the already-dispatched text task should have reported interaction so far.
+      expect(interactions).toEqual([{ errandId: 'errand-key-fence', epoch: controlEpoch, possibleSubmission: false }]);
+
+      // Navigate BEFORE slow text completes so queued Enter/Space/click fail their dispatch fences.
+      fake.setUrl('https://shop.example/next');
+      resolveSlowText();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // None of the dropped tasks may dispatch to CDP or record possibleSubmission = true.
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(false);
+      expect(interactions.some((entry) => entry.possibleSubmission)).toBe(false);
+
+      // On the current document, an Enter press passes the fence and records possibleSubmission = true even if CDP rejects mid-send.
+      rejectNextKey = true;
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press' }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(interactions).toContainEqual({
+        errandId: 'errand-key-fence',
+        epoch: controlEpoch,
+        possibleSubmission: true,
+      });
+      expect(
+        fake.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'rawKeyDown' &&
+            (c.params as { key?: string })?.key === 'Enter',
+        ),
+      ).toBe(true);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rebinds surviving page on abandoned switch, honors return to current tab, defers CDP during switch, and recovers across nav-interrupted CDP allocation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-switch-cdp-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    for (const id of ['errand-sw-return', 'errand-sw-abandon', 'errand-sw-defer', 'errand-nav-cdp']) {
+      const created = await coordinator.createErrand({
+        id,
+        threadId: `thread-${id}`,
+        sourceAgentGroupId: 'main',
+        isMainDelegator: true,
+        title: id,
+        goal: 'Test switch and CDP lifecycle',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+      if (!created.ok) throw new Error(created.message);
+    }
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      const match = /^\/browser\/([^/]+)\/ws/.exec(req.url ?? '');
+      if (!match) {
+        socket.destroy();
+        return;
+      }
+      void mgr.handleErrandUpgrade(
+        wss,
+        match[1],
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    const connectWatcher = async (errandId: string) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/${errandId}/ws?mode=watch`);
+      const msgs: unknown[] = [];
+      const bins: number[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) bins.push(Buffer.isBuffer(data) ? data.length : 1);
+        else msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return { ws, msgs, bins };
+    };
+
+    const makeMockTabs = (initial: ReadonlyArray<readonly [string, Page]>) => {
+      const entries = new Map<string, Page>(initial);
+      let activeViewerTabId = initial[0][0];
+      const listeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+      const summarize = (): ErrandTabSummary[] =>
+        [...entries.entries()]
+          .filter(([, p]) => !p.isClosed())
+          .map(([tabId, p], idx) => ({
+            tabId,
+            url: p.url(),
+            openerTabId: idx === 0 ? null : initial[0][0],
+            activeForAgent: idx === 0,
+            activeForViewer: tabId === activeViewerTabId,
+          }));
+      const emit = (errandId: string): void => {
+        const s = summarize();
+        for (const fn of listeners) fn(errandId, s);
+      };
+      const manager = {
+        tabsForErrand: () => summarize(),
+        activeTabForViewer: () => {
+          const found = entries.get(activeViewerTabId);
+          if (found && !found.isClosed()) return found;
+          return [...entries.values()].find((p) => !p.isClosed());
+        },
+        pageForTab: (_id: string, tabId: string) => entries.get(tabId),
+        selectViewerTab: (errandId: string, tabId: string) => {
+          activeViewerTabId = tabId;
+          emit(errandId);
+        },
+        setActiveViewerSilently: (tabId: string) => {
+          activeViewerTabId = tabId;
+        },
+        onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      } as unknown as ErrandTabManager & { setActiveViewerSilently: (tabId: string) => void };
+      return manager;
+    };
+
+    try {
+      // 1. Honor return to current tab A while switch A -> B is pending (and keep fast path when idle).
+      {
+        const tabA = makeFakePage('https://a.example/one');
+        const tabB = makeFakePage('https://b.example/two');
+        let cdpACount = 0;
+        let pauseNextDetachA = false;
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseNextDetachA) {
+            pauseNextDetachA = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const origCtxA = tabA.page.context.bind(tabA.page);
+        (tabA.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpACount += 1;
+            return origCtxA().newCDPSession(tabA.page);
+          },
+        });
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-return', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer = await connectWatcher('errand-sw-return');
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpACount).toBe(1);
+
+        // Idle re-selection of A uses metadata-only fast path (no new CDP allocation).
+        viewer.msgs.length = 0;
+        tabs.selectViewerTab('errand-sw-return', 'tab-a');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        expect(cdpACount).toBe(1);
+
+        // Select B (pauses in detachA), then select A BEFORE B commits -> B MUST NOT commit!
+        viewer.msgs.length = 0;
+        pauseNextDetachA = true;
+        tabs.selectViewerTab('errand-sw-return', 'tab-b');
+        await detachAStartedPromise;
+        tabs.selectViewerTab('errand-sw-return', 'tab-a');
+        releaseDetachA();
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(mgr.getActivePage('errand-sw-return')).toBe(tabA.page);
+        expect(
+          viewer.msgs.some(
+            (m) =>
+              (m as { type?: string; activeTabId?: string }).type === 'state' &&
+              (m as { activeTabId?: string }).activeTabId === 'tab-b',
+          ),
+        ).toBe(false);
+        // A's listeners and screencast remain active.
+        viewer.msgs.length = 0;
+        tabA.setUrl('https://a.example/after-return');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://a.example/after-return',
+        );
+        viewer.ws.close();
+      }
+
+      // 2. Abandoned switch (target tab B closes during detachA without a superseding switch) rebinds surviving tab A.
+      {
+        const tabA = makeFakePage('https://a.example/live');
+        const tabB = makeFakePage('https://b.example/closing');
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        let pauseDetach = false;
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseDetach) {
+            pauseDetach = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-abandon', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer = await connectWatcher('errand-sw-abandon');
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+        viewer.msgs.length = 0;
+        const startCountBefore = tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length;
+        pauseDetach = true;
+        tabs.selectViewerTab('errand-sw-abandon', 'tab-b');
+        await detachAStartedPromise;
+
+        // Close B while detachA is pending and set surviving tab A as active without emitting a second switch.
+        tabB.setClosed(true);
+        tabs.setActiveViewerSilently('tab-a');
+        releaseDetachA();
+
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        expect(mgr.getActivePage('errand-sw-abandon')).toBe(tabA.page);
+        expect(tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length).toBeGreaterThan(
+          startCountBefore,
+        );
+        // Verify A's page listeners were rebound (navigation still broadcasts updated URL).
+        viewer.msgs.length = 0;
+        tabA.setUrl('https://a.example/rebound-ok');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://a.example/rebound-ok',
+        );
+        viewer.ws.close();
+      }
+
+      // 3. Connecting watcher during A -> B switch must NOT allocate CDP for outgoing tab A; reuses B's CDP once committed.
+      {
+        const tabA = makeFakePage('https://a.example/outgoing');
+        const tabB = makeFakePage('https://b.example/incoming');
+        let cdpACount = 0;
+        let cdpBCount = 0;
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        let pauseDetach = false;
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseDetach) {
+            pauseDetach = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const origCtxA = tabA.page.context.bind(tabA.page);
+        (tabA.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpACount += 1;
+            return origCtxA().newCDPSession(tabA.page);
+          },
+        });
+        const origCtxB = tabB.page.context.bind(tabB.page);
+        (tabB.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpBCount += 1;
+            return origCtxB().newCDPSession(tabB.page);
+          },
+        });
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-defer', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer1 = await connectWatcher('errand-sw-defer');
+        await waitForMessage(viewer1.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpACount).toBe(1);
+
+        pauseDetach = true;
+        tabs.selectViewerTab('errand-sw-defer', 'tab-b');
+        await detachAStartedPromise;
+
+        // Second watcher connects mid-switch: MUST wait for switch commit rather than allocating CDP on A.
+        const viewer2 = await connectWatcher('errand-sw-defer');
+        await new Promise((r) => setTimeout(r, 30));
+        expect(cdpACount).toBe(1);
+        expect(cdpBCount).toBe(0);
+
+        releaseDetachA();
+        await waitForMessage(
+          viewer2.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-b',
+        );
+        expect(cdpACount).toBe(1);
+        expect(cdpBCount).toBe(1);
+
+        // Third watcher when idle reuses B's existing CDP session.
+        const viewer3 = await connectWatcher('errand-sw-defer');
+        await waitForMessage(viewer3.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpBCount).toBe(1);
+
+        viewer1.ws.close();
+        viewer2.ws.close();
+        viewer3.ws.close();
+      }
+
+      // 4. Main-frame navigation while first viewer's newCDPSession is pending must NOT leave viewer stuck connecting.
+      {
+        const tab = makeFakePage('https://nav.example/start');
+        let cdpStarted!: () => void;
+        let releaseCdp!: () => void;
+        const cdpStartedPromise = new Promise<void>((r) => {
+          cdpStarted = r;
+        });
+        let detached = false;
+        const origDetach = tab.cdp.detach.bind(tab.cdp);
+        tab.cdp.detach = async () => {
+          detached = true;
+          return origDetach();
+        };
+        const origCtx = tab.page.context.bind(tab.page);
+        (tab.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpStarted();
+            await new Promise<void>((r) => {
+              releaseCdp = r;
+            });
+            return origCtx().newCDPSession(tab.page);
+          },
+        });
+
+        mgr.attachErrand('errand-nav-cdp', tab.page);
+        const viewer = await connectWatcher('errand-nav-cdp');
+        await cdpStartedPromise;
+
+        // Same-page navigation fires while newCDPSession is in flight.
+        tab.setUrl('https://nav.example/after-nav');
+        releaseCdp();
+
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://nav.example/after-nav',
+        );
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+        expect(detached).toBe(false);
+        expect(tab.cdp.calls.some((c) => c.method === 'Page.startScreencast')).toBe(true);
+        viewer.ws.close();
+      }
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('matches explicit and synthetic input releases strictly to the page that received the press and clears held input before retiring a tab', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-release-target-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-release-target',
+      threadId: 'thread-release-target',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Target-bound releases',
+      goal: 'Verify release targeting across tab switches and navigation',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-release-target',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const tabA = makeFakePage('https://a.example/drag');
+    const tabB = makeFakePage('https://b.example/target');
+    const detachOrderA: string[] = [];
+    const origSendA = tabA.cdp.send.bind(tabA.cdp);
+    tabA.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.dispatchMouseEvent' && (params as { type?: string })?.type === 'mouseReleased') {
+        detachOrderA.push('mouseReleased');
+      } else if (method === 'Input.dispatchKeyEvent' && (params as { type?: string })?.type === 'keyUp') {
+        detachOrderA.push('keyUp');
+      } else if (method === 'Page.stopScreencast') {
+        detachOrderA.push('stopScreencast');
+      }
+      return origSendA(method, params);
+    };
+    const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+    tabA.cdp.detach = async () => {
+      detachOrderA.push('detach');
+      return origDetachA();
+    };
+
+    let activeViewerTabId = 'tab-a';
+    const pages = new Map<string, Page>([
+      ['tab-a', tabA.page],
+      ['tab-b', tabB.page],
+    ]);
+    const tabListeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+    const summarize = (): ErrandTabSummary[] => [
+      {
+        tabId: 'tab-a',
+        url: tabA.page.url(),
+        openerTabId: null,
+        activeForAgent: true,
+        activeForViewer: activeViewerTabId === 'tab-a',
+      },
+      {
+        tabId: 'tab-b',
+        url: tabB.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-b',
+      },
+    ];
+    const fakeTabManager = {
+      tabsForErrand: () => summarize(),
+      activeTabForViewer: () => pages.get(activeViewerTabId),
+      pageForTab: (_id: string, tabId: string) => pages.get(tabId),
+      selectViewerTab: (id: string, tabId: string) => {
+        activeViewerTabId = tabId;
+        const summary = summarize();
+        for (const fn of tabListeners) fn(id, summary);
+      },
+      onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+        tabListeners.add(fn);
+        return () => tabListeners.delete(fn);
+      },
+    } as unknown as ErrandTabManager;
+
+    mgr.attachErrand('errand-release-target', tabA.page, { tabManager: fakeTabManager, tabId: 'tab-a' });
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-release-target',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-release-target/ws?mode=control`);
+      const msgs: unknown[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // 1. Start drag & keydown on tab A, then switch to tab B.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 50, y: 60, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabA.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(true);
+
+      msgs.length = 0;
+      fakeTabManager.selectViewerTab('errand-release-target', 'tab-b');
+      await waitForMessage(
+        msgs,
+        (m) =>
+          (m as { type?: string; activeTabId?: string }).type === 'state' &&
+          (m as { activeTabId?: string }).activeTabId === 'tab-b',
+      );
+
+      // Held input MUST have been released on tab A BEFORE tab A stopped screencast and detached.
+      expect(detachOrderA.indexOf('mouseReleased')).toBeGreaterThanOrEqual(0);
+      expect(detachOrderA.indexOf('keyUp')).toBeGreaterThanOrEqual(0);
+      expect(detachOrderA.indexOf('mouseReleased')).toBeLessThan(detachOrderA.indexOf('detach'));
+      expect(detachOrderA.indexOf('keyUp')).toBeLessThan(detachOrderA.indexOf('detach'));
+
+      // 2. Late pointerup / key up arriving on tab B for the drag started on tab A MUST NOT reach tab B.
+      ws.send(JSON.stringify({ type: 'pointerup', x: 50, y: 60, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+        ),
+      ).toBe(false);
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+        ),
+      ).toBe(false);
+
+      // 3. A release after a dropped press on the SAME document (stale frame) MUST NOT reach tab B.
+      ws.send(
+        JSON.stringify({
+          type: 'pointerdown',
+          x: 70,
+          y: 80,
+          button: 'right',
+          clickCount: 1,
+          frameCapturedAtMs: Date.now() - 60_000,
+        }),
+      );
+      ws.send(JSON.stringify({ type: 'pointerup', x: 70, y: 80, button: 'right', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Control', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+        ),
+      ).toBe(false);
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+        ),
+      ).toBe(false);
+
+      // 4. Cleanup for presses that DID dispatch before same-tab navigation on tab B MUST still be preserved.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 90, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      tabB.setUrl('https://b.example/after-same-tab-nav');
+      ws.send(JSON.stringify({ type: 'pointerup', x: 90, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchMouseEvent' &&
+            (c.params as { type?: string; button?: string })?.type === 'mouseReleased' &&
+            (c.params as { button?: string })?.button === 'left',
+        ),
+      ).toBe(true);
+      expect(
+        tabB.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'keyUp' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      // 5. Synthetic cleanup during drainInput while switching tabs back to tab A targets tab B's recorded CDP, never tab A.
+      const tabAReleasesBeforeDrain = tabA.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      const tabBReleasesBeforeDrain = tabB.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      let pauseNextTextB = true;
+      let textBStarted!: () => void;
+      let releaseTextB!: () => void;
+      const textBStartedPromise = new Promise<void>((r) => {
+        textBStarted = r;
+      });
+      const origSendB = tabB.cdp.send.bind(tabB.cdp);
+      tabB.cdp.send = async (method: string, params?: unknown) => {
+        if (method === 'Input.insertText' && pauseNextTextB) {
+          pauseNextTextB = false;
+          textBStarted();
+          await new Promise<void>((r) => {
+            releaseTextB = r;
+          });
+        }
+        return origSendB(method, params);
+      };
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 110, y: 120, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'text', text: 'hold-drain' }));
+      await textBStartedPromise;
+
+      const drainPromise = mgr.drainInput('errand-release-target');
+      fakeTabManager.selectViewerTab('errand-release-target', 'tab-a');
+      releaseTextB();
+      await drainPromise;
+      await new Promise((r) => setTimeout(r, 40));
+
+      const tabAReleasesAfterDrain = tabA.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      const tabBReleasesAfterDrain = tabB.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      expect(tabBReleasesAfterDrain).toBe(tabBReleasesBeforeDrain + 1);
+      expect(tabAReleasesAfterDrain).toBe(tabAReleasesBeforeDrain);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resumes queued controller input when ensureCdp installs CDP and records interaction by default', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-cdp-resume-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-cdp-resume',
+      threadId: 'thread-cdp-resume',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'CDP resume & default interaction',
+      goal: 'Resume queued input once CDP attaches and persist principal interaction',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-cdp-resume',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    // Use default onPrincipalInteracted (omitted from options) to verify DB recording.
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake = makeFakePage('https://shop.example/pending-cdp');
+    let cdpStarted!: () => void;
+    let releaseCdp!: () => void;
+    const cdpStartedPromise = new Promise<void>((r) => {
+      cdpStarted = r;
+    });
+    const origCtx = fake.page.context.bind(fake.page);
+    (fake.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+      newCDPSession: async () => {
+        cdpStarted();
+        await new Promise<void>((r) => {
+          releaseCdp = r;
+        });
+        return origCtx().newCDPSession(fake.page);
+      },
+    });
+    mgr.attachErrand('errand-cdp-resume', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-cdp-resume',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-cdp-resume/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await cdpStartedPromise;
+
+      // Queue input BEFORE newCDPSession resolves, then release CDP allocation.
+      ws.send(JSON.stringify({ type: 'text', text: 'queued-before-cdp' }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(fake.cdp.calls.some((c) => c.method === 'Input.insertText')).toBe(false);
+
+      releaseCdp();
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline) {
+        const updated = await coordinator.getErrand('errand-cdp-resume');
+        if (
+          fake.cdp.calls.some(
+            (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'queued-before-cdp',
+          ) &&
+          updated?.principal_touched === 1 &&
+          updated.effect_state === 'unknown'
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      expect(
+        fake.cdp.calls.some(
+          (c) => c.method === 'Input.insertText' && (c.params as { text?: string })?.text === 'queued-before-cdp',
+        ),
+      ).toBe(true);
+      const persisted = await coordinator.getErrand('errand-cdp-resume');
+      expect(persisted?.principal_touched).toBe(1);
+      expect(persisted?.effect_state).toBe('unknown');
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores stale or duplicate modal_dialog_reply without calling onPrincipalInteracted, and awaits interaction recording before accepting', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-stale-dialog-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-stale-dialog',
+      threadId: 'thread-stale-dialog',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Stale dialog reply guard',
+      goal: 'Ignore stale dialog replies',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-stale-dialog',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const order: string[] = [];
+    const interactions: Array<{ errandId: string; epoch: number; possibleSubmission: boolean }> = [];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async (errandId, epoch, possibleSubmission) => {
+        order.push('interacted');
+        interactions.push({ errandId, epoch, possibleSubmission });
+        return true;
+      },
+    });
+    const fake = makeFakePage('https://shop.example/confirm');
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    mgr.attachErrand('errand-stale-dialog', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-stale-dialog',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-stale-dialog/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      // Stale/unknown dialog id must not invoke onPrincipalInteracted.
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: 'dlg-nonexistent', accept: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(interactions).toEqual([]);
+
+      // Real pending dialog records interaction BEFORE dialog.accept() and ignores a duplicate reply.
+      const acceptSpy = vi.fn(async () => {
+        order.push('accept');
+      });
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Proceed with order?',
+        defaultValue: () => '',
+        accept: acceptSpy,
+        dismiss: vi.fn(async () => undefined),
+      } as unknown as Dialog;
+      fake.emitter.emit('dialog', fakeDialog);
+      const pending = modalController.publicStates()[0];
+      expect(pending?.kind).toBe('dialog');
+      const dialogId = pending!.id;
+
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline && acceptSpy.mock.calls.length === 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(interactions).toHaveLength(1);
+      expect(interactions[0]).toEqual({
+        errandId: 'errand-stale-dialog',
+        epoch: claimed.errand.control_epoch,
+        possibleSubmission: true,
+      });
+      expect(order).toEqual(['interacted', 'accept']);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('awaits onPrincipalInteracted before dispatching Enter, aborts when it returns false, and fences default recording against handbackErrand', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-enter-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+
+    // Part 1: Custom async onPrincipalInteracted controls dispatch ordering and aborts on false.
+    const created1 = await coordinator.createErrand({
+      id: 'errand-enter-await',
+      threadId: 'thread-enter-await',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Await Enter recording',
+      goal: 'Block CDP dispatch until interaction is recorded',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created1.ok) throw new Error(created1.message);
+    const claimed1 = await beginErrandTakeoverClaim({
+      errandId: 'errand-enter-await',
+      expectedEpoch: created1.errand.control_epoch,
+    });
+    if (claimed1.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed1.status}`);
+
+    const pendingRecorders: Array<(ok: boolean) => void> = [];
+    const events: string[] = [];
+    const mgr1 = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async (_errandId, _epoch, possibleSubmission) => {
+        events.push(`record:start:${String(possibleSubmission)}`);
+        const result = await new Promise<boolean>((resolve) => {
+          pendingRecorders.push(resolve);
+        });
+        events.push(`record:done:${String(result)}`);
+        return result;
+      },
+    });
+    const fake1 = makeFakePage('https://shop.example/form');
+    const origSend1 = fake1.cdp.send.bind(fake1.cdp);
+    fake1.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.dispatchKeyEvent') {
+        events.push(`cdp:${(params as { type?: string })?.type ?? 'unknown'}`);
+      }
+      return origSend1(method, params);
+    };
+    mgr1.attachErrand('errand-enter-await', fake1.page);
+
+    const wss1 = new WebSocketServer({ noServer: true });
+    const srv1 = createServer();
+    srv1.on('upgrade', (req, socket, head) => {
+      void mgr1.handleErrandUpgrade(
+        wss1,
+        'errand-enter-await',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', resolve));
+    const addr1 = srv1.address();
+    if (!addr1 || typeof addr1 === 'string') throw new Error('Expected TCP port');
+
+    // Part 2: Default onPrincipalInteracted aborts Enter after handbackErrand finishes AND serializes cleanly with continue handback.
+    const created2 = await coordinator.createErrand({
+      id: 'errand-enter-handback-abort',
+      threadId: 'thread-enter-handback-abort',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Abort Enter after handback',
+      goal: 'Prevent unrecorded submission after handback',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created2.ok) throw new Error(created2.message);
+
+    const created3 = await coordinator.createErrand({
+      id: 'errand-enter-handback-continue',
+      threadId: 'thread-enter-handback-continue',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Drain Enter before continue handback',
+      goal: 'Keep Option 1 smooth Continue handback working without deadlock',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created3.ok) throw new Error(created3.message);
+
+    const mgr2 = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake2 = makeFakePage('https://shop.example/checkout');
+    const fake3 = makeFakePage('https://shop.example/cart');
+    mgr2.attachErrand('errand-enter-handback-abort', fake2.page);
+    mgr2.attachErrand('errand-enter-handback-continue', fake3.page);
+
+    const wss2 = new WebSocketServer({ noServer: true });
+    const srv2 = createServer();
+    srv2.on('upgrade', (req, socket, head) => {
+      const id = req.url?.includes('errand-enter-handback-continue')
+        ? 'errand-enter-handback-continue'
+        : 'errand-enter-handback-abort';
+      void mgr2.handleErrandUpgrade(
+        wss2,
+        id,
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', resolve));
+    const addr2 = srv2.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('Expected TCP port');
+
+    try {
+      // --- Part 1 assertions ---
+      const ws1 = new WebSocket(`ws://127.0.0.1:${addr1.port}/browser/errand-enter-await/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws1.once('open', () => resolve());
+        ws1.once('error', reject);
+      });
+
+      // Send Enter while onPrincipalInteracted is blocked: CDP must NOT receive key event yet.
+      ws1.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      const wait1 = Date.now() + 1_000;
+      while (Date.now() < wait1 && pendingRecorders.length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(pendingRecorders).toHaveLength(1);
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+      // Returning false aborts CDP dispatch completely.
+      pendingRecorders.shift()!(false);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+      // Next Enter returns true -> CDP receives key event strictly AFTER recording resolves.
+      ws1.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      const wait2 = Date.now() + 1_000;
+      while (Date.now() < wait2 && pendingRecorders.length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      pendingRecorders.shift()!(true);
+      const wait3 = Date.now() + 1_000;
+      while (Date.now() < wait3 && !fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(events).toEqual([
+        'record:start:true',
+        'record:done:false',
+        'record:start:true',
+        'record:done:true',
+        'cdp:rawKeyDown',
+        'cdp:char',
+        'cdp:keyUp',
+      ]);
+      ws1.close();
+      // Release errand 1's assistant profile lease before claiming errand 2.
+      const done1 = await handbackErrand({
+        errandId: 'errand-enter-await',
+        expectedEpoch: claimed1.errand.control_epoch,
+        mode: 'finished',
+      });
+      expect(done1.ok).toBe(true);
+
+      // --- Part 2a: handbackErrand(finished) commits before Enter -> default recorder returns false & aborts CDP ---
+      const claimed2 = await beginErrandTakeoverClaim({
+        errandId: 'errand-enter-handback-abort',
+        expectedEpoch: created2.errand.control_epoch,
+      });
+      if (claimed2.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed2.status}`);
+      const ws2 = new WebSocket(`ws://127.0.0.1:${addr2.port}/browser/errand-enter-handback-abort/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws2.once('open', () => resolve());
+        ws2.once('error', reject);
+      });
+      // Do NOT broadcast state change to mgr2 yet so the socket still believes it owns control;
+      // the DB-backed default onPrincipalInteracted must still reject the stale epoch and abort dispatch.
+      const finished = await handbackErrand({
+        errandId: 'errand-enter-handback-abort',
+        expectedEpoch: claimed2.errand.control_epoch,
+        mode: 'finished',
+      });
+      expect(finished.ok).toBe(true);
+
+      ws2.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(fake2.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      ws2.close();
+
+      // --- Part 2b: Enter in flight + handbackErrand(continue) with onDrainInput wired overlaps DB write without deadlock ---
+      const claimed3 = await beginErrandTakeoverClaim({
+        errandId: 'errand-enter-handback-continue',
+        expectedEpoch: created3.errand.control_epoch,
+      });
+      if (claimed3.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed3.status}`);
+
+      const origRecordPrincipalInteraction = ErrandControlCoordinator.prototype.recordPrincipalInteraction;
+      let recorderEntered!: () => void;
+      const recorderEnteredPromise = new Promise<void>((resolve) => {
+        recorderEntered = resolve;
+      });
+      let releaseRecorder!: () => void;
+      const recorderGate = new Promise<void>((resolve) => {
+        releaseRecorder = resolve;
+      });
+      const recordSpy = vi
+        .spyOn(ErrandControlCoordinator.prototype, 'recordPrincipalInteraction')
+        .mockImplementation(async function (this: ErrandControlCoordinator, ...args) {
+          recorderEntered();
+          await recorderGate;
+          return origRecordPrincipalInteraction.apply(this, args);
+        });
+
+      let drainStarted!: () => void;
+      const drainStartedPromise = new Promise<void>((resolve) => {
+        drainStarted = resolve;
+      });
+      let drainCompleted = false;
+      configureErrandControlHooks({
+        onDrainInput: async (id) => {
+          drainStarted();
+          await mgr2.drainInput(id);
+          drainCompleted = true;
+        },
+        onStateChange: (errand) => mgr2.broadcastErrandState(errand),
+      });
+      const ws3 = new WebSocket(`ws://127.0.0.1:${addr2.port}/browser/errand-enter-handback-continue/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws3.once('open', () => resolve());
+        ws3.once('error', reject);
+      });
+
+      try {
+        ws3.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+        await recorderEnteredPromise;
+        // Recorder is paused before its DB write, so Enter has not reached CDP yet.
+        expect(fake3.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+        const startedAt = Date.now();
+        const continuePromise = handbackErrand({
+          errandId: 'errand-enter-handback-continue',
+          expectedEpoch: claimed3.errand.control_epoch,
+          mode: 'continue',
+        });
+        await drainStartedPromise;
+        // onDrainInput has started and is waiting for the in-flight Enter recorder to finish.
+        expect(drainCompleted).toBe(false);
+
+        releaseRecorder();
+        const continued = await continuePromise;
+        expect(drainCompleted).toBe(true);
+        expect(Date.now() - startedAt).toBeLessThan(800);
+        expect(fake3.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(true);
+        expect(continued.ok).toBe(true);
+        if (continued.ok) {
+          expect(continued.errand.controller).toBe('reconciling');
+          expect(continued.errand.principal_touched).toBe(1);
+          // Option 1 smooth Continue handback still clears click/key eff-* marker when possibleSubmission !== true.
+          expect(continued.errand.effect_state).toBe('none');
+        }
+      } finally {
+        releaseRecorder();
+        recordSpy.mockRestore();
+        ws3.close();
+      }
+    } finally {
+      resetErrandControlHooks();
+      await mgr1.closeAll();
+      await mgr2.closeAll();
+      wss1.close();
+      wss2.close();
+      srv1.closeAllConnections();
+      srv2.closeAllConnections();
+      await new Promise<void>((resolve) => srv1.close(() => resolve()));
+      await new Promise<void>((resolve) => srv2.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps website dialog retryable on host when onPrincipalInteracted returns false', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-dialog-retry-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-dialog-retry',
+      threadId: 'thread-dialog-retry',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Retryable website dialog',
+      goal: 'Keep dialog open when recording fails',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-dialog-retry',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    let allowRecord = false;
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async () => allowRecord,
+    });
+    const fake = makeFakePage('https://shop.example/confirm');
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    mgr.attachErrand('errand-dialog-retry', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-dialog-retry',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const received: Array<Record<string, unknown>> = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-dialog-retry/ws?mode=control`);
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) received.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const acceptSpy = vi.fn(async () => undefined);
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Confirm purchase?',
+        defaultValue: () => '',
+        accept: acceptSpy,
+        dismiss: vi.fn(async () => undefined),
+      } as unknown as Dialog;
+      fake.emitter.emit('dialog', fakeDialog);
+      const dialogId = modalController.publicStates()[0]!.id;
+      received.length = 0;
+
+      // Recording returns false -> host does NOT resolve dialog, sends failure toast, and re-broadcasts same dialog.
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      const waitFail = Date.now() + 1_000;
+      while (
+        Date.now() < waitFail &&
+        !received.some((m) => m.type === 'modal' && (m.modal as { id?: string } | null)?.id === dialogId)
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(acceptSpy).not.toHaveBeenCalled();
+      expect(modalController.publicStates()[0]?.id).toBe(dialogId);
+      expect(received.some((m) => m.type === 'toast' && m.code === 'dialog_record_failed')).toBe(true);
+      expect(received.some((m) => m.type === 'modal' && (m.modal as { id?: string } | null)?.id === dialogId)).toBe(
+        true,
+      );
+
+      // Retry once recording succeeds -> dialog resolves and host broadcasts modal: null.
+      received.length = 0;
+      allowRecord = true;
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      const waitSuccess = Date.now() + 1_000;
+      while (Date.now() < waitSuccess && !received.some((m) => m.type === 'modal' && m.modal === null)) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(modalController.publicStates()).toEqual([]);
+      expect(received.some((m) => m.type === 'modal' && m.modal === null)).toBe(true);
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains dispatchedKeys record when Space keyUp recording is refused so retry or disconnect still releases it', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-space-keyup-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-space-keyup',
+      threadId: 'thread-space-keyup',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Space keyUp retention',
+      goal: 'Keep Space release record when keyUp recording is refused',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-space-keyup',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const recordResults = [true, false, true, true, false];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async () => recordResults.shift() ?? true,
+    });
+    const fake = makeFakePage('https://shop.example/form');
+    mgr.attachErrand('errand-space-keyup', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-space-keyup',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-space-keyup/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const spaceKeyUps = () =>
+        fake.cdp.calls.filter(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; code?: string })?.type === 'keyUp' &&
+            (c.params as { code?: string })?.code === 'Space',
+        );
+
+      // 1. Space keyDown succeeds; Space keyUp recording returns false -> no keyUp dispatched yet, record retained.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'down', modifiers: 0 }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(
+        fake.cdp.calls.filter(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; code?: string })?.type === 'rawKeyDown' &&
+            (c.params as { code?: string })?.code === 'Space',
+        ),
+      ).toHaveLength(1);
+      expect(spaceKeyUps()).toHaveLength(0);
+
+      // Retrying Space keyUp when recording returns true still finds the retained record and dispatches keyUp.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      const waitRetry = Date.now() + 1_000;
+      while (Date.now() < waitRetry && spaceKeyUps().length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(spaceKeyUps()).toHaveLength(1);
+
+      // 2. Space keyDown succeeds; Space keyUp recording returns false -> disconnect still synthetically releases Space.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'down', modifiers: 0 }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(spaceKeyUps()).toHaveLength(1);
+
+      ws.close();
+      const waitCleanup = Date.now() + 1_000;
+      while (Date.now() < waitCleanup && spaceKeyUps().length < 2) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(spaceKeyUps()).toHaveLength(2);
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

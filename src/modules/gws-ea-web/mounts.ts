@@ -31,6 +31,8 @@ export interface PrincipalSubpathLinkContext {
   readonly terminalCardEdit?: boolean;
   /** True only when the outbound message originated on the host (`sourceSessionId === undefined`). */
   readonly hostAuthored?: boolean;
+  /** True when the outbound message originated from the assistant's main agent group. */
+  readonly sourceIsMain?: boolean;
 }
 
 /** What a page shows on its Home tile. */
@@ -82,6 +84,8 @@ export interface PrincipalPageMount extends WebMountBase {
    * names there are, or that they cannot be read now. Its link must also pass `allowSubpathLink`.
    */
   readonly appPage?: (name: string) => Promise<AppPageLink>;
+  /** Optional predicate identifying paths that serve untrusted authored content and must carry an opaque-origin sandbox CSP. */
+  readonly authoredContent?: (pathname: string) => boolean;
 }
 
 export type AppPageLink =

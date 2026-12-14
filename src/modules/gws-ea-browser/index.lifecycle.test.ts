@@ -107,7 +107,8 @@ describe('Chrome follows browser work', () => {
   it('retires a prior host browser during reconciliation without starting a new one', async () => {
     const { spawn } = await ownedRuntime();
     await runtime.reconcile();
-    expect(chrome.retireChromeProfile).toHaveBeenCalledExactlyOnceWith(browserPaths(file), process.execPath);
+    expect(chrome.retireChromeProfile).toHaveBeenCalledWith(browserPaths(file), process.execPath);
+    expect(chrome.retireChromeProfile).toHaveBeenCalledTimes(3);
     expect(spawn).not.toHaveBeenCalled();
   });
 
@@ -296,7 +297,7 @@ describe('Chrome follows browser work', () => {
       await refused;
       await stopping;
     }
-    expect(events).toEqual(['preparation-finished', 'retire-started', 'proxy-close-started']);
+    expect(events).toEqual(['preparation-finished', 'retire-started', 'retire-started', 'proxy-close-started']);
     expect(chrome.spawnChrome).not.toHaveBeenCalled();
   });
 

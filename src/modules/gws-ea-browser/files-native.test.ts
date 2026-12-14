@@ -100,7 +100,6 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       await spawnChrome({ chromePath, paths, proxyUrl: `http://127.0.0.1:${address.port}` }),
       paths,
     );
-    windows = new JobWindows(connection);
   }, 30_000);
 
   beforeEach(async () => {
@@ -124,6 +123,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     const request = await store.start(id);
     if (!request) throw new Error('Native browser request did not start');
     const deadline = Date.now() + 15_000;
+    windows = new JobWindows(connection);
     page = await windows.pageForJob(job.id);
     await page.goto('http://fixture.example/docs/archive');
     context = {
@@ -299,29 +299,28 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     // These pickers need a secure context; a routed origin provides one without the network.
     const picker = (name: string, call: string) =>
       `<button onclick="${call}().then(() => { document.body.dataset.${name} = 'opened'; }, (error) => { document.body.dataset.${name} = error.name; })">${name}</button>`;
+    const verifyPicker = async (target: Page, refusal: 'AbortError' | 'NotAllowedError') => {
+      await target.route('https://picker.example/**', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: `${picker('open', 'showOpenFilePicker')}${picker('save', 'showSaveFilePicker')}`,
+        }),
+      );
+      await target.goto('https://picker.example/');
+      for (const name of ['open', 'save']) {
+        await target.getByRole('button', { name }).click();
+        await expect.poll(() => target.locator('body').getAttribute(`data-${name}`), { timeout: 2_000 }).toBe(refusal);
+      }
+    };
+    await verifyPicker(page, 'AbortError');
+    // Close the errand first so ErrandTabManager does not fail-closed an unowned plain window.
+    await windows.closeJob(context.job.id);
     const appeared = connection.context.waitForEvent('page');
     await connection.session.send('Target.createTarget', { url: 'about:blank', newWindow: true, background: true });
     // A page without the job page's chooser interception, so only the profile's guards stand.
     const plain = await appeared;
     try {
-      for (const [target, refusal] of [
-        [page, 'AbortError'],
-        [plain, 'NotAllowedError'],
-      ] as const) {
-        await target.route('https://picker.example/**', (route) =>
-          route.fulfill({
-            contentType: 'text/html',
-            body: `${picker('open', 'showOpenFilePicker')}${picker('save', 'showSaveFilePicker')}`,
-          }),
-        );
-        await target.goto('https://picker.example/');
-        for (const name of ['open', 'save']) {
-          await target.getByRole('button', { name }).click();
-          await expect
-            .poll(() => target.locator('body').getAttribute(`data-${name}`), { timeout: 2_000 })
-            .toBe(refusal);
-        }
-      }
+      await verifyPicker(plain, 'NotAllowedError');
     } finally {
       await plain.close();
     }

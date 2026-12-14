@@ -4,6 +4,7 @@ import { readRecipeSiteInfo } from './recipe-store.js';
 /** Optional, host-owned Chrome runtime. Importing only registers; Chrome launches on first use, not at host start. */
 
 import { register } from '../../cli/registry.js';
+import { getDb } from '../../db/connection.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { onContainerStopped, onHostShutdown, onHostStart } from '../../host-lifecycle.js';
 import { isContainerRunning } from '../../container-runner.js';
@@ -16,6 +17,7 @@ import {
   browserConsentOutcomesMigration,
   browserRetiredCredentialsMigration,
   browserDisclosuresMigration,
+  browserErrandsMigration,
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
   browserIncidentsMigration,
@@ -30,12 +32,15 @@ import {
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserSiteLeasesMigration,
+  browserSiteLeasesProfileMigration,
   browserTakeoverMigration,
   browserTakeoverStopKindMigration,
 } from './migration.js';
 import { BrowserStore } from './db.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { freePressInProgress } from './free-press.js';
 import { notifyPendingIncidents } from './incidents.js';
+import { SiteLeaseStore } from './leases.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
 
@@ -80,15 +85,19 @@ import { registerPurchaseOutcomeDelivery } from './purchase-outcome.js';
 import { registerReservationGuaranteeDelivery } from './reservation-guarantee.js';
 import { recoverConsentOutcomes, registerConsentGrantsDelivery, requestConsentAction } from './consent-approval.js';
 import {
+  configureErrandControlHooks,
   configureTakeoverQueue,
   configureTakeoverSessionHooks,
   disconnectLiveBrowserTakeovers,
+  recoverPendingErrandDecisionWakes,
   recoverTakeoverOutcomes,
   requestTakeoverAction,
   shutdownBrowserTakeovers,
+  sweepBrowserErrandHolds,
   sweepBrowserTakeovers,
 } from './takeover-approval.js';
-import { takeoverSessions } from './takeover-session.js';
+import { errandCockpit, takeoverSessions } from './takeover-session.js';
+import { resetPageObservation } from './observe.js';
 import { registerDisclosureDelivery } from './disclosures.js';
 import { loginsWebMount } from './web/mount.js';
 import { browserTakeoverWebMount } from './takeover-mount.js';
@@ -125,9 +134,30 @@ registerMigration(browserWatchAddressMigration);
 registerMigration(browserTakeoverMigration);
 registerMigration(browserTakeoverStopKindMigration);
 registerMigration(browserPaymentIntentsMigration);
+registerMigration(browserErrandsMigration);
+registerMigration(browserSiteLeasesProfileMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
+  const db = store.db;
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
+    if (errand) {
+      if (
+        errand.controller === 'principal' ||
+        errand.controller === 'principal_claiming' ||
+        errand.controller === 'awaiting_decision'
+      ) {
+        return true;
+      }
+      if (
+        (errand.controller === 'principal_frozen' || errand.controller === 'principal_paused') &&
+        (!errand.hold_expires_at || Date.parse(errand.hold_expires_at) > Date.now())
+      ) {
+        return true;
+      }
+    }
+  }
   const job = await store.getJob(jobId);
   if (!job || job.cancelled) return false;
   return (
@@ -138,6 +168,38 @@ const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, 
     // A free booking's verification dialog waits on a code the site texted, within the site's hold on the table.
     freePressInProgress(jobId)
   );
+});
+
+configureErrandControlHooks({
+  onStateChange: (errand) => errandCockpit.broadcastErrandState(errand),
+  onDecisionChange: (errandId, decision) => errandCockpit.broadcastErrandDecision(errandId, decision),
+  onControlEvict: (errandId, newEpoch) => errandCockpit.evictPriorController(errandId, newEpoch),
+  onClearWatchOverlay: (errandId) => errandCockpit.clearWatchOverlay(errandId),
+  onDrainInput: (errandId) => errandCockpit.drainInput(errandId),
+  onCloseErrandTabs: async (errandId) => {
+    await errandCockpit.detachErrand(errandId, 'Errand closed');
+    try {
+      await runtime.closeJob(errandId);
+    } finally {
+      const db = getDb();
+      if (await db.hasTable('gws_ea_browser_site_leases')) {
+        const waiting = await new SiteLeaseStore(db).release(errandId);
+        if (waiting.length > 0) {
+          await queue?.wakeWaiters(waiting, `errand-close:${errandId}`).catch((error: unknown) => {
+            log.warn('Failed to wake site waiters after errand tab close', {
+              errandId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
+    }
+  },
+  onResetErrandRefs: async (errandId) => {
+    for (const page of runtime.existingPagesForErrand(errandId)) {
+      if (!page.isClosed()) resetPageObservation(page);
+    }
+  },
 });
 export function getBrowserRuntime(): BrowserRuntime {
   return runtime;
@@ -216,6 +278,8 @@ onHostStart(async ({ signal }) => {
       () => cleanupBrowserSignInMail(),
       () => recoverConsentOutcomes(),
       () => sweepBrowserTakeovers(activeQueue),
+      () => sweepBrowserErrandHolds().then(() => undefined),
+      () => recoverPendingErrandDecisionWakes().then(() => undefined),
       () => recoverTakeoverOutcomes(activeQueue),
       () => notifyOrphanCredentialAttempts(),
       () => sweepBrowserPurchaseState(activeQueue),

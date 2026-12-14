@@ -16,8 +16,11 @@ import {
   type KeyValue,
   type Shell,
 } from '../gws-ea-web/kit/index.js';
+import { ERRAND_COCKPIT_SCRIPT } from './errand-cockpit-client.js';
+import type { BrowserErrandController, BrowserIdentityContext } from './errands.js';
 import { TAKEOVER_PAGE_SCRIPT } from './takeover-page-client.js';
 import type { ChallengeStopStatus } from './takeover-store.js';
+import type { WatchStatus } from './watch-state.js';
 
 export interface ActiveTakeoverRow {
   readonly takeoverId: string;
@@ -25,6 +28,87 @@ export interface ActiveTakeoverRow {
   readonly expiresLabel: string;
   readonly remainingLabel: string;
   readonly live: boolean;
+}
+
+export interface ErrandIndexRow {
+  readonly id: string;
+  readonly title: string;
+  readonly site: string;
+  readonly statusLabel: string;
+  readonly detail: string;
+  readonly identityContext: BrowserIdentityContext;
+  readonly href: string;
+  readonly urgent: boolean;
+}
+
+export interface WatchIndexRow {
+  readonly id: string;
+  readonly title: string;
+  readonly site: string;
+  readonly status: WatchStatus;
+  readonly statusLabel?: string;
+  readonly nextCheckLabel: string;
+  readonly boundsLabel: string;
+  readonly href: string;
+}
+
+export interface ErrandIndexSections {
+  readonly needsYou: readonly ErrandIndexRow[];
+  readonly active: readonly ErrandIndexRow[];
+  readonly watches: readonly WatchIndexRow[];
+  readonly recentCompleted: readonly ErrandIndexRow[];
+}
+
+export interface OpenDecisionViewData {
+  readonly id: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly question: string;
+  readonly options: readonly { readonly label: string; readonly value: string }[];
+  readonly expiresLabel: string;
+}
+
+export interface ErrandCockpitViewData {
+  readonly errandId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly site: string;
+  readonly host: string;
+  readonly path: string;
+  readonly currentUrl: string;
+  readonly identityContext: BrowserIdentityContext;
+  readonly controller: BrowserErrandController;
+  readonly controlEpoch: number;
+  readonly privateMode: boolean;
+  readonly effectState: string;
+  readonly holdExpiresAt: string;
+  readonly holdRemainingLabel: string;
+  readonly pendingPaymentAmount?: string;
+  readonly openDecision?: OpenDecisionViewData;
+}
+
+export interface ErrandStaticViewData {
+  readonly errandId: string;
+  readonly title: string;
+  readonly goal: string;
+  readonly site: string;
+  readonly currentUrl: string;
+  readonly identityContext: BrowserIdentityContext;
+  readonly controller: BrowserErrandController;
+  readonly controlEpoch: number;
+  readonly effectState: string;
+  readonly holdRemainingLabel: string;
+  readonly holdExpiresLabel: string;
+  readonly updatedLabel: string;
+  readonly outcomeSummary: string;
+  readonly watch?: {
+    readonly watchId: string;
+    readonly status: WatchStatus;
+    readonly pausedByPrincipal?: boolean;
+    readonly boundsLabel: string;
+    readonly nextCheckLabel: string;
+    readonly alertMessage?: string;
+  };
 }
 
 export interface LiveTakeoverViewData {
@@ -46,8 +130,14 @@ export interface EndedTakeoverViewData {
 }
 
 export type TakeoverPageView =
-  | { readonly kind: 'list'; readonly active: readonly ActiveTakeoverRow[] }
+  | {
+      readonly kind: 'list';
+      readonly active: readonly ActiveTakeoverRow[];
+      readonly sections?: ErrandIndexSections;
+    }
   | { readonly kind: 'takeover'; readonly item: LiveTakeoverViewData }
+  | { readonly kind: 'errand-cockpit'; readonly item: ErrandCockpitViewData }
+  | { readonly kind: 'errand-static'; readonly item: ErrandStaticViewData }
   | { readonly kind: 'ended'; readonly item: EndedTakeoverViewData }
   | { readonly kind: 'not-found' };
 
@@ -76,7 +166,8 @@ const STYLE = `
 .takeover-timer { font-variant-numeric: tabular-nums; }
 .takeover-list .row-sub { font-variant-numeric: tabular-nums; }
 
-main[data-view="takeover"] {
+main[data-view="takeover"],
+main[data-view="errand-cockpit"] {
   max-width: calc(var(--measure) + 2 * var(--gutter));
   padding: 20px var(--gutter) 48px;
 }
@@ -556,13 +647,17 @@ main[data-view="takeover"] {
 @media (max-width: 719px) {
   .takeover-list .row-trailing .button-row { display: none; }
 
-  body:has(main[data-view="takeover"]) {
+  body:has(main[data-view="takeover"]),
+  body:has(main[data-view="errand-cockpit"]) {
     overflow: hidden;
     overscroll-behavior: none;
   }
   body:has(main[data-view="takeover"]) .shell,
-  body:has(main[data-view="takeover"]) .shell-nav { display: none; }
-  main[data-view="takeover"] {
+  body:has(main[data-view="takeover"]) .shell-nav,
+  body:has(main[data-view="errand-cockpit"]) .shell,
+  body:has(main[data-view="errand-cockpit"]) .shell-nav { display: none; }
+  main[data-view="takeover"],
+  main[data-view="errand-cockpit"] {
     display: flex;
     flex-direction: column;
     max-width: none;
@@ -570,13 +665,20 @@ main[data-view="takeover"] {
     height: var(--vv-height, 100dvh);
     padding: 0;
   }
-  main[data-view="takeover"] > #outcome {
+  main[data-view="takeover"] > #outcome,
+  main[data-view="errand-cockpit"] > #outcome {
     margin: 8px 12px 0;
     flex-shrink: 0;
   }
-  #takeover-root {
+  #takeover-root,
+  #cockpit-root {
     flex: 1;
     min-height: 0;
+  }
+  #cockpit-decision-banner {
+    flex-shrink: 0;
+    max-height: 35dvh;
+    overflow-y: auto;
   }
   .takeover-frame {
     height: 100%;
@@ -643,7 +745,8 @@ main[data-view="takeover"] {
     box-shadow: inset 0 1px 0 var(--glass-highlight);
   }
   .takeover-head-lead,
-  .takeover-head-actions .takeover-desktop-cancel { display: none; }
+  .takeover-head-actions .takeover-desktop-cancel,
+  .takeover-head-actions .takeover-desktop-actions { display: none; }
   .takeover-mobile-dock-tools {
     display: flex;
     align-items: center;
@@ -720,6 +823,123 @@ main[data-view="takeover"] {
   .takeover-input-dock { animation: none; }
   .takeover-zoom::before { transition: none; }
 }
+
+.cockpit-section-title {
+  margin: 22px 0 10px;
+  font: 600 13px/1.2 var(--font);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.cockpit-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  overflow-x: auto;
+  background: var(--fill);
+  border-bottom: 1px solid var(--line);
+}
+.cockpit-tab {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.cockpit-tab[aria-selected="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--accent-soft);
+}
+.cockpit-decision {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-soft);
+}
+.cockpit-decision-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cockpit-decision-custom {
+  display: flex;
+  gap: 8px;
+}
+.cockpit-decision-custom input,
+.cockpit-textarea {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+  line-height: 1.35;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+}
+.cockpit-textarea {
+  min-height: 44px;
+  max-height: 96px;
+  resize: none;
+}
+.cockpit-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, .48);
+}
+.cockpit-modal[hidden] { display: none; }
+.cockpit-modal-card {
+  width: min(440px, 100%);
+  max-height: 85dvh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+}
+.cockpit-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.cockpit-select-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 45dvh;
+  overflow-y: auto;
+}
+.cockpit-select-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--fill);
+  font-size: 15px;
+}
+.cockpit-note {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+}
 `;
 
 function endedCopy(
@@ -784,36 +1004,405 @@ function renderCancelConfirmAttributes(site: string, assistant: AssistantCopy): 
   return `data-confirm-title="${escapeHtml(`Cancel check on ${prettySite}?`)}" data-confirm-action="Cancel check" data-confirm-message="${escapeHtml(`${assistant.subject} will stop waiting on ${prettySite}.`)}"`;
 }
 
-function renderList(active: readonly ActiveTakeoverRow[], assistant: AssistantCopy): string {
-  const heading = renderPageHeader({ title: 'Browser' });
-  if (active.length === 0) {
-    return `${heading}${renderEmptyState('No checks right now', 'globe')}`;
+function contextBadgeLabel(context: BrowserIdentityContext): string {
+  switch (context) {
+    case 'principal':
+      return 'Principal';
+    case 'assistant':
+      return 'Assistant';
+    case 'guest':
+      return 'Guest';
   }
-  const rows = active.map((row, index) => {
-    const prettySite = displaySite(row.site);
-    const href = `/browser/${encodeURIComponent(row.takeoverId)}`;
-    const timing =
-      row.remainingLabel && row.expiresLabel
-        ? `${row.remainingLabel} · until ${row.expiresLabel}`
-        : row.remainingLabel || (row.expiresLabel ? `Until ${row.expiresLabel}` : 'Waiting');
-    const openButton = renderButton({
-      label: row.live ? 'Open' : 'Status',
-      variant: row.live ? 'primary' : 'secondary',
+}
+
+function renderErrandRows(rows: readonly ErrandIndexRow[], label: string): string {
+  if (rows.length === 0) return '';
+  const items = rows.map((row) => {
+    const subParts = [contextBadgeLabel(row.identityContext), row.statusLabel, row.detail].filter(Boolean);
+    const openBtn = renderButton({
+      label: row.urgent ? 'Review' : 'Open',
+      variant: row.urgent ? 'primary' : 'secondary',
       size: 'row',
-      href,
-      ariaLabel: `${row.live ? 'Open' : 'View status for'} ${prettySite}`,
+      href: row.href,
+      ariaLabel: `Open ${row.title}`,
     });
-    const cancelMenuItem = `<form method="post" action="${escapeHtml(href)}/cancel" data-send ${renderCancelConfirmAttributes(row.site, assistant)}><input type="hidden" name="from" value="list"><button type="submit" role="menuitem" tabindex="-1" data-danger>Cancel check</button></form>`;
-    const menu = renderMenu(`takeover-row-menu-${index}`, `Options for ${prettySite}`, [cancelMenuItem], prettySite);
     return renderRow({
-      title: prettySite,
-      sub: timing,
-      lead: renderAppIcon({ name: prettySite, size: 40 }),
-      href,
-      trailing: `<span class="row-trailing">${openButton}${menu}</span>`,
+      title: row.title,
+      sub: subParts.join(' · '),
+      lead: renderAppIcon({ name: displaySite(row.site) || row.title, size: 40 }),
+      href: row.href,
+      trailing: `<span class="row-trailing">${openBtn}</span>`,
     });
   });
-  return `${heading}<div class="takeover-list">${renderStack(rows, 'Active security checks')}</div>`;
+  return `<h2 class="cockpit-section-title">${escapeHtml(label)}</h2><div class="takeover-list">${renderStack(items, label)}</div>`;
+}
+
+function renderWatchRows(rows: readonly WatchIndexRow[]): string {
+  if (rows.length === 0) return '';
+  const items = rows.map((row) => {
+    const sub = [row.statusLabel ?? row.status, row.boundsLabel, row.nextCheckLabel].filter(Boolean).join(' · ');
+    return renderRow({
+      title: row.title,
+      sub,
+      lead: renderAppIcon({ name: displaySite(row.site) || row.title, size: 40 }),
+      href: row.href,
+      trailing: `<span class="row-trailing">${renderButton({ label: 'View', variant: 'secondary', size: 'row', href: row.href })}</span>`,
+    });
+  });
+  return `<h2 class="cockpit-section-title">Watches</h2><div class="takeover-list">${renderStack(items, 'Availability watches')}</div>`;
+}
+
+function renderList(
+  active: readonly ActiveTakeoverRow[],
+  assistant: AssistantCopy,
+  sections?: ErrandIndexSections,
+): string {
+  const heading = renderPageHeader({ title: 'Browser' });
+  const hasErrands =
+    sections !== undefined &&
+    (sections.needsYou.length > 0 ||
+      sections.active.length > 0 ||
+      sections.watches.length > 0 ||
+      sections.recentCompleted.length > 0);
+
+  if (active.length === 0 && !hasErrands) {
+    return `${heading}${renderEmptyState('No checks right now', 'globe')}`;
+  }
+
+  let body = heading;
+  if (sections) {
+    body += renderErrandRows(sections.needsYou, 'Needs you');
+    body += renderErrandRows(sections.active, 'Active');
+    body += renderWatchRows(sections.watches);
+  }
+  if (active.length > 0) {
+    const rows = active.map((row, index) => {
+      const prettySite = displaySite(row.site);
+      const href = `/browser/${encodeURIComponent(row.takeoverId)}`;
+      const timing =
+        row.remainingLabel && row.expiresLabel
+          ? `${row.remainingLabel} · until ${row.expiresLabel}`
+          : row.remainingLabel || (row.expiresLabel ? `Until ${row.expiresLabel}` : 'Waiting');
+      const openButton = renderButton({
+        label: row.live ? 'Open' : 'Status',
+        variant: row.live ? 'primary' : 'secondary',
+        size: 'row',
+        href,
+        ariaLabel: `${row.live ? 'Open' : 'View status for'} ${prettySite}`,
+      });
+      const cancelMenuItem = `<form method="post" action="${escapeHtml(href)}/cancel" data-send ${renderCancelConfirmAttributes(row.site, assistant)}><input type="hidden" name="from" value="list"><button type="submit" role="menuitem" tabindex="-1" data-danger>Cancel check</button></form>`;
+      const menu = renderMenu(`takeover-row-menu-${index}`, `Options for ${prettySite}`, [cancelMenuItem], prettySite);
+      return renderRow({
+        title: prettySite,
+        sub: timing,
+        lead: renderAppIcon({ name: prettySite, size: 40 }),
+        href,
+        trailing: `<span class="row-trailing">${openButton}${menu}</span>`,
+      });
+    });
+    body += `<div class="takeover-list">${renderStack(rows, 'Active security checks')}</div>`;
+  }
+  if (sections) {
+    body += renderErrandRows(sections.recentCompleted, 'Recent completed');
+  }
+  return body;
+}
+
+function renderErrandCockpit(item: ErrandCockpitViewData): string {
+  const safeId = encodeURIComponent(item.errandId);
+  const wsPath = `/browser/${safeId}/ws`;
+  const initialRole = item.controller === 'principal' ? 'control' : 'watch';
+  const prettySite = displaySite(item.site) || item.title;
+  const fullscreenIcons = `${icon('expand', 'takeover-fs-enter')}${icon('compress', 'takeover-fs-exit')}`;
+  const decision = item.openDecision;
+  const decisionOptionButtons = (decision?.options ?? [])
+    .map(
+      (opt) =>
+        `<button class="button button-secondary" type="button" data-decision-value="${escapeHtml(opt.value)}">${escapeHtml(opt.label)}</button>`,
+    )
+    .join('');
+
+  const openPrincipalAction =
+    item.identityContext !== 'principal'
+      ? `<button id="cockpit-open-principal-btn" class="button button-secondary takeover-chip" type="button">Open in a new Principal errand</button>`
+      : '';
+
+  return `<section id="cockpit-root" data-errand-id="${escapeHtml(item.errandId)}" data-controller="${escapeHtml(item.controller)}" data-control-epoch="${String(item.controlEpoch)}" data-initial-role="${initialRole}" data-private-mode="${item.privateMode ? 'true' : 'false'}" data-ws-path="${escapeHtml(wsPath)}" data-current-url="${escapeHtml(item.currentUrl)}" data-open-decision-id="${escapeHtml(decision?.id ?? '')}" data-pending-payment-amount="${escapeHtml(item.pendingPaymentAmount ?? '')}">
+    <div id="takeover-frame" class="takeover-frame" data-connection="connecting" data-fullscreen="false" data-role="${initialRole}">
+      <div class="takeover-head">
+        <div class="takeover-head-lead">
+          ${renderBackLink('/browser', 'Browser')}
+          <div class="takeover-title-row">
+            ${renderAppIcon({ name: prettySite, size: 32 })}
+            <h1 class="takeover-title">${escapeHtml(item.title)}</h1>
+            <span class="badge badge-plain">${escapeHtml(contextBadgeLabel(item.identityContext))}</span>
+            <span id="cockpit-mode-badge" class="badge badge-accent badge-plain">${initialRole === 'control' ? 'In your control' : 'Watching live'}</span>
+          </div>
+        </div>
+        <div class="takeover-mobile-dock-tools">
+          <button class="button icon-button" type="button" data-keys-toggle aria-label="Keyboard" aria-expanded="false" aria-controls="takeover-input-dock">${icon('keyboard')}</button>
+          <button id="cockpit-actions-toggle" class="button icon-button" type="button" data-actions-toggle aria-label="Session actions">${icon('more')}</button>
+        </div>
+        <div class="takeover-head-actions">
+          ${openPrincipalAction}
+          <button id="cockpit-actions-toggle-desktop" class="button button-secondary takeover-chip takeover-desktop-actions" type="button" data-actions-toggle>Session actions</button>
+          <button id="cockpit-primary-action" class="button button-primary" type="button" data-action="${initialRole === 'control' ? 'continue' : 'claim'}">${initialRole === 'control' ? 'Continue from here' : 'Take control'}</button>
+        </div>
+      </div>
+
+      <div class="takeover-window">
+        <div class="takeover-bar">
+          <a class="button icon-button takeover-mobile-back" href="/browser" data-navigation aria-label="Back to Browser">${icon('chevron-back')}</a>
+          <div class="takeover-nav">
+            <button id="takeover-back" class="button icon-button" type="button" disabled aria-label="Page back" title="Back">${icon('back')}</button>
+            <button id="takeover-reload" class="button icon-button" type="button" aria-label="Reload page" title="Reload">${icon('reload')}</button>
+          </div>
+          <div id="takeover-omnibox" class="takeover-omnibox" aria-label="Current page address">
+            <span class="takeover-live-dot" aria-hidden="true"></span>
+            <span id="takeover-host" class="takeover-host">${escapeHtml(item.host || prettySite)}</span>
+            <span id="takeover-path" class="takeover-path">${escapeHtml(item.path)}</span>
+          </div>
+          <div class="takeover-bar-tools">
+            <div class="takeover-zoom" role="group" aria-label="Zoom">
+              <button class="takeover-zoom-opt" type="button" data-zoom="fit" aria-pressed="true">Fit</button>
+              <button class="takeover-zoom-opt" type="button" data-zoom="1" aria-pressed="false">100%</button>
+              <button class="takeover-zoom-opt" type="button" data-zoom="2" aria-pressed="false">200%</button>
+            </div>
+            <button id="takeover-pan-toggle" class="button button-secondary takeover-chip" type="button" aria-pressed="false" hidden>Pan</button>
+            <button id="takeover-keys-toggle" class="button icon-button" type="button" data-keys-toggle aria-label="Text and keys" aria-expanded="false" aria-controls="takeover-input-dock">${icon('keyboard')}</button>
+            <button id="takeover-fullscreen" class="button icon-button" type="button" data-fullscreen-toggle aria-label="Full screen" aria-pressed="false">${fullscreenIcons}</button>
+          </div>
+        </div>
+
+        <div id="cockpit-tab-strip" class="cockpit-tabs" role="tablist" aria-label="Open tabs" hidden></div>
+
+        <div id="cockpit-decision-banner" class="cockpit-decision" role="region" aria-label="Decision needed"${decision ? '' : ' hidden'}>
+          <div><strong id="cockpit-decision-title">${escapeHtml(decision?.title ?? 'Decision needed')}</strong></div>
+          <div id="cockpit-decision-summary">${escapeHtml(decision?.question ?? '')}</div>
+          <div id="cockpit-decision-options" class="cockpit-decision-options">${decisionOptionButtons}</div>
+          <form id="cockpit-decision-form" class="cockpit-decision-custom">
+            <label class="sr-only" for="cockpit-decision-custom">Custom answer</label>
+            <input id="cockpit-decision-custom" type="text" maxlength="500" placeholder="Or type another instruction…">
+            <button class="button button-primary" type="submit">Send</button>
+          </form>
+        </div>
+
+        <div id="takeover-stage" class="takeover-stage" data-connection="connecting" data-zoom="fit" data-zoomed="false">
+          <canvas id="takeover-canvas" class="takeover-canvas" width="1280" height="800" tabindex="0" role="${initialRole === 'control' ? 'application' : 'img'}" aria-label="${initialRole === 'control' ? 'Interactive browser session in your control. Press Shift+Escape to leave the browser canvas.' : 'Live read-only view of the browser session. Select Take control to interact. Press Shift+Escape to leave the browser canvas.'}"></canvas>
+          <button id="takeover-zoom-pill" class="takeover-zoom-pill" type="button" hidden>Reset zoom</button>
+          <div class="takeover-stage-pills">
+            <div id="takeover-status-banner" class="takeover-status-banner" role="status" hidden><span id="takeover-status-banner-text"></span></div>
+            <div id="takeover-toast" class="takeover-toast" role="status" hidden></div>
+          </div>
+          <div id="takeover-connecting-label" class="takeover-connecting-label"><span class="takeover-pulse" aria-hidden="true"></span><span>Connecting to ${escapeHtml(prettySite)}…</span></div>
+          <div id="takeover-overlay" class="takeover-overlay" role="alert" hidden>
+            <div class="takeover-overlay-card">
+              <h2 id="takeover-overlay-title"></h2>
+              <p id="takeover-overlay-message"></p>
+              <button id="takeover-overlay-action" class="button button-primary" type="button"></button>
+            </div>
+          </div>
+        </div>
+
+        <div id="takeover-input-dock" class="takeover-input-dock" hidden>
+          <form id="takeover-text-form" class="takeover-text-bar">
+            <label class="sr-only" for="takeover-text-input">Type or paste text into the browser page</label>
+            <textarea id="takeover-text-input" class="cockpit-textarea" rows="1" maxlength="512" placeholder="Type or paste text to send…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+            <button id="takeover-text-send" class="button button-primary" type="submit">Send</button>
+            <button id="takeover-keys-close" class="button icon-button" type="button" aria-label="Close keyboard">${icon('close')}</button>
+          </form>
+          <div class="takeover-keys" role="group" aria-label="Keys and editing commands">
+            <button class="button button-secondary" type="button" data-special-key="Enter">Enter</button>
+            <button class="button button-secondary" type="button" data-special-key="Backspace">Backspace</button>
+            <button class="button button-secondary" type="button" data-special-key="Tab">Tab</button>
+            <button class="button button-secondary" type="button" data-special-key="Escape">Esc</button>
+            <button class="button button-secondary" type="button" data-edit-command="selectAll">Select all</button>
+            <button class="button button-secondary" type="button" data-edit-command="deleteWordBackward">Delete word</button>
+            <button class="button button-secondary" type="button" data-edit-command="undo">Undo</button>
+            <button class="button button-secondary" type="button" data-edit-command="redo">Redo</button>
+          </div>
+        </div>
+
+        <p class="cockpit-note">Passkeys (WebAuthn) and Apple Pay are unavailable in remote Chrome — use card, password, bank transfer, or email sign-in instead.</p>
+      </div>
+    </div>
+
+    <div id="cockpit-actions-sheet" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Handback and session actions" hidden>
+      <div class="cockpit-modal-card">
+        <h2>Session actions</h2>
+        <button id="cockpit-mobile-back" class="button button-secondary" type="button" data-mobile-back disabled>Page back</button>
+        <button id="cockpit-mobile-reload" class="button button-secondary" type="button" data-mobile-reload>Reload page</button>
+        <button id="cockpit-finished-btn" class="button button-primary" type="button">I finished</button>
+        <button id="cockpit-keep-paused-btn" class="button button-secondary" type="button">Keep paused (2h)</button>
+        <button id="cockpit-cancel-btn" class="button button-quiet" type="button">Cancel errand</button>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-actions-close" class="button button-secondary" type="button">Close</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cockpit-finish-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Confirm errand finished" hidden>
+      <div class="cockpit-modal-card">
+        <h2>Finish and close this browser errand?</h2>
+        <p>This closes the open browser tabs and marks the errand complete.</p>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-finish-back" class="button button-secondary" type="button">Back</button>
+          <button id="cockpit-finish-confirm" class="button button-primary" type="button">Yes, I finished</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cockpit-payment-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Pending Link payment" hidden>
+      <div class="cockpit-modal-card">
+        <h2>Pending Link payment</h2>
+        <p id="cockpit-payment-message"></p>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-payment-keep" class="button button-secondary" type="button">Keep Link payment</button>
+          <button id="cockpit-payment-cancel-confirm" class="button button-primary" type="button">Cancel Link payment &amp; take control</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cockpit-dialog-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Website dialog" hidden>
+      <div class="cockpit-modal-card">
+        <h2 id="cockpit-dialog-title">Website dialog</h2>
+        <p id="cockpit-dialog-message"></p>
+        <div id="cockpit-dialog-prompt-wrap" hidden>
+          <input id="cockpit-dialog-prompt-input" class="cockpit-textarea" type="text" maxlength="512">
+        </div>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-dialog-dismiss" class="button button-secondary" type="button">Cancel</button>
+          <button id="cockpit-dialog-accept" class="button button-primary" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cockpit-file-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Choose file to upload" hidden>
+      <form id="cockpit-file-form" class="cockpit-modal-card" enctype="multipart/form-data">
+        <h2>Choose file to upload</h2>
+        <p>Selected files are uploaded directly to this page (up to 25 MB).</p>
+        <input id="cockpit-file-input" type="file" required>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-file-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button class="button button-primary" type="submit">Upload</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="cockpit-select-modal" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Choose option" hidden>
+      <div class="cockpit-modal-card">
+        <h2>Choose option</h2>
+        <div id="cockpit-select-list" class="cockpit-select-list"></div>
+        <div class="cockpit-modal-actions">
+          <button id="cockpit-select-cancel" class="button button-secondary" type="button">Cancel</button>
+          <button id="cockpit-select-confirm" class="button button-primary" type="button" hidden>Done</button>
+        </div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function renderErrandStatic(item: ErrandStaticViewData): string {
+  const safeId = encodeURIComponent(item.errandId);
+  const baseHref = `/browser/${safeId}`;
+  let badgeLabel = 'Completed';
+  let tone: BadgeTone = 'success';
+  if (item.controller === 'cancelled') {
+    badgeLabel = 'Cancelled';
+    tone = 'neutral';
+  } else if (item.controller === 'principal_paused') {
+    badgeLabel = 'Paused';
+    tone = 'warning';
+  } else if (item.controller === 'principal_frozen') {
+    badgeLabel = 'Control paused';
+    tone = 'warning';
+  } else if (item.controller === 'principal_interrupted') {
+    badgeLabel = 'Interrupted';
+    tone = 'warning';
+  } else if (item.watch) {
+    badgeLabel =
+      item.watch.status === 'armed'
+        ? 'Watching'
+        : item.watch.status === 'blocked' && item.watch.pausedByPrincipal
+          ? 'Paused'
+          : item.watch.status === 'blocked'
+            ? 'Blocked'
+            : item.watch.status;
+    tone = item.watch.status === 'armed' ? 'accent' : 'neutral';
+  }
+
+  const pairs: KeyValue[] = [
+    { label: 'Context', value: contextBadgeLabel(item.identityContext) },
+    ...(item.site ? [{ label: 'Site', value: displaySite(item.site) }] : []),
+    ...(item.currentUrl ? [{ label: 'Last page', value: item.currentUrl }] : []),
+    ...(item.outcomeSummary ? [{ label: 'Summary', value: item.outcomeSummary }] : []),
+    ...(item.holdRemainingLabel
+      ? [
+          {
+            label: 'Hold window',
+            value: `${item.holdRemainingLabel}${item.holdExpiresLabel ? ` (until ${item.holdExpiresLabel})` : ''}`,
+          },
+        ]
+      : []),
+    ...(item.watch
+      ? [
+          ...(item.watch.boundsLabel ? [{ label: 'Watch bounds', value: item.watch.boundsLabel }] : []),
+          ...(item.watch.nextCheckLabel ? [{ label: 'Next check', value: item.watch.nextCheckLabel }] : []),
+          ...(item.watch.alertMessage ? [{ label: 'Alert', value: item.watch.alertMessage }] : []),
+        ]
+      : []),
+    ...(item.updatedLabel ? [{ label: 'Updated', value: item.updatedLabel }] : []),
+  ];
+
+  const actions: string[] = [];
+  if (item.controller === 'principal_frozen' || item.controller === 'principal_paused') {
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/resume" data-json-form="reload"><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><button class="button button-primary" type="submit">${item.controller === 'principal_frozen' ? 'Resume control' : 'Take control'}</button></form>`,
+    );
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload"><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-secondary" type="submit">I finished</button></form>`,
+    );
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload"><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+    );
+  } else if (item.controller === 'principal_interrupted') {
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload"><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="finished"><button class="button button-primary" type="submit">I finished</button></form>`,
+    );
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/handback" data-json-form="reload"><input type="hidden" name="epoch" value="${String(item.controlEpoch)}"><input type="hidden" name="mode" value="cancel"><button class="button button-quiet" type="submit">Cancel</button></form>`,
+    );
+    if (item.currentUrl) {
+      actions.push(
+        `<form method="post" action="${escapeHtml(baseHref)}/open-principal" data-json-form="navigate"><input type="hidden" name="url" value="${escapeHtml(item.currentUrl)}"><button class="button button-secondary" type="submit">Open in a new Principal errand</button></form>`,
+      );
+    }
+  } else if (item.watch) {
+    const watchId = escapeHtml(item.watch.watchId);
+    if (item.watch.status === 'armed') {
+      actions.push(
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload"><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="pause"><button class="button button-secondary" type="submit">Pause watch</button></form>`,
+      );
+    } else if (item.watch.status === 'blocked' && item.watch.pausedByPrincipal) {
+      actions.push(
+        `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload"><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="rearm"><button class="button button-primary" type="submit">Rearm watch</button></form>`,
+      );
+    }
+    actions.push(
+      `<form method="post" action="${escapeHtml(baseHref)}/watch-action" data-json-form="reload"><input type="hidden" name="watchId" value="${watchId}"><input type="hidden" name="op" value="cancel"><button class="button button-quiet" type="submit">Cancel watch</button></form>`,
+    );
+  }
+  actions.push(renderButton({ label: 'Back to Browser', variant: 'secondary', href: '/browser' }));
+
+  const notice =
+    item.controller === 'principal_interrupted'
+      ? '<p class="cockpit-note">The host restarted while you were driving this checkout. Your assistant has not resumed automatically so nothing is submitted twice.</p>'
+      : '';
+
+  return `${renderBackLink('/browser', 'Browser')}${renderPageHeader({
+    title: item.title,
+    status: { label: badgeLabel, tone },
+  })}${notice}${renderKeyValues(pairs, 'Errand details')}${renderActionBar(actions.join(''))}`;
 }
 
 function renderLiveTakeover(item: LiveTakeoverViewData, assistant: AssistantCopy): string {
@@ -879,6 +1468,70 @@ function renderNotFound(): string {
   )}`;
 }
 
+export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
+  document.addEventListener('submit', async (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const mode = form.getAttribute('data-json-form');
+    if (mode !== 'reload' && mode !== 'navigate') return;
+    event.preventDefault();
+    if (form.dataset.submitting === 'true') return;
+    form.dataset.submitting = 'true';
+    const submitter =
+      event.submitter instanceof HTMLButtonElement
+        ? event.submitter
+        : form.querySelector('button[type="submit"]');
+    const prevDisabled = submitter ? submitter.disabled : false;
+    if (submitter) submitter.disabled = true;
+    const payload = Object.fromEntries(new FormData(form));
+    try {
+      const res = await fetch(form.action, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = {};
+      }
+      if (!res.ok || data.ok === false) {
+        const errMsg =
+          data && typeof data.error === 'string' && data.error
+            ? data.error
+            : 'That action could not be completed. Reload and try again.';
+        if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+          kit.message(errMsg, res.status >= 500 || res.status === 409);
+        }
+        if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
+        return;
+      }
+      if (mode === 'navigate') {
+        if (typeof data.href === 'string' && data.href.startsWith('/browser/')) {
+          location.assign(data.href);
+        } else {
+          location.reload();
+        }
+      } else {
+        location.reload();
+      }
+    } catch {
+      const errMsg = 'Connection lost — reload the page to check whether the change went through.';
+      if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+        kit.message(errMsg, true);
+      }
+      if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
+    } finally {
+      delete form.dataset.submitting;
+      if (submitter) submitter.disabled = prevDisabled;
+    }
+  });
+`;
+
 export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce: string): string {
   const assistant = assistantCopy(shell);
   let title: string;
@@ -890,14 +1543,26 @@ export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce
   switch (state.view.kind) {
     case 'list':
       title = 'Browser';
-      content = renderList(state.view.active, assistant);
-      noscript = 'Turn on JavaScript to open or cancel a security check.';
+      content = renderList(state.view.active, assistant, state.view.sections);
+      noscript = 'Turn on JavaScript to open or cancel a browser errand.';
       break;
     case 'takeover':
       title = displaySite(state.view.item.site);
       content = renderLiveTakeover(state.view.item, assistant);
       script = TAKEOVER_PAGE_SCRIPT;
       noscript = 'Turn on JavaScript to view and interact with this tab.';
+      break;
+    case 'errand-cockpit':
+      title = state.view.item.title || displaySite(state.view.item.site);
+      content = renderErrandCockpit(state.view.item);
+      script = ERRAND_COCKPIT_SCRIPT;
+      noscript = 'Turn on JavaScript to watch or control this browser errand.';
+      break;
+    case 'errand-static':
+      title = state.view.item.title || displaySite(state.view.item.site);
+      content = renderErrandStatic(state.view.item);
+      script = BROWSER_JSON_FORMS_SCRIPT;
+      narrow = true;
       break;
     case 'ended':
       title = endedCopy(state.view.item.status, state.view.item.site, assistant).title;
