@@ -190,6 +190,10 @@ const POLICY: Policy = {
       updated_at: 'a SQL column fragment in a host-only UPDATE statement',
       current_url: 'a SQL column fragment in a host-only UPDATE statement',
       open_tabs_json: 'a SQL column fragment in a host-only UPDATE statement',
+      effect_state: 'a SQL column fragment in a host-only conditional UPDATE clause',
+      control_epoch: 'a SQL column fragment in a host-only conditional UPDATE clause',
+      effect_attempt_id: 'a SQL column fragment in a host-only conditional UPDATE clause',
+      hold_expires_at: 'a SQL column fragment in a host-only conditional UPDATE clause',
     },
     'gws-ea-browser/judge.ts': {
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
