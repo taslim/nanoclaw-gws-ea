@@ -1273,17 +1273,40 @@ export async function sweepBrowserPurchaseState(queue: BrowserQueue): Promise<vo
     await revokeIntentInProvider(db, revoking, { queue }).catch(() => undefined);
   }
   if (await db.hasTable('gws_ea_browser_requests')) {
+    const staleRequestIds = new Set<string>();
+    // Only recover committing intents when the job has no pending or running request,
+    // because a later request (approval resume or commit) may be executing an intent created earlier.
     const staleCommitting = await db.all<{ request_id: string }>(
       `SELECT DISTINCT pi.request_id
        FROM gws_ea_browser_payment_intents pi
        INNER JOIN gws_ea_browser_requests r ON r.id = pi.request_id
        WHERE pi.state = 'committing'
-         AND r.status NOT IN ('pending', 'running')`,
+         AND r.status NOT IN ('pending', 'running')
+         AND NOT EXISTS (
+           SELECT 1 FROM gws_ea_browser_requests active
+           WHERE active.job_id = pi.job_id AND active.status IN ('pending', 'running')
+         )`,
     );
-    for (const row of staleCommitting) {
-      await recordUnknownBrowserPurchaseRequest(row.request_id).catch((err: unknown) => {
+    for (const row of staleCommitting) staleRequestIds.add(row.request_id);
+    if (await db.hasTable('gws_ea_browser_watch_claims')) {
+      const staleClaims = await db.all<{ request_id: string }>(
+        `SELECT DISTINCT wc.request_id
+         FROM gws_ea_browser_watch_claims wc
+         INNER JOIN gws_ea_browser_requests r ON r.id = wc.request_id
+         WHERE wc.state = 'committing'
+           AND wc.request_id IS NOT NULL
+           AND r.status NOT IN ('pending', 'running')
+           AND NOT EXISTS (
+             SELECT 1 FROM gws_ea_browser_requests active
+             WHERE active.job_id = wc.errand_id AND active.status IN ('pending', 'running')
+           )`,
+      );
+      for (const row of staleClaims) staleRequestIds.add(row.request_id);
+    }
+    for (const staleRequestId of staleRequestIds) {
+      await recordUnknownBrowserPurchaseRequest(staleRequestId).catch((err: unknown) => {
         log.warn('sweep-committing-intent-recovery-failed', {
-          requestId: row.request_id,
+          requestId: staleRequestId,
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -1312,11 +1335,14 @@ export async function recordUnknownBrowserPurchaseRequest(requestId: string): Pr
     payloadIntentId = undefined;
   }
   /* eslint-enable no-catch-all/no-catch-all */
-  if (await db.hasTable('gws_ea_browser_payment_intents')) {
-    const intentStore = new PaymentIntentStore(db);
-    const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
-    const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
-    await db.transaction(async () => {
+  const hasIntentsTable = await db.hasTable('gws_ea_browser_payment_intents');
+  const hasClaimsTable = await db.hasTable('gws_ea_browser_watch_claims');
+  if (!hasIntentsTable && !hasClaimsTable) return;
+  const intentStore = hasIntentsTable ? new PaymentIntentStore(db) : undefined;
+  const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
+  const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
+  await db.transaction(async () => {
+    if (intentStore) {
       const committingIds = new Set<string>();
       if (payloadIntentId) {
         const payloadIntent = await intentStore.get(payloadIntentId);
@@ -1340,26 +1366,24 @@ export async function recordUnknownBrowserPurchaseRequest(requestId: string): Pr
           await coordinator.markEffectUnknown(req.job_id, 'payment_request_interrupted_during_commit', { intentId });
         }
       }
-    });
-  }
-  if (await db.hasTable('gws_ea_browser_watch_claims')) {
-    const claim = await db.get<{ watch_id: string; attempt_id: string }>(
-      `SELECT watch_id, attempt_id FROM gws_ea_browser_watch_claims
-       WHERE errand_id = ? AND request_id = ? AND state = 'committing'
-       LIMIT 1`,
-      req.job_id,
-      requestId,
-    );
-    if (claim) {
-      await settleWatchClaim(db, claim.watch_id, claim.attempt_id, 'unknown');
-      if (await db.hasTable('gws_ea_browser_errands')) {
-        await new ErrandControlCoordinator(db)
-          .markEffectUnknown(req.job_id, 'watch_booking_interrupted', {
+    }
+    if (hasClaimsTable) {
+      const claim = await db.get<{ watch_id: string; attempt_id: string }>(
+        `SELECT watch_id, attempt_id FROM gws_ea_browser_watch_claims
+         WHERE errand_id = ? AND request_id = ? AND state = 'committing'
+         LIMIT 1`,
+        req.job_id,
+        requestId,
+      );
+      if (claim) {
+        await settleWatchClaim(db, claim.watch_id, claim.attempt_id, 'unknown');
+        if (coordinator) {
+          await coordinator.markEffectUnknown(req.job_id, 'watch_booking_interrupted', {
             watchId: claim.watch_id,
             attemptId: claim.attempt_id,
-          })
-          .catch(() => undefined);
+          });
+        }
       }
     }
-  }
+  });
 }

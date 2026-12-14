@@ -995,7 +995,7 @@ async function readSignedOutWatchBaseline(
       if (
         input.pinnedAddress &&
         watchLocatorMainFrame(input.region) === true &&
-        !sameWatchAddress(input.pinnedAddress, signedOutRead.frameUrl)
+        signedOutRead.frameUrl !== canonicalWatchFrameUrl(input.pinnedAddress)
       ) {
         return { status: 'refused' as const, reason: 'address_changed', message: watchMessage('addressChanged') };
       }
