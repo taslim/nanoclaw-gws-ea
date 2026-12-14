@@ -6,6 +6,7 @@
  * logic against a fake runtime.
  */
 import { execFile, spawn } from 'child_process';
+import { promisify } from 'util';
 
 export interface SupervisedProcess {
   /** Fires once with the exit code (or null when killed by signal). */
@@ -26,30 +27,26 @@ export interface Cli {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const execFileAsync = promisify(execFile);
 
 export function realCli(bin: string): Cli {
   return {
     bin,
-    run(args, opts) {
-      return new Promise<string>((resolve, reject) => {
-        let inputError: Error | undefined;
-        const child = execFile(
-          bin,
-          args,
-          { encoding: 'utf8', timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
-          (error, stdout, stderr) => {
-            if (error) reject(Object.assign(error, { stdout, stderr }));
-            else if (inputError) reject(inputError);
-            else resolve(stdout);
-          },
-        );
-        // An early exit can close the pipe while input is still being written.
-        // Observe the error and let the command's own diagnostic take precedence.
-        child.stdin?.on('error', (error: Error) => {
-          inputError = error;
-        });
-        child.stdin?.end(opts?.input);
+    async run(args, opts) {
+      const command = execFileAsync(bin, args, {
+        encoding: 'utf8',
+        timeout: opts?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        maxBuffer: 16 * 1024 * 1024,
       });
+      // An early exit can close the pipe. Prefer the command's own diagnostic.
+      let inputError: Error | undefined;
+      command.child.stdin?.on('error', (error: Error) => {
+        inputError = error;
+      });
+      command.child.stdin?.end(opts?.input);
+      const { stdout } = await command;
+      if (inputError) throw inputError;
+      return stdout;
     },
     start(args, opts) {
       const child = spawn(bin, args, {

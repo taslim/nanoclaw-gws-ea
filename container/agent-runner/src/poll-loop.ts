@@ -1139,7 +1139,7 @@ type SeqWindow = { after: number; upto: number };
  * door, tool and error sends alike. Every caller fails toward a nudge or a
  * delivery, so a lookup error returns none.
  */
-function chatRowsInWindow(afterSeq: number, uptoSeq = Infinity): MessageOutRow[] {
+function chatRowsInWindow(afterSeq: number, uptoSeq: number): MessageOutRow[] {
   try {
     return getUndeliveredMessages({ after: afterSeq, upto: uptoSeq, kind: 'chat' });
   } catch (err) {

@@ -40,10 +40,15 @@ function mayContainLinkBytes(data: Buffer): boolean {
   for (let i = data.indexOf('<//'); i >= 0; i = data.indexOf('<//', i + 3)) {
     if (/[!-~]{4}/u.test(data.toString('latin1', i + 3, i + 7))) return true;
   }
-  for (const marker of [0x3a, 0x2e, 0x3b]) {
-    for (let i = data.indexOf(marker); i >= 0; i = data.indexOf(marker, i + 1)) {
-      if (LINK_PREFIX.test(data.toString('latin1', Math.max(0, i - 9), i + 1))) return true;
-    }
+  if (!data.includes(0x3a) && !data.includes(0x2e) && !data.includes(0x3b)) return false;
+  for (let i = 3; i < data.length; i++) {
+    const marker = data[i];
+    if (marker !== 0x3a && marker !== 0x2e && marker !== 0x3b) continue; // : . ;
+    // Avoid allocating a string for every punctuation byte in binary data.
+    const previous = data[i - 1];
+    const letter = previous | 0x20;
+    if (previous !== 0x5c && !(previous >= 0x30 && previous <= 0x39) && !(letter >= 0x61 && letter <= 0x7a)) continue;
+    if (LINK_PREFIX.test(data.toString('latin1', Math.max(0, i - 9), i + 1))) return true;
   }
   return false;
 }

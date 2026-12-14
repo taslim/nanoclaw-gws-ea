@@ -5,7 +5,7 @@
  */
 import { TIMEZONE } from '../../config.js';
 import { loadTimeline, zoneAt } from '../gws-ea-whereabouts/timeline.js';
-import { findWeekdayMismatch, weekdayPairs, type CalendarDate } from './weekday-check.js';
+import { checkWeekdays, type CalendarDate } from './weekday-check.js';
 
 const LIST = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' });
 
@@ -23,11 +23,7 @@ async function today(): Promise<CalendarDate> {
 
 /** Undefined when every weekday `texts` pair with a date falls on it. */
 export async function weekdayRefusal(texts: readonly string[]): Promise<string | undefined> {
-  const text = texts.join('\n');
-  const pairs = weekdayPairs(text);
-  if (pairs.length === 0) return undefined;
-  const day = pairs.some((pair) => pair.year === undefined) ? await today() : undefined;
-  const mismatch = findWeekdayMismatch(text, day, pairs);
+  const mismatch = await checkWeekdays(texts.join('\n'), today);
   if (mismatch === undefined) return undefined;
   return (
     `it says "${mismatch.written}", but ${LIST.format(mismatch.readings)}. ` +

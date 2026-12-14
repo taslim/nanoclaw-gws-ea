@@ -71,8 +71,7 @@ function idOf(key: SessionKey): string {
 }
 
 interface KeyState {
-  /** A listing that began before this preparation cannot replace its handle. */
-  preparedAt: number;
+  preparationGeneration: number;
   /** Latest inner (unwrapped) handle for this key — the truth-read channel. */
   handle: SessionHandle;
   cb: ((failure?: SessionFailure) => void) | null;
@@ -92,9 +91,9 @@ class SessionEventsHub {
 
   constructor(private readonly driver: SessionDriver) {}
 
-  #newState(handle: SessionHandle, preparedAt: number): KeyState {
+  #newState(handle: SessionHandle, preparationGeneration: number): KeyState {
     return {
-      preparedAt,
+      preparationGeneration,
       handle,
       cb: null,
       stopIntent: false,
@@ -112,15 +111,16 @@ class SessionEventsHub {
   }
 
   async listSessions(installSlug: string): Promise<SupervisedSnapshot[]> {
-    const observed = this.#preparations;
+    const generationAtListStart = this.#preparations;
     const snapshots = await this.driver.listSessions(installSlug);
     return snapshots.map((snapshot) => {
       const handle = snapshot.handle;
       const key = idOf(handle.key);
       const current = this.#states.get(key);
-      // A late listing still describes its observed object, but cannot take
-      // over a newer session's truth reads, callback or stop intent.
-      const state = current && current.preparedAt <= observed ? current : this.#newState(handle, observed);
+      const state =
+        current && current.preparationGeneration <= generationAtListStart
+          ? current
+          : this.#newState(handle, generationAtListStart);
       state.handle = handle;
       if (!current) this.#states.set(key, state);
       return { ...snapshot, handle: new HubHandle(handle, this, state) };
@@ -219,7 +219,6 @@ class HubHandle implements SupervisedHandle {
   constructor(
     readonly inner: SessionHandle,
     private readonly hub: SessionEventsHub,
-    // A delayed stop belongs to the incarnation this handle observed.
     private readonly state: KeyState,
   ) {}
 

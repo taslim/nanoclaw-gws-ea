@@ -121,7 +121,6 @@ export async function ensureEgressNetwork(access = selectedAccess): Promise<stri
   selectedAccess = access;
   while (check.kind === 'checking') {
     if (sameGateway(check.gateway, gateway)) return check.task;
-    // Different targets share only the network creation boundary.
     await check.task.catch(() => undefined);
   }
   const task = Promise.resolve().then(() => verifyNetwork(gateway));

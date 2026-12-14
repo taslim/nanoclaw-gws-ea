@@ -447,18 +447,27 @@ function describe(date: CalendarDate): string {
   return `${date.day} ${MONTHS[date.month - 1]} ${date.year} is a ${WEEKDAYS[weekdayOn(date)]}`;
 }
 
-export function weekdayPairs(text: string): readonly Pair[] {
-  return pairsOf(tokenize(ownWords(text)));
+export async function checkWeekdays(
+  text: string,
+  today: () => Promise<CalendarDate>,
+): Promise<WeekdayMismatch | undefined> {
+  const pairs = pairsOf(tokenize(ownWords(text)));
+  const day = pairs.some((pair) => pair.year === undefined) ? await today() : undefined;
+  return mismatchInPairs(text, pairs, day);
 }
 
 /**
  * The first weekday in `text` written beside a date it does not fall on, read
  * from `today` when the year is missing, or undefined when every pair agrees.
  */
-export function findWeekdayMismatch(
+export function findWeekdayMismatch(text: string, today: CalendarDate): WeekdayMismatch | undefined {
+  return mismatchInPairs(text, pairsOf(tokenize(ownWords(text))), today);
+}
+
+function mismatchInPairs(
   text: string,
+  pairs: readonly Pair[],
   today: CalendarDate | undefined,
-  pairs = weekdayPairs(text),
 ): WeekdayMismatch | undefined {
   for (const pair of pairs) {
     const asWritten = [

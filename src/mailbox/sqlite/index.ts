@@ -503,6 +503,9 @@ export function wrapSqliteOutbound(
   };
 }
 
+// Closed sessions can outlive their containers. Evicting a hint costs one full scan.
+const MAX_DELIVERY_CURSORS = 1024;
+
 export class SqliteAgentMailbox implements AgentMailbox {
   /** Inbound DB paths whose legacy-shape migrations already ran this process. */
   private readonly migrated = new Set<string>();
@@ -541,8 +544,7 @@ export class SqliteAgentMailbox implements AgentMailbox {
   private pendingDeliveries(inbound: Database.Database, outbound: Database.Database) {
     const recorded = inbound.prepare('SELECT 1 FROM delivered WHERE message_out_id = ?');
     let through = this.settledThrough.get(inbound.name);
-    // Both writers append above MAX(seq). A missing boundary on either
-    // side means the session regressed or was replaced, so replay the scan.
+    // Both writers append above MAX(seq). Validate the boundary on both files after a reset.
     if (
       through &&
       (!recorded.get(through.id) ||
@@ -551,18 +553,16 @@ export class SqliteAgentMailbox implements AgentMailbox {
       this.settledThrough.delete(inbound.name);
       through = undefined;
     }
-    // On the first pass the entire history is a candidate. Read its IDs
-    // together instead of opening a SQLite read transaction for each one.
-    const history = through ? undefined : getDeliveredIds(inbound);
-    const settled = (id: string) => history?.has(id) ?? recorded.get(id) !== undefined;
+    const initialDeliveredIds = through ? undefined : getDeliveredIds(inbound);
+    const settled = (id: string) => initialDeliveredIds?.has(id) ?? recorded.get(id) !== undefined;
     const rows = getDueOutboundMessages(outbound, through?.seq);
-    let firstOpen = Infinity;
-    const pending = rows.filter((row) => {
-      // Legacy NULL keys also have a best-effort id after parsing.
-      if (settled(String(row.id)) || (row.id === null && settled(''))) return false;
-      if (row.deliver_after === null && row.seq !== null) firstOpen = Math.min(firstOpen, row.seq);
-      return true;
-    });
+    const unrecorded = () => rows.filter(({ id }) => !settled(String(id)) && !(id === null && settled('')));
+    // A retry may leave many newer rows in range. Use one read transaction for the batch.
+    const pending = through && rows.length > 1 ? inbound.transaction(unrecorded)() : unrecorded();
+    let firstPendingSeq = Infinity;
+    for (const row of pending) {
+      if (row.deliver_after === null && row.seq !== null) firstPendingSeq = Math.min(firstPendingSeq, row.seq);
+    }
     // Timestamp order can disagree with sequence order. Advance only up
     // to the first gap, including rows parked or waiting for a retry.
     for (const { seq, id, deliver_after } of rows) {
@@ -571,16 +571,23 @@ export class SqliteAgentMailbox implements AgentMailbox {
         typeof id === 'string' &&
         seq !== null &&
         Number.isSafeInteger(seq) &&
-        seq < firstOpen &&
+        seq < firstPendingSeq &&
         seq > (through?.seq ?? 0)
       ) {
         through = { seq, id };
       }
     }
-    if (through) this.settledThrough.set(inbound.name, through);
+    if (through) {
+      this.settledThrough.delete(inbound.name);
+      this.settledThrough.set(inbound.name, through);
+      if (this.settledThrough.size > MAX_DELIVERY_CURSORS) {
+        const oldest = this.settledThrough.keys().next().value;
+        if (oldest !== undefined) this.settledThrough.delete(oldest);
+      }
+    }
     return {
       pending: pending.map(deliveryMessage),
-      firstDelivery: history?.size === 0,
+      firstDelivery: initialDeliveredIds?.size === 0,
     };
   }
 
