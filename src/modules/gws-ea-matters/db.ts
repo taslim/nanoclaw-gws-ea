@@ -235,7 +235,7 @@ export function canonicalReference(kind: LinkKind, value: string): string {
         throw new Error(`Chat ${JSON.stringify(value)} is invalid: use its messaging-group id`);
       return text;
     case 'job':
-      if (!/^system:a2a:[^:\s]+:[^\s]+$/u.test(text) || hasControlCharacters(text))
+      if (!/^system:(?:a2a:[^:\s]+:[^\s]+|browser:[^\s]+)$/u.test(text) || hasControlCharacters(text))
         throw new Error('Give the browser errand thread returned when you sent the errand');
       return text;
     case 'thread':

@@ -398,6 +398,8 @@ export async function cancelBrowserJobInTransaction(
     });
     if (cancelledErrand.ok) {
       releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+    } else if (cancelledErrand.code !== 'not_found') {
+      throw new Error(`Failed to cancel browser errand ${job.id}: ${cancelledErrand.code}`);
     }
   }
   if (await store.db.hasTable('gws_ea_browser_jobs')) {
@@ -654,7 +656,6 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
     );
     if (!job || job.cancelled || !job.cancel_requested || (await unresolvedWork(db, jobId))) return undefined;
     const at = new Date().toISOString();
-    await db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, jobId);
     let releasedErrandWaiters: readonly string[] = [];
     if (await db.hasTable('gws_ea_browser_errands')) {
       const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
@@ -662,8 +663,13 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
         callerAgentGroupId: job.source_agent_group_id,
         isPrincipal: true,
       });
-      if (cancelledErrand.ok) releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+      if (cancelledErrand.ok) {
+        releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+      } else if (cancelledErrand.code !== 'not_found') {
+        throw new Error(`Failed to cancel browser errand ${jobId}: ${cancelledErrand.code}`);
+      }
     }
+    await db.run('UPDATE gws_ea_browser_jobs SET cancelled = 1, updated_at = ? WHERE id = ?', at, jobId);
     const releasedLeases = await new SiteLeaseStore(db).release(jobId);
     return {
       status: 'cancelled',

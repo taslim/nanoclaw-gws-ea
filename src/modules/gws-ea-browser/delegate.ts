@@ -16,6 +16,7 @@ import { requestWake } from '../../request-wake.js';
 import { resolveSystemSession, writeSessionMessage } from '../../session-manager.js';
 import type { Session } from '../../types.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
+import { getMatter, placeInMatter } from '../gws-ea-matters/db.js';
 import { privateValueReference } from '../gws-ea-privacy/index.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import { readWebPolicy } from '../gws-ea-web/policy.js';
@@ -291,6 +292,21 @@ export async function handleStartBrowserErrand(
   }
 
   const matterId = typeof content.matter_id === 'string' && content.matter_id.trim() ? content.matter_id.trim() : null;
+  if (matterId !== null && !isMain) {
+    throw forbidden('Only main may link browser errands to matters.');
+  }
+  const db = getDb();
+  const canLinkMatter =
+    matterId !== null && (await db.hasTable('gws_ea_matters')) && (await db.hasTable('gws_ea_matter_links'));
+  if (canLinkMatter) {
+    const matter = await getMatter(matterId);
+    if (!matter) {
+      throw invalidArgs(`No matter ${JSON.stringify(matterId)} exists.`);
+    }
+    if (matter.closed_at !== null) {
+      throw invalidArgs(`Matter ${matterId} is closed and cannot be linked to a new browser errand.`);
+    }
+  }
   const files = Array.isArray(content.files)
     ? content.files.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
     : [];
@@ -300,7 +316,6 @@ export async function handleStartBrowserErrand(
   const threadId = errandThreadId(errandId);
   const { session: browserSession } = await resolveSystemSession(browserGroupId, threadId);
 
-  const db = getDb();
   const coordinator = new ErrandControlCoordinator(db);
   const now = new Date();
   const at = now.toISOString();
@@ -356,16 +371,10 @@ export async function handleStartBrowserErrand(
         );
       }
     }
-    if (matterId && (await db.hasTable('gws_ea_matters_browser_jobs'))) {
-      await db.run(
-        `INSERT INTO gws_ea_matters_browser_jobs (matter_id, thread_id, created_at)
-         VALUES (?, ?, ?) ON CONFLICT(matter_id, thread_id) DO NOTHING`,
-        matterId,
-        threadId,
-        at,
-      );
-    }
   });
+  if (canLinkMatter) {
+    await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+  }
 
   const briefLines = [
     `Browser errand ${errandId} started by ${session.agent_group_id}.`,
@@ -500,14 +509,15 @@ export async function handleManageBrowserErrand(
         throw forbidden('Errand identity_context is immutable; start a new errand to use a different browser profile.');
       }
     }
-    const nextMandate =
-      content.mandate !== undefined ? parseMandate(content.mandate) : parseErrandMandate(errand.mandate_json);
-    const privilege = validateDelegatorPrivilege({
-      isMainDelegator: isMain,
-      identityContext: errand.identity_context,
-      spend: nextMandate.spend,
-    });
-    if (!privilege.ok) throw forbidden(privilege.message);
+    const requestedMandate = content.mandate !== undefined ? parseMandate(content.mandate) : undefined;
+    if (requestedMandate !== undefined) {
+      const privilege = validateDelegatorPrivilege({
+        isMainDelegator: isMain,
+        identityContext: errand.identity_context,
+        spend: requestedMandate.spend,
+      });
+      if (!privilege.ok) throw forbidden(privilege.message);
+    }
 
     const amended = await coordinator.amendMandate({
       errandId: errand.id,
@@ -515,13 +525,14 @@ export async function handleManageBrowserErrand(
       isMainDelegator: isMain,
       requestedIdentityContext:
         content.identity_context !== undefined ? parseIdentityContext(content.identity_context) : undefined,
-      mandate: nextMandate,
+      ...(requestedMandate !== undefined ? { mandate: requestedMandate } : {}),
       ...(typeof content.goal === 'string' ? { goal: content.goal } : {}),
       ...(typeof content.title === 'string' ? { title: content.title } : {}),
     });
     if (!amended.ok) {
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
     }
+    const effectiveMandate = parseErrandMandate(amended.errand.mandate_json);
 
     const alreadySubmittedIntentIds = await reconcileRevokedErrandIntents(
       db,
@@ -542,7 +553,7 @@ export async function handleManageBrowserErrand(
           channelType: 'agent',
           threadId: errand.thread_id,
           content: JSON.stringify({
-            text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${JSON.stringify(nextMandate)}${typeof content.goal === 'string' ? `\nGoal: ${content.goal}` : ''}`,
+            text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${JSON.stringify(effectiveMandate)}${typeof content.goal === 'string' ? `\nGoal: ${content.goal}` : ''}`,
             sender: session.agent_group_id,
           }),
           trigger: true,
@@ -556,7 +567,7 @@ export async function handleManageBrowserErrand(
       status: 'amended',
       errand_id: amended.errand.id,
       mandate_revision: amended.errand.mandate_revision,
-      mandate: nextMandate,
+      mandate: effectiveMandate,
       revoked_intent_ids: amended.revokedIntentIds,
       ...(alreadySubmittedIntentIds.length > 0 ? { already_submitted_intent_ids: alreadySubmittedIntentIds } : {}),
       superseded_decision_ids: amended.supersededDecisionIds,
@@ -802,11 +813,22 @@ export async function handleErrandReport(
   if (!summary) throw invalidArgs('errand_report requires a non-empty summary.');
 
   const facts = isRecord(content.facts) ? content.facts : undefined;
+  let files: string[] = [];
+  if (content.files !== undefined) {
+    if (!Array.isArray(content.files)) {
+      throw invalidArgs('errand_report files must be an array of file paths.');
+    }
+    files = content.files
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  }
   const at = new Date().toISOString();
   const reportRecord = {
     status: reportStatus,
     summary,
     ...(facts ? { facts } : {}),
+    ...(files.length > 0 ? { files } : {}),
     reported_at: at,
   };
 
@@ -839,11 +861,13 @@ export async function handleErrandReport(
   // Route untrusted report strictly to the delegating group that opened this errand.
   const targetSession = await resolveDelegatorReturnSession(errand.source_agent_group_id);
   if (targetSession) {
-    const framed = untrusted(
-      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}`,
-      24_000,
-      'browser',
-    );
+    const reportLines = [
+      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:`,
+      summary,
+      ...(facts ? [`Facts: ${JSON.stringify(facts)}`] : []),
+      ...(files.length > 0 ? [`Files: ${files.join(', ')}`] : []),
+    ];
+    const framed = untrusted(reportLines.join('\n'), 24_000, 'browser');
     await writeSessionMessage(targetSession.agent_group_id, targetSession.id, {
       id: `errand-report-${errand.id}-${randomUUID().slice(0, 8)}`,
       kind: 'chat',
