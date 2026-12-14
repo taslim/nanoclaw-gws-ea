@@ -1,7 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { parseArtifactDocument } from '../document.js';
-import { renderArtifactChild, renderArtifactViewer } from './view.js';
+import { parseArtifactDocument, type ArtifactDocument } from '../document.js';
+import {
+  prepareArtifactView,
+  renderArtifactChild,
+  renderArtifactViewer,
+  type ArtifactView,
+  type ArtifactHtmlResponse,
+} from './view.js';
 
 export interface ArtifactViewRoute {
   readonly audience: 'private' | 'share' | 'public';
@@ -36,12 +42,49 @@ function parseRoute(url: string): ArtifactViewRoute | undefined {
 export function isArtifactDocumentPath(pathname: string): boolean {
   return parseRoute(pathname)?.expectedSourceHash !== undefined;
 }
+const MAX_VIEWS = 64;
+const MAX_VIEW_BYTES = 16 * 1024 * 1024;
+
+type CachedView = ArtifactDocument | ArtifactView;
+function viewBytes(view: CachedView): number {
+  // Charge two bytes per code unit plus array and source-link entries, including expanded URLs.
+  let bytes = 2 * view.lang.length;
+  const parts = 'childParts' in view ? view.childParts : [view.html, view.staticHtml];
+  for (const part of parts) bytes += 2 * part.length + 64;
+  for (const hash of view.handlerHashes) bytes += 2 * hash.length + 64;
+  for (const { id, label, url } of view.sources) bytes += 2 * (id.length + label.length + url.length) + 192;
+  return bytes;
+}
+
 /** View-only origin. The caller owns listening and supplies real current authorization; there is no permissive default. */
 export function createArtifactViewHandler(
   options: ArtifactViewServerOptions,
 ): (request: IncomingMessage, response: ServerResponse) => void {
   if (!/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/u.test(options.hostname))
     throw new Error('Invalid canonical artifact host.');
+  const views = new Map<string, { view: CachedView; bytes: number }>();
+  let used = 0;
+  function remember(sourceHash: string, view: CachedView): void {
+    const hit = views.get(sourceHash);
+    if (hit) {
+      views.delete(sourceHash);
+      if (hit.view === view) {
+        views.set(sourceHash, hit);
+        return;
+      }
+      used -= hit.bytes;
+    }
+    const bytes = viewBytes(view);
+    if (bytes > MAX_VIEW_BYTES) return;
+    for (const [key, old] of views) {
+      if (views.size < MAX_VIEWS && used + bytes <= MAX_VIEW_BYTES) break;
+      views.delete(key);
+      used -= old.bytes;
+    }
+    views.set(sourceHash, { view, bytes });
+    used += bytes;
+  }
+
   return (request, response) => {
     const finish = (status: number, body = ''): void => {
       response.writeHead(status, {
@@ -75,16 +118,24 @@ export function createArtifactViewHandler(
         finish(404);
         return;
       }
-      const document = parseArtifactDocument(selected.html);
+      const { sourceHash, html, title } = selected;
+      const document = views.get(sourceHash)?.view ?? parseArtifactDocument(html);
       const nonce = randomBytes(24).toString('base64url');
-      const rendered = route.expectedSourceHash
-        ? renderArtifactChild({ document, nonce })
-        : renderArtifactViewer({
-            document,
-            nonce,
-            title: selected.title,
-            childUrl: `https://${options.hostname}${route.viewPath}/frame/${selected.sourceHash}`,
-          });
+      let rendered: ArtifactHtmlResponse;
+      if (route.expectedSourceHash) {
+        // Compile script positions only when the frame is requested. Replace the larger parsed inputs.
+        const frame = 'childParts' in document ? document : prepareArtifactView(document);
+        remember(sourceHash, frame);
+        rendered = renderArtifactChild({ document: frame, nonce });
+      } else {
+        remember(sourceHash, document);
+        rendered = renderArtifactViewer({
+          document,
+          nonce,
+          title,
+          childUrl: `https://${options.hostname}${route.viewPath}/frame/${sourceHash}`,
+        });
+      }
       response.writeHead(200, rendered.headers);
       response.end(request.method === 'HEAD' ? undefined : rendered.body);
     };

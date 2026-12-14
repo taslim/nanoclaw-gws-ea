@@ -7,7 +7,7 @@ import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { defaultTreeAdapter, parse } from 'parse5';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseArtifactDocument } from '../document.js';
-import { renderArtifactChild, renderArtifactViewer } from './view.js';
+import { prepareArtifactView, renderArtifactChild, renderArtifactViewer } from './view.js';
 const configuredChrome = process.env.ARTIFACT_TEST_CHROMIUM || process.env.GWS_EA_BROWSER_TEST_CHROME;
 const executablePath =
   configuredChrome ??
@@ -19,6 +19,9 @@ const executablePath =
   ].find(existsSync);
 if (configuredChrome && !existsSync(configuredChrome))
   throw new Error(`Configured artifact test Chromium is missing: ${configuredChrome}`);
+function prepared(html: string) {
+  return prepareArtifactView(parseArtifactDocument(html));
+}
 const nonce = '0123456789abcdef0123456789abcdef';
 it.each([
   '<p>Budget</p>',
@@ -26,7 +29,7 @@ it.each([
   '<style>body::after{content:"</body>"}</style><p>Budget</p>',
   '<template><p title="</body>">Template</p></template><p>Budget</p>',
 ])('places an intact executable bootstrap in the actual body despite literal closing tags: %s', (content) => {
-  const document = parseArtifactDocument(
+  const document = prepared(
     `<!doctype html><html><body>${content}<p>$& $\` $'</p><script>document.title="Interactive"</script></body></html><!-- </body> -->`,
   );
   const rendered = parse(renderArtifactChild({ document, nonce }).body);
@@ -44,7 +47,7 @@ it.each([
   expect(() => new Script(bootstrap)).not.toThrow();
 });
 it('runs no script on an unscripted page and lets only its own links leave, while scripted pages stay isolated', () => {
-  const plain = parseArtifactDocument('<!doctype html><html lang="pt"><a href="https://example.com/a">A</a></html>');
+  const plain = prepared('<!doctype html><html lang="pt"><a href="https://example.com/a">A</a></html>');
   const plainChild = renderArtifactChild({ document: plain, nonce });
   expect(plainChild.body).not.toContain('<script');
   expect(plainChild.headers['content-security-policy']).toContain("script-src 'none'");
@@ -62,7 +65,7 @@ it('runs no script on an unscripted page and lets only its own links leave, whil
   expect(plainViewer).toContain('<html lang="pt">');
   expect(plainViewer).toContain('sandbox="allow-popups allow-popups-to-escape-sandbox"');
   expect(plainViewer).not.toContain('<script');
-  const scripted = parseArtifactDocument('<!doctype html><a href="https://example.com/a">A</a><script>void 0</script>');
+  const scripted = prepared('<!doctype html><a href="https://example.com/a">A</a><script>void 0</script>');
   const scriptedChild = renderArtifactChild({ document: scripted, nonce });
   expect(scriptedChild.headers['content-security-policy']).toMatch(/sandbox allow-scripts$/u);
   expect(scriptedChild.headers['connection-allowlist']).toBeDefined();
@@ -116,7 +119,7 @@ describe.skipIf(!executablePath)('actual Chromium artifact boundary', () => {
         response.writeHead(200).end('observed');
         return;
       }
-      const document = parseArtifactDocument(source);
+      const document = prepared(source);
       const child =
         request.url ===
         '/artifacts/12345678-1234-4321-8321-123456789abc/frame/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';

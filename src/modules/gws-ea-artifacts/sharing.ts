@@ -62,8 +62,8 @@ export interface ArtifactShareMetadata {
 }
 type ShareRow = Omit<ArtifactShareMetadata, 'recipients' | 'url'>;
 const SHARE_METADATA = 's.share_id,s.kind,s.state,s.revision,s.source_hash,r.title,s.generation,s.expires_at';
-const SHARE_JOIN =
-  'gws_ea_artifact_shares s LEFT JOIN gws_ea_artifact_revisions r ON r.artifact_id=s.artifact_id AND r.revision=s.revision';
+const SHARE_REVISION = 'LEFT JOIN gws_ea_artifact_revisions r ON r.artifact_id=s.artifact_id AND r.revision=s.revision';
+const SHARE_JOIN = `gws_ea_artifact_shares s ${SHARE_REVISION}`;
 export async function artifactShares(
   artifactId: string,
   config: WebPolicyFile,
@@ -87,21 +87,41 @@ export async function artifactShares(
     shares_next_cursor: rows.length > 1 ? share.share_id : null,
   };
 }
-export async function artifactShareSummary(artifactId: string, config: WebPolicyFile) {
-  const named = { active: 0, pending: 0, revoked: 0 };
-  const counts = await getDb().all<{ state: ArtifactShareMetadata['state']; count: number }>(
-    "SELECT state,COUNT(*) AS count FROM gws_ea_artifact_shares WHERE artifact_id=? AND kind='named' GROUP BY state",
-    artifactId,
+type NamedCounts = Record<ArtifactShareMetadata['state'], number>;
+type ShareSummary = { named: NamedCounts; public: (ShareRow & { url: string }) | null };
+type SummaryRow = { artifact_id: string } & NamedCounts & (ShareRow | Record<keyof ShareRow, null>);
+
+/** At most one public slot per artifact. Only the main agent may request this page's summaries. */
+export async function artifactShareSummaries(artifactIds: readonly string[], config: WebPolicyFile) {
+  const summaries = new Map<string, ShareSummary>();
+  if (!artifactIds.length) return summaries;
+  const rows = await getDb().all<SummaryRow>(
+    `WITH totals AS (
+       SELECT artifact_id,
+         SUM(CASE WHEN kind='named' AND state='active' THEN 1 ELSE 0 END) AS active,
+         SUM(CASE WHEN kind='named' AND state='pending' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN kind='named' AND state='revoked' THEN 1 ELSE 0 END) AS revoked,
+         MAX(CASE WHEN kind='public' THEN share_id END) AS public_id
+       FROM gws_ea_artifact_shares WHERE artifact_id IN (${artifactIds.map(() => '?').join(',')})
+       GROUP BY artifact_id
+     )
+     SELECT t.artifact_id,t.active,t.pending,t.revoked,${SHARE_METADATA}
+     FROM totals t LEFT JOIN gws_ea_artifact_shares s ON s.share_id=t.public_id ${SHARE_REVISION}`,
+    ...artifactIds,
   );
-  for (const { state, count } of counts) named[state] = count;
-  const publication = await getDb().get<ShareRow>(
-    `SELECT ${SHARE_METADATA} FROM ${SHARE_JOIN} WHERE s.artifact_id=? AND s.kind='public'`,
-    artifactId,
-  );
-  return {
-    named,
-    public: publication ? { ...publication, url: shareUrl(config, 'public', publication.share_id) } : null,
-  };
+  for (const { artifact_id, active, pending, revoked, ...publication } of rows) {
+    summaries.set(artifact_id, {
+      named: { active, pending, revoked },
+      public:
+        publication.share_id === null
+          ? null
+          : { ...publication, url: shareUrl(config, 'public', publication.share_id) },
+    });
+  }
+  for (const id of artifactIds) {
+    if (!summaries.has(id)) summaries.set(id, { named: { active: 0, pending: 0, revoked: 0 }, public: null });
+  }
+  return summaries;
 }
 /** Also callable while disabled: capability intent survives a temporary shutdown. */
 export async function artifactAdmissionEmails(): Promise<string[]> {

@@ -1,15 +1,21 @@
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest, type Server } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { parse } from 'parse5';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createWebHandler } from '../../gws-ea-web/server.js';
 import { createArtifactViewHandler, type ArtifactViewRoute } from './page.js';
 import { artifactsWebMount } from './mount.js';
 
+vi.mock('parse5', async (importOriginal) => {
+  const parser = await importOriginal<typeof import('parse5')>();
+  return { ...parser, parse: vi.fn(parser.parse) };
+});
 const id = '12345678-1234-4321-8321-123456789abc';
 const html = '<!doctype html><h1>Selected revision</h1>';
 const sourceHash = createHash('sha256').update(html).digest('hex');
 let server: Server | undefined;
 afterEach(async () => {
+  vi.mocked(parse).mockClear();
   await new Promise<void>((resolve) => {
     if (server) server.close(() => resolve());
     else resolve();
@@ -17,6 +23,7 @@ afterEach(async () => {
 });
 async function fixture(selectedHash = sourceHash) {
   let authorized = true;
+  let selected = { title: 'Revision title', html, sourceHash: selectedHash };
   const routes: ArtifactViewRoute[] = [];
   server = createServer(
     createWebHandler(
@@ -28,7 +35,7 @@ async function fixture(selectedHash = sourceHash) {
             hostname: 'artifact.test',
             resolve: async (_request, route) => {
               routes.push(route);
-              return authorized ? { title: 'Revision title', html, sourceHash: selectedHash } : undefined;
+              return authorized ? selected : undefined;
             },
           }),
         },
@@ -64,6 +71,10 @@ async function fixture(selectedHash = sourceHash) {
         request.on('error', reject);
         request.end();
       }),
+    select(source: string, hash = createHash('sha256').update(source).digest('hex')) {
+      selected = { title: 'Current title', html: source, sourceHash: hash };
+      return hash;
+    },
     revoke: () => {
       authorized = false;
     },
@@ -100,6 +111,72 @@ describe('view-only artifact origin', () => {
     revoke();
     expect((await request(`/artifacts/${id}/frame/${sourceHash}`)).status).toBe(404);
   });
+  it('reuses parsed frames only after live authorization and hash checks, with fresh nonces', async () => {
+    const { select, request, revoke, routes } = await fixture();
+    const source = '<!doctype html><p>Authored text</p><script nonce="authored">void 0</script><script>void 1</script>';
+    const hash = select(source);
+    const path = `/artifacts/share/${id}/frame/${hash}`;
+    expect((await request(`/artifacts/share/${id}`)).status).toBe(200);
+    // A wrapper needs only the source and static fallback, not executable script positions.
+    expect(parse).toHaveBeenCalledTimes(2);
+    vi.mocked(parse).mockClear();
+    const first = await request(path);
+    const firstHtml = await first.text();
+    const nonce = (response: Response) =>
+      response.headers.get('content-security-policy')?.match(/'nonce-([a-zA-Z0-9_-]+)'/u)?.[1] ?? '';
+    expect(first.status).toBe(200);
+    expect(nonce(first)).toHaveLength(32);
+    expect(firstHtml.split(nonce(first))).toHaveLength(4);
+    expect(firstHtml).not.toContain('nonce="authored"');
+    expect(parse).toHaveBeenCalled();
+    vi.mocked(parse).mockClear();
+    const second = await request(path);
+    expect(nonce(second)).toHaveLength(32);
+    expect(nonce(second)).not.toEqual(nonce(first));
+    expect((await second.text()).replaceAll(nonce(second), 'NONCE')).toBe(firstHtml.replaceAll(nonce(first), 'NONCE'));
+    expect((await request(`/artifacts/public/${id}`)).status).toBe(200);
+    select(source + 'tampered', hash);
+    expect((await request(path)).status).toBe(503);
+    select(source);
+    revoke();
+    expect((await request(path, 'HEAD')).status).toBe(404);
+    expect((await request(path)).status).toBe(404);
+    expect(routes).toHaveLength(7);
+    expect(vi.mocked(parse).mock.calls.length).toBe(0);
+  });
+
+  it('evicts the least recently used document after 64 distinct revisions', async () => {
+    const { request, select } = await fixture();
+    const read = async (index: number) => {
+      select(`<!doctype html><p>${index}</p>`);
+      expect((await request(`/artifacts/${id}`, 'HEAD')).status).toBe(200);
+    };
+    for (let i = 0; i < 64; i++) await read(i);
+    vi.mocked(parse).mockClear();
+    await read(0);
+    expect(vi.mocked(parse).mock.calls.length).toBe(0);
+    await read(64);
+    vi.mocked(parse).mockClear();
+    await read(0);
+    expect(vi.mocked(parse).mock.calls.length).toBe(0);
+    await read(1);
+    expect(parse).toHaveBeenCalled();
+  });
+
+  it('evicts large revisions before the document count reaches 64', async () => {
+    const { request, select } = await fixture();
+    const read = async (index: number) => {
+      select(`<!doctype html><p>${index}${'z'.repeat(1024 * 1024)}</p>`);
+      expect((await request(`/artifacts/${id}`, 'HEAD')).status).toBe(200);
+    };
+    for (let i = 0; i < 9; i++) await read(i);
+    vi.mocked(parse).mockClear();
+    await read(8);
+    expect(vi.mocked(parse).mock.calls.length).toBe(0);
+    await read(0);
+    expect(parse).toHaveBeenCalled();
+  });
+
   it('rejects host, nonartifact paths, method, query, source/history and encoded aliases before resolving', async () => {
     const { request, routes } = await fixture();
     for (const route of [

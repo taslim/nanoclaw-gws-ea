@@ -322,6 +322,86 @@ it('gives main current share generations and pinned metadata without disclosing 
   );
 });
 
+it('batches live share summaries for the main page without exposing them to authors', async () => {
+  const a = await made();
+  const b = await made();
+  const c = await made();
+  const now = new Date().toISOString();
+  for (const [saved, id, kind, state] of [
+    [a, 'one', 'named', 'pending'],
+    [a, 'two', 'named', 'active'],
+    [b, 'three', 'named', 'revoked'],
+    [b, 'four', 'public', 'active'],
+  ] as const) {
+    await getDb().run(
+      "INSERT INTO gws_ea_artifact_shares(share_id,artifact_id,kind,revision,source_hash,generation,state,scope_hash,created_at,updated_at) VALUES(?,?,?,1,?,3,?,'scope',?,?)",
+      id,
+      saved.artifact_id as string,
+      kind,
+      saved.source_hash as string,
+      state,
+      now,
+      now,
+    );
+  }
+  const db = getDb();
+  const all = vi.spyOn(db, 'all');
+  const get = vi.spyOn(db, 'get');
+  const shareReads = () =>
+    [...all.mock.calls, ...get.mock.calls].filter(([sql]) => sql.includes('gws_ea_artifact_shares'));
+  try {
+    const listed = accepted(await request(main, 'artifact_list', {}));
+    expect(listed.artifacts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          artifact_id: a.artifact_id,
+          share_summary: { named: { active: 1, pending: 1, revoked: 0 }, public: null },
+        }),
+        expect.objectContaining({
+          artifact_id: b.artifact_id,
+          share_summary: {
+            named: { active: 0, pending: 0, revoked: 1 },
+            public: {
+              share_id: 'four',
+              kind: 'public',
+              generation: 3,
+              state: 'active',
+              revision: 1,
+              title: 'Trip',
+              expires_at: null,
+              source_hash: b.source_hash,
+              url: 'https://aya.example.com/artifacts/public/four',
+            },
+          },
+        }),
+        expect.objectContaining({
+          artifact_id: c.artifact_id,
+          share_summary: { named: { active: 0, pending: 0, revoked: 0 }, public: null },
+        }),
+      ]),
+    );
+    expect(shareReads()).toHaveLength(1);
+    all.mockClear();
+    get.mockClear();
+    expect(JSON.stringify(accepted(await request(author, 'artifact_list', {})))).not.toContain('share_summary');
+    expect(shareReads()).toHaveLength(0);
+    await db.run(
+      "UPDATE gws_ea_artifact_shares SET state='revoked',revision=NULL,source_hash=NULL WHERE share_id='four'",
+    );
+    expect(accepted(await request(main, 'artifact_list', {})).artifacts).toContainEqual(
+      expect.objectContaining({
+        artifact_id: b.artifact_id,
+        share_summary: expect.objectContaining({
+          public: expect.objectContaining({ state: 'revoked', title: null, revision: null, source_hash: null }),
+        }),
+      }),
+    );
+  } finally {
+    all.mockRestore();
+    get.mockRestore();
+  }
+});
+
 it('pages sharing metadata without limiting stored shares and keeps artifact lists small', async () => {
   const saved = await made();
   const now = new Date().toISOString();
