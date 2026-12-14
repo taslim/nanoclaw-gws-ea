@@ -707,4 +707,220 @@ describe('quiet job windows', () => {
     closed = true;
     pageEvents.emit('close');
   });
+
+  it('closes popups and returns a refusal if submission hold guard installation rejects before or during metadata lookup', async () => {
+    const events = new EventEmitter();
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    let releaseLookup!: () => void;
+    let markLookupStarted!: () => void;
+    let delayLookup = false;
+    const lookupStarted = new Promise<void>((resolve) => {
+      markLookupStarted = resolve;
+    });
+    const lookupGate = new Promise<void>((resolve) => {
+      releaseLookup = resolve;
+    });
+    let releaseGuardInstall!: () => void;
+    let guardInstallGate = new Promise<void>((resolve) => {
+      releaseGuardInstall = resolve;
+    });
+
+    const failingBrowser = Object.assign(new EventEmitter(), {
+      contexts: () => [{ pages: () => pages }],
+      newBrowserCDPSession: async () => {
+        await guardInstallGate;
+        throw new Error('CDP guard installation failed');
+      },
+    }) as unknown as Browser;
+
+    const context = {
+      browser: () => failingBrowser,
+      on: events.on.bind(events),
+      off: events.off.bind(events),
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        send: async (method: string) => {
+          if (method === 'Target.getTargetInfo' && !targets.has(page) && delayLookup) {
+            markLookupStarted();
+            await lookupGate;
+            return { targetInfo: { targetId: 'popup-after-lookup' } };
+          }
+          return { targetInfo: { targetId: targets.get(page) ?? 'popup-early' } };
+        },
+        detach: async () => undefined,
+      }),
+    };
+
+    const makePage = (target?: string, url = 'https://shop.example/'): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        frames: () => [],
+        url: () => url,
+        opener: async () => null,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      if (target) targets.set(page, target);
+      return page;
+    };
+
+    const connection = {
+      context,
+      session: {
+        async send(method: string) {
+          if (method === 'Browser.getWindowForTarget') return { windowId: 21 };
+          const targetId = `target-${pages.length + 1}`;
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    const mainPage = await windows.pageForJob('errand-guard-fail');
+
+    // Case 1: guard installation starts during metadata lookup and rejects while second hold check awaits it.
+    delayLookup = true;
+    const popupDuringLookup = makePage(undefined, 'https://oauth.example/step');
+    const attachingDuringLookup = windows.attachPopup('errand-guard-fail', popupDuringLookup);
+    await lookupStarted;
+    const guardInstall1 = ensureLeanNavigationGuard(mainPage).catch(() => undefined);
+    releaseLookup();
+    // Let resolvePageTargetAndWindow complete so attachPopup enters the second hasLeanSubmissionHold await.
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    releaseGuardInstall();
+    await guardInstall1;
+    expect(await attachingDuringLookup).toEqual({ attached: false, reason: 'submission_hold_check_failed' });
+    expect(popupDuringLookup.isClosed()).toBe(true);
+
+    // Case 2: guard installation is already in flight and rejects at the first hold check.
+    delayLookup = false;
+    guardInstallGate = new Promise<void>((resolve) => {
+      releaseGuardInstall = resolve;
+    });
+    const guardInstall2 = ensureLeanNavigationGuard(mainPage).catch(() => undefined);
+    const popupEarly = makePage('popup-early', 'https://oauth.example/early');
+    const attachingEarly = windows.attachPopup('errand-guard-fail', popupEarly);
+    await Promise.resolve();
+    releaseGuardInstall();
+    await guardInstall2;
+    expect(await attachingEarly).toEqual({ attached: false, reason: 'submission_hold_check_failed' });
+    expect(popupEarly.isClosed()).toBe(true);
+    expect(windows.tabsForErrand('errand-guard-fail')).toHaveLength(1);
+    await windows.close();
+  });
+
+  it('rejects and closes a popup from a stale opener after closeJob fails to close the old page and the job reopens', async () => {
+    const events = new EventEmitter();
+    const pages: Page[] = [];
+    const targets = new WeakMap<Page, string>();
+    const context = {
+      on: events.on.bind(events),
+      off: events.off.bind(events),
+      waitForEvent: (_event: string, options: { predicate: (page: Page) => Promise<boolean> }) =>
+        new Promise<Page>((resolve, reject) => {
+          const listener = (page: Page): void => {
+            void options.predicate(page).then((matches) => {
+              if (matches) {
+                events.off('page', listener);
+                resolve(page);
+              }
+            }, reject);
+          };
+          events.on('page', listener);
+        }),
+      newCDPSession: async (page: Page) => ({
+        send: async () => ({ targetInfo: { targetId: targets.get(page) } }),
+        detach: async () => undefined,
+      }),
+    };
+    const makePage = (target: string, url = 'https://shop.example/', openerPage: Page | null = null): Page => {
+      const pe = new EventEmitter();
+      let closed = false;
+      const page = {
+        setDefaultTimeout: vi.fn(),
+        setDefaultNavigationTimeout: vi.fn(),
+        viewportSize: () => null,
+        frames: () => [],
+        url: () => url,
+        opener: async () => openerPage,
+        isClosed: () => closed,
+        on: pe.on.bind(pe),
+        once: pe.once.bind(pe),
+        off: pe.off.bind(pe),
+        context: () => context,
+        async close() {
+          closed = true;
+          pe.emit('close');
+        },
+      } as unknown as Page;
+      targets.set(page, target);
+      return page;
+    };
+    const connection = {
+      context,
+      session: {
+        async send(method: string) {
+          // Return the same windowId for both generations to ensure stale openers do not fall back to window attribution.
+          if (method === 'Browser.getWindowForTarget') return { windowId: 77 };
+          const targetId = `target-${pages.length + 1}`;
+          const page = makePage(targetId);
+          pages.push(page);
+          events.emit('page', page);
+          return { targetId };
+        },
+      },
+    } as unknown as ChromeConnection;
+
+    const windows = new ErrandTabManager(connection);
+    const oldPage = await windows.pageForJob('errand-reopen');
+    // Simulate oldPage refusing to close during closeJob.
+    vi.spyOn(oldPage, 'close').mockRejectedValueOnce(new Error('Target.close failed'));
+    await windows.closeJob('errand-reopen');
+    expect(oldPage.isClosed()).toBe(false);
+
+    // Reopen the errand with a fresh replacement page.
+    const replacementPage = await windows.pageForJob('errand-reopen');
+    expect(replacementPage).not.toBe(oldPage);
+
+    // A popup whose opener is the stale oldPage must be closed and NOT attached to the replacement tab set.
+    const stalePopup = makePage('stale-popup', 'https://evil.example/popup', oldPage);
+    events.emit('page', stalePopup);
+    await vi.waitFor(() => expect(stalePopup.isClosed()).toBe(true));
+    expect(windows.tabsForErrand('errand-reopen')).toHaveLength(1);
+    expect(windows.activeTabForViewer('errand-reopen')).toBe(replacementPage);
+
+    // A popup from the live replacementPage still attaches normally.
+    const validPopup = makePage('valid-popup', 'https://oauth.example/ok', replacementPage);
+    events.emit('page', validPopup);
+    await vi.waitFor(() => expect(windows.activeTabForViewer('errand-reopen')).toBe(validPopup));
+    expect(validPopup.isClosed()).toBe(false);
+
+    await windows.close();
+  });
 });

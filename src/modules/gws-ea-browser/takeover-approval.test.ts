@@ -2760,4 +2760,218 @@ describe('errand takeover control, payment revocation, fenced handback, decision
       closeSpy.mockRestore();
     }
   });
+
+  it('bounds a hanging fallback page.close() so the sweep retains the orphan, releases the lock, and processes later errands', async () => {
+    const coordinator = await seedErrand('errand-hung-close', 'principal');
+    await seedErrand('errand-after-hung', 'guest');
+    const t0 = new Date('2026-12-14T10:00:00.000Z');
+    const tLater = new Date('2026-12-14T10:01:00.000Z');
+
+    await coordinator.requestTakeControl('errand-hung-close', 1, t0);
+    await coordinator.markInputDrained('errand-hung-close', t0, 2);
+    await coordinator.confirmPrincipalControl('errand-hung-close', 2, { now: t0 });
+
+    const second = await coordinator.getErrand('errand-after-hung');
+    if (!second) throw new Error('missing second errand');
+    await coordinator.cancelErrand({
+      errandId: 'errand-after-hung',
+      callerAgentGroupId: second.source_agent_group_id,
+      isPrincipal: true,
+      deferTeardown: true,
+      now: tLater,
+    });
+
+    let allowClose = false;
+    const hungPage = makeFakePage({ url: 'https://shop.example/hung' });
+    const realClose = hungPage.close.bind(hungPage);
+    vi.spyOn(hungPage, 'close').mockImplementation(() => {
+      if (!allowClose) return new Promise<void>(() => undefined);
+      return realClose();
+    });
+
+    const tracked = new Map<string, Page[]>([['errand-hung-close', [hungPage]]]);
+    const runtimeWithMulti = queue.runtime as unknown as {
+      existingPagesForErrand?: (errandId: string) => readonly Page[];
+    };
+    runtimeWithMulti.existingPagesForErrand = (id) => tracked.get(id) ?? [];
+    const closeSpy = vi.spyOn(queue.runtime, 'closeJob').mockImplementation(async (id: string) => {
+      // Simulate ErrandTabManager.closeJob timing out and unregistering the errand while hungPage stays open.
+      tracked.delete(id);
+    });
+    configureErrandControlHooks({
+      onCloseErrandTabs: async (id) => {
+        await queue.runtime.closeJob(id);
+      },
+    });
+
+    vi.useFakeTimers();
+    try {
+      const finishPromise = handbackErrand({
+        errandId: 'errand-hung-close',
+        expectedEpoch: 2,
+        mode: 'finished',
+        now: t0,
+      });
+      const finishExpect = expect(finishPromise).rejects.toThrow(
+        'Unable to close remaining browser tabs during teardown',
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      await finishExpect;
+
+      expect(await coordinator.getErrand('errand-hung-close')).toMatchObject({
+        controller: 'completed',
+        input_draining: 1,
+        principal_profile_lease: 'principal',
+      });
+
+      // Sweep hits the still-hung orphan, bounds its close at 5s, retains the fence, and STILL finalizes errand-after-hung.
+      const sweepPromise = sweepBrowserErrandHolds(tLater);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await sweepPromise;
+
+      expect(await coordinator.getErrand('errand-hung-close')).toMatchObject({
+        input_draining: 1,
+        principal_profile_lease: 'principal',
+      });
+      expect(await coordinator.getErrand('errand-after-hung')).toMatchObject({
+        controller: 'cancelled',
+        input_draining: 0,
+      });
+
+      // Once Chrome responds to page.close(), a subsequent sweep closes the orphan and releases the profile fence.
+      allowClose = true;
+      await sweepBrowserErrandHolds(tLater);
+      expect(hungPage.isClosed()).toBe(true);
+      expect(await coordinator.getErrand('errand-hung-close')).toMatchObject({
+        input_draining: 0,
+        principal_profile_lease: null,
+      });
+    } finally {
+      vi.useRealTimers();
+      delete runtimeWithMulti.existingPagesForErrand;
+      closeSpy.mockRestore();
+    }
+  });
+
+  it('rejects confirmErrandClaimWithPaymentCancel while input_draining is set and allows retry after drain completes', async () => {
+    const coordinator = await seedErrand('errand-drain-pay', 'principal');
+    await seedPaymentIntent('pi-drain-1', 'errand-drain-pay', 'awaiting_approval', 'ext-drain-1');
+
+    let failDrain = true;
+    const remoteCancel = vi.fn().mockResolvedValue({ cancelled: true });
+    configureErrandControlHooks({
+      onDrainInput: async () => {
+        if (failDrain) throw new Error('drain failed transiently');
+      },
+      onCancelRemotePayment: remoteCancel,
+    });
+
+    await expect(beginErrandTakeoverClaim({ errandId: 'errand-drain-pay', expectedEpoch: 1 })).rejects.toThrow(
+      'drain failed transiently',
+    );
+    expect(await coordinator.getErrand('errand-drain-pay')).toMatchObject({
+      controller: 'principal_claiming',
+      control_epoch: 2,
+      input_draining: 1,
+    });
+
+    // Reject before marking intent revoking or calling payment provider while input_draining === 1.
+    const rejectedEarly = await confirmErrandClaimWithPaymentCancel({
+      errandId: 'errand-drain-pay',
+      expectedEpoch: 2,
+    });
+    expect(rejectedEarly).toMatchObject({ status: 'failed', reason: 'input_draining' });
+    expect(remoteCancel).not.toHaveBeenCalled();
+    expect(
+      await getDb().get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-drain-1'"),
+    ).toEqual({ state: 'awaiting_approval' });
+
+    // Also verify the transaction re-checks input_draining if it flips to 1 after the initial read.
+    failDrain = false;
+    const resumed = await beginErrandTakeoverClaim({ errandId: 'errand-drain-pay', expectedEpoch: 2 });
+    expect(resumed.status).toBe('confirm_cancel_payment');
+    const origGetErrand = ErrandControlCoordinator.prototype.getErrand;
+    let flippedDraining = false;
+    const getSpy = vi.spyOn(ErrandControlCoordinator.prototype, 'getErrand').mockImplementation(async function (
+      this: ErrandControlCoordinator,
+      id: string,
+    ) {
+      const row = await origGetErrand.call(this, id);
+      if (!flippedDraining && id === 'errand-drain-pay' && row?.controller === 'principal_claiming') {
+        flippedDraining = true;
+        await getDb().run('UPDATE gws_ea_browser_errands SET input_draining = 1 WHERE id = ?', id);
+      }
+      return row;
+    });
+    try {
+      const rejectedInTx = await confirmErrandClaimWithPaymentCancel({
+        errandId: 'errand-drain-pay',
+        expectedEpoch: 2,
+      });
+      expect(rejectedInTx).toMatchObject({ status: 'failed', reason: 'input_draining' });
+      expect(remoteCancel).not.toHaveBeenCalled();
+      expect(
+        await getDb().get<{ state: string }>(
+          "SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-drain-1'",
+        ),
+      ).toEqual({ state: 'awaiting_approval' });
+    } finally {
+      getSpy.mockRestore();
+    }
+
+    // Retrying beginErrandTakeoverClaim finishes the drain, and confirmErrandClaimWithPaymentCancel now succeeds.
+    const redrained = await beginErrandTakeoverClaim({ errandId: 'errand-drain-pay', expectedEpoch: 2 });
+    expect(redrained.status).toBe('confirm_cancel_payment');
+    const confirmed = await confirmErrandClaimWithPaymentCancel({
+      errandId: 'errand-drain-pay',
+      expectedEpoch: 2,
+    });
+    expect(confirmed.status).toBe('claimed');
+    expect(remoteCancel).toHaveBeenCalledOnce();
+    expect(
+      await getDb().get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-drain-1'"),
+    ).toEqual({ state: 'aborted' });
+  });
+
+  it('still sends principal_handback_reconcile on Continue when waking profile waiters fails and lets sweep retry waiters', async () => {
+    const coordinator = await seedErrand('errand-cont-holder', 'principal');
+    await seedErrand('errand-cont-waiter', 'principal');
+    await coordinator.requestTakeControl('errand-cont-holder', 1);
+    await coordinator.markInputDrained('errand-cont-holder', undefined, 2);
+    await coordinator.confirmPrincipalControl('errand-cont-holder', 2);
+    expect(
+      await coordinator.admit({
+        errandId: 'errand-cont-waiter',
+        expectedEpoch: 1,
+        actor: 'agent',
+        effect: 'navigate',
+      }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: 'errand-cont-holder' });
+
+    const wakeWaiters = vi.fn().mockRejectedValueOnce(new Error('waiter mailbox down')).mockResolvedValue(undefined);
+    const wakeAgent = vi.fn().mockResolvedValue(undefined);
+    configureErrandControlHooks({
+      onWakeWaitingErrands: wakeWaiters,
+      onWakeErrandAgent: wakeAgent,
+    });
+
+    const continued = await handbackErrand({
+      errandId: 'errand-cont-holder',
+      expectedEpoch: 2,
+      mode: 'continue',
+    });
+    expect(continued.ok).toBe(true);
+    expect(wakeWaiters).toHaveBeenCalledTimes(1);
+    expect(wakeAgent).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'errand-cont-holder', controller: 'agent' }),
+      'principal_handback_reconcile',
+      expect.objectContaining({ effect_state: 'none' }),
+    );
+    // Failed waiter stays pending for the sweep to retry.
+    expect((await coordinator.getErrand('errand-cont-waiter'))?.waiting_for_profile).toBe(1);
+
+    await sweepBrowserErrandHolds();
+    expect(wakeWaiters).toHaveBeenCalledTimes(2);
+    expect((await coordinator.getErrand('errand-cont-waiter'))?.waiting_for_profile).toBe(0);
+  });
 });

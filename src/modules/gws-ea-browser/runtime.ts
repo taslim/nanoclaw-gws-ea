@@ -46,6 +46,26 @@ async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Pro
   }
 }
 
+async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    void promise.catch(() => undefined);
+    throw new GuestContextLostError();
+  }
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new GuestContextLostError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } catch (error) {
+    void promise.catch(() => undefined);
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export class BrowserUnavailableError extends Error {
   readonly code = 'browser_unavailable';
   constructor() {
@@ -98,6 +118,12 @@ type LostGuestContextSlot = {
   context?: BrowserContext;
   tabs?: ErrandTabManager;
 };
+
+interface ActiveGuestCreation {
+  cancelled: boolean;
+  readonly abort: AbortController;
+  slotCreation?: Promise<void>;
+}
 
 type GuestContextSlot = LiveGuestContextSlot | LostGuestContextSlot;
 
@@ -153,11 +179,10 @@ export class BrowserRuntime {
     assistant: createProfileSlot('assistant'),
   };
   private readonly guestContexts = new Map<string, GuestContextSlot>();
-  private readonly activeGuestCreations = new Map<
-    string,
-    Set<{ cancelled: boolean; readonly abort: AbortController }>
-  >();
-  private guestContextCreationTail: Promise<void> = Promise.resolve();
+  private readonly guestDisposals = new Map<string, Promise<void>>();
+  private readonly activeGuestCreations = new Map<string, Set<ActiveGuestCreation>>();
+  private readonly guestCreationTails = new WeakMap<ChromeConnection, Promise<void>>();
+  private lastGuestCreationTail: Promise<void> = Promise.resolve();
   private tail: Promise<void> = Promise.resolve();
   private stopped = false;
   private activities = 0;
@@ -377,29 +402,56 @@ export class BrowserRuntime {
   private async createGuestSlot(
     errandId: string,
     connection: ChromeConnection,
-    creation: { readonly cancelled: boolean; readonly abort: AbortController },
+    creation: ActiveGuestCreation,
   ): Promise<LiveGuestContextSlot> {
-    const prior = this.guestContextCreationTail;
-    let release!: () => void;
-    this.guestContextCreationTail = new Promise<void>((resolve) => {
-      release = resolve;
+    const prior = this.guestCreationTails.get(connection) ?? Promise.resolve();
+    let releaseOwn!: () => void;
+    const ownDone = new Promise<void>((resolve) => {
+      releaseOwn = resolve;
     });
-    await prior;
+    const currentTail = Promise.all([prior, ownDone]).then(() => undefined);
+    this.guestCreationTails.set(connection, currentTail);
+    this.lastGuestCreationTail = currentTail;
+
     let context: BrowserContext | undefined;
+    let finishSlotCreation: (() => void) | undefined;
     try {
+      await raceWithAbort(prior, creation.abort.signal);
       if (creation.cancelled || this.stopped) throw new GuestContextLostError();
+      creation.slotCreation = new Promise<void>((resolve) => {
+        finishSlotCreation = resolve;
+      });
       const existing = this.guestContexts.get(errandId);
       if (existing) {
         if (existing.status === 'lost') throw new GuestContextLostError();
         return existing;
       }
-      const before = new Set((await connection.session.send('Target.getBrowserContexts')).browserContextIds);
-      context = await connection.browser.newContext({ viewport: ERRAND_VIEWPORT, acceptDownloads: false });
-      const after = (await connection.session.send('Target.getBrowserContexts')).browserContextIds;
+      const before = new Set(
+        (await raceWithAbort(connection.session.send('Target.getBrowserContexts'), creation.abort.signal))
+          .browserContextIds,
+      );
+      let abortedBeforeCapture = false;
+      const newContextPromise = connection.browser.newContext({ viewport: ERRAND_VIEWPORT, acceptDownloads: false });
+      void newContextPromise.then(
+        (lateContext) => {
+          if (abortedBeforeCapture) {
+            void waitBestEffort(lateContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+          }
+        },
+        () => undefined,
+      );
+      try {
+        context = await raceWithAbort(newContextPromise, creation.abort.signal);
+      } catch (error) {
+        abortedBeforeCapture = true;
+        throw error;
+      }
+      const after = (await raceWithAbort(connection.session.send('Target.getBrowserContexts'), creation.abort.signal))
+        .browserContextIds;
       const created = after.filter((id) => !before.has(id));
       if (created.length !== 1 || !created[0]) throw new Error('Guest browser context identity is ambiguous');
       const browserContextId = created[0];
-      await prepareAuthenticationIsolation(context, true);
+      await raceWithAbort(prepareAuthenticationIsolation(context, true), creation.abort.signal);
       await applyChromeContextPolicy(connection.session, browserContextId, { signal: creation.abort.signal });
       if (creation.cancelled || this.stopped) throw new GuestContextLostError();
       const tabs = new ErrandTabManager(connection, context, browserContextId);
@@ -410,8 +462,24 @@ export class BrowserRuntime {
       if (context) await waitBestEffort(context.close(), GUEST_SHUTDOWN_WAIT_MS);
       throw error;
     } finally {
-      release();
+      finishSlotCreation?.();
+      releaseOwn();
     }
+  }
+
+  private trackGuestDisposal(errandId: string, guest: GuestContextSlot): Promise<void> {
+    const prior = this.guestDisposals.get(errandId);
+    const run = async (): Promise<void> => {
+      await prior?.catch(() => undefined);
+      await this.disposeGuestSlot(guest);
+    };
+    const disposal = run().finally(() => {
+      if (this.guestDisposals.get(errandId) === disposal) {
+        this.guestDisposals.delete(errandId);
+      }
+    });
+    this.guestDisposals.set(errandId, disposal);
+    return disposal;
   }
 
   private async disposeGuestSlot(guest: GuestContextSlot): Promise<void> {
@@ -482,7 +550,7 @@ export class BrowserRuntime {
   async pageForErrand(errandId: string, identityContext: BrowserIdentityContext): Promise<Page> {
     return this.withActivity(async () => {
       if (identityContext === 'guest') {
-        const creation = { cancelled: false, abort: new AbortController() };
+        const creation: ActiveGuestCreation = { cancelled: false, abort: new AbortController() };
         let tokens = this.activeGuestCreations.get(errandId);
         if (!tokens) {
           tokens = new Set();
@@ -534,14 +602,24 @@ export class BrowserRuntime {
 
   async closeJob(jobId: string): Promise<void> {
     const activeCreations = this.activeGuestCreations.get(jobId);
+    const pendingCreations: Promise<void>[] = [];
     if (activeCreations) {
-      for (const creation of activeCreations) creation.cancelled = true;
+      for (const creation of activeCreations) {
+        creation.cancelled = true;
+        if (creation.slotCreation) pendingCreations.push(creation.slotCreation);
+      }
     }
-    await this.guestContextCreationTail;
+    if (pendingCreations.length > 0) {
+      await Promise.allSettled(pendingCreations);
+    }
+    const existingDisposal = this.guestDisposals.get(jobId);
+    if (existingDisposal) {
+      await existingDisposal;
+    }
     const guest = this.guestContexts.get(jobId);
     if (guest) {
       this.guestContexts.delete(jobId);
-      await this.disposeGuestSlot(guest);
+      await this.trackGuestDisposal(jobId, guest);
       this.scheduleIdleStop(this.slots.assistant);
       return;
     }
@@ -581,7 +659,7 @@ export class BrowserRuntime {
     for (const [errandId, guest] of [...this.guestContexts.entries()]) {
       if (guest.status === 'lost') {
         if (!guest.disposed) {
-          await this.disposeGuestSlot(guest);
+          await this.trackGuestDisposal(errandId, guest);
           if (this.activities || this.stopped || this.activityVersion !== version) return;
         }
         continue;
@@ -662,13 +740,16 @@ export class BrowserRuntime {
           creation.abort.abort();
         }
       }
-      await waitBestEffort(this.guestContextCreationTail, GUEST_SHUTDOWN_WAIT_MS);
-      const guests = [...this.guestContexts.values()];
+      const pendingCreationTail = this.lastGuestCreationTail;
+      this.lastGuestCreationTail = Promise.resolve();
+      await waitBestEffort(pendingCreationTail, GUEST_SHUTDOWN_WAIT_MS);
+      const guestEntries = [...this.guestContexts.entries()];
       this.guestContexts.clear();
-      await waitBestEffort(
-        Promise.allSettled(guests.map((guest) => this.disposeGuestSlot(guest))),
-        GUEST_SHUTDOWN_WAIT_MS,
-      );
+      const disposals: Promise<void>[] = [...this.guestDisposals.values()];
+      for (const [errandId, guest] of guestEntries) {
+        disposals.push(this.trackGuestDisposal(errandId, guest));
+      }
+      await waitBestEffort(Promise.allSettled(disposals), GUEST_SHUTDOWN_WAIT_MS);
       await Promise.allSettled(PERSISTENT_PROFILES.map((profile) => this.stopSlotChrome(this.slots[profile])));
     } finally {
       await this.proxy?.close();

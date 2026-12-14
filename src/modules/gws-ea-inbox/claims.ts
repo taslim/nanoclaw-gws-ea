@@ -81,6 +81,20 @@ const RECEIPT_PDF_FILENAME_CUE = /(?:receipt|invoice|e-?ticket|ticket|itinerary|
 const SIGN_IN_CREDENTIAL_CUE =
   /\b(?:otp|one[- ]time|verification\s+(?:code|link)|verify\s+your\s+(?:email|account)|confirm\s+your\s+(?:email|account|registration)|activate\s+your\s+account|complete\s+your\s+(?:registration|sign[- ]?up)|(?:sign[- ]?in|log[- ]?in)\s+(?:code|link|pin|token)|(?:code|link)\s+to\s+(?:sign[- ]?in|log[- ]?in)|authentication\s+code|passcode|security\s+code|magic\s+link)\b/iu;
 
+const SIGN_IN_SUBJECT_CUE = /\b(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b/iu;
+
+const SIGN_IN_ACTION_CUE =
+  /\b(?:(?:click|tap|press|select|follow|open|use)\s+(?:the\s+|this\s+)?(?:button|link|here|below|continue|sign[- ]?in|log[- ]?in)[^.!?\n]{0,40}\bto\s+(?:(?:finish|complete)\s+)?(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b(?!\s+to\s+(?:view|manage|download|access|see|check|track|print|get)\b)|(?:finish|complete|confirm|approve|authorize)\s+(?:your\s+)?(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b|continue\s+(?:to\s+)?(?:sign(?:ing)?[- ]?in|log(?:ging)?[- ]?in)\b(?!\s+to\s+(?:view|manage|download|access|see|check|track|print|get)\b))/iu;
+
+const PASSWORDLESS_CONTINUE_CUE =
+  /\b(?:(?:click|tap|press|select|hit)\s+(?:["'“”]?(?:continue|sign[- ]?in|log[- ]?in)\b|(?:the\s+|this\s+)?(?:button|link)(?:\s+below)?\b|below\b|here\b)|use\s+(?:the\s+|this\s+)?(?:button|link)\b[^.!?\n]{0,30}\bcontinue\b|continue\s+(?:below|to\s+your\s+account)\b)/iu;
+
+function hasPasswordlessSignInAction(mail: ParsedMail, combined: string): boolean {
+  if (RECEIPT_CUE_PATTERN.test(mail.subject)) return false;
+  if (SIGN_IN_ACTION_CUE.test(combined)) return true;
+  return SIGN_IN_SUBJECT_CUE.test(mail.subject) && PASSWORDLESS_CONTINUE_CUE.test(mail.text);
+}
+
 /** Prevents an active sign-in claim from swallowing a simultaneously arriving order/ticket receipt email. */
 function looksLikeReceiptWithoutSignIn(mail: ParsedMail): boolean {
   const combined = `${mail.subject}\n${mail.text}`;
@@ -94,7 +108,8 @@ function looksLikeReceiptWithoutSignIn(mail: ParsedMail): boolean {
     return false;
   });
   if (hasReceiptAttachment) return true;
-  return hasReceiptTextCue;
+  if (!hasReceiptTextCue) return false;
+  return !hasPasswordlessSignInAction(mail, combined);
 }
 
 /** The inbox reserves the first verified fresh message, atomically. Replays return the same claim. */

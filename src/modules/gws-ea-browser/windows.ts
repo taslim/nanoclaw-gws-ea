@@ -37,6 +37,18 @@ interface ErrandTabSet {
 
 type TabChangeListener = (errandId: string, tabs: readonly ErrandTabSummary[]) => void;
 
+async function checkTabSubmissionHold(
+  page: Page,
+): Promise<'clear' | 'submission_hold_active' | 'submission_hold_check_failed'> {
+  /* eslint-disable no-catch-all/no-catch-all -- failed guard installation must fail closed and refuse popup attachment */
+  try {
+    return (await hasLeanSubmissionHold(page)) ? 'submission_hold_active' : 'clear';
+  } catch {
+    return 'submission_hold_check_failed';
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
 function isAllowedPopupScheme(url: string): boolean {
   if (!url || url === 'about:blank') return true;
   if (!URL.canParse(url)) return false;
@@ -107,7 +119,7 @@ export class ErrandTabManager {
   ) {
     this.context = context ?? connection.context;
     this.onContextPage = (page: Page) => {
-      void this.handleUnrequestedPage(page);
+      void this.handleUnrequestedPage(page).catch(() => undefined);
     };
     if (typeof this.context?.on === 'function') {
       this.context.on('page', this.onContextPage);
@@ -327,17 +339,20 @@ export class ErrandTabManager {
       return { attached: false, reason: 'max_tabs_reached' };
     }
     for (const tab of liveTabs) {
-      if (await hasLeanSubmissionHold(tab.page)) {
-        await popup.close().catch(() => undefined);
-        return { attached: false, reason: 'submission_hold_active' };
+      const holdCheck = await checkTabSubmissionHold(tab.page);
+      if (holdCheck !== 'clear') {
+        await closePageBounded(popup);
+        return { attached: false, reason: holdCheck };
       }
     }
 
     const targetId = knownTargetId ?? (await resolvePageTargetAndWindow(this.connection, this.context, popup)).targetId;
     for (const tab of [...set.tabs]) {
-      if (!tab.page.isClosed() && (await hasLeanSubmissionHold(tab.page))) {
-        await popup.close().catch(() => undefined);
-        return { attached: false, reason: 'submission_hold_active' };
+      if (tab.page.isClosed()) continue;
+      const holdCheck = await checkTabSubmissionHold(tab.page);
+      if (holdCheck !== 'clear') {
+        await closePageBounded(popup);
+        return { attached: false, reason: holdCheck };
       }
     }
     // Revalidate all invariants synchronously right before registration so no hold or teardown can interleave.
@@ -362,7 +377,7 @@ export class ErrandTabManager {
       return { attached: false, reason: 'max_tabs_reached' };
     }
     if (liveTabsAfterAwait.some((tab) => hasLeanSubmissionHoldSync(tab.page))) {
-      await popup.close().catch(() => undefined);
+      await closePageBounded(popup);
       return { attached: false, reason: 'submission_hold_active' };
     }
 
@@ -404,6 +419,10 @@ export class ErrandTabManager {
     if (openerPage) {
       const owner = this.pageToErrand.get(openerPage);
       if (owner) {
+        if (this.pageForTab(owner.errandId, owner.tabId) !== openerPage) {
+          await closePageBounded(page);
+          return;
+        }
         await this.attachPopup(owner.errandId, page, owner.tabId);
         return;
       }
@@ -482,7 +501,7 @@ export class ErrandTabManager {
   }
 }
 
-async function closePageBounded(page: Page): Promise<void> {
+export async function closePageBounded(page: Page): Promise<void> {
   let timeout: NodeJS.Timeout | undefined;
   try {
     await Promise.race([

@@ -1849,6 +1849,7 @@ describe('Errand Cockpit: Watch, Decide, Payment × Takeover, FileChooser, and N
 
     const watcher1 = await connectWatcher();
     await waitForMessage(watcher1.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+    await waitForMessage(watcher1.bins, () => true);
     const w1BinsBeforeMask = watcher1.bins.length;
 
     // Mask for secret fill, emit a distinct screencast frame during fill, then unmask while replacement screenshots are pending.
@@ -2712,6 +2713,125 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       client.dispose();
     }
   });
+
+  it('keeps no-tab polling alive across superseded and older-epoch status reads and reconnects when any read reports live', async () => {
+    vi.useFakeTimers();
+    const client = mountCockpitClient({
+      controller: 'agent',
+      controlEpoch: '5',
+      initialRole: 'watch',
+    });
+
+    try {
+      // Enter no-live-tab state via 4404 close: schedules initial 2000ms status poll.
+      client.sockets[0].emitClose(4404);
+      expect(client.sockets).toHaveLength(1);
+
+      // 1. A failed action triggers /status while the poll timer is pending -> advances statusGeneration,
+      //    returns live: false, and MUST NOT kill the scheduled no-tab poll.
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+
+      // 2. Scheduled poll fires and receives an OLDER controlEpoch (4 < 5): discarded for freshness,
+      //    MUST NOT stop the polling recovery loop.
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 4, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+      expect(client.sockets).toHaveLength(1);
+
+      // 3. Next poll starts and hangs while a failed action starts a superseding /status read returning live: false.
+      //    Even though the poll's response is superseded (stale), the recovery loop MUST schedule the next poll.
+      let resolveSupersededPoll!: (val: {
+        ok: boolean;
+        status: number;
+        text: () => Promise<string>;
+        json: () => Promise<unknown>;
+      }) => void;
+      client.fetchMock.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSupersededPoll = resolve;
+          }),
+      );
+      await vi.advanceTimersByTimeAsync(3600);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(3);
+
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(4);
+
+      resolveSupersededPoll({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Next scheduled poll fires after backoff (3600 * 1.8 = 6480ms), proving the loop stayed alive!
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+      });
+      await vi.advanceTimersByTimeAsync(6500);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(5);
+      expect(client.sockets).toHaveLength(1);
+
+      // 4. While the next poll timer is pending, a failed action's /status read reports live: true ->
+      //    MUST immediately reconnect the WebSocket and stop polling.
+      client.fetchMock.mockImplementationOnce(async (url: string) => {
+        if (url.endsWith('/claim')) throw new Error('offline');
+        throw new Error(`unexpected url ${url}`);
+      });
+      client.fetchMock.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+      });
+      client.primaryActionBtn.dispatchEvent('click');
+      await vi.advanceTimersByTimeAsync(10);
+      expect(client.sockets).toHaveLength(2);
+
+      // No further status polls fire once socket reconnect started.
+      const statusCallsAfterReconnect = client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status')).length;
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(client.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(
+        statusCallsAfterReconnect,
+      );
+    } finally {
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('ErrandCockpitManager standalone unit behavior', () => {
@@ -3222,6 +3342,662 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
             (c.params as { key?: string })?.key === 'Enter',
         ),
       ).toBe(true);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('rebinds surviving page on abandoned switch, honors return to current tab, defers CDP during switch, and recovers across nav-interrupted CDP allocation', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-switch-cdp-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    for (const id of ['errand-sw-return', 'errand-sw-abandon', 'errand-sw-defer', 'errand-nav-cdp']) {
+      const created = await coordinator.createErrand({
+        id,
+        threadId: `thread-${id}`,
+        sourceAgentGroupId: 'main',
+        isMainDelegator: true,
+        title: id,
+        goal: 'Test switch and CDP lifecycle',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+      if (!created.ok) throw new Error(created.message);
+    }
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      const match = /^\/browser\/([^/]+)\/ws/.exec(req.url ?? '');
+      if (!match) {
+        socket.destroy();
+        return;
+      }
+      void mgr.handleErrandUpgrade(
+        wss,
+        match[1],
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    const connectWatcher = async (errandId: string) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/${errandId}/ws?mode=watch`);
+      const msgs: unknown[] = [];
+      const bins: number[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) bins.push(Buffer.isBuffer(data) ? data.length : 1);
+        else msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      return { ws, msgs, bins };
+    };
+
+    const makeMockTabs = (initial: ReadonlyArray<readonly [string, Page]>) => {
+      const entries = new Map<string, Page>(initial);
+      let activeViewerTabId = initial[0][0];
+      const listeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+      const summarize = (): ErrandTabSummary[] =>
+        [...entries.entries()]
+          .filter(([, p]) => !p.isClosed())
+          .map(([tabId, p], idx) => ({
+            tabId,
+            url: p.url(),
+            openerTabId: idx === 0 ? null : initial[0][0],
+            activeForAgent: idx === 0,
+            activeForViewer: tabId === activeViewerTabId,
+          }));
+      const emit = (errandId: string): void => {
+        const s = summarize();
+        for (const fn of listeners) fn(errandId, s);
+      };
+      const manager = {
+        tabsForErrand: () => summarize(),
+        activeTabForViewer: () => {
+          const found = entries.get(activeViewerTabId);
+          if (found && !found.isClosed()) return found;
+          return [...entries.values()].find((p) => !p.isClosed());
+        },
+        pageForTab: (_id: string, tabId: string) => entries.get(tabId),
+        selectViewerTab: (errandId: string, tabId: string) => {
+          activeViewerTabId = tabId;
+          emit(errandId);
+        },
+        setActiveViewerSilently: (tabId: string) => {
+          activeViewerTabId = tabId;
+        },
+        onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      } as unknown as ErrandTabManager & { setActiveViewerSilently: (tabId: string) => void };
+      return manager;
+    };
+
+    try {
+      // 1. Honor return to current tab A while switch A -> B is pending (and keep fast path when idle).
+      {
+        const tabA = makeFakePage('https://a.example/one');
+        const tabB = makeFakePage('https://b.example/two');
+        let cdpACount = 0;
+        let pauseNextDetachA = false;
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseNextDetachA) {
+            pauseNextDetachA = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const origCtxA = tabA.page.context.bind(tabA.page);
+        (tabA.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpACount += 1;
+            return origCtxA().newCDPSession(tabA.page);
+          },
+        });
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-return', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer = await connectWatcher('errand-sw-return');
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpACount).toBe(1);
+
+        // Idle re-selection of A uses metadata-only fast path (no new CDP allocation).
+        viewer.msgs.length = 0;
+        tabs.selectViewerTab('errand-sw-return', 'tab-a');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        expect(cdpACount).toBe(1);
+
+        // Select B (pauses in detachA), then select A BEFORE B commits -> B MUST NOT commit!
+        viewer.msgs.length = 0;
+        pauseNextDetachA = true;
+        tabs.selectViewerTab('errand-sw-return', 'tab-b');
+        await detachAStartedPromise;
+        tabs.selectViewerTab('errand-sw-return', 'tab-a');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        releaseDetachA();
+        await new Promise((r) => setTimeout(r, 40));
+
+        expect(mgr.getActivePage('errand-sw-return')).toBe(tabA.page);
+        expect(
+          viewer.msgs.some(
+            (m) =>
+              (m as { type?: string; activeTabId?: string }).type === 'state' &&
+              (m as { activeTabId?: string }).activeTabId === 'tab-b',
+          ),
+        ).toBe(false);
+        // A's listeners and screencast remain active.
+        viewer.msgs.length = 0;
+        tabA.setUrl('https://a.example/after-return');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://a.example/after-return',
+        );
+        viewer.ws.close();
+      }
+
+      // 2. Abandoned switch (target tab B closes during detachA without a superseding switch) rebinds surviving tab A.
+      {
+        const tabA = makeFakePage('https://a.example/live');
+        const tabB = makeFakePage('https://b.example/closing');
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        let pauseDetach = false;
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseDetach) {
+            pauseDetach = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-abandon', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer = await connectWatcher('errand-sw-abandon');
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+
+        viewer.msgs.length = 0;
+        const startCountBefore = tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length;
+        pauseDetach = true;
+        tabs.selectViewerTab('errand-sw-abandon', 'tab-b');
+        await detachAStartedPromise;
+
+        // Close B while detachA is pending and set surviving tab A as active without emitting a second switch.
+        tabB.setClosed(true);
+        tabs.setActiveViewerSilently('tab-a');
+        releaseDetachA();
+
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-a',
+        );
+        expect(mgr.getActivePage('errand-sw-abandon')).toBe(tabA.page);
+        expect(tabA.cdp.calls.filter((c) => c.method === 'Page.startScreencast').length).toBeGreaterThan(
+          startCountBefore,
+        );
+        // Verify A's page listeners were rebound (navigation still broadcasts updated URL).
+        viewer.msgs.length = 0;
+        tabA.setUrl('https://a.example/rebound-ok');
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://a.example/rebound-ok',
+        );
+        viewer.ws.close();
+      }
+
+      // 3. Connecting watcher during A -> B switch must NOT allocate CDP for outgoing tab A; reuses B's CDP once committed.
+      {
+        const tabA = makeFakePage('https://a.example/outgoing');
+        const tabB = makeFakePage('https://b.example/incoming');
+        let cdpACount = 0;
+        let cdpBCount = 0;
+        let detachAStarted!: () => void;
+        let releaseDetachA!: () => void;
+        const detachAStartedPromise = new Promise<void>((r) => {
+          detachAStarted = r;
+        });
+        let pauseDetach = false;
+        const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+        tabA.cdp.detach = async () => {
+          if (pauseDetach) {
+            pauseDetach = false;
+            detachAStarted();
+            await new Promise<void>((r) => {
+              releaseDetachA = r;
+            });
+          }
+          return origDetachA();
+        };
+        const origCtxA = tabA.page.context.bind(tabA.page);
+        (tabA.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpACount += 1;
+            return origCtxA().newCDPSession(tabA.page);
+          },
+        });
+        const origCtxB = tabB.page.context.bind(tabB.page);
+        (tabB.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpBCount += 1;
+            return origCtxB().newCDPSession(tabB.page);
+          },
+        });
+        const tabs = makeMockTabs([
+          ['tab-a', tabA.page],
+          ['tab-b', tabB.page],
+        ]);
+        mgr.attachErrand('errand-sw-defer', tabA.page, { tabManager: tabs, tabId: 'tab-a' });
+        const viewer1 = await connectWatcher('errand-sw-defer');
+        await waitForMessage(viewer1.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpACount).toBe(1);
+
+        pauseDetach = true;
+        tabs.selectViewerTab('errand-sw-defer', 'tab-b');
+        await detachAStartedPromise;
+
+        // Second watcher connects mid-switch: MUST wait for switch commit rather than allocating CDP on A.
+        const viewer2 = await connectWatcher('errand-sw-defer');
+        await new Promise((r) => setTimeout(r, 30));
+        expect(cdpACount).toBe(1);
+        expect(cdpBCount).toBe(0);
+
+        releaseDetachA();
+        await waitForMessage(
+          viewer2.msgs,
+          (m) =>
+            (m as { type?: string; activeTabId?: string }).type === 'state' &&
+            (m as { activeTabId?: string }).activeTabId === 'tab-b',
+        );
+        expect(cdpACount).toBe(1);
+        expect(cdpBCount).toBe(1);
+
+        // Third watcher when idle reuses B's existing CDP session.
+        const viewer3 = await connectWatcher('errand-sw-defer');
+        await waitForMessage(viewer3.msgs, (m) => (m as { type?: string }).type === 'state');
+        expect(cdpBCount).toBe(1);
+
+        viewer1.ws.close();
+        viewer2.ws.close();
+        viewer3.ws.close();
+      }
+
+      // 4. Main-frame navigation while first viewer's newCDPSession is pending must NOT leave viewer stuck connecting.
+      {
+        const tab = makeFakePage('https://nav.example/start');
+        let cdpStarted!: () => void;
+        let releaseCdp!: () => void;
+        const cdpStartedPromise = new Promise<void>((r) => {
+          cdpStarted = r;
+        });
+        let detached = false;
+        const origDetach = tab.cdp.detach.bind(tab.cdp);
+        tab.cdp.detach = async () => {
+          detached = true;
+          return origDetach();
+        };
+        const origCtx = tab.page.context.bind(tab.page);
+        (tab.page as unknown as { context: () => { newCDPSession: () => Promise<CDPSession> } }).context = () => ({
+          newCDPSession: async () => {
+            cdpStarted();
+            await new Promise<void>((r) => {
+              releaseCdp = r;
+            });
+            return origCtx().newCDPSession(tab.page);
+          },
+        });
+
+        mgr.attachErrand('errand-nav-cdp', tab.page);
+        const viewer = await connectWatcher('errand-nav-cdp');
+        await cdpStartedPromise;
+
+        // Same-page navigation fires while newCDPSession is in flight.
+        tab.setUrl('https://nav.example/after-nav');
+        releaseCdp();
+
+        await waitForMessage(
+          viewer.msgs,
+          (m) =>
+            (m as { type?: string; url?: string }).type === 'state' &&
+            (m as { url?: string }).url === 'https://nav.example/after-nav',
+        );
+        await waitForMessage(viewer.msgs, (m) => (m as { type?: string }).type === 'frame_meta');
+        expect(detached).toBe(false);
+        expect(tab.cdp.calls.some((c) => c.method === 'Page.startScreencast')).toBe(true);
+        viewer.ws.close();
+      }
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('matches explicit and synthetic input releases strictly to the page that received the press and clears held input before retiring a tab', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-release-target-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-release-target',
+      threadId: 'thread-release-target',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Target-bound releases',
+      goal: 'Verify release targeting across tab switches and navigation',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-release-target',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const tabA = makeFakePage('https://a.example/drag');
+    const tabB = makeFakePage('https://b.example/target');
+    const detachOrderA: string[] = [];
+    const origSendA = tabA.cdp.send.bind(tabA.cdp);
+    tabA.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.dispatchMouseEvent' && (params as { type?: string })?.type === 'mouseReleased') {
+        detachOrderA.push('mouseReleased');
+      } else if (method === 'Input.dispatchKeyEvent' && (params as { type?: string })?.type === 'keyUp') {
+        detachOrderA.push('keyUp');
+      } else if (method === 'Page.stopScreencast') {
+        detachOrderA.push('stopScreencast');
+      }
+      return origSendA(method, params);
+    };
+    const origDetachA = tabA.cdp.detach.bind(tabA.cdp);
+    tabA.cdp.detach = async () => {
+      detachOrderA.push('detach');
+      return origDetachA();
+    };
+
+    let activeViewerTabId = 'tab-a';
+    const pages = new Map<string, Page>([
+      ['tab-a', tabA.page],
+      ['tab-b', tabB.page],
+    ]);
+    const tabListeners = new Set<(id: string, tabs: readonly ErrandTabSummary[]) => void>();
+    const summarize = (): ErrandTabSummary[] => [
+      {
+        tabId: 'tab-a',
+        url: tabA.page.url(),
+        openerTabId: null,
+        activeForAgent: true,
+        activeForViewer: activeViewerTabId === 'tab-a',
+      },
+      {
+        tabId: 'tab-b',
+        url: tabB.page.url(),
+        openerTabId: 'tab-a',
+        activeForAgent: false,
+        activeForViewer: activeViewerTabId === 'tab-b',
+      },
+    ];
+    const fakeTabManager = {
+      tabsForErrand: () => summarize(),
+      activeTabForViewer: () => pages.get(activeViewerTabId),
+      pageForTab: (_id: string, tabId: string) => pages.get(tabId),
+      selectViewerTab: (id: string, tabId: string) => {
+        activeViewerTabId = tabId;
+        const summary = summarize();
+        for (const fn of tabListeners) fn(id, summary);
+      },
+      onTabChange: (fn: (id: string, tabs: readonly ErrandTabSummary[]) => void) => {
+        tabListeners.add(fn);
+        return () => tabListeners.delete(fn);
+      },
+    } as unknown as ErrandTabManager;
+
+    mgr.attachErrand('errand-release-target', tabA.page, { tabManager: fakeTabManager, tabId: 'tab-a' });
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-release-target',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-release-target/ws?mode=control`);
+      const msgs: unknown[] = [];
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) msgs.push(JSON.parse(data.toString('utf8')));
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      await waitForMessage(msgs, (m) => (m as { type?: string }).type === 'state');
+
+      // 1. Start drag & keydown on tab A, then switch to tab B.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 50, y: 60, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabA.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mousePressed',
+        ),
+      ).toBe(true);
+
+      msgs.length = 0;
+      fakeTabManager.selectViewerTab('errand-release-target', 'tab-b');
+      await waitForMessage(
+        msgs,
+        (m) =>
+          (m as { type?: string; activeTabId?: string }).type === 'state' &&
+          (m as { activeTabId?: string }).activeTabId === 'tab-b',
+      );
+
+      // Held input MUST have been released on tab A BEFORE tab A stopped screencast and detached.
+      expect(detachOrderA.indexOf('mouseReleased')).toBeGreaterThanOrEqual(0);
+      expect(detachOrderA.indexOf('keyUp')).toBeGreaterThanOrEqual(0);
+      expect(detachOrderA.indexOf('mouseReleased')).toBeLessThan(detachOrderA.indexOf('detach'));
+      expect(detachOrderA.indexOf('keyUp')).toBeLessThan(detachOrderA.indexOf('detach'));
+
+      // 2. Late pointerup / key up arriving on tab B for the drag started on tab A MUST NOT reach tab B.
+      ws.send(JSON.stringify({ type: 'pointerup', x: 50, y: 60, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+        ),
+      ).toBe(false);
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+        ),
+      ).toBe(false);
+
+      // 3. A release after a dropped press on the SAME document (stale frame) MUST NOT reach tab B.
+      ws.send(
+        JSON.stringify({
+          type: 'pointerdown',
+          x: 70,
+          y: 80,
+          button: 'right',
+          clickCount: 1,
+          frameCapturedAtMs: Date.now() - 60_000,
+        }),
+      );
+      ws.send(JSON.stringify({ type: 'pointerup', x: 70, y: 80, button: 'right', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Control', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+        ),
+      ).toBe(false);
+      expect(
+        tabB.cdp.calls.some(
+          (c) => c.method === 'Input.dispatchKeyEvent' && (c.params as { type?: string })?.type === 'keyUp',
+        ),
+      ).toBe(false);
+
+      // 4. Cleanup for presses that DID dispatch before same-tab navigation on tab B MUST still be preserved.
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 90, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'down', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      tabB.setUrl('https://b.example/after-same-tab-nav');
+      ws.send(JSON.stringify({ type: 'pointerup', x: 90, y: 100, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'key', key: 'Shift', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        tabB.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchMouseEvent' &&
+            (c.params as { type?: string; button?: string })?.type === 'mouseReleased' &&
+            (c.params as { button?: string })?.button === 'left',
+        ),
+      ).toBe(true);
+      expect(
+        tabB.cdp.calls.some(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; key?: string })?.type === 'keyUp' &&
+            (c.params as { key?: string })?.key === 'Shift',
+        ),
+      ).toBe(true);
+
+      // 5. Synthetic cleanup during drainInput while switching tabs back to tab A targets tab B's recorded CDP, never tab A.
+      const tabAReleasesBeforeDrain = tabA.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      const tabBReleasesBeforeDrain = tabB.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      let pauseNextTextB = true;
+      let textBStarted!: () => void;
+      let releaseTextB!: () => void;
+      const textBStartedPromise = new Promise<void>((r) => {
+        textBStarted = r;
+      });
+      const origSendB = tabB.cdp.send.bind(tabB.cdp);
+      tabB.cdp.send = async (method: string, params?: unknown) => {
+        if (method === 'Input.insertText' && pauseNextTextB) {
+          pauseNextTextB = false;
+          textBStarted();
+          await new Promise<void>((r) => {
+            releaseTextB = r;
+          });
+        }
+        return origSendB(method, params);
+      };
+      ws.send(JSON.stringify({ type: 'pointerdown', x: 110, y: 120, button: 'left', clickCount: 1 }));
+      ws.send(JSON.stringify({ type: 'text', text: 'hold-drain' }));
+      await textBStartedPromise;
+
+      const drainPromise = mgr.drainInput('errand-release-target');
+      fakeTabManager.selectViewerTab('errand-release-target', 'tab-a');
+      releaseTextB();
+      await drainPromise;
+      await new Promise((r) => setTimeout(r, 40));
+
+      const tabAReleasesAfterDrain = tabA.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      const tabBReleasesAfterDrain = tabB.cdp.calls.filter(
+        (c) => c.method === 'Input.dispatchMouseEvent' && (c.params as { type?: string })?.type === 'mouseReleased',
+      ).length;
+      expect(tabBReleasesAfterDrain).toBe(tabBReleasesBeforeDrain + 1);
+      expect(tabAReleasesAfterDrain).toBe(tabAReleasesBeforeDrain);
 
       ws.close();
     } finally {
