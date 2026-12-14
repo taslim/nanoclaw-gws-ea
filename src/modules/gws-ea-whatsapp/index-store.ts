@@ -64,7 +64,8 @@ export class WhatsAppIndex {
     private readonly currentAccount: () => string,
   ) {
     this.db = new Database(privateDatabaseFile(directory, 'messages.sqlite'));
-    this.db.pragma('journal_mode = DELETE');
+    this.db.pragma('journal_mode = WAL');
+    // Intake and accepted sends are recovery records, including after a power loss.
     this.db.pragma('synchronous = FULL');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS intake(account TEXT NOT NULL,chat TEXT NOT NULL,id TEXT NOT NULL,raw TEXT NOT NULL,PRIMARY KEY(account,chat,id));

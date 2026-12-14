@@ -201,6 +201,60 @@ it('uses one stable Google create request ID for a repeated durable text row', a
   expect(ids[2]).not.toBe(ids[0]);
 });
 
+it('uploads files concurrently within a bound and posts one message in file order', async () => {
+  const files = Array.from({ length: 9 }, (_, n) => ({
+    filename: `file-${n}.txt`,
+    mimeType: 'text/plain',
+    data: Buffer.from(String(n)),
+  }));
+  let active = 0;
+  let peak = 0;
+  let started = 0;
+  chatFetch = async (input, init) => {
+    if (!String(input).includes('attachments:upload')) return api.fetch(input, init);
+    peak = Math.max(peak, ++active);
+    if (started++ === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    active--;
+    return api.fetch(input, init);
+  };
+  await start();
+  await channel!.deliver(`gchat:${DM}`, null, {
+    kind: 'chat',
+    content: { text: 'Ordered files' },
+    files,
+    deliveryId: 'one-post',
+  });
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(6);
+  expect(api.posted()).toHaveLength(1);
+  expect(api.posted()[0]?.attachment?.map((file) => file.contentName)).toEqual(files.map((file) => file.filename));
+});
+
+it('drains an upload failure without posting or sending the next batch', async () => {
+  const files = Array.from({ length: 8 }, (_, n) => ({
+    filename: `file-${n}.txt`,
+    mimeType: 'text/plain',
+    data: Buffer.from(String(n)),
+  }));
+  let started = 0;
+  let completed = 0;
+  chatFetch = async (input, init) => {
+    if (!String(input).includes('attachments:upload')) return api.fetch(input, init);
+    if (started++ === 0) return Response.json({ error: { code: 400, message: 'bad file' } }, { status: 400 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    completed++;
+    return api.fetch(input, init);
+  };
+  await start();
+  await expect(
+    adapter.postWithFiles(adapter.encodeThreadId({ spaceName: DM, isDM: true }), { markdown: 'Files' }, files),
+  ).rejects.toThrow('file-0.txt');
+  expect(started).toBe(3);
+  expect(completed).toBe(2);
+  expect(api.posted()).toEqual([]);
+});
+
 it('uses one stable Google create request ID when posting messages with files', async () => {
   await start();
   const file = { filename: 'report.pdf', mimeType: 'application/pdf', data: Buffer.from('%PDF-1.7') };

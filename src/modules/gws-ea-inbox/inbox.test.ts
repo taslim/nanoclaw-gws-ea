@@ -3408,6 +3408,91 @@ describe('Docs and Drive activity', () => {
 // ---------------------------------------------------------------------------
 
 describe('polling', () => {
+  it('reads 20 messages in bounded parallel batches but routes them in history order', async () => {
+    const words = Array.from({ length: 20 }, (_, n) => `batch-message-${n}-end`);
+    const ids = words.map((body) => gmail.receive({ from: PRINCIPAL, auth: 'principal', body }));
+    const get = gmail.getMessage.bind(gmail);
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(gmail, 'getMessage').mockImplementation(async (id, format) => {
+      peak = Math.max(peak, ++active);
+      if (id === ids[0]) await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      return get(id, format);
+    });
+    await inbox.tick();
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(6);
+    expect(principalMail().map(({ text }) => words.find((word) => text.includes(word)))).toEqual(words);
+    expect(ids.map((id) => gmail.fullReads.get(id))).toEqual(ids.map(() => 1));
+  });
+
+  it('stops at the first failed read and retries from there without redelivering earlier mail', async () => {
+    const words = ['first-post', 'second-post', 'third-post'];
+    const ids = words.map((body) => gmail.receive({ from: PRINCIPAL, auth: 'principal', body }));
+    const get = gmail.getMessage.bind(gmail);
+    const reads = vi.spyOn(gmail, 'getMessage').mockImplementation(async (id, format) => {
+      if (id === ids[1]) throw new GoogleApiError(503, 'Unavailable');
+      return get(id, format);
+    });
+    await inbox.tick();
+    expect(principalMail().map(({ text }) => words.find((word) => text.includes(word)))).toEqual(['first-post']);
+    reads.mockRestore();
+    await inbox.tick();
+    expect(principalMail().map(({ text }) => words.find((word) => text.includes(word)))).toEqual(words);
+    expect(gmail.fullReads.get(ids[0])).toBe(1);
+  });
+
+  it('downloads independent Gmail attachments concurrently and stages in MIME order', async () => {
+    const files = Array.from({ length: 9 }, (_, n) => ({
+      filename: `file-${n}.txt`,
+      mimeType: 'text/plain',
+      content: Buffer.from(String(n)),
+    }));
+    gmail.receive({ from: PRINCIPAL, auth: 'principal', body: 'Here are the details.', files });
+    const get = gmail.getAttachment.bind(gmail);
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(gmail, 'getAttachment').mockImplementation(async (id, part) => {
+      peak = Math.max(peak, ++active);
+      if (part.endsWith('-a0')) await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      active--;
+      return get(id, part);
+    });
+    await inbox.tick();
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(principalMail()[0]?.attachments?.map((file) => file.name)).toEqual(files.map((file) => file.filename));
+  });
+
+  it('stops starting further Gmail attachment waves after a retryable 429 and retries cleanly', async () => {
+    const files = Array.from({ length: 9 }, (_, n) => ({
+      filename: `wave-${n}.txt`,
+      mimeType: 'text/plain',
+      content: Buffer.from(String(n)),
+    }));
+    gmail.receive({ from: PRINCIPAL, auth: 'principal', body: 'Wave attachments.', files });
+    const get = gmail.getAttachment.bind(gmail);
+    let started = 0;
+    let failFirst = true;
+    const spy = vi.spyOn(gmail, 'getAttachment').mockImplementation(async (id, part) => {
+      started++;
+      if (failFirst && part.endsWith('-a0')) {
+        failFirst = false;
+        throw new GoogleApiError(429, 'Rate limit exceeded');
+      }
+      return get(id, part);
+    });
+    await inbox.tick();
+    expect(started).toBe(3);
+    expect(principalMail()).toHaveLength(0);
+    spy.mockRestore();
+    await inbox.tick();
+    expect(principalMail()[0]?.attachments?.map((file) => file.name)).toEqual(files.map((file) => file.filename));
+  });
+
   it("takes INBOX additions only, never the assistant's sent mail", async () => {
     gmail.messages.set('sent1', {
       id: 'sent1',

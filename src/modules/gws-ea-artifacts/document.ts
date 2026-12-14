@@ -226,13 +226,15 @@ export function parseArtifactDocument(html: string): ArtifactDocument {
     lang: LANG.test(declaredLang) ? declaredLang : 'en',
   };
 }
-export function artifactExecutableHtml(document: ArtifactDocument, nonce: string): string {
+export function artifactExecutableHtml(document: ArtifactDocument, nonce: string) {
+  let scripts = 0;
   const parsed = parse(document.html);
   walk(parsed, (element) => {
     if (element.tagName === 'script') {
+      scripts++;
       removeAttribute(element, 'nonce');
       element.attrs.push({ name: 'nonce', value: nonce });
     }
   });
-  return serialize(parsed);
+  return { html: serialize(parsed), scripts };
 }

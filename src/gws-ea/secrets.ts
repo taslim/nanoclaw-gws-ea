@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type BigIntStats } from 'node:fs';
 import { chmod, open, realpath, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -36,7 +36,7 @@ function assertOwnerOnlyStat(
   if (Number(info.size) > MAX_PRIVATE_FILE_BYTES) throw refuse('size');
 }
 
-export async function readOwnerOnlyFile(file: string): Promise<string> {
+export async function readOwnerOnlyFile(file: string, verifyOpened?: (stat: BigIntStats) => void): Promise<string> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0));
@@ -47,7 +47,9 @@ export async function readOwnerOnlyFile(file: string): Promise<string> {
     throw error;
   }
   try {
-    assertOwnerOnlyStat(await handle.stat(), file);
+    const info = await handle.stat({ bigint: true });
+    assertOwnerOnlyStat(info, file);
+    verifyOpened?.(info);
     return await handle.readFile('utf8');
   } finally {
     await handle.close();

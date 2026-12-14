@@ -46,6 +46,8 @@ import {
 import {
   ConnectionsStoreError,
   getConnectionsStore,
+  startConnectionsStore,
+  stopConnectionsStore,
   type AppStatus,
   type ConnectionApp,
   type ConnectionsStore,
@@ -332,6 +334,7 @@ registerBrowserPaymentProvider(
 
 onHostStart(async ({ signal }) => {
   shuttingDown = false;
+  startConnectionsStore();
   // Only a gws-ea assistant has a store; a plain NanoClaw host has nothing to sweep.
   if (!connectionsRoot()) return;
   await sweepLinkTempFiles();
@@ -369,13 +372,14 @@ onHostShutdown(async () => {
   hostHookConsumed = false;
   if (pending) await pending.catch(() => undefined);
   cancelAllDeviceSignIns();
-  await sweepLinkTempFiles();
-  await drainRelayActions();
   await runHostCleanup([
+    sweepLinkTempFiles,
+    drainRelayActions,
     stopAppToolSorter,
     stopAppRelay,
     stopConnectionsRefresher,
     stopReconnectNotes,
     stopRestartChecks,
+    stopConnectionsStore,
   ]);
 });

@@ -99,7 +99,7 @@ describe('whereabouts timeline', () => {
       },
     ]);
     const window = { start: at('2026-10-31T00:00:00Z'), end: at('2026-11-10T00:00:00Z') };
-    await syncDerivedStays(legs, window);
+    await syncDerivedStays([], legs, window);
     await addStay({
       locality: 'Brussels',
       zone: BRUSSELS,
@@ -161,7 +161,7 @@ describe('whereabouts timeline', () => {
         end: { dateTime: '2026-11-02T17:00:00+01:00', timeZone: BRUSSELS },
       },
     ]);
-    await syncDerivedStays(legs, { start: at('2026-11-01T00:00:00Z'), end: at('2026-11-10T00:00:00Z') });
+    await syncDerivedStays([], legs, { start: at('2026-11-01T00:00:00Z'), end: at('2026-11-10T00:00:00Z') });
     const timeline = await loadTimeline();
     expect(zoneAt(timeline, at('2026-11-02T15:59:59Z'))).toBe(PACIFIC);
     expect(zoneAt(timeline, at('2026-11-02T16:00:00Z'))).toBe(BRUSSELS);
@@ -181,7 +181,7 @@ describe('whereabouts timeline', () => {
         end: { dateTime: '2026-11-02T03:00:00-08:00', timeZone: PACIFIC },
       },
     ]);
-    await syncDerivedStays(legs, { start: at('2026-11-01T00:00:00Z'), end: at('2026-11-10T00:00:00Z') });
+    await syncDerivedStays([], legs, { start: at('2026-11-01T00:00:00Z'), end: at('2026-11-10T00:00:00Z') });
     expect(zoneForDay(await loadTimeline(), '2026-11-02')).toBe(BRUSSELS);
   });
   it('keeps a one-way destination after the snapshot is serialized', async () => {
@@ -193,7 +193,7 @@ describe('whereabouts timeline', () => {
         end: { dateTime: '2026-11-02T17:00:00+01:00', timeZone: BRUSSELS },
       },
     ]);
-    await syncDerivedStays(legs, { start: at('2026-11-01'), end: at('2026-11-10') });
+    await syncDerivedStays([], legs, { start: at('2026-11-01'), end: at('2026-11-10') });
     const serialized = JSON.parse(JSON.stringify(await loadTimeline())) as Timeline;
     expect(zoneAt(serialized, at('2026-12-01T12:00:00Z'))).toBe(BRUSSELS);
     expect(whereaboutsAt(serialized, at('2026-12-01T12:00:00Z')).placeId).toBeNull();
@@ -249,7 +249,7 @@ describe('whereabouts timeline', () => {
     it('syncs the doc walkthrough, a mailed Brussels stay plus both flights, and resolves by precedence', async () => {
       await home();
       await mailStay('2026-11-10', '2026-11-14');
-      await expect(syncDerivedStays(deriveLegs([outbound, inbound]), window)).resolves.toEqual({ changed: true });
+      await expect(syncDerivedStays([], deriveLegs([outbound, inbound]), window)).resolves.toEqual({ changed: true });
       const timeline = await loadTimeline();
       expect(whereaboutsAt(timeline, at('2026-11-12T12:00:00Z'))).toMatchObject({
         zone: BRUSSELS,
@@ -272,7 +272,7 @@ describe('whereabouts timeline', () => {
         start: { dateTime: '2026-11-14T17:00:00+01:00', timeZone: BRUSSELS },
         end: { dateTime: '2026-11-14T17:15:00+00:00', timeZone: 'Europe/London' },
       };
-      await expect(syncDerivedStays(deriveLegs([outbound, onward]), window)).resolves.toEqual({ changed: true });
+      await expect(syncDerivedStays([], deriveLegs([outbound, onward]), window)).resolves.toEqual({ changed: true });
       const timeline = await loadTimeline();
       // The shorter certain stay wins while both cover the evening of the 14th.
       expect(zoneAt(timeline, at('2026-11-14T20:00:00Z'))).toBe(BRUSSELS);
@@ -283,7 +283,7 @@ describe('whereabouts timeline', () => {
       await home();
       await addPlace({ id: 'office', label: 'Office', locality: 'Oakland', zone: PACIFIC });
       await setRhythm({ weekdays: ['mon'], placeId: 'office', start: '09:00', end: '17:00' });
-      await syncDerivedStays(deriveLegs([outbound, inbound]), window);
+      await syncDerivedStays([], deriveLegs([outbound, inbound]), window);
       let timeline = await loadTimeline();
       expect(zoneAt(timeline, at('2026-11-14T21:29:00Z'))).toBe(BRUSSELS);
       // Monday the 16th, 10:00 Pacific.
@@ -295,7 +295,7 @@ describe('whereabouts timeline', () => {
     });
 
     it('keeps the stay main recorded for a flight through the next calendar refresh', async () => {
-      await syncDerivedStays(deriveLegs([outbound]), window);
+      await syncDerivedStays([], deriveLegs([outbound]), window);
       const derived = (await getWhereabouts()).stays[0];
       await addStay({
         id: derived.id,
@@ -307,7 +307,7 @@ describe('whereabouts timeline', () => {
         certainty: 'certain',
         sourceEventId: 'ua-900',
       });
-      expect(await syncDerivedStays(deriveLegs([outbound]), window)).toEqual({ changed: false });
+      expect(await syncDerivedStays([], deriveLegs([outbound]), window)).toEqual({ changed: false });
       expect((await getWhereabouts()).stays).toEqual([
         expect.objectContaining({ id: derived.id, end: '2026-11-16', derived: 0, source: 'mail' }),
       ]);
@@ -322,7 +322,7 @@ describe('whereabouts timeline', () => {
         start: { dateTime: '2026-11-14T17:00:00+01:00', timeZone: BRUSSELS },
         end: { dateTime: '2026-11-14T17:15:00+00:00', timeZone: 'Europe/London' },
       };
-      await syncDerivedStays(deriveLegs([outbound, onward]), window);
+      await syncDerivedStays([], deriveLegs([outbound, onward]), window);
       await addStay({
         locality: 'London',
         zone: 'Europe/London',
@@ -332,7 +332,7 @@ describe('whereabouts timeline', () => {
         certainty: 'certain',
         sourceEventId: 'ba-389',
       });
-      await syncDerivedStays(deriveLegs([outbound, onward]), window);
+      await syncDerivedStays([], deriveLegs([outbound, onward]), window);
       const timeline = await loadTimeline();
       expect(timeline.legs.map((leg) => leg.sourceEventId)).toEqual(['ua-900', 'ba-389']);
       expect(zoneAt(timeline, at('2026-11-15T12:00:00Z'))).toBe('Europe/London');
@@ -340,7 +340,7 @@ describe('whereabouts timeline', () => {
     });
 
     it('lends a calendar stay the locality of a stay main recorded only where it lies within it', async () => {
-      await syncDerivedStays(deriveLegs([outbound, inbound]), window);
+      await syncDerivedStays([], deriveLegs([outbound, inbound]), window);
       await addStay({
         locality: 'Antwerp',
         zone: BRUSSELS,
@@ -359,7 +359,7 @@ describe('whereabouts timeline', () => {
     });
 
     it('stores only the destination zone of a calendar leg, never its event text', async () => {
-      await syncDerivedStays(deriveLegs([outbound]), window);
+      await syncDerivedStays([], deriveLegs([outbound]), window);
       const [stay] = (await getWhereabouts()).stays;
       expect(stay).toMatchObject({ place_id: null, locality: null, zone: BRUSSELS, derived: 1 });
       const timeline = await loadTimeline();

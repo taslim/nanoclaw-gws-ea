@@ -23,7 +23,7 @@ import {
   calendarFindings,
   loadCalendarWeek,
   meetingLengthFacts,
-  renderDays,
+  renderSingleEvent,
 } from './days.js';
 import {
   beginCalendarWrite,
@@ -745,10 +745,12 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
       matterId === undefined
         ? []
         : [await joinRequestedMatter(matterId, { kind: 'event', reference: `${entry.id}/${eventId}` })];
+    let listedCalendars: readonly CalendarEntry[] | undefined;
     let spokenCalendar = owner === 'assistant' ? 'your own calendar' : "the principal's calendar";
     if (owner === 'principal') {
       try {
-        const listed = (await calendar().listCalendars()).filter((item) => isPrincipalCalendar(item, principal));
+        listedCalendars = await calendar().listCalendars();
+        const listed = listedCalendars.filter((item) => isPrincipalCalendar(item, principal));
         const name = calendarNames(listed, principal).get(entry.id);
         if (name !== undefined && !EMAIL_PATTERN.test(name.text)) spokenCalendar = calendarName(name);
         // eslint-disable-next-line no-catch-all/no-catch-all -- a calendar label cannot fail an event already added
@@ -771,6 +773,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         ...joined,
       ].join(' '),
       timeline,
+      listedCalendars,
     );
   };
 
@@ -967,6 +970,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
     receipt: CalendarWrite,
     outcome: string,
     snapshot?: Timeline,
+    listedCalendars?: readonly CalendarEntry[],
   ): Promise<Record<string, unknown>> {
     const base = {
       calendar: receipt.calendarId,
@@ -993,7 +997,8 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         start,
         end: Math.max(start + 1, end),
         timeline,
-        shaping: receipt.action === 'create_event' || receipt.action === 'change_event',
+        shaping: receipt.action === 'create_event',
+        listedCalendars,
         additionalEvents: copies,
         replaceEvent: { calendarId: receipt.calendarId, eventId: receipt.eventId },
       });
@@ -1005,7 +1010,7 @@ export function createPrincipalEventTools(deps: PrincipalEventToolsDeps) {
         ...base,
         message: boundedCalendarMessage(outcome, [
           ...involvement,
-          ...(event && receipt.action === 'change_event' ? [renderDays({ ...week, events: [event] })] : []),
+          ...(event && receipt.action === 'change_event' ? [renderSingleEvent(event, week.days.length)] : []),
           ...(receipt.action === 'create_event' || receipt.action === 'change_event'
             ? [meetingLengthFacts(week, typeof receipt.request.kind === 'string' ? receipt.request.kind : undefined)]
             : []),

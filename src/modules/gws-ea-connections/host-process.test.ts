@@ -228,6 +228,7 @@ beforeEach(async () => {
 afterEach(async () => {
   proxyFront.wrap = undefined;
   await Promise.all(relays.splice(0).map((relay) => relay.drain(500)));
+  await store?.close();
   await closeDb();
   for (const key of [CONNECTIONS_ROOT_ENV, CATALOG_POLICY_FILE_ENV, 'ONECLI_URL', 'ANTHROPIC_API_KEY']) {
     if (savedEnv[key] === undefined) delete process.env[key];
@@ -315,6 +316,36 @@ describe('host-run apps through the relay', () => {
     expect(description('spend-request_list')).not.toContain('asks the principal to approve this itself');
     expect(JSON.stringify(listed)).not.toContain('host-cli.invalid');
   });
+
+  it.each(['grant', 'label'])(
+    'checks the final %s after opening Link and before sending to the process',
+    async (change) => {
+      const { dir } = await fakeInstall();
+      writePolicy(dir);
+      const app = await connectLink();
+      const relay = relayWith();
+      await pinAndAllow(relay, app);
+      const toolName = 'user-info_retrieve';
+      const tool = await store.getTool(app.id, toolName);
+      if (!tool) throw new Error('Expected Link user info');
+      const preflight = store.readSendPreflight.bind(store);
+      const check = vi.spyOn(store, 'readSendPreflight').mockImplementationOnce(async (...args) => {
+        if (change === 'grant') {
+          const disconnected = await store.disconnect(app.id, (await store.get(app.id)).version);
+          await store.connect(app.id, disconnected.app.version, { kind: 'none' });
+        } else {
+          await store.setToolLabel(app.id, toolName, 'ask_first', 'principal', { expectedHash: tool.definitionHash });
+        }
+        return preflight(...args);
+      });
+      const outcome = await call(relay, app, toolName);
+      expect(check).toHaveBeenCalledTimes(1);
+      expect(outcome).toMatchObject(
+        change === 'grant' ? { status: 'unsent', reason: 'grant_changed' } : { status: 'held' },
+      );
+      expect(innerCalls()).toEqual([]);
+    },
+  );
 
   it('sends an allowed spend request to Link and nothing for a call with a refused argument', async () => {
     const { dir } = await fakeInstall();

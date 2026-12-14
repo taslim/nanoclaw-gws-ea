@@ -30,7 +30,7 @@ import {
 import { artifactActor, artifactPrivateUrl } from './policy.js';
 import { readWebPolicy, type WebPolicyFile } from '../gws-ea-web/policy.js';
 import { parseArtifactDocument } from './document.js';
-import { artifactShares, artifactShareSummary } from './sharing.js';
+import { artifactShares, artifactShareSummaries } from './sharing.js';
 
 export type ArtifactSaveInput = ArtifactSave & { readonly file: string; readonly expected_hash?: string };
 export interface ArtifactReadInput {
@@ -216,15 +216,19 @@ const list: ActionAnswer = async (content, session) => {
   const after = content.after === undefined ? undefined : identifier(content.after, 'after');
   const { actor, config } = await authority(session);
   const result = await listArtifacts(actor, { limit, after });
+  const summaries = actor.isMain
+    ? await artifactShareSummaries(
+        result.artifacts.map((artifact) => artifact.artifact_id),
+        config,
+      )
+    : undefined;
   return {
     ...result,
-    artifacts: await Promise.all(
-      result.artifacts.map(async (artifact) => ({
-        ...artifact,
-        ...(actor.isMain ? { share_summary: await artifactShareSummary(artifact.artifact_id, config) } : {}),
-        url: artifactPrivateUrl(config, artifact.artifact_id),
-      })),
-    ),
+    artifacts: result.artifacts.map((artifact) => ({
+      ...artifact,
+      ...(summaries ? { share_summary: summaries.get(artifact.artifact_id) } : {}),
+      url: artifactPrivateUrl(config, artifact.artifact_id),
+    })),
   };
 };
 const remove: ActionAnswer = async (content, session, requestId) => {

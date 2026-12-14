@@ -103,6 +103,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await relay.drain(500);
+  await store?.close();
   await closeDb();
   fs.rmSync(ROOT, { recursive: true, force: true });
 });
@@ -1732,6 +1733,7 @@ describe('host relay core', () => {
     });
     try {
       // Warm session so next call hits resolve strictly during tools/call.
+      const checks = vi.spyOn(store, 'readSendPreflight');
       const warm = await dialFlipRelay.callTool({
         serverKey: app.serverKey,
         toolName: 'search_menu',
@@ -1741,7 +1743,9 @@ describe('host relay core', () => {
       });
       expect(warm.status).toBe('completed');
       const callsAfterWarm = fake.toolCalls.length;
-
+      expect(checks).toHaveBeenCalledTimes(1);
+      expect(checks).toHaveBeenCalledWith(app.id, 'search_menu');
+      checks.mockClear();
       flipOnResolve = true;
       const flipped = await dialFlipRelay.callTool({
         serverKey: app.serverKey,
@@ -1751,6 +1755,7 @@ describe('host relay core', () => {
         requestId: 'req-dial-flip-ask',
       });
       expect(flipped).toMatchObject({ status: 'held', approvalId: 'apr-dial-flip' });
+      expect(checks).toHaveBeenCalledTimes(1);
       expect(dialHeld).toHaveLength(1);
       expect(fake.toolCalls).toHaveLength(callsAfterWarm);
 

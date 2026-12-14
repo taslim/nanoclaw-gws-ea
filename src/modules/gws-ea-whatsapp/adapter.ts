@@ -29,7 +29,7 @@ import { WhatsAppContacts, type WhatsAppOutreachRequest } from './contacts.js';
 import { createWhatsAppOutreach, type WhatsAppGroupOutreach } from './outreach.js';
 import { createWhatsAppGroupEvents, type WhatsAppGroup } from './events.js';
 import { normalizedJid, resolvePerson } from './identity.js';
-import { createWhatsAppInbound } from './inbound.js';
+import { createWhatsAppInbound, WhatsAppRoutes } from './inbound.js';
 import { downloadWhatsAppMedia } from './media-download.js';
 import { WhatsAppIndex } from './index-store.js';
 import { observeWhatsAppConnection, observeWhatsAppGroup } from './observers.js';
@@ -186,7 +186,9 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
   let connecting: Promise<void> | undefined;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let replayTimer: ReturnType<typeof setTimeout> | undefined;
+  let replayInFlight: Promise<void> | undefined;
   let failures = 0;
+  const routes = new WhatsAppRoutes();
   let inbound: ReturnType<typeof createWhatsAppInbound> | undefined;
   let mediaAbort = new AbortController();
   const contacts = new WhatsAppContacts(
@@ -281,11 +283,27 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
     }, delay);
     reconnectTimer.unref();
   }
+  function runReplay(): Promise<void> {
+    if (replayInFlight) return replayInFlight;
+    const currentInbound = inbound;
+    if (!currentInbound) return Promise.resolve();
+    const work = currentInbound.replay().finally(() => {
+      if (replayInFlight === work) replayInFlight = undefined;
+    });
+    replayInFlight = work;
+    return work;
+  }
   function scheduleReplay(): void {
-    if (stopped || replayTimer || !connected || !index.hasUnrouted()) return;
+    if (stopped || replayTimer || replayInFlight || !connected || !index.hasUnrouted()) return;
     replayTimer = setTimeout(() => {
       replayTimer = undefined;
-      void inbound?.replay().then(scheduleReplay).catch(report);
+      if (stopped || !connected || replayInFlight) return;
+      void runReplay()
+        .catch(report)
+        .finally(() => {
+          scheduleReplay();
+        })
+        .catch((error: unknown) => log.error('Could not record WhatsApp replay error', { err: error }));
     }, 1000);
     replayTimer.unref();
   }
@@ -388,6 +406,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
       },
     });
     inbound = createWhatsAppInbound({
+      routes,
       socket: () => current,
       index,
       setup: config,
@@ -474,7 +493,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
         await contacts.notify();
         await observeWhatsAppConnection(update, link);
         link = await readWhatsAppLink(options.directory);
-        await inbound?.replay();
+        await runReplay();
         index.prune(now());
         scheduleReplay();
       } else if (update.connection === 'close') {
@@ -548,6 +567,7 @@ export function createWhatsAppAdapter(options: WhatsAppAdapterOptions): WhatsApp
       await socket?.end(undefined);
       await connecting;
       await Promise.allSettled([...events]);
+      if (replayInFlight) await Promise.allSettled([replayInFlight]);
       await inbound?.settled();
       if (discardInbound) index.discardUnrouted();
       await state.disconnect();

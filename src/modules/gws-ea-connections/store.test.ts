@@ -1,11 +1,24 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Database from 'better-sqlite3';
+import { instanceLayout } from '../../gws-ea/release-layout.js';
+import { instanceMarkerFile } from '../../gws-ea/paths.js';
+import { INSTANCE_MARKER_SCHEMA_VERSION } from '../../gws-ea/types.js';
+import { CONNECTIONS_ROOT_ENV } from './config.js';
 import { canonicalJson } from './canonical.js';
-import { ConnectionsStoreError, SIGN_IN_TTL_MS, type ConnectionApp, type ConnectionsStore } from './store.js';
-import { testConnectionsStore, type TestKeychain } from './testing/store.js';
+import {
+  ConnectionsStore,
+  ConnectionsStoreError,
+  getConnectionsStore,
+  startConnectionsStore,
+  stopConnectionsStore,
+  SIGN_IN_TTL_MS,
+  type ConnectionApp,
+} from './store.js';
+import { TEST_INSTANCE_ID, testConnectionsStore, type TestKeychain } from './testing/store.js';
 
 const LEDGERLY = { name: 'Ledgerly', url: 'https://app.ledgerly.example.test/mcp', auth: 'token' } as const;
 const ISSUER = 'https://auth.ledger.example/';
@@ -34,6 +47,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.useRealTimers();
+  await store.close();
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -65,6 +79,113 @@ async function connectedOauth(): Promise<{ app: ConnectionApp; state: string }> 
   if (done.status !== 'connected') throw new Error('Fixture sign-in did not complete');
   return { app: done.app, state };
 }
+
+describe('store lifetime', () => {
+  it('performs one warm read per preflight without re-running setup', async () => {
+    const { app } = await connectedOauth();
+    const select = vi.spyOn(Database.prototype, 'prepare');
+    const execute = vi.spyOn(Database.prototype, 'exec');
+    try {
+      await expect(store.readSendPreflight(app.id, 'unknown')).resolves.toEqual({
+        generation: 1,
+        definitionHash: null,
+        label: null,
+        confirmedAt: null,
+      });
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(execute).not.toHaveBeenCalled();
+      await store.get(app.id);
+      expect(select).toHaveBeenCalledTimes(2);
+    } finally {
+      select.mockRestore();
+      execute.mockRestore();
+    }
+    await chmod(path.join(root, 'apps.db'), 0o644);
+    await expect(store.get(app.id)).rejects.toMatchObject({ reason: 'store_unavailable' });
+    await expect(store.get(app.id)).rejects.toMatchObject({ reason: 'store_unavailable' });
+  });
+  it('refuses a pinned tool whose definition no longer matches its recorded hash', async () => {
+    const { app } = await connectedOauth();
+    await store.pinTools(app.id, { instructions: null, tools: [{ name: 'read', inputSchema: { type: 'object' } }] });
+    raw(
+      (db) =>
+        db
+          .prepare('UPDATE app_tools SET definition_json = ? WHERE app_id = ?')
+          .run(JSON.stringify({ name: 'write', inputSchema: { type: 'object' } }), app.id),
+      { writable: true },
+    );
+    await expect(store.readSendPreflight(app.id, 'read')).rejects.toMatchObject({ reason: 'store_unavailable' });
+  });
+
+  it('refuses a changed tool definition even when its name still matches the pin', async () => {
+    const { app } = await connectedOauth();
+    const tool = { name: 'read', inputSchema: { type: 'object' } };
+    await store.pinTools(app.id, { instructions: null, tools: [tool] });
+    await expect(store.readSendPreflight(app.id, tool.name)).resolves.toMatchObject({
+      definitionHash: expect.any(String),
+    });
+    raw(
+      (db) =>
+        db
+          .prepare('UPDATE app_tools SET definition_json = ? WHERE app_id = ?')
+          .run(JSON.stringify({ ...tool, description: 'Changed after confirmation' }), app.id),
+      { writable: true },
+    );
+    await expect(store.readSendPreflight(app.id, tool.name)).rejects.toMatchObject({ reason: 'store_unavailable' });
+  });
+
+  it('checks the same private file again when a key read returns', async () => {
+    const { app } = await connectedOauth();
+    const file = path.join(root, 'apps.db');
+    const slow = new ConnectionsStore({
+      connectionsRoot: root,
+      instanceId: TEST_INSTANCE_ID,
+      runCommand: async () => {
+        await chmod(file, 0o644);
+        return { exitCode: 0, stdout: `${keychain.key}\n`, stderr: '' };
+      },
+    });
+    try {
+      await expect(slow.readGrant(app.id, 1)).rejects.toMatchObject({ reason: 'store_unavailable' });
+      await expect(slow.get(app.id)).rejects.toMatchObject({ reason: 'store_unavailable' });
+    } finally {
+      await slow.close();
+    }
+  });
+
+  it('shares one host binding, rechecks the marker and prevents a pending bind from reopening after stop', async () => {
+    const file = instanceMarkerFile(instanceLayout(directory).state);
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    const writeMarker = (id: string) =>
+      writeFile(file, JSON.stringify({ schema_version: INSTANCE_MARKER_SCHEMA_VERSION, instance_id: id }), {
+        mode: 0o600,
+      });
+    await writeMarker(TEST_INSTANCE_ID);
+    vi.stubEnv(CONNECTIONS_ROOT_ENV, root);
+    startConnectionsStore();
+    try {
+      const [first, second] = await Promise.all([getConnectionsStore(), getConnectionsStore()]);
+      expect(first).toBe(second);
+      await first.apps();
+      await writeMarker('d4f1d2a8-5b3e-4e7a-9a61-0d2f8b7c6e15');
+      await expect(getConnectionsStore()).rejects.toMatchObject({ reason: 'store_unavailable' });
+      await writeMarker(TEST_INSTANCE_ID);
+      const late = expect(getConnectionsStore()).rejects.toMatchObject({ reason: 'store_unavailable' });
+      await stopConnectionsStore();
+      await late;
+      await expect(first.apps()).rejects.toMatchObject({ reason: 'store_unavailable' });
+      await expect(getConnectionsStore()).rejects.toMatchObject({ reason: 'store_unavailable' });
+      startConnectionsStore();
+      const fresh = await getConnectionsStore();
+      expect(fresh).not.toBe(first);
+      await expect(fresh.apps()).resolves.toEqual([]);
+    } finally {
+      await stopConnectionsStore();
+      vi.unstubAllEnvs();
+      startConnectionsStore();
+    }
+  });
+});
 
 describe('apps', () => {
   it('adds an app Not connected with a fixed server key that a rename keeps', async () => {
@@ -1019,7 +1140,10 @@ describe('catalog apps and the store schema', () => {
         argsHash: 'args-hash',
       });
     }
+    // The on-disk schema predates this host. Start with a real, fresh handle.
+    await store.close();
     asPreCatalogStore();
+    ({ store } = testConnectionsStore(root));
     const before = everyTable();
     expect(Object.keys(before.apps![0]!)).not.toContain('transport');
     for (const table of ['grants', 'access_tokens', 'app_pins', 'app_tools', 'relay_calls', 'relay_invocations'])
@@ -1048,6 +1172,8 @@ describe('catalog apps and the store schema', () => {
     const schema = schemaText();
     const rows = everyTable();
 
+    await store.close();
+    ({ store } = testConnectionsStore(root));
     await store.apps();
 
     expect(schemaText()).toEqual(schema);

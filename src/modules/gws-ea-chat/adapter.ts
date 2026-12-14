@@ -45,6 +45,7 @@ import {
   type WorkingIndicator,
 } from '../../channels/chat-sdk-bridge.js';
 import { isRecord } from '../../gws-ea/validation.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { log } from '../../log.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 import { RENEW_BEFORE_EXPIRY_MS } from '../gws-ea-google/tokens.js';
@@ -312,7 +313,14 @@ export class AssistantChatAdapter
   ): Promise<RawMessage<unknown>> {
     const { spaceName, threadName } = this.decodeThreadId(threadId);
     const attachment: Array<{ attachmentDataRef: Record<string, unknown> }> = [];
-    for (const file of files) attachment.push({ attachmentDataRef: await this.upload(spaceName, file) });
+    const width = 3;
+    for (let i = 0; i < files.length; i += width) {
+      attachment.push(
+        ...(await mapConcurrentOrThrow(files.slice(i, i + width), width, async (file) => ({
+          attachmentDataRef: await this.upload(spaceName, file),
+        }))),
+      );
+    }
     const posted = await googleJson(
       this.chatClient,
       `${CHAT}/${spaceName}/messages${this.messageQuery(threadName, deliveryId)}`,

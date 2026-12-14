@@ -1,7 +1,6 @@
 import { getDb } from '../../../db/connection.js';
 import { registerPersonForgetHook } from '../../gws-ea-people/db.js';
 import type { DetailedEvent, EventWrite, NewEvent } from '../calendar-api.js';
-import { digest } from './model.js';
 
 /** What a "this and following" change saved before its first write, so a replay finishes it. */
 export interface CalendarSplitPlan {
@@ -108,24 +107,34 @@ registerPersonForgetHook('gws-ea-meetings:calendar-write-log', async ({ id, hand
   const tokens = [id, ...handles, ...handles.filter((h) => h.startsWith('email:')).map((h) => h.slice(6))].map((h) =>
     h.toLowerCase(),
   );
+  const previous = await appliedWriteSummary();
+  const nextAppliedWriteTimestamp = new Date(
+    Math.max(Date.now(), previous.latest ? Date.parse(previous.latest) + 1 : 0),
+  ).toISOString();
   for (const row of await db.all<Row>('SELECT * FROM gws_ea_calendar_write_log')) {
     const text =
       `${row.request_json}\n${row.before_json ?? ''}\n${row.plan_json ?? ''}\n${row.outcome ?? ''}`.toLowerCase();
     if (tokens.some((token) => text.includes(token)))
       await db.run(
-        "UPDATE gws_ea_calendar_write_log SET request_json='{}',before_json=NULL,plan_json=NULL,outcome=?,state='applied',findings_checked=1 WHERE request_id=?",
+        "UPDATE gws_ea_calendar_write_log SET request_json='{}',before_json=NULL,plan_json=NULL,outcome=?,state='applied',findings_checked=1,updated_at=? WHERE request_id=?",
         'This request involved a forgotten person; its event was not changed again.',
+        nextAppliedWriteTimestamp,
         row.request_id,
       );
   }
 });
 
-export async function calendarWriteVersion(): Promise<string> {
-  return digest(
-    await getDb().all<{ request_id: string; calendar_id: string; event_id: string }>(
-      "SELECT request_id,calendar_id,event_id FROM gws_ea_calendar_write_log WHERE state='applied' ORDER BY request_id",
-    ),
+async function appliedWriteSummary() {
+  const summary = await getDb().get<{ count: number; latest: string | null }>(
+    "SELECT COUNT(*) AS count, MAX(updated_at) AS latest FROM gws_ea_calendar_write_log WHERE state='applied'",
   );
+  if (!summary) throw new Error('Calendar write summary is unavailable');
+  return summary;
+}
+
+export async function calendarWriteVersion(): Promise<string> {
+  const { count, latest } = await appliedWriteSummary();
+  return `${count}:${latest ?? ''}`;
 }
 
 export async function appliedCalendarWrites(): Promise<CalendarWrite[]> {

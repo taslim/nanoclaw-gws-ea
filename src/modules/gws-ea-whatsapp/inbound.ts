@@ -1,5 +1,5 @@
 import { chatAcceptsInbound } from '../gws-ea-chats/db.js';
-import { normalizeMessageContent, type WAMessage } from '@whiskeysockets/baileys';
+import { normalizeMessageContent, type proto, type WAMessage } from '@whiskeysockets/baileys';
 
 import type { ChannelSetup, InboundMessage } from '../../channels/adapter.js';
 import { requestExcerpt } from '../../channels/ask-question.js';
@@ -43,6 +43,7 @@ export interface WhatsAppContent {
 }
 
 export interface WhatsAppInboundOptions {
+  readonly routes: WhatsAppRoutes;
   readonly socket: () => WhatsAppSocket;
   readonly index: WhatsAppIndex;
   readonly setup: ChannelSetup;
@@ -52,37 +53,93 @@ export interface WhatsAppInboundOptions {
   readonly onDirectMessage: (person: WhatsAppPerson, at: number) => void;
 }
 
-/** One serial durable inbox: a duplicate concurrent event cannot pass a still-running route. */
+/** A replacement socket replays into the same queues as the socket it replaced. */
+export class WhatsAppRoutes {
+  private readonly tails = new Map<string, Promise<void>>();
+  private readonly waiting: (() => void)[] = [];
+  private availableRouteSlots = 3;
+
+  private sequence<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const result = (this.tails.get(key) ?? Promise.resolve()).then(work);
+    const clear = () => {
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    };
+    const tail = result.then(clear, clear);
+    this.tails.set(key, tail);
+    return result;
+  }
+
+  identify(work: () => Promise<WhatsAppPerson | undefined>): Promise<WhatsAppPerson | undefined> {
+    // A phone number and a LID can denote one DM. Admit them in receipt order even during USync.
+    return this.sequence('dm-identity', work);
+  }
+
+  run(chat: string, work: () => Promise<void>): Promise<void> {
+    return this.sequence(chat, async () => {
+      if (this.availableRouteSlots === 0) await new Promise<void>((resolve) => this.waiting.push(resolve));
+      else this.availableRouteSlots--;
+      try {
+        await work();
+      } finally {
+        const next = this.waiting.shift();
+        if (next) next();
+        else this.availableRouteSlots++;
+      }
+    });
+  }
+
+  async settled(): Promise<void> {
+    // A pending identity lookup can still enqueue its DM.
+    while (this.tails.size) await Promise.all(this.tails.values());
+  }
+}
+
 export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
-  let tail = Promise.resolve();
-  async function route(raw: WAMessage): Promise<void> {
+  async function schedule(raw: WAMessage, fromReplay: boolean): Promise<void> {
     const rawChat = raw.key.remoteJid;
     const id = raw.key.id;
     if (!id || !rawChat || rawChat === 'status@broadcast' || rawChat.endsWith('@broadcast') || raw.key.fromMe) return;
+    if (!raw.message) return;
     const message = normalizeMessageContent(raw.message);
     if (!message) {
+      if (fromReplay) options.index.finishIntake(rawChat, id);
+      return;
+    }
+    if (rawChat.endsWith('@g.us')) {
+      return options.routes.run(rawChat, () => route(raw, rawChat, id, message));
+    }
+    const person = await options.routes.identify(() =>
+      resolvePerson(options.socket(), options.index, raw.key.participant || rawChat, raw.key.remoteJidAlt),
+    );
+    if (!person) {
+      log.warn('WhatsApp sender has no resolved LID', { sender: raw.key.participant || rawChat, isGroup: false });
       options.index.finishIntake(rawChat, id);
       return;
     }
-    const isGroup = rawChat.endsWith('@g.us');
+    return options.routes.run(`${person.lid}@lid`, () => route(raw, rawChat, id, message, person));
+  }
+
+  async function route(
+    raw: WAMessage,
+    rawChat: string,
+    id: string,
+    message: proto.IMessage,
+    direct?: WhatsAppPerson,
+  ): Promise<void> {
     const socket = options.socket();
     const rawSender = raw.key.participant || rawChat;
-    const alternate = isGroup ? raw.key.participantAlt : raw.key.remoteJidAlt;
-    let person;
-    try {
-      person = await resolvePerson(socket, options.index, rawSender, alternate);
-    } catch (error) {
-      if (!isGroup) throw error;
-      log.warn('WhatsApp sender could not be resolved', { sender: rawSender, err: error });
-    }
-    if (!person) {
-      log.warn('WhatsApp sender has no resolved LID', { sender: rawSender, isGroup });
-      if (!isGroup) {
-        options.index.finishIntake(rawChat, id);
-        return;
+    const isGroup = !direct;
+    const platformId = direct ? `${direct.lid}@lid` : rawChat;
+    let person = direct;
+    if (isGroup) {
+      try {
+        person = await resolvePerson(socket, options.index, rawSender, raw.key.participantAlt);
+        if (!person) log.warn('WhatsApp sender has no resolved LID', { sender: rawSender, isGroup });
+        /* eslint-disable-next-line no-catch-all/no-catch-all -- unresolved groups route without an authenticated sender */
+      } catch (error) {
+        log.warn('WhatsApp sender could not be resolved', { sender: rawSender, err: error });
       }
     }
-    const platformId = isGroup ? rawChat : `${person?.lid}@lid`;
     if (options.index.message(platformId, id)?.routed) {
       options.index.finishIntake(rawChat, id);
       return;
@@ -242,22 +299,28 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
     }
     options.index.routed(platformId, id, rawChat);
   }
-  const enqueue = (messages: readonly WAMessage[]): Promise<void> => {
-    for (const message of messages) options.index.intake(message);
+  const routeBatch = async (messages: readonly WAMessage[], fromReplay: boolean): Promise<void> => {
     options.index.prune(options.now());
-    const run = tail.then(async () => {
-      for (const message of messages) {
+    await Promise.all(
+      messages.map(async (message) => {
         /* eslint-disable no-catch-all/no-catch-all -- leave every failed route durably queued for replay */
         try {
-          await route(message);
+          await schedule(message, fromReplay);
         } catch (error) {
           log.error('WhatsApp message remains unrouted for replay', { messageId: message.key.id, err: error });
         }
         /* eslint-enable no-catch-all/no-catch-all */
-      }
-    });
-    tail = run;
-    return run;
+      }),
+    );
   };
-  return { receive: enqueue, replay: () => enqueue(options.index.unrouted()), settled: () => tail };
+  return {
+    async receive(messages: readonly WAMessage[]) {
+      for (const message of messages) {
+        if (message.message && normalizeMessageContent(message.message)) options.index.intake(message);
+      }
+      await routeBatch(messages, false);
+    },
+    replay: () => routeBatch(options.index.unrouted(), true),
+    settled: () => options.routes.settled(),
+  };
 }

@@ -327,25 +327,13 @@ function byKind(left: MatterLink, right: MatterLink): number {
   return LINK_KINDS.indexOf(left.kind) - LINK_KINDS.indexOf(right.kind);
 }
 
-/** One matter with its links and strands, open or closed. */
-export async function getMatter(id: string): Promise<Matter | undefined> {
-  const db = getDb();
-  const row = await matterRow(id.trim());
-  if (!row) return undefined;
-  const rows = await db.all<
-    Omit<MatterLink, 'account'> & { readonly account: string | null; readonly account_at: string | null }
-  >(
-    'SELECT kind, reference, handler, linked_at, account, account_at FROM gws_ea_matter_links WHERE matter_id = ? ORDER BY linked_at, rowid',
-    row.id,
-  );
+type LinkRow = Omit<MatterLink, 'account'> & { readonly account: string | null; readonly account_at: string | null };
+type StrandRow = Pick<MatterRow, 'id' | 'title' | 'closed_at'>;
+function materializeMatter(row: MatterRow, rows: readonly LinkRow[], strands: readonly StrandRow[]): Matter {
   const links: MatterLink[] = rows.map(({ account, account_at, ...link }) => ({
     ...link,
     ...(account === null || account_at === null ? {} : { account: { text: account, at: account_at } }),
   }));
-  const strands = await db.all<{ readonly id: string; readonly title: string; readonly closed_at: string | null }>(
-    'SELECT id, title, closed_at FROM gws_ea_matters WHERE parent_id = ? ORDER BY created_at, id',
-    row.id,
-  );
   return {
     id: row.id,
     title: row.title,
@@ -366,6 +354,61 @@ export async function getMatter(id: string): Promise<Matter | undefined> {
     updated_at: row.updated_at,
     closed_at: row.closed_at,
   };
+}
+
+/** One matter with its links and strands, open or closed. */
+export async function getMatter(id: string): Promise<Matter | undefined> {
+  const db = getDb();
+  const row = await matterRow(id.trim());
+  if (!row) return undefined;
+  const links = await db.all<LinkRow>(
+    'SELECT kind, reference, handler, linked_at, account, account_at FROM gws_ea_matter_links WHERE matter_id = ? ORDER BY linked_at, rowid',
+    row.id,
+  );
+  const strands = await db.all<StrandRow>(
+    'SELECT id, title, closed_at FROM gws_ea_matters WHERE parent_id = ? ORDER BY created_at, id',
+    row.id,
+  );
+  return materializeMatter(row, links, strands);
+}
+
+/** In listOpenMatters order, with the same links and closed strand summaries as getMatter. */
+export async function listOpenMatterDetails(): Promise<Matter[]> {
+  const db = getDb();
+  const projects = await db.all<MatterRow>(
+    `SELECT ${MATTER_COLUMNS} FROM gws_ea_matters
+     WHERE closed_at IS NULL AND parent_id IS NULL ORDER BY updated_at DESC, id`,
+  );
+  if (!projects.length) return [];
+  const strands = new Map<string, MatterRow[]>();
+  for (const row of await db.all<MatterRow & { parent_id: string }>(
+    `SELECT ${MATTER_COLUMNS} FROM gws_ea_matters
+     WHERE parent_id IN (SELECT id FROM gws_ea_matters WHERE closed_at IS NULL AND parent_id IS NULL)
+     ORDER BY created_at, id`,
+  )) {
+    const group = strands.get(row.parent_id) ?? [];
+    group.push(row);
+    strands.set(row.parent_id, group);
+  }
+  const links = new Map<string, LinkRow[]>();
+  for (const { matter_id, ...link } of await db.all<LinkRow & { matter_id: string }>(
+    `SELECT matter_id, kind, reference, handler, linked_at, account, account_at FROM gws_ea_matter_links
+     WHERE matter_id IN (SELECT id FROM gws_ea_matters WHERE closed_at IS NULL)
+     ORDER BY linked_at, rowid`,
+  )) {
+    const group = links.get(matter_id) ?? [];
+    group.push(link);
+    links.set(matter_id, group);
+  }
+  return projects.flatMap((project) => {
+    const children = strands.get(project.id) ?? [];
+    return [
+      materializeMatter(project, links.get(project.id) ?? [], children),
+      ...children
+        .filter((row) => row.closed_at === null)
+        .map((row) => materializeMatter(row, links.get(row.id) ?? [], [])),
+    ];
+  });
 }
 
 export async function requireMatter(id: string): Promise<Matter> {

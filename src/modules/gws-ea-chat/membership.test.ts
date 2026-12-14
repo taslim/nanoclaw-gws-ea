@@ -38,14 +38,18 @@ const fetch: typeof globalThis.fetch = async (input, init) => {
     });
   throw new Error(`Unexpected membership request: ${url}`);
 };
-function build() {
+function build(request: typeof globalThis.fetch = fetch) {
   return new AssistantChatAdapter({
     botUserId: assistant,
     userName: 'Avery',
-    auth: hostChatAuth(async () => 'chat', fetch),
+    auth: hostChatAuth(async () => 'chat', request),
     chatToken: async () => 'chat',
-    fetch,
-    hydrator: createChatHydrator({ chatToken: async () => 'chat', directoryToken: async () => 'directory', fetch }),
+    fetch: request,
+    hydrator: createChatHydrator({
+      chatToken: async () => 'chat',
+      directoryToken: async () => 'directory',
+      fetch: request,
+    }),
     startDelivery: () => ({ stop: async () => {} }),
   });
 }
@@ -79,6 +83,24 @@ it('reads every page through the authenticated native adapter and emits human ro
     },
   ]);
   expect(reads).toContain('/v1/spaces/room/members?pageSize=100&pageToken=next');
+});
+it('hydrates 20 people concurrently within a bound and keeps membership order', async () => {
+  members = [assistant, ...Array.from({ length: 20 }, (_, n) => `users/${200 + n}`)];
+  let active = 0;
+  let peak = 0;
+  const adapter = build(async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname !== 'people.googleapis.com') return fetch(input, init);
+    peak = Math.max(peak, ++active);
+    if (url.pathname.endsWith('/200')) await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    active--;
+    return Response.json({ names: [{ displayName: url.pathname.split('/').at(-1) }] });
+  });
+  const roster = await adapter.fetchChatMembers('gchat:spaces/room');
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(6);
+  expect(roster.members).toEqual(members.slice(1).map((userId) => ({ userId, name: userId.slice(6) })));
 });
 it('refreshes ordinary removals and detaches the assistant on a native membership deletion', async () => {
   await event(CHAT_MEMBERSHIP_UPDATED);

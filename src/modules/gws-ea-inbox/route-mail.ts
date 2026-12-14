@@ -51,6 +51,7 @@ import { createHash } from 'node:crypto';
 
 import type { InboundMessage } from '../../channels/adapter.js';
 import { TIMEZONE } from '../../config.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import { getDb } from '../../db/connection.js';
 import { findSession } from '../../db/sessions.js';
@@ -443,23 +444,36 @@ async function fetchAttachment(gmail: GmailApi, messageId: string, attachmentId:
 async function fetchFiles(gmail: GmailApi, mail: ParsedMail): Promise<Files> {
   const staged: StagedFile[] = [];
   const unfetched: { name: string; size: number }[] = [];
-  for (const file of mail.attachments) {
-    const data =
-      file.size > MAX_ATTACHMENT_BYTES
-        ? undefined
-        : (file.data ??
-          (file.attachmentId === undefined ? undefined : await fetchAttachment(gmail, mail.id, file.attachmentId)));
-    const bytes = data === undefined ? undefined : Buffer.from(data, 'base64url');
-    if (bytes === undefined || bytes.length > MAX_ATTACHMENT_BYTES) {
-      unfetched.push({ name: file.filename || 'unnamed', size: file.size });
-      continue;
+  const ATTACHMENT_CONCURRENCY = 3;
+  for (let i = 0; i < mail.attachments.length; i += ATTACHMENT_CONCURRENCY) {
+    const batch = await mapConcurrentOrThrow(
+      mail.attachments.slice(i, i + ATTACHMENT_CONCURRENCY),
+      ATTACHMENT_CONCURRENCY,
+      async (file) => {
+        const data =
+          file.size > MAX_ATTACHMENT_BYTES
+            ? undefined
+            : (file.data ??
+              (file.attachmentId === undefined ? undefined : await fetchAttachment(gmail, mail.id, file.attachmentId)));
+        const bytes = data === undefined ? undefined : Buffer.from(data, 'base64url');
+        if (bytes === undefined || bytes.length > MAX_ATTACHMENT_BYTES) {
+          return { kind: 'unfetched' as const, value: { name: file.filename || 'unnamed', size: file.size } };
+        }
+        return {
+          kind: 'staged' as const,
+          value: {
+            ...(file.filename === '' ? {} : { name: file.filename }),
+            mimeType: file.mimeType,
+            size: bytes.length,
+            data: bytes.toString('base64'),
+          },
+        };
+      },
+    );
+    for (const file of batch) {
+      if (file.kind === 'staged') staged.push(file.value);
+      else unfetched.push(file.value);
     }
-    staged.push({
-      ...(file.filename === '' ? {} : { name: file.filename }),
-      mimeType: file.mimeType,
-      size: bytes.length,
-      data: bytes.toString('base64'),
-    });
   }
   return { staged, unfetched };
 }

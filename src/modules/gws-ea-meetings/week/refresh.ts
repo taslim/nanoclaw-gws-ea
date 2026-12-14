@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 
+import { mapConcurrentOrThrow } from '../../../gws-ea/concurrency.js';
+import { getDb } from '../../../db/connection.js';
 import { log } from '../../../log.js';
 import { getMainAgentGroupId, getGwsEaProfile, principalRecognizer } from '../../gws-ea-profile/db.js';
 import { writeNoteForMain, type NotePiece } from '../../gws-ea-profile/main-note.js';
@@ -11,20 +13,29 @@ import {
 } from '../../gws-ea-inbox/calendar-notifications.js';
 import { untrustedLine } from '../../gws-ea-inbox/untrusted.js';
 import { onManualChange } from '../../gws-ea-manual/changes.js';
-import { loadManualSections } from '../../gws-ea-manual/front-page.js';
+import { getManualSections } from '../../gws-ea-manual/db.js';
+import { renderManualSections } from '../../gws-ea-manual/front-page.js';
 import { onWhereaboutsChange } from '../../gws-ea-whereabouts/changes.js';
 import { boundary, dateString, nextDate, parseDate, wallClock } from '../../gws-ea-whereabouts/clock.js';
 import { syncDerivedStays, type DerivationWindow } from '../../gws-ea-whereabouts/db.js';
 import { deriveLegs } from '../../gws-ea-whereabouts/derive.js';
 import { loadTimeline, zoneAt, zoneForDay, type Timeline } from '../../gws-ea-whereabouts/timeline.js';
 import type { CalendarEntry, MeetingsCalendarApi } from '../calendar-api.js';
-import { boundedCalendarMessage, loadCalendarWeek, readCalendarCopies, renderDays } from '../days.js';
+import {
+  boundedCalendarMessage,
+  loadCalendarWeek,
+  readCalendarCopies,
+  readCalendarStores,
+  withLookTasks,
+  renderSingleEvent,
+} from '../days.js';
 import { checkWeek, presentFinding } from './checker.js';
-import { inWindow, spanOf, type EventCopy, type Week } from './model.js';
+import { digest, inWindow, spanOf, type EventCopy, type Week } from './model.js';
 import { settleCalendarChanges, settledCalendarChanges, type PendingCalendarChange } from './pending-changes.js';
 import { appliedCalendarWrites, calendarWriteVersion } from './write-log.js';
-import { renderWeekView, writeWeekView } from './view.js';
+import { renderWeekView, writeWeekView, type WeekView } from './view.js';
 
+const CALENDAR_CONCURRENCY = 4;
 const DAY = 86_400_000;
 const INTERVAL = 5_000;
 /** After a failed cycle, as long as the booking sweep waits between its runs. */
@@ -75,8 +86,8 @@ async function changeFacts(
   );
   let week = context.week;
   if (!week) {
-    const details = await Promise.all(
-      changes.map(({ notice }) => calendar.getEventDetail(notice.calendarId, notice.eventId)),
+    const details = await mapConcurrentOrThrow(changes, CALENDAR_CONCURRENCY, ({ notice }) =>
+      calendar.getEventDetail(notice.calendarId, notice.eventId),
     );
     const spans = [...left, ...details.flatMap((event) => (event && spanOf(event, timeline)) ?? [])];
     const start = spans.length ? Math.min(...spans.map((span) => span.start)) : at.getTime();
@@ -97,7 +108,7 @@ async function changeFacts(
     text: boundedCalendarMessage(
       'Calendar facts:',
       [
-        ...affected.map((e) => renderDays({ ...week, events: [e] })),
+        ...affected.map((e) => renderSingleEvent(e, week.days.length)),
         ...(touched.length
           ? [
               `Findings for ${touched.join(', ')}:`,
@@ -185,55 +196,89 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
   let timer: NodeJS.Timeout | undefined;
   let running = false;
   let flight: Promise<void> | undefined;
-  let again = false;
+  type RefreshReason = 'tick' | 'render' | 'placement';
+  let pending: RefreshReason = 'tick';
   let forceFull = false;
-  let placementChanged = false;
-  let renderChanged = false;
   let copies: readonly EventCopy[] | undefined;
   let calendars: readonly CalendarEntry[] = [];
   let fullDay: string | undefined;
-  let lastReadAt: string | undefined;
   let lastFullAt = 0;
   let writeVersion: string | undefined;
-  let publishedVersion: string | undefined;
+  let lastOwners: string | undefined;
+  let published: { readonly fingerprint: string; readonly view: WeekView } | undefined;
   const knownWrites = new Set<string>();
   // The assistant's own writes, whose notices no longer arrive. A cycle that fails rereads every day anyway.
   const ownChanges = new Map<string, { readonly calendarId: string; readonly eventId: string }>();
   const unsubscribe: (() => void)[] = [];
   const now = deps.now ?? (() => new Date());
 
-  async function publish(events: readonly EventCopy[], timeline: Timeline, at: Date, asOf: string) {
-    const today = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
+  async function publish(
+    events: readonly EventCopy[],
+    timeline: Timeline,
+    {
+      at,
+      asOf,
+      version,
+      owners,
+      idle,
+    }: {
+      at: Date;
+      asOf: string;
+      version: string;
+      owners: string;
+      idle: boolean;
+    },
+  ) {
+    const zone = zoneAt(timeline, at.getTime());
+    const today = dateString(wallClock(at.getTime(), zone ?? 'UTC'));
+    const { stores, sections } = await getDb().transaction(async () => ({
+      stores: await readCalendarStores(),
+      sections: await getManualSections(),
+    }));
+    if (owners !== digest(stores.profile.principal_emails))
+      throw new Error('Principal calendars changed during refresh');
+    const snapshot = await withLookTasks(stores);
+    const fingerprint = digest([snapshot, sections, timeline.version, today, zone, version]);
+    if (idle && published?.fingerprint === fingerprint) {
+      await writeWeekView(published.view, true);
+      return undefined;
+    }
     const week = await loadCalendarWeek(deps.calendar(), {
       ...windowFor(today, 8, timeline),
       timeline,
+      snapshot,
       eventSnapshot: events,
     });
-    const manual = await loadManualSections(timeline);
+    const manual = renderManualSections({
+      profile: snapshot.profile,
+      preferences: snapshot.preferences,
+      innerCircle: snapshot.people.filter((person) => person.level === 'inner-circle'),
+      timeline,
+      whereabouts: timeline,
+      sections,
+    });
     const view = renderWeekView(week, asOf, manual);
-    await writeWeekView(view, view.version === publishedVersion);
-    publishedVersion = view.version;
+    await writeWeekView(view, view.version === published?.view.version);
+    published = { fingerprint, view };
     return week;
   }
 
   async function readWindow(window: DerivationWindow): Promise<EventCopy[]> {
-    const values: EventCopy[] = [];
     const start = new Date(window.start).toISOString();
     const end = new Date(window.end).toISOString();
-    for (const calendar of calendars) {
-      const entries = await readCalendarCopies(deps.calendar(), calendar, 'principal', start, end);
-      if (entries !== undefined) values.push(...entries);
-    }
-    return values;
+    const entries = await mapConcurrentOrThrow(calendars, CALENDAR_CONCURRENCY, (calendar) =>
+      readCalendarCopies(deps.calendar(), calendar, 'principal', start, end),
+    );
+    return entries.flatMap((group) => group ?? []);
   }
 
-  async function cycle(): Promise<void> {
+  async function cycle(reason: RefreshReason): Promise<void> {
     if (!(await getMainAgentGroupId())) return;
     const at = now();
     const previous = copies;
     let current: CalendarChangeContext = {};
     try {
-      current = await read(at);
+      current = await read(at, reason);
     } catch (error) {
       // The settled notices are told below even so, and only a full read still sees the days they touched.
       forceFull = true;
@@ -243,20 +288,25 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
     }
   }
 
-  async function read(at: Date): Promise<CalendarChangeContext> {
+  async function read(at: Date, reason: RefreshReason): Promise<CalendarChangeContext> {
     let timeline = await loadTimeline();
+    const profile = await getGwsEaProfile();
+    const principal = principalRecognizer(profile.principal_emails);
+    const owners = digest(profile.principal_emails);
     const today = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
     const full =
       forceFull ||
       copies === undefined ||
+      owners !== lastOwners ||
       fullDay !== today ||
       at.getTime() - lastFullAt >= QUIET_REFRESH ||
       (calendars.some((calendar) => calendar.accessRole === 'freeBusyReader') &&
         at.getTime() - lastFullAt >= BUSY_REFRESH);
-    if ((placementChanged || renderChanged) && copies && lastReadAt) await publish(copies, timeline, at, lastReadAt);
-    renderChanged = false;
     const changes = await settledCalendarChanges(at);
     const version = await calendarWriteVersion();
+    if (reason !== 'tick' && copies && published && owners === lastOwners) {
+      await publish(copies, timeline, { at, asOf: published.view.asOf, version, owners, idle: false });
+    }
     const writes = version !== writeVersion ? await appliedCalendarWrites() : [];
     const own = [...ownChanges.values()];
     ownChanges.clear();
@@ -270,14 +320,13 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       windows.push(windowFor(first, Math.round((Date.parse(last) - Date.parse(first)) / DAY) + 1, timeline));
     };
     if (full) {
-      const profile = await getGwsEaProfile();
-      const principal = principalRecognizer(profile.principal_emails);
       calendars = (await deps.calendar().listCalendars()).filter((calendar) =>
         isPrincipalCalendar(calendar, principal),
       );
       if (!calendars.length) throw new Error('No principal calendars are available to refresh');
       windows.push(windowFor(today, 60, timeline));
     } else {
+      const details = new Map<string, { calendarId: string; eventId: string }>();
       for (const { calendarId, eventId } of [...changes.map(({ notice }) => notice), ...own]) {
         const calendar = calendars.find((entry) => entry.id === calendarId);
         if (!calendar || !isReadable(calendar)) continue;
@@ -285,8 +334,7 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
         affected(held && spanOf(held, timeline));
         for (const leg of timeline.legs.filter((leg) => leg.sourceEventId === eventId))
           affected({ start: leg.departure, end: leg.arrival });
-        const current = await deps.calendar().getEventDetail(calendarId, eventId);
-        affected(current && spanOf(current, timeline));
+        details.set(`${calendarId}\0${eventId}`, { calendarId, eventId });
       }
       for (const write of writes)
         if (!knownWrites.has(write.requestId)) {
@@ -294,13 +342,18 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
           affected(write.before ? spanOf(write.before, timeline) : undefined);
           affected({ start: Date.parse(write.affectedStart), end: Date.parse(write.affectedEnd) });
           if (calendars.some((calendar) => calendar.id === write.calendarId && isReadable(calendar))) {
-            const current = await deps.calendar().getEventDetail(write.calendarId, write.eventId);
-            affected(current && spanOf(current, timeline));
+            details.set(`${write.calendarId}\0${write.eventId}`, write);
           }
         }
-      if (placementChanged) windows.push(windowFor(today, 8, timeline));
+      const current = await mapConcurrentOrThrow(
+        [...details.values()],
+        CALENDAR_CONCURRENCY,
+        ({ calendarId, eventId }) => deps.calendar().getEventDetail(calendarId, eventId),
+      );
+      for (const event of current) affected(event && spanOf(event, timeline));
+      if (reason === 'placement') windows.push(windowFor(today, 8, timeline));
     }
-    let updated = [...(copies ?? [])];
+    let updated = copies ?? [];
     const reads = coalesced(windows);
     for (const window of reads) {
       const events = await readWindow(window);
@@ -312,14 +365,12 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
         ...events,
       ];
     }
-    placementChanged = false;
     if (full)
       updated = updated.filter((copy) => {
         const bounds = spanOf(copy.event, timeline);
         return bounds !== undefined && inWindow(bounds, windows[0]);
       });
     if (reads.length) {
-      const principal = principalRecognizer((await getGwsEaProfile()).principal_emails);
       const sourceWeek = await loadCalendarWeek(deps.calendar(), {
         start: Math.min(...reads.map((window) => window.start)),
         end: Math.max(...reads.map((window) => window.end)),
@@ -337,49 +388,60 @@ export function createWeekRefresher(deps: { readonly calendar: () => MeetingsCal
       );
       for (const window of reads)
         await syncDerivedStays(
+          profile.principal_emails,
           legs.filter((leg) => leg.departure < window.end && leg.arrival > window.start),
           window,
         );
       timeline = await loadTimeline();
     }
     const currentDay = dateString(wallClock(at.getTime(), zoneAt(timeline, at.getTime()) ?? 'UTC'));
-    const asOf = full ? at.toISOString() : (lastReadAt ?? at.toISOString());
-    const week = await publish(updated, timeline, at, asOf);
+    const asOf = full ? at.toISOString() : (published?.view.asOf ?? at.toISOString());
+    const week = await publish(updated, timeline, {
+      at,
+      asOf,
+      version,
+      owners,
+      idle: !full && !reads.length && !changes.length,
+    });
     copies = updated;
-    lastReadAt = asOf;
     if (full) {
       forceFull = false;
+      lastOwners = owners;
       fullDay = currentDay;
       lastFullAt = at.getTime();
     }
     for (const write of writes) knownWrites.add(write.requestId);
     writeVersion = version;
-    const noteWeek = reads.length
-      ? await loadCalendarWeek(deps.calendar(), {
-          start: Math.min(week.now, ...reads.map((window) => window.start)),
-          end: Math.max(windowFor(currentDay, 8, timeline).end, ...reads.map((window) => window.end)),
-          timeline,
-          eventSnapshot: updated,
-        })
-      : week;
+    const noteWeek =
+      reads.length && week
+        ? await loadCalendarWeek(deps.calendar(), {
+            start: Math.min(week.now, ...reads.map((window) => window.start)),
+            end: Math.max(windowFor(currentDay, 8, timeline).end, ...reads.map((window) => window.end)),
+            timeline,
+            eventSnapshot: updated,
+          })
+        : week;
     return { week: noteWeek, timeline };
   }
 
   function refresh(options: { readonly placementChanged?: boolean; readonly render?: boolean } = {}): Promise<void> {
-    placementChanged ||= options.placementChanged === true;
-    renderChanged ||= options.render === true;
-    if (flight) {
-      if (options.placementChanged || options.render) again = true;
-      return flight;
+    if (options.placementChanged) pending = 'placement';
+    else if (options.render && pending === 'tick') pending = 'render';
+    if (flight) return flight;
+    function claim(): RefreshReason {
+      const reason = pending;
+      pending = 'tick';
+      return reason;
     }
     flight = (async () => {
-      do {
-        again = false;
-        await cycle();
-      } while (again);
-    })().finally(() => {
-      flight = undefined;
-    });
+      try {
+        do {
+          await cycle(claim());
+        } while (pending !== 'tick');
+      } finally {
+        flight = undefined;
+      }
+    })();
     return flight;
   }
   function schedule(delay = INTERVAL): void {

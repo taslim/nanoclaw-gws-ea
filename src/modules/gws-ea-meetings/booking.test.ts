@@ -192,7 +192,7 @@ describe('outward availability in the principal’s days', () => {
       end: { dateTime: '2026-11-10T09:00:00Z', timeZone: 'Europe/Brussels' },
     };
     const legs = deriveLegs([flight]);
-    await syncDerivedStays(legs, {
+    await syncDerivedStays([PRINCIPAL], legs, {
       start: Date.parse('2026-11-01T00:00:00Z'),
       end: Date.parse('2026-11-30T00:00:00Z'),
     });
@@ -315,13 +315,22 @@ describe('outward availability in the principal’s days', () => {
     expect(JSON.stringify(answer)).not.toMatch(
       /Private record name|Private relationship basis|Private invitation|2026-09-01|old-private-meeting|copied@|body@/u,
     );
+    const history = vi.spyOn(calendar, 'listEventDetails');
+    const historyCalendars = () =>
+      history.mock.calls
+        .filter(([, start, end]) => Date.parse(end) - Date.parse(start) > 180 * 86_400_000)
+        .map(([id]) => id)
+        .sort();
     const booked = answerData(await reads.book({ ...BOOK, title: 'Morgan and Juno' }, emailSession, 'facts-book'));
+    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
+    history.mockClear();
     expect(booked.people).toEqual(answer.people);
     expect(booked.meeting_lengths).toEqual(answer.meeting_lengths);
     const moved = answerData(
       await reads.changeBooking({ booking: booked.booking, start: LATER }, emailSession, 'facts-move'),
     );
     expect(moved.people).toEqual(answer.people);
+    expect(historyCalendars()).toEqual([PRINCIPAL, TEAM].sort());
     expect(moved).toMatchObject({ organizer: 'the principal', move: 'change' });
     expect(JSON.stringify(moved)).not.toMatch(/Private record name|Private invitation|2026-09-01|copied@|body@/u);
     const chatAnswer = await reads.freeTime(RANGE, chatSession, 'chat-facts');
@@ -410,7 +419,7 @@ describe('outward availability in the principal’s days', () => {
       start: { dateTime: '2026-11-09T23:00:00Z', timeZone: 'America/Los_Angeles' },
       end: { dateTime: '2026-11-10T09:00:00Z', timeZone: 'Europe/Brussels' },
     };
-    await syncDerivedStays(deriveLegs([flight]), {
+    await syncDerivedStays([PRINCIPAL], deriveLegs([flight]), {
       start: Date.parse('2026-11-01T00:00:00Z'),
       end: Date.parse('2026-11-30T00:00:00Z'),
     });

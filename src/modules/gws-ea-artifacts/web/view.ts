@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { defaultTreeAdapter, html as htmlNamespace, parse, serialize } from 'parse5';
 import { artifactExecutableHtml, type ArtifactDocument } from '../document.js';
 
@@ -36,23 +37,32 @@ const LINK_HELPER = `function bindSources(){
 function choose(event){const anchor=event.target.closest?.('[data-artifact-source]');if(!anchor)return;if(event.type==='keydown'&&!['Enter',' '].includes(event.key))return;event.preventDefault();event.stopImmediatePropagation();parent.postMessage({type:'artifact-source',id:anchor.dataset.artifactSource},'*');}
 document.addEventListener('click',choose,true);document.addEventListener('keydown',choose,true);}
 bindSources();`;
+export interface ArtifactView extends Pick<ArtifactDocument, 'sources' | 'handlerHashes' | 'lang' | 'scripted'> {
+  readonly childParts: readonly string[];
+}
+
 /** A page without authored script may open its own ordinary links in a new tab. */
-function childSandbox(document: ArtifactDocument): string {
+function childSandbox(document: Pick<ArtifactDocument, 'scripted'>): string {
   return document.scripted ? 'allow-scripts' : 'allow-popups allow-popups-to-escape-sandbox';
 }
-function childPolicy(document: ArtifactDocument, scriptSource: string): string {
+function childPolicy(document: ArtifactView, scriptSource: string): string {
   return `default-src 'none'; script-src ${scriptSource}; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox ${childSandbox(document)}`;
 }
-export function renderArtifactChild(input: {
-  readonly document: ArtifactDocument;
-  readonly nonce: string;
-}): ArtifactHtmlResponse {
-  const { document, nonce } = input;
-  if (!/^[a-zA-Z0-9_-]{16,128}$/u.test(nonce)) throw new Error('Invalid artifact nonce.');
-  // Nothing to verify or swap: the page is complete as served and runs no script at all. Without script it
-  // cannot open a connection, and a connection allowlist here would also cut off the tabs its links open.
-  if (!document.scripted) return { body: document.staticHtml, headers: headers(childPolicy(document, "'none'")) };
-  const executable = artifactExecutableHtml(document, nonce);
+/** Keep only content. Every script nonce is inserted after authorization, at render time. */
+export function prepareArtifactView(document: ArtifactDocument): ArtifactView {
+  const { sources, handlerHashes, lang, scripted } = document;
+  return {
+    sources,
+    handlerHashes,
+    lang,
+    scripted,
+    childParts: scripted ? scriptedBody(document) : [document.staticHtml],
+  };
+}
+
+function scriptedBody(document: ArtifactDocument): string[] {
+  const marker = randomBytes(24).toString('base64url');
+  const { html: executable, scripts } = artifactExecutableHtml(document, marker);
   // The static notice stays hidden while a capable browser verifies isolation, so it never flashes there.
   const bootstrap = `(()=>{'use strict';${LINK_HELPER}
 const authored=${scriptJson(executable)};
@@ -69,12 +79,25 @@ try{observer=new ReportingObserver(reports=>{for(const report of reports){const 
   const html = parsed.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'html');
   const body = html?.childNodes.filter(defaultTreeAdapter.isElementNode).find((node) => node.tagName === 'body');
   if (!body) throw new Error('Artifact static document has no body.');
-  const script = defaultTreeAdapter.createElement('script', htmlNamespace.NS.HTML, [{ name: 'nonce', value: nonce }]);
+  const script = defaultTreeAdapter.createElement('script', htmlNamespace.NS.HTML, [{ name: 'nonce', value: marker }]);
   defaultTreeAdapter.insertText(script, bootstrap);
   defaultTreeAdapter.appendChild(body, script);
+  const parts = serialize(parsed).split(marker);
+  const expectedNonceCount = scripts + 1;
+  if (parts.length - 1 !== expectedNonceCount) throw new Error('Ambiguous artifact nonce positions.');
+  return parts;
+}
+
+export function renderArtifactChild(input: {
+  readonly document: ArtifactView;
+  readonly nonce: string;
+}): ArtifactHtmlResponse {
+  const { document, nonce } = input;
+  if (!/^[a-zA-Z0-9_-]{16,128}$/u.test(nonce)) throw new Error('Invalid artifact nonce.');
+  if (!document.scripted) return { body: document.childParts[0], headers: headers(childPolicy(document, "'none'")) };
   const handlers = document.handlerHashes.length ? ` 'unsafe-hashes' ${document.handlerHashes.join(' ')}` : '';
   return {
-    body: serialize(parsed),
+    body: document.childParts.join(nonce),
     headers: {
       ...headers(childPolicy(document, `'nonce-${nonce}'${handlers}`)),
       'connection-allowlist': ARTIFACT_CONNECTION_POLICY,
@@ -82,7 +105,7 @@ try{observer=new ReportingObserver(reports=>{for(const report of reports){const 
   };
 }
 export function renderArtifactViewer(input: {
-  readonly document: ArtifactDocument;
+  readonly document: ArtifactDocument | ArtifactView;
   readonly title: string;
   readonly childUrl: string;
   readonly nonce: string;

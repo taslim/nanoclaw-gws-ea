@@ -39,6 +39,7 @@ import {
   gwsEaMatterChatsMigration,
   gwsEaMatterPlanningMigration,
   gwsEaTimeAnchorsMigration,
+  gwsEaMatterOpenLoopChangedMigration,
 } from './migration.js';
 import { closeReportDurabilityMigration, closeRunsMigration, completeCloseRun, failCloseRun } from './close-runs.js';
 import { seedMain, mainSession, openClose } from './testing/main-conversation.js';
@@ -57,6 +58,7 @@ beforeEach(async () => {
     gwsEaMatterChatsMigration,
     gwsEaMatterPlanningMigration,
     gwsEaTimeAnchorsMigration,
+    gwsEaMatterOpenLoopChangedMigration,
     calendarWriteLogMigration,
     pendingCalendarChangesMigration,
     closeRunsMigration,

@@ -137,7 +137,7 @@ export function digest(value: unknown): string {
 }
 const timeKey = (time: DetailedEvent['start']): string =>
   time?.date ?? String(time?.dateTime ? Date.parse(time.dateTime) : '');
-const originalKey = (copy: EventCopy): string => {
+export const originalKey = (copy: EventCopy): string => {
   const event = copy.event;
   const identity = event.iCalUID ?? `${copy.calendarId}/${event.id ?? digest(event)}`;
   const occurrence = event.originalStartTime ?? (event.recurringEventId ? event.start : undefined);
@@ -167,71 +167,88 @@ export function inWindow(span: Span, window: Span): boolean {
   );
 }
 
-function personFact(
-  identity: string,
-  name: string | null,
-  input: WeekInput,
-  response: string | null = null,
-): InvolvedPerson {
-  const person = input.people.find(
-    (p) => p.id === identity || p.identities.some((i) => normalized(i) === normalized(identity)),
-  );
-  const keys = new Set([identity, ...(person?.identities ?? [])].map(normalized));
-  const stats = input.history?.find((s) => keys.has(normalized(s.identity)));
-  return {
-    identity,
-    name: name ?? person?.name ?? null,
-    personId: person?.id ?? null,
-    hasPeopleRecord: person !== undefined,
-    level: person?.level ?? 'unknown',
-    meetings: stats?.meetings ?? null,
-    lastMeeting: stats?.last_meeting ?? null,
-    response,
-  };
+const letterOrNumber = /[\p{L}\p{N}]/u;
+function mentions(text: string, key: string): boolean {
+  for (let at = text.indexOf(key); at >= 0; at = text.indexOf(key, at + 1)) {
+    const before = text[at - 1] ?? ' ';
+    const after = text[at + key.length] ?? ' ';
+    if (!letterOrNumber.test(before) && !letterOrNumber.test(after)) return true;
+  }
+  return false;
 }
-function involvement(event: DetailedEvent, input: WeekInput): Involvement {
-  const guests = (event.attendees ?? [])
-    .filter(
-      (a) =>
-        !a.resource && !a.email?.endsWith('@resource.calendar.google.com') && !isPrincipalAttendee(a, input.principal),
+
+function indexPeople(input: WeekInput) {
+  const firstNames = input.people.map((person) => normalized(person.name.split(/\s+/u)[0]));
+  const counts = new Map<string, number>();
+  for (const first of firstNames) counts.set(first, 1 + (counts.get(first) ?? 0));
+  const principalNames = new Set(input.principalNames.map(normalized));
+  const byId = new Map<string, PersonSummary>();
+  const byIdentity = new Map<string, PersonSummary>();
+  const candidates: { person: PersonSummary; keys: string[] }[] = [];
+  for (const [index, person] of input.people.entries()) {
+    byId.set(person.id, person);
+    for (const identity of person.identities) {
+      const key = normalized(identity);
+      if (!byIdentity.has(key)) byIdentity.set(key, person);
+    }
+    const name = normalized(person.name);
+    if (
+      principalNames.has(name) ||
+      person.identities.some((i) => i.startsWith('email:') && input.principal.has(i.slice(6)))
     )
-    .map((a) => personFact(`email:${a.email ?? ''}`, a.displayName ?? null, input, a.responseStatus ?? null));
-  if (
-    event.organizer?.email &&
-    event.organizer.self !== true &&
-    !input.principal.has(event.organizer.email) &&
-    !guests.some((g) => g.identity === `email:${event.organizer?.email}`)
-  )
-    guests.push(personFact(`email:${event.organizer.email}`, null, input));
-  const text = normalized(`${event.summary ?? ''}\n${event.description ?? ''}`);
-  const named = input.people
-    .filter(
-      (person) =>
-        !input.principalNames.some((n) => normalized(n) === normalized(person.name)) &&
-        !person.identities.some((i) => i.startsWith('email:') && input.principal.has(i.slice(6))) &&
-        !guests.some((g) => g.personId === person.id) &&
-        [
-          person.name,
-          ...(input.people.filter(
-            (p) => normalized(p.name.split(/\s+/u)[0]) === normalized(person.name.split(/\s+/u)[0]),
-          ).length === 1
-            ? [person.name.split(/\s+/u)[0]]
-            : []),
-          ...person.identities.map((i) => i.slice(i.indexOf(':') + 1)),
-        ].some((n) => {
-          const key = normalized(n);
-          let at = text.indexOf(key);
-          while (at >= 0) {
-            const before = text[at - 1] ?? ' ';
-            const after = text[at + key.length] ?? ' ';
-            if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) return true;
-            at = text.indexOf(key, at + 1);
-          }
-          return false;
-        }),
+      continue;
+    const first = firstNames[index];
+    const keys = [
+      name,
+      ...(counts.get(first) === 1 && first !== name ? [first] : []),
+      ...person.identities.map((i) => normalized(i.slice(i.indexOf(':') + 1))),
+    ];
+    candidates.push({ person, keys: keys.filter(Boolean) });
+  }
+  function fact(identity: string, name: string | null, response: string | null = null): InvolvedPerson {
+    const person = byId.get(identity) ?? byIdentity.get(normalized(identity));
+    const keys = input.history ? new Set([identity, ...(person?.identities ?? [])].map(normalized)) : undefined;
+    const stats = keys && input.history?.find((s) => keys.has(normalized(s.identity)));
+    return {
+      identity,
+      name: name ?? person?.name ?? null,
+      personId: person?.id ?? null,
+      hasPeopleRecord: person !== undefined,
+      level: person?.level ?? 'unknown',
+      meetings: stats?.meetings ?? null,
+      lastMeeting: stats?.last_meeting ?? null,
+      response,
+    };
+  }
+  function involvement(event: DetailedEvent): Involvement {
+    const guests = (event.attendees ?? [])
+      .filter(
+        (a) =>
+          !a.resource &&
+          !a.email?.endsWith('@resource.calendar.google.com') &&
+          !isPrincipalAttendee(a, input.principal),
+      )
+      .map((a) => fact(`email:${a.email ?? ''}`, a.displayName ?? null, a.responseStatus ?? null));
+    if (
+      event.organizer?.email &&
+      event.organizer.self !== true &&
+      !input.principal.has(event.organizer.email) &&
+      !guests.some((g) => g.identity === `email:${event.organizer?.email}`)
     )
-    .map((p) => personFact(p.identities[0] ?? p.id, p.name, input));
-  return { guests, named, linked: [] };
+      guests.push(fact(`email:${event.organizer.email}`, null));
+    const text = normalized(`${event.summary ?? ''}\n${event.description ?? ''}`);
+    const attending = new Set(guests.map((guest) => guest.personId));
+    const named: InvolvedPerson[] = [];
+    for (const { person, keys } of candidates) {
+      for (const key of keys) {
+        if (!mentions(text, key)) continue;
+        if (!attending.has(person.id)) named.push(fact(person.identities[0] ?? person.id, person.name));
+        break;
+      }
+    }
+    return { guests, named, linked: [] };
+  }
+  return { byId, fact, involvement };
 }
 function comparable(copy: EventCopy): string {
   const e = copy.event;
@@ -244,18 +261,33 @@ function comparable(copy: EventCopy): string {
     (e.attendees ?? []).map((a) => a.email).sort(),
   ]);
 }
+export function eventClock(event: DetailedEvent, span: Span, timeline: Timeline) {
+  const where = whereaboutsAt(timeline, span.start);
+  const zone = where.zone;
+  const day = event.start?.date ?? dateString(wallClock(span.start, zone ?? 'UTC'));
+  const lastDay =
+    event.start?.date && event.end?.date && event.end.date > event.start.date
+      ? dateString(wallClock(Date.parse(`${event.end.date}T00:00:00Z`) - 1, 'UTC'))
+      : day;
+  return { day, lastDay, zone, workingHoursZone: where.workingHoursZone, allDay: event.start?.date !== undefined };
+}
 function eventFrom(
   copies: readonly EventCopy[],
   input: WeekInput,
   openMatterEventRefs: ReadonlySet<string>,
+  people: ReturnType<typeof indexPeople>,
+  windows: readonly (Span & { readonly date: string })[],
 ): WeekEvent | undefined {
-  const copy = [...copies].sort(
-    (a, b) =>
-      Number(b.owner === 'principal') - Number(a.owner === 'principal') ||
-      Number(Boolean(a.freeBusyOnly)) - Number(Boolean(b.freeBusyOnly)) ||
-      a.calendarId.localeCompare(b.calendarId) ||
-      (a.event.id ?? '').localeCompare(b.event.id ?? ''),
-  )[0];
+  const copy =
+    copies.length === 1
+      ? copies[0]
+      : [...copies].sort(
+          (a, b) =>
+            Number(b.owner === 'principal') - Number(a.owner === 'principal') ||
+            Number(Boolean(a.freeBusyOnly)) - Number(Boolean(b.freeBusyOnly)) ||
+            a.calendarId.localeCompare(b.calendarId) ||
+            (a.event.id ?? '').localeCompare(b.event.id ?? ''),
+        )[0];
   const event = copy.event;
   const span = spanOf(event, input.timeline);
   if (!span) {
@@ -265,13 +297,11 @@ function eventFrom(
     });
     return undefined;
   }
-  const where = whereaboutsAt(input.timeline, span.start);
-  const zone = where.zone;
-  const day = event.start?.date ?? dateString(wallClock(span.start, zone ?? 'UTC'));
-  const lastDay =
-    event.start?.date && event.end?.date && event.end.date > event.start.date
-      ? dateString(wallClock(Date.parse(`${event.end.date}T00:00:00Z`) - 1, 'UTC'))
-      : day;
+  const clock = eventClock(event, span, input.timeline);
+  const visible = clock.allDay
+    ? clock.day <= windows[windows.length - 1].date && clock.lastDay >= windows[0].date
+    : windows.some((window) => inWindow(span, window));
+  if (!visible) return undefined;
   const id = event.id ?? digest([copy.calendarId, event]);
   const principalOrganizes =
     input.principal.has(event.organizer?.email) || (copy.owner === 'principal' && event.organizer?.self === true);
@@ -282,12 +312,8 @@ function eventFrom(
     calendarId: copy.calendarId,
     event,
     copies,
-    copiesDisagree: new Set(copies.map(comparable)).size > 1,
-    day,
-    lastDay,
-    zone,
-    workingHoursZone: where.workingHoursZone,
-    allDay: event.start?.date !== undefined,
+    copiesDisagree: copies.length > 1 && new Set(copies.map(comparable)).size > 1,
+    ...clock,
     busy:
       span.end > span.start &&
       (copy.owner === 'principal' ||
@@ -307,7 +333,7 @@ function eventFrom(
       copy.owner === 'principal'
         ? principalOrganizes
         : event.organizer?.self === true || event.organizer?.email === copy.calendarId,
-    involvement: involvement(event, input),
+    involvement: people.involvement(event),
     freeBusyOnly: copies.every((c) => c.freeBusyOnly === true),
     linkedToOpenMatter: copies.some(
       (c) =>
@@ -410,7 +436,7 @@ export function buildWeek(input: WeekInput): Week {
   }
   const windows = dates.map((date) => {
     const zone = zoneForDay(input.timeline, date) ?? 'UTC';
-    return { start: boundary(date, zone, 'start'), end: boundary(date, zone, 'end') };
+    return { date, start: boundary(date, zone, 'start'), end: boundary(date, zone, 'end') };
   });
   const firstDate = dates[0];
   const lastDate = dates[dates.length - 1];
@@ -424,11 +450,9 @@ export function buildWeek(input: WeekInput): Week {
         return slash > 0 ? `${l.reference.slice(0, slash).toLowerCase()}${l.reference.slice(slash)}` : l.reference;
       }),
   );
+  const people = indexPeople(input);
   const events = [...groups.values()]
-    .flatMap((c) => eventFrom(c, input, openMatterEventRefs) ?? [])
-    .filter((e) =>
-      e.allDay ? e.day <= lastDate && e.lastDay >= firstDate : windows.some((window) => inWindow(e, window)),
-    )
+    .flatMap((c) => eventFrom(c, input, openMatterEventRefs, people, windows) ?? [])
     .sort((a, b) => a.start - b.start || a.key.localeCompare(b.key));
   const matters: WeekMatter[] = input.matters
     .filter((m) => m.matter.open)
@@ -446,8 +470,8 @@ export function buildWeek(input: WeekInput): Week {
       const linked = matter.links
         .filter((l) => l.kind === 'person')
         .map((l) => {
-          const p = input.people.find((p) => p.id === l.reference);
-          return personFact(p?.identities[0] ?? l.reference, p?.name ?? null, input);
+          const p = people.byId.get(l.reference);
+          return people.fact(p?.identities[0] ?? l.reference, p?.name ?? null);
         });
       return {
         id: matter.id,
@@ -507,7 +531,11 @@ export function placeText(text: string, timeline: Timeline): string {
     timeline.legs.some((l) => l.departureZone === text);
   return recorded ? text : calendarText(text);
 }
-function presentedEvent(e: WeekEvent) {
+export type DisplayEvent = Pick<
+  WeekEvent,
+  'event' | 'key' | 'id' | 'calendarId' | 'start' | 'end' | 'zone' | 'allDay' | 'day' | 'lastDay' | 'copies'
+>;
+export function presentedEvent(e: DisplayEvent) {
   const event = e.event;
   return {
     key: e.key,

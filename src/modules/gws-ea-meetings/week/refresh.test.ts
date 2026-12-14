@@ -16,12 +16,18 @@ import {
   runMigrations,
 } from '../../../db/index.js';
 import { prepareInboundContent } from '../../../inbound-preparation.js';
-import { sessionDir } from '../../../session-manager.js';
+import { sessionDir, withMailboxSession } from '../../../session-manager.js';
+import { openMatter, recordLookTask } from '../../gws-ea-matters/db.js';
+import { addPrivateValue } from '../../gws-ea-privacy/db.js';
+import { addPerson } from '../../gws-ea-people/db.js';
+import { setSchedulingPreference } from '../../gws-ea-preferences/db.js';
+import * as model from './model.js';
+import * as views from './view.js';
 import '../../gws-ea-profile/index.js';
 import '../../gws-ea-manual/index.js';
 import '../../gws-ea-matters/index.js';
 import '../index.js';
-import { addPrincipalAddress, bindVerifiedPrincipalUser } from '../../gws-ea-profile/db.js';
+import { addPrincipalAddress, bindVerifiedPrincipalUser, removePrincipalAddress } from '../../gws-ea-profile/db.js';
 import * as mainNotes from '../../gws-ea-profile/main-note.js';
 import { upsertUser } from '../../permissions/db/users.js';
 import { addStay } from '../../gws-ea-whereabouts/db.js';
@@ -111,6 +117,13 @@ describe('the independent week refresher', () => {
     });
     await refresher.refresh();
     const written = fs.statSync(file()).ino;
+    const builds = vi.spyOn(model, 'buildWeek');
+    const renders = vi.spyOn(views, 'renderWeekView');
+    await getDb().run(
+      "INSERT INTO gws_ea_close_runs (id,session_id,scheduled_at,zone,timeline_version,state,started_at) VALUES ('open-close','close-system',?,'America/Los_Angeles','fixed','open',?)",
+      stamp,
+      stamp,
+    );
     await refresher.refresh();
     expect(fs.statSync(file()).ino).toBe(written);
     await createSession({
@@ -125,8 +138,191 @@ describe('the independent week refresher', () => {
       created_at: stamp,
     });
     await refresher.refresh();
-    expect(readView('conversation-c').version).toBe(readView().version);
+    expect(readView('conversation-c')).toEqual(readView());
+    expect(readView('close-system')).toEqual(readView());
+    expect(builds).not.toHaveBeenCalled();
+    expect(renders).not.toHaveBeenCalled();
     expect(fs.statSync(file()).ino).toBe(written);
+  });
+  it('invalidates on each native store and on a mailbox-only look move, with no new calendar read', async () => {
+    await refresher.refresh();
+    const render = vi.spyOn(views, 'renderWeekView');
+    const changed = async () => {
+      render.mockClear();
+      await refresher.refresh();
+      expect(render).toHaveBeenCalledTimes(1);
+      render.mockClear();
+      await refresher.refresh();
+      expect(render).not.toHaveBeenCalled();
+    };
+    const reads = vi.spyOn(calendar, 'listEventDetails');
+    await setManualSection('authority', 'Confirm before booking travel');
+    await changed();
+    expect(readView().manual.join(' ')).toContain('Confirm before booking travel');
+    await getDb().run("UPDATE gws_ea_profile SET principal_pronouns='they/them' WHERE singleton=1");
+    await changed();
+    expect(readView().manual.join(' ')).toContain('they/them');
+    await addPerson({
+      name: 'Ari Singh',
+      level: 'known',
+      identity: 'email:ari@ellery.example',
+      source: 'principal',
+      basis: 'Colleague',
+    });
+    await changed();
+    await addPrivateValue({ label: 'Office', kind: 'address', value: '102 Maple Street, San Francisco' });
+    await changed();
+    expect(JSON.stringify(readView())).not.toContain('102 Maple Street');
+    await setSchedulingPreference({
+      kind: 'meeting-length',
+      meetingKind: 'intro',
+      minutes: 20,
+      source: 'principal',
+      basis: 'Brief introductions',
+    });
+    await changed();
+    await addStay({
+      locality: 'Seattle',
+      zone: 'America/Los_Angeles',
+      start: '2026-10-09',
+      end: '2026-10-10',
+      source: 'said',
+      certainty: 'certain',
+    });
+    await changed();
+    const { matter } = await openMatter({ title: 'Workshop', openLoop: 'Book the room', links: [] });
+    await withMailboxSession('main', 'conversation-a', (box) =>
+      box.insertTask({
+        id: 'look',
+        seriesId: 'look',
+        status: 'paused',
+        processAfter: '2026-10-06T15:00:00.000Z',
+        recurrence: null,
+        content: '{"prompt":"look"}',
+      }),
+    );
+    await recordLookTask(matter.id, 'look');
+    await changed();
+    expect(readView().days[1].entries.some((e) => e.text.includes('Workshop'))).toBe(true);
+    // Paused so this test can move a look on a fixed fixture date, independent of SQLite's clock.
+    expect(
+      await withMailboxSession('main', 'conversation-a', (box) =>
+        box.updateTask('look', { processAfter: '2026-10-07T15:00:00.000Z' }),
+      ),
+    ).toBe(1);
+    await changed();
+    expect(readView().days[2].entries.some((e) => e.text.includes('Workshop'))).toBe(true);
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it('reads principal calendars and pending event details concurrently, without overlapping refresh cycles', async () => {
+    const second = 'second@ellery.example';
+    calendar.calendars.set(second, { id: second, dataOwner: principal, accessRole: 'reader' });
+    const seen: string[] = [];
+    const list = calendar.listEventDetails.bind(calendar);
+    vi.spyOn(calendar, 'listEventDetails').mockImplementation(async (...args) => {
+      seen.push('start ' + args[0]);
+      const result = await list(...args);
+      seen.push('end ' + args[0]);
+      return result;
+    });
+    await Promise.all([refresher.refresh(), refresher.refresh()]);
+    expect(seen.slice(0, 2)).toEqual(['start ' + principal, 'start ' + second]);
+    expect(seen).toHaveLength(4);
+    vi.spyOn(mainNotes, 'writeNoteForMain').mockResolvedValue('written');
+    for (const id of ['first', 'second']) {
+      await recordPendingCalendarChange(
+        id,
+        { calendarId: principal, eventId: id, change: 'cancelled' },
+        new Date('2026-10-05T06:58:00Z'),
+      );
+    }
+    const detail = calendar.getEventDetail.bind(calendar);
+    seen.length = 0;
+    vi.spyOn(calendar, 'getEventDetail').mockImplementation(async (...args) => {
+      seen.push('start ' + args[1]);
+      const result = await detail(...args);
+      seen.push('end ' + args[1]);
+      return result;
+    });
+    await refresher.refresh();
+    expect(seen.slice(0, 2)).toEqual(['start first', 'start second']);
+  });
+
+  it('rebuilds on an already recorded change of local clock even on the same day', async () => {
+    await addStay({
+      locality: 'Chicago',
+      zone: 'America/Chicago',
+      start: '2026-10-05T16:01:00Z',
+      end: '2026-10-05T18:00:00Z',
+      source: 'said',
+      certainty: 'certain',
+    });
+    let at = new Date('2026-10-05T16:00:00Z');
+    refresher = createWeekRefresher({ calendar: () => calendar, now: () => at });
+    await refresher.refresh();
+    const render = vi.spyOn(views, 'renderWeekView');
+    const list = vi.spyOn(calendar, 'listCalendars');
+    at = new Date('2026-10-05T16:01:00Z');
+    await refresher.refresh();
+    expect(render).toHaveBeenCalledTimes(1);
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('rechecks calendar authority when principal addresses change, even without an inbound notice', async () => {
+    await refresher.refresh();
+    const second = 'second@ellery.example';
+    calendar.calendars.set(second, { id: second, accessRole: 'reader' });
+    calendar.put({
+      id: 'additional',
+      calendarId: second,
+      summary: 'On second calendar',
+      start: { dateTime: '2026-10-05T12:00:00Z' },
+      end: { dateTime: '2026-10-05T13:00:00Z' },
+    });
+    await addPrincipalAddress(second);
+    await refresher.refresh();
+    expect(JSON.stringify(readView())).toContain('On second calendar');
+  });
+
+  it.each(['removed', 'replaced'])('never records a stay from a calendar %s during its read', async (change) => {
+    const removed = 'previous@ellery.example';
+    await addPrincipalAddress(removed);
+    calendar.calendars.set(removed, { id: removed, accessRole: 'reader' });
+    calendar.put({
+      calendarId: removed,
+      id: 'flight',
+      location: 'Brussels',
+      start: { dateTime: '2026-11-14T19:00:00Z', timeZone: 'America/Los_Angeles' },
+      end: { dateTime: '2026-11-15T07:00:00Z', timeZone: 'Europe/Brussels' },
+    });
+    const list = calendar.listEventDetails.bind(calendar);
+    const reads = vi.spyOn(calendar, 'listEventDetails').mockImplementation(async (...args) => {
+      if (args[0] === removed) {
+        await removePrincipalAddress(removed);
+        if (change === 'replaced') await addPrincipalAddress('new@ellery.example');
+      }
+      return list(...args);
+    });
+    await expect(refresher.refresh()).rejects.toThrow('Principal calendars changed');
+    expect(fs.existsSync(file())).toBe(false);
+    expect((await loadTimeline()).legs).toEqual([]);
+    reads.mockClear();
+    await refresher.refresh();
+    expect(reads.mock.calls.map(([calendarId]) => calendarId)).toEqual([principal]);
+    expect(readView().days).toHaveLength(8);
+  });
+
+  it('preserves a placement change queued in the middle of another calendar read', async () => {
+    let pass: Promise<void> | undefined;
+    const list = calendar.listEventDetails.bind(calendar);
+    const reads = vi.spyOn(calendar, 'listEventDetails').mockImplementationOnce(async (...args) => {
+      pass = refresher.refresh({ placementChanged: true });
+      return list(...args);
+    });
+    await refresher.refresh();
+    await pass;
+    expect(reads).toHaveBeenCalledTimes(2);
   });
   it('keeps the previous file and as-of time after a Google read failure', async () => {
     await refresher.refresh();

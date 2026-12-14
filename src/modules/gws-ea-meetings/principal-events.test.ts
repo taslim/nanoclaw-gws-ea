@@ -335,7 +335,7 @@ describe('create_event', () => {
 
     expect(created.message).toContain("to the principal's calendar at northwind.example:");
     expect(created.message).not.toContain(PRINCIPAL);
-    expect(listed).toHaveBeenCalledTimes(2);
+    expect(listed).toHaveBeenCalledTimes(1);
   });
 
   it('marks a calendar name supplied by Google as untrusted', async () => {
@@ -1580,6 +1580,7 @@ describe('calendar outcomes and findings', () => {
     failed.mockRestore();
   });
   it('moves a guest meeting over the observed version, reports guest response and Google notification choice, then checks both days', async () => {
+    const reads = vi.spyOn(calendar, 'listEventDetails');
     calendar.put(teamSync([PRINCIPAL_GUEST, { email: REMY, responseStatus: 'tentative' }]));
     const result = data(
       await send(main, 'change_event', {
@@ -1595,6 +1596,8 @@ describe('calendar outcomes and findings', () => {
     expect(result.message).toContain('Google notified');
     expect(result.message).toContain('2026-10-09');
     expect(result.message).toContain('2026-10-10');
+    const history = reads.mock.calls.filter(([, start, end]) => Date.parse(end) - Date.parse(start) > 180 * 86_400_000);
+    expect(history.map(([id]) => id).sort()).toEqual([PRINCIPAL, READ_ONLY].sort());
     expect(calendar.event(PRINCIPAL, 'teamsync01')?.start?.dateTime).toBe('2026-10-10T16:00:00.000Z');
     expect(calendar.writes).toMatchObject([{ op: 'patch', sendUpdates: 'all' }]);
     expect(consumeOwnCalendarChange(PRINCIPAL, 'teamsync01', new Date())).toBe(true);
@@ -2291,7 +2294,9 @@ it('forgets person handles from the durable write payload, split plan, outcome a
     basis: 'Morgan knows Remy.',
     identity: `email:${REMY}`,
   });
+  const { calendarWriteVersion } = await import('./week/write-log.js');
   await send(main, 'create_event', { ...FOCUS, title: 'Call with Remy', guests: [REMY] }, 'act-forget');
+  const before = await calendarWriteVersion();
   fs.mkdirSync(`${TEST_DIR}/secrets`, { mode: 0o700 });
   vi.stubEnv(GOOGLE_GRANT_FILE_ENV, `${TEST_DIR}/secrets/google-grant.json`);
   try {
@@ -2301,6 +2306,7 @@ it('forgets person handles from the durable write payload, split plan, outcome a
   }
   const rows = await getDb().all('SELECT * FROM gws_ea_calendar_write_log');
   expect(JSON.stringify(rows)).not.toContain(REMY);
+  expect(await calendarWriteVersion()).not.toBe(before);
 });
 
 it('preserves a finite recurrence count across an excluded date when splitting after it', async () => {
@@ -2480,6 +2486,90 @@ it('defaults days to exactly eight local dates when the clock changes during the
 });
 
 describe('days single-calendar filtering', () => {
+  it.each([false, true])(
+    'only reads sibling copies in the requested event interval (recurring %s)',
+    async (recurring) => {
+      const detail = {
+        ...teamSync([PRINCIPAL_GUEST]),
+        iCalUID: 'same-calendar-uid',
+        ...(recurring
+          ? { recurringEventId: 'series', originalStartTime: { dateTime: '2026-10-09T09:00:00-07:00' } }
+          : {}),
+      };
+      calendar.put(detail);
+      calendar.put({
+        ...detail,
+        id: 'family-copy',
+        calendarId: READ_ONLY,
+        ...(recurring ? { originalStartTime: { dateTime: '2026-10-09T16:00:00Z' } } : {}),
+      });
+      calendar.put({
+        ...detail,
+        id: 'another',
+        calendarId: READ_ONLY,
+        originalStartTime: { dateTime: '2026-10-10T16:00Z' },
+      });
+      calendar.put({ ...detail, id: 'not-principals', calendarId: COLLEAGUE_CALENDAR });
+      const listed = vi.spyOn(calendar, 'listEventDetails');
+      const queries = vi.spyOn(getDb(), 'all');
+      const result = data(await send(main, 'days', { event: detail.id, calendar: PRINCIPAL }));
+      expect(result.message).toContain('Team sync');
+      expect(result.message).toContain('Copy: event family-copy on calendar ' + READ_ONLY);
+      expect(result.message).not.toMatch(/another|not-principals/u);
+      expect(listed.mock.calls).toEqual([[READ_ONLY, '2026-10-08T16:00:00.000Z', '2026-10-10T16:30:00.000Z']]);
+      expect(queries.mock.calls.map(([sql]) => sql).join(' ')).not.toMatch(
+        /gws_ea_(?:matters|people|private_values|pref_working_hours)/u,
+      );
+    },
+  );
+
+  it('includes a moved non-overlapping sibling copy of the same occurrence while excluding other occurrences', async () => {
+    const detail = {
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'sync-1600',
+      iCalUID: 'shared-series-uid',
+      recurringEventId: 'series',
+      originalStartTime: { dateTime: '2026-10-09T16:00:00Z' },
+      start: { dateTime: '2026-10-09T16:00:00Z' },
+      end: { dateTime: '2026-10-09T16:30:00Z' },
+    };
+    calendar.put(detail);
+    calendar.put({
+      ...detail,
+      id: 'moved-copy',
+      calendarId: READ_ONLY,
+      start: { dateTime: '2026-10-09T17:00:00Z' },
+      end: { dateTime: '2026-10-09T17:30:00Z' },
+    });
+    calendar.put({
+      ...detail,
+      id: 'different-occurrence',
+      calendarId: READ_ONLY,
+      originalStartTime: { dateTime: '2026-10-09T18:00:00Z' },
+      start: { dateTime: '2026-10-09T18:00:00Z' },
+      end: { dateTime: '2026-10-09T18:30:00Z' },
+    });
+    const result = data(await send(main, 'days', { event: detail.id, calendar: PRINCIPAL }));
+    expect(result.message).toContain('Copy: event moved-copy on calendar ' + READ_ONLY);
+    expect(result.message).not.toContain('different-occurrence');
+  });
+
+  it('applies ignored-event prefixes to the event and its copies on a detail read', async () => {
+    const event = { ...teamSync([PRINCIPAL_GUEST]), iCalUID: 'same-uid' };
+    calendar.put(event);
+    calendar.put({ ...event, id: 'sync-copy', calendarId: READ_ONLY });
+    await setSchedulingPreference({
+      kind: 'ignored-events',
+      prefix: 'sync-',
+      source: 'principal',
+      basis: 'Ignore synced copies.',
+    });
+    const result = data(await send(main, 'days', { event: event.id, calendar: PRINCIPAL }));
+    expect(result.message).toContain('Team sync');
+    expect(result.message).not.toContain('sync-copy');
+    const ignored = data(await send(main, 'days', { event: 'sync-copy', calendar: READ_ONLY }));
+    expect(ignored.message).toMatch(/^0 events across 1 local days/u);
+  });
   it('scopes days to a named principal calendar, supports filter and export, and still merges when omitted', async () => {
     calendar.put({
       ...teamSync([PRINCIPAL_GUEST]),

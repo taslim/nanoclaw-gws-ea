@@ -1,12 +1,14 @@
 import { log } from '../../log.js';
 import { createHash } from 'node:crypto';
 import { forbidden, invalidArgs, type ActionAnswer } from '../../cli/delivery-action.js';
+import { getDb } from '../../db/connection.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { stageInboxFile } from '../../session-manager.js';
-import { getMatter, listOpenMatters } from '../gws-ea-matters/db.js';
+import { listOpenMatterDetails } from '../gws-ea-matters/db.js';
 import { findTasks } from '../gws-ea-matters/looks.js';
 import { listPeople } from '../gws-ea-people/db.js';
 import { listPrivateValues } from '../gws-ea-privacy/db.js';
-import { getSchedulingPreferenceValues } from '../gws-ea-preferences/db.js';
+import { getSchedulingPreferenceValues, ignoredEventPrefixes } from '../gws-ea-preferences/db.js';
 import { getGwsEaProfile, principalRecognizer } from '../gws-ea-profile/db.js';
 import { assistantAddresses } from '../gws-ea-inbox/runtime.js';
 import { isPrincipalCalendar, isReadable } from '../gws-ea-inbox/calendar-notifications.js';
@@ -22,7 +24,10 @@ import {
   buildWeek,
   calendarText,
   digest,
-  presentWeek,
+  eventClock,
+  originalKey,
+  presentedEvent,
+  type DisplayEvent,
   type EventCopy,
   type InvolvedPerson,
   type Week,
@@ -52,20 +57,48 @@ export interface CalendarWeekOptions {
   readonly start: number;
   readonly end: number;
   readonly timeline?: Timeline;
-  readonly shaping?: boolean;
+  readonly shaping?: boolean | ReturnType<typeof createCalendarFactTools>['peopleStats'];
+  readonly listedCalendars?: readonly CalendarEntry[];
+  readonly snapshot?: CalendarSnapshot;
   readonly eventSnapshot?: readonly EventCopy[];
   readonly additionalEvents?: readonly EventCopy[];
   readonly replaceEvent?: { readonly calendarId: string; readonly eventId: string };
 }
+export async function readCalendarStores() {
+  return {
+    profile: await getGwsEaProfile(),
+    preferences: await getSchedulingPreferenceValues(),
+    people: await listPeople(),
+    matters: await listOpenMatterDetails(),
+    privateValues: await listPrivateValues(),
+  };
+}
+
+/** Session mailboxes have their own locks. Read them only after releasing the central transaction. */
+export async function withLookTasks(stores: Awaited<ReturnType<typeof readCalendarStores>>) {
+  const ids = new Set(stores.matters.flatMap((m) => (m.look_task_id ? [m.look_task_id] : [])));
+  const tasks = ids.size ? await findTasks([...ids]) : undefined;
+  return {
+    ...stores,
+    matters: stores.matters.map((matter) => ({
+      matter,
+      checkInAt: matter.look_task_id ? (tasks?.get(matter.look_task_id)?.task.processAfter ?? null) : null,
+    })),
+  };
+}
+type CalendarSnapshot = Awaited<ReturnType<typeof withLookTasks>>;
+
+function localDayCount(start: number, end: number, timeline: Timeline): number {
+  const first = dateString(wallClock(start, zoneAt(timeline, start) ?? 'UTC'));
+  const last = dateString(wallClock(end - 1, zoneAt(timeline, end - 1) ?? 'UTC'));
+  return Math.max(1, Math.round((Date.parse(last) - Date.parse(first)) / DAY) + 1);
+}
+
 export async function loadCalendarWeek(calendar: MeetingsCalendarApi, options: CalendarWeekOptions): Promise<Week> {
-  const [timeline, profile, listed, preferences, people, summaries, privateValues] = await Promise.all([
+  const [timeline, { profile, preferences, people, matters, privateValues }, listed] = await Promise.all([
     options.timeline ?? loadTimeline(),
-    getGwsEaProfile(),
-    options.eventSnapshot ? Promise.resolve([]) : calendar.listCalendars(),
-    getSchedulingPreferenceValues(),
-    listPeople(),
-    listOpenMatters(),
-    listPrivateValues(),
+    options.snapshot ?? getDb().transaction(readCalendarStores).then(withLookTasks),
+    options.eventSnapshot ? [] : (options.listedCalendars ?? calendar.listCalendars()),
   ]);
   const principal = principalRecognizer(profile.principal_emails);
   const calendars = listed.filter((entry) => isPrincipalCalendar(entry, principal));
@@ -86,11 +119,6 @@ export async function loadCalendarWeek(calendar: MeetingsCalendarApi, options: C
         ),
       )
     ).flat();
-  const matterIds = summaries.flatMap((m) => [m.id, ...m.strands.map((s) => s.id)]);
-  const matters = (await Promise.all(matterIds.map(getMatter))).filter((m) => m !== undefined);
-  const tasks = await findTasks(matters.flatMap((m) => (m.look_task_id ? [m.look_task_id] : [])));
-  const first = dateString(wallClock(options.start, zoneAt(timeline, options.start) ?? 'UTC'));
-  const last = dateString(wallClock(options.end - 1, zoneAt(timeline, options.end - 1) ?? 'UTC'));
   const input: WeekInput = {
     now: options.start,
     timeline,
@@ -100,23 +128,23 @@ export async function loadCalendarWeek(calendar: MeetingsCalendarApi, options: C
       profile.principal_display_name,
       [profile.principal_first_name, profile.principal_last_name].filter(Boolean).join(' '),
     ].filter((n): n is string => Boolean(n)),
-    events: [
-      ...copies.filter(
-        (c) =>
-          !options.replaceEvent ||
-          c.calendarId !== options.replaceEvent.calendarId ||
-          c.event.id !== options.replaceEvent.eventId,
-      ),
-      ...(options.additionalEvents ?? []),
-    ],
+    events:
+      options.replaceEvent || options.additionalEvents
+        ? [
+            ...copies.filter(
+              (c) =>
+                !options.replaceEvent ||
+                c.calendarId !== options.replaceEvent.calendarId ||
+                c.event.id !== options.replaceEvent.eventId,
+            ),
+            ...(options.additionalEvents ?? []),
+          ]
+        : copies,
     preferences,
     people,
-    matters: matters.map((matter) => ({
-      matter,
-      checkInAt: matter.look_task_id ? (tasks.get(matter.look_task_id)?.task.processAfter ?? null) : null,
-    })),
+    matters,
     privateValues: Object.fromEntries(privateValues.map((v) => [v.id, v.value])),
-    dayCount: Math.max(1, Math.round((Date.parse(last) - Date.parse(first)) / DAY) + 1),
+    dayCount: localDayCount(options.start, options.end, timeline),
   };
   const week = buildWeek(input);
   if (!options.shaping) return week;
@@ -125,17 +153,22 @@ export async function loadCalendarWeek(calendar: MeetingsCalendarApi, options: C
     ...week.events.flatMap((e) => [...e.involvement.guests, ...e.involvement.named]),
     ...week.matters.flatMap((m) => m.involvement.linked),
   ];
+  const peopleById = new Map(people.map((person) => [person.id, person]));
   const emails = [
     ...new Set(
       involved
-        .flatMap((p) => [p.identity, ...(people.find((record) => record.id === p.personId)?.identities ?? [])])
+        .flatMap((p) => [p.identity, ...(p.personId ? (peopleById.get(p.personId)?.identities ?? []) : [])])
         .flatMap((identity) => (identity.startsWith('email:') ? (normalizeAddress(identity.slice(6)) ?? []) : [])),
     ),
   ].slice(0, MAX_PEOPLE_ASKED);
   if (emails.length === 0) return week;
   /* eslint-disable no-catch-all/no-catch-all -- an unavailable history is unknown, never zero meetings or a failed write */
   try {
-    const stats = await createCalendarFactTools({ calendar: () => calendar, timeline }).peopleStats({ people: emails });
+    const peopleStats =
+      typeof options.shaping === 'function'
+        ? options.shaping
+        : createCalendarFactTools({ calendar: () => calendar, timeline }).peopleStats;
+    const stats = await peopleStats({ people: emails });
     return buildWeek({
       ...input,
       history: stats.people.map((p) => ({ identity: p.identity, meetings: p.meetings, last_meeting: p.last_meeting })),
@@ -210,38 +243,37 @@ function filterEvents(events: readonly WeekEvent[], filter?: string): WeekEvent[
         .includes(filter.toLowerCase()),
   );
 }
+function eventLine(e: DisplayEvent): string {
+  const p = presentedEvent(e);
+  return [
+    e.allDay
+      ? `${e.day}${e.day === e.lastDay ? '' : ` to ${e.lastDay}`}, all day`
+      : `${p.start} to ${p.end} (${e.zone ?? 'zone unknown'})`,
+    `event ${e.id} on calendar ${e.calendarId}`,
+    ...e.copies.flatMap((copy) =>
+      copy.owner === 'principal' && copy.calendarId !== e.calendarId && copy.event.id
+        ? [`Copy: event ${copy.event.id} on calendar ${copy.calendarId}`]
+        : [],
+    ),
+    p.title,
+    ...(p.location ? [`Place: ${p.location}`] : []),
+    ...(p.description ? [`Notes: ${p.description}`] : []),
+    ...(p.creator ? [`Creator: ${p.creator.name ?? ''} ${p.creator.email ?? ''}`] : []),
+    `Organizer: ${p.organizer ?? 'not shown'}`,
+    ...(e.event.attendees ?? []).map(
+      (a) =>
+        `Attendee: ${calendarText(a.displayName ?? a.email ?? 'unknown')}${a.displayName && a.email ? ` ${calendarText(a.email)}` : ''}; ${responseWords(a.responseStatus)}${a.self ? ' (this calendar’s own response)' : ''}`,
+    ),
+  ].join('\n');
+}
+export function renderSingleEvent(e: DisplayEvent, days: number): string {
+  return boundedCalendarMessage(`1 events across ${days} local days.`, [eventLine(e)]);
+}
+
 /** Renders the week's events, each once, in the order and on the day the presented days place it. */
 export function renderDays(week: Week, filter?: string): string {
-  const shown = presentWeek(week);
   const selected = new Set(filterEvents(week.events, filter).map((e) => e.key));
-  const lines = week.days.flatMap((day, index) =>
-    day.events.flatMap((e, position) => {
-      if (!selected.delete(e.key)) return [];
-      const p = shown.days[index].events[position];
-      return [
-        [
-          e.allDay
-            ? `${e.day}${e.day === e.lastDay ? '' : ` to ${e.lastDay}`}, all day`
-            : `${p.start} to ${p.end} (${e.zone ?? 'zone unknown'})`,
-          `event ${e.id} on calendar ${e.calendarId}`,
-          ...e.copies.flatMap((copy) =>
-            copy.owner === 'principal' && copy.calendarId !== e.calendarId && copy.event.id
-              ? [`Copy: event ${copy.event.id} on calendar ${copy.calendarId}`]
-              : [],
-          ),
-          p.title,
-          ...(p.location ? [`Place: ${p.location}`] : []),
-          ...(p.description ? [`Notes: ${p.description}`] : []),
-          ...(p.creator ? [`Creator: ${p.creator.name ?? ''} ${p.creator.email ?? ''}`] : []),
-          `Organizer: ${p.organizer ?? 'not shown'}`,
-          ...(e.event.attendees ?? []).map(
-            (a) =>
-              `Attendee: ${calendarText(a.displayName ?? a.email ?? 'unknown')}${a.displayName && a.email ? ` ${calendarText(a.email)}` : ''}; ${responseWords(a.responseStatus)}${a.self ? ' (this calendar’s own response)' : ''}`,
-          ),
-        ].join('\n'),
-      ];
-    }),
-  );
+  const lines = week.days.flatMap((day) => day.events.flatMap((e) => (selected.delete(e.key) ? [eventLine(e)] : [])));
   return boundedCalendarMessage(`${lines.length} events across ${week.days.length} local days.`, lines);
 }
 // Async for its callers, which await it beside reads.
@@ -322,25 +354,57 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
         assistantAddresses(),
         deps.calendar().getEventDetail(calendarId, eventId),
       ]);
-      const owner = entry && ownerOf(entry, principalRecognizer(profile.principal_emails), assistant);
+      const principal = principalRecognizer(profile.principal_emails);
+      const owner = entry && ownerOf(entry, principal, assistant);
       if (!entry || !owner) throw forbidden('Read an event on a principal calendar or your own calendar.');
       if (!detail || detail.status === 'cancelled') return { message: 'That event is no longer on this calendar.' };
       const detailStart = dayBoundary(detail.start?.date ?? detail.start?.dateTime, 'event start', timeline, false);
       const detailEnd = detail.end?.date
         ? boundary(detail.end.date, zoneForDay(timeline, detail.end.date) ?? 'UTC', 'start')
         : instantOf(detail.end?.dateTime, 'event end');
-      const week = await loadCalendarWeek(deps.calendar(), {
-        start: detailStart,
-        end: detailEnd,
-        timeline,
-        additionalEvents: [{ calendarId, event: detail, owner }],
-        replaceEvent: { calendarId, eventId },
-      });
+      const dayCount = localDayCount(detailStart, detailEnd, timeline);
+      const prefixes = await ignoredEventPrefixes();
+      const ignored = (id?: string) => prefixes.some((prefix) => id?.startsWith(prefix));
+      if (ignored(eventId) || detailEnd < detailStart) return { message: `0 events across ${dayCount} local days.` };
+      const target: EventCopy = { calendarId, event: detail, owner };
+      const copies: EventCopy[] = [target];
+      if (detail.iCalUID) {
+        const siblings = (await deps.calendar().listCalendars()).filter(
+          (c) => c.id !== calendarId && isPrincipalCalendar(c, principal) && isReadable(c),
+        );
+        const occurrence = originalKey(target);
+        const results = await mapConcurrentOrThrow(siblings, 4, async (sibling) => {
+          const candidates = await readCalendarCopies(
+            deps.calendar(),
+            sibling,
+            'principal',
+            new Date(detailStart - DAY).toISOString(),
+            new Date(Math.max(detailStart + 1, detailEnd) + DAY).toISOString(),
+          );
+          return (candidates ?? []).filter(
+            (copy) =>
+              copy.event.iCalUID === detail.iCalUID &&
+              copy.event.status !== 'cancelled' &&
+              !ignored(copy.event.id) &&
+              originalKey(copy) === occurrence,
+          );
+        });
+        for (const result of results) copies.push(...result);
+      }
+      const span = { start: detailStart, end: detailEnd };
       return {
-        message: renderDays({
-          ...week,
-          events: week.events.filter((e) => e.id === eventId && e.calendarId === calendarId),
-        }),
+        message: renderSingleEvent(
+          {
+            ...span,
+            ...eventClock(detail, span, timeline),
+            key: `${calendarId}/${eventId}`,
+            id: eventId,
+            calendarId,
+            event: detail,
+            copies,
+          },
+          dayCount,
+        ),
       };
     }
     const calendarId = lineOf(content.calendar, 'calendar', 254);
@@ -374,7 +438,7 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
     const filter = lineOf(content.filter, 'filter', 200);
     if (flagOf(content.export, 'export')) {
       const selected = filterEvents(week.events, filter);
-      const rendered = selected.map((e) => renderDays({ ...week, events: [e] })).join('\n\n');
+      const rendered = selected.map((e) => renderSingleEvent(e, week.days.length)).join('\n\n');
       const key = createHash('sha256').update(requestId).digest('hex').slice(0, 24);
       const path = stageInboxFile(
         session.agent_group_id,

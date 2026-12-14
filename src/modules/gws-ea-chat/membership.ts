@@ -1,4 +1,5 @@
 import type { ChannelAdapter } from '../../channels/adapter.js';
+import { mapConcurrentOrThrow } from '../../gws-ea/concurrency.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { GoogleApiError, googleJson, type GoogleClientOptions } from '../gws-ea-inbox/gmail-api.js';
 import type { ChatHydrator } from './hydrate.js';
@@ -55,6 +56,7 @@ export function createChatMembershipReader(options: {
         `https://chat.googleapis.com/v1/${space}/members?${query.toString()}`,
       );
       if (!isRecord(page)) throw new Error('Google Chat returned unreadable memberships.');
+      const ids: string[] = [];
       for (const entry of Array.isArray(page.memberships) ? page.memberships : []) {
         const member = isRecord(entry) && isRecord(entry.member) ? entry.member : undefined;
         if (
@@ -66,8 +68,14 @@ export function createChatMembershipReader(options: {
           member.name === options.assistantUserId
         )
           continue;
-        members.push({ userId: member.name, name: await options.hydrator.displayName(member.name) });
+        ids.push(member.name);
       }
+      members.push(
+        ...(await mapConcurrentOrThrow(ids, 6, async (userId) => ({
+          userId,
+          name: await options.hydrator.displayName(userId),
+        }))),
+      );
       token = typeof page.nextPageToken === 'string' && page.nextPageToken ? page.nextPageToken : undefined;
     } while (token);
     return {

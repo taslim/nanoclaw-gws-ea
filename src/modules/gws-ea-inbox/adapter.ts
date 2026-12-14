@@ -159,6 +159,24 @@ export function createInbox(deps: InboxDeps): Inbox {
     },
   };
 
+  async function* readMessages(ids: readonly string[], reserved: ReadonlySet<string> | undefined, search: boolean) {
+    const width = search ? 1 : 6;
+    const pending = [...new Set(ids)].filter((id) => !reserved?.has(id));
+    for (let offset = 0; offset < pending.length; offset += width) {
+      const batch = pending.slice(offset, offset + width);
+      const reads = await Promise.allSettled(
+        batch.map(async (id) => {
+          if (await isSettled(id)) return undefined;
+          return { id, message: await deps.gmail.getMessage(id, 'full') };
+        }),
+      );
+      for (const read of reads) {
+        if (read.status === 'rejected') throw read.reason;
+        if (read.value) yield read.value;
+      }
+    }
+  }
+
   /** True when every message settled or was set aside. `limited` counts each sender against the hourly limit. */
   async function routeBatch(
     ids: readonly string[],
@@ -193,10 +211,7 @@ export function createInbox(deps: InboxDeps): Inbox {
       return 'set-aside';
     };
 
-    for (const id of ids) {
-      if (reserved?.has(id)) continue;
-      if (await isSettled(id)) continue;
-      const message = await deps.gmail.getMessage(id, 'full');
+    for await (const { id, message } of readMessages(ids, reserved, signInMode === 'search')) {
       if (!message) {
         await settleMessage(id, 'gone', at);
         continue;
