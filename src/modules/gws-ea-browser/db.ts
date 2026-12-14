@@ -117,6 +117,31 @@ export class BrowserStore {
 
   /** The live job of an errand from a group that may use the browser; its row is created on first use. */
   async jobForSession(session: Session, create = true): Promise<BrowserJob | undefined> {
+    if (session.thread_id && (await this.db.hasTable('gws_ea_browser_errands'))) {
+      const errand = await this.db.get<{
+        id: string;
+        thread_id: string;
+        browser_session_id: string | null;
+        source_agent_group_id: string;
+        controller: string;
+        created_at: string;
+        updated_at: string;
+      }>('SELECT * FROM gws_ea_browser_errands WHERE thread_id = ?', session.thread_id);
+      if (errand) {
+        if (!(await hasBrowserAccess(errand.source_agent_group_id))) return undefined;
+        if (errand.controller === 'cancelled' || errand.controller === 'completed') return undefined;
+        if (errand.browser_session_id !== null && errand.browser_session_id !== session.id) return undefined;
+        return {
+          id: errand.id,
+          thread_id: errand.thread_id,
+          browser_session_id: session.id,
+          source_agent_group_id: errand.source_agent_group_id,
+          cancelled: 0,
+          created_at: errand.created_at,
+          updated_at: errand.updated_at,
+        };
+      }
+    }
     return (await hasBrowserAccess(errandSource(session.thread_id))) ? this.errandJob(session, create) : undefined;
   }
 
@@ -146,6 +171,25 @@ export class BrowserStore {
       return undefined;
     if (create) {
       const now = new Date().toISOString();
+      if (await this.db.hasTable('gws_ea_browser_errands')) {
+        await this.db.run(
+          `INSERT INTO gws_ea_browser_errands (
+             id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+             title, goal, identity_context, mandate_json, mandate_revision,
+             controller, control_epoch, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, NULL, ?, ?, 'principal', ?, 1, 'agent', 1, ?, ?)
+           ON CONFLICT(thread_id) DO NOTHING`,
+          thread,
+          thread,
+          session.id,
+          source,
+          'Browser errand',
+          'Complete browser errand',
+          JSON.stringify({ spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] }),
+          now,
+          now,
+        );
+      }
       await this.db.run(
         `INSERT INTO gws_ea_browser_jobs(id,thread_id,browser_session_id,source_agent_group_id,created_at,updated_at)
          VALUES(?,?,?,?,?,?) ON CONFLICT(thread_id) DO NOTHING`,

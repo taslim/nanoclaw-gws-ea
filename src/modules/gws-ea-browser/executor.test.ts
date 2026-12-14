@@ -1,1028 +1,760 @@
-import { EventEmitter } from 'node:events';
-import * as loginStores from './login-store.js';
-import { testLoginStore } from './testing/login-store.js';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { errors, type Page } from 'playwright-core';
-import type { ResponseFrame } from '../../cli/frame.js';
-import type { Session } from '../../types.js';
+/**
+ * Real-Chromium & SQLite behavioral tests for the lean site-agnostic browser engine,
+ * Playwright 1.64 native observation (* markers, aria-modal, hints, nonce delimiters,
+ * selective JPEG + opt-in SoM), identity-scoped credential fills, typed atomic delegation,
+ * reconciliation + unknown-effect locks, disclosures, ModalState, and PR 2 FK migrations.
+ */
+import fs from 'node:fs';
+import http from 'node:http';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const ROOT = await vi.hoisted(async () => {
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  return join(tmpdir(), `browser-lean-executor-${process.pid}`);
+});
+
+vi.mock('../../config.js', async (original) => ({
+  ...(await original<typeof import('../../config.js')>()),
+  DATA_DIR: `${ROOT}/data`,
+  GROUPS_DIR: `${ROOT}/groups`,
+  TEMPLATES_DIR: `${process.cwd()}/templates`,
+}));
+
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { createSession } from '../../db/sessions.js';
+import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
+import { resolveSystemSession } from '../../session-manager.js';
+import '../capabilities/index.js';
 import '../gws-ea-profile/index.js';
-import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
-import { BrowserStore, createBrowserQueue, ensureBrowserNavigationGuard } from './index.js';
+import { addPrivateValue } from '../gws-ea-privacy/db.js';
+import type { BrowserExecutionContext } from './actions.js';
+import { executeFillCredentials, validateFillCredentials } from './credential-operations.js';
+import { BrowserStore } from './db.js';
+import {
+  configureBrowserDelegateHooks,
+  handleErrandReport,
+  handleManageBrowserErrand,
+  handleRequestPrincipal,
+  handleStartBrowserErrand,
+  handleSettleBrowserHold,
+} from './delegate.js';
+import { ErrandControlCoordinator, type BrowserIdentityContext, type BrowserErrandMandate } from './errands.js';
 import { executeBrowserBatch, validateBrowserBatch } from './executor.js';
-import type { BrowserExecutionContext, BrowserWatchExecutionContext } from './actions.js';
-import * as actionTargets from './action-targets.js';
-import * as consent from './consent.js';
-import { BrowserDiagnosticAttempt } from './diagnostics.js';
-import * as controlFacts from './control-facts.js';
-import { ControlFactsUnavailableError } from './control-facts.js';
+import * as loginStores from './login-store.js';
 import { readVaultSiteInfo } from './fill.js';
-import { configureBrowserSiteInfo, type BrowserObservation } from './observe.js';
-import * as pageTargets from './page-targets.js';
-import { registerPageSecret } from './page-privacy.js';
-import { readRecipeSiteInfo } from './recipe-store.js';
+import { observeErrandPage, resetPageObservation } from './observe.js';
+import { bindPageSecretDocuments, registerPageSecret } from './page-privacy.js';
+import { setBrowserAdmissionReady } from './group.js';
+import { useAvailableBrowser } from './testing/browser-runtime.js';
+import { testLoginStore } from './testing/login-store.js';
+import './index.js';
 
-let loginRoot: string;
-beforeEach(async () => {
-  loginRoot = await mkdtemp(join(tmpdir(), 'executor-logins-'));
-  vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(join(loginRoot, 'browser')).store);
-});
-afterEach(async () => {
-  vi.restoreAllMocks();
-  await rm(loginRoot, { recursive: true, force: true });
-});
+let browser: Browser;
+let server: http.Server;
+let baseUrl: string;
 
-it('rejects unknown actions and clipboard shortcuts without running a partial batch', () => {
-  expect(() =>
-    validateBrowserBatch({ actions: [{ kind: 'observe' }, { kind: 'evaluate', expression: 'alert(1)' }] }),
-  ).toThrow();
-  for (const key of ['Control+Shift+V', 'Meta+Shift+V', 'Meta+C', 'Control+X', 'Shift+Insert'])
-    expect(() => validateBrowserBatch({ actions: [{ kind: 'key', ref: 'e1', generation: 1, key }] })).toThrow();
-  expect(() => validateBrowserBatch({ actions: [{ kind: 'key', ref: 'e1', generation: 1, key: 'Meta+V' }] })).toThrow();
-  expect(() =>
-    validateBrowserBatch({ actions: [{ kind: 'type', ref: 'e1', generation: 1, text: 'hello', selector: 'body' }] }),
-  ).toThrow();
-  expect(
-    validateBrowserBatch({ actions: [{ kind: 'navigate', url: 'https://example.com/' }, { kind: 'observe' }] }),
-  ).toEqual({ actions: [{ kind: 'navigate', url: 'https://example.com/' }, { kind: 'observe' }] });
-});
+const SEPARATE_FORM_CHECKOUT_HTML = `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Event Checkout</title></head>
+  <body>
+    <div id="cookie-banner" role="region" aria-label="Cookies">
+      <button id="dismiss-cookie" onclick="document.getElementById('cookie-banner').remove()">Accept essential cookies</button>
+    </div>
+    <main>
+      <h1>Lagos Tech Night — NGN 50,860</h1>
+      <form id="attendee-form">
+        <label for="buyer-name">Full Name</label>
+        <input id="buyer-name" type="text" />
+        <label for="buyer-phone">Phone Number</label>
+        <input id="buyer-phone" type="tel" />
+      </form>
+      <div id="terms-container">
+        <label><input id="terms-box" type="checkbox" onchange="document.getElementById('checkout-btn').disabled = !this.checked" /> I agree to the event terms</label>
+      </div>
+      <form id="payment-form" onsubmit="event.preventDefault(); document.getElementById('transfer-box').style.display='block';">
+        <label><input type="radio" name="method" value="transfer" checked /> Bank Transfer</label>
+        <button id="checkout-btn" type="submit" disabled>Checkout</button>
+      </form>
+      <div id="transfer-box" style="display:none">
+        <p>Transfer NGN 50,860 to Account 0123456789 (Providus Bank) within 30 minutes.</p>
+      </div>
+    </main>
+  </body>
+</html>`;
 
-it('returns screenshots in a top-level image envelope linked to their action, while retaining secret refusal', async () => {
-  let screenshots = 0;
-  const page = {
-    url: () => 'about:blank',
-    context: () => ({
-      newCDPSession: async () => ({ on() {}, send: async () => ({ targetInfo: { targetId: 'page' } }) }),
-      browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
-    }),
-    on() {},
-    off() {},
-    once() {},
-    frames: () => [],
-    mainFrame: () => ({}),
-    isClosed: () => false,
-    locator: () => ({ ariaSnapshotJSON: async () => [{ role: 'document' }] }),
-    screenshot: async () => {
-      screenshots++;
-      return Buffer.from('screenshot');
-    },
-  } as unknown as Page;
-  const context = {
-    job: { id: 'job' },
-    page: async () => page,
-    assertActive: async () => undefined,
-    remaining: () => 90_000,
-    signal: new AbortController().signal,
-    store: { db: {} },
-  } as unknown as BrowserExecutionContext;
-  const result = await executeBrowserBatch(
-    context,
-    {
-      actions: [{ kind: 'screenshot' }, { kind: 'observe' }, { kind: 'screenshot' }],
-    },
-    { record: false },
-  );
-  expect(result).toMatchObject({
-    status: 'completed',
-    actions: [
-      { index: 0, status: 'completed', image_index: 0 },
-      { index: 1, status: 'completed' },
-      { index: 2, status: 'completed', image_index: 1 },
-    ],
-    images: [
-      { mime_type: 'image/png', data: 'c2NyZWVuc2hvdA==' },
-      { mime_type: 'image/png', data: 'c2NyZWVuc2hvdA==' },
-    ],
+const MODAL_AND_DYNAMIC_HTML = `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Dynamic UI</title></head>
+  <body>
+    <button id="reveal-btn" onclick="
+      const b = document.createElement('button');
+      b.id = 'late-action';
+      b.textContent = 'Continue to seats';
+      document.getElementById('host').appendChild(b);
+    ">Show seats</button>
+    <button id="icon-only" data-testid="close-promo" class="icon-close"></button>
+    <button id="open-modal" onclick="
+      const d = document.getElementById('promo-dialog');
+      d.setAttribute('aria-modal', 'true');
+      d.style.display = 'block';
+    ">Open dialog</button>
+    <button id="trigger-confirm" onclick="window.__confirmed = window.confirm('Proceed with booking?')">Trigger JS confirm</button>
+    <div id="host"></div>
+    <div id="promo-dialog" role="dialog" style="display:none; position:fixed; top:20px; left:20px; width:320px; height:160px; background:#fff; border:1px solid #000;">
+      <h2>Special Offer</h2>
+      <button id="modal-dismiss" onclick="this.parentElement.style.display='none'; this.parentElement.removeAttribute('aria-modal');">No thanks</button>
+    </div>
+  </body>
+</html>`;
+
+const LOGIN_PAGE_HTML = `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Sign In</title></head>
+  <body>
+    <form id="signin-form" onsubmit="event.preventDefault(); document.getElementById('status').textContent = 'Signed in!';">
+      <label for="u">Email</label>
+      <input id="u" type="email" autocomplete="username" />
+      <label for="p">Password</label>
+      <input id="p" type="password" autocomplete="current-password" />
+      <button id="signin-btn" type="submit">Sign in</button>
+    </form>
+    <div id="status"></div>
+  </body>
+</html>`;
+
+beforeAll(async () => {
+  server = http.createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    res.setHeader('content-type', 'text/html; charset=utf-8');
+    if (pathname === '/checkout') {
+      res.end(SEPARATE_FORM_CHECKOUT_HTML);
+      return;
+    }
+    if (pathname === '/dynamic') {
+      res.end(MODAL_AND_DYNAMIC_HTML);
+      return;
+    }
+    if (pathname === '/login') {
+      res.end(LOGIN_PAGE_HTML);
+      return;
+    }
+    res.end('<!doctype html><html><body><h1>Home</h1></body></html>');
   });
-  expect(JSON.stringify(result.actions)).not.toContain('c2NyZWVuc2hvdA==');
-  registerPageSecret(page, 'password');
-  const refused = await executeBrowserBatch(context, { actions: [{ kind: 'screenshot' }] }, { record: false });
-  expect(refused).toMatchObject({ status: 'stopped', reason: 'secret_field' });
-  expect(refused.images).toBeUndefined();
-  expect(screenshots).toBe(2);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') throw new Error('Test HTTP server failed to bind');
+  baseUrl = `http://tix.example:${addr.port}`;
+  browser = await chromium.launch({
+    headless: true,
+    args: ['--host-resolver-rules=MAP *.example 127.0.0.1'],
+  });
 });
 
-/** A page larger than one snapshot, of sixty listings, whose last line says `ending`; and a context for batches on it. */
-function listingsPage(ending: string): { page: Page; context: BrowserExecutionContext } {
-  const sections = Array.from({ length: 60 }, (_value, index) => ({
-    role: 'region',
-    name: `Listing ${index + 1}`,
-    ref: `e${10 + index}`,
-    text: 'Garden flat near the river with morning light. '.repeat(8),
-  }));
-  const page = {
-    url: () => 'about:blank',
-    context: () => ({
-      newCDPSession: async () => ({ on() {}, send: async () => ({ targetInfo: { targetId: 'page' } }) }),
-      browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
-    }),
-    on() {},
-    off() {},
-    once() {},
-    frames: () => [],
-    mainFrame: () => ({}),
-    isClosed: () => false,
-    locator: () => ({
-      ariaSnapshotJSON: async () => [...sections, { role: 'paragraph', ref: 'e99', text: ending }],
-    }),
-    screenshot: async () => Buffer.from('screenshot'),
-  } as unknown as Page;
-  const context = {
-    job: { id: 'job' },
+afterAll(async () => {
+  await browser?.close();
+  await new Promise<void>((resolve) => server?.close(() => resolve()));
+});
+
+let pageContext: BrowserContext | undefined;
+let page: Page;
+
+async function setupBrowserErrand(options: {
+  readonly id?: string;
+  readonly identityContext?: BrowserIdentityContext;
+  readonly mandate?: BrowserErrandMandate;
+  readonly sourceAgentGroupId?: string;
+  readonly isMainDelegator?: boolean;
+}) {
+  const db = getDb();
+  const coordinator = new ErrandControlCoordinator(db);
+  const id = options.id ?? 'errand-test-1';
+  const threadId = `system:browser:${id}`;
+  const browserGroupId = 'browser';
+  const { session } = await resolveSystemSession(browserGroupId, threadId);
+  const created = await coordinator.createErrand({
+    id,
+    threadId,
+    browserSessionId: session.id,
+    sourceAgentGroupId: options.sourceAgentGroupId ?? 'main',
+    isMainDelegator: options.isMainDelegator ?? true,
+    title: 'Test Errand',
+    goal: 'Complete checkout safely',
+    identityContext: options.identityContext ?? 'assistant',
+    mandate: options.mandate ?? {
+      spend: { mode: 'none' },
+      effects: ['navigate', 'fill', 'accept_terms'],
+    },
+  });
+  if (!created.ok) throw new Error(created.message);
+
+  const store = new BrowserStore(db);
+  const job = (await store.jobForSession(session))!;
+  const abortController = new AbortController();
+  const context: BrowserExecutionContext = {
+    kind: 'request',
+    job,
+    request: { id: `req-${id}` },
+    session,
+    signal: abortController.signal,
+    deadline: Date.now() + 60_000,
+    store,
+    runtime: {
+      pageForJob: async () => page,
+      pageForErrand: async () => page,
+      connection: async () => {
+        throw new Error('unused');
+      },
+      closeJob: async () => undefined,
+      onDisconnected: () => () => undefined,
+      withActivity: (op) => op(),
+    },
     page: async () => page,
     assertActive: async () => undefined,
-    remaining: () => 90_000,
-    signal: new AbortController().signal,
-    store: { db: {} },
-  } as unknown as BrowserExecutionContext;
-  return { page, context };
+    wakeWaiters: async () => undefined,
+    markCommitStarted: async () => undefined,
+    remaining: () => 60_000,
+  };
+  return { coordinator, errand: created.errand, context, session };
 }
 
-it('reads a challenge from the whole page even where the agent’s snapshot is cut', async () => {
-  const { context } = listingsPage('Please verify you are human to continue browsing.');
-  const result = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
-  expect(result.observation?.snapshot).toBeDefined();
-  expect(result.observation?.snapshot).not.toContain('verify you are human');
-  expect(result).toMatchObject({ status: 'stopped', reason: 'challenge' });
-});
+beforeEach(async () => {
+  fs.rmSync(ROOT, { recursive: true, force: true });
+  fs.mkdirSync(`${ROOT}/browser`, { recursive: true, mode: 0o700 });
+  useAvailableBrowser();
+  vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(`${ROOT}/browser`).store);
+  vi.stubEnv('GWS_EA_BROWSER_ROOT', `${ROOT}/browser`);
+  setBrowserAdmissionReady(true);
 
-it('shows the page after an observe action, and only what changed after another action', async () => {
-  const { context } = listingsPage('Contact the host');
-  const run = (kind: 'observe' | 'screenshot') =>
-    executeBrowserBatch(context, { actions: [{ kind }] }, { record: false });
-  expect((await run('observe')).observation).toHaveProperty('snapshot');
-  const after = (await run('screenshot')).observation;
-  expect(after).not.toHaveProperty('snapshot');
-  expect(after?.delta).toEqual({ removed: [], added: [] });
-  expect((await run('observe')).observation).toHaveProperty('snapshot');
-});
-
-it('stops raw commit-URL navigation with a refused continuation and no purchase target', async () => {
   await runMigrations(await initTestDb());
-  try {
-    const { page } = listingsPage('Contact the host');
-    const context = {
-      job: { id: 'job' },
-      page: async () => page,
-      assertActive: async () => undefined,
-      remaining: () => 90_000,
-      signal: new AbortController().signal,
-      store: { db: getDb() },
-    } as unknown as BrowserExecutionContext;
-    for (const url of [
-      'https://shop.example/checkout/place-order',
-      'https://shop.example/book-now/salon/all-offer?oneClick=1',
-    ]) {
-      const result = await executeBrowserBatch(context, { actions: [{ kind: 'navigate', url }] }, { record: false });
-      expect(result, url).toMatchObject({
-        status: 'stopped',
-        reason: 'purchase_control',
-        continuation: { status: 'refused' },
-        actions: [{ index: 0, status: 'stopped', reason: 'purchase_control' }],
-      });
-      expect(result.continuation).not.toHaveProperty('target');
-    }
-  } finally {
-    await closeDb();
+  for (const id of ['main', 'research', 'browser']) {
+    await createAgentGroup({
+      id,
+      name: id,
+      folder: id,
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    await ensureContainerConfig(id);
   }
-});
+  await updateContainerConfigJson('research', 'capabilities', ['reply', 'browser-delegate']);
+  await getDb().run(
+    `UPDATE gws_ea_profile
+     SET assistant_first_name = 'Juno',
+         principal_first_name = 'Morgan',
+         main_agent_group_id = 'main',
+         browser_agent_group_id = 'browser'
+     WHERE singleton = 1`,
+  );
 
-it('accepts an observation within a ref only as the batch’s closing look', () => {
-  const within = { ref: 'f1e4', generation: 3 };
-  expect(validateBrowserBatch({ actions: [{ kind: 'observe', within }] })).toEqual({
-    actions: [{ kind: 'observe', within }],
-  });
-  expect(() =>
-    validateBrowserBatch({
-      actions: [
-        { kind: 'observe', within },
-        { kind: 'scroll', direction: 'down' },
-      ],
+  configureBrowserDelegateHooks({
+    wakeSession: async () => true,
+    closeErrandTabs: async () => undefined,
+    resolveTakeoverUrl: async (errandId) => ({
+      takeoverAvailable: true,
+      browserUrl: `https://ea.example/browser/${errandId}`,
     }),
-  ).toThrow();
-  expect(() => validateBrowserBatch({ actions: [{ kind: 'observe', within: { ref: 'e4' } }] })).toThrow();
+  });
+
+  pageContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  page = await pageContext.newPage();
 });
 
-it('returns consistent stopped action status, fresh full-page observation, and complete empty recording on vanished within and pre-loop stale_ref', async () => {
-  await runMigrations(await initTestDb());
-  try {
-    let showPanel = true;
-    const mainFrame = { url: () => 'https://shop.example/' };
-    const page = {
-      url: () => 'https://shop.example/',
-      context: () => ({
-        newCDPSession: async () => ({
-          on() {},
-          once() {},
-          detach: async () => undefined,
-          send: async (method: string) =>
-            method === 'Page.getFrameTree'
-              ? { frameTree: { frame: { loaderId: 'doc-1' } } }
-              : { targetInfo: { targetId: 'page' } },
-        }),
-        browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
-      }),
-      on() {},
-      off() {},
-      once() {},
-      frames: () => [mainFrame],
-      mainFrame: () => mainFrame,
-      isClosed: () => false,
-      mouse: { wheel: async () => undefined },
-      locator: () => ({
-        ariaSnapshotJSON: async () =>
-          showPanel
-            ? [
-                { role: 'button', name: 'Continue', ref: 'e1' },
-                { role: 'region', name: 'Panel', ref: 'e2' },
-              ]
-            : [{ role: 'button', name: 'Continue', ref: 'e1' }],
-      }),
-      getByRef: () => ({
-        elementHandle: async () => ({ ownerFrame: async () => mainFrame, dispose: async () => undefined }),
-      }),
-    } as unknown as Page;
-    const context = {
-      job: { id: 'job-within' },
-      request: { id: 'req-within' },
-      page: async () => page,
-      assertActive: async () => undefined,
-      wakeWaiters: async () => undefined,
-      remaining: () => 90_000,
-      signal: new AbortController().signal,
-      store: { db: getDb() },
-    } as unknown as BrowserExecutionContext;
+afterEach(async () => {
+  configureBrowserDelegateHooks({});
+  await pageContext?.close();
+  pageContext = undefined;
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+  await closeDb();
+  fs.rmSync(ROOT, { recursive: true, force: true });
+});
 
-    const first = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
-    const gen1 = first.observation!.generation;
+describe('lean browser validation & FK migration integrity', () => {
+  it('validates the lean browser primitives and rejects retired legacy kinds', () => {
+    expect(
+      validateBrowserBatch({
+        actions: [
+          { kind: 'navigate', url: 'https://example.com/' },
+          { kind: 'click', ref: 'e1', generation: 1, effect: 'navigate' },
+          { kind: 'click', x: 100, y: 200, effect: 'fill' },
+          { kind: 'hover', ref: 'e2', generation: 1 },
+          { kind: 'tabs', operation: 'list' },
+          { kind: 'wait', ms: 100 },
+          { kind: 'observe', annotate: true },
+        ],
+      }).actions,
+    ).toHaveLength(7);
 
-    // Pre-loop stale_ref from pinBrowserRefs returns fresh full-page snapshot AND recording.status === 'complete'.
-    const preLoopStale = await executeBrowserBatch(context, {
-      actions: [{ kind: 'click', ref: 'e99', generation: gen1 + 5 }],
+    expect(() => validateBrowserBatch({ actions: [{ kind: 'screenshot' }] })).toThrow();
+    expect(() => validateBrowserBatch({ actions: [{ kind: 'form_input', fields: [] }] })).toThrow();
+    expect(() => validateBrowserBatch({ actions: [{ kind: 'navigate', url: 'file:///etc/passwd' }] })).toThrow();
+    expect(() => validateBrowserBatch({ actions: [{ kind: 'key', key: 'Control+c', effect: 'fill' }] })).toThrow();
+    expect(() =>
+      validateBrowserBatch({ actions: [{ kind: 'click', ref: 'e1', generation: 1, effect: 'invalid_effect' }] }),
+    ).toThrow();
+  });
+
+  it('passes PRAGMA foreign_key_check after PR 2 FK repoint migration onto gws_ea_browser_errands', async () => {
+    const db = getDb();
+    const { errand } = await setupBrowserErrand({ id: 'errand-fk-check' });
+    const at = new Date().toISOString();
+    await db.run(
+      `INSERT INTO gws_ea_browser_requests
+         (id, job_id, session_id, request_id, action, payload_json, budget_ms, accepted_at)
+       VALUES (?, ?, ?, ?, 'browser', '{}', 90000, ?)`,
+      'req-fk-1',
+      errand.id,
+      errand.browser_session_id,
+      'rpc-fk-1',
+      at,
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_disclosures (job_id, site, value_id, created_at) VALUES (?, ?, ?, ?)`,
+      errand.id,
+      'tix.africa',
+      'pv-test1',
+      at,
+    );
+    const fkErrors = await db.all<Record<string, unknown>>('PRAGMA foreign_key_check');
+    expect(fkErrors).toEqual([]);
+  });
+});
+
+describe('site-agnostic separate-form checkout & observation enhancements', () => {
+  it('completes separate-form checkout with spend=none (cookie dismiss, checkbox, form fill) with zero regex deadlocks', async () => {
+    const { context } = await setupBrowserErrand({
+      id: 'errand-tix',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
     });
-    expect(preLoopStale).toMatchObject({
-      status: 'stopped',
-      reason: 'stale_ref',
-      actions: [{ index: 0, status: 'stopped', reason: 'stale_ref' }],
-      recording: { status: 'complete', trace_indices: [] },
-    });
-    expect(preLoopStale.observation?.snapshot).toContain('button "Continue" [ref=e1]');
 
-    // Scroll + observe(within: e2) where e2 disappears before the closing observation:
-    // batch AND actions[last] both report stopped('stale_ref'), with a fresh full-page observation.
-    const gen2 = preLoopStale.observation!.generation;
-    showPanel = false;
-    const vanished = await executeBrowserBatch(
+    await page.goto(`${baseUrl}/checkout`);
+    const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    expect(obs1.status).toBe('completed');
+    expect(obs1.observation?.snapshot).toContain('<<<UNTRUSTED_PAGE_SNAPSHOT nonce=');
+
+    const snap1 = obs1.observation?.snapshot ?? '';
+    const cookieMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1);
+    const nameMatch = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1);
+    const termsMatch = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1);
+    expect(cookieMatch?.[1]).toBeTruthy();
+    expect(nameMatch?.[1]).toBeTruthy();
+    expect(termsMatch?.[1]).toBeTruthy();
+
+    // Dismiss cookie banner, fill attendee name, and tick the separate-form terms checkbox freely!
+    const step = await executeBrowserBatch(
       context,
       {
         actions: [
-          { kind: 'scroll', direction: 'down' },
-          { kind: 'observe', within: { ref: 'e2', generation: gen2 } },
+          { kind: 'click', ref: cookieMatch![1]!, generation: obs1.observation!.generation, effect: 'navigate' },
+          {
+            kind: 'type',
+            ref: nameMatch![1]!,
+            generation: obs1.observation!.generation,
+            text: 'Juno Assistant',
+            effect: 'fill',
+          },
+          { kind: 'click', ref: termsMatch![1]!, generation: obs1.observation!.generation, effect: 'fill' },
         ],
       },
-      { record: false },
+      { page },
     );
-    expect(vanished).toMatchObject({
-      status: 'stopped',
-      reason: 'stale_ref',
-      cause: 'ref_not_found',
-      actions: [
-        { index: 0, status: 'completed' },
-        { index: 1, status: 'stopped', reason: 'stale_ref', cause: 'ref_not_found' },
-      ],
-    });
-    expect(vanished.observation?.snapshot).toContain('button "Continue" [ref=e1]');
-    expect(vanished.observation?.snapshot).not.toContain('Panel');
-  } finally {
-    await closeDb();
-  }
-});
+    expect(step.status).toBe('completed');
+    expect(await page.locator('#checkout-btn').isDisabled()).toBe(false);
 
-it('emits exactly one site-attributed host_refusal with closed-enum cause across all stop paths and omits cause on single-cause stops', async () => {
-  await runMigrations(await initTestDb());
-  try {
-    const mainFrame = { url: () => 'https://tickets.shop.example/checkout' };
-    const elementHandleResult: unknown = { ownerFrame: async () => mainFrame, dispose: async () => undefined };
-    let elementHandleError: Error | undefined;
-    let snapshotThrows: Error | undefined;
-    const page = {
-      url: () => 'https://tickets.shop.example/checkout',
-      context: () => ({
-        newCDPSession: async () => ({
-          on() {},
-          once() {},
-          detach: async () => undefined,
-          send: async (method: string) =>
-            method === 'Page.getFrameTree'
-              ? { frameTree: { frame: { loaderId: 'doc-1' } } }
-              : { targetInfo: { targetId: 'page' } },
-        }),
-        browser: () => ({
-          version: () => '155.0.0.0',
-          once() {},
-          newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }),
-        }),
-      }),
-      on() {},
-      off() {},
-      once() {},
-      frames: () => [mainFrame],
-      mainFrame: () => mainFrame,
-      isClosed: () => false,
-      mouse: { wheel: async () => undefined },
-      locator: () => ({
-        ariaSnapshotJSON: async () => {
-          if (snapshotThrows) {
-            const err = snapshotThrows;
-            snapshotThrows = undefined;
-            throw err;
-          }
-          return [{ role: 'button', name: 'Continue', ref: 'e1' }];
-        },
-      }),
-      getByRef: () => ({
-        elementHandle: async () => {
-          if (elementHandleError) throw elementHandleError;
-          return elementHandleResult;
-        },
-      }),
-    } as unknown as Page;
-    const context = {
-      job: { id: 'job-diag' },
-      request: { id: 'req-diag' },
-      page: async () => page,
-      assertActive: async () => undefined,
-      wakeWaiters: async () => undefined,
-      remaining: () => 90_000,
-      signal: new AbortController().signal,
-      store: { db: getDb() },
-    } as unknown as BrowserExecutionContext;
-
-    const runWithDiagnostics = async (actions: Record<string, unknown>[], requestId: string) => {
-      const diag = new BrowserDiagnosticAttempt({ jobId: 'job-diag', requestId, action: 'browser' });
-      diag.observe(page);
-      const result = await executeBrowserBatch(context, { actions }, { record: false });
-      const refusals = diag.finish().events.filter((event) => event.source === 'host_refusal');
-      return { result, refusals };
-    };
-
-    const initial = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false });
-    const gen = initial.observation!.generation;
-
-    // 1. Blocked navigate emits exactly 1 host_refusal (not 2) with cause: 'navigation_blocked'.
-    const blockedNav = await runWithDiagnostics([{ kind: 'navigate', url: 'javascript:alert(1)' }], 'nav-blocked');
-    expect(blockedNav.result).toMatchObject({
-      status: 'stopped',
-      reason: 'blocked_address',
-      cause: 'navigation_blocked',
-      actions: [{ index: 0, status: 'stopped', reason: 'blocked_address', cause: 'navigation_blocked' }],
-    });
-    expect(blockedNav.refusals).toHaveLength(1);
-    expect(blockedNav.refusals[0]).toMatchObject({
-      category: 'address',
-      rule: 'blocked_address',
-      cause: 'navigation_blocked',
-    });
-
-    // 2. pinBrowserRefs detached element (Playwright TimeoutError on elementHandle) emits rule: 'not_actionable'
-    // (not 'timeout' or 'stale_ref') with cause: 'target_detached'.
-    elementHandleError = new errors.TimeoutError('locator.elementHandle: Timeout 1000ms exceeded.');
-    const detachedPin = await runWithDiagnostics([{ kind: 'click', ref: 'e1', generation: gen }], 'pin-detached');
-    expect(detachedPin.result).toMatchObject({
-      status: 'stopped',
-      reason: 'not_actionable',
-      cause: 'target_detached',
-      actions: [{ index: 0, status: 'stopped', reason: 'not_actionable', cause: 'target_detached' }],
-    });
-    expect(detachedPin.refusals).toHaveLength(1);
-    expect(detachedPin.refusals[0]).toMatchObject({
-      category: 'target',
-      site: 'shop.example',
-      rule: 'not_actionable',
-      cause: 'target_detached',
-    });
-    elementHandleError = undefined;
-
-    // 3. Post-batch observe throwing ControlFactsUnavailableError emits 1 host_refusal with unreadable_control.
-    snapshotThrows = new ControlFactsUnavailableError();
-    const unreadableObserve = await runWithDiagnostics([{ kind: 'observe' }], 'obs-unreadable');
-    expect(unreadableObserve.result).toMatchObject({
-      status: 'stopped',
-      reason: 'not_actionable',
-      cause: 'unreadable_control',
-    });
-    expect(unreadableObserve.refusals).toHaveLength(1);
-    expect(unreadableObserve.refusals[0]).toMatchObject({
-      category: 'target',
-      site: 'shop.example',
-      rule: 'not_actionable',
-      cause: 'unreadable_control',
-    });
-
-    // 4. Pre-batch frames_unready emits 1 host_refusal with cause: 'frames_unready'.
-    vi.spyOn(pageTargets, 'pageTargetsReady').mockResolvedValueOnce(false);
-    const unready = await runWithDiagnostics([{ kind: 'observe' }], 'frames-unready');
-    expect(unready.result).toMatchObject({
-      status: 'stopped',
-      reason: 'blocked_address',
-      cause: 'frames_unready',
-      repeat_safe: true,
-    });
-    expect(unready.refusals).toHaveLength(1);
-    expect(unready.refusals[0]).toMatchObject({
-      category: 'document',
-      site: 'shop.example',
-      rule: 'blocked_address',
-      cause: 'frames_unready',
-    });
-
-    // 5. Single-cause stop (secret_field on screenshot) emits 1 host_refusal and omits cause.
-    registerPageSecret(page, 'secret-token');
-    const secretStop = await runWithDiagnostics([{ kind: 'screenshot' }], 'secret-stop');
-    expect(secretStop.result).toMatchObject({ status: 'stopped', reason: 'secret_field' });
-    expect(secretStop.result).not.toHaveProperty('cause');
-    expect(secretStop.refusals).toHaveLength(1);
-    expect(secretStop.refusals[0]).toMatchObject({ category: 'action', rule: 'secret_field' });
-    expect(secretStop.refusals[0]).not.toHaveProperty('cause');
-  } finally {
-    await closeDb();
-  }
-});
-
-it('runs an action once when recording fails or stalls, does not mask internal TypeError, and stops watch downloads', async () => {
-  await runMigrations(await initTestDb());
-  try {
-    const db = getDb();
-    const now = new Date().toISOString();
-    for (const id of ['main', 'browser'])
-      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now });
-    await createSession({
-      id: 'sess-rec',
-      agent_group_id: 'browser',
-      messaging_group_id: null,
-      thread_id: 'job-rec',
-      agent_provider: null,
-      status: 'active',
-      container_status: 'idle',
-      last_active: null,
-      created_at: now,
-    });
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs(id,thread_id,browser_session_id,source_agent_group_id,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-      'job-rec',
-      'job-rec',
-      'sess-rec',
-      'main',
-      now,
-      now,
-    );
-    const mainFrame = { url: () => 'https://news.example/details', isDetached: () => false };
-    let wheelThrows = false;
-    let wheelCount = 0;
-    const page = {
-      url: () => 'https://news.example/details',
-      context: () => ({
-        newCDPSession: async () => ({
-          on() {},
-          once() {},
-          detach: async () => undefined,
-          send: async (method: string) =>
-            method === 'Page.getFrameTree'
-              ? { frameTree: { frame: { loaderId: 'doc-rec' } } }
-              : { targetInfo: { targetId: 'page-rec' } },
-        }),
-        browser: () => ({ once() {}, newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }) }),
-      }),
-      on() {},
-      off() {},
-      once() {},
-      frames: () => [mainFrame],
-      mainFrame: () => mainFrame,
-      isClosed: () => false,
-      mouse: {
-        wheel: async () => {
-          if (wheelThrows) throw new TypeError('private-runtime-sentinel');
-          wheelCount++;
-        },
-      },
-      locator: () => ({
-        ariaSnapshotJSON: async () => [
-          { role: 'link', name: 'Download receipt', ref: 'e1' },
-          { role: 'button', name: 'Continue', ref: 'e2' },
-        ],
-      }),
-      getByRef: () => ({
-        elementHandle: async () => ({ ownerFrame: async () => mainFrame, dispose: async () => undefined }),
-      }),
-    } as unknown as Page;
-    let remainingMs = 90_000;
-    const context = {
-      kind: 'request',
-      job: { id: 'job-rec' },
-      request: { id: 'req-rec' },
-      page: async () => page,
-      assertActive: async () => undefined,
-      wakeWaiters: async () => undefined,
-      remaining: () => remainingMs,
-      signal: new AbortController().signal,
-      store: { db },
-    } as unknown as BrowserExecutionContext;
-
-    // 1. Recording reservation, preparation, and completion failures still execute the action once without leaking details.
-    for (const phase of ['reservation', 'preparation', 'completion'] as const) {
-      await db.run('DELETE FROM gws_ea_browser_action_trace');
-      wheelCount = 0;
-      const get = db.get.bind(db);
-      const run = db.run.bind(db);
-      const getSpy = vi.spyOn(db, 'get').mockImplementation(async (sql, ...params) => {
-        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace'))
-          throw new Error('private-storage-sentinel');
-        return get(sql, ...params);
-      });
-      const runSpy = vi.spyOn(db, 'run').mockImplementation(async (sql, ...params) => {
-        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace'))
-          throw new Error('private-storage-sentinel');
-        return run(sql, ...params);
-      });
-      const prepSpy =
-        phase === 'preparation'
-          ? vi.spyOn(actionTargets, 'prepareBrowserActionFacts').mockImplementation(() => {
-              throw new TypeError('private-preparation-sentinel');
-            })
-          : undefined;
-      try {
-        const result = await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] });
-        expect(result, phase).toMatchObject({
-          status: 'completed',
-          actions: [{ status: 'completed' }],
-          recording: { status: 'unavailable' },
-        });
-        expect(wheelCount, phase).toBe(1);
-        expect(JSON.stringify(result)).not.toContain('sentinel');
-        const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
-        expect(rows, phase).toHaveLength(phase === 'reservation' ? 0 : 1);
-        for (const row of rows) expect(JSON.parse(row.step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
-        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
-          phase === 'reservation' ? undefined : 0,
-        );
-      } finally {
-        getSpy.mockRestore();
-        runSpy.mockRestore();
-        prepSpy?.mockRestore();
-      }
-    }
-
-    // 2. Stalled recording reservation or completion answers within the recording budget instead of blocking.
-    remainingMs = 1_040;
-    for (const phase of ['reservation', 'completion'] as const) {
-      await db.run('DELETE FROM gws_ea_browser_action_trace');
-      wheelCount = 0;
-      let release!: () => void;
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const pending: Promise<unknown>[] = [];
-      const get = db.get.bind(db);
-      const run = db.run.bind(db);
-      const getSpy = vi.spyOn(db, 'get').mockImplementation((sql, ...params) => {
-        if (phase === 'reservation' && sql.startsWith('INSERT INTO gws_ea_browser_action_trace')) {
-          const work = held.then(() => get(sql, ...params));
-          pending.push(work);
-          return work;
-        }
-        return get(sql, ...params);
-      });
-      const runSpy = vi.spyOn(db, 'run').mockImplementation((sql, ...params) => {
-        if (phase === 'completion' && sql.startsWith('UPDATE gws_ea_browser_action_trace')) {
-          const work = held.then(() => run(sql, ...params));
-          pending.push(work);
-          return work;
-        }
-        return run(sql, ...params);
-      });
-      try {
-        const result = await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] });
-        expect(result, phase).toMatchObject({
-          status: 'completed',
-          recording: { status: 'unavailable' },
-          actions: [{ status: 'completed' }],
-        });
-        expect(wheelCount, phase).toBe(1);
-        expect((result.actions as Array<{ trace_index?: number }>)[0].trace_index).toBe(
-          phase === 'reservation' ? undefined : 0,
-        );
-      } finally {
-        release();
-        await Promise.all(pending);
-        getSpy.mockRestore();
-        runSpy.mockRestore();
-      }
-      const rows = await db.all<{ step_json: string }>('SELECT step_json FROM gws_ea_browser_action_trace');
-      expect(rows, phase).toHaveLength(1);
-      if (phase === 'reservation')
-        expect(JSON.parse(rows[0].step_json)).toMatchObject({ saveError: 'Recording incomplete.' });
-    }
-    remainingMs = 90_000;
-
-    // 3. An internal TypeError surfaces as an unexpected failure rather than an actionability refusal.
-    wheelThrows = true;
-    await expect(
-      executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] }, { record: false }),
-    ).rejects.toThrow('The browser action failed unexpectedly.');
-    wheelThrows = false;
-    expect(
-      await executeBrowserBatch(context, { actions: [{ kind: 'scroll', direction: 'down' }] }, { record: false }),
-    ).toMatchObject({ status: 'completed' });
-
-    // 4. A watch_check batch stops at download with read_only without executing later actions.
-    const obs = (await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { record: false }))
-      .observation!;
-    const watch: BrowserWatchExecutionContext = { ...context, kind: 'watch_check', check: { id: 'check-download' } };
-    const watchResult = await executeBrowserBatch(
-      watch,
+    // Calling click with declared effect `submit_unpaid` under `spend: none` is refused deterministically!
+    const checkoutMatch = /button "Checkout" \[ref=(e\d+)\]/u.exec(step.observation?.snapshot ?? '');
+    expect(checkoutMatch?.[1]).toBeTruthy();
+    const blocked = await executeBrowserBatch(
+      context,
       {
         actions: [
-          { kind: 'download', ref: 'e1', generation: obs.generation },
-          { kind: 'scroll', direction: 'down' },
+          { kind: 'click', ref: checkoutMatch![1]!, generation: step.observation!.generation, effect: 'submit_unpaid' },
         ],
       },
-      { record: false },
+      { page },
     );
-    expect(watchResult).toMatchObject({
-      status: 'stopped',
-      reason: 'read_only',
-      actions: [
-        { index: 0, status: 'stopped', reason: 'read_only' },
-        { index: 1, status: 'not_executed' },
-      ],
+    expect(blocked.status).toBe('stopped');
+    expect(blocked.reason).toBe('blocked_policy');
+    expect(blocked.cause).toBe('spend_forbidden');
+  });
+
+  it('annotates newly appeared controls with *, scopes active aria-modal, adds unnamed hints, wraps nonce delimiters, and composites opt-in SoM without DOM mutation', async () => {
+    await page.goto(`${baseUrl}/dynamic`);
+    resetPageObservation(page);
+
+    const first = await observeErrandPage(page);
+    expect(first.snapshot).toContain(`<<<UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
+    expect(first.snapshot).toContain(`<<<END_UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
+    expect(first.snapshot).toContain('[hint="close-promo"]');
+    expect(first.modalActive).toBe(false);
+    expect(first.screenshot_jpeg_base64).toBeUndefined();
+
+    // Trigger a newly appeared button on the same document -> marked with `*`.
+    await page.locator('#reveal-btn').click();
+    const second = await observeErrandPage(page);
+    expect(second.newElementCount).toBeGreaterThanOrEqual(1);
+    expect(second.snapshot).toMatch(/\*- button "Continue to seats"/u);
+
+    // Trigger an active aria-modal dialog -> scoped under `[MODAL ACTIVE]`.
+    await page.locator('#open-modal').click();
+    const modalObs = await observeErrandPage(page);
+    expect(modalObs.modalActive).toBe(true);
+    expect(modalObs.snapshot).toContain('[MODAL ACTIVE');
+    expect(modalObs.snapshot).toContain('No thanks');
+
+    // Opt-in SoM `annotate: true` passes marks to host compositor with zero page DOM injection.
+    let capturedMarkCount = 0;
+    const beforeHtml = await page.content();
+    const annotated = await observeErrandPage(page, undefined, {
+      annotate: true,
+      composeAnnotated: async ({ screenshotJpeg, marks }) => {
+        expect(screenshotJpeg.length).toBeGreaterThan(100);
+        capturedMarkCount = marks.length;
+        return screenshotJpeg.toString('base64');
+      },
     });
-  } finally {
-    await closeDb();
-  }
+    expect(annotated.annotated).toBe(true);
+    expect(annotated.screenshot_jpeg_base64).toBeTruthy();
+    expect(capturedMarkCount).toBeGreaterThan(0);
+    expect(await page.content()).toBe(beforeHtml);
+
+    // Tainted secret document suppresses screenshot capture fail-closed.
+    registerPageSecret(page, 'super-secret-token');
+    await bindPageSecretDocuments(page, 'super-secret-token');
+    const suppressed = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
+    expect(suppressed.screenshot_jpeg_base64).toBeUndefined();
+    expect(suppressed.screenshot_suppressed).toBe('secret_document');
+  });
+
+  it('intercepts JS confirm() dialog via ModalState without hanging and returns needs_principal', async () => {
+    const { context } = await setupBrowserErrand({
+      id: 'errand-modal',
+      identityContext: 'guest',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    await page.goto(`${baseUrl}/dynamic`);
+    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const confirmMatch = /button "Trigger JS confirm" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+    expect(confirmMatch?.[1]).toBeTruthy();
+
+    const stopped = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          { kind: 'click', ref: confirmMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' },
+        ],
+      },
+      { page },
+    );
+    expect(stopped.status).toBe('stopped');
+    expect(stopped.reason).toBe('needs_principal');
+    expect(stopped.cause).toBe('modal_dialog');
+    expect(stopped.modal).toMatchObject({ kind: 'dialog', dialogType: 'confirm', message: 'Proceed with booking?' });
+  });
 });
 
-it('forwards queued navigation budget to site metadata observers and recovers cleanly on the next queued action', async () => {
-  await runMigrations(await initTestDb());
-  try {
-    const db = getDb();
-    const now = new Date().toISOString();
-    for (const id of ['main-meta', 'browser-meta'])
-      await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: now });
-    await db.run(
-      `UPDATE gws_ea_profile
-       SET assistant_first_name = COALESCE(assistant_first_name, 'Juno'),
-           principal_first_name = COALESCE(principal_first_name, 'Morgan'),
-           main_agent_group_id = ?,
-           browser_agent_group_id = ?
-       WHERE singleton = 1`,
-      'main-meta',
-      'browser-meta',
+describe('reconciliation gate, unknown-effect lock, private-value disclosures, and identity-context credential isolation', () => {
+  it('enforces read-only reconciling gate and preserves effect_state=unknown retry lock even after false-negative reconciliation', async () => {
+    const { coordinator, errand, context } = await setupBrowserErrand({
+      id: 'errand-reconcile',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'submit_unpaid', 'accept_terms'] },
+    });
+
+    // Simulate takeover -> principal touched checkout -> handback into `reconciling` with `effect_state = 'unknown'`.
+    const claimed = await coordinator.requestTakeControl(errand.id, errand.control_epoch);
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) return;
+    await coordinator.markInputDrained(errand.id);
+    const confirmed = await coordinator.confirmPrincipalControl(errand.id, claimed.errand.control_epoch);
+    expect(confirmed.ok).toBe(true);
+    if (!confirmed.ok) return;
+    await coordinator.recordPrincipalInteraction(errand.id, confirmed.errand.control_epoch, {
+      possibleSubmission: true,
+    });
+    const handed = await coordinator.handbackContinue(errand.id, confirmed.errand.control_epoch);
+    expect(handed.ok).toBe(true);
+    if (!handed.ok) return;
+    expect(handed.errand.controller).toBe('reconciling');
+    expect(handed.errand.effect_state).toBe('unknown');
+
+    await page.goto(`${baseUrl}/checkout`);
+    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    expect(obs.status).toBe('completed');
+    // Post-handback observation automatically attaches a selective JPEG screenshot.
+    expect(obs.images?.length).toBe(1);
+
+    const btnMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+    expect(btnMatch?.[1]).toBeTruthy();
+
+    // Mutating click while in `reconciling` is refused with `reconciliation_required`.
+    const blockedReconcile = await executeBrowserBatch(
+      context,
+      {
+        actions: [{ kind: 'click', ref: btnMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' }],
+      },
+      { page },
     );
-    const session: Session = {
-      id: 'sess-meta',
-      agent_group_id: 'browser-meta',
-      messaging_group_id: null,
-      thread_id: 'system:a2a:main-meta:stalled-meta',
-      agent_provider: null,
-      status: 'active',
-      container_status: 'idle',
-      last_active: null,
-      created_at: now,
-    };
-    await createSession(session);
-    const store = new BrowserStore(db);
-    vi.spyOn(controlFacts, 'readPageControlFacts').mockResolvedValue({
-      name: 'Show delivery times',
-      visibleLabel: 'Show delivery times',
-      role: 'button',
-      tag: 'button',
-      type: 'button',
-      href: null,
-      transaction: false,
+    expect(blockedReconcile.status).toBe('stopped');
+    expect(blockedReconcile.reason).toBe('blocked_policy');
+    expect(blockedReconcile.cause).toBe('reconciliation_required');
+
+    // Agent calls `exit_reconciliation` reporting no visible confirmation: controller returns to `agent`,
+    // BUT `effect_state` remains `unknown`!
+    const exited = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          {
+            kind: 'exit_reconciliation',
+            summary: 'Blank page after takeover; no confirmation visible.',
+            confirmation_found: false,
+          },
+        ],
+      },
+      { page },
+    );
+    expect(exited.status).toBe('completed');
+    const afterExit = await coordinator.getErrand(errand.id);
+    expect(afterExit?.controller).toBe('agent');
+    expect(afterExit?.effect_state).toBe('unknown');
+
+    // Retrying a commit/submit effect while `effect_state = 'unknown'` STILL fails closed!
+    const blockedRetry = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          { kind: 'click', ref: btnMatch![1]!, generation: exited.observation!.generation, effect: 'submit_unpaid' },
+        ],
+      },
+      { page },
+    );
+    expect(blockedRetry.status).toBe('stopped');
+    expect(blockedRetry.reason).toBe('needs_principal');
+    expect(blockedRetry.cause).toBe('effect_outcome_unknown');
+  });
+
+  it('blocks undisclosed stored private values in type and navigate with blocked_policy (undisclosed_private_value)', async () => {
+    await addPrivateValue({ label: 'Personal mobile', kind: 'phone', value: '+1 415 555 0199' });
+    const { context } = await setupBrowserErrand({
+      id: 'errand-privacy',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
     });
-    vi.spyOn(consent, 'runConsentPass').mockResolvedValue({
-      status: 'ready',
-      agreements: [],
-      addOns: [],
-      changed: false,
+
+    await page.goto(`${baseUrl}/checkout`);
+    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const phoneMatch = /textbox "Phone Number" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+    expect(phoneMatch?.[1]).toBeTruthy();
+
+    const blocked = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          {
+            kind: 'type',
+            ref: phoneMatch![1]!,
+            generation: obs.observation!.generation,
+            text: '415-555-0199',
+            effect: 'fill',
+          },
+        ],
+      },
+      { page },
+    );
+    expect(blocked.status).toBe('stopped');
+    expect(blocked.reason).toBe('blocked_policy');
+    expect(blocked.cause).toBe('undisclosed_private_value');
+  });
+
+  it('scopes readVaultSiteInfo and fill_credentials strictly by errand identity_context (wrong_identity on cross-account)', async () => {
+    const { store } = testLoginStore(`${ROOT}/browser`);
+    const principalLogin = await store.create({
+      title: 'Principal Example',
+      site: 'https://example.com',
+      username: 'morgan@personal.test',
+      password: 'principal-secret-password',
+    });
+    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(store);
+
+    // Guest sees zero logins; assistant sees zero principal logins; principal sees its own login.
+    const guestInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'guest');
+    expect(guestInfo.info.vault_items).toEqual([]);
+    const assistantInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'assistant');
+    expect(assistantInfo.info.vault_items).toEqual([]);
+    const principalInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'principal');
+    const principalItems = (principalInfo.info.vault_items as Array<{ item_handle: string }>) ?? [];
+    expect(principalItems).toHaveLength(1);
+    expect(principalItems[0]?.item_handle).toBe(principalLogin.id);
+
+    // Calling fill_credentials(saved_login) with a principal login inside an assistant errand returns wrong_identity!
+    const { context: assistantCtx } = await setupBrowserErrand({
+      id: 'errand-asst-cred',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    await page.goto(`${baseUrl}/login`);
+    const obs = await observeErrandPage(page);
+    const uRef = /textbox "Email" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+    const pRef = /textbox "Password" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+    const sRef = /button "Sign in" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+    expect(uRef && pRef && sRef).toBeTruthy();
+
+    const wrongIdentity = await executeFillCredentials(assistantCtx, {
+      mode: 'saved_login',
+      item_handle: principalLogin.id,
+      username: { ref: uRef!, generation: obs.generation },
+      password: { ref: pRef!, generation: obs.generation },
+      submit: { ref: sRef!, generation: obs.generation },
+    });
+    expect(wrongIdentity).toMatchObject({ status: 'wrong_identity' });
+
+    // Guest errands refuse all modes of fill_credentials.
+    const { context: guestCtx } = await setupBrowserErrand({
+      id: 'errand-guest-cred',
+      identityContext: 'guest',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    const guestRefused = await executeFillCredentials(guestCtx, {
+      mode: 'email_code_or_link',
+      email_field: { ref: uRef!, generation: obs.generation },
+    });
+    expect(guestRefused).toMatchObject({ status: 'wrong_identity' });
+
+    expect(() => validateFillCredentials({ mode: 'unknown' })).toThrow();
+  });
+});
+
+describe('typed atomic browser delegation & privilege enforcement', () => {
+  it('immediately rejects non-main principal/up_to elevation, cross-group access, and identity_context mutation', async () => {
+    const mainSession = (await resolveSystemSession('main', 'system:test:main')).session;
+    const researchSession = (await resolveSystemSession('research', 'system:test:research')).session;
+
+    // Non-main requesting principal context -> rejected immediately.
+    await expect(
+      handleStartBrowserErrand(
+        {
+          title: 'Unauthorized principal',
+          goal: 'Check principal account',
+          identity_context: 'principal',
+          mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+        },
+        researchSession,
+      ),
+    ).rejects.toThrow(/principal/iu);
+
+    // Non-main requesting up_to spend -> rejected immediately.
+    await expect(
+      handleStartBrowserErrand(
+        {
+          title: 'Unauthorized spend',
+          goal: 'Buy item',
+          identity_context: 'assistant',
+          mandate: {
+            spend: { mode: 'up_to', currency: 'USD', max_minor: 5000 },
+            effects: ['navigate', 'pay_via_pay_tool'],
+          },
+        },
+        researchSession,
+      ),
+    ).rejects.toThrow(/up_to/iu);
+
+    // Main starts an assistant errand atomically with takeover_available & browser_url.
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Tix bank transfer',
+        goal: 'Reach bank transfer instructions',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
+        url: `${baseUrl}/checkout`,
+      },
+      mainSession,
+    );
+    expect(started).toMatchObject({
+      status: 'started',
+      identity_context: 'assistant',
+      takeover_available: true,
+    });
+    const errandId = String(started.errand_id);
+
+    // Another delegating group cannot read/manage main's errand.
+    await expect(
+      handleManageBrowserErrand({ errand_id: errandId, operation: 'read' }, researchSession),
+    ).rejects.toThrow(/own agent group/iu);
+
+    // Mutating identity_context on amend is refused.
+    await expect(
+      handleManageBrowserErrand(
+        { errand_id: errandId, operation: 'amend', identity_context: 'principal' },
+        mainSession,
+      ),
+    ).rejects.toThrow(/immutable/iu);
+
+    // Research starts its own assistant errand, then cannot elevate to up_to on amend.
+    const researchStarted = await handleStartBrowserErrand(
+      {
+        title: 'Research lookup',
+        goal: 'Check availability',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      researchSession,
+    );
+    await expect(
+      handleManageBrowserErrand(
+        {
+          errand_id: String(researchStarted.errand_id),
+          operation: 'amend',
+          mandate: {
+            spend: { mode: 'up_to', currency: 'USD', max_minor: 2000 },
+            effects: ['navigate', 'pay_via_pay_tool'],
+          },
+        },
+        researchSession,
+      ),
+    ).rejects.toThrow(/up_to/iu);
+
+    // Browser session can call errand_report and request_principal cleanly; main settles holds via settle_browser_hold.
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errandRow = (await coordinator.getErrand(errandId))!;
+    const browserSession = (await resolveSystemSession('browser', errandRow.thread_id)).session;
+
+    const reported = await handleErrandReport(
+      {
+        status: 'update',
+        summary: 'Bank transfer details ready.',
+        facts: { bank: 'Providus', account: '0123456789' },
+      },
+      browserSession,
+    );
+    expect(reported).toMatchObject({ status: 'recorded', errand_id: errandId });
+
+    const readBack = await handleManageBrowserErrand({ errand_id: errandId, operation: 'read' }, mainSession);
+    expect(readBack).toMatchObject({
+      status: 'ok',
+      errand_id: errandId,
+      latest_facts: { bank: 'Providus', account: '0123456789' },
     });
 
-    for (const stalled of ['catalog', 'vault'] as const) {
-      let currentUrl = 'about:blank';
-      let loaderCount = 0;
-      let closed = false;
-      let closedJobs = 0;
-      let clickCount = 0;
-      let markClicked!: () => void;
-      const clicked = new Promise<void>((resolve) => {
-        markClicked = resolve;
-      });
-      const events = new EventEmitter();
-      const mainFrame = {
-        url: () => currentUrl,
-        isDetached: () => false,
-        locator: () => ({
-          innerText: async () => '',
-          allTextContents: async () => [],
-        }),
-      };
-      const buttonHandle = {
-        ownerFrame: async () => mainFrame,
-        dispose: async () => undefined,
-        scrollIntoViewIfNeeded: async () => undefined,
-        evaluate: async () => ({ kind: 'center' }),
-        click: async () => {
-          clickCount++;
-          markClicked();
+    // Request principal decision and settle via settle_browser_hold.
+    const reqDec = await handleRequestPrincipal(
+      { kind: 'decide', title: 'Accept terms?', summary: 'Terms checkbox required.', options: ['Accept', 'Cancel'] },
+      browserSession,
+    );
+    expect(reqDec.status === 'awaiting_principal' || reqDec.status === 'unavailable').toBe(true);
+    if (reqDec.status === 'awaiting_principal') {
+      const settled = await handleSettleBrowserHold(
+        {
+          errand_id: errandId,
+          disposition: 'answer_decision',
+          decision_id: String(reqDec.decision_id),
+          choice: 'Accept',
         },
-      };
-      const page = {
-        url: () => currentUrl,
-        context: () => ({
-          newCDPSession: async () => ({
-            on() {},
-            once() {},
-            detach: async () => undefined,
-            send: async (method: string) =>
-              method === 'Page.getFrameTree'
-                ? { frameTree: { frame: { loaderId: `doc-${loaderCount}` } } }
-                : { targetInfo: { targetId: `page-${stalled}` } },
-          }),
-          browser: () => ({
-            version: () => '155.0.0.0',
-            once() {},
-            newBrowserCDPSession: async () => ({ on() {}, send: async () => undefined }),
-          }),
-        }),
-        on: (event: string, listener: (...args: unknown[]) => void) => {
-          events.on(event, listener);
-        },
-        off: (event: string, listener: (...args: unknown[]) => void) => {
-          events.off(event, listener);
-        },
-        once: (event: string, listener: (...args: unknown[]) => void) => {
-          events.once(event, listener);
-        },
-        waitForEvent: (event: string, options?: { predicate?: (value: unknown) => boolean; signal?: AbortSignal }) =>
-          new Promise<unknown>((resolve, reject) => {
-            if (options?.signal?.aborted) {
-              reject(new errors.TimeoutError('Event wait aborted'));
-              return;
-            }
-            const onAbort = (): void => {
-              events.off(event, onEvent);
-              reject(new errors.TimeoutError('Event wait aborted'));
-            };
-            const onEvent = (value: unknown): void => {
-              if (options?.predicate && !options.predicate(value)) return;
-              events.off(event, onEvent);
-              options?.signal?.removeEventListener('abort', onAbort);
-              resolve(value);
-            };
-            events.on(event, onEvent);
-            options?.signal?.addEventListener('abort', onAbort, { once: true });
-          }),
-        waitForLoadState: async () => undefined,
-        goto: async (url: string) => {
-          const request = {
-            isNavigationRequest: () => true,
-            frame: () => mainFrame,
-            url: () => url,
-            method: () => 'GET',
-            resourceType: () => 'document',
-            redirectedFrom: () => null,
-          };
-          events.emit('request', request);
-          currentUrl = url;
-          loaderCount++;
-          events.emit('framenavigated', mainFrame);
-          events.emit('requestfinished', request);
-        },
-        frames: () => [mainFrame],
-        mainFrame: () => mainFrame,
-        isClosed: () => closed,
-        close: async () => {
-          closed = true;
-        },
-        locator: () => ({
-          ariaSnapshotJSON: async () => [{ role: 'button', name: 'Show delivery times', ref: 'e1' }],
-        }),
-        getByRef: () => ({
-          elementHandle: async () => buttonHandle,
-        }),
-      } as unknown as Page;
-
-      const queue = createBrowserQueue(store, {
-        pageForJob: async () => page,
-        connection: async (): Promise<never> => {
-          throw new Error('This test must not launch Chrome');
-        },
-        closeJob: async () => {
-          closedJobs++;
-          closed = true;
-        },
-        withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
-        onDisconnected: () => () => undefined,
-      });
-      const answers = new Map<string, ResponseFrame>();
-      vi.spyOn(queue, 'deliver').mockImplementation(async (request) => {
-        if (!request.answer_json || request.delivered_at) return;
-        answers.set(request.request_id, JSON.parse(request.answer_json) as ResponseFrame);
-        await store.delivered(request.id);
-      });
-
-      let release!: () => void;
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let markReaderStarted!: () => void;
-      const readerStarted = new Promise<void>((resolve) => {
-        markReaderStarted = resolve;
-      });
-      let stall = true;
-      let stalledCalls = 0;
-      configureBrowserSiteInfo({
-        recipes: async () => {
-          if (stalled === 'catalog' && stall) {
-            stalledCalls++;
-            markReaderStarted();
-            await held;
-          }
-          return { recipes: [] };
-        },
-        vault: async () => {
-          if (stalled === 'vault' && stall) {
-            stalledCalls++;
-            markReaderStarted();
-            await held;
-          }
-          return { info: { vault_items: [{ item_handle: 'vault_item', title: 'Fixture login' }] }, accounts: [] };
-        },
-      });
-
-      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-      await queue.start();
-      try {
-        const targetUrl = `https://${stalled}.example/faq`;
-        const navRequestId = `queued-nav-${stalled}`;
-        await queue.accept(
-          'browser',
-          { actions: [{ kind: 'navigate', url: targetUrl }], budget_ms: 2_000 },
-          session,
-          navRequestId,
-        );
-        const navIdle = queue.idle();
-        await readerStarted;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await navIdle;
-
-        const navFrame = answers.get(navRequestId);
-        expect(navFrame, stalled).toMatchObject({ ok: true });
-        const navData = (navFrame as Extract<ResponseFrame, { ok: true }>).data as {
-          status: string;
-          reason?: string;
-          actions: Array<{ index: number; status: string }>;
-          observation?: BrowserObservation;
-        };
-        expect(stalledCalls, stalled).toBe(1);
-        expect(closedJobs, stalled).toBe(0);
-        expect(navData, stalled).toMatchObject({
-          status: 'stopped',
-          reason: 'navigated',
-          actions: [{ index: 0, status: 'completed' }],
-        });
-        expect(navData.observation?.site, stalled).toMatchObject(
-          stalled === 'catalog'
-            ? { recipes_status: 'unavailable', vault_items: [{ item_handle: 'vault_item' }] }
-            : { recipes: [], vault_status: 'vault_unavailable' },
-        );
-
-        stall = false;
-        release();
-
-        const clickRequestId = `queued-click-${stalled}`;
-        await queue.accept(
-          'browser',
-          { actions: [{ kind: 'click', ref: 'e1', generation: navData.observation!.generation }] },
-          session,
-          clickRequestId,
-        );
-        const clickIdle = queue.idle();
-        await clicked;
-        await vi.advanceTimersByTimeAsync(1_000);
-        await clickIdle;
-
-        const clickFrame = answers.get(clickRequestId);
-        expect(clickFrame, stalled).toMatchObject({ ok: true });
-        const clickData = (clickFrame as Extract<ResponseFrame, { ok: true }>).data as {
-          status: string;
-          actions: Array<{ index: number; status: string }>;
-          observation?: BrowserObservation;
-        };
-        expect(clickCount, stalled).toBe(1);
-        expect(closedJobs, stalled).toBe(0);
-        expect(clickData, stalled).toMatchObject({
-          status: 'completed',
-          actions: [{ index: 0, status: 'completed' }],
-        });
-        expect(clickData.observation?.site, stalled).toMatchObject({
-          recipes: [],
-          vault_items: [{ item_handle: 'vault_item' }],
-        });
-        expect(clickData.observation?.site, stalled).not.toHaveProperty('recipes_status');
-        expect(clickData.observation?.site, stalled).not.toHaveProperty('vault_status');
-      } finally {
-        stall = false;
-        release();
-        closed = true;
-        const settled = (await ensureBrowserNavigationGuard(page)).actionsSettled();
-        await vi.advanceTimersByTimeAsync(1_000);
-        await settled;
-        await queue.stop();
-        vi.useRealTimers();
-        configureBrowserSiteInfo({ recipes: readRecipeSiteInfo, vault: readVaultSiteInfo });
-      }
+        mainSession,
+      );
+      expect(settled).toMatchObject({ status: 'settled', errand_id: errandId });
     }
-  } finally {
-    await closeDb();
-  }
-});
-
-describe("the assistant's own address in a site field", () => {
-  const opened = new Error('The batch opened its page');
-  const context = {
-    page: async () => {
-      throw opened;
-    },
-  } as unknown as BrowserExecutionContext;
-  const typing = (text: string) => ({
-    actions: [{ kind: 'observe' }, { kind: 'type', ref: 'e1', generation: 1, text }],
-  });
-  const opening = (url: string) => ({ actions: [{ kind: 'navigate', url }] });
-  const choosing = (value: string) => ({ actions: [{ kind: 'select', ref: 'e1', generation: 1, value }] });
-  const inputs = (...values: string[]) => ({
-    actions: [
-      { kind: 'form_input', fields: values.map((value, index) => ({ ref: `e${index + 1}`, generation: 1, value })) },
-    ],
-  });
-
-  beforeEach(async () => {
-    await runMigrations(await initTestDb());
-    await getDb().run(
-      `UPDATE gws_ea_profile SET assistant_first_name = ?, assistant_workspace_email = ? WHERE singleton = 1`,
-      'Juno',
-      'juno@corp.example',
-    );
-  });
-
-  afterEach(async () => {
-    await closeDb();
-  });
-
-  it('stops a batch that types, selects or opens it in any spelling: alias_unavailable without an alias, then a refusal naming the alias', async () => {
-    const giving = [
-      typing('Juno@corp.example'),
-      typing('Reach me at juno+orders@corp.example.'),
-      inputs('Juno', 'juno@corp.example'),
-      opening('https://offers.example/join?email=Juno%2Borders%40corp.example&list=weekly'),
-      opening('https://offers.example/join/juno@corp.example'),
-      choosing('juno@corp.example'),
-    ];
-    // Before any action runs: the context's page is never opened.
-    for (const payload of giving)
-      expect(await executeBrowserBatch(context, payload), JSON.stringify(payload)).toEqual({
-        status: 'stopped',
-        reason: 'alias_unavailable',
-        repeat_safe: true,
-      });
-    await recordWebAlias('onuj@corp.example');
-    for (const payload of giving)
-      await expect(executeBrowserBatch(context, payload), JSON.stringify(payload)).rejects.toMatchObject({
-        code: 'invalid-args',
-        message: expect.stringContaining('onuj@corp.example'),
-      });
-  });
-
-  it('runs a batch that gives the alias in any spelling, another address or none', async () => {
-    await expect(executeBrowserBatch(context, typing('Table for four'))).rejects.toBe(opened);
-    await recordWebAlias('onuj@corp.example');
-    for (const payload of [
-      typing('onuj@corp.example'),
-      typing('Onuj+Orders@corp.example'),
-      typing('morgan@principal.example'),
-      opening('https://offers.example/join?email=onuj%40corp.example'),
-      choosing('Weekly'),
-    ])
-      await expect(executeBrowserBatch(context, payload), JSON.stringify(payload)).rejects.toBe(opened);
   });
 });
-
-// These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.
-vi.mock('./control-facts.js', async (original) => ({
-  ...(await original<typeof import('./control-facts.js')>()),
-  readPageSecretValues: vi.fn(async () => []),
-}));

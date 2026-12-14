@@ -1,10 +1,4 @@
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
-import {
-  classifyCredentialControlFacts,
-  classifyCredentialNavigation,
-  type CredentialActivationClass,
-} from './control-policy.js';
-import { readPageControlFacts } from './control-facts.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { ElementHandle, Frame, Page } from 'playwright-core';
@@ -46,8 +40,7 @@ import {
   finishRequestedCancellation,
   resolveBrowserJob,
 } from './cancel.js';
-import { BrowserSiteBusyError, ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
-import { consentStopsForAgent, runConsentPass } from './consent.js';
+import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
 import {
@@ -66,7 +59,14 @@ import {
   type CredentialAttemptPhase,
   type CredentialEvidence,
 } from './credential-types.js';
-import { assertBrowserSecretDiagnosticsSafe, settleFilledSecrets } from './fill.js';
+import {
+  assertBrowserSecretDiagnosticsSafe,
+  executeFillSecret,
+  resolveErrandIdentityContext,
+  settleFilledSecrets,
+  validateFillSecret,
+  withCredentialPageGuard,
+} from './fill.js';
 import { SiteLeaseStore } from './leases.js';
 import {
   BrowserRefError,
@@ -82,10 +82,12 @@ import { registrableDomain } from './login-store.js';
 import { type BrowserQueue } from './queue.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import {
+  executeSignInCode,
   finishSignupVerification,
   openSignupVerification,
   openVerificationLink,
   takeSignupVerification,
+  validateSignInCode,
 } from './sign-in-mail.js';
 import { signupAccountStop } from './web-address.js';
 import {
@@ -118,7 +120,7 @@ const refused = (reason: string, cause?: BrowserStopCause): Outcome => ({
 const credentialHeldPages = new Map<string, Page>();
 
 async function holdCredentialSubmissions(page: Page, authority: string): Promise<void> {
-  (await ensureBrowserNavigationGuard(page)).holdSubmissions(authority);
+  (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
   credentialHeldPages.set(authority, page);
   page.once('close', () => {
     if (credentialHeldPages.get(authority) === page) credentialHeldPages.delete(authority);
@@ -129,7 +131,7 @@ async function holdCredentialSubmissions(page: Page, authority: string): Promise
 async function releaseCredentialSubmissions(authority: string): Promise<void> {
   const page = credentialHeldPages.get(authority);
   if (!page) return;
-  if (!page.isClosed()) (await ensureBrowserNavigationGuard(page)).allowSubmissions(authority);
+  if (!page.isClosed()) (await ensureLeanNavigationGuard(page)).allowSubmissions(authority);
   credentialHeldPages.delete(authority);
 }
 
@@ -429,7 +431,7 @@ export function registerCredentialAuthorityDelivery(
 // ---------------------------------------------------------------- the browser's request
 
 const ROLES: readonly CredentialFormField[] = ['username', 'current_password', 'new_password', 'confirmation'];
-const REQUEST_FIELDS = ['action', 'requestId', 'budget_ms', 'authority', 'operation'];
+const REQUEST_FIELDS = ['action', 'requestId', 'budget_ms', 'mode', 'authority', 'operation'];
 const FORM_FIELDS: ReadonlySet<string> = new Set([...REQUEST_FIELDS, 'activate', ...ROLES]);
 const VERIFY_FIELDS: ReadonlySet<string> = new Set([...REQUEST_FIELDS, 'code_field', 'activate']);
 const RECONCILE_FIELDS: ReadonlySet<string> = new Set(REQUEST_FIELDS);
@@ -538,6 +540,13 @@ export async function executeCredentialForm(
   dependencies: CredentialOperationDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Outcome> {
   const payload = validateCredentialForm(content);
+  const identityContext = await resolveErrandIdentityContext(context);
+  if (identityContext === 'guest' || identityContext === 'principal') {
+    return {
+      status: 'wrong_identity',
+      reason: credentialFormMessage('wrongIdentity'),
+    };
+  }
   const { attempts } = dependencies;
   const attempt = await attempts.get(payload.authority);
   if (!attempt || attempt.job_id !== context.job.id) return refused('no_authority');
@@ -555,13 +564,13 @@ export async function executeCredentialForm(
   return onSitePage(context, (page) => runStep(context, page, attempt, payload, attempts));
 }
 
-/** Every page step runs in the job's navigation scope; another job's site is a stop, safe to repeat. */
+/** Every page step runs in the job's structural navigation scope; another job's site is a stop, safe to repeat. */
 async function onSitePage(context: BrowserExecutionContext, step: (page: Page) => Promise<Outcome>): Promise<Outcome> {
   const page = await context.page();
   try {
-    return await withBrowserJobNavigation(context, page, () => step(page));
+    return await withCredentialPageGuard(context, page, () => step(page));
   } catch (error) {
-    if (error instanceof BrowserSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
+    if (error instanceof ErrandSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
     throw error;
   }
 }
@@ -574,14 +583,14 @@ type StepRefusal =
   | 'origin_mismatch'
   | 'unsupported_form'
   | 'form_changed'
-  | Exclude<CredentialActivationClass, 'ordinary'>;
+  | 'purchase_control'
+  | 'account_security'
+  | 'blocked_address';
 class StepStop extends Error {
   constructor(readonly reason: StepRefusal) {
     super(reason);
   }
 }
-const stopFor = (classification: Exclude<CredentialActivationClass, 'ordinary'>): StepStop =>
-  new StepStop(classification);
 
 /** A field the host fills: one of the account's, or the code a signup's verification email carried. */
 type FieldRole = CredentialFormField | 'code';
@@ -616,11 +625,11 @@ const FINANCIAL_FIELD = /(?:cc-|credit.?card|card.?number|cvc|cvv|iban|routing)/
 const SECURITY_FIELD =
   /(?:e-?mail|phone|mobile|(?:^|[^a-z])tel(?:[^a-z]|$)|2fa|two.?factor|totp|mfa|otp|one-time-code)/iu;
 
-/** A destination this operation may submit to: its own site over HTTPS, outside every financial and other security route. */
-function destination(action: string, kind: CredentialKind, site: string): void {
-  const classification = classifyCredentialNavigation(action, kind, site);
-  if (classification === undefined) throw new StepStop('unsupported_form');
-  if (classification !== 'ordinary') throw stopFor(classification);
+/** A destination this operation may submit to: its own registrable domain over public HTTPS. */
+function destination(action: string, _kind: CredentialKind, site: string): void {
+  const parsed = httpsOrigin(action);
+  if (!parsed) throw new StepStop('unsupported_form');
+  if (registrableDomain(parsed.origin) !== site) throw new StepStop('origin_mismatch');
 }
 
 /** A field the site marks as an account's name: an email input, or one whose autocomplete names the account. */
@@ -685,7 +694,7 @@ async function checkDocument(
 }
 
 async function bindGroup(
-  page: Page,
+  _page: Page,
   attempt: CredentialAttempt,
   chosenFields: readonly ChosenField[],
   activate: BrowserRef,
@@ -751,45 +760,11 @@ async function bindGroup(
     if (attempt.kind === 'signup' && others?.some((field) => namesAccount(field) && field.holds === 'other'))
       throw new StepStop('unsupported_form');
   }
-  const activation = classifyCredentialControlFacts(
-    await readPageControlFacts(page, control.element),
-    attempt.kind,
-    attempt.site,
-  );
-  if (activation !== 'ordinary') throw stopFor(activation);
   return {
     ...group,
     native: { fields: fields.map((field) => field.binding), control: controlBinding },
     element: control.element,
   };
-}
-
-interface ConsentStopped {
-  readonly outcome: Outcome;
-}
-
-/** The consent engine's choices before a credential submission; a stop only when the submission must not go ahead. */
-async function consentStop(
-  context: BrowserExecutionContext,
-  page: Page,
-  group: CredentialGroup,
-): Promise<ConsentStopped | undefined> {
-  const consent = await runConsentPass(page, group.element, {
-    scope: { jobId: context.job.id, db: context.store.db },
-    assertActive: context.assertActive,
-  });
-  switch (consent.status) {
-    case 'ready':
-      return undefined;
-    case 'consent_required':
-      return {
-        outcome: { ...refused('consent_required'), consent: consentStopsForAgent(consent.stops) },
-      };
-    case 'add_on':
-      return { outcome: refused('purchase_control') };
-    case 'unsettled':
-      return { outcome: refused('not_actionable', consent.cause) };
-  }
 }
 
 /** Nothing the browser chose may move between the binding and the disclosure; enabling a control is not a move. */
@@ -932,7 +907,7 @@ async function boundStep(
   } catch (error) {
     if (error instanceof StepStop) return refused(error.reason);
     if (error instanceof BrowserRefError) return refused(error.reason, error.cause);
-    if (error instanceof BrowserSiteBusyError || error instanceof ActionRefusal) throw error;
+    if (error instanceof ErrandSiteBusyError || error instanceof ActionRefusal) throw error;
     // Playwright and protocol errors may carry page prose; only constant host prose crosses this boundary.
     throw forbidden(credentialFormMessage('cannotBind'));
   } finally {
@@ -942,9 +917,9 @@ async function boundStep(
 
 /** The bound group's site, leased to this job before anything is filled. */
 async function leaseSite(context: BrowserExecutionContext, group: CredentialGroup): Promise<void> {
-  const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, group.frame.url());
+  const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, group.frame.url(), 'assistant');
   await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:credential-lease`);
-  if (!lease.acquired) throw new BrowserSiteBusyError();
+  if (!lease.acquired) throw new ErrandSiteBusyError();
 }
 
 async function runStep(
@@ -963,9 +938,6 @@ async function runStep(
       bindGroup(page, current, fields, payload.activate, refs, scope);
     const group = await bind(attempt);
     await leaseSite(context, group);
-    // The form's choices are made, or stopped for, before anything is saved or disclosed.
-    const stopped = await consentStop(context, page, group);
-    if (stopped) return stopped.outcome;
     // Only a new password is a disclosure; a username-only step of a multi-step signup reveals nothing.
     return payload.new_password
       ? await disclosingStep(context, page, attempt, bind, group, attempts)
@@ -990,17 +962,16 @@ async function activateWithin(
   secrets: readonly string[],
   run: (activation: CredentialActivationResult) => Promise<Outcome>,
 ): Promise<Outcome> {
-  const guard = await ensureBrowserNavigationGuard(page);
-  guard.clearReason();
+  const guard = await ensureLeanNavigationGuard(page);
   return guard.runWithPolicy(
     {
-      decide: (url) =>
-        carriesSecret(url, secrets)
-          ? 'blocked_address'
-          : classifyCredentialNavigation(url.href, group.kind, group.site),
-      // A filled password stays on its site: no non-GET document may carry the form elsewhere.
-      beforeNavigate: async (url, document) =>
-        document.method === 'GET' || registrableDomain(url.origin) === group.site ? 'ordinary' : 'blocked_address',
+      // A filled password stays on its site: no secret in URL and no non-GET document may leave the site.
+      beforeNavigate: async (url, document) => {
+        if (!httpsOrigin(url.href) || carriesSecret(url, secrets)) return 'deny';
+        return document.method.toUpperCase() === 'GET' || registrableDomain(url.origin) === group.site
+          ? 'allow'
+          : 'deny';
+      },
     },
     async () => {
       let activation: CredentialActivationResult = 'disabled';
@@ -1028,9 +999,6 @@ async function usernameStep(
   await context.assertActive();
   const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
   if (filled === 'not_inserted') return refused('form_changed');
-  // The check again just before the press: a controlled form may have reset a choice as it took the values.
-  const stopped = await consentStop(context, page, group);
-  if (stopped) return stopped.outcome;
   return activateWithin(context, page, group, values, [], async (activation) => {
     if (activation === 'uncertain') return { status: 'outcome_unknown' };
     if (activation !== 'activated') return refused('form_changed');
@@ -1166,7 +1134,7 @@ async function disclosingStep(
   let releaseOnSite: (() => void) | undefined;
   page.on('framenavigated', navigation);
   try {
-    releaseOnSite = holdOnSite(await ensureBrowserNavigationGuard(page), group.site, secrets);
+    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets);
     for (const secret of secrets) {
       registerPageSecret(page, secret);
       await bindPageSecretDocuments(page, secret);
@@ -1174,7 +1142,7 @@ async function disclosingStep(
     assertBrowserSecretDiagnosticsSafe();
     const values = valuesFor(group, credential);
     // A page's input/change handlers can submit without navigating. Install this before any value reaches
-    // them, and retain it through a consent hold (and secret cleanup), not just this call's stack.
+    // them, and retain it through secret cleanup.
     await holdCredentialSubmissions(page, saved.id);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
     if (filled === 'not_inserted') {
@@ -1182,14 +1150,6 @@ async function disclosingStep(
       // Proven: nothing reached the page, so no website could have acted on it.
       await rejectExposed(attempts, saved.id, evidence('none', filled, 'none'));
       return refused('form_changed');
-    }
-    // HTTP holds limit callbacks, but an existing socket may already have submitted. A consent stop
-    // after disclosure is uncertain too: keep the pending password and watch the response without refilling.
-    const stopped = await consentStop(context, page, group);
-    if (stopped) {
-      await settle(() => attempts.markUnknown(saved.id, evidence('consent', filled, 'none')));
-      watchResponse(saved.id, context, page, group, { step: 'credentials', before });
-      return { ...stopped.outcome, status: 'outcome_unknown' };
     }
     await releaseCredentialSubmissions(saved.id);
     return await activateWithin(context, page, group, values, secrets, async (activation) => {
@@ -1275,17 +1235,28 @@ function watchResponse(
 }
 
 /** Browser actions that cannot change what a site shows: anything else since the activation makes its response unattributable. */
-const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'screenshot', 'wait_for']);
+const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set([
+  'observe',
+  'screenshot',
+  'wait',
+  'wait_for',
+  'scroll',
+  'hover',
+]);
 function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
   const payload: unknown = JSON.parse(request.payload_json);
   if (!isRecord(payload)) return false;
   if (request.action === 'request_consent') return true;
-  if (request.action === 'credential_form')
+  if (request.action === 'credential_form' || request.action === 'fill_credentials')
     return payload.operation === 'reconcile' || (payload.authority === authority && payload.operation === undefined);
   return (
     request.action === 'browser' &&
     Array.isArray(payload.actions) &&
-    payload.actions.every((action: unknown) => isRecord(action) && READ_ONLY_ACTIONS.has(action.kind))
+    payload.actions.every(
+      (action: unknown) =>
+        isRecord(action) &&
+        (READ_ONLY_ACTIONS.has(action.kind) || (action.kind === 'tabs' && action.operation === 'list')),
+    )
   );
 }
 
@@ -1437,11 +1408,7 @@ async function verify(
         step: 'verification',
       });
       await leaseSite(context, group);
-      // The answer stays for the next verify when the form's choices stop the code's submission.
-      return (
-        (await consentStop(context, page, group))?.outcome ??
-        enterCode(context, page, attempt, group, reply.value, attempts)
-      );
+      return enterCode(context, page, attempt, group, reply.value, attempts);
     }),
   );
 }
@@ -1466,7 +1433,7 @@ async function enterCode(
   let inserted = false;
   let releaseOnSite: (() => void) | undefined;
   try {
-    releaseOnSite = holdOnSite(await ensureBrowserNavigationGuard(page), group.site, [code]);
+    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
     await bindPageSecretDocuments(page, code);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.
@@ -1560,4 +1527,56 @@ export const credentialFormAction: BrowserQueuedAction = {
   validate: validateCredentialForm,
   execute: (context, payload) => executeCredentialForm(context, payload),
   recover: (request) => recoverCredentialRequest(request),
+};
+
+export type FillCredentialsMode = 'saved_login' | 'email_code_or_link' | 'create_or_rotate';
+
+/**
+ * Unified validator for the lean `fill_credentials` browser tool.
+ * to: browser
+ */
+export function validateFillCredentials(content: Record<string, unknown>): Record<string, unknown> {
+  const mode = content.mode;
+  if (mode === 'saved_login') {
+    return { mode, ...validateFillSecret(content) };
+  }
+  if (mode === 'email_code_or_link') {
+    return { mode, ...validateSignInCode(content) };
+  }
+  if (mode === 'create_or_rotate') {
+    return { mode, ...validateCredentialForm(content) };
+  }
+  throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
+}
+
+/**
+ * Unified executor for `fill_credentials`, enforcing strict identity-context login isolation across all modes.
+ * to: browser
+ */
+export async function executeFillCredentials(
+  context: BrowserExecutionContext,
+  content: Record<string, unknown>,
+  dependencies: CredentialOperationDependencies = DEFAULT_DEPENDENCIES,
+): Promise<Record<string, unknown>> {
+  const mode = content.mode;
+  if (mode === 'saved_login') {
+    return executeFillSecret(context, content);
+  }
+  if (mode === 'email_code_or_link') {
+    return executeSignInCode(context, content);
+  }
+  if (mode === 'create_or_rotate') {
+    return executeCredentialForm(context, content, dependencies);
+  }
+  throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
+}
+
+export const fillCredentialsAction: BrowserQueuedAction = {
+  validate: validateFillCredentials,
+  execute: (context, payload) => executeFillCredentials(context, payload),
+  recover: (request) => {
+    const payload: unknown = JSON.parse(request.payload_json);
+    if (isRecord(payload) && payload.mode === 'create_or_rotate') return recoverCredentialRequest(request);
+    return Promise.resolve(undefined);
+  },
 };

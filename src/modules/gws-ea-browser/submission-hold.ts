@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import type { BrowserNavigationGuard } from './commit-classifier.js';
 import type { HeldRequest } from './document-gate.js';
+
+export interface SubmissionHoldGuard {
+  holdSubmissions(authority: string, onSite?: SubmissionSite): void;
+  allowSubmissions(authority: string): void;
+}
 
 /** Where a credential or payment hold lets host-filled values go. */
 export interface SubmissionSite {
@@ -107,7 +111,7 @@ export function carriesSecret(url: URL, values: readonly string[]): boolean {
  * leaves the site and no request carries a value to another site, whatever any other hold allows meanwhile.
  */
 export function holdOnSite(
-  guard: BrowserNavigationGuard,
+  guard: SubmissionHoldGuard,
   site: string,
   values: readonly string[],
   departed?: () => void,
@@ -123,7 +127,7 @@ export function holdOnSite(
  * secret-free merchant form submissions outside `allowedSites` remain allowed when their full body is verified clean.
  */
 export function holdOnPaymentDestinations(
-  guard: BrowserNavigationGuard,
+  guard: SubmissionHoldGuard,
   allowedSites: ReadonlySet<string>,
   values: readonly string[],
   options: { readonly cvcValue?: string; readonly departed?: () => void } = {},

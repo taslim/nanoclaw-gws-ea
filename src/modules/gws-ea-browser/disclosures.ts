@@ -32,7 +32,7 @@ import type { Session } from '../../types.js';
 import { loadPersonalData, privateValueReference } from '../gws-ea-privacy/index.js';
 import { hasBrowserAccess } from './access.js';
 import { browserDelegateGuard, resolveBrowserJob } from './cancel.js';
-import { registrableSite } from './commit-classifier.js';
+import { registrableSite } from './navigation-guard.js';
 import type { BrowserAction } from './actions.js';
 import type { BrowserRef, PinnedBrowserRef } from './observe.js';
 
@@ -148,12 +148,16 @@ function siteShares(actions: readonly BrowserAction[], frames: FieldFrames): Map
         fill(action, [path.basename(action.path)]);
         break;
       case 'observe':
+      case 'tabs':
       case 'screenshot':
       case 'click':
+      case 'hover':
       case 'download':
       case 'key':
       case 'scroll':
+      case 'wait':
       case 'wait_for':
+      case 'exit_reconciliation':
         break;
       default: {
         const unreachable: never = action;

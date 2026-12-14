@@ -110,14 +110,22 @@ export async function isReadOnlyBrowserAction(
     case 'navigate':
       return classifyNavigationUrl(action.url, 'document') === 'ordinary';
     case 'observe':
+    case 'wait':
     case 'wait_for':
+    case 'hover':
     case 'scroll':
     case 'screenshot':
+    case 'exit_reconciliation':
       return true;
+    case 'tabs':
+      return action.operation === 'list';
     case 'upload':
     case 'download':
       return false;
     case 'click':
+      if (!('ref' in action)) return false;
+      targets.push({ ref: action, kind: 'click' });
+      break;
     case 'type':
       targets.push({ ref: action, kind: 'click' });
       break;
@@ -125,7 +133,12 @@ export async function isReadOnlyBrowserAction(
       targets.push({ ref: action, kind: 'select' });
       break;
     case 'key':
-      targets.push({ ref: action, kind: /^(?:Shift\+)?Enter$/u.test(action.key) ? 'submit' : 'click' });
+      if ('ref' in action && typeof action.ref === 'string' && typeof action.generation === 'number') {
+        targets.push({
+          ref: { ref: action.ref, generation: action.generation },
+          kind: /^(?:Shift\+)?Enter$/u.test(action.key) ? 'submit' : 'click',
+        });
+      }
       break;
     case 'form_input':
       targets.push(...action.fields.map((field) => ({ ref: field, kind: 'click' as const })));

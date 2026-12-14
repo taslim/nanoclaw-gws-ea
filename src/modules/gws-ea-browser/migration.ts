@@ -855,3 +855,153 @@ export const browserSiteLeasesProfileMigration: PortableMigration & { name: Modu
     `);
   },
 };
+
+/**
+ * Repoints durable request, download, disclosure, and payment-intent foreign keys from
+ * legacy `gws_ea_browser_jobs(id)` directly onto `gws_ea_browser_errands(id)`.
+ */
+export const browserErrandFkRepointMigration: PortableMigration & { name: ModuleMigrationName } = {
+  version: 1,
+  name: 'module:gws-ea-browser:errand-fk-repoint',
+  disableForeignKeys: true,
+  async up(db) {
+    if (await db.hasTable('gws_ea_browser_jobs')) {
+      const defaultMandate = JSON.stringify({
+        spend: { mode: 'confirm_all' },
+        effects: ['navigate', 'fill', 'choose'],
+      });
+      await db.run(
+        `INSERT OR IGNORE INTO gws_ea_browser_errands (
+           id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+           title, goal, identity_context, mandate_json, mandate_revision,
+           controller, control_epoch, created_at, updated_at
+         )
+         SELECT
+           id, thread_id, browser_session_id, source_agent_group_id, NULL,
+           'Browser errand', 'Migrated browser errand', 'principal', ?, 1,
+           CASE WHEN cancelled = 1 THEN 'cancelled' ELSE 'agent' END,
+           1, created_at, updated_at
+         FROM gws_ea_browser_jobs`,
+        defaultMandate,
+      );
+    }
+
+    await db.exec(`
+      CREATE TABLE gws_ea_browser_requests_next (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        request_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        budget_ms INTEGER NOT NULL,
+        control_epoch INTEGER,
+        accepted_at TEXT NOT NULL,
+        started_at TEXT,
+        commit_started_at TEXT,
+        answered_at TEXT,
+        answer_json TEXT,
+        delivered_at TEXT,
+        UNIQUE(session_id, request_id)
+      );
+      INSERT INTO gws_ea_browser_requests_next (
+        id, job_id, session_id, request_id, action, payload_json, budget_ms, control_epoch,
+        accepted_at, started_at, commit_started_at, answered_at, answer_json, delivered_at
+      )
+      SELECT
+        id, job_id, session_id, request_id, action, payload_json, budget_ms, control_epoch,
+        accepted_at, started_at, commit_started_at, answered_at, answer_json, delivered_at
+      FROM gws_ea_browser_requests;
+      DROP TABLE gws_ea_browser_requests;
+      ALTER TABLE gws_ea_browser_requests_next RENAME TO gws_ea_browser_requests;
+      CREATE INDEX gws_ea_browser_requests_pending ON gws_ea_browser_requests(job_id, answered_at, accepted_at);
+      CREATE INDEX gws_ea_browser_requests_delivery ON gws_ea_browser_requests(delivered_at, answered_at);
+
+      CREATE TABLE gws_ea_browser_downloads_next (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        request_id TEXT NOT NULL REFERENCES gws_ea_browser_requests(id),
+        host_path TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        inbox_path TEXT,
+        handed_off_at TEXT
+      );
+      INSERT INTO gws_ea_browser_downloads_next (
+        id, job_id, request_id, host_path, filename, bytes, inbox_path, handed_off_at
+      )
+      SELECT
+        id, job_id, request_id, host_path, filename, bytes, inbox_path, handed_off_at
+      FROM gws_ea_browser_downloads;
+      DROP TABLE gws_ea_browser_downloads;
+      ALTER TABLE gws_ea_browser_downloads_next RENAME TO gws_ea_browser_downloads;
+
+      CREATE TABLE gws_ea_browser_disclosures_next (
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        site TEXT NOT NULL,
+        value_id TEXT NOT NULL CHECK(value_id LIKE 'pv-%'),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY(job_id, site, value_id)
+      );
+      INSERT INTO gws_ea_browser_disclosures_next (job_id, site, value_id, created_at)
+      SELECT job_id, site, value_id, created_at FROM gws_ea_browser_disclosures;
+      DROP TABLE gws_ea_browser_disclosures;
+      ALTER TABLE gws_ea_browser_disclosures_next RENAME TO gws_ea_browser_disclosures;
+
+      CREATE TABLE gws_ea_browser_payment_intents_next (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL REFERENCES gws_ea_browser_errands(id),
+        request_id TEXT NOT NULL,
+        attempt_seq INTEGER NOT NULL DEFAULT 1,
+        site TEXT NOT NULL,
+        provider_id TEXT NOT NULL,
+        approval_mode TEXT NOT NULL CHECK(approval_mode IN ('external','host_card')),
+        instrument_kind TEXT NOT NULL CHECK(instrument_kind IN ('card','steering_token')),
+        state TEXT NOT NULL CHECK(state IN (
+          'creating','awaiting_approval','requires_action','approved_ready',
+          'issuing','committing','committed','unconfirmed','revoking','aborted'
+        )),
+        cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0,1)),
+        idempotency_key TEXT NOT NULL UNIQUE,
+        external_request_id TEXT,
+        approval_url TEXT,
+        next_action_json TEXT,
+        status_card_approval_id TEXT UNIQUE,
+        status_card_json TEXT,
+        authority_id TEXT,
+        facts_json TEXT NOT NULL,
+        bounds_json TEXT NOT NULL,
+        surface_json TEXT NOT NULL,
+        change_text TEXT,
+        abort_reason TEXT,
+        expires_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        notified_at TEXT
+      );
+      INSERT INTO gws_ea_browser_payment_intents_next (
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, external_request_id, approval_url, next_action_json,
+        status_card_approval_id, status_card_json, authority_id, facts_json, bounds_json, surface_json,
+        change_text, abort_reason, expires_at, created_at, updated_at, notified_at
+      )
+      SELECT
+        id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+        state, cancel_requested, idempotency_key, external_request_id, approval_url, next_action_json,
+        status_card_approval_id, status_card_json, authority_id, facts_json, bounds_json, surface_json,
+        change_text, abort_reason, expires_at, created_at, updated_at, notified_at
+      FROM gws_ea_browser_payment_intents;
+      DROP TABLE gws_ea_browser_payment_intents;
+      ALTER TABLE gws_ea_browser_payment_intents_next RENAME TO gws_ea_browser_payment_intents;
+      CREATE UNIQUE INDEX gws_ea_browser_active_payment_intent
+        ON gws_ea_browser_payment_intents(job_id)
+        WHERE state IN ('creating','awaiting_approval','requires_action','approved_ready','issuing','committing');
+      CREATE INDEX gws_ea_browser_payment_intent_state
+        ON gws_ea_browser_payment_intents(state, approval_mode, updated_at);
+      CREATE INDEX gws_ea_browser_payment_intent_request
+        ON gws_ea_browser_payment_intents(job_id, request_id);
+      CREATE INDEX gws_ea_browser_payment_intent_authority
+        ON gws_ea_browser_payment_intents(authority_id) WHERE authority_id IS NOT NULL;
+    `);
+  },
+};

@@ -1,38 +1,14 @@
-import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import Ajv from 'ajv';
+
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { closeSessionDb, getInboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
-import Ajv from 'ajv';
-import {
-  cancelJob,
-  consentGrants,
-  credentialAuthority,
-  recordDisclosure,
-  recordPurchaseOutcome,
-  reservationGuarantee,
-  reservationBounds,
-} from './gws-ea-browser-delegate.js';
-import * as browserTools from './gws-ea-browser.js';
+import { manageBrowserErrand, settleBrowserHold, startBrowserErrand } from './gws-ea-browser-delegate.js';
 import type { McpToolDefinition } from './types.js';
 
 beforeEach(initTestSessionDb);
 afterEach(closeSessionDb);
 
-const DELEGATE_TOOLS = [
-  cancelJob,
-  reservationGuarantee,
-  reservationBounds,
-  credentialAuthority,
-  consentGrants,
-  recordDisclosure,
-  recordPurchaseOutcome,
-];
-
-/**
- * Call `tool`, answer its host request with `data`, and check that it sent
- * exactly that one request and returned the host's answer as written.
- */
 async function call(tool: McpToolDefinition, args: Record<string, unknown>, data: Record<string, unknown>) {
   const waiting = tool.handler(args);
   while (getUndeliveredMessages().length === 0) await Bun.sleep(1);
@@ -50,349 +26,98 @@ async function call(tool: McpToolDefinition, args: Record<string, unknown>, data
   return { kind: row.kind, request: JSON.parse(row.content) as unknown, id: row.id };
 }
 
-it('passes an exact thread to host cancellation and never models cancellation as an agent message', async () => {
-  expect((await cancelJob.handler({ thread: 'system:a2a:main:1', code: 'unrelated' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { kind, request, id } = await call(cancelJob, { thread: 'system:a2a:main:1' }, { status: 'cancelled' });
-  expect(kind).toBe('system');
-  expect(request).toEqual({ action: 'cancel_job', requestId: id, thread: 'system:a2a:main:1' });
-});
+describe('the 3 lean browser delegate tools', () => {
+  it('validates start_browser_errand schema strictly and sends atomic host request', async () => {
+    const validate = new Ajv({ validateFormats: false }).compile(startBrowserErrand.tool.inputSchema);
+    const valid = {
+      title: 'Tix checkout',
+      goal: 'Get bank transfer instructions only; principal will pay.',
+      identity_context: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
+      url: 'https://tix.africa/example',
+      disclosures: [{ site: 'tix.africa', value_id: 'pv-phone123' }],
+      matter_id: 'matter-1',
+    };
+    expect(validate(valid)).toBe(true);
+    expect(validate({ ...valid, identity_context: 'root' })).toBe(false);
+    expect(
+      validate({
+        ...valid,
+        mandate: { spend: { mode: 'up_to', currency: 'usd', max_minor: 500 }, effects: ['navigate'] },
+      }),
+    ).toBe(false);
+    expect(validate({ ...valid, password: 'secret' })).toBe(false);
 
-it('keeps reservation guarantees main-only at the host and exposes a closed explicit-amount schema', () => {
-  const validate = new Ajv().compile(reservationGuarantee.tool.inputSchema);
-  for (const fields of [
-    { operation: 'read' },
-    { operation: 'revoke' },
-    { operation: 'propose', currency: 'USD', max_total: '100.00' },
-  ])
-    expect(validate(fields)).toBe(true);
-  for (const fields of [
-    {},
-    { operation: 'propose' },
-    { operation: 'propose', currency: 'USD' },
-    { operation: 'propose', max_total: '100.00' },
-    { operation: 'read', max_total: '100.00' },
-    { operation: 'approve', currency: 'USD', max_total: '100.00' },
-    { operation: 'propose', currency: 'USD', max_total: 100 },
-    { operation: 'propose', currency: 'USD', max_total: '100.00', approved: true },
-  ])
-    expect(validate(fields)).toBe(false);
-});
+    expect((await startBrowserErrand.handler({ ...valid, extra: true })).isError).toBe(true);
+    expect(getUndeliveredMessages()).toHaveLength(0);
 
-it('records delegated reservation bounds through the native host request with no model approval field', async () => {
-  const fields = {
-    thread: 'system:a2a:main:dinner',
-    venue_id: '25973',
-    party_size: 2,
-    window_start: '2030-10-17T18:00:00.000Z',
-    window_end: '2030-10-17T21:00:00.000Z',
-  };
-  const validate = new Ajv().compile(reservationBounds.tool.inputSchema);
-  expect(validate(fields)).toBe(true);
-  expect(validate({ ...fields, party_size: 0 })).toBe(false);
-  expect(validate({ ...fields, approved: true })).toBe(false);
-  const { request, id } = await call(reservationBounds, fields, { status: 'recorded' });
-  expect(request).toEqual({ action: 'reservation_bounds', requestId: id, ...fields });
-});
-
-it('sends only the explicit guarantee proposal fields through the native request and reports its principal hold', async () => {
-  expect(
-    (
-      await reservationGuarantee.handler({
-        operation: 'propose',
-        currency: 'USD',
-        max_total: '100.00',
-        principal_approved: true,
-      })
-    ).isError,
-  ).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(
-    reservationGuarantee,
-    { operation: 'propose', currency: 'USD', max_total: '100.00' },
-    { status: 'awaiting_principal' },
-  );
-  expect(request).toEqual({
-    action: 'reservation_guarantee',
-    requestId: id,
-    operation: 'propose',
-    currency: 'USD',
-    max_total: '100.00',
+    const { kind, request, id } = await call(startBrowserErrand, valid, {
+      status: 'started',
+      errand_id: 'errand-1',
+      takeover_available: true,
+    });
+    expect(kind).toBe('system');
+    expect(request).toEqual({ action: 'start_browser_errand', requestId: id, ...valid });
   });
-});
 
-it('records signup or password-change authority through the native host request, never another security change or a value', async () => {
-  const validate = new Ajv().compile(credentialAuthority.tool.inputSchema);
-  const fields = {
-    thread: 'system:a2a:main:join',
-    operation: 'signup',
-    site: 'https://accounts.shop.example/join',
-    username: 'morgan.ellery@example.com',
-  };
-  expect(validate(fields)).toBe(true);
-  expect(validate({ ...fields, operation: 'change_password' })).toBe(true);
-  for (const changed of [
-    { ...fields, operation: 'change_email' },
-    { ...fields, operation: 'disable_two_factor' },
-    { ...fields, password: 'chosen-by-main' },
-    { ...fields, approved: true },
-    { thread: fields.thread, operation: 'signup', site: fields.site },
-  ])
-    expect(validate(changed)).toBe(false);
-  expect((await credentialAuthority.handler({ ...fields, password: 'chosen-by-main' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(credentialAuthority, fields, { status: 'not_owned' });
-  expect(request).toEqual({ action: 'credential_authority', requestId: id, ...fields });
-  for (const outcome of ['recorded', 'authority', 'not_owned', 'busy', 'vault_unavailable'])
-    expect(credentialAuthority.tool.description).toContain(outcome);
-});
+  it('validates manage_browser_errand and forbids identity_context mutation in schema', async () => {
+    const validate = new Ajv({ validateFormats: false }).compile(manageBrowserErrand.tool.inputSchema);
+    expect(validate({ errand_id: 'errand-1', operation: 'read' })).toBe(true);
+    expect(validate({ errand_id: 'errand-1', operation: 'message', message: 'Use bank transfer.' })).toBe(true);
+    expect(
+      validate({
+        errand_id: 'errand-1',
+        operation: 'amend',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      }),
+    ).toBe(true);
+    expect(validate({ errand_id: 'errand-1', operation: 'cancel' })).toBe(true);
+    expect(validate({ errand_id: 'errand-1', operation: 'amend', identity_context: 'principal' })).toBe(false);
 
-it("asks for the principal's release of an unresolved credential attempt by its job and authority alone", async () => {
-  const validate = new Ajv().compile(credentialAuthority.tool.inputSchema);
-  const fields = {
-    thread: 'system:a2a:main:join',
-    operation: 'release',
-    authority: '6f1d2c3b-4a5e-4f60-8a7b-9c0d1e2f3a4b',
-  };
-  expect(validate(fields)).toBe(true);
-  for (const changed of [
-    { thread: fields.thread, operation: 'release' },
-    { ...fields, site: 'https://accounts.shop.example' },
-    { ...fields, username: 'morgan.ellery@example.com' },
-    { ...fields, approved: true },
-    {
-      thread: fields.thread,
-      operation: 'signup',
-      site: 'https://accounts.shop.example',
-      username: 'morgan.ellery@example.com',
-      authority: fields.authority,
-    },
-  ])
-    expect(validate(changed)).toBe(false);
-  expect((await credentialAuthority.handler({ thread: fields.thread, operation: 'release' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  expect((await credentialAuthority.handler({ ...fields, approved: true })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(credentialAuthority, fields, { status: 'awaiting_principal' });
-  expect(request).toEqual({ action: 'credential_authority', requestId: id, ...fields });
-  for (const outcome of ['release', 'awaiting_principal', 'not_releasable'])
-    expect(credentialAuthority.tool.description).toContain(outcome);
-});
-
-it("lists or withdraws the principal's standing consent grants by id alone", async () => {
-  const validate = new Ajv().compile(consentGrants.tool.inputSchema);
-  for (const fields of [
-    { operation: 'list' },
-    { operation: 'list', site: 'shop.example' },
-    { operation: 'withdraw', grant_id: 'consent-1' },
-  ])
-    expect(validate(fields)).toBe(true);
-  for (const fields of [
-    {},
-    { operation: 'grant', grant_id: 'consent-1' },
-    { operation: 'withdraw' },
-    { operation: 'withdraw', grant_id: 'consent-1', site: 'shop.example' },
-    { operation: 'list', grant_id: 'consent-1' },
-    { operation: 'list', wording: 'I agree' },
-  ])
-    expect(validate(fields)).toBe(false);
-  expect((await consentGrants.handler({ operation: 'withdraw' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  expect((await consentGrants.handler({ operation: 'withdraw', grant_id: 'consent-1', approved: true })).isError).toBe(
-    true,
-  );
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(
-    consentGrants,
-    { operation: 'withdraw', grant_id: 'consent-1' },
-    { status: 'withdrawn', grant_id: 'consent-1' },
-  );
-  expect(request).toEqual({ action: 'consent_grants', requestId: id, operation: 'withdraw', grant_id: 'consent-1' });
-  for (const outcome of ['listed', 'withdrawn', 'not_found', 'grant_id', 'wording'])
-    expect(consentGrants.tool.description).toContain(outcome);
-});
-
-it("records a disclosure of one stored value to one site for a job, by the value's id alone", async () => {
-  const validate = new Ajv().compile(recordDisclosure.tool.inputSchema);
-  const fields = { thread: 'system:a2a:main:dinner', site: 'https://osteria.example', value_id: 'pv-1a2b3c4d5e6f' };
-  expect(validate(fields)).toBe(true);
-  for (const changed of [
-    { thread: fields.thread, site: fields.site },
-    { thread: fields.thread, value_id: fields.value_id },
-    { site: fields.site, value_id: fields.value_id },
-    { ...fields, value: '+1 415 555 0134' },
-    { ...fields, approved: true },
-  ])
-    expect(validate(changed)).toBe(false);
-  expect((await recordDisclosure.handler({ thread: fields.thread, site: fields.site })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  expect((await recordDisclosure.handler({ ...fields, value: '+1 415 555 0134' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(recordDisclosure, fields, {
-    status: 'recorded',
-    site: 'osteria.example',
-    value_id: fields.value_id,
-    kind: 'phone',
+    const { request, id } = await call(
+      manageBrowserErrand,
+      { errand_id: 'errand-1', operation: 'cancel' },
+      { status: 'cancelled', errand_id: 'errand-1' },
+    );
+    expect(request).toEqual({
+      action: 'manage_browser_errand',
+      requestId: id,
+      errand_id: 'errand-1',
+      operation: 'cancel',
+    });
   });
-  expect(request).toEqual({ action: 'record_disclosure', requestId: id, ...fields });
-  for (const word of ['recorded', 'personal_data', 'value_id'])
-    expect(recordDisclosure.tool.description).toContain(word);
-});
 
-it("records an unconfirmed purchase's outcome by the job's attempt id, with its source and no merchant facts", async () => {
-  const validate = new Ajv().compile(recordPurchaseOutcome.tool.inputSchema);
-  const fields = {
-    thread: 'system:a2a:main:mugs',
-    attempt_id: 'attempt-1a2b3c',
-    outcome: 'not_placed',
-    source: 'principal',
-  };
-  expect(validate(fields)).toBe(true);
-  expect(validate({ ...fields, outcome: 'placed', source: 'email' })).toBe(true);
-  for (const changed of [
-    { ...fields, outcome: 'unknown' },
-    { ...fields, source: 'browser' },
-    { ...fields, order_number: 'HP-1042' },
-    { thread: fields.thread, outcome: fields.outcome, source: fields.source },
-    { attempt_id: fields.attempt_id, outcome: fields.outcome, source: fields.source },
-  ])
-    expect(validate(changed)).toBe(false);
-  expect((await recordPurchaseOutcome.handler({ thread: fields.thread, outcome: 'placed' })).isError).toBe(true);
-  expect(getUndeliveredMessages()).toHaveLength(0);
-  const { request, id } = await call(recordPurchaseOutcome, fields, {
-    status: 'recorded',
-    outcome: 'not_placed',
-    source: 'principal',
+  it('validates settle_browser_hold for unknown outcomes and open decisions', async () => {
+    const validate = new Ajv({ validateFormats: false }).compile(settleBrowserHold.tool.inputSchema);
+    expect(
+      validate({
+        errand_id: 'errand-1',
+        disposition: 'confirm_placed',
+        source: 'email',
+        proof: { order: 'ORD-1' },
+      }),
+    ).toBe(true);
+    expect(
+      validate({
+        errand_id: 'errand-1',
+        disposition: 'answer_decision',
+        decision_id: 'dec-1',
+        choice: 'Accept terms',
+      }),
+    ).toBe(true);
+    expect(validate({ errand_id: 'errand-1', disposition: 'retry' })).toBe(false);
+
+    const { request, id } = await call(
+      settleBrowserHold,
+      { errand_id: 'errand-1', disposition: 'confirm_not_placed', source: 'principal' },
+      { status: 'settled', errand_id: 'errand-1' },
+    );
+    expect(request).toEqual({
+      action: 'settle_browser_hold',
+      requestId: id,
+      errand_id: 'errand-1',
+      disposition: 'confirm_not_placed',
+      source: 'principal',
+    });
   });
-  expect(request).toEqual({ action: 'record_purchase_outcome', requestId: id, ...fields });
-  for (const word of ['recorded', 'already_recorded', 'possible_duplicate', 'in_progress', 'email', 'principal'])
-    expect(recordPurchaseOutcome.tool.description).toContain(word);
-});
-
-it('carries at each tool the rules a delegating agent meets there', () => {
-  expect(reservationGuarantee.tool.description).toContain(
-    'A per-person fee counts across the whole party: the maximum covers it times the party size.',
-  );
-  expect(reservationGuarantee.tool.description).toContain(
-    'A booking made under it carries the fee and cancellation-deadline terms the host accepted: follow them through its matter and the calendar',
-  );
-  expect(credentialAuthority.tool.description).toContain(
-    'no password passes through you, so never put one in a message or file',
-  );
-  // A delegator other than main reads no job state: the id it records by is the one its notice carried.
-  expect(recordPurchaseOutcome.tool.description).toContain("the attempt id the host's unconfirmed notice gave");
-  expect(recordPurchaseOutcome.tool.description).not.toContain("job's state");
-});
-
-it('names in the delegation guidance only real tools, and otherwise only codes and fields the browser tools name', async () => {
-  const guidance = fs.readFileSync(
-    new URL('../../../../src/modules/gws-ea-browser/main-guidance.md', import.meta.url),
-    'utf8',
-  );
-  const tools = [
-    ...DELEGATE_TOOLS,
-    ...Object.values(browserTools).filter(
-      (value): value is McpToolDefinition => typeof value === 'object' && value !== null && 'tool' in value,
-    ),
-  ];
-  const named = new Set<string>();
-  const collect = (value: unknown): void => {
-    if (typeof value === 'string') for (const word of value.match(/\b[a-z]+(?:_[a-z]+)*\b/gu) ?? []) named.add(word);
-    else if (Array.isArray(value)) for (const item of value) collect(item);
-    else if (value && typeof value === 'object')
-      for (const [key, item] of Object.entries(value)) {
-        named.add(key);
-        collect(item);
-      }
-  };
-  for (const tool of tools) collect([tool.tool.description, tool.tool.inputSchema]);
-  const cwd = process.cwd();
-  try {
-    process.chdir(fileURLToPath(new URL('../../../../', import.meta.url)));
-    const { unknownToolNames } = await import('../../../../src/test-utils/runner-tools.js');
-    expect(unknownToolNames(guidance, [...named])).toEqual([]);
-  } finally {
-    process.chdir(cwd);
-  }
-});
-
-it('keeps shared browser judgment brief and moves outcome meanings to the tools and job', () => {
-  const guidance = fs.readFileSync(
-    new URL('../../../../src/modules/gws-ea-browser/main-guidance.md', import.meta.url),
-    'utf8',
-  );
-  // Its size counts toward each agent's always-on budget, in src/gws-ea/guidance-budget.test.ts.
-  for (const mechanic of [
-    'card_needed',
-    'facts_incomplete',
-    'checkout_changing',
-    'alias_unavailable',
-    'possible_duplicate',
-    'personal_data',
-    'account_exists',
-    '--job',
-    'ncl private-values list',
-    'reservation_bounds',
-    'relay_code',
-    'Assistant Identity',
-  ])
-    expect(guidance).not.toContain(mechanic);
-  for (const judgment of [
-    'signed-in',
-    'brief',
-    'shared signed-in profile',
-    '`record_disclosure`',
-    'principal approvals',
-    'never mind',
-    'password',
-    'currency',
-    'maximum total',
-    "Use the principal's account when the errand concerns something there",
-    'whichever exposes less of the principal',
-    'do only the errand and report only what it needs',
-  ])
-    expect(guidance).toContain(judgment);
-  expect(recordDisclosure.tool.description).toContain('embedded');
-  expect(recordDisclosure.tool.description).toContain('booking platform');
-  expect(recordDisclosure.tool.description).not.toContain('ncl private-values list');
-  const instructions = fs.readFileSync(
-    new URL('../../../../templates/gws-ea/browser/instructions.md', import.meta.url),
-    'utf8',
-  );
-  expect(instructions).toContain('plain words');
-  expect(instructions).not.toContain('Assistant Identity');
-  for (const code of [
-    'card_needed',
-    'facts_incomplete',
-    'checkout_changing',
-    'alias_unavailable',
-    'possible_duplicate',
-    'personal_data',
-    'account_exists',
-  ])
-    expect(instructions).toContain(code);
-});
-
-it('explains credential outcomes where the job calls the tool', () => {
-  const description = browserTools.credentialForm.tool.description ?? '';
-  for (const [code, meaning] of [
-    ['account_exists', 'already has an account'],
-    ['password_rejected', 'rejected the new password'],
-    ['current_password_rejected', 'rejected the saved current password'],
-    ['outcome_unknown', 'may or may not have happened'],
-    ['inconclusive', 'could not establish'],
-    ['ambiguous', 'could not identify'],
-    ['not_owned', 'not the assistant’s account'],
-    ['vault_unavailable', 'ask their operator'],
-  ]) {
-    expect(description).toContain(code);
-    expect(description).toContain(meaning);
-  }
-  for (const tool of [
-    ...DELEGATE_TOOLS,
-    ...Object.values(browserTools).filter(
-      (value): value is McpToolDefinition => typeof value === 'object' && value !== null && 'tool' in value,
-    ),
-  ])
-    expect((tool.tool.description ?? '').length).toBeLessThanOrEqual(4096);
 });

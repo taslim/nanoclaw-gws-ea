@@ -155,7 +155,7 @@ async function unconfirmedText(job: BrowserJob, attempt: PurchaseAttemptRow, db:
     `Browser job ${job.thread_id}: the ${what}${total ? ` for ${total}` : ''}, pressed ` +
     `${formatLocalTimeWithZone(attempt.attempted_at, await principalClock())}, is unconfirmed (attempt ${attempt.id}). ${progress} ` +
     `Never pay again. Check for the merchant’s order email before asking the principal. Record the email or principal's ` +
-    `answer with record_purchase_outcome. Until then another purchase on ` +
+    `answer with settle_browser_hold. Until then another purchase on ` +
     `${attempt.site} waits on it; browsing there goes on.`
   );
 }

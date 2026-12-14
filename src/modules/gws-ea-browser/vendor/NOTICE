@@ -11,3 +11,14 @@ Third-Party Notices for src/modules/gws-ea-browser/vendor/
    (https://chromium.googlesource.com/devtools/devtools-frontend)
    Copyright (c) The Chromium Authors. All rights reserved.
    Licensed under the BSD 3-Clause License (https://opensource.org/licenses/BSD-3-Clause).
+
+3. settling.ts (waitForCompletion)
+   Adapted from Microsoft Playwright MCP (https://github.com/microsoft/playwright-mcp)
+   Copyright (c) Microsoft Corporation.
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+4. settling.ts (waitForStableDom)
+   Adapted from Chrome DevTools MCP WaitForHelper.ts
+   (https://github.com/ChromeDevTools/chrome-devtools-mcp)
+   Copyright (c) Google LLC / The Chromium Authors.
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).

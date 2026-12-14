@@ -247,7 +247,24 @@ registerSessionAdmissionPolicy('gws-ea-browser:stamped-reach', async ({ key }) =
     throw new Error('browser may not start: Chrome or browser state is unavailable; ask your operator');
   if (!browserAdmissionReady()) throw new Error('browser may not start: host browser recovery is unavailable');
   const session = await getSession(key.sessionId);
-  if (!session || session.messaging_group_id !== null || !(await hasBrowserAccess(errandSource(session.thread_id))))
+  let authorizedDelegator = false;
+  if (session && session.messaging_group_id === null) {
+    const legacySource = errandSource(session.thread_id);
+    if (legacySource !== undefined) {
+      authorizedDelegator = await hasBrowserAccess(legacySource);
+    } else if (session.thread_id && (await getDb().hasTable('gws_ea_browser_errands'))) {
+      const errand = await getDb().get<{ source_agent_group_id: string; controller: string }>(
+        'SELECT source_agent_group_id, controller FROM gws_ea_browser_errands WHERE thread_id = ?',
+        session.thread_id,
+      );
+      authorizedDelegator =
+        errand !== undefined &&
+        errand.controller !== 'cancelled' &&
+        errand.controller !== 'completed' &&
+        (await hasBrowserAccess(errand.source_agent_group_id));
+    }
+  }
+  if (!session || session.messaging_group_id !== null || !authorizedDelegator)
     throw new Error('browser may not start outside an errand delegated by an agent with browser access');
   const problems = await browserGroupDrift(key.agentGroupId, { sessionProvider: session?.agent_provider ?? null });
   if (problems.length > 0) throw new Error(`browser may not start: ${problems.join('; ')}`);

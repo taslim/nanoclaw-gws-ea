@@ -187,15 +187,35 @@ const POLICY: Policy = {
       modal_filechooser_cancel: 'a WebSocket filechooser-cancel message type in the principal cockpit page script',
     },
     'gws-ea-browser/errands.ts': {
-      up_to: 'a spend-mandate mode value named in host-internal validation errors',
       updated_at: 'a SQL column fragment in a host-only UPDATE statement',
       current_url: 'a SQL column fragment in a host-only UPDATE statement',
       open_tabs_json: 'a SQL column fragment in a host-only UPDATE statement',
-      identity_context: 'an errand field name in a host-internal immutability validation error',
     },
     'gws-ea-browser/judge.ts': {
-      up_to: 'a spend-mandate mode value rendered into the host-trusted screenshot header',
       judge_verdict: 'a host-internal system delivery action name in a guard denial message',
+    },
+    'gws-ea-browser/consent-approval.ts': {
+      request_consent: 'retired consent action slated for deletion after judge evaluation gate',
+      stop_id: 'retired consent stop field slated for deletion after judge evaluation gate',
+      consent_grants: 'retired consent grants action slated for deletion after judge evaluation gate',
+      grant_id: 'retired consent grant field slated for deletion after judge evaluation gate',
+    },
+    'gws-ea-browser/disclosures.ts': {
+      record_disclosure: 'retired standalone disclosure action superseded by start_browser_errand',
+    },
+    'gws-ea-browser/purchase-outcome.ts': {
+      record_purchase_outcome: 'retired outcome action superseded by settle_browser_hold',
+    },
+    'gws-ea-browser/recipes.ts': {
+      form_input: 'retired recipe action kind slated for deletion in final cleanup',
+    },
+    'gws-ea-browser/reservation-guarantee.ts': {
+      reservation_bounds: 'retired guarantee action slated for deletion in final cleanup',
+      venue_id: 'retired guarantee field slated for deletion in final cleanup',
+      reservation_guarantee: 'retired guarantee action slated for deletion in final cleanup',
+    },
+    'gws-ea-browser/takeover-approval.ts': {
+      stop_id: 'retired legacy challenge stop field retained until final cleanup removes takeover-store',
     },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
@@ -651,7 +671,7 @@ describe('the host-text names check', () => {
     readers: { 'gws-ea-fixture/main-notes.ts': 'main', 'gws-ea-fixture/browser-notes.ts': 'browser' },
     words: { 'gws-ea-fixture/render.ts': { gmail_quote: 'an HTML class in the reply markup' } },
     attributed: {
-      'gws-ea-fixture/browser-notes.ts': { record_purchase_outcome: 'it says main records the outcome' },
+      'gws-ea-fixture/browser-notes.ts': { settle_browser_hold: 'it says main settles the hold' },
     },
   };
   const problems = (file: string, source: string): string[] => check(file, source, FIXTURES).problems;
@@ -701,7 +721,7 @@ describe('the host-text names check', () => {
   it('holds a delegator other than main to group-scope ncl and the delegate tools', () => {
     const source = [
       '/** to: delegator */',
-      `const NOTE = 'Settle it with record_purchase_outcome, see your tasks with ncl tasks list, and find them with ncl people list.';`,
+      `const NOTE = 'Settle it with settle_browser_hold, see your tasks with ncl tasks list, and find them with ncl people list.';`,
     ].join('\n');
     expect(problems('gws-ea-fixture/mixed.ts', source)).toEqual([
       'gws-ea-fixture/mixed.ts:2 ncl people list: delegator does not hold it',
@@ -734,10 +754,10 @@ describe('the host-text names check', () => {
   });
 
   it('passes a mention attributed to another agent through its listed entry', () => {
-    const source = `const NOTE = 'The order is unconfirmed: main records it with \`record_purchase_outcome\`.';`;
+    const source = `const NOTE = 'The order is unconfirmed: main settles it with \`settle_browser_hold\`.';`;
     expect(problems('gws-ea-fixture/browser-notes.ts', source)).toEqual([]);
     expect(check('gws-ea-fixture/browser-notes.ts', source, { ...FIXTURES, attributed: {} }).problems).toEqual([
-      'gws-ea-fixture/browser-notes.ts:1 record_purchase_outcome: browser does not hold it',
+      'gws-ea-fixture/browser-notes.ts:1 settle_browser_hold: browser does not hold it',
     ]);
   });
 
@@ -760,11 +780,9 @@ describe('the host-text names check', () => {
   });
 
   it('names a one-word tool only when it is backticked', () => {
-    expect(problems('gws-ea-fixture/main-notes.ts', `const NOTE = 'Make the purchase, then watch the page.';`)).toEqual(
-      [],
-    );
-    expect(problems('gws-ea-fixture/main-notes.ts', 'const NOTE = `Call \\`purchase\\` with that control.`;')).toEqual([
-      'gws-ea-fixture/main-notes.ts:1 purchase: main does not hold it',
+    expect(problems('gws-ea-fixture/main-notes.ts', `const NOTE = 'Do not pay until approved.';`)).toEqual([]);
+    expect(problems('gws-ea-fixture/main-notes.ts', 'const NOTE = `Call \\`pay\\` with that control.`;')).toEqual([
+      'gws-ea-fixture/main-notes.ts:1 pay: main does not hold it',
     ]);
   });
 });

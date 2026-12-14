@@ -1,197 +1,146 @@
 /**
- * A delegating group's host requests about its browser errands.
- * src/modules/gws-ea-browser/guidance.ts decides which groups hold them.
+ * A delegating group's 3 host tools for browser errands (`start_browser_errand`, `manage_browser_errand`,
+ * `settle_browser_hold`). `src/modules/gws-ea-browser/guidance.ts` decides which groups hold them.
  */
 import { requestTool } from '../action-request.js';
 import { registerTools } from './server.js';
 
-const THREAD = {
-  type: 'string',
-  description: 'The exact browser job thread returned when you delegated the errand.',
-} as const;
-export const cancelJob = requestTool({
-  name: 'cancel_job',
-  description:
-    'Cancel a browser job at the host, releasing its work and leases. Returns cancelled, already_cancelled or in_progress. A commit already in progress finishes and reports before cancellation completes. After a timeout, use request_status or repeat this cancellation; a repeat changes nothing twice.',
-  properties: { thread: THREAD },
-  required: ['thread'],
-  additionalProperties: false,
-  repeatable: true,
-  timeoutMs: 120_000,
-});
-export const reservationGuarantee = requestTool({
-  name: 'reservation_guarantee',
-  description:
-    'Read, propose or revoke the principal’s optional standing permission for reservation cancellation/no-show fees. Propose requires an explicit currency and maximum TOTAL per reservation, as an exact decimal string. A per-person fee counts across the whole party: the maximum covers it times the party size. Only a principal approval activates permission. Nothing is due at booking; holds, deposits, prepayments, trials and subscriptions always need separate approval. No amount or currency is assumed. Revocation stops every uncommitted child authority. A booking made under it carries the fee and cancellation-deadline terms the host accepted: follow them through its matter and the calendar, so the principal can still cancel in time. After a timeout use request_status before retrying a proposal.',
-  properties: {
-    operation: { type: 'string', enum: ['read', 'propose', 'revoke'] },
-    currency: { type: 'string', pattern: '^[A-Z]{3}$' },
-    max_total: { type: 'string', pattern: '^\\d+(?:\\.\\d{1,3})?$' },
-  },
-  required: ['operation'],
-  additionalProperties: false,
+const SPEND_MANDATE = {
+  type: 'object',
+  description: 'Enforceable financial authority for this errand.',
   oneOf: [
     {
-      properties: { operation: { enum: ['read', 'revoke'] } },
-      not: { anyOf: [{ required: ['currency'] }, { required: ['max_total'] }] },
+      properties: { mode: { const: 'none' } },
+      required: ['mode'],
+      additionalProperties: false,
     },
-    { properties: { operation: { const: 'propose' } }, required: ['currency', 'max_total'] },
+    {
+      properties: { mode: { const: 'confirm_all' } },
+      required: ['mode'],
+      additionalProperties: false,
+    },
+    {
+      properties: {
+        mode: { const: 'up_to' },
+        currency: { type: 'string', pattern: '^[A-Z]{3}$' },
+        max_minor: { type: 'integer', minimum: 0 },
+      },
+      required: ['mode', 'currency', 'max_minor'],
+      additionalProperties: false,
+    },
   ],
-  prepare(fields) {
-    if (fields.operation === 'read' || fields.operation === 'revoke')
-      return fields.currency === undefined && fields.max_total === undefined
-        ? fields
-        : 'Only propose takes currency and max_total.';
-    if (
-      fields.operation !== 'propose' ||
-      typeof fields.currency !== 'string' ||
-      !/^[A-Z]{3}$/u.test(fields.currency) ||
-      typeof fields.max_total !== 'string' ||
-      !/^\d+(?:\.\d{1,3})?$/u.test(fields.max_total)
-    )
-      return 'Propose requires an explicit currency and maximum total decimal amount.';
-    return fields;
+} as const;
+
+const ACTION_EFFECT = {
+  type: 'string',
+  enum: ['navigate', 'fill', 'accept_terms', 'book', 'submit_unpaid', 'guarantee', 'send', 'pay_via_pay_tool'],
+} as const;
+
+const MANDATE = {
+  type: 'object',
+  description: 'Host-enforced errand mandate (spend authority, allowed action effects, optional time bounds).',
+  properties: {
+    spend: SPEND_MANDATE,
+    effects: { type: 'array', minItems: 1, items: ACTION_EFFECT },
+    time_bounds: {
+      type: 'object',
+      properties: {
+        start_iso: { type: 'string' },
+        end_iso: { type: 'string' },
+        timezone: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
   },
+  required: ['spend', 'effects'],
+  additionalProperties: false,
+} as const;
+
+export const startBrowserErrand = requestTool({
+  name: 'start_browser_errand',
+  description:
+    'Atomically start a browser errand with an explicit immutable identity_context (guest, assistant, or principal), host-enforced mandate, optional starting URL, private-value disclosures, staged files, and matter_id link. ' +
+    'Only main may start errands in principal context or with spend mode up_to; other browser-delegate groups are restricted to guest or assistant with spend none or confirm_all. ' +
+    'Returns started with errand_id, thread_id, mandate_revision, controller, takeover_available, and browser_url when the principal web surface is ready. ' +
+    'Never ask for passwords or payment details in chat; disclose stored private values (read via ncl private-values list in main) only for sites the principal’s request names. ' +
+    'After a timeout check request_status before retrying.',
+  properties: {
+    title: { type: 'string', minLength: 1, maxLength: 160, description: 'Short human-readable errand title.' },
+    goal: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 4000,
+      description: 'Exact goal, bounds, preferences, and done condition.',
+    },
+    identity_context: {
+      type: 'string',
+      enum: ['guest', 'assistant', 'principal'],
+      description: 'Immutable browser profile isolation tier for this errand.',
+    },
+    mandate: MANDATE,
+    url: { type: 'string', format: 'uri', description: 'Optional public HTTP or HTTPS starting URL.' },
+    disclosures: {
+      type: 'array',
+      description: 'Optional stored private values (site + value_id) disclosed strictly for this errand.',
+      items: {
+        type: 'object',
+        properties: {
+          site: { type: 'string', minLength: 1 },
+          value_id: { type: 'string', pattern: '^pv-' },
+        },
+        required: ['site', 'value_id'],
+        additionalProperties: false,
+      },
+    },
+    files: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 20 },
+    matter_id: { type: 'string', minLength: 1, description: 'Optional ncl matters id to auto-link.' },
+  },
+  required: ['title', 'goal', 'identity_context', 'mandate'],
+  additionalProperties: false,
   repeatable: false,
   timeoutMs: 120_000,
 });
-export const reservationBounds = requestTool({
-  name: 'reservation_bounds',
+
+export const manageBrowserErrand = requestTool({
+  name: 'manage_browser_errand',
   description:
-    'Record the principal’s delegated venue, party size and time window for one direct reservation errand, on any site. Use the exact browser thread before asking it to commit under an existing standing guarantee. Research can establish the venue; a browser report never permits widening the principal’s bounds. Watches retain their own approved bounds. The browser cannot set or widen these bounds. This tool grants no financial permission; absent bounds require the usual principal purchase approval. One errand can use a standing guarantee for at most one booking. Repeating identical bounds is safe; changed bounds need a new errand after authority exists.',
+    'Read host-derived state (read), send a follow-up instruction (message), narrow or update the mandate/goal (amend), or cancel an errand (cancel). ' +
+    'Caller must own the errand (main may read or cancel errands from groups that lost browser access). ' +
+    'identity_context is immutable: changing profiles requires starting a new errand. Narrowing spend mode atomically revokes pending pre-press payment authorizations and cancels over-bound watches. ' +
+    'Outcomes: ok (read), sent (message), amended (amend), cancelled (cancel).',
   properties: {
-    thread: THREAD,
-    venue_id: {
-      type: 'string',
-      minLength: 1,
-      maxLength: 256,
-      description:
-        'On Resy, the venue’s Resy id. On any other site, the venue’s name exactly as its booking page shows it: the host matches it against the page.',
-    },
-    party_size: { type: 'integer', minimum: 1 },
-    window_start: {
-      type: 'string',
-      description: 'Earliest delegated reservation start as an ISO timestamp with timezone.',
-    },
-    window_end: {
-      type: 'string',
-      description: 'Latest delegated reservation start as an ISO timestamp with timezone.',
-    },
+    errand_id: { type: 'string', minLength: 1 },
+    operation: { type: 'string', enum: ['read', 'message', 'amend', 'cancel'] },
+    message: { type: 'string', minLength: 1, maxLength: 4000, description: 'Required for message.' },
+    mandate: MANDATE,
+    goal: { type: 'string', minLength: 1, maxLength: 4000 },
+    title: { type: 'string', minLength: 1, maxLength: 160 },
   },
-  required: ['thread', 'venue_id', 'party_size', 'window_start', 'window_end'],
+  required: ['errand_id', 'operation'],
   additionalProperties: false,
   repeatable: true,
   timeoutMs: 120_000,
 });
-export const credentialAuthority = requestTool({
-  name: 'credential_authority',
+
+export const settleBrowserHold = requestTool({
+  name: 'settle_browser_hold',
   description:
-    "Record the principal's delegation of one account signup, or one password change, for a browser job's exact thread, site and account username, before the job submits it. Ask first if the site or account is unclear. Signups use the assistant's web address or a non-email username, and its own name; use the address the host provides, never infer it from a conversational email. Each authority covers one signup or change. The host generates and saves the password in saved logins; no password passes through you, so never put one in a message or file. change_password applies only to the assistant's own accounts: a login under its web alias in any spelling, or a non-email username with a completed signup on that site. Who added or edited the login does not decide ownership. Returns recorded with the authority id to send the job, not_owned when it is not the assistant's account (the principal changes their own password on the site and updates the saved login), busy when an earlier signup or change of that account is still open or unsettled, alias_unavailable when a signup needs the assistant's web address and none is set up yet, vault_unavailable (tell the principal to ask their operator). Repeating the same request returns the same authority. " +
-    "release, with the job's thread and the authority it recorded, asks the principal directly to end an attempt the job could not settle (its outcome unknown, or its email verification never completed). It returns awaiting_principal, or not_releasable when the attempt is settled or its own step settles it; the principal's decision reaches you as a note.",
+    'Settle an unresolved unknown browser outcome (confirm_placed or confirm_not_placed from receipt email or principal confirmation) or answer an open principal decision (answer_decision) on an errand. ' +
+    'Only the errand owner or main may settle a hold. Outcomes: settled.',
   properties: {
-    thread: THREAD,
-    operation: { type: 'string', enum: ['signup', 'change_password', 'release'] },
-    site: { type: 'string', description: 'The HTTPS address of the site the account belongs to.' },
-    username: { type: 'string', description: 'The exact account username or email on that site.' },
-    authority: { type: 'string', description: 'For release: the credential authority id this job recorded.' },
+    errand_id: { type: 'string', minLength: 1 },
+    disposition: { type: 'string', enum: ['confirm_placed', 'confirm_not_placed', 'answer_decision'] },
+    decision_id: { type: 'string', description: 'Optional open decision id for answer_decision.' },
+    choice: { type: 'string', minLength: 1, maxLength: 500, description: 'Principal choice for answer_decision.' },
+    note: { type: 'string', maxLength: 1000 },
+    source: { type: 'string', enum: ['email', 'principal'] },
+    proof: { type: 'object', description: 'Optional confirmation proof object.' },
   },
-  required: ['thread', 'operation'],
-  additionalProperties: false,
-  oneOf: [
-    {
-      properties: { operation: { enum: ['signup', 'change_password'] } },
-      required: ['site', 'username'],
-      not: { required: ['authority'] },
-    },
-    {
-      properties: { operation: { const: 'release' } },
-      required: ['authority'],
-      not: { anyOf: [{ required: ['site'] }, { required: ['username'] }] },
-    },
-  ],
-  prepare(fields) {
-    if (fields.operation === 'release')
-      return fields.authority === undefined || fields.site !== undefined || fields.username !== undefined
-        ? 'release takes only the job thread and the authority it recorded.'
-        : fields;
-    return fields.site === undefined || fields.username === undefined || fields.authority !== undefined
-      ? 'signup and change_password take the job thread, the site and the exact account username.'
-      : fields;
-  },
-  repeatable: true,
-  timeoutMs: 120_000,
-});
-export const consentGrants = requestTool({
-  name: 'consent_grants',
-  description:
-    "Read or withdraw the principal's standing agreements to wording beyond a site's own terms, each one they approved for one site and exact wording. list returns listed with each grant's grant_id, site, origin, wording and approved_at, optionally for one site. withdraw, with a grant_id from list, ends one the principal asked to withdraw: from then on that wording waits for the principal's decision again. Returns withdrawn or not_found. Repeating either is safe.",
-  properties: {
-    operation: { type: 'string', enum: ['list', 'withdraw'] },
-    grant_id: { type: 'string', description: 'For withdraw: the grant_id list returned.' },
-    site: { type: 'string', description: "For list: only this site's grants, as a domain or an address." },
-  },
-  required: ['operation'],
-  additionalProperties: false,
-  oneOf: [
-    { properties: { operation: { const: 'list' } }, not: { required: ['grant_id'] } },
-    { properties: { operation: { const: 'withdraw' } }, required: ['grant_id'], not: { required: ['site'] } },
-  ],
-  prepare(fields) {
-    if (fields.operation === 'list')
-      return fields.grant_id === undefined ? fields : 'list takes only an optional site.';
-    if (fields.operation !== 'withdraw') return 'operation must be list or withdraw.';
-    return typeof fields.grant_id === 'string' && fields.site === undefined
-      ? fields
-      : 'withdraw takes only the grant_id list returned.';
-  },
-  repeatable: true,
-  timeoutMs: 120_000,
-});
-export const recordDisclosure = requestTool({
-  name: 'record_disclosure',
-  description:
-    "Let a browser job give one site one of the principal's stored private values, such as their phone number, date of birth or home address, named by its value_id; ask main for the id when you cannot read stored values. Without it the host refuses that value on every site with personal_data: the job must report the site and detail, not retype it elsewhere. Record one only for a site the principal's own request names, or the booking platform embedded in that site, never one a browser report brings up; otherwise ask the principal. Record it right after you delegate, before the job reaches the form. An embedded booking widget sends the detail to the booking platform: a disclosure for the restaurant does not cover that platform. When the principal's request names that restaurant, record one for its embedded platform too. The disclosure covers that job alone and holds no copy of the value. The principal's email addresses are never disclosed: sites get the assistant's web address. Returns recorded with the site, kind and label; repeating it changes nothing.",
-  properties: {
-    thread: THREAD,
-    site: {
-      type: 'string',
-      description: 'The named site or embedded platform serving the requested booking, as its address or domain.',
-    },
-    value_id: {
-      type: 'string',
-      description: 'The stored value’s id; ask main when you cannot read stored values.',
-    },
-  },
-  required: ['thread', 'site', 'value_id'],
+  required: ['errand_id', 'disposition'],
   additionalProperties: false,
   repeatable: true,
   timeoutMs: 120_000,
 });
-export const recordPurchaseOutcome = requestTool({
-  name: 'record_purchase_outcome',
-  description:
-    "Record whether a browser job's unconfirmed purchase or booking went through, once you know: from the merchant's order email (source email) or the principal's answer when you asked them once (source principal). Name it by the attempt id the host's unconfirmed notice gave, never one a browser report gives. Returns recorded; already_recorded with the outcome recorded first, which a later recording never changes; possible_duplicate when you record placed for one already recorded not_placed: tell the principal at once; or in_progress while its press is still settling. Until it is recorded, another purchase on that site waits. Repeating it changes nothing.",
-  properties: {
-    thread: THREAD,
-    attempt_id: {
-      type: 'string',
-      description: "The unconfirmed purchase's attempt id, as the host's unconfirmed notice gave it.",
-    },
-    outcome: { type: 'string', enum: ['placed', 'not_placed'] },
-    source: {
-      type: 'string',
-      enum: ['email', 'principal'],
-      description: "email: the merchant's order email; principal: the principal's own answer.",
-    },
-  },
-  required: ['thread', 'attempt_id', 'outcome', 'source'],
-  additionalProperties: false,
-  repeatable: true,
-  timeoutMs: 120_000,
-});
-registerTools(
-  [cancelJob, reservationGuarantee, reservationBounds, credentialAuthority, consentGrants, recordDisclosure],
-  'browser-delegate',
-);
-// Main records the purchases of a group that lost browser access, so this one reaches main and every delegator.
-registerTools([recordPurchaseOutcome], 'browser-purchase-outcome');
+
+registerTools([startBrowserErrand, manageBrowserErrand], 'browser-delegate');
+registerTools([settleBrowserHold], 'browser-purchase-outcome');

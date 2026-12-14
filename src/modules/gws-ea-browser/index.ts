@@ -1,8 +1,8 @@
 import { configureBrowserSiteInfo } from './observe.js';
 import '../gws-ea-whereabouts/index.js';
-import { readRecipeSiteInfo } from './recipe-store.js';
 /** Optional, host-owned Chrome runtime. Importing only registers; Chrome launches on first use, not at host start. */
 
+import { invalidArgs } from '../../cli/delivery-action.js';
 import { register } from '../../cli/registry.js';
 import { registerMigration } from '../../db/migrations/index.js';
 import { onContainerStopped, onHostShutdown, onHostStart } from '../../host-lifecycle.js';
@@ -16,6 +16,7 @@ import {
   browserConsentOutcomesMigration,
   browserRetiredCredentialsMigration,
   browserDisclosuresMigration,
+  browserErrandFkRepointMigration,
   browserErrandsMigration,
   browserFreeAttemptsRetiredMigration,
   browserGenericCheckoutMigration,
@@ -42,12 +43,17 @@ import { notifyPendingIncidents } from './incidents.js';
 import { registerBrowserJudgeDelivery } from './judge.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
+import { configureBrowserDelegateHooks, registerBrowserDelegateDelivery } from './delegate.js';
 
 import { saveRecipeAction, runRecipeAction } from './recipes.js';
 
 import './capability.js';
 import { fillSecretAction, readVaultSiteInfo } from './fill.js';
-import { credentialFormAction, registerCredentialAuthorityDelivery } from './credential-operations.js';
+import {
+  credentialFormAction,
+  fillCredentialsAction,
+  registerCredentialAuthorityDelivery,
+} from './credential-operations.js';
 import { browserAdmissionReady, setBrowserAdmissionReady } from './group.js';
 import './destination-policy.js';
 import './guidance.js';
@@ -107,7 +113,7 @@ import { sweepBrowserStartup } from './start-sweep.js';
 import { notifyOrphanCredentialAttempts } from './credential-operations.js';
 import { createBrowserWatchScheduler, repairBrowserWatchChecks, type BrowserWatchScheduler } from './scheduler.js';
 
-configureBrowserSiteInfo({ recipes: readRecipeSiteInfo, vault: readVaultSiteInfo });
+configureBrowserSiteInfo({ vault: readVaultSiteInfo });
 configureTakeoverSessionHooks(takeoverSessions.hooks);
 
 registerMigration(browserSiteLeasesMigration);
@@ -134,6 +140,7 @@ registerMigration(browserTakeoverStopKindMigration);
 registerMigration(browserPaymentIntentsMigration);
 registerMigration(browserErrandsMigration);
 registerMigration(browserSiteLeasesProfileMigration);
+registerMigration(browserErrandFkRepointMigration);
 
 const runtime = new BrowserRuntime(undefined, browserAdmissionReady, undefined, async (jobId) => {
   const store = new BrowserStore();
@@ -174,6 +181,9 @@ configureErrandControlHooks({
   onControlEvict: (errandId, newEpoch) => errandCockpit.evictPriorController(errandId, newEpoch),
   onClearWatchOverlay: (errandId) => errandCockpit.clearWatchOverlay(errandId),
   onDrainInput: (errandId) => errandCockpit.drainInput(errandId),
+  onYieldAgent: (errandId) => {
+    queue?.yieldJobForTakeover(errandId);
+  },
   onCloseErrandTabs: async (errandId) => {
     await errandCockpit.detachErrand(errandId, 'Errand closed');
     await runtime.closeJob(errandId);
@@ -291,8 +301,33 @@ onHostStart(async ({ signal }) => {
   reconcileTimer.unref();
 });
 
+/** to: browser */
+const watchPageAction: BrowserActions['watch_page'] = {
+  validate(content) {
+    const operation = content.operation;
+    if (operation === 'list') return { operation: 'list' };
+    if (operation === 'cancel') return { operation: 'cancel', ...cancelWatchAction.validate(content) };
+    if (operation === 'create') {
+      const rest = { ...content };
+      delete rest.operation;
+      return { operation: 'create', ...watchAction.validate(rest) };
+    }
+    throw invalidArgs('watch_page requires operation: create, list, or cancel.');
+  },
+  execute(context, payload) {
+    if (payload.operation === 'list') return listWatchesAction.execute(context, {});
+    if (payload.operation === 'cancel') return cancelWatchAction.execute(context, payload);
+    const rest = { ...payload };
+    delete rest.operation;
+    return watchAction.execute(context, rest);
+  },
+};
+
 export const browserActions: BrowserActions = {
   browser: browserAction,
+  fill_credentials: fillCredentialsAction,
+  pay: purchaseAction,
+  watch_page: watchPageAction,
   fill_secret: fillSecretAction,
   credential_form: credentialFormAction,
   sign_in_code: signInCodeAction,
@@ -330,6 +365,9 @@ export function getBrowserQueue(): BrowserQueue {
   return queue;
 }
 registerBrowserActionDelivery('browser', getBrowserQueue);
+registerBrowserActionDelivery('fill_credentials', getBrowserQueue);
+registerBrowserActionDelivery('pay', getBrowserQueue);
+registerBrowserActionDelivery('watch_page', getBrowserQueue);
 registerBrowserActionDelivery('fill_secret', getBrowserQueue);
 registerBrowserActionDelivery('credential_form', getBrowserQueue);
 registerBrowserActionDelivery('sign_in_code', getBrowserQueue);
@@ -339,6 +377,13 @@ registerBrowserActionDelivery('request_consent', getBrowserQueue);
 registerBrowserActionDelivery('request_takeover', getBrowserQueue);
 for (const name of ['watch', 'list_watches', 'cancel_watch'] as const)
   registerBrowserActionDelivery(name, getBrowserQueue);
+registerBrowserDelegateDelivery();
+configureBrowserDelegateHooks({
+  closeErrandTabs: async (errandId) => {
+    await errandCockpit.detachErrand(errandId, 'Errand cancelled');
+    await runtime.closeJob(errandId);
+  },
+});
 registerBrowserCancellationDelivery(getBrowserQueue);
 registerBrowserJudgeDelivery();
 registerSignInMailDelivery();

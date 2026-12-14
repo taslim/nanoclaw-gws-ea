@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { errors, type ElementHandle, type Frame, type Page } from 'playwright-core';
 import { getDomain } from 'tldts';
@@ -5,6 +6,7 @@ import { invalidArgs } from '../../cli/delivery-action.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import { httpsOrigin } from './authentication-signatures.js';
 import { ControlFactsUnavailableError } from './control-facts.js';
+import type { BrowserIdentityContext } from './errands.js';
 import {
   boxKey,
   parseBox,
@@ -14,11 +16,13 @@ import {
   type ScreenFrame,
   type ScreenRead,
 } from './hit-test.js';
+import { compositeAnnotatedImageOnPage, type AnnotatedMarkBox } from './judge.js';
 import {
   browserDocumentIdentity,
   browserPageReplayUrl,
   collectSecretFields,
   mainDocumentLoader,
+  pageMayShowSecret,
   pageTextRedactor,
   redactPageText,
   redactPageData,
@@ -918,7 +922,11 @@ export interface VaultSiteInfo {
 }
 interface BrowserSiteInfo {
   recipes?(origin: string): Promise<Record<string, unknown>>;
-  vault?(origins: readonly string[], assertActive: () => Promise<void>): Promise<VaultSiteInfo>;
+  vault?(
+    origins: readonly string[],
+    assertActive: () => Promise<void>,
+    identityContext?: BrowserIdentityContext,
+  ): Promise<VaultSiteInfo>;
 }
 let siteInfo: BrowserSiteInfo = {};
 /** Set by the composition; neither reader receives a Page or a native handle. */
@@ -935,6 +943,8 @@ export interface ObservePageOptions {
   readonly within?: BrowserRef;
   /** Ref continuity policy for `within`; defaults to strict single-generation equality. */
   readonly continuity?: BrowserRefContinuity;
+  /** Scopes saved-login metadata strictly to the errand's identity context. */
+  readonly identityContext?: BrowserIdentityContext;
 }
 
 /** Allows optional site metadata up to ten seconds, reserving a second for the required answer. */
@@ -1045,7 +1055,7 @@ async function readPage(
           : Promise.resolve<Record<string, unknown>>({}),
         readVault
           ? optionalSiteInfo<VaultSiteInfo>(
-              (check) => readVault([...origins], check),
+              (check) => readVault([...origins], check, options.identityContext),
               { info: { vault_status: 'vault_unavailable' }, accounts: [] },
               assertActive,
               options,
@@ -1342,4 +1352,312 @@ export async function pinBrowserRefs(
 
 export async function disposeBrowserRefs(refs: ReadonlyMap<string, PinnedBrowserRef>): Promise<void> {
   for (const ref of refs.values()) await ref.element.dispose().catch(() => undefined);
+}
+
+// ---------------------------------------------------------------------------
+// Lean Site-Agnostic Observation Enhancements (Playwright 1.64 Native Refs)
+// ---------------------------------------------------------------------------
+
+export type ObservationScreenshotReason =
+  'navigation' | 'tab_change' | 'not_actionable' | 'post_handback' | 'explicit_annotate';
+
+export interface ErrandObservationOptions extends ObservePageOptions {
+  /** Selective vision trigger: captures a 1280x800 JPEG only on state transitions or explicit request. */
+  readonly screenshotReason?: ObservationScreenshotReason;
+  /** Opt-in host-side Set-of-Marks `[eN]` box overlay rendered on an isolated canvas (zero page DOM mutation). */
+  readonly annotate?: boolean;
+  /** Isolated `about:blank` host page used to composite opt-in SoM boxes. */
+  readonly compositorPage?: Page;
+  /** Optional custom compositor hook for tests. */
+  readonly composeAnnotated?: (input: {
+    readonly screenshotJpeg: Buffer;
+    readonly marks: readonly AnnotatedMarkBox[];
+  }) => Promise<string>;
+}
+
+export interface ErrandPageObservation {
+  readonly generation: number;
+  readonly url: string;
+  readonly snapshot: string;
+  readonly nonce: string;
+  readonly modalActive: boolean;
+  readonly newElementCount: number;
+  readonly site?: BrowserObservationBase['site'];
+  readonly screenshot_jpeg_base64?: string;
+  readonly screenshot_suppressed?: 'secret_document';
+  readonly annotated?: boolean;
+}
+
+const INTERACTIVE_HINT_ROLES = new Set([
+  'button',
+  'link',
+  'textbox',
+  'searchbox',
+  'combobox',
+  'checkbox',
+  'radio',
+  'switch',
+  'tab',
+  'menuitem',
+]);
+
+const prevDocRefSignatures = new WeakMap<Page, { url: string; signatures: Set<string> }>();
+
+function stripSnapshotDelimiters(text: string): string {
+  return text.replace(/<<<(?:END_)?UNTRUSTED_PAGE_SNAPSHOT[^>]*>>>/gu, '[stripped]');
+}
+
+export function frameUntrustedSnapshot(raw: string): { readonly framed: string; readonly nonce: string } {
+  const nonce = randomBytes(8).toString('hex');
+  const safe = stripSnapshotDelimiters(raw);
+  return {
+    nonce,
+    framed: `<<<UNTRUSTED_PAGE_SNAPSHOT nonce=${nonce}>>>\n${safe}\n<<<END_UNTRUSTED_PAGE_SNAPSHOT nonce=${nonce}>>>`,
+  };
+}
+
+function collectAriaMarks(tree: unknown, out: AnnotatedMarkBox[], limit = 60): void {
+  if (out.length >= limit) return;
+  if (Array.isArray(tree)) {
+    for (const child of tree) collectAriaMarks(child, out, limit);
+    return;
+  }
+  if (!isRecord(tree)) return;
+  const ref = typeof tree.ref === 'string' && BROWSER_REF_PATTERN.test(tree.ref) ? tree.ref : undefined;
+  const role = typeof tree.role === 'string' ? tree.role : '';
+  const box = parseBox(tree.box);
+  if (ref && box && box.width > 0 && box.height > 0 && INTERACTIVE_HINT_ROLES.has(role)) {
+    out.push({
+      ref,
+      box: {
+        x: Math.round(box.x),
+        y: Math.round(box.y),
+        width: Math.round(box.width),
+        height: Math.round(box.height),
+      },
+    });
+  }
+  if (Array.isArray(tree.children)) collectAriaMarks(tree.children, out, limit);
+}
+
+function findTopmostModalNode(nodes: readonly AriaNode[]): AriaNode | undefined {
+  let found: AriaNode | undefined;
+  const walk = (list: readonly AriaNode[]): void => {
+    for (const node of list) {
+      const props = isRecord(node.props) ? node.props : undefined;
+      const isModalRole = node.role === 'dialog' || node.role === 'alertdialog';
+      const isModalFlag = node.modal === true || props?.modal === true || props?.['aria-modal'] === 'true';
+      if (isModalRole && isModalFlag) {
+        found = node;
+      }
+      walk(ariaNodes(node.children));
+    }
+  };
+  walk(nodes);
+  return found;
+}
+
+async function detectTopmostDomModalRef(page: Page, roots: readonly AriaNode[]): Promise<AriaNode | undefined> {
+  const ariaModal = findTopmostModalNode(roots);
+  if (ariaModal) return ariaModal;
+  if (typeof page.evaluate !== 'function') return undefined;
+  /* eslint-disable no-catch-all/no-catch-all -- best-effort aria-modal fallback */
+  try {
+    const hasAriaModal = (await page.evaluate(
+      `(() => {
+        const modals = [...document.querySelectorAll('[aria-modal="true"], dialog[open]')];
+        return modals.some((el) => {
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
+      })()`,
+    )) as boolean;
+    if (!hasAriaModal) return undefined;
+    let lastDialog: AriaNode | undefined;
+    const walk = (list: readonly AriaNode[]): void => {
+      for (const node of list) {
+        if (node.role === 'dialog' || node.role === 'alertdialog') lastDialog = node;
+        walk(ariaNodes(node.children));
+      }
+    };
+    walk(roots);
+    return lastDialog;
+  } catch {
+    return undefined;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+async function readUnnamedControlHints(page: Page, roots: readonly AriaNode[]): Promise<Map<string, string>> {
+  const unnamedRefs: string[] = [];
+  const walk = (list: readonly AriaNode[]): void => {
+    for (const node of list) {
+      if (
+        typeof node.ref === 'string' &&
+        BROWSER_REF_PATTERN.test(node.ref) &&
+        INTERACTIVE_HINT_ROLES.has(node.role) &&
+        (typeof node.name !== 'string' || !node.name.trim()) &&
+        unnamedRefs.length < 24
+      ) {
+        unnamedRefs.push(node.ref);
+      }
+      walk(ariaNodes(node.children));
+    }
+  };
+  walk(roots);
+  const hints = new Map<string, string>();
+  if (unnamedRefs.length === 0 || typeof page.getByRef !== 'function') return hints;
+  const readHintFn = new Function(
+    'el',
+    `if (!el) return '';
+     const attr = el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-testid') || '';
+     if (attr.trim()) return attr.trim().slice(0, 60);
+     const svgTitle = el.querySelector && el.querySelector('svg title');
+     if (svgTitle && svgTitle.textContent && svgTitle.textContent.trim()) return svgTitle.textContent.trim().slice(0, 60);
+     const imgAlt = el.querySelector && el.querySelector('img[alt]');
+     if (imgAlt && imgAlt.getAttribute('alt')) return String(imgAlt.getAttribute('alt')).trim().slice(0, 60);
+     const cls = typeof el.className === 'string' ? el.className : '';
+     const iconToken = cls.split(/\\s+/u).find((t) => /(?:close|dismiss|search|menu|cart|prev|next|back|delete|trash|edit|plus|minus|chevron|arrow)/iu.test(t));
+     return iconToken ? iconToken.slice(0, 40) : '';`,
+  ) as (el: unknown) => string;
+  for (const ref of unnamedRefs) {
+    /* eslint-disable no-catch-all/no-catch-all -- best-effort unnamed-control hint lookup */
+    try {
+      const hint = await page.getByRef(ref).evaluate(readHintFn, undefined, { timeout: 250 });
+      const clean = redactPageText(
+        page,
+        String(hint ?? '')
+          .replace(/[\r\n"]+/gu, ' ')
+          .trim(),
+      );
+      if (clean) hints.set(ref, clean);
+    } catch {
+      // Ignore transient/detached unnamed elements.
+    }
+    /* eslint-enable no-catch-all/no-catch-all */
+  }
+  return hints;
+}
+
+const REF_LINE_PATTERN = /^(\s*)-\s+([a-z0-9-]+)(?:\s+"([^"]*)")?(\s+\[ref=((?:f\d+)?e\d+)\].*)$/u;
+
+function applyUnnamedHintsAndNewMarkers(
+  page: Page,
+  url: string,
+  snapshot: string,
+  hints: ReadonlyMap<string, string>,
+): { readonly annotatedText: string; readonly newElementCount: number } {
+  const prev = prevDocRefSignatures.get(page);
+  const sameDoc = prev !== undefined && prev.url === url;
+  const currentSignatures = new Set<string>();
+  let newElementCount = 0;
+
+  const lines = snapshot.split('\n').map((line) => {
+    const match = REF_LINE_PATTERN.exec(line);
+    if (!match) return line;
+    const [, indent = '', role = '', name = '', tail = '', ref = ''] = match;
+    const hint = !name && hints.has(ref) ? ` [hint="${hints.get(ref)}"]` : '';
+    const sig = `${role}|${name || hints.get(ref) || ''}|${ref}`;
+    currentSignatures.add(sig);
+    const isNew = sameDoc && INTERACTIVE_HINT_ROLES.has(role) && !prev.signatures.has(sig);
+    if (isNew) newElementCount += 1;
+    const prefix = isNew ? '*' : '';
+    const quotedName = name ? ` "${name}"` : '';
+    return `${indent}${prefix}- ${role}${quotedName}${tail}${hint}`;
+  });
+
+  prevDocRefSignatures.set(page, { url, signatures: currentSignatures });
+  return { annotatedText: lines.join('\n'), newElementCount };
+}
+
+/**
+ * Lean site-agnostic observation built on Playwright 1.64's `ariaSnapshotJSON({ mode: 'ai', boxes: true })`
+ * and `page.getByRef(ref)`:
+ *  - Scopes active topmost `aria-modal` dialogs to the front under `[MODAL ACTIVE]`
+ *  - Marks newly appeared interactive controls on the same document with `*`
+ *  - Adds concise `hint="..."` annotations on unnamed icon controls
+ *  - Wraps untrusted snapshot text inside per-response cryptographic nonce delimiters
+ *  - Captures selective 1280x800 JPEG screenshots (suppressed on tainted secret documents)
+ *    and host-composited `[eN]` SoM boxes only when `annotate: true`
+ */
+export async function observeErrandPage(
+  page: Page,
+  assertActive?: () => Promise<void>,
+  options: ErrandObservationOptions = {},
+): Promise<ErrandPageObservation> {
+  const base = await observePage(page, assertActive, options);
+  const state = stateFor(page);
+  const roots = state.structure ? ariaNodes(state.structure.tree) : [];
+
+  const [modalNode, hints] = await Promise.all([
+    options.within ? Promise.resolve(undefined) : detectTopmostDomModalRef(page, roots),
+    readUnnamedControlHints(page, roots),
+  ]);
+
+  let snapshotBody = base.snapshot;
+  let modalActive = false;
+  if (modalNode && typeof modalNode.ref === 'string') {
+    modalActive = true;
+    const scoped = await observePage(page, assertActive, {
+      ...options,
+      within: { ref: modalNode.ref, generation: base.generation },
+    }).catch(() => undefined);
+    if (scoped) {
+      snapshotBody = `[MODAL ACTIVE ref=${modalNode.ref}]\n${scoped.snapshot}`;
+    }
+  }
+
+  const { annotatedText, newElementCount } = applyUnnamedHintsAndNewMarkers(page, base.url, snapshotBody, hints);
+  const { framed, nonce } = frameUntrustedSnapshot(annotatedText);
+
+  const shouldCaptureImage = options.annotate === true || options.screenshotReason !== undefined;
+  let screenshotBase64: string | undefined;
+  let screenshotSuppressed: 'secret_document' | undefined;
+  let annotated = false;
+
+  if (shouldCaptureImage) {
+    if (await pageMayShowSecret(page)) {
+      screenshotSuppressed = 'secret_document';
+    } else if (typeof page.screenshot === 'function') {
+      const rawJpeg = await page.screenshot({ type: 'jpeg', quality: 65 });
+      if (options.annotate) {
+        const boxedTree: unknown = await page
+          .locator('body')
+          .ariaSnapshotJSON({ mode: 'ai', boxes: true })
+          .catch(() => []);
+        const marks: AnnotatedMarkBox[] = [];
+        collectAriaMarks(boxedTree, marks);
+        if (options.composeAnnotated) {
+          screenshotBase64 = await options.composeAnnotated({ screenshotJpeg: rawJpeg, marks });
+          annotated = true;
+        } else if (options.compositorPage && !options.compositorPage.isClosed()) {
+          screenshotBase64 = await compositeAnnotatedImageOnPage(options.compositorPage, {
+            screenshotJpeg: rawJpeg,
+            marks,
+            quality: 0.65,
+          });
+          annotated = true;
+        } else {
+          screenshotBase64 = rawJpeg.toString('base64');
+        }
+      } else {
+        screenshotBase64 = rawJpeg.toString('base64');
+      }
+    }
+  }
+
+  return {
+    generation: base.generation,
+    url: base.url,
+    snapshot: framed,
+    nonce,
+    modalActive,
+    newElementCount,
+    ...(base.site ? { site: base.site } : {}),
+    ...(screenshotBase64 ? { screenshot_jpeg_base64: screenshotBase64 } : {}),
+    ...(screenshotSuppressed ? { screenshot_suppressed: screenshotSuppressed } : {}),
+    ...(annotated ? { annotated: true } : {}),
+  };
 }

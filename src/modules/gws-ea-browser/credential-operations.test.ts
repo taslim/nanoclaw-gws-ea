@@ -669,6 +669,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     const jobAndSession = await disclosedSignup('soren_session');
     await attempts.markUnknown(jobAndSession);
     await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', job.thread_id);
     fixture.setUnavailable(true);
     const reads = fixture.keyReads();
     expect(await release(jobOnly)).toEqual({ status: 'awaiting_principal' });
@@ -703,6 +704,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
   it('waits until an orphan is releasable, restores a lost main notice without reading keys, and releases it', async () => {
     const id = await disclosedSignup('soren_orphan');
     await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', job.thread_id);
     await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
     const conversation = await resolveMainConversation();
     if (typeof conversation === 'string') throw new Error(conversation);

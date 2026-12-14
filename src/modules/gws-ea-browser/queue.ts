@@ -24,6 +24,7 @@ import {
 } from './actions.js';
 import { BrowserOperation } from './operation.js';
 import { BrowserStore, markBrowserRequestCommitStarted, type BrowserRequest } from './db.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { SiteLeaseStore, isTakeoverSettlingForJob } from './leases.js';
 import { browserAvailability } from './availability.js';
 
@@ -33,7 +34,12 @@ import { browserAdmissionReady } from './group.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
 import { clearTakeoverGrace, hasActiveTakeover } from './takeover-store.js';
 
-const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['request_takeover', 'list_watches', 'cancel_watch']);
+const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set([
+  'request_takeover',
+  'list_watches',
+  'cancel_watch',
+  'watch_page',
+]);
 
 export const BROWSER_REQUEST_BUDGET_MS = 90_000;
 export const BROWSER_REQUEST_MAX_BUDGET_MS = 100_000;
@@ -82,6 +88,7 @@ export class BrowserQueue {
   private readonly drains = new Map<string, Promise<void>>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly running = new Map<string, BrowserOperation>();
+  private readonly runningByJob = new Map<string, Set<BrowserOperation>>();
   private readonly diagnosticAttempts = new Map<string, BrowserDiagnosticAttempt>();
   private disconnect: (() => void) | undefined;
   readonly leases: SiteLeaseStore;
@@ -253,7 +260,14 @@ export class BrowserQueue {
       runtime: this.runtime,
       page: async () => {
         await assertActive();
-        const page = await this.runtime.pageForJob(job.id);
+        const errand =
+          typeof this.store.db.hasTable === 'function' && (await this.store.db.hasTable('gws_ea_browser_errands'))
+            ? await new ErrandControlCoordinator(this.store.db).getErrand(job.id)
+            : undefined;
+        const page =
+          errand && this.runtime.pageForErrand
+            ? await this.runtime.pageForErrand(job.id, errand.identity_context)
+            : await this.runtime.pageForJob(job.id);
         operation.ownPage(page);
         await assertActive();
         this.diagnosticAttempts.get(id)?.observe(page);
@@ -317,6 +331,37 @@ export class BrowserQueue {
       }
       if (
         !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
+        typeof this.store.db.hasTable === 'function' &&
+        (await this.store.db.hasTable('gws_ea_browser_errands'))
+      ) {
+        const errand = await new ErrandControlCoordinator(this.store.db).getErrand(request.job_id);
+        if (errand) {
+          if (errand.waiting_for_profile === 1) {
+            await operation.finish();
+            await this.finish(started, stopped('waiting_for_profile', true));
+            return;
+          }
+          if (
+            errand.controller === 'principal' ||
+            errand.controller === 'principal_claiming' ||
+            errand.controller === 'principal_frozen' ||
+            errand.controller === 'principal_paused' ||
+            errand.controller === 'principal_interrupted' ||
+            errand.controller === 'awaiting_decision'
+          ) {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'needs_principal',
+              cause: 'not_agent_controlled',
+              repeat_safe: true,
+            });
+            return;
+          }
+        }
+      }
+      if (
+        !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
         (isTakeoverSettlingForJob(request.job_id) || (await hasActiveTakeover(this.store.db, request.job_id)))
       ) {
         await operation.finish();
@@ -324,6 +369,9 @@ export class BrowserQueue {
         return;
       }
       this.running.set(request.id, operation);
+      const jobOps = this.runningByJob.get(request.job_id) ?? new Set<BrowserOperation>();
+      jobOps.add(operation);
+      this.runningByJob.set(request.job_id, jobOps);
       diagnostics = new BrowserDiagnosticAttempt({
         jobId: request.job_id,
         requestId: request.id,
@@ -376,6 +424,11 @@ export class BrowserQueue {
       diagnostics?.finish();
       this.diagnosticAttempts.delete(request.id);
       this.running.delete(request.id);
+      const jobOps = this.runningByJob.get(request.job_id);
+      if (jobOps) {
+        jobOps.delete(operation);
+        if (jobOps.size === 0) this.runningByJob.delete(request.job_id);
+      }
       if (diagnostics) {
         if (
           !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
@@ -493,6 +546,14 @@ export class BrowserQueue {
   async retryAnswers(): Promise<void> {
     for (const request of await this.store.undelivered()) await this.deliver(request);
     for (const request of await this.store.pending()) this.wake(request.job_id);
+  }
+
+  /** Soft-yields any in-flight agent operation on `jobId` for principal takeover without closing its live tab. */
+  yieldJobForTakeover(jobId: string): boolean {
+    const ops = this.runningByJob.get(jobId);
+    if (!ops || ops.size === 0) return false;
+    for (const op of ops) op.yieldForTakeover();
+    return true;
   }
 
   /** Call after the cancellation transaction, outside every DB lock. `running` answers for itself. */

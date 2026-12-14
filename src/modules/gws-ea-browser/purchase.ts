@@ -57,6 +57,7 @@ import {
   readConfirmationBaseline,
   readConfirmations,
   readPageLines,
+  showsCharge,
 } from './confirmation.js';
 import {
   connectorConsent,
@@ -75,7 +76,7 @@ import {
 import { SiteLeaseStore } from './leases.js';
 import { nativeClick } from './native-click.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
-import { unapprovedCommit } from './executor.js';
+import { registrableSite } from './navigation-guard.js';
 import {
   genericCheckoutBooks,
   hasPurchaseTotal,
@@ -104,6 +105,51 @@ import {
 import { captureBrowserDiagnosticRefusal } from './diagnostics.js';
 import { BrowserRefError, disposeBrowserRefs, observePage, pinBrowserRefs, readBrowserRef } from './observe.js';
 import { browserAvailability } from './availability.js';
+import type { BrowserOperationContext } from './actions.js';
+
+const CONFIRMATION_LOAD_MS = 5_000;
+
+function sameConfirmation(left: ConfirmationEvidence, right: ConfirmationEvidence): boolean {
+  return (
+    left.reference === right.reference &&
+    left.charged?.amountMinor === right.charged?.amountMinor &&
+    left.charged?.currency === right.charged?.currency
+  );
+}
+
+async function placedByJob(context: BrowserOperationContext, evidence: ConfirmationEvidence): Promise<boolean> {
+  const { charged } = evidence;
+  if (!charged) return false;
+  const approved = await context.store.db.all<{ facts_json: string }>(
+    `SELECT authority.facts_json FROM gws_ea_browser_purchase_attempts attempt
+     JOIN gws_ea_browser_authorities authority ON authority.id = attempt.authority_id
+     WHERE attempt.job_id = ? AND attempt.resolution = 'committed' AND attempt.merchant_record_id = ?`,
+    context.job.id,
+    evidence.reference,
+  );
+  return approved.some(({ facts_json }) => {
+    const facts = JSON.parse(facts_json) as Pick<PurchaseFacts, 'currency' | 'totalMinor'>;
+    return facts.currency === charged.currency && charged.amountMinor <= facts.totalMinor;
+  });
+}
+
+async function unapprovedCommit(
+  context: BrowserOperationContext,
+  page: Page,
+  site: string | undefined,
+  before: readonly ConfirmationEvidence[],
+): Promise<UnapprovedCommit | undefined> {
+  if (page.isClosed()) return undefined;
+  await page
+    .waitForLoadState('domcontentloaded', { timeout: Math.min(CONFIRMATION_LOAD_MS, context.remaining()) })
+    .catch(() => undefined);
+  for (const evidence of await readConfirmations(page)) {
+    if (!showsCharge(evidence) || before.some((shown) => sameConfirmation(shown, evidence))) continue;
+    if (await placedByJob(context, evidence)) continue;
+    return { site: site ?? registrableSite(evidence.source) ?? new URL(evidence.source).hostname, evidence };
+  }
+  return undefined;
+}
 
 import { writeBrowserNotice } from './notices.js';
 import { PaymentIntentStore, type PaymentIntentRow } from './payment-intent-store.js';
