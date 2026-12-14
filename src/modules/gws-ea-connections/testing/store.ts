@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { onTestFinished } from 'vitest';
 import Database from 'better-sqlite3';
 import type { SanitizedCommand, SanitizedCommandOutcomeRunner } from '../../../gws-ea/process.js';
 import { ConnectionsStore } from '../store.js';
@@ -34,8 +35,10 @@ export function testConnectionsStore(connectionsRoot: string): {
       ? { exitCode: 0, stdout: `${keychain.key}\n`, stderr: '' }
       : { exitCode: 44, stdout: '', stderr: '' };
   };
+  const store = new ConnectionsStore({ connectionsRoot, instanceId: TEST_INSTANCE_ID, runCommand });
+  onTestFinished(() => store.close());
   return {
-    store: new ConnectionsStore({ connectionsRoot, instanceId: TEST_INSTANCE_ID, runCommand }),
+    store,
     keychain,
     raw: (read, options) => {
       const db = new Database(path.join(connectionsRoot, 'apps.db'), { readonly: options?.writable !== true });

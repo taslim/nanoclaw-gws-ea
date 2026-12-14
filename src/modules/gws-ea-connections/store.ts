@@ -7,7 +7,7 @@ import { readInstanceMarkerFile } from '../../gws-ea/registry.js';
 import { instanceLayout } from '../../gws-ea/release-layout.js';
 import { GwsEaError } from '../../gws-ea/types.js';
 import { hasControlCharacters, isRecord } from '../../gws-ea/validation.js';
-import { withPrivateDatabase } from '../gws-ea-vault/file.js';
+import { ManagedPrivateDatabase } from '../gws-ea-vault/file.js';
 import {
   SEALED_MIN_BYTES,
   SealUnavailableError,
@@ -719,12 +719,14 @@ function grantValid(grant: NewGrant): void {
  * state and the restart request are read without Keychain.
  */
 export class ConnectionsStore {
-  private readonly file: string;
+  private readonly database: ManagedPrivateDatabase;
   private readonly sealing: StoreSeal;
   constructor(options: ConnectionsStoreOptions) {
     if (!path.isAbsolute(options.connectionsRoot) || path.resolve(options.connectionsRoot) !== options.connectionsRoot)
       throw new ConnectionsStoreError('store_unavailable');
-    this.file = path.join(options.connectionsRoot, 'apps.db');
+    this.database = new ManagedPrivateDatabase(path.join(options.connectionsRoot, 'apps.db'), SCHEMA, (db) =>
+      this.ensureSchema(db),
+    );
     this.sealing = new StoreSeal({
       key: new ConnectionsKey(options),
       label: `gws-ea-connections:v1|${options.instanceId}`,
@@ -750,14 +752,15 @@ export class ConnectionsStore {
 
   private async use<T>(operation: (db: Database.Database) => T | Promise<T>): Promise<T> {
     try {
-      return await withPrivateDatabase(this.file, SCHEMA, (db) => {
-        this.ensureSchema(db);
-        return operation(db);
-      });
+      return await this.database.use(operation);
     } catch (error) {
       if (error instanceof ConnectionsStoreError) throw error;
       throw new ConnectionsStoreError('store_unavailable');
     }
+  }
+
+  close(): Promise<void> {
+    return this.database.close();
   }
 
   private sealedFile(db: Database.Database): SealedFile {
@@ -771,9 +774,12 @@ export class ConnectionsStore {
               SELECT 1 FROM sign_ins) AS present`,
           )
           .get()?.present === 1,
-      readCheck: () =>
-        db.prepare<[], { key_check: Buffer }>('SELECT key_check FROM meta WHERE id = 1').get()?.key_check,
+      readCheck: () => {
+        this.database.assertCurrent(db);
+        return db.prepare<[], { key_check: Buffer }>('SELECT key_check FROM meta WHERE id = 1').get()?.key_check;
+      },
       writeCheck: (sealed) => {
+        this.database.assertCurrent(db);
         db.prepare(
           'INSERT INTO meta (id, key_check) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET key_check = excluded.key_check',
         ).run(sealed);
@@ -791,6 +797,7 @@ export class ConnectionsStore {
       return await this.sealing.withKey(file, operation);
     } catch (error) {
       if (!(error instanceof SealUnavailableError)) throw error;
+      this.database.assertCurrent(db);
       return operation(undefined);
     }
   }
@@ -1497,6 +1504,39 @@ export class ConnectionsStore {
     return this.use(
       (db) => db.prepare('DELETE FROM restart_request WHERE id = 1 AND applied_at = ?').run(appliedAt).changes === 1,
     );
+  }
+
+  /** The final authority check observes the grant, tool and pin in one SQLite snapshot, without credentials. */
+  readSendPreflight(appId: string, toolName: string) {
+    return this.use((db) => {
+      const row = db
+        .prepare<
+          [string, string],
+          {
+            readonly generation: number;
+            readonly definitionHash: string | null;
+            readonly definition: string | null;
+            readonly label: ToolLabel | null;
+            readonly confirmedAt: string | null;
+          }
+        >(
+          `SELECT g.generation, t.definition_hash AS definitionHash, t.definition_json AS definition,
+           t.label, p.confirmed_at AS confirmedAt
+         FROM apps a JOIN grants g ON g.app_id = a.id AND g.state = 'live'
+         LEFT JOIN app_tools t ON t.app_id = a.id AND t.name = ?
+         LEFT JOIN app_pins p ON p.app_id = a.id
+         WHERE a.id = ? AND (g.kind <> 'oauth' OR (length(g.access_issued_at)>0 AND length(g.access_expires_at)>0))`,
+        )
+        .get(toolName, appId);
+      if (!row) return undefined;
+      const { definition, ...snapshot } = row;
+      if (definition !== null) {
+        const parsed = normalizeToolDefinition(JSON.parse(definition));
+        if (parsed.name !== toolName || sha256Hex(canonicalJson(parsed)) !== snapshot.definitionHash)
+          throw new ConnectionsStoreError('store_unavailable');
+      } else if (snapshot.definitionHash !== null) throw new ConnectionsStoreError('store_unavailable');
+      return snapshot;
+    });
   }
 
   async getPin(appId: string): Promise<AppPin | undefined> {
@@ -2537,14 +2577,43 @@ export class ConnectionsStore {
   }
 }
 
+interface StoreBinding {
+  readonly root: string;
+  readonly instanceId: string;
+  readonly store: ConnectionsStore;
+}
+type StoreHost = { state: 'running'; binding?: StoreBinding } | { state: 'stopped'; closing: Promise<void> };
+let host: StoreHost = { state: 'running' };
+
+export function startConnectionsStore(): void {
+  if (host.state === 'stopped') host = { state: 'running' };
+}
+
+export function stopConnectionsStore(): Promise<void> {
+  if (host.state === 'stopped') return host.closing;
+  const closing = host.binding?.store.close() ?? Promise.resolve();
+  host = { state: 'stopped', closing };
+  return closing;
+}
+
 /** Bind from the running assistant's own marker; nothing else configures the store. */
 export async function getConnectionsStore(): Promise<ConnectionsStore> {
+  const current = host;
+  if (current.state !== 'running') throw new ConnectionsStoreError('store_unavailable');
   const root = connectionsRoot();
   if (!root || !path.isAbsolute(root) || path.resolve(root) !== root || path.basename(root) !== 'connections')
     throw new ConnectionsStoreError('store_unavailable');
   try {
     const marker = await readInstanceMarkerFile(instanceMarkerFile(instanceLayout(path.dirname(root)).state));
-    return new ConnectionsStore({ connectionsRoot: root, instanceId: marker.instance_id });
+    if (host !== current) throw new ConnectionsStoreError('store_unavailable');
+    current.binding ??= {
+      root,
+      instanceId: marker.instance_id,
+      store: new ConnectionsStore({ connectionsRoot: root, instanceId: marker.instance_id }),
+    };
+    if (current.binding.root !== root || current.binding.instanceId !== marker.instance_id)
+      throw new ConnectionsStoreError('store_unavailable');
+    return current.binding.store;
   } catch (error) {
     if (!(error instanceof GwsEaError)) throw error;
     throw new ConnectionsStoreError('store_unavailable');

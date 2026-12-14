@@ -427,8 +427,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         const activeTrace = traceStore.getStore();
         if (activeTrace?.verifyBeforeDial) {
           const check = await activeTrace.verifyBeforeDial();
-          if (!check.ok) {
-            activeTrace.dialPreflightFailure = check.reason;
+          if (!check.ok || closed) {
+            activeTrace.dialPreflightFailure = check.ok ? 'relay_stopping' : check.reason;
             throw new EgressError('refused', { sent: false });
           }
         }
@@ -540,24 +540,20 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
   }): Promise<PreflightResult> {
     return withAppLock(input.appId, async () => {
       try {
-        const [freshApp, freshGrant, freshTool, freshPin] = await Promise.all([
-          store.get(input.appId),
-          store.currentGrant(input.appId),
-          store.getTool(input.appId, input.toolName),
-          input.requireJustDo ? store.getPin(input.appId) : Promise.resolve(undefined),
-        ]);
-        if (freshApp.status !== 'connected' || freshGrant?.generation !== input.expectedGeneration) {
+        const fresh = await store.readSendPreflight(input.appId, input.toolName);
+        if (fresh?.generation !== input.expectedGeneration) {
           return { ok: false, reason: 'grant_changed' };
         }
-        if (!freshTool || freshTool.definitionHash !== input.expectedDefinitionHash) {
+        if (fresh.definitionHash !== input.expectedDefinitionHash) {
           return { ok: false, reason: 'definition_changed' };
         }
         if (input.requireJustDo) {
-          if (!freshPin || now() - Date.parse(freshPin.confirmedAt) > PIN_FRESHNESS_MS) {
+          const confirmed = Date.parse(fresh.confirmedAt ?? '');
+          if (!Number.isFinite(confirmed) || now() - confirmed > PIN_FRESHNESS_MS) {
             return { ok: false, reason: 'pin_stale' };
           }
-          if (freshTool.label === 'ask_first') return { ok: false, reason: 'label_changed_to_ask_first' };
-          if (freshTool.label !== 'just_do') return { ok: false, reason: 'tool_unsorted' };
+          if (fresh.label === 'ask_first') return { ok: false, reason: 'label_changed_to_ask_first' };
+          if (fresh.label !== 'just_do') return { ok: false, reason: 'tool_unsorted' };
         }
         return { ok: true };
       } catch (error) {
@@ -640,6 +636,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
       if (auth.token !== undefined) headers.set('Authorization', `Bearer ${auth.token}`);
       else headers.delete('Authorization');
       const activeTrace = method === 'POST' ? traceStore.getStore() : undefined;
+      if (method === 'POST' && !activeTrace) throw new EgressError('refused', { sent: false });
       if (activeTrace) activeTrace.fetchStarted = true;
       try {
         const response = await rawFetch(input, { ...init, headers });
@@ -1003,9 +1000,9 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
     tool: PinnedAppTool,
     args: Record<string, unknown>,
     options: {
-      readonly verifyBeforeCall?: () => Promise<PreflightResult>;
+      readonly verifyBeforeCall: () => Promise<PreflightResult>;
       readonly shop?: ApprovedShopOrder & { read: ShopRead };
-    } = {},
+    },
   ): Promise<UpstreamCallResult> {
     let authRefused = false;
     const outcome = await withRelayQueue(app.id, async (): Promise<UpstreamCallResult> => {
@@ -1014,7 +1011,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
         forceRenew: boolean,
         target: PinnedAppTool,
         params: Record<string, unknown>,
-        verifyBeforeCall: (() => Promise<PreflightResult>) | undefined,
+        verifyBeforeCall: () => Promise<PreflightResult>,
       ) => {
         if (closed) return { status: 'unsent' as const, reason: 'relay_stopping' };
         let managed: ManagedClient;
@@ -1032,7 +1029,8 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           await closeClient(managed);
           return { status: 'unsent' as const, reason: 'relay_stopping' };
         }
-        if (verifyBeforeCall) {
+        // The child pipe never enters publicFetch. Remote calls check only after DNS, immediately before dialing.
+        if (managed.kind === 'host_process') {
           const check = await verifyBeforeCall();
           if (!check.ok) {
             if (check.reason === 'grant_changed') await closeClient(managed);
@@ -1044,10 +1042,7 @@ export function createAppRelay(dependencies: RelayDependencies): AppRelay {
           return { status: 'unsent' as const, reason: 'relay_stopping' };
         }
         const callTrace = newTrace();
-        callTrace.verifyBeforeDial =
-          verifyBeforeCall ??
-          (async () =>
-            (await verifyLiveGrant(app.id, grant.generation)) ? { ok: true } : { ok: false, reason: 'grant_changed' });
+        if (managed.kind === 'remote') callTrace.verifyBeforeDial = verifyBeforeCall;
         try {
           const result = await traceStore.run(callTrace, () =>
             managed.client.callTool(upstreamCall(managed, target, params), callOptions(managed, target)),
