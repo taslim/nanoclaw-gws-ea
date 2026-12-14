@@ -117,6 +117,23 @@ describe('store lifetime', () => {
     await expect(store.readSendPreflight(app.id, 'read')).rejects.toMatchObject({ reason: 'store_unavailable' });
   });
 
+  it('refuses a changed tool definition even when its name still matches the pin', async () => {
+    const { app } = await connectedOauth();
+    const tool = { name: 'read', inputSchema: { type: 'object' } };
+    await store.pinTools(app.id, { instructions: null, tools: [tool] });
+    await expect(store.readSendPreflight(app.id, tool.name)).resolves.toMatchObject({
+      definitionHash: expect.any(String),
+    });
+    raw(
+      (db) =>
+        db
+          .prepare('UPDATE app_tools SET definition_json = ? WHERE app_id = ?')
+          .run(JSON.stringify({ ...tool, description: 'Changed after confirmation' }), app.id),
+      { writable: true },
+    );
+    await expect(store.readSendPreflight(app.id, tool.name)).rejects.toMatchObject({ reason: 'store_unavailable' });
+  });
+
   it('checks the same private file again when a key read returns', async () => {
     const { app } = await connectedOauth();
     const file = path.join(root, 'apps.db');

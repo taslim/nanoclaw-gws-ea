@@ -77,6 +77,16 @@ describe("the host's reading of the grant file", () => {
     },
   );
 
+  it('refuses an in-flight grant replaced by another valid grant and reads the replacement next time', async () => {
+    const replacement = { ...GRANT, account: 'nova@example.test' };
+    fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
+    fs.writeFileSync(FILE + '.next', JSON.stringify(replacement), { mode: 0o600 });
+    const pending = readGoogleGrantFile(FILE);
+    fs.renameSync(FILE + '.next', FILE);
+    await expect(pending).rejects.toMatchObject({ code: 'unsafe_secret' });
+    await expect(readGoogleGrantFile(FILE)).resolves.toEqual(replacement);
+  });
+
   it('does not publish an in-flight read after replacement or reuse a malformed grant', async () => {
     fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
     const old = readGoogleGrantFile(FILE);

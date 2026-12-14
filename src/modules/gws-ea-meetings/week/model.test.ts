@@ -30,6 +30,21 @@ describe('the coming days', () => {
     expect(involved.named.map((p) => p.personId)).toEqual(['p0', 'p2']);
     expect(involved.guests.map((p) => p.personId)).toEqual(['p5']);
   });
+  it.each([
+    ['Leo', ['friend']],
+    ['FRIEND@example.org', ['friend']],
+    ['Morgan', []],
+  ] as const)('matches the isolated reference %s without counting the principal as a candidate', (summary, ids) => {
+    const people = [
+      { id: 'friend', name: 'Ｌｅｏ Tan', level: 'known', identities: ['email:friend@example.org'] },
+      { id: 'principal', name: 'Morgan Ellery', level: 'known', identities: [] },
+      { id: 'other', name: 'Morgan Hale', level: 'known', identities: [] },
+    ] as const;
+    const call = event('call', '2026-10-05T16:00:00Z', '2026-10-05T17:00:00Z', { summary });
+    expect(buildWeek(input([call], { people })).events[0].involvement.named.map((person) => person.personId)).toEqual(
+      ids,
+    );
+  });
   it('is deterministic, folds real copies and leaves out ignored sync copies', () => {
     const original = event('meeting', '2026-10-05T16:00:00Z', '2026-10-05T17:00:00Z', { iCalUID: 'same' });
     const copy = { ...original, calendarId: 'other' };
