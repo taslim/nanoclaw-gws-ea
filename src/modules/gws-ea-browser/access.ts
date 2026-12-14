@@ -6,6 +6,7 @@ import { getDb } from '../../db/connection.js';
 import { normalizeName } from '../agent-to-agent/db/agent-destinations.js';
 import {
   getBrowserAgentGroupId,
+  getBrowserJudgeAgentGroupId,
   getExternalChatAgentGroupId,
   getExternalEmailAgentGroupId,
   getMainAgentGroupId,
@@ -21,6 +22,7 @@ export async function hasBrowserAccess(agentGroupId: string | null | undefined):
   if (
     [
       await getBrowserAgentGroupId(),
+      await getBrowserJudgeAgentGroupId(),
       await getExternalEmailAgentGroupId(),
       await getExternalChatAgentGroupId(),
     ].includes(agentGroupId)

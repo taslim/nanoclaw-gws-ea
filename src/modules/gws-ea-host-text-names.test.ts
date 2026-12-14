@@ -73,7 +73,16 @@ import './index.js';
 const MODULES = path.resolve(import.meta.dirname);
 const ROOT = path.resolve(MODULES, '../..');
 
-const READERS = ['main', 'external-email', 'external-chat', 'job', 'browser', 'delegator', 'principal'] as const;
+const READERS = [
+  'main',
+  'external-email',
+  'external-chat',
+  'job',
+  'browser',
+  'browser-judge',
+  'delegator',
+  'principal',
+] as const;
 type Reader = (typeof READERS)[number];
 
 function isReader(name: string): name is Reader {
@@ -100,6 +109,7 @@ const HOLDINGS: Readonly<Record<Reader, Holdings>> = {
   'external-chat': { keys: new Set(EXTERNAL_CHAT_CAPABILITIES), ncl: 'none' },
   job: { keys: new Set(JOB_CHAT_CAPABILITIES), ncl: 'none' },
   browser: { keys: new Set(BROWSER_CAPABILITIES), ncl: 'none' },
+  'browser-judge': { keys: new Set(['browser-judge']), ncl: 'none' },
   // Another group the browser setting lists, as the operator creates one: every default key, what the
   // setting grants, and `cli_scope: group`.
   delegator: { keys: new Set([...resolveCapabilities('all', 'delegator'), ...DELEGATE_KEYS]), ncl: 'group' },
@@ -157,6 +167,35 @@ const POLICY: Policy = {
     },
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',
+    },
+    'gws-ea-browser/errand-cockpit-client.ts': {
+      principal_frozen: 'a client WebSocket controller state in the principal cockpit page script',
+      principal_paused: 'a client WebSocket controller state in the principal cockpit page script',
+      principal_claiming: 'a client WebSocket controller state in the principal cockpit page script',
+      awaiting_decision: 'a client WebSocket controller state in the principal cockpit page script',
+      frame_ack: 'a WebSocket frame-acknowledgment message type in the principal cockpit page script',
+      switch_tab: 'a WebSocket tab-switch message type in the principal cockpit page script',
+      frame_meta: 'a WebSocket frame-metadata message type in the principal cockpit page script',
+      errand_state: 'a WebSocket errand-state message type in the principal cockpit page script',
+      decision_cleared: 'a WebSocket decision-clear message type in the principal cockpit page script',
+      select_overlay: 'a WebSocket native-select overlay message type in the principal cockpit page script',
+      select_choose: 'a WebSocket native-select choice message type in the principal cockpit page script',
+      confirm_cancel_payment:
+        'a WebSocket payment-cancellation confirmation message type in the principal cockpit page script',
+      keep_paused: 'a WebSocket hold-keepalive message type in the principal cockpit page script',
+      modal_dialog_reply: 'a WebSocket modal-dialog reply message type in the principal cockpit page script',
+      modal_filechooser_cancel: 'a WebSocket filechooser-cancel message type in the principal cockpit page script',
+    },
+    'gws-ea-browser/errands.ts': {
+      up_to: 'a spend-mandate mode value named in host-internal validation errors',
+      updated_at: 'a SQL column fragment in a host-only UPDATE statement',
+      current_url: 'a SQL column fragment in a host-only UPDATE statement',
+      open_tabs_json: 'a SQL column fragment in a host-only UPDATE statement',
+      identity_context: 'an errand field name in a host-internal immutability validation error',
+    },
+    'gws-ea-browser/judge.ts': {
+      up_to: 'a spend-mandate mode value rendered into the host-trusted screenshot header',
+      judge_verdict: 'a host-internal system delivery action name in a guard denial message',
     },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
@@ -497,6 +536,7 @@ const GUIDANCE_READERS: Readonly<Record<string, readonly Reader[]>> = {
   'src/modules/gws-ea-chat-agents/job.guidance.md': ['job'],
   'src/modules/gws-ea-browser/main-guidance.md': ['main', 'delegator', 'job'],
   'templates/gws-ea/browser/instructions.md': ['browser'],
+  'templates/gws-ea/browser-judge/instructions.md': ['browser-judge'],
   'container/agent-runner/src/mcp-tools/gws-ea-artifacts.instructions.md': ['main', 'delegator', 'job'],
   'container/agent-runner/src/mcp-tools/gws-ea-browser.instructions.md': ['browser'],
   'container/agent-runner/src/mcp-tools/gws-ea-chat-documents.instructions.md': ['job'],

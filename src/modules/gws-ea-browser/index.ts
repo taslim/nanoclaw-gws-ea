@@ -39,6 +39,7 @@ import { BrowserStore } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { freePressInProgress } from './free-press.js';
 import { notifyPendingIncidents } from './incidents.js';
+import { registerBrowserJudgeDelivery } from './judge.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
 
@@ -339,6 +340,7 @@ registerBrowserActionDelivery('request_takeover', getBrowserQueue);
 for (const name of ['watch', 'list_watches', 'cancel_watch'] as const)
   registerBrowserActionDelivery(name, getBrowserQueue);
 registerBrowserCancellationDelivery(getBrowserQueue);
+registerBrowserJudgeDelivery();
 registerSignInMailDelivery();
 registerBrowserPurchaseDelivery(getBrowserQueue);
 registerPaymentOrchestratorHandlers(getBrowserQueue);

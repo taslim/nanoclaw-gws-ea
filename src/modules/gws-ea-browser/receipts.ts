@@ -1081,6 +1081,7 @@ async function notifyMainOfCapturedReceipt(input: {
       ? `${input.linkCount} clickable merchant ${input.linkCount === 1 ? 'link' : 'links'} saved privately on ${browserPath}.`
       : '';
 
+  /** to: main */
   const lines = [
     `A verified confirmation email arrived from ${input.senderAddress} (${input.merchantDomain}) for browser errand "${oneLine(input.errand.title)}" (${input.errand.id}).`,
     `Receipt handle: ${input.receiptId} — saved privately on ${browserPath} (full HTML links, inline QR images, and attachments stay off the chat).`,

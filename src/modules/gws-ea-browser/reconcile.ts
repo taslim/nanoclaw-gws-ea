@@ -8,11 +8,17 @@ import {
   getDestinationByName,
   getDestinations,
 } from '../agent-to-agent/db/agent-destinations.js';
-import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
+import { getBrowserAgentGroupId, getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { reconcileSealedGateway } from '../gws-ea-sealed-gateway/gateway.js';
 import { browserDelegators, errandSource, type BrowserDelegator } from './access.js';
 import { cancelBrowserJob } from './cancel.js';
-import { BROWSER_NAME, ensureBrowserGroup, setBrowserAdmissionReady } from './group.js';
+import {
+  BROWSER_JUDGE_NAME,
+  BROWSER_NAME,
+  ensureBrowserGroup,
+  ensureBrowserJudgeGroup,
+  setBrowserAdmissionReady,
+} from './group.js';
 
 import { browserConfigured } from './availability.js';
 
@@ -25,8 +31,29 @@ import './destination-policy.js';
 export async function reconcileBrowserGroup(root?: string): Promise<void> {
   await closingAdmissionOnFailure(async () => {
     const browser = await reconcileDestinations(root);
-    if (browser !== null) await reconcileSealedGateway(browser, BROWSER_NAME);
+    if (browser !== null) {
+      await reconcileSealedGateway(browser, BROWSER_NAME);
+      const judge = await ensureBrowserJudgeGroup();
+      await stripBrowserJudgeDestinations(judge);
+      await reconcileSealedGateway(judge, BROWSER_JUDGE_NAME);
+    } else if (await getDb().hasTable('gws_ea_profile')) {
+      const existingJudge = await getBrowserJudgeAgentGroupId();
+      if (existingJudge !== null) await stripBrowserJudgeDestinations(existingJudge);
+    }
   });
+}
+
+/** Removes any unauthorized destinations touching browser-judge and re-projects affected sessions. */
+async function stripBrowserJudgeDestinations(judgeId: string): Promise<void> {
+  const rows = await getDb().all<{ agent_group_id: string; local_name: string }>(
+    "SELECT agent_group_id, local_name FROM agent_destinations WHERE agent_group_id = ? OR (target_type = 'agent' AND target_id = ?)",
+    judgeId,
+    judgeId,
+  );
+  if (rows.length === 0) return;
+  const owners = new Set([judgeId, ...rows.map((row) => row.agent_group_id)]);
+  for (const row of rows) await deleteDestination(row.agent_group_id, row.local_name);
+  for (const owner of owners) await project(owner);
 }
 
 /**

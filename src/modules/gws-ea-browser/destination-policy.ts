@@ -2,13 +2,17 @@ import { getDb } from '../../db/connection.js';
 import { registerDestinationAdmissionPolicy, registerWiringAdmissionPolicy } from '../../db/wiring-admission.js';
 import type { AgentDestination } from '../../types.js';
 import { registerA2aRoutePolicy } from '../agent-to-agent/agent-route.js';
-import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
+import { getBrowserAgentGroupId, getBrowserJudgeAgentGroupId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess } from './access.js';
 import { browserAvailability, browserUnavailableMessage } from './availability.js';
 
-/** Browser is a sealed tool agent, reachable only from the agent groups with browser access. */
+/** Browser is a sealed tool agent; browser-judge is host-only with zero A2A or channel edges. */
 export async function browserDestinationViolation(row: AgentDestination): Promise<string | undefined> {
   if (!(await getDb().hasTable('gws_ea_profile'))) return undefined;
+  const judge = await getBrowserJudgeAgentGroupId();
+  if (judge !== null && (row.agent_group_id === judge || (row.target_type === 'agent' && row.target_id === judge))) {
+    return 'browser-judge may not have any agent or channel destinations';
+  }
   const browser = await getBrowserAgentGroupId();
   if (browser === null) return undefined;
   if (row.agent_group_id === browser) {
@@ -27,8 +31,20 @@ registerDestinationAdmissionPolicy('gws-ea-browser:separation', ({ proposed }) =
 );
 
 registerWiringAdmissionPolicy('gws-ea-browser:errands-only', async ({ proposed }) => {
-  if ((await getDb().hasTable('gws_ea_profile')) && proposed.agent_group_id === (await getBrowserAgentGroupId()))
+  if (!(await getDb().hasTable('gws_ea_profile'))) return;
+  if (proposed.agent_group_id === (await getBrowserAgentGroupId()))
     throw new Error('browser takes work only in a delegated errand, without a channel wiring');
+  if (proposed.agent_group_id === (await getBrowserJudgeAgentGroupId()))
+    throw new Error('browser-judge is host-only and cannot carry a channel wiring');
+});
+
+registerA2aRoutePolicy('gws-ea-browser-judge:no-a2a', async ({ session, targetAgentGroupId }) => {
+  if (!(await getDb().hasTable('gws_ea_profile'))) return undefined;
+  const judge = await getBrowserJudgeAgentGroupId();
+  if (judge !== null && (session.agent_group_id === judge || targetAgentGroupId === judge)) {
+    return 'browser-judge accepts only host-internal alignment verification requests';
+  }
+  return undefined;
 });
 
 // Browser addresses every agent with browser access, but each errand answers only the agent that opened it.

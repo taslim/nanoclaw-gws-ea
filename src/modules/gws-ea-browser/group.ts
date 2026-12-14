@@ -25,7 +25,13 @@ import { getProviderHostContract } from '../../provider-contracts/index.js';
 import { resolveProviderName } from '../../providers/provider-name.js';
 import { createAgentFromTemplate, groupSkillsOverlayDir } from '../../templates/create-agent.js';
 import type { ContainerConfigRow } from '../../types.js';
-import { getBrowserAgentGroupId, nameAssistantAgent, setBrowserAgentGroupId } from '../gws-ea-profile/db.js';
+import {
+  getBrowserAgentGroupId,
+  getBrowserJudgeAgentGroupId,
+  nameAssistantAgent,
+  setBrowserAgentGroupId,
+  setBrowserJudgeAgentGroupId,
+} from '../gws-ea-profile/db.js';
 import { sealedGatewayDrift } from '../gws-ea-sealed-gateway/gateway.js';
 
 /** The release template the host stamps the group from, and the plugin that stamp leaves in its folder. */
@@ -33,6 +39,14 @@ export const BROWSER_TEMPLATE = 'gws-ea/browser';
 export const BROWSER_PLUGIN = 'gws-ea-browser';
 export const BROWSER_NAME = 'browser';
 export const BROWSER_MODEL = 'claude-sonnet-5-5';
+
+/** Host-stamped alignment verifier group, pinned to fast non-thinking Claude Haiku on one singleton session. */
+export const BROWSER_JUDGE_TEMPLATE = 'gws-ea/browser-judge';
+export const BROWSER_JUDGE_PLUGIN = 'gws-ea-browser-judge';
+export const BROWSER_JUDGE_NAME = 'browser-judge';
+export const BROWSER_JUDGE_MODEL = 'haiku';
+export const BROWSER_JUDGE_CAPABILITIES: readonly string[] = ['browser-judge'];
+export const BROWSER_JUDGE_SINGLETON_THREAD = 'system:browser-judge:singleton';
 
 let admissionReady = false;
 /** Recovery and destination projection must finish before a sealed session may wake. */
@@ -74,18 +88,44 @@ export async function ensureBrowserGroup(): Promise<string> {
   });
 }
 
+/** Stamps the sealed Haiku `browser-judge` group once in a single transaction alongside its profile pointer. */
+export async function ensureBrowserJudgeGroup(): Promise<string> {
+  const existing = await getBrowserJudgeAgentGroupId();
+  if (existing !== null) return existing;
+  return getDb().transaction(async () => {
+    const { group } = await createAgentFromTemplate(BROWSER_JUDGE_TEMPLATE, { name: BROWSER_JUDGE_NAME });
+    await updateContainerConfigScalars(group.id, { cli_scope: 'disabled', model: BROWSER_JUDGE_MODEL });
+    await updateContainerConfigJson(group.id, 'capabilities', [...BROWSER_JUDGE_CAPABILITIES]);
+    await updateContainerConfigJson(group.id, 'skills', []);
+    await setBrowserJudgeAgentGroupId(group.id);
+    await nameAssistantAgent(group.id);
+    log.info('Created browser-judge', { agentGroupId: group.id, folder: group.folder });
+    return group.id;
+  });
+}
+
 export interface DriftContext {
   readonly sessionProvider?: string | null;
 }
 
-/** Why `browser`, as stored now, may not start: one clause per difference from what the host stamped. */
-export async function browserGroupDrift(agentGroupId: string, context: DriftContext = {}): Promise<string[]> {
+interface SealedGroupExpectation {
+  readonly name: string;
+  readonly plugin: string;
+  readonly model: string;
+  readonly capabilities: readonly string[];
+}
+
+async function sealedBrowserFamilyDrift(
+  agentGroupId: string,
+  expected: SealedGroupExpectation,
+  context: DriftContext = {},
+): Promise<string[]> {
   const group = await getAgentGroup(agentGroupId);
   if (!group) return [`its agent group ${agentGroupId} no longer exists`];
   const row = await getContainerConfig(agentGroupId);
   if (!row) return ['it has no container configuration'];
-  const problems = configurationDrift(row, group.name);
-  problems.push(...stampedPluginDrift(agentGroupId, group.folder));
+  const problems = configurationDrift(row, group.name, expected);
+  problems.push(...stampedPluginDrift(agentGroupId, group.folder, expected.plugin));
 
   const provider = resolveProviderName(context.sessionProvider, row.provider);
   const contract = getProviderHostContract(provider);
@@ -95,19 +135,51 @@ export async function browserGroupDrift(agentGroupId: string, context: DriftCont
   ) {
     problems.push(`its provider ${provider} does not give each session its own state`);
   }
-  problems.push(...(await sealedGatewayDrift(agentGroupId, BROWSER_NAME)));
+  problems.push(...(await sealedGatewayDrift(agentGroupId, expected.name)));
   return problems;
 }
 
-function configurationDrift(row: ContainerConfigRow, groupName: string): string[] {
+/** Why `browser`, as stored now, may not start: one clause per difference from what the host stamped. */
+export async function browserGroupDrift(agentGroupId: string, context: DriftContext = {}): Promise<string[]> {
+  return sealedBrowserFamilyDrift(
+    agentGroupId,
+    {
+      name: BROWSER_NAME,
+      plugin: BROWSER_PLUGIN,
+      model: BROWSER_MODEL,
+      capabilities: BROWSER_CAPABILITIES,
+    },
+    context,
+  );
+}
+
+/** Why `browser-judge`, as stored now, may not start: one clause per difference from what the host stamped. */
+export async function browserJudgeGroupDrift(agentGroupId: string, context: DriftContext = {}): Promise<string[]> {
+  return sealedBrowserFamilyDrift(
+    agentGroupId,
+    {
+      name: BROWSER_JUDGE_NAME,
+      plugin: BROWSER_JUDGE_PLUGIN,
+      model: BROWSER_JUDGE_MODEL,
+      capabilities: BROWSER_JUDGE_CAPABILITIES,
+    },
+    context,
+  );
+}
+
+function configurationDrift(
+  row: ContainerConfigRow,
+  groupName: string,
+  expected: Pick<SealedGroupExpectation, 'model' | 'capabilities'>,
+): string[] {
   const problems: string[] = [];
   const held = resolveCapabilities(parseStoredCapabilities(row.capabilities, groupName), groupName);
-  if (held.length !== BROWSER_CAPABILITIES.length || held.some((key) => !BROWSER_CAPABILITIES.includes(key))) {
+  if (held.length !== expected.capabilities.length || held.some((key) => !expected.capabilities.includes(key))) {
     problems.push(
-      `its capabilities are ${held.join(', ') || 'none'}, not exactly ${BROWSER_CAPABILITIES.join(' and ')}`,
+      `its capabilities are ${held.join(', ') || 'none'}, not exactly ${expected.capabilities.join(' and ')}`,
     );
   }
-  if (row.model !== BROWSER_MODEL) problems.push(`its model is ${row.model ?? 'unset'}, not ${BROWSER_MODEL}`);
+  if (row.model !== expected.model) problems.push(`its model is ${row.model ?? 'unset'}, not ${expected.model}`);
   if (row.cli_scope !== 'disabled') problems.push(`its CLI scope is ${row.cli_scope}, not disabled`);
   const servers = Object.keys(jsonRecord(row.mcp_servers));
   if (servers.length > 0) problems.push(`its configuration carries MCP servers (${servers.join(', ')})`);
@@ -120,9 +192,9 @@ function configurationDrift(row: ContainerConfigRow, groupName: string): string[
   return problems;
 }
 
-function stampedPluginDrift(agentGroupId: string, folder: string): string[] {
+function stampedPluginDrift(agentGroupId: string, folder: string, expectedPlugin: string): string[] {
   const problems: string[] = [];
-  const others = directoryEntries(path.join(GROUPS_DIR, folder, 'plugins')).filter((name) => name !== BROWSER_PLUGIN);
+  const others = directoryEntries(path.join(GROUPS_DIR, folder, 'plugins')).filter((name) => name !== expectedPlugin);
   if (others.length > 0) problems.push(`its folder carries other stamped plugins (${others.join(', ')})`);
   const skills = directoryEntries(groupSkillsOverlayDir(agentGroupId));
   if (skills.length > 0) problems.push(`its stamped plugins brought template skills (${skills.join(', ')})`);
@@ -161,11 +233,12 @@ function jsonList(raw: string): unknown[] {
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-registerProtectedGroupPolicy('gws-ea-browser:host-owned', async (agentGroupId) =>
-  (await getDb().hasTable('gws_ea_profile')) && agentGroupId === (await getBrowserAgentGroupId())
-    ? 'browser is configured only by the host'
-    : undefined,
-);
+registerProtectedGroupPolicy('gws-ea-browser:host-owned', async (agentGroupId) => {
+  if (!(await getDb().hasTable('gws_ea_profile'))) return undefined;
+  if (agentGroupId === (await getBrowserAgentGroupId())) return 'browser is configured only by the host';
+  if (agentGroupId === (await getBrowserJudgeAgentGroupId())) return 'browser-judge is configured only by the host';
+  return undefined;
+});
 
 registerSessionAdmissionPolicy('gws-ea-browser:stamped-reach', async ({ key }) => {
   if (!(await getDb().hasTable('gws_ea_profile')) || key.agentGroupId !== (await getBrowserAgentGroupId())) return;
@@ -178,4 +251,20 @@ registerSessionAdmissionPolicy('gws-ea-browser:stamped-reach', async ({ key }) =
     throw new Error('browser may not start outside an errand delegated by an agent with browser access');
   const problems = await browserGroupDrift(key.agentGroupId, { sessionProvider: session?.agent_provider ?? null });
   if (problems.length > 0) throw new Error(`browser may not start: ${problems.join('; ')}`);
+});
+
+registerSessionAdmissionPolicy('gws-ea-browser-judge:stamped-reach', async ({ key }) => {
+  if (!(await getDb().hasTable('gws_ea_profile')) || key.agentGroupId !== (await getBrowserJudgeAgentGroupId())) return;
+  const policy = await browserAvailability();
+  if (!policy.available)
+    throw new Error('browser-judge may not start: Chrome or browser state is unavailable; ask your operator');
+  if (!browserAdmissionReady()) throw new Error('browser-judge may not start: host browser recovery is unavailable');
+  const session = await getSession(key.sessionId);
+  if (!session || session.messaging_group_id !== null || session.thread_id !== BROWSER_JUDGE_SINGLETON_THREAD) {
+    throw new Error('browser-judge may start only on its host-owned singleton session');
+  }
+  const problems = await browserJudgeGroupDrift(key.agentGroupId, {
+    sessionProvider: session.agent_provider ?? null,
+  });
+  if (problems.length > 0) throw new Error(`browser-judge may not start: ${problems.join('; ')}`);
 });
