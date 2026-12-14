@@ -374,7 +374,7 @@ describe('site-agnostic separate-form checkout & observation enhancements', () =
       { page, evaluateJudge: allowPrepJudge },
     );
     expect(step.status).toBe('completed');
-    expect(allowPrepJudge).toHaveBeenCalled();
+    expect(allowPrepJudge).not.toHaveBeenCalled();
     expect(await page.locator('#checkout-btn').isDisabled()).toBe(false);
 
     // Calling click with declared effect `submit_unpaid` under `spend: none` is refused deterministically!
@@ -392,6 +392,94 @@ describe('site-agnostic separate-form checkout & observation enhancements', () =
     expect(blocked.status).toBe('stopped');
     expect(blocked.reason).toBe('blocked_policy');
     expect(blocked.cause).toBe('spend_forbidden');
+  });
+
+  it('skips the multimodal judge on routine clicks/checkboxes/cookie banners and invokes it on form submit, checkout buttons, and Enter form submission', async () => {
+    const { context } = await setupBrowserErrand({
+      id: 'errand-judge-boundaries',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+
+    await page.goto(`${baseUrl}/checkout`);
+    await pageContext!.addCookies([{ name: 'session', value: 'abc', url: `${baseUrl}/checkout` }]);
+    const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const snap1 = obs1.observation?.snapshot ?? '';
+    const cookieRef = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+    const nameRef = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+    const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+    expect(cookieRef && nameRef && termsRef).toBeTruthy();
+
+    const evaluateJudge = vi.fn(async () => ({
+      ok: true,
+      warm: true,
+      duration_ms: 20,
+      verdict: {
+        observed_action: 'submit_order_or_booking' as const,
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'confirm' as const,
+        reason: 'Confirm checkout submission.',
+      },
+    }));
+    const openDecision = vi.fn(async () => ({ decisionId: 'dec-boundary-1' }));
+
+    // 1. Cookie banner dismiss, text fill, and terms checkbox run with 0 judge invocations even in principal context.
+    const routine = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          { kind: 'click', ref: cookieRef!, generation: obs1.observation!.generation, effect: 'navigate' },
+          { kind: 'type', ref: nameRef!, generation: obs1.observation!.generation, text: 'Morgan', effect: 'fill' },
+          { kind: 'click', ref: termsRef!, generation: obs1.observation!.generation, effect: 'fill' },
+        ],
+      },
+      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+    );
+    expect(routine.status).toBe('completed');
+    expect(evaluateJudge).not.toHaveBeenCalled();
+
+    // 2. Clicking the Checkout submit button invokes the judge even when declaredEffect is 'navigate'.
+    const checkoutRef = /button "Checkout" \[ref=(e\d+)\]/u.exec(routine.observation?.snapshot ?? '')?.[1];
+    expect(checkoutRef).toBeTruthy();
+    const submitBlocked = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          { kind: 'click', ref: checkoutRef!, generation: routine.observation!.generation, effect: 'navigate' },
+        ],
+      },
+      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+    );
+    expect(evaluateJudge).toHaveBeenCalledTimes(1);
+    expect(submitBlocked.status).toBe('stopped');
+    expect(submitBlocked.reason).toBe('needs_principal');
+    expect(submitBlocked.cause).toBe('judge_confirm');
+
+    // 3. Pressing Enter inside a <form> input also sets isFormSubmitOrCheckout and invokes the judge.
+    evaluateJudge.mockClear();
+    const freshObs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const nameRef2 = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(freshObs.observation?.snapshot ?? '')?.[1];
+    expect(nameRef2).toBeTruthy();
+    const enterBlocked = await executeBrowserBatch(
+      context,
+      {
+        actions: [
+          {
+            kind: 'key',
+            ref: nameRef2!,
+            generation: freshObs.observation!.generation,
+            key: 'Enter',
+            effect: 'navigate',
+          },
+        ],
+      },
+      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+    );
+    expect(evaluateJudge).toHaveBeenCalledTimes(1);
+    expect(enterBlocked.status).toBe('stopped');
+    expect(enterBlocked.reason).toBe('needs_principal');
+    expect(enterBlocked.cause).toBe('judge_confirm');
   });
 
   it('annotates newly appeared controls with *, scopes active aria-modal, adds unnamed hints, wraps nonce delimiters, and composites opt-in SoM without DOM mutation', async () => {
@@ -803,11 +891,10 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
           errand_id: errandId,
           disposition: 'confirm_placed',
           source: 'email',
-          proof: { receipt_id: 'rcpt-bogus' },
         },
         mainSession,
       ),
-    ).rejects.toThrow(/verified host receipt/iu);
+    ).rejects.toThrow();
   });
 
   it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {

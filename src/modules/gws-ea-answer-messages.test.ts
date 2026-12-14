@@ -264,19 +264,6 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',
   },
-  'gws-ea-inbox/receipt-forward.ts executeReceiptForward: code, ok': {
-    kind: 'host-only',
-    reason: 'internal receipt-forward execution result consumed by host callers; message explains the failure',
-  },
-  'gws-ea-inbox/receipt-forward.ts forwardPrivateReceiptToPrincipal: code, ok': {
-    kind: 'host-only',
-    reason: 'internal receipt-forward error result consumed by delivery action handlers; message states the refusal',
-  },
-  'gws-ea-inbox/receipt-forward.ts forwardPrivateReceiptToPrincipal: code, ok, principalEmails': {
-    kind: 'host-only',
-    reason:
-      'internal receipt-forward disambiguation result whose host handler renders principalEmails into the tool message',
-  },
   'gws-ea-chat/adapter.ts notification: eventTime, eventType, space, subscription, targetResource': {
     kind: 'host-only',
     reason: 'a Google Chat event for the Chat SDK; `message` is the Chat message, not an answer',

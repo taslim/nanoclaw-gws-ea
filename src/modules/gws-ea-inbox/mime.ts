@@ -41,8 +41,6 @@ export interface MailAttachment {
   readonly attachmentId?: string;
   /** Its bytes, base64url, when Gmail sent them inline. */
   readonly data?: string;
-  /** Optional Content-ID (without angle brackets) for multipart/related inline images. */
-  readonly contentId?: string;
 }
 
 export interface DsnRecipient {
@@ -534,15 +532,12 @@ function htmlBodyText(html: string): string {
 
 function attachmentOf(part: GmailMessagePart): MailAttachment {
   const { attachmentId, data } = part.body ?? {};
-  const rawCid = headerValue(part.headers ?? [], 'Content-ID')?.trim();
-  const contentId = rawCid ? rawCid.replace(/^<|>$/gu, '').trim() : undefined;
   return {
     filename: part.filename ?? '',
     mimeType: (part.mimeType ?? 'application/octet-stream').toLowerCase(),
     size: part.body?.size ?? 0,
     ...(attachmentId === undefined ? {} : { attachmentId }),
     ...(attachmentId === undefined && data !== undefined ? { data } : {}),
-    ...(contentId ? { contentId } : {}),
   };
 }
 
@@ -860,12 +855,12 @@ function encodeWords(value: string): string {
   return words.join(' ');
 }
 
-export function headerText(value: string): string {
+function headerText(value: string): string {
   const line = oneLine(value);
   return isPlainAscii(line) ? line : encodeWords(line);
 }
 
-export function mailboxText(mailbox: Mailbox): string {
+function mailboxText(mailbox: Mailbox): string {
   const name = mailbox.displayName === undefined ? '' : oneLine(mailbox.displayName);
   if (name === '') return mailbox.address;
   if (!isPlainAscii(name)) return `${encodeWords(name)} <${mailbox.address}>`;
@@ -901,7 +896,7 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** An RFC 5322 date in UTC. */
-export function mailDate(date: Date): string {
+function mailDate(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0');
   return (
     `${DAYS[date.getUTCDay()]}, ${pad(date.getUTCDate())} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()} ` +
@@ -980,7 +975,6 @@ function textEntity(subtype: 'plain' | 'html', content: string): Entity {
 /** The types of the files people send most; any other goes as bytes, which mail clients name by extension. */
 const ATTACHMENT_TYPES: Readonly<Record<string, string>> = {
   pdf: 'application/pdf',
-  pkpass: 'application/vnd.apple.pkpass',
   ics: 'text/calendar',
   txt: 'text/plain',
   csv: 'text/csv',

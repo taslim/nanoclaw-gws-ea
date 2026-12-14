@@ -1606,7 +1606,7 @@ export class ErrandControlCoordinator {
     errandId: string,
     expectedEpoch: number,
     now: Date = new Date(),
-    options?: { readonly possibleSubmission?: boolean },
+    options?: { readonly possibleSubmission?: boolean; readonly clearPrincipalTouchUnknown?: boolean },
   ): Promise<HandbackResult> {
     const at = now.toISOString();
     return this.db.transaction(async () => {
@@ -1615,13 +1615,43 @@ export class ErrandControlCoordinator {
       if (errand.control_epoch !== expectedEpoch) return { ok: false, reason: 'stale_epoch' };
       if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
       const possibleSubmission = options?.possibleSubmission === true;
+      let clearPrincipalTouchUnknown = false;
+      if (
+        !possibleSubmission &&
+        options?.clearPrincipalTouchUnknown === true &&
+        errand.effect_state === 'unknown' &&
+        errand.effect_attempt_id?.startsWith('eff-') === true
+      ) {
+        let hasUnsettledPaymentIntent = false;
+        if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
+          const jobIds = await resolveErrandJobIds(this.db, errand);
+          const jobPlaceholders = jobIds.map(() => '?').join(', ');
+          const unsettledIntent = await this.db.get<{ id: string }>(
+            `SELECT id FROM gws_ea_browser_payment_intents
+             WHERE job_id IN (${jobPlaceholders}) AND state IN ('committing', 'unconfirmed') LIMIT 1`,
+            ...jobIds,
+          );
+          hasUnsettledPaymentIntent = unsettledIntent !== undefined;
+        }
+        clearPrincipalTouchUnknown = !hasUnsettledPaymentIntent;
+      }
+
       const nextEpoch = errand.control_epoch + 1;
       const nextPrincipalTouched = possibleSubmission ? 1 : errand.principal_touched;
       const needsReconcile = nextPrincipalTouched === 1;
       const nextController: BrowserErrandController = needsReconcile ? 'reconciling' : 'agent';
-      const nextEffectState: BrowserEffectState = possibleSubmission ? 'unknown' : errand.effect_state;
-      const nextEffectAttemptId: string | null = possibleSubmission ? `eff-${randomUUID()}` : errand.effect_attempt_id;
-      const nextEffectProofJson: string | null = possibleSubmission ? null : errand.effect_proof_json;
+      const nextEffectState: BrowserEffectState = possibleSubmission
+        ? 'unknown'
+        : clearPrincipalTouchUnknown
+          ? 'none'
+          : errand.effect_state;
+      const nextEffectAttemptId: string | null = possibleSubmission
+        ? `eff-${randomUUID()}`
+        : clearPrincipalTouchUnknown
+          ? null
+          : errand.effect_attempt_id;
+      const nextEffectProofJson: string | null =
+        possibleSubmission || clearPrincipalTouchUnknown ? null : errand.effect_proof_json;
 
       const update = await this.db.run(
         `UPDATE gws_ea_browser_errands
@@ -1664,6 +1694,9 @@ export class ErrandControlCoordinator {
           effect_state: nextEffectState,
           ...(possibleSubmission
             ? { prior_effect_state: errand.effect_state, effect_attempt_id: nextEffectAttemptId }
+            : {}),
+          ...(clearPrincipalTouchUnknown
+            ? { cleared_principal_touch_unknown: true, prior_effect_attempt_id: errand.effect_attempt_id }
             : {}),
         },
         at,

@@ -372,7 +372,7 @@ export const errandReport = requestTool({
   name: 'errand_report',
   description:
     'Send a structured status report (completed, blocked, or update) back to the delegating agent that started this errand. ' +
-    'Include verified facts from the live page or host answers and any receipt_ids returned by the host. ' +
+    'Include verified facts from the live page or host answers. ' +
     'Outcomes: recorded.',
   properties: {
     status: { type: 'string', enum: ['completed', 'blocked', 'update'] },
@@ -381,7 +381,6 @@ export const errandReport = requestTool({
       type: 'object',
       description: 'Structured verified facts (order number, confirmation, dates, transfer details).',
     },
-    receipt_ids: { type: 'array', items: { type: 'string' }, maxItems: 20 },
     files: { type: 'array', items: { type: 'string' }, maxItems: 20 },
   },
   required: ['status', 'summary'],

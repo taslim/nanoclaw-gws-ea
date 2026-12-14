@@ -652,81 +652,6 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
     });
   });
 
-  it('rejects stale receipts from earlier attempts during email-backed hold settlement', async () => {
-    const started = await handleStartBrowserErrand(
-      {
-        title: 'Receipt attempt binding',
-        goal: 'Verify receipt proof binding',
-        identity_context: 'assistant',
-        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'book'] },
-      },
-      mainSession,
-    );
-    const errandId = String(started.errand_id);
-    const coordinator = new ErrandControlCoordinator(getDb());
-    const firstUnknown = await coordinator.markEffectUnknown(errandId, 'first_attempt');
-    if (!firstUnknown.ok) throw new Error('expected first unknown');
-    const firstAttemptId = firstUnknown.errand.effect_attempt_id!;
-
-    const now = new Date().toISOString();
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_receipts (
-         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
-         recipient_address, subject, received_at, scrubbed_text, proof_attempt_id, created_at
-       ) VALUES
-         ('rcpt-old', ?, 'matched', 'gm-old', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Old order', ?, 'Old', ?, ?),
-         ('rcpt-unproven', ?, 'matched', 'gm-unproven', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Declined', ?, 'Declined', NULL, ?)`,
-      errandId,
-      now,
-      firstAttemptId,
-      now,
-      errandId,
-      now,
-      now,
-    );
-
-    // Clear first attempt and enter a second unknown attempt.
-    await coordinator.disposeUnknownEffect(errandId, firstUnknown.errand.control_epoch, 'did_not_submit');
-    const secondUnknown = await coordinator.markEffectUnknown(errandId, 'second_attempt');
-    if (!secondUnknown.ok) throw new Error('expected second unknown');
-    const secondAttemptId = secondUnknown.errand.effect_attempt_id!;
-    expect(secondAttemptId).not.toBe(firstAttemptId);
-
-    await expect(
-      handleSettleBrowserHold(
-        { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-old' },
-        mainSession,
-      ),
-    ).rejects.toThrow(/current unknown attempt/iu);
-    await expect(
-      handleSettleBrowserHold(
-        { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-unproven' },
-        mainSession,
-      ),
-    ).rejects.toThrow(/current unknown attempt/iu);
-
-    await getDb().run(
-      `INSERT INTO gws_ea_browser_receipts (
-         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
-         recipient_address, subject, received_at, scrubbed_text, proof_attempt_id, created_at
-       ) VALUES ('rcpt-cur', ?, 'matched', 'gm-cur', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Order #2', ?, 'Confirmed', ?, ?)`,
-      errandId,
-      now,
-      secondAttemptId,
-      now,
-    );
-    const settled = await handleSettleBrowserHold(
-      { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-cur' },
-      mainSession,
-    );
-    expect(settled).toMatchObject({
-      status: 'settled',
-      errand_id: errandId,
-      effect_state: 'confirmed',
-      receipt_id: 'rcpt-cur',
-    });
-  });
-
   it('binds settle_browser_hold approvals to effectAttemptId, withdraws stale cards, isolates principal changes, and resumes payment reconciliation on replay', async () => {
     const started = await handleStartBrowserErrand(
       {
@@ -742,6 +667,14 @@ describe('errand delegation, cancellation, and hold settlement invariants', () =
     const firstUnknown = await coordinator.markEffectUnknown(errandId, 'payment_attempt_1');
     if (!firstUnknown.ok) throw new Error('expected first unknown');
     const firstAttemptId = firstUnknown.errand.effect_attempt_id!;
+
+    // Legacy email-receipt fields are rejected now that browser receipts are removed.
+    await expect(
+      handleSettleBrowserHold(
+        { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-1' },
+        mainSession,
+      ),
+    ).rejects.toThrow(/Unknown settle_browser_hold field/iu);
 
     // Principal 1 opens a hold settlement card bound to firstAttemptId.
     const card1 = await handleSettleBrowserHold(

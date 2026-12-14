@@ -93,10 +93,16 @@ describe('the 3 lean browser delegate tools', () => {
       validate({
         errand_id: 'errand-1',
         disposition: 'confirm_placed',
-        source: 'email',
-        proof: { order: 'ORD-1' },
+        note: 'Principal confirmed order ORD-1.',
       }),
     ).toBe(true);
+    expect(
+      validate({
+        errand_id: 'errand-1',
+        disposition: 'confirm_placed',
+        source: 'email',
+      }),
+    ).toBe(false);
     expect(
       validate({
         errand_id: 'errand-1',
@@ -109,7 +115,7 @@ describe('the 3 lean browser delegate tools', () => {
 
     const { request, id } = await call(
       settleBrowserHold,
-      { errand_id: 'errand-1', disposition: 'confirm_not_placed', source: 'principal' },
+      { errand_id: 'errand-1', disposition: 'confirm_not_placed', note: 'Principal confirmed not placed.' },
       { status: 'settled', errand_id: 'errand-1' },
     );
     expect(request).toEqual({
@@ -117,7 +123,7 @@ describe('the 3 lean browser delegate tools', () => {
       requestId: id,
       errand_id: 'errand-1',
       disposition: 'confirm_not_placed',
-      source: 'principal',
+      note: 'Principal confirmed not placed.',
     });
   });
 });

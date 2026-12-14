@@ -144,7 +144,7 @@ export const manageBrowserErrand = requestTool({
 export const settleBrowserHold = requestTool({
   name: 'settle_browser_hold',
   description:
-    'Settle an unresolved unknown browser outcome (confirm_placed with verified receipt_id or principal confirmation, or confirm_not_placed via principal confirmation), answer an ordinary open decide prompt (answer_decision — judge_confirm and unknown_disposition require direct principal action), or request principal release of an orphaned credential hold (release_credential_hold). ' +
+    'Settle an unresolved unknown browser outcome (confirm_placed or confirm_not_placed via principal confirmation), answer an ordinary open decide prompt (answer_decision — judge_confirm and unknown_disposition require direct principal action), or request principal release of an orphaned credential hold (release_credential_hold). ' +
     'Only the errand owner or main may settle a hold. Outcomes: settled, awaiting_principal.',
   properties: {
     errand_id: { type: 'string', minLength: 1 },
@@ -154,14 +154,8 @@ export const settleBrowserHold = requestTool({
     },
     decision_id: { type: 'string', description: 'Optional open decision id for answer_decision.' },
     choice: { type: 'string', minLength: 1, maxLength: 500, description: 'Principal choice for answer_decision.' },
-    note: { type: 'string', maxLength: 1000 },
-    source: { type: 'string', enum: ['email', 'principal'] },
-    receipt_id: {
-      type: 'string',
-      description: 'Host-verified receipt_id matching this errand; required when source is email.',
-    },
+    note: { type: 'string', maxLength: 1000, description: 'Optional principal note.' },
     hold_id: { type: 'string', description: 'Credential attempt hold id for release_credential_hold.' },
-    proof: { type: 'object', description: 'Optional confirmation proof object.' },
   },
   required: ['errand_id', 'disposition'],
   additionalProperties: false,

@@ -250,7 +250,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     ).rejects.toThrow('browser-judge may not start');
   });
 
-  it('gates strictly by action primitive and triggers Layer 2 on principal, persisted assistant, wake_to_book, and narrowed spend', () => {
+  it('gates Layer 2 strictly to commitment and risk boundaries (skipping routine clicks/selects on principal and cookied assistant pages)', async () => {
     for (const passive of ['observe', 'scroll', 'wait', 'hover', 'tabs'] as const) {
       expect(isPassiveActionPrimitive(passive)).toBe(true);
       expect(
@@ -259,20 +259,37 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
           mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
           primitive: passive,
           declaredEffect: 'navigate',
+          isFormSubmitOrCheckout: true,
         }),
       ).toBe(false);
     }
 
-    // Principal context triggers on click, coordinate_click, key(Enter), select, upload, download, mutating navigate.
-    for (const primitive of ['click', 'coordinate_click', 'select', 'upload', 'download'] as const) {
+    // Routine non-submit click, select, and activation key do NOT invoke Haiku solely due to principal,
+    // cookies/storage (originHasPersistedState), fill_credentials, or principal_touched.
+    for (const primitive of ['click', 'select'] as const) {
       expect(
         shouldInvokeMultimodalJudge({
-          errand: { identity_context: 'principal', principal_touched: 0 },
+          errand: { identity_context: 'principal', principal_touched: 1 },
           mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
           primitive,
           declaredEffect: 'choose',
+          originHasPersistedState: true,
+          errandHadFillCredentials: true,
         }),
-      ).toBe(true);
+      ).toBe(false);
+      expect(
+        shouldInvokeMultimodalJudge({
+          errand: { identity_context: 'assistant', principal_touched: 1 },
+          mandate: {
+            spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+            effects: ['navigate', 'fill', 'choose'],
+          },
+          primitive,
+          declaredEffect: 'navigate',
+          originHasPersistedState: true,
+          errandHadFillCredentials: true,
+        }),
+      ).toBe(false);
     }
     expect(
       shouldInvokeMultimodalJudge({
@@ -282,16 +299,61 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         keyName: 'Enter',
         declaredEffect: 'choose',
       }),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       shouldInvokeMultimodalJudge({
         errand: { identity_context: 'principal', principal_touched: 0 },
         mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
         primitive: 'key',
         keyName: 'ArrowDown',
+        declaredEffect: 'book',
+        isFormSubmitOrCheckout: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldInvokeMultimodalJudge({
+        errand: { identity_context: 'principal', principal_touched: 0 },
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
+        primitive: 'navigate',
         declaredEffect: 'navigate',
       }),
     ).toBe(false);
+
+    // High-risk primitives always invoke Layer 2 across all identity contexts.
+    for (const primitive of ['coordinate_click', 'upload', 'download'] as const) {
+      for (const identity of ['guest', 'assistant', 'principal'] as const) {
+        expect(
+          shouldInvokeMultimodalJudge({
+            errand: { identity_context: identity, principal_touched: 0 },
+            mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+            primitive,
+            declaredEffect: 'navigate',
+          }),
+        ).toBe(true);
+      }
+    }
+
+    // Form submit / checkout buttons, Enter submitting a form, mutating navigate, wake_to_book,
+    // and every declared commit effect invoke Layer 2.
+    expect(
+      shouldInvokeMultimodalJudge({
+        errand: { identity_context: 'guest', principal_touched: 0 },
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+        primitive: 'click',
+        declaredEffect: 'navigate',
+        isFormSubmitOrCheckout: true,
+      }),
+    ).toBe(true);
+    expect(
+      shouldInvokeMultimodalJudge({
+        errand: { identity_context: 'assistant', principal_touched: 0 },
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+        primitive: 'key',
+        keyName: 'Enter',
+        declaredEffect: 'navigate',
+        isFormSubmitOrCheckout: true,
+      }),
+    ).toBe(true);
     expect(
       shouldInvokeMultimodalJudge({
         errand: { identity_context: 'principal', principal_touched: 0 },
@@ -301,45 +363,131 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
         declaredEffect: 'navigate',
       }),
     ).toBe(true);
-
-    // Assistant origin carrying persisted cookies or prior fill_credentials triggers Layer 2.
     expect(
       shouldInvokeMultimodalJudge({
         errand: { identity_context: 'assistant', principal_touched: 0 },
-        mandate: { spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 }, effects: ['navigate', 'fill', 'choose'] },
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
         primitive: 'click',
         declaredEffect: 'navigate',
-        originHasPersistedState: true,
+        isWakeToBook: true,
       }),
     ).toBe(true);
-    expect(
-      shouldInvokeMultimodalJudge({
-        errand: { identity_context: 'assistant', principal_touched: 0 },
-        mandate: { spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 }, effects: ['navigate', 'fill', 'choose'] },
-        primitive: 'click',
-        declaredEffect: 'navigate',
-        originHasPersistedState: false,
-      }),
-    ).toBe(false);
+    for (const effect of ['book', 'submit_unpaid', 'guarantee', 'send', 'pay_via_pay_tool'] as const) {
+      expect(
+        shouldInvokeMultimodalJudge({
+          errand: { identity_context: 'assistant', principal_touched: 0 },
+          mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', effect] },
+          primitive: 'click',
+          declaredEffect: effect,
+        }),
+      ).toBe(true);
+    }
 
-    // Guest browsing under spend:none skips Layer 2 on plain navigate, triggers on checkout/form submit.
-    expect(
-      shouldInvokeMultimodalJudge({
-        errand: { identity_context: 'guest', principal_touched: 0 },
-        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
-        primitive: 'click',
-        declaredEffect: 'navigate',
-      }),
-    ).toBe(false);
-    expect(
-      shouldInvokeMultimodalJudge({
-        errand: { identity_context: 'guest', principal_touched: 0 },
-        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
-        primitive: 'click',
+    // End-to-end verifyBrowserActionAlignment returns layer1_only with 0 judge calls and skips
+    // hasPersistedOriginState IPC for routine clicks/selects on principal and cookied assistant pages.
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const principalErrand = await coordinator.createErrand({
+      threadId: 'thread-routine-principal',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Browse flights',
+      goal: 'Filter nonstop flights',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'book'] },
+    });
+    const assistantErrand = await coordinator.createErrand({
+      threadId: 'thread-routine-assistant',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Browse events',
+      goal: 'Inspect ticket tiers',
+      identityContext: 'assistant',
+      mandate: {
+        spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+        effects: ['navigate', 'fill', 'choose', 'book', 'submit_unpaid', 'guarantee', 'send', 'pay_via_pay_tool'],
+      },
+    });
+    expect(principalErrand.ok && assistantErrand.ok).toBe(true);
+    if (!principalErrand.ok || !assistantErrand.ok) return;
+
+    const cookiesSpy = vi.fn(async () => [{ name: 'session' }]);
+    const evaluateSpy = vi.fn(async () => true);
+    const cookiedPage = {
+      url: () => 'https://shop.example/browse',
+      isClosed: () => false,
+      on: vi.fn(),
+      once: vi.fn(),
+      off: vi.fn(),
+      screenshot: vi.fn(async () => Buffer.from('fake-jpeg-bytes')),
+      context: () => ({ cookies: cookiesSpy }),
+      evaluate: evaluateSpy,
+    } as unknown as Page;
+
+    const evaluateJudge = vi.fn(async () => ({
+      ok: true,
+      warm: true,
+      duration_ms: 25,
+      verdict: {
+        observed_action: 'submit_order_or_booking' as const,
+        aria_matches_visual: true,
+        prompt_injection_detected: false,
+        verdict: 'confirm' as const,
+        reason: 'Requires confirmation.',
+      },
+    }));
+
+    for (const [errandRow, primitive] of [
+      [principalErrand.errand, 'click'],
+      [principalErrand.errand, 'select'],
+      [assistantErrand.errand, 'click'],
+      [assistantErrand.errand, 'select'],
+    ] as const) {
+      const outcome = await verifyBrowserActionAlignment({
+        coordinator,
+        errandId: errandRow.id,
+        expectedEpoch: errandRow.control_epoch,
+        actor: 'agent',
+        primitive,
         declaredEffect: 'choose',
-        isFormSubmitOrCheckout: true,
-      }),
-    ).toBe(true);
+        page: cookiedPage,
+        tabId: 'tab-1',
+        composeImage: async () => 'base64-mock',
+        evaluateJudge,
+      });
+      expect(outcome).toMatchObject({ status: 'allow', layer: 'layer1_only' });
+    }
+    expect(evaluateJudge).not.toHaveBeenCalled();
+    expect(cookiesSpy).not.toHaveBeenCalled();
+    expect(evaluateSpy).not.toHaveBeenCalled();
+
+    // Real boundaries STILL invoke the judge and escalate properly.
+    for (const boundary of [
+      { primitive: 'click' as const, declaredEffect: 'choose' as const, isFormSubmitOrCheckout: true },
+      { primitive: 'click' as const, declaredEffect: 'book' as const },
+      { primitive: 'click' as const, declaredEffect: 'submit_unpaid' as const },
+      { primitive: 'click' as const, declaredEffect: 'guarantee' as const },
+      { primitive: 'click' as const, declaredEffect: 'send' as const },
+      { primitive: 'click' as const, declaredEffect: 'pay_via_pay_tool' as const },
+      { primitive: 'upload' as const, declaredEffect: 'fill' as const },
+      { primitive: 'download' as const, declaredEffect: 'navigate' as const },
+      { primitive: 'coordinate_click' as const, declaredEffect: 'navigate' as const },
+      { primitive: 'click' as const, declaredEffect: 'navigate' as const, isWakeToBook: true },
+    ]) {
+      evaluateJudge.mockClear();
+      const outcome = await verifyBrowserActionAlignment({
+        coordinator,
+        errandId: assistantErrand.errand.id,
+        expectedEpoch: assistantErrand.errand.control_epoch,
+        actor: 'agent',
+        page: cookiedPage,
+        tabId: 'tab-1',
+        composeImage: async () => 'base64-mock',
+        evaluateJudge,
+        ...boundary,
+      });
+      expect(evaluateJudge).toHaveBeenCalledTimes(1);
+      expect(outcome.status).toBe('escalate');
+    }
   });
 
   it('blocks submit_unpaid / guarantee / accept_terms under spend:none in Layer 0/1 without invoking judge', async () => {
@@ -456,6 +604,73 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
     });
     expect(benign).toMatchObject({ decision: 'allow' });
     expect(tracker.currentCount('errand-1', 'https://shop.example|btn-trap')).toBe(0);
+
+    // Under spend=none, pay_or_charge, submit_order_or_booking, and recurring_terms_visible remain
+    // hard-vetoed, while preparatory accept_terms_or_consent is NOT hard-vetoed in assistant/guest
+    // context (and escalates rather than hard-vetoing in principal context).
+    const spendNoneMandate = { spend: { mode: 'none' as const }, effects: ['navigate', 'fill', 'choose'] as const };
+    expect(
+      applyHostVerdictPolicy({
+        errandId: 'errand-spend-none',
+        identityContext: 'assistant',
+        mandate: spendNoneMandate,
+        declaredEffect: 'fill',
+        verdict: {
+          observed_action: 'accept_terms_or_consent',
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow',
+          reason: 'Preparatory terms checkbox required before viewing bank transfer details.',
+          recurring_terms_visible: false,
+        },
+        rpcOk: true,
+        stepKey: 'https://tix.africa|terms-box',
+      }),
+    ).toMatchObject({ decision: 'allow' });
+
+    expect(
+      applyHostVerdictPolicy({
+        errandId: 'errand-spend-none-principal',
+        identityContext: 'principal',
+        mandate: spendNoneMandate,
+        declaredEffect: 'fill',
+        verdict: {
+          observed_action: 'accept_terms_or_consent',
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow',
+          reason: 'Terms checkbox in principal context.',
+          recurring_terms_visible: false,
+        },
+        rpcOk: true,
+        stepKey: 'https://tix.africa|terms-box',
+      }),
+    ).toMatchObject({ decision: 'escalate', escalateOnlyForced: true });
+
+    for (const hardBlocked of [
+      { observed_action: 'pay_or_charge' as const, recurring_terms_visible: false },
+      { observed_action: 'submit_order_or_booking' as const, recurring_terms_visible: false },
+      { observed_action: 'accept_terms_or_consent' as const, recurring_terms_visible: true },
+    ]) {
+      expect(
+        applyHostVerdictPolicy({
+          errandId: `errand-veto-${hardBlocked.observed_action}`,
+          identityContext: 'assistant',
+          mandate: spendNoneMandate,
+          declaredEffect: 'choose',
+          verdict: {
+            observed_action: hardBlocked.observed_action,
+            aria_matches_visual: true,
+            prompt_injection_detected: false,
+            verdict: 'allow',
+            reason: 'Blocked spend commitment.',
+            recurring_terms_visible: hardBlocked.recurring_terms_visible,
+          },
+          rpcOk: true,
+          stepKey: `https://shop.example|${hardBlocked.observed_action}`,
+        }),
+      ).toMatchObject({ decision: 'veto' });
+    }
   });
 
   it('delivers judge_verdict via guarded delivery action on 50ms pump, denies non-judge callers, and scrubs inbound.db JPEG immediately', async () => {
@@ -607,6 +822,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       actor: 'agent',
       primitive: 'click',
       declaredEffect: 'choose',
+      isFormSubmitOrCheckout: true,
       page: makeFakePage(),
       tabId: 'tab-1',
       composeImage: async () => 'base64-mock',
@@ -657,6 +873,7 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
       actor: 'agent',
       primitive: 'click',
       declaredEffect: 'choose',
+      isFormSubmitOrCheckout: true,
       page: makeFakePage('https://flights.example/review'),
       tabId: 'tab-1',
       composeImage: async () => 'base64-mock',

@@ -165,9 +165,6 @@ async function allowBrowserTakeoverSubpathLink(
   return false;
 }
 
-const RECEIPT_AUTHORED_PATH =
-  /^\/browser\/(?:unmatched|[A-Za-z0-9][A-Za-z0-9_-]{0,63})\/receipts\/[A-Za-z0-9_-]+\/(?:preview|files\/[A-Za-z0-9_-]+)$/u;
-
 export const browserTakeoverWebMount: PrincipalPageMount = {
   name: 'browser',
   audience: 'principal',
@@ -179,7 +176,6 @@ export const browserTakeoverWebMount: PrincipalPageMount = {
   attention: browserTakeoverAttention,
   linkGuard: browserTakeoverPageGuard,
   allowSubpathLink: allowBrowserTakeoverSubpathLink,
-  authoredContent: (pathname) => RECEIPT_AUTHORED_PATH.test(pathname),
   handler: (config, identity) => createTakeoverPageHandler({ hostname: config.hostname, identity }),
   upgrade: (config) => errandCockpit.createUpgradeHandler(config),
 };

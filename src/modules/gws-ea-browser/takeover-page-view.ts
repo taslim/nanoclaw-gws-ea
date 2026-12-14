@@ -27,7 +27,6 @@ export interface ErrandIndexRow {
   readonly detail: string;
   readonly identityContext: BrowserIdentityContext;
   readonly href: string;
-  readonly receiptCount: number;
   readonly urgent: boolean;
 }
 
@@ -42,23 +41,11 @@ export interface WatchIndexRow {
   readonly href: string;
 }
 
-export interface UnmatchedReceiptIndexRow {
-  readonly id: string;
-  readonly subject: string;
-  readonly senderAddress: string;
-  readonly senderDomain: string;
-  readonly receivedLabel: string;
-  readonly forwardHref: string;
-  readonly forwarded: boolean;
-}
-
 export interface ErrandIndexSections {
   readonly needsYou: readonly ErrandIndexRow[];
   readonly active: readonly ErrandIndexRow[];
   readonly watches: readonly WatchIndexRow[];
   readonly recentCompleted: readonly ErrandIndexRow[];
-  readonly unmatchedReceipts?: readonly UnmatchedReceiptIndexRow[];
-  readonly principalEmails?: readonly string[];
 }
 
 export interface OpenDecisionViewData {
@@ -68,17 +55,6 @@ export interface OpenDecisionViewData {
   readonly question: string;
   readonly options: readonly { readonly label: string; readonly value: string }[];
   readonly expiresLabel: string;
-}
-
-export interface ReceiptSummaryViewData {
-  readonly id: string;
-  readonly subject: string;
-  readonly senderDomain: string;
-  readonly receivedLabel: string;
-  readonly previewHref?: string;
-  readonly forwardHref?: string;
-  readonly links: readonly { readonly label: string; readonly href: string; readonly domain: string }[];
-  readonly attachments: readonly { readonly id: string; readonly name: string; readonly href: string }[];
 }
 
 export interface ErrandCockpitViewData {
@@ -98,8 +74,6 @@ export interface ErrandCockpitViewData {
   readonly holdRemainingLabel: string;
   readonly pendingPaymentAmount?: string;
   readonly openDecision?: OpenDecisionViewData;
-  readonly receipts: readonly ReceiptSummaryViewData[];
-  readonly principalEmails?: readonly string[];
 }
 
 export interface ErrandStaticViewData {
@@ -116,8 +90,6 @@ export interface ErrandStaticViewData {
   readonly holdExpiresLabel: string;
   readonly updatedLabel: string;
   readonly outcomeSummary: string;
-  readonly receipts: readonly ReceiptSummaryViewData[];
-  readonly principalEmails?: readonly string[];
   readonly watch?: {
     readonly watchId: string;
     readonly status: WatchStatus;
@@ -228,7 +200,7 @@ body:has(main[data-view="errand-cockpit"]) .shell,body:has(main[data-view="erran
 main[data-view="errand-cockpit"]{display:flex;flex-direction:column;max-width:none;width:100%;height:var(--vv-height,100dvh);padding:0}
 main[data-view="errand-cockpit"]>#outcome{margin:8px 12px 0;flex-shrink:0}
 #cockpit-root{flex:1;min-height:0}
-#cockpit-decision-banner,#cockpit-receipt-drawer{flex-shrink:0;max-height:35dvh;overflow-y:auto}
+#cockpit-decision-banner{flex-shrink:0;max-height:35dvh;overflow-y:auto}
 .takeover-frame{height:100%;gap:0;background:var(--page)}
 .takeover-window{order:1;flex:1;min-height:0;border-radius:0;box-shadow:none;background:var(--page)}
 .takeover-bar{padding:calc(env(safe-area-inset-top) + 6px) 8px 6px;min-height:calc(env(safe-area-inset-top) + 52px);gap:6px}
@@ -268,8 +240,6 @@ main[data-view="errand-cockpit"]>#outcome{margin:8px 12px 0;flex-shrink:0}
 .cockpit-select-list{display:flex;flex-direction:column;gap:6px;max-height:45dvh;overflow-y:auto}
 .cockpit-select-option{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:var(--fill);font-size:15px}
 .cockpit-note{padding:8px 12px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line)}
-.cockpit-receipt-card{display:flex;flex-direction:column;gap:10px;padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--surface)}
-.cockpit-receipt-frame{width:100%;min-height:280px;border:1px solid var(--line);border-radius:10px;background:#ffffff}
 `;
 
 function contextBadgeLabel(context: BrowserIdentityContext): string {
@@ -283,58 +253,10 @@ function contextBadgeLabel(context: BrowserIdentityContext): string {
   }
 }
 
-function renderReceiptForwardForm(
-  href: string,
-  selectId: string,
-  principalEmails: readonly string[],
-  multiEmailButtonLabel: string,
-): string {
-  const statusSpan = '<span class="row-sub" data-forward-status role="status" aria-live="polite"></span>';
-  if (principalEmails.length > 1) {
-    const opts = principalEmails
-      .map((email) => `<option value="${escapeHtml(email)}">${escapeHtml(email)}</option>`)
-      .join('');
-    return `<form method="post" action="${escapeHtml(href)}" data-json-form="forward" data-browser-action="forward" class="cockpit-decision-custom"><label class="sr-only" for="${escapeHtml(selectId)}">Forward to email</label><select id="${escapeHtml(selectId)}" name="to">${opts}</select><button class="button button-secondary" type="submit">${escapeHtml(multiEmailButtonLabel)}</button>${statusSpan}</form>`;
-  }
-  return `<form method="post" action="${escapeHtml(href)}" data-json-form="forward" data-browser-action="forward"><button class="button button-secondary" type="submit">Forward to my email</button>${statusSpan}</form>`;
-}
-
-function renderReceiptList(
-  receipts: readonly ReceiptSummaryViewData[],
-  principalEmails: readonly string[] = [],
-): string {
-  if (receipts.length === 0) return '';
-  const cards = receipts.map((receipt) => {
-    const linkButtons = receipt.links
-      .map(
-        (link) =>
-          `<a class="button button-primary" href="${escapeHtml(link.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.label)} (${escapeHtml(link.domain)})</a>`,
-      )
-      .join('');
-    const fileButtons = receipt.attachments
-      .map(
-        (att) =>
-          `<a class="button button-secondary" href="${escapeHtml(att.href)}" download>${escapeHtml(att.name)}</a>`,
-      )
-      .join('');
-    const forwardControl = receipt.forwardHref
-      ? renderReceiptForwardForm(receipt.forwardHref, `fwd-${receipt.id}`, principalEmails, 'Forward to my email')
-      : '';
-    const previewIframe = receipt.previewHref
-      ? `<iframe class="cockpit-receipt-frame" sandbox="" src="${escapeHtml(receipt.previewHref)}" title="${escapeHtml(`Email preview: ${receipt.subject}`)}"></iframe>`
-      : '';
-    return `<article class="cockpit-receipt-card"><div><strong>${escapeHtml(receipt.subject)}</strong> <span class="badge badge-plain">${escapeHtml(receipt.senderDomain)}</span></div>${receipt.receivedLabel ? `<div class="row-sub">${escapeHtml(receipt.receivedLabel)}</div>` : ''}${linkButtons || fileButtons ? `<div class="cockpit-decision-options">${linkButtons}${fileButtons}</div>` : ''}${previewIframe}${forwardControl}</article>`;
-  });
-  return `<details id="cockpit-receipt-drawer" open><summary class="cockpit-section-title">Receipts &amp; tickets (${receipts.length})</summary><div class="takeover-frame">${cards.join('')}</div></details>`;
-}
-
 function renderErrandRows(rows: readonly ErrandIndexRow[], label: string): string {
   if (rows.length === 0) return '';
   const items = rows.map((row) => {
     const subParts = [contextBadgeLabel(row.identityContext), row.statusLabel, row.detail].filter(Boolean);
-    if (row.receiptCount > 0) {
-      subParts.push(row.receiptCount === 1 ? '1 receipt' : `${row.receiptCount} receipts`);
-    }
     const openBtn = renderButton({
       label: row.urgent ? 'Review' : 'Open',
       variant: row.urgent ? 'primary' : 'secondary',
@@ -368,31 +290,6 @@ function renderWatchRows(rows: readonly WatchIndexRow[]): string {
   return `<h2 class="cockpit-section-title">Watches</h2><div class="takeover-list">${renderStack(items, 'Availability watches')}</div>`;
 }
 
-function renderUnmatchedReceiptRows(
-  rows: readonly UnmatchedReceiptIndexRow[],
-  principalEmails: readonly string[] = [],
-): string {
-  if (rows.length === 0) return '';
-  const items = rows.map((row) => {
-    const subParts = [displaySite(row.senderDomain), row.receivedLabel, row.forwarded ? 'Forwarded' : ''].filter(
-      Boolean,
-    );
-    const forwardForm = renderReceiptForwardForm(
-      row.forwardHref,
-      `unmatched-fwd-${row.id}`,
-      principalEmails,
-      'Forward',
-    );
-    return renderRow({
-      title: row.subject,
-      sub: subParts.join(' · '),
-      lead: renderAppIcon({ name: displaySite(row.senderDomain) || row.subject, size: 40 }),
-      trailing: `<span class="row-trailing">${forwardForm}</span>`,
-    });
-  });
-  return `<h2 class="cockpit-section-title">Recovered automated mail (30 days)</h2><div class="takeover-list">${renderStack(items, 'Unmatched automated mail recovery')}</div>`;
-}
-
 function renderList(sections?: ErrandIndexSections): string {
   const heading = renderPageHeader({ title: 'Browser' });
   const hasErrands =
@@ -400,8 +297,7 @@ function renderList(sections?: ErrandIndexSections): string {
     (sections.needsYou.length > 0 ||
       sections.active.length > 0 ||
       sections.watches.length > 0 ||
-      sections.recentCompleted.length > 0 ||
-      (sections.unmatchedReceipts?.length ?? 0) > 0);
+      sections.recentCompleted.length > 0);
 
   if (!hasErrands || !sections) {
     return `${heading}${renderEmptyState('No browser errands right now', 'globe')}`;
@@ -413,7 +309,6 @@ function renderList(sections?: ErrandIndexSections): string {
     renderErrandRows(sections.active, 'Active'),
     renderWatchRows(sections.watches),
     renderErrandRows(sections.recentCompleted, 'Recent completed'),
-    renderUnmatchedReceiptRows(sections.unmatchedReceipts ?? [], sections.principalEmails ?? []),
   ].join('');
 }
 
@@ -534,8 +429,6 @@ function renderErrandCockpit(item: ErrandCockpitViewData): string {
 
         <p class="cockpit-note">Passkeys (WebAuthn) and Apple Pay are unavailable in remote Chrome — use card, password, bank transfer, or email sign-in instead.</p>
       </div>
-
-      ${renderReceiptList(item.receipts, item.principalEmails)}
     </div>
 
     <div id="cockpit-actions-sheet" class="cockpit-modal" role="dialog" aria-modal="true" aria-label="Handback and session actions" hidden>
@@ -713,7 +606,7 @@ function renderErrandStatic(item: ErrandStaticViewData): string {
   return `${renderBackLink('/browser', 'Browser')}${renderPageHeader({
     title: item.title,
     status: { label: badgeLabel, tone },
-  })}${notice}${renderKeyValues(pairs, 'Errand details')}${renderReceiptList(item.receipts, item.principalEmails)}${renderActionBar(actions.join(''))}`;
+  })}${notice}${renderKeyValues(pairs, 'Errand details')}${renderActionBar(actions.join(''))}`;
 }
 
 function renderNotFound(): string {
@@ -729,7 +622,7 @@ export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
     const mode = form.getAttribute('data-json-form');
-    if (mode !== 'forward' && mode !== 'reload' && mode !== 'navigate') return;
+    if (mode !== 'reload' && mode !== 'navigate') return;
     event.preventDefault();
     if (form.dataset.submitting === 'true') return;
     form.dataset.submitting = 'true';
@@ -737,10 +630,8 @@ export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
       event.submitter instanceof HTMLButtonElement
         ? event.submitter
         : form.querySelector('button[type="submit"]');
-    const statusEl = form.querySelector('[data-forward-status]');
     const prevDisabled = submitter ? submitter.disabled : false;
     if (submitter) submitter.disabled = true;
-    if (statusEl) statusEl.textContent = mode === 'forward' ? 'Forwarding…' : '';
     const payload = {};
     for (const [k, v] of new FormData(form).entries()) {
       if (typeof v !== 'string') continue;
@@ -766,27 +657,13 @@ export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
           data && typeof data.error === 'string' && data.error
             ? data.error
             : 'That action could not be completed. Reload and try again.';
-        if (statusEl) {
-          statusEl.textContent = errMsg;
-        } else if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+        if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
           kit.message(errMsg, res.status >= 500 || res.status === 409);
         }
         if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
         return;
       }
-      if (mode === 'forward') {
-        const target = typeof data.to === 'string' && data.to ? data.to : 'your email';
-        const omitted = Array.isArray(data.omittedAttachments) ? data.omittedAttachments.length : 0;
-        const baseMsg = data.alreadyForwarded
-          ? 'Already forwarded to ' + target + '.'
-          : 'Forwarded to ' + target + '.';
-        const msg =
-          omitted > 0
-            ? baseMsg + ' (' + String(omitted) + ' attachment' + (omitted === 1 ? '' : 's') + ' omitted.)'
-            : baseMsg;
-        if (statusEl) statusEl.textContent = msg;
-        if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(msg);
-      } else if (mode === 'navigate') {
+      if (mode === 'navigate') {
         if (typeof data.href === 'string' && data.href.startsWith('/browser/')) {
           location.assign(data.href);
         } else {
@@ -797,9 +674,7 @@ export const BROWSER_JSON_FORMS_SCRIPT = String.raw`
       }
     } catch {
       const errMsg = 'Connection lost — reload the page to check whether the change went through.';
-      if (statusEl) {
-        statusEl.textContent = errMsg;
-      } else if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
+      if (typeof kit !== 'undefined' && typeof kit.message === 'function') {
         kit.message(errMsg, true);
       }
       if (typeof kit !== 'undefined' && typeof kit.announce === 'function') kit.announce(errMsg);
@@ -821,13 +696,12 @@ export function renderTakeoverPage(state: TakeoverPageState, shell: Shell, nonce
     case 'list':
       title = 'Browser';
       content = renderList(state.view.sections);
-      script = BROWSER_JSON_FORMS_SCRIPT;
       noscript = 'Turn on JavaScript to open or manage a browser errand.';
       break;
     case 'errand-cockpit':
       title = state.view.item.title || displaySite(state.view.item.site);
       content = renderErrandCockpit(state.view.item);
-      script = `${ERRAND_COCKPIT_SCRIPT}\n${BROWSER_JSON_FORMS_SCRIPT}`;
+      script = ERRAND_COCKPIT_SCRIPT;
       noscript = 'Turn on JavaScript to watch or control this browser errand.';
       break;
     case 'errand-static':

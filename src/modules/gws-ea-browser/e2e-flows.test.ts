@@ -7,8 +7,7 @@
  * unknown-effect retry locks, escalate-only principal saved-card decisions, dual-profile
  * isolation + exclusive lease + loopback SSRF proxy refusal, mobile 390x844 cockpit UX
  * (<select> bridge, IME/editing commands, hardened /filechooser), generic Schema.org +
- * Playwright-version-aware availability watches, private bulk receipt capture + sandboxed
- * inline QR drawer + handle-based principal forwarding, and teardown / web-unavailable fallback.
+ * Playwright-version-aware availability watches, and teardown / web-unavailable fallback.
  */
 import fs from 'node:fs';
 import http from 'node:http';
@@ -36,13 +35,8 @@ import { ensureContainerConfig } from '../../db/container-configs.js';
 import { getDeliveryAdapter, setDeliveryAdapter, type ChannelDeliveryAdapter } from '../../delivery.js';
 import { resolveSystemSession } from '../../session-manager.js';
 import '../capabilities/index.js';
-import '../gws-ea-inbox/index.js';
-import { authenticateSender } from '../gws-ea-inbox/authentication.js';
-import type { GmailApi, GmailMessage } from '../gws-ea-inbox/gmail-api.js';
-import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
-import { forwardPrivateReceiptToPrincipal } from '../gws-ea-inbox/receipt-forward.js';
 import '../gws-ea-profile/index.js';
-import { addPrincipalAddress, bindVerifiedPrincipalUser, principalRecognizer } from '../gws-ea-profile/db.js';
+import { addPrincipalAddress, bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
 import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { createWebIdentity, type VerifiedWebIdentity } from '../gws-ea-web/access.js';
 import type { WebPolicyFile } from '../gws-ea-web/policy.js';
@@ -84,7 +78,6 @@ import { registerBrowserPaymentProvider, type BrowserPaymentProvider } from './p
 import { PAYMENT_FLOW_ID, type PaymentFacts } from './payment-types.js';
 import { startPublicBrowserProxy } from './proxy.js';
 import { purchaseAction } from './purchase.js';
-import { interceptBrowserReceiptMail, RECEIPT_FILE_CSP, RECEIPT_PREVIEW_CSP } from './receipts.js';
 import { BrowserWatchScheduler } from './scheduler.js';
 import {
   beginErrandTakeoverClaim,
@@ -283,62 +276,6 @@ function watchFixtureHtml(availability: 'SoldOut' | 'InStock', countdownSec: num
     </main>
   </body>
 </html>`;
-}
-
-function buildRawBulkReceiptMime(options: {
-  readonly from: string;
-  readonly to: string;
-  readonly subject: string;
-  readonly ticketUrl: string;
-  readonly transferText: string;
-}): Buffer {
-  const mixed = 'e2e_mixed_01';
-  const related = 'e2e_related_01';
-  const alt = 'e2e_alt_01';
-  const pkpassBytes = Buffer.from('PK\x03\x04dummy-apple-wallet-pass');
-  const html = `<html><body><h1>Order Confirmed</h1><p>${options.transferText}</p><p><a href="${options.ticketUrl}">View ticket</a></p><img src="cid:ticket-qr@tix.example" alt="QR" /></body></html>`;
-  const lines = [
-    `From: ${options.from}`,
-    `To: ${options.to}`,
-    `Subject: ${options.subject}`,
-    'Message-ID: <tix-receipt-e2e@tix.example>',
-    'Precedence: bulk',
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/mixed; boundary="${mixed}"`,
-    '',
-    `--${mixed}`,
-    `Content-Type: multipart/related; boundary="${related}"`,
-    '',
-    `--${related}`,
-    `Content-Type: multipart/alternative; boundary="${alt}"`,
-    '',
-    `--${alt}`,
-    'Content-Type: text/plain; charset="utf-8"',
-    '',
-    `${options.transferText}\nView ticket: ${options.ticketUrl}`,
-    `--${alt}`,
-    'Content-Type: text/html; charset="utf-8"',
-    '',
-    html,
-    `--${alt}--`,
-    `--${related}`,
-    'Content-Type: image/png; name="qr.png"',
-    'Content-Transfer-Encoding: base64',
-    'Content-ID: <ticket-qr@tix.example>',
-    'Content-Disposition: inline; filename="qr.png"',
-    '',
-    VALID_PNG.toString('base64'),
-    `--${related}--`,
-    `--${mixed}`,
-    'Content-Type: application/vnd.apple.pkpass; name="ticket.pkpass"',
-    'Content-Transfer-Encoding: base64',
-    'Content-Disposition: attachment; filename="ticket.pkpass"',
-    '',
-    pkpassBytes.toString('base64'),
-    `--${mixed}--`,
-    '',
-  ];
-  return Buffer.from(lines.join('\r\n'), 'utf8');
 }
 
 function findRef(snapshot: string, match: string): string {
@@ -1593,169 +1530,6 @@ describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', 
     expect((await coordinator.getErrand('e2e-watch-errand'))?.controller).toBe('principal');
     expect(notices.length).toBeGreaterThanOrEqual(1);
     expect(session.id).toBeTruthy();
-  });
-
-  it('11. captures Precedence: bulk ticket receipt with inline cid QR and .pkpass privately and forwards verbatim to verified principal only', async () => {
-    const { page } = await newIsolatedPage();
-    await createErrandFixture({
-      id: 'e2e-receipt-errand',
-      page,
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
-    });
-    await getDb().run(
-      'UPDATE gws_ea_browser_errands SET current_url = ? WHERE id = ?',
-      'https://tix.example/checkout/order-50860',
-      'e2e-receipt-errand',
-    );
-
-    const ticketUrl = 'https://tix.example/tickets/view?token=PRIVATE_TICKET_SECRET_999';
-    const transferText = 'Order #50860 confirmed for Lagos Tech Night.';
-    const rawMime = buildRawBulkReceiptMime({
-      from: 'tickets@tix.example',
-      to: 'web+juno@assistant.example',
-      subject: 'Your Lagos Tech Night ticket',
-      ticketUrl,
-      transferText,
-    });
-
-    const parsedMail = parseGmailMessage({
-      id: 'gmail-msg-bulk-1',
-      threadId: 'gmail-thread-bulk-1',
-      labelIds: ['INBOX'],
-      internalDate: String(Date.now()),
-      payload: {
-        mimeType: 'multipart/mixed',
-        headers: [
-          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass header.d=tix.example' },
-          { name: 'From', value: 'tickets@tix.example' },
-          { name: 'To', value: 'web+juno@assistant.example' },
-          { name: 'Subject', value: 'Your Lagos Tech Night ticket' },
-          { name: 'Precedence', value: 'bulk' },
-          { name: 'Message-ID', value: '<tix-receipt-e2e@tix.example>' },
-        ],
-        parts: [
-          {
-            mimeType: 'text/plain',
-            body: { data: Buffer.from(`${transferText}\nView ticket: ${ticketUrl}`).toString('base64url') },
-          },
-          {
-            mimeType: 'text/html',
-            body: {
-              data: Buffer.from(
-                `<html><body><p>${transferText}</p><a href="${ticketUrl}">View ticket</a><img src="cid:ticket-qr@tix.example" /></body></html>`,
-              ).toString('base64url'),
-            },
-          },
-        ],
-      },
-    } as GmailMessage);
-
-    const sentRawMimes: string[] = [];
-    const fakeGmail = {
-      getProfile: async () => ({ emailAddress: 'juno@assistant.example' }),
-      listMessages: async () => [],
-      getMessage: async (_id: string, format?: string) =>
-        format === 'raw'
-          ? { id: 'gmail-msg-bulk-1', threadId: 'gmail-thread-bulk-1', raw: rawMime.toString('base64url') }
-          : { id: 'gmail-msg-bulk-1', threadId: 'gmail-thread-bulk-1' },
-      sendRawMedia: async ({ mime }: { readonly mime: Buffer }) => {
-        sentRawMimes.push(mime.toString('utf8'));
-        return { id: 'sent-fwd-1', threadId: 'sent-thread-1' };
-      },
-      send: async ({ raw }: { readonly raw: string }) => {
-        sentRawMimes.push(Buffer.from(raw, 'base64url').toString('utf8'));
-        return { id: 'sent-fwd-1', threadId: 'sent-thread-1' };
-      },
-    } as unknown as GmailApi;
-
-    const verdict = authenticateSender(parsedMail.headers, {
-      principalAddresses: principalRecognizer([PRINCIPAL_EMAIL]),
-    });
-    const captured = await interceptBrowserReceiptMail({
-      mail: parsedMail,
-      verdict,
-      gmail: fakeGmail,
-      at: new Date(),
-      isAutomatedMail: true,
-      checkRateLimit: async () => false,
-      browserRootDir: `${ROOT}/browser`,
-      assistantHostname: HOST,
-    });
-    expect(captured.kind).toBe('captured');
-    if (captured.kind !== 'captured') throw new Error('Expected captured receipt');
-
-    // Verify sandboxed receipt drawer serves inline data: QR + ticket URL privately under strict CSP.
-    const identity = createWebIdentity(TEST_POLICY, async (token) =>
-      token === 'principal' ? PRINCIPAL_EMAIL : undefined,
-    );
-    const handler = createTakeoverPageHandler({
-      hostname: HOST,
-      identity,
-      receiptsRootDir: `${ROOT}/browser`,
-      forwardGmail: fakeGmail,
-      readShell: async () => ({
-        assistantFirstName: 'Juno',
-        principalFirstName: 'Morgan',
-        pages: [{ path: '/browser', title: 'Browser' }],
-      }),
-    });
-    const webServer = http.createServer(
-      createWebHandler(HOST, [{ mount: browserTakeoverWebMount, listener: handler }], principalGate(identity)),
-    );
-    await new Promise<void>((resolve) => webServer.listen(0, '127.0.0.1', resolve));
-    openServers.push(webServer);
-    const webPort = (webServer.address() as { port: number }).port;
-
-    const previewResp = await httpExchange(
-      webPort,
-      'GET',
-      `/browser/e2e-receipt-errand/receipts/${captured.receiptId}/preview`,
-      { headers: { host: HOST, 'cf-access-jwt-assertion': 'principal' } },
-    );
-    expect(previewResp.status).toBe(200);
-    expect(previewResp.headers['content-security-policy']).toBe(RECEIPT_PREVIEW_CSP);
-    const previewHtml = previewResp.body.toString('utf8');
-    expect(previewHtml).toContain('data:image/png;base64,');
-    expect(previewHtml).toContain('View ticket');
-
-    // Opaque attachment download serves .pkpass with sandboxed download CSP.
-    const receiptRow = await getDb().get<{ attachments_json: string }>(
-      'SELECT attachments_json FROM gws_ea_browser_receipts WHERE id = ?',
-      captured.receiptId,
-    );
-    const attachments = JSON.parse(receiptRow!.attachments_json) as Array<{ id: string; name: string }>;
-    expect(attachments.some((a) => a.name === 'ticket.pkpass')).toBe(true);
-    const pkpassId = attachments.find((a) => a.name === 'ticket.pkpass')!.id;
-    const dlResp = await httpExchange(
-      webPort,
-      'GET',
-      `/browser/e2e-receipt-errand/receipts/${captured.receiptId}/files/${pkpassId}`,
-      { headers: { host: HOST, 'cf-access-jwt-assertion': 'principal' } },
-    );
-    expect(dlResp.status).toBe(200);
-    expect(dlResp.headers['content-security-policy']).toBe(RECEIPT_FILE_CSP);
-    expect(dlResp.headers['content-type']).toBe('application/vnd.apple.pkpass');
-
-    // Handle-based forward_to_principal forwards verbatim MIME strictly to verified principal email and refuses unverified addresses!
-    const denied = await forwardPrivateReceiptToPrincipal({
-      receiptId: captured.receiptId,
-      to: 'attacker@evil.example',
-      gmail: fakeGmail,
-      browserRootDir: `${ROOT}/browser`,
-    });
-    expect(denied.ok).toBe(false);
-    expect(sentRawMimes).toHaveLength(0);
-
-    const forwarded = await forwardPrivateReceiptToPrincipal({
-      receiptId: captured.receiptId,
-      to: PRINCIPAL_EMAIL,
-      gmail: fakeGmail,
-      browserRootDir: `${ROOT}/browser`,
-    });
-    expect(forwarded.ok).toBe(true);
-    expect(sentRawMimes).toHaveLength(1);
-    expect(sentRawMimes[0]).toContain('ticket.pkpass');
-    expect(sentRawMimes[0]).toContain(ticketUrl);
   });
 
   it('12. tears down errand leases/decisions cleanly on cancel and degrades gracefully when principal web is unavailable', async () => {

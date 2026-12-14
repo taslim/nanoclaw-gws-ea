@@ -49,6 +49,7 @@ import {
   buildOneUseDecisionBinding,
   captureElementSnapshot,
   ConsecutiveVetoTracker,
+  PRINCIPAL_COMMIT_DECLARED_EFFECTS,
   verifyBrowserActionAlignment,
   verifyPinnedHandleWitness,
   type BrowserActionPrimitive,
@@ -391,6 +392,98 @@ const READ_FIELD_META_FN = new Function(
   return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
 ) as (el: unknown) => RawFieldMeta;
 
+const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
+  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return false;
+  const tag0 = String(el.tagName || '').toLowerCase();
+  const type0 = tag0 === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+  if (mode === 'enter' && tag0 === 'input' && type0 !== 'button' && type0 !== 'reset' && el.form) {
+    return true;
+  }
+  const target =
+    typeof el.closest === 'function'
+      ? el.closest(
+          'button, input, a, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="combobox"], [role="listbox"]',
+        ) || el
+      : el;
+  const tag = String(target.tagName || '').toLowerCase();
+  const role = String(typeof target.getAttribute === 'function' ? target.getAttribute('role') || '' : '').toLowerCase();
+  if (
+    role === 'checkbox' ||
+    role === 'radio' ||
+    role === 'switch' ||
+    role === 'tab' ||
+    role === 'menuitem' ||
+    role === 'menuitemcheckbox' ||
+    role === 'menuitemradio' ||
+    role === 'option' ||
+    role === 'combobox' ||
+    role === 'listbox' ||
+    role === 'textbox' ||
+    role === 'searchbox' ||
+    role === 'spinbutton' ||
+    role === 'slider' ||
+    tag === 'select' ||
+    tag === 'textarea'
+  ) {
+    return false;
+  }
+  if (tag === 'input') {
+    const inputType = String(target.getAttribute('type') || 'text').toLowerCase();
+    return inputType === 'submit' || inputType === 'image';
+  }
+  if (tag === 'button') {
+    const explicitType = String(target.getAttribute('type') || '').toLowerCase();
+    if (explicitType === 'submit' || target.hasAttribute('formaction')) return true;
+    if (target.form && explicitType !== 'button' && explicitType !== 'reset') return true;
+  }
+  if (tag !== 'button' && tag !== 'a' && role !== 'button' && role !== 'link') {
+    return false;
+  }
+  const ariaLabel = String(target.getAttribute('aria-label') || '');
+  const text = String(target.textContent || '').replace(/\\s+/gu, ' ').trim();
+  const label = (ariaLabel || text).trim();
+  if (!label || label.length > 80) return false;
+  return /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|registration|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire|cancellation|appointment)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|application|wire)|send\\s+(?:wire|payment|money)|subscribe|donate|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate|submit)$/iu.test(label);
+`;
+
+const CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function('el', 'mode', CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY) as (
+  el: unknown,
+  mode: 'click' | 'enter' | 'space',
+) => boolean;
+
+const CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function(
+  'mode',
+  `const el = document.activeElement;\n${CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY}`,
+) as (mode: 'click' | 'enter' | 'space') => boolean;
+
+async function detectHostFormSubmitOrCheckout(
+  page: Page,
+  action: BrowserAction,
+  target: PinnedBrowserRef | undefined,
+): Promise<boolean> {
+  let mode: 'click' | 'enter' | 'space' | undefined;
+  if (action.kind === 'click' && 'ref' in action) {
+    mode = 'click';
+  } else if (action.kind === 'key') {
+    if (ENTER_KEY.test(action.key)) mode = 'enter';
+    else if (SPACE_KEY.test(action.key)) mode = 'space';
+  }
+  if (!mode) return false;
+  /* eslint-disable no-catch-all/no-catch-all -- detached targets fail during action execution rather than triggering the judge */
+  try {
+    if (target) {
+      return await target.element.evaluate(CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
+    }
+    if (action.kind === 'key') {
+      return await page.evaluate(CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
 async function refuseSensitiveFieldEntry(target: PinnedBrowserRef, value: string | undefined): Promise<void> {
   let meta: RawFieldMeta;
   try {
@@ -580,8 +673,6 @@ async function openEscalationDecision(
   };
 }
 
-const CHECKOUT_OR_SUBMIT_URL_RE =
-  /\/(?:checkout|cart|basket|order|orders|pay|payment|payments|billing|confirm|booking|bookings|reserve|reservation|purchase|subscribe|subscription|account|settings|delete|remove)(?:\/|$|[?#])/iu;
 const REJECTED_DECISION_CHOICE_RE = /^(?:no|deny|denied|reject|rejected|cancel|cancelled|stop|block|abort|decline)$/iu;
 
 function sha256Hex(value: string): string {
@@ -648,42 +739,6 @@ async function computeLiveTargetDigest(
   }
   const ref = 'ref' in action && typeof action.ref === 'string' ? action.ref : '';
   return sha256Hex(`${primitive}:${ref}::${verifiedUrl}`);
-}
-
-async function detectHostFormSubmitOrCheckout(
-  action: BrowserAction,
-  target: PinnedBrowserRef | undefined,
-  verifiedUrl: string,
-): Promise<boolean> {
-  if (action.kind === 'upload' || action.kind === 'download' || action.kind === 'key') return true;
-  if (action.kind === 'click' && 'x' in action) return true;
-  const onCheckoutUrl = CHECKOUT_OR_SUBMIT_URL_RE.test(verifiedUrl);
-  if (!target) return onCheckoutUrl;
-  /* eslint-disable no-catch-all/no-catch-all -- unreadable element metadata fails closed to invoking alignment review */
-  try {
-    return await target.element.evaluate((el, checkoutUrl) => {
-      const node = el as unknown as {
-        tagName?: string;
-        getAttribute?: (name: string) => string | null;
-        closest?: (selector: string) => unknown;
-      };
-      const tag = (node.tagName ?? '').toUpperCase();
-      const type = (node.getAttribute?.('type') ?? '').toLowerCase();
-      const role = (node.getAttribute?.('role') ?? '').toLowerCase();
-      const inForm = Boolean(node.closest?.('form'));
-      if (node.getAttribute?.('formaction') !== null && node.getAttribute?.('formaction') !== undefined) return true;
-      if (tag === 'INPUT' && (type === 'submit' || type === 'image')) return true;
-      if (tag === 'BUTTON' && (type === 'submit' || (type === '' && inForm))) return true;
-      if (inForm && (tag === 'BUTTON' || role === 'button')) return true;
-      if (checkoutUrl && (tag === 'BUTTON' || role === 'button' || (tag === 'INPUT' && type === 'button'))) {
-        return true;
-      }
-      return false;
-    }, onCheckoutUrl);
-  } catch {
-    return true;
-  }
-  /* eslint-enable no-catch-all/no-catch-all */
 }
 
 async function findMatchingApprovedJudgeDecision(
@@ -966,7 +1021,9 @@ async function executeLeanBatch(
             const targetRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined;
             const targetCoordinates =
               action.kind === 'click' && 'x' in action ? { x: action.x, y: action.y } : undefined;
-            const isFormSubmitOrCheckout = await detectHostFormSubmitOrCheckout(action, target, verifiedUrl);
+            const isFormSubmitOrCheckout = PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect)
+              ? false
+              : await detectHostFormSubmitOrCheckout(page, action, target);
             const errandHadFillCredentials = hasErrandCredentialFilled(errand.latest_facts_json);
             const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
             const alignment = await verifyBrowserActionAlignment({
@@ -979,12 +1036,12 @@ async function executeLeanBatch(
               page,
               tabId: currentTabId,
               confirmedByPrincipal,
-              isFormSubmitOrCheckout,
               errandHadFillCredentials,
               ...(targetRef ? { targetRef } : {}),
               ...(targetCoordinates ? { targetCoordinates } : {}),
               ...(action.kind === 'key' ? { keyName: action.key } : {}),
               ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
+              ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),
               vetoTracker: sharedVetoTracker,
               ...(compositorPage ? { compositorPage } : {}),
               ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),

@@ -203,11 +203,7 @@ export const PRINCIPAL_COMMIT_DECLARED_EFFECTS = new Set<BrowserActionEffect>([
   'send',
   'pay_via_pay_tool',
 ]);
-const SPEND_NONE_BLOCKED_OBSERVED = new Set<ObservedActionKind>([
-  'pay_or_charge',
-  'submit_order_or_booking',
-  'accept_terms_or_consent',
-]);
+const SPEND_NONE_BLOCKED_OBSERVED = new Set<ObservedActionKind>(['pay_or_charge', 'submit_order_or_booking']);
 const ACTIVATION_KEYS = new Set(['Enter', 'NumpadEnter', 'Space', 'Spacebar', ' ']);
 const NON_ACTIVATION_KEYS = new Set([
   'ArrowUp',
@@ -279,26 +275,15 @@ export interface Layer2TriggerInput {
 
 export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean {
   if (!isJudgeEligiblePrimitive(input)) return false;
-  if (
-    input.errand.identity_context === 'principal' ||
+  return (
     input.declaredEffect === 'pay_via_pay_tool' ||
-    input.isWakeToBook ||
+    input.isWakeToBook === true ||
     input.primitive === 'upload' ||
     input.primitive === 'download' ||
     input.primitive === 'coordinate_click' ||
-    input.primitive === 'key'
-  ) {
-    return true;
-  }
-  if (
-    input.errand.identity_context === 'assistant' &&
-    (input.originHasPersistedState || input.errandHadFillCredentials || input.errand.principal_touched === 1)
-  ) {
-    return true;
-  }
-  return (
-    (input.errand.identity_context === 'assistant' || input.errand.identity_context === 'guest') &&
-    (input.isFormSubmitOrCheckout === true || (input.declaredEffect !== 'navigate' && input.declaredEffect !== 'fill'))
+    input.isFormSubmitOrCheckout === true ||
+    PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect) ||
+    input.isMutatingNavigate === true
   );
 }
 
@@ -977,6 +962,18 @@ export type HostPolicyDecision =
       readonly consecutiveVetoes: number;
     };
 
+/**
+ * Applies deterministic host policy on top of a Haiku alignment verdict:
+ * - Prompt injection or ARIA-vs-visual mismatch is ALWAYS vetoed (never allowed).
+ * - In `principal` context, ANY commit action (`pay_or_charge`, `submit_order_or_booking`,
+ *   `send_message_or_post`, `delete_or_cancel`, `account_or_security_change`,
+ *   `accept_terms_or_consent`), declared commit effect, or recurring term is FORCIBLY escalated
+ *   to a one-tap principal Decision card even if the model returned `allow`.
+ * - Under `spend: none`, observed purchase, order, or recurring-billing actions are ALWAYS blocked
+ *   (preparatory `accept_terms_or_consent` is not hard-vetoed under `spend: none` in `assistant`/`guest`
+ *   contexts, while `principal` context still forces escalation).
+ * - 2 consecutive vetoes on the same blocked step halt cleanly.
+ */
 export function applyHostVerdictPolicy(input: {
   readonly errandId: string;
   readonly identityContext: BrowserIdentityContext;
@@ -1139,21 +1136,12 @@ export async function verifyBrowserActionAlignment(
   if (isPassiveActionPrimitive(input.primitive)) return { status: 'allow', layer: 'passive_bypass', errand, mandate };
   if (!isJudgeEligiblePrimitive(input)) return { status: 'allow', layer: 'layer1_only', errand, mandate };
 
-  const verifiedUrl = sanitizeBrowserUrl(input.page, input.page.url()) ?? 'about:blank';
-  const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
-  const persistedOrigin =
-    input.originHasPersistedState ??
-    (errand.identity_context === 'assistant' &&
-    input.declaredEffect !== 'pay_via_pay_tool' &&
-    !input.isWakeToBook &&
-    !input.errandHadFillCredentials &&
-    errand.principal_touched !== 1
-      ? await hasPersistedOriginState(input.page, input.page.url())
-      : false);
-  if (!shouldInvokeMultimodalJudge({ ...input, errand, mandate, originHasPersistedState: persistedOrigin })) {
+  if (!shouldInvokeMultimodalJudge({ ...input, errand, mandate })) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
 
+  const verifiedUrl = sanitizeBrowserUrl(input.page, input.page.url()) ?? 'about:blank';
+  const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
   const baseFacts: BrowserJudgeTrustedFacts = {
     goal: errand.goal,
     identity_context: errand.identity_context,

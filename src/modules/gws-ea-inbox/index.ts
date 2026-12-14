@@ -58,14 +58,7 @@ import {
   gwsEaInboxThreadPlacementMigration,
   gwsEaInboxUnsignedNoticesMigration,
 } from './migration.js';
-import {
-  EMAIL_SEND_ACTION,
-  EMAIL_SEND_GUARD,
-  emailSendHandler,
-  FORWARD_TO_PRINCIPAL_ACTION,
-  FORWARD_TO_PRINCIPAL_GUARD,
-  forwardToPrincipalHandler,
-} from './outbound.js';
+import { EMAIL_SEND_ACTION, EMAIL_SEND_GUARD, emailSendHandler } from './outbound.js';
 import { inboundPace } from './pace.js';
 import { principalRecipients } from './principal-reply.js';
 import { EMAIL_CHANNEL_TYPE, INBOX_PLATFORM_ID, PRINCIPAL_PLATFORM_ID } from './runtime.js';
@@ -120,7 +113,6 @@ registerRecipientResolver(EMAIL_CHANNEL_TYPE, (send) =>
 );
 
 registerDeliveryAction(EMAIL_SEND_ACTION, emailSendHandler, EMAIL_SEND_GUARD);
-registerDeliveryAction(FORWARD_TO_PRINCIPAL_ACTION, forwardToPrincipalHandler, FORWARD_TO_PRINCIPAL_GUARD);
 
 // A mail sender is only as trustworthy as the domain behind it, so no email
 // identity may hold a privilege: commands and approvals stay with chat users

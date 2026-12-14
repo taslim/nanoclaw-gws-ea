@@ -411,7 +411,7 @@ export const ERRAND_COCKPIT_SCRIPT = String.raw`
     if (controller === 'completed' || controller === 'cancelled') {
       setOverlay(
         controller === 'completed' ? 'Errand complete' : 'Errand cancelled',
-        'Reload to view the summary and captured receipts.',
+        'Reload to view the errand summary.',
         'Reload page',
         'reload',
       );
