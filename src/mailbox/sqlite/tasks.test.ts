@@ -44,6 +44,18 @@ afterEach(() => {
   if (fs.existsSync(TEST_DIR)) fs.rmSync(TEST_DIR, { recursive: true });
 });
 
+it('re-arms mixed failed and completed recurring tasks in original insertion order', () => {
+  const db = freshDb();
+  try {
+    insertBasicTask(db, 'first', '0 9 * * *');
+    insertBasicTask(db, 'second', '0 9 * * *');
+    db.exec("UPDATE messages_in SET status = CASE id WHEN 'first' THEN 'failed' ELSE 'completed' END");
+    expect(getCompletedRecurring(db).map((row) => row.id)).toEqual(['first', 'second']);
+  } finally {
+    db.close();
+  }
+});
+
 describe('insertTaskRow', () => {
   it('stamps series_id = id on insert', () => {
     const db = freshDb();

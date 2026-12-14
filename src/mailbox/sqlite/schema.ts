@@ -1,3 +1,13 @@
+/** Also installed after adding missing columns on the first open of an old inbox. */
+export const INBOUND_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_messages_in_series ON messages_in(series_id);
+CREATE INDEX IF NOT EXISTS idx_messages_in_trigger_seq ON messages_in("trigger", seq);
+CREATE INDEX IF NOT EXISTS idx_messages_in_status_trigger ON messages_in(status, "trigger");
+CREATE INDEX IF NOT EXISTS idx_messages_in_pending ON messages_in(status, seq) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_messages_in_unsettled ON messages_in(id) WHERE status NOT IN ('completed', 'failed');
+CREATE INDEX IF NOT EXISTS idx_messages_in_recurring ON messages_in(status) WHERE recurrence IS NOT NULL;
+`;
+
 /** Host-owned SQLite mailbox schema. */
 export const INBOUND_SCHEMA = `
 CREATE TABLE IF NOT EXISTS messages_in (
@@ -18,10 +28,7 @@ CREATE TABLE IF NOT EXISTS messages_in (
   source_session_id TEXT,
   on_wake        INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_messages_in_series ON messages_in(series_id);
--- The mention-sticky wake check and the conversation root find their first
--- waking or silent row without a scan or a sort.
-CREATE INDEX IF NOT EXISTS idx_messages_in_trigger_seq ON messages_in("trigger", seq);
+${INBOUND_INDEXES}
 
 CREATE TABLE IF NOT EXISTS delivered (
   message_out_id      TEXT PRIMARY KEY,
@@ -69,6 +76,8 @@ CREATE TABLE IF NOT EXISTS processing_ack (
   status         TEXT NOT NULL,
   status_changed TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_messages_out_scheduled ON messages_out(deliver_after) WHERE deliver_after IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_processing_ack_processing ON processing_ack(status) WHERE status = 'processing';
 
 CREATE TABLE IF NOT EXISTS session_state (
   key        TEXT PRIMARY KEY,

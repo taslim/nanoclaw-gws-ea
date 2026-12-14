@@ -130,12 +130,11 @@ async function stopSource(source: Session): Promise<void> {
 async function drained(source: Session): Promise<boolean> {
   return (
     (await withExistingMailboxSession(source.agent_group_id, source.id, (mailbox) => {
-      mailbox.applyProcessingAcks(mailbox.getTerminalProcessingAcks());
-      const delivered = mailbox.getDeliveredIds();
+      mailbox.syncProcessingAcks();
       return (
         mailbox.getProcessingClaims().length === 0 &&
         mailbox.countDueMessages() === 0 &&
-        mailbox.getDueMessages(delivered).length === 0
+        mailbox.getPendingDeliveries().pending.length === 0
       );
     })) ?? true
   );

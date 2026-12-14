@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +27,31 @@ afterEach(() => {
   closeSessionDb();
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
   dir = undefined;
+});
+
+test('upgrades a runner-owned outbound file without changing its journal mode or losing existing rows', () => {
+  closeSessionDb();
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'outbound-existing-'));
+  const dbPath = path.join(dir, 'outbound.db');
+  const legacy = new Database(dbPath);
+  legacy.exec(`
+    CREATE TABLE messages_out(id TEXT PRIMARY KEY, seq INTEGER UNIQUE, deliver_after TEXT);
+    CREATE TABLE processing_ack(message_id TEXT PRIMARY KEY, status TEXT, status_changed TEXT);
+    INSERT INTO messages_out VALUES ('existing', 1, NULL);
+  `);
+  legacy.close();
+  for (let i = 0; i < 2; i++) {
+    const db = getOutboundDb(dbPath);
+    expect(db.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'delete' });
+    expect(db.query('SELECT id FROM messages_out').get()).toEqual({ id: 'existing' });
+    expect(
+      db.query('EXPLAIN QUERY PLAN SELECT id FROM messages_out WHERE deliver_after IS NOT NULL').get(),
+    ).toMatchObject({ detail: expect.stringContaining('idx_messages_out_scheduled') });
+    expect(
+      db.query("EXPLAIN QUERY PLAN SELECT message_id FROM processing_ack WHERE status = 'processing'").get(),
+    ).toMatchObject({ detail: expect.stringContaining('idx_processing_ack_processing') });
+    closeSessionDb();
+  }
 });
 
 test('getOutboundDb waits out another writer instead of failing SQLITE_BUSY', async () => {

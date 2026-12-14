@@ -151,8 +151,11 @@ export interface RecurringMessage {
 // must keep its series alive so backoff can throttle it and the cap can pause
 // it; dropping the row would silently kill the series on first script error.
 export function getCompletedRecurring(db: Database.Database): RecurringMessage[] {
+  // Preserve arrival order across both statuses when using the partial index.
   return db
-    .prepare("SELECT * FROM messages_in WHERE status IN ('completed', 'failed') AND recurrence IS NOT NULL")
+    .prepare(
+      "SELECT id, content, recurrence, series_id FROM messages_in WHERE status IN ('completed', 'failed') AND recurrence IS NOT NULL ORDER BY rowid",
+    )
     .all() as RecurringMessage[];
 }
 
