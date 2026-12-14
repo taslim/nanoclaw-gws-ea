@@ -135,16 +135,14 @@ export const manageBrowserErrand = requestTool({
 export const settleBrowserHold = requestTool({
   name: 'settle_browser_hold',
   description:
-    'Settle an unresolved unknown browser outcome (confirm_placed or confirm_not_placed from receipt email or principal confirmation) or answer an open principal decision (answer_decision) on an errand. ' +
+    'Settle an unresolved unknown browser outcome (confirm_placed or confirm_not_placed from principal confirmation) or answer an open principal decision (answer_decision) on an errand. ' +
     'Only the errand owner or main may settle a hold. Outcomes: settled.',
   properties: {
     errand_id: { type: 'string', minLength: 1 },
     disposition: { type: 'string', enum: ['confirm_placed', 'confirm_not_placed', 'answer_decision'] },
     decision_id: { type: 'string', description: 'Optional open decision id for answer_decision.' },
     choice: { type: 'string', minLength: 1, maxLength: 500, description: 'Principal choice for answer_decision.' },
-    note: { type: 'string', maxLength: 1000 },
-    source: { type: 'string', enum: ['email', 'principal'] },
-    proof: { type: 'object', description: 'Optional confirmation proof object.' },
+    note: { type: 'string', maxLength: 1000, description: 'Optional principal note.' },
   },
   required: ['errand_id', 'disposition'],
   additionalProperties: false,

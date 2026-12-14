@@ -1134,7 +1134,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(finishedFrozen.errand.effect_attempt_id).toMatch(/^eff-/u);
     const frozenProof = await coordinator.recordIndependentEffectProof(
       frozenErrand.errand.id,
-      { source: 'gmail_receipt', receipt_id: 'rcpt-frozen' },
+      { source: 'merchant_confirmation', reference: 'conf-frozen' },
       t0,
       {
         expectedEpoch: finishedFrozen.errand.control_epoch,
@@ -1193,7 +1193,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       (
         await coordinator.recordIndependentEffectProof(
           cancelFlag.errand.id,
-          { source: 'gmail_receipt', receipt_id: 'rcpt-cancel' },
+          { source: 'merchant_confirmation', reference: 'conf-cancel' },
           t0,
           {
             expectedEpoch: cancelledWithFlag.errand.control_epoch,

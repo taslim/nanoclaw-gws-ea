@@ -216,11 +216,7 @@ export const PRINCIPAL_COMMIT_DECLARED_EFFECTS = new Set<BrowserActionEffect>([
   'pay_via_pay_tool',
 ]);
 
-const SPEND_NONE_BLOCKED_OBSERVED = new Set<ObservedActionKind>([
-  'pay_or_charge',
-  'submit_order_or_booking',
-  'accept_terms_or_consent',
-]);
+const SPEND_NONE_BLOCKED_OBSERVED = new Set<ObservedActionKind>(['pay_or_charge', 'submit_order_or_booking']);
 
 const NON_ACTIVATION_KEYS = new Set<string>([
   'ArrowUp',
@@ -332,25 +328,14 @@ export function shouldInvokeMultimodalJudge(input: Layer2TriggerInput): boolean 
     return false;
   }
 
-  if (input.errand.identity_context === 'principal') return true;
   if (input.declaredEffect === 'pay_via_pay_tool') return true;
-  if (input.isWakeToBook) return true;
-
-  if (
-    input.errand.identity_context === 'assistant' &&
-    (input.originHasPersistedState === true ||
-      input.errandHadFillCredentials === true ||
-      input.errand.principal_touched === 1)
-  ) {
+  if (input.isWakeToBook === true) return true;
+  if (input.primitive === 'upload' || input.primitive === 'download' || input.primitive === 'coordinate_click') {
     return true;
   }
-
-  if (
-    (input.errand.identity_context === 'assistant' || input.errand.identity_context === 'guest') &&
-    (input.isFormSubmitOrCheckout === true || (input.declaredEffect !== 'navigate' && input.declaredEffect !== 'fill'))
-  ) {
-    return true;
-  }
+  if (input.isFormSubmitOrCheckout === true) return true;
+  if (PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(input.declaredEffect)) return true;
+  if (input.isMutatingNavigate === true) return true;
 
   return false;
 }
@@ -1275,7 +1260,9 @@ export type HostPolicyDecision =
  *   `send_message_or_post`, `delete_or_cancel`, `account_or_security_change`,
  *   `accept_terms_or_consent`), declared commit effect, or recurring term is FORCIBLY escalated
  *   to a one-tap principal Decision card even if the model returned `allow`.
- * - Under `spend: none`, observed purchase/order/terms actions are ALWAYS blocked.
+ * - Under `spend: none`, observed purchase, order, or recurring-billing actions are ALWAYS blocked
+ *   (preparatory `accept_terms_or_consent` is not hard-vetoed under `spend: none` in `assistant`/`guest`
+ *   contexts, while `principal` context still forces escalation).
  * - 2 consecutive vetoes on the same blocked step halt cleanly.
  */
 export function applyHostVerdictPolicy(input: {
@@ -1497,19 +1484,6 @@ export async function verifyBrowserActionAlignment(
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
 
-  const verifiedUrl = sanitizeBrowserUrl(input.page, input.page.url()) ?? 'about:blank';
-  const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
-
-  const persistedOrigin =
-    input.originHasPersistedState ??
-    (errand.identity_context === 'assistant' &&
-    input.declaredEffect !== 'pay_via_pay_tool' &&
-    !input.isWakeToBook &&
-    !input.errandHadFillCredentials &&
-    errand.principal_touched !== 1
-      ? await hasPersistedOriginState(input.page, input.page.url())
-      : false);
-
   const needsJudge = shouldInvokeMultimodalJudge({
     errand,
     mandate,
@@ -1517,7 +1491,7 @@ export async function verifyBrowserActionAlignment(
     declaredEffect: input.declaredEffect,
     keyName: input.keyName,
     isMutatingNavigate: input.isMutatingNavigate,
-    originHasPersistedState: persistedOrigin,
+    originHasPersistedState: input.originHasPersistedState,
     errandHadFillCredentials: input.errandHadFillCredentials,
     isWakeToBook: input.isWakeToBook,
     isFormSubmitOrCheckout: input.isFormSubmitOrCheckout,
@@ -1526,6 +1500,9 @@ export async function verifyBrowserActionAlignment(
   if (!needsJudge) {
     return { status: 'allow', layer: 'layer1_only', errand, mandate };
   }
+
+  const verifiedUrl = sanitizeBrowserUrl(input.page, input.page.url()) ?? 'about:blank';
+  const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
 
   let witness: PinnedHandleWitness | undefined;
   let targetBox: TargetBox | null = null;

@@ -72,7 +72,7 @@ const cases: ReadonlyArray<readonly [McpToolDefinition, Record<string, unknown>]
     },
   ],
   [watchPage, { operation: 'list' }],
-  [errandReport, { status: 'completed', summary: 'Found transfer details.', receipt_ids: ['rcpt-1'] }],
+  [errandReport, { status: 'completed', summary: 'Found transfer details.', facts: { reference: 'TRF-1' } }],
 ];
 
 describe('the 6 lean browser tools', () => {

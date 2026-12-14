@@ -459,14 +459,8 @@ export async function handleManageBrowserErrand(
   }
 
   if (operation === 'read') {
-    const [openDecision, receiptRows, readiness] = await Promise.all([
+    const [openDecision, readiness] = await Promise.all([
       coordinator.getOpenDecision(errand.id),
-      (await db.hasTable('gws_ea_browser_receipts'))
-        ? db.all<{ id: string }>(
-            'SELECT id FROM gws_ea_browser_receipts WHERE errand_id = ? ORDER BY received_at DESC LIMIT 25',
-            errand.id,
-          )
-        : Promise.resolve([]),
       (delegateHooks.resolveTakeoverUrl ?? resolveTakeoverReadiness)(errand.id),
     ]);
     return {
@@ -496,7 +490,6 @@ export async function handleManageBrowserErrand(
         : {}),
       ...(errand.latest_report_json ? { latest_report: JSON.parse(errand.latest_report_json) as unknown } : {}),
       ...(errand.latest_facts_json ? { latest_facts: JSON.parse(errand.latest_facts_json) as unknown } : {}),
-      receipt_ids: receiptRows.map((r) => r.id),
     };
   }
 
@@ -633,17 +626,7 @@ export async function handleSettleBrowserHold(
   content: Record<string, unknown>,
   session: Session,
 ): Promise<Record<string, unknown>> {
-  const allowedKeys = new Set([
-    'action',
-    'requestId',
-    'errand_id',
-    'disposition',
-    'decision_id',
-    'choice',
-    'note',
-    'source',
-    'proof',
-  ]);
+  const allowedKeys = new Set(['action', 'requestId', 'errand_id', 'disposition', 'decision_id', 'choice', 'note']);
   if (Object.keys(content).some((key) => !allowedKeys.has(key))) {
     throw invalidArgs('Unknown settle_browser_hold field.');
   }
@@ -662,24 +645,11 @@ export async function handleSettleBrowserHold(
   }
 
   if (disposition === 'confirm_placed' || disposition === 'confirm_not_placed') {
-    const source = content.source === undefined ? 'principal' : content.source;
-    if (source !== 'email' && source !== 'principal') {
-      throw invalidArgs('settle_browser_hold source must be email or principal.');
-    }
-    const proof = isRecord(content.proof)
-      ? content.proof
-      : {
-          source,
-          ...(typeof content.note === 'string' ? { note: content.note } : {}),
-        };
-    const resolved =
-      disposition === 'confirm_placed' && source === 'email'
-        ? await coordinator.recordIndependentEffectProof(errand.id, proof)
-        : await coordinator.disposeUnknownEffect(
-            errand.id,
-            errand.control_epoch,
-            disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit',
-          );
+    const resolved = await coordinator.disposeUnknownEffect(
+      errand.id,
+      errand.control_epoch,
+      disposition === 'confirm_placed' ? 'already_submitted' : 'did_not_submit',
+    );
     if (!resolved.ok) throw forbidden(`Cannot settle hold (${resolved.reason}).`);
     if (await db.hasTable('gws_ea_browser_payment_intents')) {
       const outcome = disposition === 'confirm_placed' ? 'placed' : 'not_placed';
@@ -817,7 +787,7 @@ export async function handleErrandReport(
   content: Record<string, unknown>,
   session: Session,
 ): Promise<Record<string, unknown>> {
-  const allowedKeys = new Set(['action', 'requestId', 'status', 'summary', 'facts', 'receipt_ids', 'files']);
+  const allowedKeys = new Set(['action', 'requestId', 'status', 'summary', 'facts', 'files']);
   if (Object.keys(content).some((key) => !allowedKeys.has(key))) {
     throw invalidArgs('Unknown errand_report field.');
   }
@@ -832,15 +802,11 @@ export async function handleErrandReport(
   if (!summary) throw invalidArgs('errand_report requires a non-empty summary.');
 
   const facts = isRecord(content.facts) ? content.facts : undefined;
-  const receiptIds = Array.isArray(content.receipt_ids)
-    ? content.receipt_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-    : [];
   const at = new Date().toISOString();
   const reportRecord = {
     status: reportStatus,
     summary,
     ...(facts ? { facts } : {}),
-    ...(receiptIds.length > 0 ? { receipt_ids: receiptIds } : {}),
     reported_at: at,
   };
 
@@ -874,7 +840,7 @@ export async function handleErrandReport(
   const targetSession = await resolveDelegatorReturnSession(errand.source_agent_group_id);
   if (targetSession) {
     const framed = untrusted(
-      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}${receiptIds.length > 0 ? `\nReceipt IDs: ${receiptIds.join(', ')}` : ''}`,
+      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}`,
       24_000,
       'browser',
     );
