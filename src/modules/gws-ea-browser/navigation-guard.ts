@@ -4,7 +4,17 @@ import { getDomain } from 'tldts';
 import { documentGate, type CapturedHold, type DocumentDecision, type PausedDocument } from './document-gate.js';
 import type { BrowserIdentityContext } from './errands.js';
 import { SiteLeaseStore } from './leases.js';
-import { pageTargetId } from './page-targets.js';
+import { ensurePageTargets, pageTargetId, pageTargetsReady } from './page-targets.js';
+import {
+  createPlacedHold,
+  headerTexts,
+  holdRefusesDocument,
+  holdRefusesRequest,
+  readTexts,
+  type PlacedHold,
+  type SubmissionHoldGuard,
+  type SubmissionSite,
+} from './submission-hold.js';
 
 /** The registrable domain an address belongs to, or undefined for anything other than HTTP(S). */
 export function registrableSite(raw: string): string | undefined {
@@ -29,8 +39,9 @@ export interface ErrandLeaseContext {
   readonly leases: SiteLeaseStore;
 }
 
-export interface LeanNavigationGuard {
+export interface LeanNavigationGuard extends SubmissionHoldGuard {
   hasSubmissionHold(): boolean;
+  setTakeoverActive(active: boolean): void;
   setLeaseContext(context: ErrandLeaseContext): void;
   runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T>;
   dispose(): void;
@@ -43,12 +54,54 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   const browser = page.context().browser();
   if (!browser) throw new Error('Browser connection unavailable for navigation guard');
   const gate = await documentGate(browser);
+  await ensurePageTargets(page);
   const targetId = pageTargetId(page);
   if (!targetId) throw new Error('Page target id unavailable for navigation guard');
 
   const stack: LeanNavigationPolicy[] = [];
+  const submissionHolds = new Map<string, PlacedHold | undefined>();
   let leaseContext: ErrandLeaseContext | undefined;
+  let admittedSite: string | undefined;
+  let takeoverActive = false;
   let disposed = false;
+
+  const capturePlacedHolds = ():
+    | {
+        readonly hold: CapturedHold;
+        readonly refusesDocument: (document: PausedDocument) => boolean;
+      }
+    | undefined => {
+    if (submissionHolds.size === 0) return undefined;
+    const holds = [...submissionHolds.values()];
+    return {
+      refusesDocument(document: PausedDocument): boolean {
+        const site = registrableSite(document.url);
+        let cachedRead: readonly string[] | undefined;
+        const read = (): readonly string[] => {
+          cachedRead ??= readTexts([document.url, document.body ?? '', ...headerTexts(document.headers)]);
+          return cachedRead;
+        };
+        for (const placed of holds) {
+          if (holdRefusesDocument(placed, document, site, read)) {
+            placed?.onSite.departed?.();
+            return true;
+          }
+        }
+        return false;
+      },
+      hold(request) {
+        const site = registrableSite(request.url);
+        const read = (): readonly string[] =>
+          readTexts([request.url, request.body ?? '', ...headerTexts(request.headers)]);
+        for (const placed of holds) {
+          if (holdRefusesRequest(placed, request, site, read)) {
+            return () => undefined;
+          }
+        }
+        return undefined;
+      },
+    };
+  };
 
   const unregister = gate.register(
     targetId,
@@ -56,27 +109,44 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
       capture() {
         const snapshot = [...stack];
         const top = snapshot.at(-1);
-        const hold = [...snapshot].reverse().find((entry) => entry.hold !== undefined)?.hold;
-        const scriptHold = [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
+        const placed = capturePlacedHolds();
+        const hold = placed?.hold ?? [...snapshot].reverse().find((entry) => entry.hold !== undefined)?.hold;
+        const scriptHold =
+          placed?.hold ?? [...snapshot].reverse().find((entry) => entry.scriptHold !== undefined)?.scriptHold;
         const stripReferrer = snapshot.some((entry) => entry.stripReferrer === true);
         const capturedPageUrl = page.url();
         const capturedLeaseContext = leaseContext;
+        const capturedAdmittedSite = admittedSite;
+        const capturedTakeoverActive = takeoverActive;
         return {
           ...(hold ? { hold, blockPopups: true } : {}),
           ...(scriptHold ? { scriptHold } : {}),
           ...(stripReferrer ? { stripReferrer: true } : {}),
           async decide(document: PausedDocument): Promise<DocumentDecision> {
             if (!URL.canParse(document.url)) return { allow: false };
+            if (placed?.refusesDocument(document)) return { allow: false };
             const parsed = new URL(document.url);
             if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'about:') {
               return { allow: false };
             }
             if (!top) {
+              if (capturedTakeoverActive) {
+                if (
+                  document.topLevel &&
+                  document.popup !== true &&
+                  (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+                ) {
+                  admittedSite = registrableSite(document.url) ?? admittedSite;
+                }
+                return { allow: true };
+              }
               if (document.method.toUpperCase() !== 'GET') return { allow: false };
               if (capturedLeaseContext?.identityContext === 'guest') return { allow: true };
               const isTopOrPopup = document.topLevel || document.popup === true;
               const site = registrableSite(isTopOrPopup ? document.url : capturedPageUrl);
-              if (site === undefined || !capturedLeaseContext) return { allow: false };
+              if (site === undefined || !capturedLeaseContext || site !== capturedAdmittedSite) {
+                return { allow: false };
+              }
               const owned = await capturedLeaseContext.leases.owned(
                 capturedLeaseContext.errandId,
                 site,
@@ -90,6 +160,13 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
             if (top.beforeNavigate && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
               const verdict = await top.beforeNavigate(parsed, document);
               if (verdict !== 'allow') return { allow: false };
+            }
+            if (
+              document.topLevel &&
+              document.popup !== true &&
+              (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+            ) {
+              admittedSite = registrableSite(document.url) ?? admittedSite;
             }
             return { allow: true };
           },
@@ -112,15 +189,26 @@ async function installLeanNavigationGuard(page: Page, windowId?: number): Promis
   page.once('close', dispose);
 
   const guard: LeanNavigationGuard = {
+    holdSubmissions(authority: string, onSite?: SubmissionSite): void {
+      submissionHolds.set(authority, onSite ? createPlacedHold(onSite) : undefined);
+    },
+    allowSubmissions(authority: string): void {
+      submissionHolds.delete(authority);
+    },
     hasSubmissionHold(): boolean {
-      return stack.some((entry) => entry.hold !== undefined);
+      return submissionHolds.size > 0 || stack.some((entry) => entry.hold !== undefined);
+    },
+    setTakeoverActive(active: boolean): void {
+      takeoverActive = active;
     },
     setLeaseContext(context: ErrandLeaseContext): void {
       leaseContext = context;
     },
     async runWithPolicy<T>(policy: LeanNavigationPolicy, operation: () => Promise<T>): Promise<T> {
+      if (policy.leasedSite !== undefined) admittedSite = policy.leasedSite;
       stack.push(policy);
       try {
+        if (!(await pageTargetsReady(page))) throw new ErrandFramesUnreadyError();
         return await operation();
       } finally {
         const index = stack.lastIndexOf(policy);
@@ -160,10 +248,26 @@ export async function hasLeanSubmissionHold(page: Page): Promise<boolean> {
   return (await existing).hasSubmissionHold();
 }
 
+/** Lets principal live takeover navigate freely while preserving idle-document refusal when control returns. */
+export async function setPageTakeoverNavigation(page: Page, active: boolean): Promise<void> {
+  if (page.isClosed()) return;
+  const existing = leanGuards.get(page);
+  if (!existing) return;
+  (await existing).setTakeoverActive(active);
+}
+
 export class ErrandSiteBusyError extends Error {
   readonly reason = 'site_busy';
   constructor() {
     super('site_busy');
+  }
+}
+
+export class ErrandFramesUnreadyError extends Error {
+  readonly reason = 'blocked_address';
+  readonly cause = 'frames_unready';
+  constructor() {
+    super('frames_unready');
   }
 }
 
@@ -177,7 +281,6 @@ export async function withErrandNavigationGuard<T>(
     readonly identityContext: BrowserIdentityContext;
     readonly leases: SiteLeaseStore;
     readonly windowId?: number;
-    readonly readOnly?: boolean;
     readonly onWakeWaiters?: (waiterIds: readonly string[]) => Promise<void>;
   },
   page: Page,
@@ -190,20 +293,21 @@ export async function withErrandNavigationGuard<T>(
     leases: input.leases,
   });
   let leasedSite: string | undefined;
-  if (input.identityContext !== 'guest' && /^https?:/u.test(page.url())) {
+  const currentSite = registrableSite(page.url());
+  if (input.identityContext !== 'guest' && currentSite) {
     const lease = await input.leases.acquire(input.errandId, page.url(), input.identityContext);
     if (lease.waitingJobs.length > 0 && input.onWakeWaiters) {
       await input.onWakeWaiters(lease.waitingJobs);
     }
     if (!lease.acquired) throw new ErrandSiteBusyError();
-    leasedSite = registrableSite(page.url());
+    leasedSite = currentSite;
   }
   return guard.runWithPolicy(
     {
-      ...(input.readOnly ? { readOnly: true } : {}),
       ...(leasedSite ? { leasedSite } : {}),
       async beforeNavigate(url, document) {
-        if ((!document.topLevel && !document.popup) || input.identityContext === 'guest') return 'allow';
+        if ((!document.topLevel && !document.popup) || input.identityContext === 'guest' || !registrableSite(url.href))
+          return 'allow';
         const lease = await input.leases.acquire(input.errandId, url.href, input.identityContext);
         if (lease.waitingJobs.length > 0 && input.onWakeWaiters) {
           await input.onWakeWaiters(lease.waitingJobs);

@@ -45,6 +45,7 @@ import {
   gwsEaExternalEmailPointerMigration,
   gwsEaExternalChatPointerMigration,
   gwsEaBrowserPointerMigration,
+  gwsEaBrowserJudgePointerMigration,
   gwsEaPrincipalAddressesMigration,
   gwsEaProfileMigration,
   gwsEaWebAliasMigration,
@@ -67,6 +68,7 @@ registerMigration(gwsEaPrincipalMessagesMigration);
 registerMigration(gwsEaPrincipalDmRoutingMigration);
 registerMigration(gwsEaAliasConfirmationMigration);
 registerMigration(gwsEaPrincipalPronounsMigration);
+registerMigration(gwsEaBrowserJudgePointerMigration);
 registerInboundPreparer(preparePrincipalMessageContent);
 
 // What a spawn reads synchronously: main's group, as the profile names it.
@@ -135,6 +137,7 @@ async function identitySection(group: AgentGroup): Promise<{ name: string; body:
   const principal = escapeMarkdownInline(profile.principal_display_name);
   const names = `${assistant} is the assistant. ${principal} is the principal. They are separate people: act and communicate as ${assistant}, support ${principal}, and never present the assistant as the principal.`;
   const audience = await projectDocAudience(group.id);
+  if (audience === 'browser-judge') return undefined;
   if (audience === 'external-email') {
     return {
       name: 'Assistant Identity',

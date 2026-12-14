@@ -1,6 +1,14 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer as httpServer } from 'node:http';
+import { createServer as httpsServer } from 'node:https';
+import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { openWebFixture, type OpenWebFixture } from './open-web-native-fixture.js';
+import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { registerPagePaymentSecrets } from './page-privacy.js';
 import type { IssuedCardCredential } from './payment-provider.js';
 import {
@@ -10,6 +18,114 @@ import {
   settleFilledPaymentSecrets,
   type PreExistingCvcNode,
 } from './payment-submit.js';
+
+interface LocalHttpsFixture {
+  readonly browser: Browser;
+  serve(url: string, body: string): void;
+  reset(): void;
+  newPage(): Promise<Page>;
+  close(): Promise<void>;
+}
+
+async function createLocalHttpsFixture(executablePath: string): Promise<LocalHttpsFixture> {
+  const root = mkdtempSync(join(tmpdir(), 'nanoclaw-payment-submit-'));
+  const sockets = new Set<Socket>();
+  const routes = new Map<string, string>();
+  const key = (raw: string): string => {
+    const url = new URL(raw);
+    return `${url.host}${url.pathname}`;
+  };
+  execFileSync(
+    '/usr/bin/openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-keyout',
+      join(root, 'key.pem'),
+      '-out',
+      join(root, 'cert.pem'),
+      '-days',
+      '1',
+      '-subj',
+      '/CN=shop.example',
+    ],
+    { stdio: 'ignore' },
+  );
+  const sites = httpsServer(
+    { key: readFileSync(join(root, 'key.pem')), cert: readFileSync(join(root, 'cert.pem')) },
+    (incoming, response) => {
+      const url = `https://${incoming.headers.host ?? ''}${incoming.url ?? '/'}`;
+      const body = routes.get(key(url));
+      response.writeHead(body === undefined ? 404 : 200, { 'content-type': 'text/html; charset=utf-8' });
+      response.end(body ?? '<!doctype html><title>Not found</title>');
+    },
+  );
+  await new Promise<void>((resolve) => sites.listen(0, '127.0.0.1', resolve));
+  const address = sites.address();
+  if (!address || typeof address === 'string') throw new Error('No fixture TLS address');
+  const proxy = httpServer((_req, res) => {
+    res.writeHead(403);
+    res.end();
+  });
+  proxy.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  proxy.on('connect', (request, socket, head) => {
+    const allowed = new Set([...routes.keys()].map((r) => `${r.slice(0, r.indexOf('/'))}:443`));
+    if (!allowed.has(request.url ?? '')) {
+      socket.destroy();
+      return;
+    }
+    const upstream = connect(address.port, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) upstream.write(head);
+      socket.pipe(upstream);
+      upstream.pipe(socket);
+    });
+    sockets.add(upstream);
+    upstream.once('close', () => sockets.delete(upstream));
+    socket.on('error', () => upstream.destroy());
+    upstream.on('error', () => socket.destroy());
+    socket.once('close', () => upstream.destroy());
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const proxyAddress = proxy.address();
+  if (!proxyAddress || typeof proxyAddress === 'string') throw new Error('No fixture proxy address');
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    proxy: { server: `http://127.0.0.1:${proxyAddress.port}` },
+  });
+  return {
+    browser,
+    serve: (url, body) => {
+      routes.set(key(url), body);
+    },
+    reset: () => {
+      routes.clear();
+    },
+    async newPage() {
+      const context = await browser.newContext({ ignoreHTTPSErrors: true });
+      await prepareAuthenticationIsolation(context);
+      const page = await context.newPage();
+      page.once('close', () => void context.close().catch(() => undefined));
+      return page;
+    },
+    async close() {
+      await browser.close().catch(() => undefined);
+      for (const s of sockets) s.destroy();
+      await Promise.all([
+        new Promise<void>((resolve) => proxy.close(() => resolve())),
+        new Promise<void>((resolve) => sites.close(() => resolve())),
+      ]);
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
 
 const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
 const describeNative = chromePath ? describe : describe.skip;
@@ -23,11 +139,11 @@ const TEST_CARD: IssuedCardCredential = {
   billingAddress: { name: 'Morgan Ellery', postalCode: '98101' },
 };
 
-let fixture: OpenWebFixture;
+let fixture: LocalHttpsFixture;
 
 describeNative('host-sealed payment-submit native Playwright primitives', () => {
   beforeAll(async () => {
-    fixture = await openWebFixture(chromePath!);
+    fixture = await createLocalHttpsFixture(chromePath!);
   }, 30_000);
 
   afterEach(() => {

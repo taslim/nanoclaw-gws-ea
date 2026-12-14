@@ -8,7 +8,7 @@ import type { ChromeConnection } from './connection.js';
 import { documentGate } from './document-gate.js';
 import { ensureLeanNavigationGuard, hasLeanSubmissionHoldSync } from './navigation-guard.js';
 import { coverPageTargets } from './page-targets.js';
-import { ErrandTabManager, JobWindows, MAX_TABS_PER_ERRAND } from './windows.js';
+import { ErrandTabManager, MAX_TABS_PER_ERRAND } from './windows.js';
 import { retainBrowserUpload } from './files.js';
 import { BrowserOperation } from './operation.js';
 import { registerPageAccount, registerPageRedaction } from './page-privacy.js';
@@ -83,7 +83,7 @@ function fixture(injectPopup = false, failSetup = false) {
       },
     },
   } as unknown as ChromeConnection;
-  return { windows: new JobWindows(connection), sends, pages };
+  return { windows: new ErrandTabManager(connection), sends, pages };
 }
 
 describe('quiet job windows', () => {

@@ -1,60 +1,159 @@
-import * as loginStores from './login-store.js';
-import { testLoginStore } from './testing/login-store.js';
-import { useAvailableBrowser } from './testing/browser-runtime.js';
-import { createBrowserQueue } from './index.js';
 import fs from 'node:fs';
-import { getEventListeners } from 'node:events';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
 const root = await vi.hoisted(async () => {
   const { tmpdir } = await import('node:os');
-  return `${tmpdir()}/browser-scheduler-tests`;
+  return `${tmpdir()}/browser-scheduler-tests-${process.pid}`;
 });
+
 vi.mock('../../config.js', async (original) => ({
   ...(await original<typeof import('../../config.js')>()),
   DATA_DIR: root,
-  // The install's zone, which quiet hours fall back to until the profile holds the principal's.
   TIMEZONE: 'America/New_York',
 }));
 vi.mock('../../request-wake.js', () => ({ requestWake: vi.fn(async () => true) }));
-import { closeDb, createAgentGroup, createPendingApproval, getDb, initTestDb, runMigrations } from '../../db/index.js';
+
+import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { requestWake } from '../../request-wake.js';
-import { resolveSystemSession } from '../../session-manager.js';
+import { resolveSystemSession, withExistingMailboxSession } from '../../session-manager.js';
+import type { Session } from '../../types.js';
 import '../gws-ea-profile/index.js';
-import './index.js';
 import { BrowserStore } from './db.js';
-import * as freePress from './free-press.js';
-import { browserAvailability } from './availability.js';
-import { type BrowserQueue } from './queue.js';
-import { browserWatchesMigration } from './migration.js';
-import { createBrowserWatchScheduler, type BrowserWatchCheckResult } from './scheduler.js';
-import type { WatchBounds } from './watch-state.js';
-import type { ReservationAvailability } from './merchant-contract.js';
-import { watchSitePolicy, type WatchReleaseRule, type WatchSitePolicy } from './watch-policy.js';
-import { parseGmailMessage } from '../gws-ea-inbox/mime.js';
-import * as profile from '../gws-ea-profile/db.js';
-import { setPrincipalNameAndTimezone } from '../gws-ea-profile/db.js';
+import { ErrandControlCoordinator } from './errands.js';
+import { createBrowserQueue } from './index.js';
+import * as loginStores from './login-store.js';
+import type { BrowserQueue } from './queue.js';
+import { createBrowserWatchScheduler, repairBrowserWatchChecks, type BrowserWatchCheckResult } from './scheduler.js';
+import { useAvailableBrowser } from './testing/browser-runtime.js';
+import { testLoginStore } from './testing/login-store.js';
+import { type WatchReleaseRule } from './watch-policy.js';
+import {
+  configurePlaywrightVersionForTests,
+  configureWatchAlertHook,
+  getBrowserWatch,
+  parseWatchBaseline,
+  recordGenericWatchCheck,
+  serializeWatchBaseline,
+  type WatchAlertEvent,
+  type WatchBounds,
+  type WatchOnMatch,
+} from './watch-state.js';
 
 let queue: BrowserQueue;
-let jobId: string;
+let coordinator: ErrandControlCoordinator;
+let errandId: string;
+let session: Session;
+
+const freeCalendar = async () => ({ conflicts: [], conflicts_not_listed: 0, message: 'Free' });
+
+const defaultBounds: WatchBounds = {
+  site: 'tickets.example',
+  venue: { id: 'lagos-jazz', name: 'Lagos Jazz Night' },
+  partySize: 2,
+  windows: [{ start: '2026-10-16T19:00:00Z', end: '2026-10-16T21:00:00Z' }],
+  financial: { freeOnly: false, currency: 'USD', maxTotalMinor: 5000, maxDueNowMinor: 5000 },
+  until: '2026-10-16T18:00:00Z',
+};
+
+async function seedWatch(input: {
+  id: string;
+  site?: string;
+  address?: string;
+  onMatch?: WatchOnMatch;
+  bounds?: Partial<WatchBounds>;
+  release?: WatchReleaseRule;
+  playwrightVersion?: string;
+  schemaOffer?: {
+    availability: string | null;
+    price: string | null;
+    currency: string | null;
+    url: string | null;
+  } | null;
+  regionText?: string | null;
+  hasRegion?: boolean;
+  nextCheckAt?: string;
+  status?: string;
+}): Promise<void> {
+  const at = new Date().toISOString();
+  const site = input.site ?? defaultBounds.site;
+  const pwVersion = input.playwrightVersion ?? '1.64.0';
+  const baseline = serializeWatchBaseline({
+    playwrightVersion: pwVersion,
+    schemaOffer: input.schemaOffer ?? null,
+    regionText: input.regionText ?? null,
+  });
+  await getDb().run(
+    `INSERT INTO gws_ea_browser_watches (
+       id, job_id, site, address, booking_parameters_json, bounds_json,
+       on_match, playwright_version, ignore_text_json, subtractive_selectors_json, consent_cookies_json, rearm_count,
+       release_json, region_json, region_baseline, region_marked_at,
+       status, created_at, updated_at, next_check_at
+     ) VALUES (?, ?, ?, ?, '{}', ?, ?, ?, '[]', '[]', '[]', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    input.id,
+    errandId,
+    site,
+    input.address ?? `https://${site}/event/${input.id}`,
+    JSON.stringify({ ...defaultBounds, site, ...input.bounds }),
+    input.onMatch ?? 'wake_to_book',
+    pwVersion,
+    input.release ? JSON.stringify(input.release) : null,
+    input.hasRegion
+      ? JSON.stringify({
+          frameUrl: `https://${site}/event/${input.id}`,
+          role: 'region',
+          name: 'Available slots',
+          nth: 0,
+          landmarks: [{ role: 'main', nth: 0 }],
+        })
+      : null,
+    baseline,
+    input.hasRegion ? at : null,
+    input.status ?? 'armed',
+    at,
+    at,
+    input.nextCheckAt ?? at,
+  );
+}
+
 beforeEach(async () => {
   vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(testLoginStore(`${root}/browser`).store);
   useAvailableBrowser();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-10-15T12:00:00Z'));
-  await runMigrations(await initTestDb());
-  if (!(await getDb().hasTable('gws_ea_browser_watches'))) await browserWatchesMigration.up(getDb());
-  for (const id of ['scheduler-main', 'scheduler-browser'])
+  fs.mkdirSync(`${root}/browser`, { recursive: true, mode: 0o700 });
+  process.env.GWS_EA_BROWSER_ROOT = `${root}/browser`;
+
+  const db = await initTestDb();
+  await runMigrations(db);
+  for (const id of ['scheduler-main', 'scheduler-browser']) {
     await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });
-  await getDb().run(
-    `UPDATE gws_ea_profile SET assistant_first_name=COALESCE(assistant_first_name,'Juno'),principal_first_name=COALESCE(principal_first_name,'Morgan'),main_agent_group_id = ?,browser_agent_group_id = ? WHERE singleton = 1`,
-    'scheduler-main',
-    'scheduler-browser',
+  }
+  await db.run(
+    `UPDATE gws_ea_profile
+     SET assistant_first_name = 'Juno', principal_first_name = 'Morgan',
+         main_agent_group_id = 'scheduler-main', browser_agent_group_id = 'scheduler-browser'
+     WHERE singleton = 1`,
   );
-  const session = (await resolveSystemSession('scheduler-browser', 'system:a2a:scheduler-main:job')).session;
+  session = (await resolveSystemSession('scheduler-browser', 'system:errand:sched-1')).session;
+  coordinator = new ErrandControlCoordinator(db);
+  const created = await coordinator.createErrand({
+    id: 'errand-sched-1',
+    threadId: 'system:errand:sched-1',
+    browserSessionId: session.id,
+    sourceAgentGroupId: 'scheduler-main',
+    isMainDelegator: true,
+    title: 'Watch ticket drop',
+    goal: 'Monitor tickets.example for openings',
+    identityContext: 'assistant',
+    mandate: {
+      spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+      effects: ['navigate', 'fill', 'choose', 'book', 'pay_via_pay_tool'],
+    },
+  });
+  if (!created.ok) throw new Error(created.message);
+  errandId = created.errand.id;
+
   const store = new BrowserStore();
-  const job = await store.jobForSession(session);
-  if (!job) throw new Error('Missing job');
-  jobId = job.id;
   queue = createBrowserQueue(store, {
     async pageForJob(): Promise<never> {
       throw new Error('Unexpected signed-in browser');
@@ -66,874 +165,458 @@ beforeEach(async () => {
     withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
     onDisconnected: () => () => undefined,
   });
-  const file = `${root}/browser`;
-  fs.mkdirSync(`${root}/browser`, { recursive: true, mode: 0o700 });
-
-  process.env.GWS_EA_BROWSER_ROOT = file;
 });
+
 afterEach(async () => {
+  configurePlaywrightVersionForTests(undefined);
+  configureWatchAlertHook(undefined);
   vi.restoreAllMocks();
   delete process.env.GWS_EA_BROWSER_ROOT;
   await closeDb();
   fs.rmSync(root, { recursive: true, force: true });
   vi.useRealTimers();
 });
-const bounds: WatchBounds = {
-  site: 'resy.com',
-  venue: { id: 'bistro', name: 'Bistro' },
-  partySize: 4,
-  windows: [{ start: '2026-10-16T19:00:00Z', end: '2026-10-16T21:00:00Z' }],
-  financial: { freeOnly: true, currency: 'USD', maxTotalMinor: 0, maxDueNowMinor: 0 },
-  until: '2026-10-16T18:00:00Z',
-};
-/**
- * An armed watch of the job, on the page `key` names. `watch` sets its bounds apart from the shared ones, its venue's
- * release rule, and, for a region watch, its marked region's baseline text.
- */
-async function arm(
-  id: string,
-  key: string,
-  party = 4,
-  site = bounds.site,
-  watch: { bounds?: Partial<WatchBounds>; release?: WatchReleaseRule; baseline?: string } = {},
-): Promise<void> {
-  const at = new Date().toISOString();
-  const region = watch.baseline !== undefined;
-  await getDb().run(
-    `INSERT INTO gws_ea_browser_watches(id,job_id,site,address,bounds_json,release_json,region_json,region_baseline,region_marked_at,status,created_at,updated_at,next_check_at) VALUES(?,?,?,?,?,?,?,?,?,'armed',?,?,?)`,
-    id,
-    jobId,
-    site,
-    `https://${site}/${key}?party=${party}`,
-    JSON.stringify({ ...bounds, site, partySize: party, ...watch.bounds }),
-    watch.release ? JSON.stringify(watch.release) : null,
-    region
-      ? JSON.stringify({ role: 'region', name: 'Available tables', ordinal: 0, count: 1, framePath: [], frameUrls: [] })
-      : null,
-    watch.baseline ?? null,
-    region ? at : null,
-    at,
-    at,
-    at,
-  );
-  await getDb().run(
-    "INSERT INTO gws_ea_browser_watch_job_claims(job_id,state) VALUES(?,'available') ON CONFLICT DO NOTHING",
-    jobId,
-  );
-}
-function availability(partySize = 4): Extract<ReservationAvailability, { status: 'ready' }> {
-  return {
-    status: 'ready',
-    site: 'resy.com',
-    venue: bounds.venue,
-    partySize,
-    currency: 'USD',
-    timeZone: 'UTC',
-    slots: [
-      {
-        id: 'slot',
-        reservation: {
-          venueId: 'bistro',
-          venueName: 'Bistro',
-          partySize,
-          at: '2026-10-16T19:30:00Z',
-          endAt: '2026-10-16T21:00:00Z',
-          timeZone: 'UTC',
-        },
-      },
-    ],
-  };
-}
-const freeCalendar = async () => ({ conflicts: [], conflicts_not_listed: 0, message: 'Free' });
 
-it('expires watches, delivers notices, and preserves armed watches and pending cards without Chrome, then checks on return', async () => {
-  await arm('expired-offline', 'expired', 4, bounds.site, {
-    bounds: { until: new Date(Date.now() - 1000).toISOString() },
-  });
-  await arm('armed', 'ready');
-  await arm('pending', 'pending');
-  await getDb().run("UPDATE gws_ea_browser_watches SET status='awaiting_principal' WHERE id='pending'");
-  await getDb().run(
-    'INSERT INTO gws_ea_browser_watch_notices(watch_id,event_key,outcome_json,created_at) VALUES(?,?,?,?)',
-    'armed',
-    'blocked',
-    JSON.stringify({ status: 'blocked', reason: 'calendar_unavailable' }),
-    new Date().toISOString(),
-  );
-  await createPendingApproval({
-    approval_id: 'pending-watch-card',
-    request_id: 'pending-watch-setup',
-    action: 'browser_watch_setup',
-    payload: JSON.stringify({ watchId: 'pending' }),
-    created_at: new Date().toISOString(),
-    title: 'Watch for a table?',
-    options_json: '[]',
-  });
-  const { scheduler, checks } = countingScheduler();
-  vi.mocked(browserAvailability).mockResolvedValueOnce({ available: false, reason: 'chrome-missing' });
+describe('BrowserWatchScheduler generic watch execution', () => {
+  it('triggers atomically on Schema.org JSON-LD availability flip and wakes browser once', async () => {
+    await seedWatch({
+      id: 'watch-schema',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/1' },
+    });
 
-  await scheduler.tick();
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/1' },
+        regionText: null,
+      }),
+    });
 
-  expect(await getDb().get('SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id=?', jobId)).toEqual({
-    cancelled: 0,
-    cancel_requested: 0,
-  });
-  expect(await getDb().all('SELECT id,status FROM gws_ea_browser_watches ORDER BY id')).toEqual([
-    { id: 'armed', status: 'armed' },
-    { id: 'expired-offline', status: 'expired' },
-    { id: 'pending', status: 'awaiting_principal' },
-  ]);
-  expect(await getDb().all('SELECT watch_id,delivered_at FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual(
-    [
-      { watch_id: 'armed', delivered_at: expect.any(String) },
-      { watch_id: 'expired-offline', delivered_at: expect.any(String) },
-    ],
-  );
-  expect(await getDb().get('SELECT status FROM pending_approvals WHERE approval_id=?', 'pending-watch-card')).toEqual({
-    status: 'pending',
-  });
-  expect(checks()).toBe(0);
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_watch_checks')).toEqual([]);
+    await scheduler.tick();
 
-  await scheduler.tick();
+    const updated = await getBrowserWatch('watch-schema');
+    expect(updated?.status).toBe('triggered');
+    expect(parseWatchBaseline(updated!)?.schemaOffer?.availability).toBe('InStock');
+    expect(requestWake).toHaveBeenCalled();
 
-  expect(checks()).toBe(1);
-  expect(await getDb().all('SELECT outcome FROM gws_ea_browser_watch_checks')).toEqual([{ outcome: 'ready' }]);
-  expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'armed')).toEqual({
-    status: 'armed',
-  });
-  expect(await getDb().get('SELECT status FROM pending_approvals WHERE approval_id=?', 'pending-watch-card')).toEqual({
-    status: 'pending',
-  });
-});
-
-it('cancels armed watch errands when the browser root is no longer configured', async () => {
-  await arm('armed', 'ready');
-  const { scheduler, checks } = countingScheduler();
-  vi.stubEnv('GWS_EA_BROWSER_ROOT', 'relative/browser');
-
-  await scheduler.tick();
-
-  expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id=?', jobId)).toEqual({ cancelled: 1 });
-  expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'armed')).toEqual({
-    status: 'cancelled',
-  });
-  expect(checks()).toBe(0);
-});
-
-it('releases the host abort subscription when stopped and still honors host shutdown', async () => {
-  const host = new AbortController();
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const scheduler = createBrowserWatchScheduler(queue);
-    scheduler.start(host.signal);
-    expect(getEventListeners(host.signal, 'abort')).toHaveLength(1);
-    await scheduler.stop();
-    expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
-  }
-  await arm('shutdown-watch', 'shutdown');
-  let checkStarted: (() => void) | undefined;
-  const started = new Promise<void>((resolve) => {
-    checkStarted = resolve;
-  });
-  let aborted = false;
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async (_queue, _input, signal) => {
-      checkStarted?.();
-      await new Promise<void>((resolve) =>
-        signal.addEventListener(
-          'abort',
-          () => {
-            aborted = true;
-            resolve();
-          },
-          { once: true },
-        ),
-      );
-      return { status: 'failed' };
-    },
-  });
-  scheduler.start(host.signal);
-  await started;
-  host.abort();
-  await scheduler.stop();
-  expect(aborted).toBe(true);
-  expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
-});
-
-it('finishes another site while the first is pending and keeps checks within each site sequential', async () => {
-  await arm('a', 'first');
-  await arm('b', 'second');
-  await arm('c', 'first', 4, 'opentable.com');
-  let release: (() => void) | undefined;
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let started: (() => void) | undefined;
-  const firstStarted = new Promise<void>((resolve) => {
-    started = resolve;
-  });
-  const activeSites = new Set<string>();
-  const overlap: string[] = [];
-  const order: string[] = [];
-  const scheduler = createBrowserWatchScheduler(queue, {
-    policy: (site) => ({ ...watchSitePolicy(site), floorMs: 0 }),
-    check: async (_queue, input) => {
-      if (activeSites.has(input.site)) overlap.push(input.site);
-      activeSites.add(input.site);
-      order.push(`start:${input.site}`);
-      if (input.site === 'resy.com' && order.length === 1) {
-        started?.();
-        await pending;
+    const messages =
+      (await withExistingMailboxSession(session.agent_group_id, session.id, (mb) => mb.getInboundHistory(20))) ?? [];
+    const noticeTexts = messages.map((m) => {
+      try {
+        return (JSON.parse(m.content) as { text?: string }).text ?? m.content;
+      } catch (error) {
+        if (error instanceof SyntaxError) return m.content;
+        throw error;
       }
-      order.push(`finish:${input.site}`);
-      activeSites.delete(input.site);
-      const found = { ...availability(), site: input.site, slots: [] };
-      return { status: 'ready', availability: found };
-    },
-    calendar: freeCalendar,
-    random: () => 0.5,
-  });
-  const ticking = scheduler.tick();
-  try {
-    await firstStarted;
-    await vi.waitFor(async () => {
-      expect(
-        await getDb().get('SELECT outcome,finished_at FROM gws_ea_browser_watch_checks WHERE site=?', 'opentable.com'),
-      ).toEqual({ outcome: 'ready', finished_at: expect.any(String) });
     });
-    expect(await getDb().get('SELECT finished_at FROM gws_ea_browser_watch_checks WHERE site=?', 'resy.com')).toEqual({
-      finished_at: null,
+    const triggeredNotice = noticeTexts.find((text) => text.includes('"status":"triggered"'));
+    expect(triggeredNotice).toBeDefined();
+    expect(triggeredNotice).toContain('"change_kind":"schema_org_offer"');
+  });
+
+  it('silently re-captures baseline across Playwright upgrades without waking browser', async () => {
+    await seedWatch({
+      id: 'watch-pw-upgrade',
+      playwrightVersion: '1.64.0',
+      hasRegion: true,
+      regionText: '- region "Available slots":\n  - text: Sold out',
     });
-  } finally {
-    release?.();
-    await ticking;
-  }
-  expect(overlap).toEqual([]);
-  expect(order).toEqual([
-    'start:resy.com',
-    'start:opentable.com',
-    'finish:opentable.com',
-    'finish:resy.com',
-    'start:resy.com',
-    'finish:resy.com',
-  ]);
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_watch_checks')).toHaveLength(3);
-});
 
-it('limits concurrent site pipelines to four and starts the next site as soon as capacity frees', async () => {
-  const sites = ['resy.com', 'opentable.com', 'exploretock.com', 'four.example', 'five.example'];
-  for (const site of sites) await arm(site, 'same', 4, site);
-  const releases = new Map<string, () => void>();
-  let concurrent = 0;
-  let maximum = 0;
-  let draining = false;
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async (_queue, input) => {
-      concurrent++;
-      maximum = Math.max(maximum, concurrent);
-      await new Promise<void>((resolve) => {
-        releases.set(input.site, resolve);
-        if (draining) resolve();
-      });
-      concurrent--;
-      return { status: 'ready', availability: { ...availability(), site: input.site, slots: [] } };
-    },
-    calendar: freeCalendar,
-    random: () => 0.5,
-  });
-  const ticking = scheduler.tick();
-  try {
-    await vi.waitFor(() => expect(releases.size).toBe(4));
-    expect(await getDb().all('SELECT site FROM gws_ea_browser_watch_checks')).toHaveLength(4);
-    releases.values().next().value?.();
-    await vi.waitFor(() => expect(releases.size).toBe(5));
-    expect(concurrent).toBe(4);
-    expect(maximum).toBe(4);
-  } finally {
-    draining = true;
-    for (const release of releases.values()) release();
-    await ticking;
-  }
-  expect(await getDb().all("SELECT site FROM gws_ea_browser_watch_checks WHERE outcome='ready'")).toHaveLength(5);
-});
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.65.0',
+        schemaOffer: null,
+        // Format changed slightly under Playwright 1.65.0 ARIA snapshot serialization
+        regionText: '- region "Available slots":\n  - paragraph: Sold out',
+      }),
+    });
 
-it('shares exactly identical read-only checks, while different parties and pages consume the same site budget', async () => {
-  await arm('a', 'same');
-  await arm('b', 'same');
-  await arm('c', 'different-party', 2);
-  await arm('d', 'different-page');
-  let checks = 0;
-  const calendar = vi.fn(freeCalendar);
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async (_queue, input) => {
-      checks++;
-      return { status: 'ready', availability: availability(input.partySize) };
-    },
-    calendar,
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(checks).toBe(1);
-  expect(calendar).toHaveBeenCalledTimes(1);
-  expect(await getDb().all('SELECT watch_id FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual([
-    { watch_id: 'a' },
-    { watch_id: 'b' },
-  ]);
-  expect(await getDb().all('SELECT id FROM gws_ea_browser_watch_checks')).toHaveLength(1);
-  expect(await getDb().all('SELECT watch_id FROM gws_ea_browser_watch_check_members ORDER BY watch_id')).toEqual([
-    { watch_id: 'a' },
-    { watch_id: 'b' },
-  ]);
-  expect(await getDb().all("SELECT status FROM gws_ea_browser_watches WHERE id IN ('a','b')")).toEqual([
-    { status: 'armed' },
-    { status: 'armed' },
-  ]);
-  vi.setSystemTime(new Date('2026-10-15T12:01:01Z'));
-  await scheduler.tick();
-  expect(checks).toBe(2);
-  vi.setSystemTime(new Date('2026-10-15T12:02:02Z'));
-  await scheduler.tick();
-  expect(checks).toBe(3);
-  expect(calendar).toHaveBeenCalledTimes(3);
-  expect(await getDb().all('SELECT watch_id FROM gws_ea_browser_watch_check_members ORDER BY watch_id')).toEqual([
-    { watch_id: 'a' },
-    { watch_id: 'b' },
-    { watch_id: 'c' },
-    { watch_id: 'd' },
-  ]);
-});
-it('does not check pending setup cards and never consumes a booking claim after a failed calendar read', async () => {
-  await arm('a', 'same');
-  await arm('b', 'same');
-  await arm('pending', 'pending');
-  await getDb().run("UPDATE gws_ea_browser_watches SET status='awaiting_principal' WHERE id='pending'");
-  const calendar = vi.fn(async () => {
-    throw new Error('Calendar access failed');
-  });
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => ({ status: 'ready', availability: availability() }),
-    calendar,
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(calendar).toHaveBeenCalledTimes(1);
-  expect(await getDb().all('SELECT watch_id,outcome_json FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual(
-    [
-      { watch_id: 'a', outcome_json: expect.stringContaining('calendar_unavailable') },
-      { watch_id: 'b', outcome_json: expect.stringContaining('calendar_unavailable') },
-    ],
-  );
-  expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims WHERE job_id=?', jobId)).toEqual({
-    state: 'available',
-  });
-  expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'pending')).toEqual({
-    status: 'awaiting_principal',
-  });
-});
-
-it('reads the calendar separately when either the slot arrival or departure changes', async () => {
-  await arm('a', 'same');
-  await arm('b', 'same');
-  const found = availability();
-  found.slots.push(
-    { id: 'later-arrival', reservation: { ...found.slots[0].reservation, at: '2026-10-16T20:00:00Z' } },
-    { id: 'later-departure', reservation: { ...found.slots[0].reservation, endAt: '2026-10-16T22:00:00Z' } },
-  );
-  const calendar = vi.fn(freeCalendar);
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => ({ status: 'ready', availability: found }),
-    calendar,
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(calendar.mock.calls).toEqual(found.slots.map(({ reservation }) => [reservation.at, reservation.endAt]));
-  expect(await getDb().all('SELECT watch_id FROM gws_ea_browser_watch_notices ORDER BY watch_id')).toEqual([
-    { watch_id: 'a' },
-    { watch_id: 'a' },
-    { watch_id: 'a' },
-    { watch_id: 'b' },
-    { watch_id: 'b' },
-    { watch_id: 'b' },
-  ]);
-});
-it('backs off and halves budgets on the first block, waking blocked after three consecutive checks', async () => {
-  await arm('a', 'same');
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => ({ status: 'blocked' }),
-    calendar: freeCalendar,
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(
-    await getDb().get(
-      'SELECT budget_scale,consecutive_blocks FROM gws_ea_browser_watch_site_state WHERE site=?',
-      'resy.com',
-    ),
-  ).toEqual({ budget_scale: 0.5, consecutive_blocks: 1 });
-  for (let i = 0; i < 2; i++) {
-    const row = await getDb().get<{ next_check_at: string }>(
-      'SELECT next_check_at FROM gws_ea_browser_watches WHERE id=?',
-      'a',
-    );
-    vi.setSystemTime(new Date(row!.next_check_at));
     await scheduler.tick();
-  }
-  expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'a')).toEqual({ status: 'blocked' });
-  expect(await getDb().all('SELECT outcome_json FROM gws_ea_browser_watch_notices')).toEqual([
-    { outcome_json: expect.stringContaining('blocked') },
-  ]);
-});
-it('deduplicates the same outside slot across ticks and reports expiry without another browser check', async () => {
-  await arm('a', 'same');
-  let checks = 0;
-  const outside = availability();
-  outside.slots[0].reservation.partySize = 2;
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => {
-      checks++;
-      return { status: 'ready', availability: outside };
-    },
-    calendar: freeCalendar,
-    random: () => 0.5,
-  });
-  for (let i = 0; i < 3; i++) {
-    await scheduler.tick();
-    const row = await getDb().get<{ next_check_at: string }>(
-      'SELECT next_check_at FROM gws_ea_browser_watches WHERE id=?',
-      'a',
-    );
-    vi.setSystemTime(new Date(row!.next_check_at));
-  }
-  expect(await getDb().all('SELECT outcome_json FROM gws_ea_browser_watch_notices')).toHaveLength(1);
-  vi.setSystemTime(new Date(bounds.until));
-  await scheduler.tick();
-  expect(checks).toBe(3);
-  expect(await getDb().get('SELECT status FROM gws_ea_browser_watches WHERE id=?', 'a')).toEqual({ status: 'expired' });
-});
 
-it('keeps hourly and daily caps shared across pages, and never repeats an interval or goes below the floor', async () => {
-  await arm('a', 'same');
-  const now = Date.now();
-  const policy = { ...watchSitePolicy('resy.com'), principalQuietHours: [], hourlyCap: 2, dailyCap: 3 };
-  for (const [id, minutes] of [
-    ['one', 30],
-    ['two', 15],
-  ] as const)
+    const updated = await getBrowserWatch('watch-pw-upgrade');
+    expect(updated?.status).toBe('armed');
+    expect(updated?.playwright_version).toBe('1.65.0');
+    expect(parseWatchBaseline(updated!)).toEqual({
+      playwrightVersion: '1.65.0',
+      schemaOffer: null,
+      regionText: '- region "Available slots":\n  - paragraph: Sold out',
+    });
+    const notices = await getDb().all(
+      'SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = ?',
+      'watch-pw-upgrade',
+    );
+    expect(notices).toEqual([]);
+  });
+
+  it('fails closed on principal calendar conflict or calendar API error', async () => {
+    await seedWatch({
+      id: 'watch-cal-conflict',
+      hasRegion: true,
+      regionText: 'No tables',
+    });
+
+    const conflictScheduler = createBrowserWatchScheduler(queue, {
+      calendar: async () => ({
+        conflicts: [
+          {
+            calendars: ['primary'],
+            event_id: 'ev-board',
+            ical_uid: 'uid-board',
+            title: 'Board Meeting',
+            start: '2026-10-16T19:00:00Z',
+            end: '2026-10-16T21:00:00Z',
+            when: 'Fri Oct 16, 7:00 PM - 9:00 PM',
+            all_day: false,
+            overlap_minutes: 120,
+            principal_response: 'accepted',
+            organizer: null,
+          },
+        ],
+        conflicts_not_listed: 0,
+        message: 'Busy',
+      }),
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: null,
+        regionText: '7:30 PM available',
+      }),
+    });
+
+    await conflictScheduler.tick();
+    expect((await getBrowserWatch('watch-cal-conflict'))?.status).toBe('armed');
+    const conflictNotice = await getDb().get<{ outcome_json: string }>(
+      "SELECT outcome_json FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-cal-conflict'",
+    );
+    expect(conflictNotice?.outcome_json).toContain('"status":"calendar_conflict"');
+
+    // Calendar API failure also fails closed as calendar_unavailable.
+    await seedWatch({
+      id: 'watch-cal-err',
+      site: 'dining.example',
+      hasRegion: true,
+      regionText: 'No tables',
+    });
+    const errorScheduler = createBrowserWatchScheduler(queue, {
+      calendar: async () => {
+        throw new Error('Calendar timeout');
+      },
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: null,
+        regionText: '8:00 PM available',
+      }),
+    });
+    await errorScheduler.tick();
+    expect((await getBrowserWatch('watch-cal-err'))?.status).toBe('armed');
+    const errNotice = await getDb().get<{ outcome_json: string }>(
+      "SELECT outcome_json FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-cal-err'",
+    );
+    expect(errNotice?.outcome_json).toContain('"status":"calendar_unavailable"');
+  });
+
+  it('does not wake agent during principal takeover or frozen control, pushing inline + chat alerts instead', async () => {
+    await seedWatch({
+      id: 'watch-takeover',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+    });
+
+    // Principal takes control of the errand.
+    const claimed = await coordinator.requestTakeControl(errandId, 1);
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('Claim failed');
+    await coordinator.markInputDrained(errandId);
+    const promoted = await coordinator.confirmPrincipalControl(errandId, claimed.errand.control_epoch);
+    expect(promoted.ok).toBe(true);
+
+    const inlineAlerts: WatchAlertEvent[] = [];
+    const chatAlerts: Array<{ text: string; eventId: string }> = [];
+    configureWatchAlertHook((alert) => inlineAlerts.push(alert));
+    vi.mocked(requestWake).mockClear();
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      notifyPrincipal: async (text, eventId) => {
+        chatAlerts.push({ text, eventId });
+      },
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: null },
+        regionText: null,
+      }),
+    });
+
+    await scheduler.tick();
+
+    // Agent was NOT woken and watch did NOT steal control.
+    expect(requestWake).not.toHaveBeenCalled();
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('principal');
+    expect(inlineAlerts).toHaveLength(1);
+    expect(inlineAlerts[0]).toMatchObject({
+      errandId,
+      watchId: 'watch-takeover',
+      site: 'tickets.example',
+    });
+    expect(chatAlerts).toHaveLength(1);
+    expect(chatAlerts[0]?.text).toContain('tickets.example');
+
+    const persistedEvents = await getDb().all<{ kind: string; payload_json: string }>(
+      "SELECT kind, payload_json FROM gws_ea_browser_errand_events WHERE errand_id = ? AND kind = 'watch_availability_alert'",
+      errandId,
+    );
+    expect(persistedEvents).toHaveLength(1);
+    expect(persistedEvents[0]?.payload_json).toContain('watch-takeover');
+  });
+
+  it('recovers checking watches back to armed with pending_request_id cleared when post-claim execution throws', async () => {
+    await seedWatch({
+      id: 'watch-post-throw',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+    });
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => {
+        throw new Error('Unexpected planner failure after claim');
+      },
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+        regionText: null,
+      }),
+    });
+
+    await expect(scheduler.tick()).rejects.toThrow('Unexpected planner failure after claim');
+
+    const recovered = await getBrowserWatch('watch-post-throw');
+    expect(recovered?.status).toBe('armed');
+    expect(recovered?.pending_request_id).toBeNull();
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('failed');
+    expect(checkRow?.finished_at).not.toBeNull();
+  });
+
+  it('enforces single-wake atomic checking -> triggered CAS under concurrent evaluations', async () => {
+    await seedWatch({
+      id: 'watch-race',
+      status: 'checking',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: null },
+    });
+    await getDb().run("UPDATE gws_ea_browser_watches SET pending_request_id = 'check-race' WHERE id = 'watch-race'");
+    const watch = (await getBrowserWatch('watch-race'))!;
+
+    const read: Extract<BrowserWatchCheckResult, { status: 'checked' }> = {
+      status: 'checked',
+      playwrightVersion: '1.64.0',
+      schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: null },
+      regionText: null,
+    };
+
+    const outcomes = await Promise.all([
+      recordGenericWatchCheck(getDb(), watch, 'check-race', read, { calendar: freeCalendar }),
+      recordGenericWatchCheck(getDb(), watch, 'check-race', read, { calendar: freeCalendar }),
+    ]);
+
+    expect(outcomes.sort()).toEqual(['skipped', 'triggered']);
+    const notices = await getDb().all("SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-race'");
+    expect(notices).toHaveLength(1);
+  });
+
+  it('runs a release-burst check during quiet hours, backs off to blocked after 3 consecutive blocks, and repairs interrupted checks', async () => {
+    await getDb().run("UPDATE gws_ea_profile SET principal_timezone = 'Asia/Dubai' WHERE singleton = 1");
+    // 01:00:05Z is 05:00:05 in Dubai (inside 03:00-06:00 quiet hours), right after a 10:00 Tokyo release.
+    vi.setSystemTime(new Date('2026-10-15T12:00:00Z'));
+    const releaseRule: WatchReleaseRule = {
+      schedule: { kind: 'days_ahead', days: 1 },
+      time: '10:00',
+      timeZone: 'Asia/Tokyo',
+      wording: 'Opens 1 day ahead at 10:00',
+    };
+    await seedWatch({
+      id: 'watch-release',
+      bounds: {
+        windows: [{ start: '2026-10-26T19:00:00+09:00', end: '2026-10-26T21:00:00+09:00' }],
+        until: '2026-10-26T18:00:00+09:00',
+      },
+      release: releaseRule,
+      nextCheckAt: '2026-10-25T01:00:05.000Z',
+    });
+
+    // Advance to the release check instant inside Dubai quiet hours -> burst runs!
+    vi.setSystemTime(new Date('2026-10-25T01:00:05.000Z'));
+    const checkMock = vi.fn<() => Promise<BrowserWatchCheckResult>>().mockResolvedValue({
+      status: 'blocked',
+      reason: 'off_site_redirect',
+    });
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      check: checkMock,
+    });
+
+    await scheduler.tick();
+    expect(checkMock).toHaveBeenCalledTimes(1);
+
+    // Trigger 2 more consecutive blocks -> transitions watch to `blocked`.
+    for (let i = 0; i < 2; i++) {
+      const w = (await getBrowserWatch('watch-release'))!;
+      vi.setSystemTime(new Date(Date.parse(w.next_check_at) + 1_000));
+      // Clear site backoff so next due check executes immediately
+      await getDb().run('UPDATE gws_ea_browser_watch_site_state SET backoff_until = NULL, next_allowed_at = NULL');
+      await scheduler.tick();
+    }
+    expect((await getBrowserWatch('watch-release'))?.status).toBe('blocked');
+
+    // Verify repairBrowserWatchChecks recovers stuck checking watches and marks unfinished checks interrupted.
+    await seedWatch({
+      id: 'watch-stuck',
+      site: 'stuck.example',
+      status: 'checking',
+      bounds: { until: '2026-10-30T18:00:00Z' },
+    });
     await getDb().run(
-      "INSERT INTO gws_ea_browser_watch_checks(id,site,trigger,scheduled_at,started_at,finished_at,outcome) VALUES(?,'resy.com','timer',?,?,?,'ready')",
-      id,
-      new Date(now - minutes * 60_000).toISOString(),
-      new Date(now - minutes * 60_000).toISOString(),
-      new Date(now - minutes * 60_000).toISOString(),
+      "INSERT INTO gws_ea_browser_watch_checks(id,site,trigger,scheduled_at,started_at) VALUES('chk-stuck','stuck.example','timer',?,?)",
+      new Date().toISOString(),
+      new Date().toISOString(),
     );
-  let checks = 0;
-  const empty = availability();
-  empty.slots = [];
-  const scheduler = createBrowserWatchScheduler(queue, {
-    policy: () => policy,
-    check: async () => {
-      checks++;
-      return { status: 'ready', availability: empty };
-    },
-    calendar: freeCalendar,
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(checks).toBe(0);
-  const next = (await getDb().get<{ next_check_at: string }>(
-    'SELECT next_check_at FROM gws_ea_browser_watches WHERE id=?',
-    'a',
-  ))!;
-  expect(Date.parse(next.next_check_at)).toBe(now + 30 * 60_000 + 1);
-  vi.setSystemTime(new Date(next.next_check_at));
-  await scheduler.tick();
-  expect(checks).toBe(1);
-  vi.setSystemTime(new Date(Date.now() + 60_001));
-  await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
-  await scheduler.tick();
-  expect(checks).toBe(1);
-});
-
-function countingScheduler(policy?: (site: string) => WatchSitePolicy): {
-  scheduler: ReturnType<typeof createBrowserWatchScheduler>;
-  checks: () => number;
-} {
-  let checks = 0;
-  const empty = availability();
-  empty.slots = [];
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => {
-      checks++;
-      return { status: 'ready', availability: empty };
-    },
-    calendar: freeCalendar,
-    random: () => 0.5,
-    ...(policy ? { policy } : {}),
-  });
-  return { scheduler, checks: () => checks };
-}
-async function nextCheck(id: string): Promise<string | undefined> {
-  return (
-    await getDb().get<{ next_check_at: string }>('SELECT next_check_at FROM gws_ea_browser_watches WHERE id=?', id)
-  )?.next_check_at;
-}
-async function seedPrincipal(timezone: string): Promise<void> {
-  await getDb().run(
-    "UPDATE gws_ea_profile SET principal_first_name = 'Morgan', principal_last_name = 'Ellery',principal_timezone = ? WHERE singleton = 1",
-    timezone,
-  );
-}
-
-it('falls back to install timezone, pauses for principal night, and applies timezone changes immediately in either direction', async () => {
-  // Before profile sets a timezone, quiet hours follow install zone (America/New_York: 03:30 paused, 06:00 runs).
-  vi.setSystemTime(new Date('2026-10-16T07:30:00Z'));
-  await arm('a', 'same', 4, bounds.site, { bounds: { until: '2026-10-20T00:00:00Z' } });
-  const { scheduler, checks } = countingScheduler();
-  await scheduler.tick();
-  expect(checks()).toBe(0);
-  vi.setSystemTime(new Date('2026-10-16T10:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(1);
-
-  // Set principal timezone to America/Los_Angeles: 20:30 LA (03:30 UTC next day) runs, 03:30-05:59 pauses, 06:00 runs.
-  await seedPrincipal('America/Los_Angeles');
-  vi.setSystemTime(new Date('2026-10-17T03:30:00Z'));
-  await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
-  await scheduler.tick();
-  expect(checks()).toBe(2);
-  for (const at of ['2026-10-17T10:30:00Z', '2026-10-17T12:59:00Z']) {
-    vi.setSystemTime(new Date(at));
-    await scheduler.tick();
-    expect(checks()).toBe(2);
-  }
-  vi.setSystemTime(new Date('2026-10-17T13:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(3);
-
-  // Moving timezone forward (LA -> London) holds a due check at 04:32 London until 06:00 London.
-  vi.setSystemTime(new Date('2026-10-18T03:30:00Z'));
-  await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at=?', new Date().toISOString());
-  await scheduler.tick();
-  expect(checks()).toBe(4);
-  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
-  vi.setSystemTime(new Date((await nextCheck('a'))!));
-  await scheduler.tick();
-  expect(checks()).toBe(4);
-  vi.setSystemTime(new Date('2026-10-18T05:00:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(5);
-
-  // Moving back (London -> LA -> London) pauses at 03:30 LA, then runs once London makes it 11:30.
-  await setPrincipalNameAndTimezone({ timezone: 'America/Los_Angeles' });
-  vi.setSystemTime(new Date('2026-10-18T10:30:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(5);
-  await setPrincipalNameAndTimezone({ timezone: 'Europe/London' });
-  vi.setSystemTime(new Date('2026-10-18T10:31:00Z'));
-  await scheduler.tick();
-  expect(checks()).toBe(6);
-});
-
-it('skips only the site whose principal timezone read failed mid-tick, and checks it on the next tick', async () => {
-  await seedPrincipal('America/Los_Angeles');
-  // 20:30 in Los Angeles: no quiet hours stand in the way.
-  vi.setSystemTime(new Date('2026-10-16T03:30:00Z'));
-  await arm('a', 'same');
-  await arm('b', 'same', 4, 'opentable.com');
-  const armedAt = new Date().toISOString();
-  const read = vi.spyOn(profile, 'getGwsEaProfile');
-  read.mockRejectedValueOnce(new Error('Profile unavailable'));
-  const { scheduler, checks } = countingScheduler();
-  await expect(scheduler.tick()).rejects.toThrow('Profile unavailable');
-  // The other site was checked; the failed one reserved nothing and kept its schedule.
-  expect(checks()).toBe(1);
-  const untouched = await getDb().all<{ id: string; next_check_at: string }>(
-    'SELECT id,next_check_at FROM gws_ea_browser_watches WHERE next_check_at=?',
-    armedAt,
-  );
-  expect(untouched).toHaveLength(1);
-  const skipped = untouched[0].id === 'a' ? 'resy.com' : 'opentable.com';
-  expect(
-    await getDb().get(
-      'SELECT last_check_at FROM gws_ea_browser_watch_site_state WHERE site=? AND last_check_at IS NOT NULL',
-      skipped,
-    ),
-  ).toBeUndefined();
-  await scheduler.tick();
-  expect(checks()).toBe(2);
-  read.mockRestore();
-});
-
-it('uses an authenticated notify only once within the floor and site caps', async () => {
-  await arm('a', 'same');
-  let checks = 0;
-  const empty = availability();
-  empty.slots = [];
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => {
-      checks++;
-      return { status: 'ready', availability: empty };
-    },
-    calendar: freeCalendar,
-    policy: () => ({ ...watchSitePolicy('resy.com'), notifySenders: ['notify@resy.com'] }),
-    random: () => 0.5,
-  });
-  await scheduler.tick();
-  expect(checks).toBe(1);
-  const mail = parseGmailMessage({
-    id: 'notify-message',
-    threadId: 'notify-thread',
-    payload: {
-      headers: [
-        {
-          name: 'Authentication-Results',
-          value: 'mx.google.com; dkim=pass header.i=@resy.com; dmarc=pass header.from=resy.com',
-        },
-        { name: 'From', value: 'notify@resy.com' },
-      ],
-    },
-  });
-  await scheduler.notify(mail);
-  await scheduler.notify(mail);
-  expect(await getDb().all('SELECT message_id FROM gws_ea_browser_watch_notify')).toHaveLength(1);
-  await scheduler.tick();
-  expect(checks).toBe(1);
-  vi.setSystemTime(new Date(Date.now() + 60_001));
-  await scheduler.tick();
-  expect(checks).toBe(2);
-  await scheduler.notify(mail);
-  await scheduler.tick();
-  expect(checks).toBe(2);
-  expect(await getDb().all('SELECT outcome_json FROM gws_ea_browser_watch_notices')).toEqual([]);
-});
-
-// "Tables released 30 days ahead at 10:00" at a Tokyo venue, watched for dinner on 24 November, 40 days out.
-const tokyoRelease: WatchReleaseRule = {
-  schedule: { kind: 'days_ahead', days: 30 },
-  time: '10:00',
-  timeZone: 'Asia/Tokyo',
-  wording: 'Tables released 30 days ahead at 10:00',
-};
-const armTokyoDinner = (id: string, site: string, release?: WatchReleaseRule): Promise<void> =>
-  arm(id, id, 4, site, {
-    bounds: {
-      windows: [{ start: '2026-11-24T10:00:00.000Z', end: '2026-11-24T12:00:00.000Z' }],
-      until: '2026-11-24T00:00:00.000Z',
-    },
-    release,
-  });
-/** Jumps virtual time directly to each due check across the principal's night of 25 October around 10:00 in Tokyo. */
-async function tickThroughRelease(scheduler: ReturnType<typeof createBrowserWatchScheduler>): Promise<void> {
-  const end = Date.parse('2026-10-25T01:30:00Z');
-  for (const at of ['2026-10-25T00:55:00Z', '2026-10-25T01:00:00Z', '2026-10-25T01:00:05Z']) {
-    vi.setSystemTime(new Date(at));
-    await scheduler.tick();
-  }
-  for (let steps = 0; steps < 60; steps++) {
-    const rows = await getDb().all<{ next_check_at: string }>(
-      "SELECT next_check_at FROM gws_ea_browser_watches WHERE status='armed'",
+    await repairBrowserWatchChecks(queue);
+    expect((await getBrowserWatch('watch-stuck'))?.status).toBe('armed');
+    const repaired = await getDb().get<{ outcome: string }>(
+      "SELECT outcome FROM gws_ea_browser_watch_checks WHERE id = 'chk-stuck'",
     );
-    const nextDue = Math.min(...rows.map((row) => Date.parse(row.next_check_at)).filter((at) => at > Date.now()));
-    if (!Number.isFinite(nextDue) || nextDue > end) break;
-    vi.setSystemTime(new Date(nextDue));
+    expect(repaired?.outcome).toBe('interrupted');
+  });
+
+  it('does not evaluate a late checked result after stop() and releases claims as interrupted', async () => {
+    await seedWatch({
+      id: 'watch-stop-inflight',
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/stop' },
+    });
+
+    vi.mocked(requestWake).mockClear();
+    let resolveCheck!: (value: BrowserWatchCheckResult) => void;
+    let checkStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      checkStarted = resolve;
+    });
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: freeCalendar,
+      random: () => 0.5,
+      check: () => {
+        checkStarted();
+        return new Promise<BrowserWatchCheckResult>((resolve) => {
+          resolveCheck = resolve;
+        });
+      },
+    });
+
+    const tickPromise = scheduler.tick();
+    await started;
+
+    const stopPromise = scheduler.stop();
+    resolveCheck({
+      status: 'checked',
+      playwrightVersion: '1.64.0',
+      schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: 'https://tickets.example/e/stop' },
+      regionText: null,
+    });
+    await Promise.all([tickPromise, stopPromise]);
+
+    const watch = await getBrowserWatch('watch-stop-inflight');
+    expect(watch?.status).toBe('armed');
+    expect(watch?.pending_request_id).toBeNull();
+    expect(parseWatchBaseline(watch!)?.schemaOffer?.availability).toBe('SoldOut');
+    expect(requestWake).not.toHaveBeenCalled();
+
+    const notices = await getDb().all(
+      'SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = ?',
+      'watch-stop-inflight',
+    );
+    expect(notices).toEqual([]);
+
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('interrupted');
+    expect(checkRow?.finished_at).not.toBeNull();
+  });
+
+  it('stops between watch evaluations on abort, releasing remaining claims while keeping committed triggers deliverable', async () => {
+    const sharedAddress = 'https://tickets.example/event/shared';
+    await seedWatch({
+      id: 'watch-stop-1',
+      address: sharedAddress,
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: sharedAddress },
+    });
+    await seedWatch({
+      id: 'watch-stop-2',
+      address: sharedAddress,
+      schemaOffer: { availability: 'SoldOut', price: '45.00', currency: 'USD', url: sharedAddress },
+    });
+
+    vi.mocked(requestWake).mockClear();
+    let stopPromise: Promise<void> | undefined;
+    let calendarCalls = 0;
+
+    const scheduler = createBrowserWatchScheduler(queue, {
+      calendar: async () => {
+        calendarCalls += 1;
+        if (calendarCalls === 1) {
+          // Abort while watch-stop-1 is being evaluated; watch-stop-1 commits, watch-stop-2 must be skipped.
+          stopPromise = scheduler.stop();
+        }
+        return freeCalendar();
+      },
+      random: () => 0.5,
+      check: async (): Promise<BrowserWatchCheckResult> => ({
+        status: 'checked',
+        playwrightVersion: '1.64.0',
+        schemaOffer: { availability: 'InStock', price: '45.00', currency: 'USD', url: sharedAddress },
+        regionText: null,
+      }),
+    });
+
     await scheduler.tick();
-  }
-  vi.setSystemTime(new Date(end));
-  await scheduler.tick();
-}
-async function checksStarted(site: string): Promise<string[]> {
-  return (
-    await getDb().all<{ started_at: string }>(
-      'SELECT started_at FROM gws_ea_browser_watch_checks WHERE site=? AND started_at>? ORDER BY started_at',
-      site,
-      '2026-10-20T00:00:00Z',
-    )
-  ).map((row) => row.started_at);
-}
+    await stopPromise;
 
-it("checks a few seconds after the venue's release, at the floor through its burst and within the site's hourly cap, during the principal's night", async () => {
-  // 01:00 UTC is 05:00 in Dubai, inside the principal's night, and 10:00 in Tokyo.
-  await seedPrincipal('Asia/Dubai');
-  await armTokyoDinner('release', 'resy.com', tokyoRelease);
-  await armTokyoDinner('capped', 'exploretock.com', tokyoRelease);
-  await armTokyoDinner('ordinary', 'opentable.com');
-  const { scheduler, checks } = countingScheduler((site) => ({
-    ...watchSitePolicy(site),
-    ...(site === 'exploretock.com' ? { hourlyCap: 4 } : {}),
-  }));
-  await scheduler.tick();
-  expect(checks()).toBe(3);
-  await tickThroughRelease(scheduler);
-  const started = await checksStarted('resy.com');
-  expect(started[0]).toBe('2026-10-25T01:00:05.000Z');
-  // At the floor, and only inside the burst; the night holds the rest until morning.
-  for (let i = 1; i < started.length; i++) {
-    const gap = Date.parse(started[i]) - Date.parse(started[i - 1]);
-    expect(gap).toBeGreaterThanOrEqual(watchSitePolicy('resy.com').floorMs);
-    expect(gap).toBeLessThan(watchSitePolicy('resy.com').floorMs + 10_000);
-  }
-  expect(started.length).toBeGreaterThanOrEqual(9);
-  expect(started.at(-1)! < '2026-10-25T01:10:05.000Z').toBe(true);
-  // On a site whose hourly cap is four, the burst runs four, and the cap sets the next: an hour after the first.
-  const capped = await checksStarted('exploretock.com');
-  expect(capped[0]).toBe('2026-10-25T01:00:05.000Z');
-  expect(capped).toHaveLength(4);
-  expect(Date.parse((await nextCheck('capped'))!)).toBe(Date.parse(capped[0]) + 3_600_000 + 1);
-  // A watch without a rule keeps the ordinary cadence, which waits out the night.
-  expect(await checksStarted('opentable.com')).toEqual([]);
-}, 30_000);
+    const first = await getBrowserWatch('watch-stop-1');
+    const second = await getBrowserWatch('watch-stop-2');
+    expect(calendarCalls).toBe(1);
+    expect(first?.status).toBe('triggered');
+    expect(second?.status).toBe('armed');
+    expect(second?.pending_request_id).toBeNull();
+    expect(requestWake).not.toHaveBeenCalled();
 
-/** A region watch on an unreviewed site, its slot list marked with `baseline` as its text. */
-const armRegion = (id: string, baseline: string): Promise<void> =>
-  arm(id, id, 4, 'larder.example', {
-    bounds: { kind: 'region', venue: { id: 'larder', name: 'The Larder' } },
-    baseline,
-  });
-const regionWakes = (): number =>
-  vi.mocked(requestWake).mock.calls.filter(([, reason]) => reason === 'browser-watch').length;
-/** Runs the scheduler to its watch's next check, `checks` times. */
-async function checkRegion(scheduler: ReturnType<typeof createBrowserWatchScheduler>, checks = 1): Promise<void> {
-  for (let check = 0; check < checks; check++) {
-    const row = await getDb().get<{ next_check_at: string }>('SELECT next_check_at FROM gws_ea_browser_watches');
-    vi.setSystemTime(new Date(Math.max(Date.parse(row!.next_check_at), Date.now())));
-    await scheduler.tick();
-  }
-}
-const regionInterval = async (id: string): Promise<number> =>
-  (Date.parse((await nextCheck(id))!) - Date.now()) / 60_000;
+    const firstNotice = await getDb().get<{ delivered_at: string | null }>(
+      "SELECT delivered_at FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-stop-1'",
+    );
+    expect(firstNotice).toBeDefined();
+    expect(firstNotice?.delivered_at).toBeNull();
 
-it('makes no model wakes over a simulated day for a watch on a static page', async () => {
-  vi.mocked(requestWake).mockClear();
-  const text = '- region "Available tables":\n  - paragraph: No tables';
-  await armRegion('static', text);
-  let reads = 0;
-  const dailyCap = 5;
-  const scheduler = createBrowserWatchScheduler(queue, {
-    policy: (site) => ({ ...watchSitePolicy(site), hourlyCap: 3, dailyCap }),
-    check: async () => {
-      reads++;
-      return { status: 'region_read', text };
-    },
-    random: () => 0.5,
-  });
-  const end = Date.now() + 86_400_000;
-  while (Date.now() < end) {
-    await scheduler.tick();
-    const row = await getDb().get<{ next_check_at: string }>('SELECT next_check_at FROM gws_ea_browser_watches');
-    vi.setSystemTime(new Date(Math.max(Date.parse(row!.next_check_at), Date.now() + 60_000)));
-  }
-  // Checks ran across the day up to the site's daily cap; none woke the agent.
-  expect(reads).toBe(dailyCap);
-  expect(await getDb().all('SELECT * FROM gws_ea_browser_watch_notices')).toEqual([]);
-  expect(regionWakes()).toBe(0);
-  expect(await getDb().get('SELECT status,region_baseline FROM gws_ea_browser_watches')).toEqual({
-    status: 'armed',
-    region_baseline: text,
-  });
-});
+    const secondNotices = await getDb().all(
+      "SELECT * FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-stop-2'",
+    );
+    expect(secondNotices).toEqual([]);
 
-it('wakes the agent with each change and books nothing itself; a step toward a booking ends the slowdown', async () => {
-  vi.mocked(requestWake).mockClear();
-  await armRegion('changing', 'No tables');
-  let text = 'No tables';
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => ({ status: 'region_read', text }),
-    random: () => 0.5,
+    const checkRow = await getDb().get<{ outcome: string; finished_at: string | null }>(
+      "SELECT outcome, finished_at FROM gws_ea_browser_watch_checks WHERE site = 'tickets.example' ORDER BY started_at DESC LIMIT 1",
+    );
+    expect(checkRow?.outcome).toBe('interrupted');
+    expect(checkRow?.finished_at).not.toBeNull();
   });
-  // A day and a half out, the cadence is four minutes; two changes that book nothing make it sixteen.
-  for (const change of ['10:15 PM', '10:30 PM']) {
-    text = change;
-    await checkRegion(scheduler);
-  }
-  expect(regionWakes()).toBe(2);
-  expect(await regionInterval('changing')).toBe(16);
-  expect(
-    (
-      await getDb().all<{ outcome_json: string }>(
-        'SELECT outcome_json FROM gws_ea_browser_watch_notices ORDER BY created_at',
-      )
-    ).map((notice) => (JSON.parse(notice.outcome_json) as { region: unknown }).region),
-  ).toEqual([
-    { untrusted: true, before: 'No tables', after: '10:15 PM' },
-    { untrusted: true, before: '10:15 PM', after: '10:30 PM' },
-  ]);
-  // The host never books a region watch's change: no booking was queued, and the job's one claim is untouched.
-  expect(await getDb().all("SELECT id FROM gws_ea_browser_requests WHERE action = 'browser_watch_book'")).toEqual([]);
-  expect(await getDb().get('SELECT state FROM gws_ea_browser_watch_job_claims')).toEqual({ state: 'available' });
-  // The agent pursued the next change: its free press of a table is its match, and the cadence is back to four minutes.
-  text = '7:30 PM';
-  await checkRegion(scheduler);
-  const pressedAt = new Date(Date.now() + 1).toISOString();
-  vi.spyOn(freePress, 'lastFreePress').mockImplementation((job) =>
-    job === jobId ? { site: 'larder.example', at: pressedAt } : undefined,
-  );
-  await checkRegion(scheduler);
-  expect(regionWakes()).toBe(3);
-  expect(await regionInterval('changing')).toBe(4);
-});
-
-it('holds a sixth change in an hour, keeping its baseline, until the hour allows its wake', async () => {
-  vi.mocked(requestWake).mockClear();
-  await armRegion('capped', 'No tables');
-  let text = 'No tables';
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => ({ status: 'region_read', text }),
-    random: () => 0.5,
-  });
-  /** One check of `next`, due now, ahead of the slowed cadence and the site's floor. */
-  async function changeTo(next: string): Promise<void> {
-    text = next;
-    await getDb().run('UPDATE gws_ea_browser_watches SET next_check_at = ?', new Date().toISOString());
-    await getDb().run('UPDATE gws_ea_browser_watch_site_state SET next_allowed_at = NULL,last_check_at = NULL');
-    await scheduler.tick();
-  }
-  for (const change of ['10:15 PM', '10:30 PM', '10:45 PM', '4:00 PM', '4:30 PM']) await changeTo(change);
-  expect(regionWakes()).toBe(5);
-  await changeTo('4:45 PM');
-  expect(regionWakes()).toBe(5);
-  expect(await getDb().get('SELECT region_baseline FROM gws_ea_browser_watches')).toEqual({
-    region_baseline: '4:30 PM',
-  });
-  vi.setSystemTime(Date.now() + 61 * 60_000);
-  await changeTo('4:45 PM');
-  expect(regionWakes()).toBe(6);
-  const notices = await getDb().all<{ outcome_json: string }>(
-    'SELECT outcome_json FROM gws_ea_browser_watch_notices ORDER BY created_at',
-  );
-  expect((JSON.parse(notices.at(-1)!.outcome_json) as { region: unknown }).region).toEqual({
-    untrusted: true,
-    before: '4:30 PM',
-    after: '4:45 PM',
-  });
-});
-
-it('wakes the agent once to mark the region again when two checks running miss it, and starts over when it is found', async () => {
-  vi.mocked(requestWake).mockClear();
-  await armRegion('missing', 'No tables');
-  const reads: BrowserWatchCheckResult[] = [];
-  const scheduler = createBrowserWatchScheduler(queue, {
-    check: async () => reads.shift() ?? { status: 'failed' },
-    random: () => 0.5,
-  });
-  const missing: BrowserWatchCheckResult = { status: 'region_missing', reason: 'region_not_found' };
-  reads.push(missing, missing, missing, { status: 'region_read', text: 'No tables' }, missing, missing);
-  await checkRegion(scheduler, 1);
-  expect(regionWakes()).toBe(0);
-  await checkRegion(scheduler, 2);
-  expect(regionWakes()).toBe(1);
-  await checkRegion(scheduler, 3);
-  const notices = await getDb().all<{ outcome_json: string }>(
-    'SELECT outcome_json FROM gws_ea_browser_watch_notices ORDER BY created_at',
-  );
-  expect(notices.map((notice) => JSON.parse(notice.outcome_json) as Record<string, unknown>)).toEqual([
-    expect.objectContaining({ status: 'region_missing', reason: 'region_not_found', watch_id: 'missing' }),
-    expect.objectContaining({ status: 'region_missing', reason: 'region_not_found', watch_id: 'missing' }),
-  ]);
-  expect(regionWakes()).toBe(2);
-  // A failed check is neither a read nor a miss: the absence stands, and nothing more wakes the agent.
-  await checkRegion(scheduler);
-  expect(await getDb().get('SELECT region_missing_since IS NOT NULL AS missing FROM gws_ea_browser_watches')).toEqual({
-    missing: 1,
-  });
-  expect(regionWakes()).toBe(2);
 });

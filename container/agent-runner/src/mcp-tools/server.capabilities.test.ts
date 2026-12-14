@@ -84,20 +84,7 @@ const CALENDAR_TOOLS = [
   'people_stats',
   'respond_to_event',
 ];
-const BROWSER_TOOLS = [
-  'browser',
-  'cancel_watch',
-  'credential_form',
-  'fill_secret',
-  'list_watches',
-  'purchase',
-  'request_consent',
-  'request_takeover',
-  'run_recipe',
-  'save_recipe',
-  'sign_in_code',
-  'watch',
-];
+const BROWSER_TOOLS = ['browser', 'errand_report', 'fill_credentials', 'pay', 'request_principal', 'watch_page'];
 
 /** Every tool of the default-on keys. */
 const DEFAULT_ON_TOOLS = [
@@ -105,20 +92,16 @@ const DEFAULT_ON_TOOLS = [
   'add_reaction',
   'ask_user_question',
   'create_agent',
-  'cancel_job',
-  'consent_grants',
-  'credential_authority',
   'edit_message',
   'install_packages',
-  'record_disclosure',
-  'record_purchase_outcome',
+  'manage_browser_errand',
+  'principal_page',
   'request_status',
-  'reservation_guarantee',
-  'reservation_bounds',
   'send_card',
   'send_file',
   'send_message',
-  'principal_page',
+  'settle_browser_hold',
+  'start_browser_errand',
   ...MAIN_CHAT_TOOLS,
   ...MAIN_EMAIL_TOOLS,
   ...CALENDAR_TOOLS,
@@ -175,19 +158,8 @@ describe('NanoClaw tool server capabilities', () => {
       ['artifacts'],
       ['artifact_delete', 'artifact_list', 'artifact_read', 'artifact_save', 'artifact_share'],
     ],
-    [
-      'browser-delegate',
-      ['browser-delegate'],
-      [
-        'cancel_job',
-        'consent_grants',
-        'credential_authority',
-        'record_disclosure',
-        'reservation_bounds',
-        'reservation_guarantee',
-      ],
-    ],
-    ['browser-purchase-outcome', ['browser-purchase-outcome'], ['record_purchase_outcome']],
+    ['browser-delegate', ['browser-delegate'], ['manage_browser_errand', 'start_browser_errand']],
+    ['browser-purchase-outcome', ['browser-purchase-outcome'], ['settle_browser_hold']],
     ['gws-ea-principal-pages', ['gws-ea-principal-pages'], ['principal_page']],
     // main's app tools: the host grants this key to canonical main alone.
     ['gws-ea-connections', ['gws-ea-connections'], ['add_app', 'app_tool_ask', 'delete_app']],

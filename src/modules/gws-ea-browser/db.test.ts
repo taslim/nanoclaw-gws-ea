@@ -6,30 +6,40 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SqliteDriver } from '../../db/drivers/sqlite.js';
+import { getRegisteredMigrations, runMigrations } from '../../db/migrations/index.js';
+import '../gws-ea-profile/index.js';
+import './index.js';
 import { BrowserStore } from './db.js';
-import { browserTakeoverMigration, browserTakeoverStopKindMigration } from './migration.js';
+import { ErrandControlCoordinator } from './errands.js';
+import { browserLegacyCleanupMigration } from './migration.js';
+
+const RETIRED_TABLES = [
+  'gws_ea_browser_purchase_waiters',
+  'gws_ea_browser_purchase_blocks',
+  'gws_ea_browser_purchase_attempts',
+  'gws_ea_browser_pending_commits',
+  'gws_ea_browser_free_attempts',
+  'gws_ea_browser_authorities',
+  'gws_ea_browser_purchase_cards',
+  'gws_ea_browser_reservation_bounds',
+  'gws_ea_browser_guarantee_proposals',
+  'gws_ea_browser_reservation_guarantees',
+  'gws_ea_browser_consent_grants',
+  'gws_ea_browser_consent_stops',
+  'gws_ea_browser_watch_recipe_links',
+  'gws_ea_browser_action_trace',
+  'gws_ea_browser_recipes',
+  'gws_ea_browser_incidents',
+  'gws_ea_browser_challenge_stops',
+  'gws_ea_browser_jobs',
+] as const;
 
 let root: string;
 let db: SqliteDriver;
-let store: BrowserStore;
 
 beforeEach(async () => {
-  root = await mkdtemp(path.join(os.tmpdir(), 'browser-db-hold-'));
+  root = await mkdtemp(path.join(os.tmpdir(), 'browser-db-migration-'));
   db = new SqliteDriver(new Database(path.join(root, 'db.sqlite')));
-  await db.exec(`
-    CREATE TABLE gws_ea_browser_jobs (
-      id TEXT PRIMARY KEY,
-      thread_id TEXT NOT NULL UNIQUE,
-      browser_session_id TEXT NOT NULL UNIQUE,
-      source_agent_group_id TEXT NOT NULL,
-      cancelled INTEGER NOT NULL DEFAULT 0 CHECK(cancelled IN (0,1)),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-    VALUES ('job-1', 'job-1', 'sess-1', 'main', 0, '2026-12-08T10:00:00.000Z', '2026-12-08T10:00:00.000Z');
-  `);
-  store = new BrowserStore(db);
 });
 
 afterEach(async () => {
@@ -37,52 +47,79 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe('BrowserStore.hasTakeoverPageHold', () => {
-  it('returns false when the challenge stops table does not exist yet', async () => {
-    expect(await store.hasTakeoverPageHold('job-1')).toBe(false);
+describe('browserLegacyCleanupMigration & BrowserStore', () => {
+  it('runs all migrations cleanly on a fresh DB, drops all 18 retired tables, and passes PRAGMA foreign_key_check', async () => {
+    await runMigrations(db);
+    for (const table of RETIRED_TABLES) {
+      expect(await db.hasTable(table), table).toBe(false);
+    }
+    expect(await db.hasTable('gws_ea_browser_errands')).toBe(true);
+    expect(await db.hasTable('gws_ea_browser_requests')).toBe(true);
+    expect(await db.hasTable('gws_ea_browser_watches')).toBe(true);
+    expect(await db.hasTable('gws_ea_browser_payment_intents')).toBe(true);
+    const fkViolations = await db.all('PRAGMA foreign_key_check');
+    expect(fkViolations).toEqual([]);
   });
 
-  it('holds the page during active takeover and post-handback/expiry grace, and releases on cancel or expiry', async () => {
-    await browserTakeoverMigration.up(db);
-    await browserTakeoverStopKindMigration.up(db);
-    const t0 = new Date('2026-12-08T10:00:00.000Z');
-    const graceEnd = new Date(t0.getTime() + 120_000).toISOString();
+  it('upgrades a populated DB with legacy watches, cancels legacy recipe/Resy watches with a principal notice, and drops retired tables cleanly', async () => {
+    const now = '2026-12-13T10:00:00.000Z';
+    const preCleanup = getRegisteredMigrations().filter((m) => m.name !== browserLegacyCleanupMigration.name);
+    await runMigrations(db, preCleanup);
 
+    await db.run(`INSERT INTO agent_groups (id, name, folder, created_at) VALUES ('main', 'Main', 'main', ?)`, now);
+    const coordinator = new ErrandControlCoordinator(db);
+    await coordinator.createErrand({
+      id: 'errand-legacy-1',
+      threadId: 'thread-legacy-1',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Resy watch',
+      goal: 'Watch table',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+    });
+
+    // Seed one active Resy watch (retired) and one generic watch (preserved).
     await db.run(
-      `INSERT INTO gws_ea_browser_challenge_stops
-       (id, job_id, site, url, fallback_url, document_loader, status, takeover_id, leased_sites_json, created_at, activated_at, expires_at)
-       VALUES ('stop-1', 'job-1', 'shop.example', 'https://shop.example/c', 'https://shop.example/c', 'l1', 'active', 'tok-1', '["shop.example"]', ?, ?, '2026-12-08T10:10:00.000Z')`,
-      t0.toISOString(),
-      t0.toISOString(),
+      `INSERT INTO gws_ea_browser_watches
+       (id, job_id, site, address, bounds_json, status, created_at, updated_at, next_check_at)
+       VALUES
+       ('watch-resy-1', 'errand-legacy-1', 'resy.com', 'https://resy.com/cities/ny/venue', '{}', 'armed', ?, ?, ?),
+       ('watch-generic-1', 'errand-legacy-1', 'tickets.example', 'https://tickets.example/show', '{}', 'armed', ?, ?, ?)`,
+      now,
+      now,
+      now,
+      now,
+      now,
+      now,
     );
-    expect(await store.hasTakeoverPageHold('job-1', t0)).toBe(true);
 
-    // Non-grace terminal outcomes release the hold immediately.
-    for (const status of ['open', 'unavailable', 'superseded', 'cancelled', 'withdrawn', 'disconnected'] as const) {
-      await db.run(
-        'UPDATE gws_ea_browser_challenge_stops SET status = ?, grace_until = ? WHERE id = ?',
-        status,
-        graceEnd,
-        'stop-1',
-      );
-      expect(await store.hasTakeoverPageHold('job-1', t0)).toBe(false);
+    await browserLegacyCleanupMigration.up(db);
+
+    for (const table of RETIRED_TABLES) {
+      expect(await db.hasTable(table), table).toBe(false);
     }
+    const resyWatch = await db.get<{ status: string }>(
+      "SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-resy-1'",
+    );
+    const genericWatch = await db.get<{ status: string }>(
+      "SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-generic-1'",
+    );
+    expect(resyWatch?.status).toBe('cancelled');
+    expect(genericWatch?.status).toBe('armed');
 
-    // handed_back and expired hold the page only while grace_until > now.
-    for (const status of ['handed_back', 'expired'] as const) {
-      await db.run(
-        'UPDATE gws_ea_browser_challenge_stops SET status = ?, grace_until = ? WHERE id = ?',
-        status,
-        graceEnd,
-        'stop-1',
-      );
-      expect(await store.hasTakeoverPageHold('job-1', new Date(t0.getTime() + 119_999))).toBe(true);
-      expect(await store.hasTakeoverPageHold('job-1', new Date(t0.getTime() + 120_000))).toBe(false);
-    }
+    const notice = await db.get<{ event_key: string; outcome_json: string }>(
+      "SELECT event_key, outcome_json FROM gws_ea_browser_watch_notices WHERE watch_id = 'watch-resy-1'",
+    );
+    expect(notice?.event_key).toBe('legacy_watch_upgrade_cancelled');
+    expect(notice?.outcome_json).toContain('legacy_watch_retired');
 
-    // Cancelled job never holds the page even if grace or active row remains.
-    await db.run("UPDATE gws_ea_browser_jobs SET cancelled = 1 WHERE id = 'job-1'");
-    await db.run("UPDATE gws_ea_browser_challenge_stops SET status = 'active' WHERE id = 'stop-1'");
-    expect(await store.hasTakeoverPageHold('job-1', t0)).toBe(false);
+    const store = new BrowserStore(db);
+    expect(await store.getJob('errand-legacy-1')).toMatchObject({
+      id: 'errand-legacy-1',
+      thread_id: 'thread-legacy-1',
+      cancelled: 0,
+    });
+    expect(await db.all('PRAGMA foreign_key_check')).toEqual([]);
   });
 });

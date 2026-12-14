@@ -25,6 +25,7 @@ vi.mock('./fill.js', async (original) => ({
 }));
 import { closeDb, createAgentGroup, getDb, initTestDb, runMigrations } from '../../db/index.js';
 import { BrowserStore } from './db.js';
+import { SiteLeaseStore } from './leases.js';
 import {
   answerSignInReply,
   registerSignInMailDelivery,
@@ -39,7 +40,7 @@ import {
 } from './sign-in-mail.js';
 import { bindBrowserSecretFields, fillBoundBrowserSecrets, type BoundBrowserSecretFields } from './fill.js';
 import { observePage, type PinnedBrowserRef } from './observe.js';
-import { pageHasSecret } from './page-privacy.js';
+import { pageHasSecret, pageSecretHooks } from './page-privacy.js';
 import type { BrowserExecutionContext } from './actions.js';
 import { getDeliveryAction } from '../../delivery.js';
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
@@ -70,6 +71,7 @@ beforeEach(async () => {
   useAvailableBrowser();
   const logins = testLoginStore(`${root}/browser`);
   vi.spyOn(loginStoreModule, 'getLoginStore').mockResolvedValue(logins.store);
+  vi.spyOn(pageSecretHooks, 'readPageSecretValues').mockResolvedValue([]);
   vi.stubEnv('GWS_EA_BROWSER_ROOT', `${root}/missing-${randomUUID()}.json`);
   await runMigrations(await initTestDb());
   await getDb().run(
@@ -86,6 +88,21 @@ beforeEach(async () => {
     agent_provider: null,
     created_at: new Date().toISOString(),
   });
+  const seededAt = new Date().toISOString();
+  await createAgentGroup({
+    id: 'main',
+    name: 'Main',
+    folder: 'main',
+    agent_provider: null,
+    created_at: seededAt,
+  });
+  await getDb().run(
+    `INSERT OR REPLACE INTO gws_ea_browser_errands
+     (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+     VALUES ('job', 'system:a2a:main:job', 'main', 'Sign-in mail test', 'Sign in', 'assistant', '{"spend":{"mode":"none"},"effects":["navigate","fill"]}', ?, ?)`,
+    seededAt,
+    seededAt,
+  );
   await getDb().run(
     'UPDATE gws_ea_profile SET external_email_agent_group_id = ? WHERE singleton = 1',
     'external-email',
@@ -716,8 +733,33 @@ describe('a signup waiting for its email verification', () => {
   });
 });
 
-// These fake pages have no native DOM; Chrome suites exercise collection. Keep actual taint and redaction.
-vi.mock('./control-facts.js', async (original) => ({
-  ...(await original<typeof import('./control-facts.js')>()),
-  readPageSecretValues: vi.fn(async () => []),
-}));
+it('refuses executeSignInCode with forbidden when errand identity is unresolved, wrong_identity for principal/guest, and site_busy on initial lease conflict', async () => {
+  const f = fixture();
+  // Unresolved identity throws forbidden matching withCredentialPageGuard.
+  await getDb().run("DELETE FROM gws_ea_browser_errands WHERE id = 'job'");
+  await expect(executeSignInCode(f.context, start)).rejects.toMatchObject({
+    code: 'forbidden',
+    message: 'Could not verify the errand account context; credential action refused.',
+  });
+
+  // Principal and guest identities return wrong_identity.
+  const at = new Date().toISOString();
+  for (const identityContext of ['principal', 'guest'] as const) {
+    await getDb().run(
+      `INSERT OR REPLACE INTO gws_ea_browser_errands
+       (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+       VALUES ('job', 'system:a2a:main:job', 'main', 'Sign-in mail test', 'Sign in', ?, '{}', ?, ?)`,
+      identityContext,
+      at,
+      at,
+    );
+    expect(await executeSignInCode(f.context, start)).toMatchObject({ status: 'wrong_identity' });
+  }
+
+  // Assistant identity returns site_busy when another assistant errand already holds the site lease.
+  await getDb().run("UPDATE gws_ea_browser_errands SET identity_context = 'assistant' WHERE id = 'job'");
+  await new SiteLeaseStore(getDb()).acquire('other-assistant-job', 'https://www.shop.example/', 'assistant');
+  expect(await executeSignInCode(f.context, start)).toEqual({ status: 'site_busy' });
+});
+
+// Isolated secret scans are stubbed in beforeEach because fake pages have no real DOM.

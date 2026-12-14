@@ -140,10 +140,14 @@ describe.each(['look-back', 'look-ahead'])('%s enforced tool limits', (role) => 
     'chat_reach_out',
     'send_message',
     'browser',
-    'purchase',
+    'pay',
+    'fill_credentials',
+    'watch_page',
+    'start_browser_errand',
+    'manage_browser_errand',
+    'settle_browser_hold',
     'open',
     'observe',
-    'run_recipe',
   ])('refuses %s', async (tool) => {
     const { pre } = await hooks(role);
     expect(await pre(input(`mcp__nanoclaw__${tool}`, role))).toMatchObject(denied);

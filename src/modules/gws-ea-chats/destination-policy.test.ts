@@ -26,7 +26,11 @@ import { resolveSession, withExistingMailboxSession } from '../../session-manage
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { routeAgentMessage } from '../agent-to-agent/agent-route.js';
 import { reconcileBrowserGroup } from '../gws-ea-browser/reconcile.js';
-import { BrowserStore } from '../gws-ea-browser/db.js';
+import {
+  configureBrowserDelegateHooks,
+  handleErrandReport,
+  handleStartBrowserErrand,
+} from '../gws-ea-browser/delegate.js';
 import { useAvailableBrowser } from '../gws-ea-browser/testing/browser-runtime.js';
 import { configureBrowserAccess } from '../gws-ea-browser/testing/browser-access.js';
 import { useFakeGateway } from '../gws-ea-sealed-gateway/testing/fake-gateway.js';
@@ -69,8 +73,10 @@ beforeEach(async () => {
   );
   source = (await resolveSession('job', 'trip', null, 'shared')).session;
   other = (await resolveSession('other', null, null, 'agent-shared')).session;
+  configureBrowserDelegateHooks({ wakeSession: async () => true });
 });
 afterEach(async () => {
+  configureBrowserDelegateHooks({});
   await closeDb();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
@@ -110,33 +116,71 @@ it('preserves explicit job browser delegation, source-bound untrusted replies an
   const policy = `${ROOT}/browser`;
   await configureBrowserAccess(policy, ['job', 'other']);
   await reconcileBrowserGroup();
-  await routeAgentMessage(send('job-errand', 'browser', 'new'), source);
-  await routeAgentMessage(send('other-errand', 'browser', 'new'), other);
+  await expect(routeAgentMessage(send('raw', 'browser', 'new'), source)).rejects.toThrow(
+    'gws-ea-browser:typed-delegation-only',
+  );
+  const jobStarted = await handleStartBrowserErrand(
+    {
+      title: 'Job schedule lookup',
+      goal: 'Check the public schedule.',
+      identity_context: 'guest',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    },
+    source,
+  );
+  const otherStarted = await handleStartBrowserErrand(
+    {
+      title: 'Other schedule lookup',
+      goal: 'Check the public schedule.',
+      identity_context: 'guest',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    },
+    other,
+  );
   const errands = await getDb().all<Session>(
     "SELECT * FROM sessions WHERE agent_group_id='browser' ORDER BY thread_id",
   );
-  const jobErrand = errands.find((session) => session.thread_id?.startsWith('system:a2a:job:'));
-  const otherErrand = errands.find((session) => session.thread_id?.startsWith('system:a2a:other:'));
+  const jobErrand = errands.find((session) => session.thread_id === jobStarted.thread_id);
+  const otherErrand = errands.find((session) => session.thread_id === otherStarted.thread_id);
   if (!jobErrand || !otherErrand) throw new Error('Missing native errand sessions');
-  await new BrowserStore().jobForSession(jobErrand);
-  await new BrowserStore().jobForSession(otherErrand);
-  await expect(routeAgentMessage(send('foreign-report', 'other'), jobErrand)).rejects.toThrow('errand-reports');
-  const requestId = messages(jobErrand)[0]?.id;
-  if (!requestId) throw new Error('Missing delivered native errand');
-  await routeAgentMessage({ ...send('job-report', 'job'), in_reply_to: requestId }, jobErrand);
+  await expect(routeAgentMessage(send('foreign-report', 'other'), jobErrand)).rejects.toThrow(
+    'gws-ea-browser:typed-delegation-only',
+  );
+  await handleErrandReport({ status: 'update', summary: 'Public schedule checked.' }, jobErrand);
   expect(messages(source)[0]?.content).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+  expect(messages(other)).toEqual([]);
   await configureBrowserAccess(policy, ['other']);
   await reconcileBrowserGroup();
   expect(
-    await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE thread_id = ?', jobErrand.thread_id),
-  ).toEqual({ cancelled: 1 });
+    await getDb().get('SELECT controller FROM gws_ea_browser_errands WHERE thread_id = ?', jobErrand.thread_id),
+  ).toEqual({ controller: 'cancelled' });
   expect(
-    await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE thread_id = ?', otherErrand.thread_id),
-  ).toEqual({ cancelled: 0 });
+    await getDb().get('SELECT controller FROM gws_ea_browser_errands WHERE thread_id = ?', otherErrand.thread_id),
+  ).toEqual({ controller: 'agent' });
   expect(
     await getDb().get("SELECT * FROM agent_destinations WHERE agent_group_id='job' AND target_id='browser'"),
   ).toBeUndefined();
-  await expect(routeAgentMessage(send('revoked', 'browser', 'new'), source)).rejects.toThrow();
-  await expect(routeAgentMessage(send('still-granted', 'browser', 'new'), other)).resolves.toBeUndefined();
+  await expect(
+    handleStartBrowserErrand(
+      {
+        title: 'Revoked schedule lookup',
+        goal: 'Check the public schedule.',
+        identity_context: 'guest',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      source,
+    ),
+  ).rejects.toThrow();
+  await expect(
+    handleStartBrowserErrand(
+      {
+        title: 'Still granted schedule lookup',
+        goal: 'Check the public schedule.',
+        identity_context: 'guest',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      other,
+    ),
+  ).resolves.toMatchObject({ status: 'started' });
   expect((await getSession(otherErrand.id))?.status).toBe('active');
 });

@@ -93,8 +93,3 @@ export async function signInAddress(current: string): Promise<string | undefined
   const held = current.trim().toLowerCase();
   return mailbox(held) === mailbox(alias) ? held : alias;
 }
-
-/** Null until gws-ea records the alias the operator confirmed. */
-export async function assistantWebAddress(): Promise<string | null> {
-  return (await webIdentity()).alias;
-}

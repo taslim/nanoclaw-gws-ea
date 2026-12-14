@@ -2,22 +2,30 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
+import '../gws-ea-profile/index.js';
 import { BrowserStore } from './db.js';
 import {
   ErrandControlCoordinator,
+  hasCancelRequested,
+  hasErrandCredentialFilled,
+  mergeErrandFactsJson,
   parseErrandMandate,
   validateBrowserErrandMandate,
   type BrowserErrandMandate,
   type CreateErrandInput,
 } from './errands.js';
 import {
+  browserDisclosuresMigration,
+  browserErrandFkRepointMigration,
   browserErrandsMigration,
+  browserLegacyCleanupMigration,
   browserPaymentIntentsMigration,
   browserPurchaseMigration,
   browserQueueMigration,
   browserSiteLeasesMigration,
   browserSiteLeasesProfileMigration,
   browserWatchAddressMigration,
+  browserWatchOverhaulMigration,
   browserWatchRegionMigration,
   browserWatchReleaseMigration,
   browserWatchesMigration,
@@ -89,12 +97,16 @@ beforeEach(async () => {
   await browserSiteLeasesProfileMigration.up(db);
   await browserQueueMigration.up(db);
   await browserPurchaseMigration.up(db);
+  await browserDisclosuresMigration.up(db);
   await browserWatchesMigration.up(db);
   await browserWatchReleaseMigration.up(db);
   await browserWatchRegionMigration.up(db);
   await browserWatchAddressMigration.up(db);
   await browserPaymentIntentsMigration.up(db);
   await browserErrandsMigration.up(db);
+  await browserErrandFkRepointMigration.up(db);
+  await browserWatchOverhaulMigration.up(db);
+  await browserLegacyCleanupMigration.up(db);
   coordinator = new ErrandControlCoordinator(db);
 });
 
@@ -115,6 +127,17 @@ describe('browserErrandsMigration', () => {
 
     const now = '2026-12-13T10:00:00.000Z';
     await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'research',
+      name: 'research',
+      folder: 'research',
+      agent_provider: null,
+      created_at: now,
+    });
+    await db.run(
+      `UPDATE gws_ea_profile SET assistant_first_name = 'Juno', principal_first_name = 'Morgan', main_agent_group_id = 'main', updated_at = ? WHERE singleton = 1`,
+      now,
+    );
     await createSession({
       id: 'sess-active',
       agent_group_id: 'main',
@@ -137,10 +160,21 @@ describe('browserErrandsMigration', () => {
       last_active: now,
       created_at: now,
     });
+    await createSession({
+      id: 'sess-research',
+      agent_group_id: 'research',
+      messaging_group_id: null,
+      thread_id: 'system:a2a:research:legacy-3',
+      agent_provider: 'claude',
+      status: 'active',
+      container_status: 'idle',
+      last_active: now,
+      created_at: now,
+    });
 
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, cancel_requested, created_at, updated_at)
+       VALUES (?, ?, ?, 'main', 0, 1, ?, ?)`,
       'job-active',
       'system:a2a:main:legacy-1',
       'sess-active',
@@ -156,6 +190,15 @@ describe('browserErrandsMigration', () => {
       now,
       now,
     );
+    await db.run(
+      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
+       VALUES (?, ?, ?, 'research', 0, ?, ?)`,
+      'job-non-main',
+      'system:a2a:research:legacy-3',
+      'sess-research',
+      now,
+      now,
+    );
 
     await browserErrandsMigration.up(db);
 
@@ -165,6 +208,7 @@ describe('browserErrandsMigration', () => {
     const migrated = new ErrandControlCoordinator(db);
     const active = await migrated.getErrand('job-active');
     const cancelled = await migrated.getErrand('job-cancelled');
+    const nonMain = await migrated.getErrand('job-non-main');
     expect(active).toMatchObject({
       id: 'job-active',
       thread_id: 'system:a2a:main:legacy-1',
@@ -172,10 +216,15 @@ describe('browserErrandsMigration', () => {
       control_epoch: 1,
       effect_state: 'none',
       identity_context: 'principal',
+      latest_facts_json: '{"cancel_requested":true}',
     });
     expect(cancelled).toMatchObject({
       id: 'job-cancelled',
       controller: 'cancelled',
+    });
+    expect(nonMain).toMatchObject({
+      id: 'job-non-main',
+      identity_context: 'assistant',
     });
   });
 });
@@ -454,17 +503,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     if (!created.ok) return;
     const errandId = created.errand.id;
 
-    // Seed matching job + active pre-press Link payment intent.
+    // Seed matching active pre-press Link payment intent.
     const now = new Date().toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      errandId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
     await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
@@ -523,15 +563,6 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     const now = new Date().toISOString();
 
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      errandId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
          cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
@@ -542,8 +573,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     );
     await db.run(
       `INSERT INTO gws_ea_browser_watches (
-         id, job_id, site, address, bounds_json, status, created_at, updated_at, next_check_at
-       ) VALUES ('watch-1', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'armed', ?, ?, ?)`,
+         id, job_id, site, address, bounds_json, on_match, status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-1', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'wake_to_book', 'armed', ?, ?, ?)`,
       errandId,
       now,
       now,
@@ -624,16 +655,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
 
   it('stamps control_epoch on queued browser requests in BrowserStore', async () => {
     const main = await seedGroupsAndSession('req-epoch', { groupId: 'main' });
-    const now = new Date().toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      main.threadId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
+    const created = await coordinator.createErrand(baseCreate(main, { id: main.threadId }));
+    expect(created.ok).toBe(true);
     const store = new BrowserStore(db);
     const job = await store.getJob(main.threadId);
     const session = await db.get<{
@@ -952,15 +975,6 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     const now = new Date().toISOString();
 
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      errandId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
          cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
@@ -1135,7 +1149,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect(finishedFrozen.errand.effect_attempt_id).toMatch(/^eff-/u);
     const frozenProof = await coordinator.recordIndependentEffectProof(
       frozenErrand.errand.id,
-      { source: 'gmail_receipt', receipt_id: 'rcpt-frozen' },
+      { source: 'merchant_confirmation', reference: 'conf-frozen' },
       t0,
       {
         expectedEpoch: finishedFrozen.errand.control_epoch,
@@ -1194,7 +1208,7 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       (
         await coordinator.recordIndependentEffectProof(
           cancelFlag.errand.id,
-          { source: 'gmail_receipt', receipt_id: 'rcpt-cancel' },
+          { source: 'merchant_confirmation', reference: 'conf-cancel' },
           t0,
           {
             expectedEpoch: cancelledWithFlag.errand.control_epoch,
@@ -1218,28 +1232,19 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
 
   it('cancels armed watches and revokes pre-press intents on errands created without an explicit id when spend narrows to none', async () => {
     const main = await seedGroupsAndSession('generated-id-watch', { groupId: 'main' });
-    const created = await coordinator.createErrand(baseCreate(main));
+    const created = await coordinator.createErrand(baseCreate(main, { id: undefined }));
     expect(created.ok).toBe(true);
     if (!created.ok) return;
-    // Generated errand id differs from the thread_id used as browser job id.
+    // Generated errand id differs from the thread_id.
     expect(created.errand.id).toMatch(/^errand-/u);
     expect(created.errand.id).not.toBe(main.threadId);
 
     const now = new Date().toISOString();
     await db.run(
-      `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-       VALUES (?, ?, ?, 'main', 0, ?, ?)`,
-      main.threadId,
-      main.threadId,
-      main.sessionId,
-      now,
-      now,
-    );
-    await db.run(
       `INSERT INTO gws_ea_browser_watches (
-         id, job_id, site, address, bounds_json, status, created_at, updated_at, next_check_at
-       ) VALUES ('watch-thread-keyed', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'armed', ?, ?, ?)`,
-      main.threadId,
+         id, job_id, site, address, bounds_json, on_match, status, created_at, updated_at, next_check_at
+       ) VALUES ('watch-generated-id', ?, 'tix.africa', 'https://tix.africa/e', '{}', 'wake_to_book', 'armed', ?, ?, ?)`,
+      created.errand.id,
       now,
       now,
       now,
@@ -1248,8 +1253,8 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       `INSERT INTO gws_ea_browser_payment_intents (
          id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state,
          cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
-       ) VALUES ('pi-thread-keyed', ?, 'req-thread', 1, 'tix.africa', 'link', 'external', 'card', 'approved_ready', 0, 'idem-thread', '{}', '{}', '{}', ?, ?)`,
-      main.threadId,
+       ) VALUES ('pi-generated-id', ?, 'req-generated', 1, 'tix.africa', 'link', 'external', 'card', 'approved_ready', 0, 'idem-generated', '{}', '{}', '{}', ?, ?)`,
+      created.errand.id,
       now,
       now,
     );
@@ -1262,13 +1267,13 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     });
     expect(narrowed.ok).toBe(true);
     if (!narrowed.ok) return;
-    expect(narrowed.cancelledWatchIds).toEqual(['watch-thread-keyed']);
-    expect(narrowed.revokedIntentIds).toEqual(['pi-thread-keyed']);
+    expect(narrowed.cancelledWatchIds).toEqual(['watch-generated-id']);
+    expect(narrowed.revokedIntentIds).toEqual(['pi-generated-id']);
     expect(
-      await db.get<{ status: string }>("SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-thread-keyed'"),
+      await db.get<{ status: string }>("SELECT status FROM gws_ea_browser_watches WHERE id = 'watch-generated-id'"),
     ).toEqual({ status: 'cancelled' });
     expect(
-      await db.get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-thread-keyed'"),
+      await db.get<{ state: string }>("SELECT state FROM gws_ea_browser_payment_intents WHERE id = 'pi-generated-id'"),
     ).toEqual({ state: 'revoking' });
   });
 
@@ -1400,6 +1405,88 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     expect((await coordinator.getErrand(e2.errand.id))?.waiting_for_profile).toBe(1);
   });
 
+  it('fences disposeUnknownEffect by expectedAttemptId, withdraws open settle-hold approvals, and preserves host flags in latest_facts_json', async () => {
+    const main = await seedGroupsAndSession('attempt-fence', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main, { id: 'errand-attempt-fence' }));
+    if (!created.ok) throw new Error(created.message);
+
+    // Preserve cancel_requested and credential_filled across recordErrandReport and completeErrand.
+    await coordinator.markCredentialFilled(created.errand.id);
+    await db.run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true, credential_filled: true }),
+      created.errand.id,
+    );
+    await coordinator.recordErrandReport({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'update', summary: 'Working' }),
+      factsJson: JSON.stringify({ step: 1, cancel_requested: false, credential_filled: false }),
+    });
+    expect(JSON.parse((await coordinator.getErrand(created.errand.id))!.latest_facts_json!)).toEqual({
+      step: 1,
+      cancel_requested: true,
+      credential_filled: true,
+    });
+
+    // markEffectUnknown assigns a distinct effect_attempt_id; disposeUnknownEffect enforces expectedAttemptId and detaches open cards.
+    const u1 = await coordinator.markEffectUnknown(created.errand.id, 'commit_timeout_1');
+    if (!u1.ok) throw new Error(u1.reason);
+    const attempt1 = u1.errand.effect_attempt_id!;
+    expect(attempt1).toMatch(/^eff-/u);
+
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO pending_approvals (approval_id, request_id, action, payload, created_at, status, title, options_json)
+       VALUES ('appr-stale-1', 'req-stale-1', 'browser_settle_hold', ?, ?, 'pending', 'Confirm?', '[]')`,
+      JSON.stringify({
+        errandId: created.errand.id,
+        disposition: 'confirm_not_placed',
+        expectedEpoch: u1.errand.control_epoch,
+        effectAttemptId: attempt1,
+      }),
+      now,
+    );
+
+    expect(
+      await coordinator.disposeUnknownEffect(
+        created.errand.id,
+        u1.errand.control_epoch,
+        'did_not_submit',
+        new Date(),
+        undefined,
+        { expectedAttemptId: 'eff-wrong' },
+      ),
+    ).toEqual({ ok: false, reason: 'stale_attempt' });
+
+    const disposed = await coordinator.disposeUnknownEffect(
+      created.errand.id,
+      u1.errand.control_epoch,
+      'did_not_submit',
+      new Date(),
+      { approval_id: 'appr-live-1' },
+      { expectedAttemptId: attempt1 },
+    );
+    expect(disposed.ok).toBe(true);
+    if (disposed.ok) {
+      expect(disposed.withdrawnSettleApprovals?.map((row) => row.approval_id)).toEqual(['appr-stale-1']);
+    }
+    expect(
+      await db.get('SELECT approval_id FROM pending_approvals WHERE approval_id = ?', 'appr-stale-1'),
+    ).toBeUndefined();
+
+    const completed = await coordinator.completeErrand({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'completed', summary: 'Done' }),
+      factsJson: JSON.stringify({ confirmation: 'OK-1', cancel_requested: false }),
+    });
+    expect(completed.ok).toBe(true);
+    expect(JSON.parse((await coordinator.getErrand(created.errand.id))!.latest_facts_json!)).toEqual({
+      confirmation: 'OK-1',
+      cancel_requested: true,
+      credential_filled: true,
+    });
+  });
+
   it('returns stale_epoch without appending events when recordPrincipalInteraction matches zero rows', async () => {
     const main = await seedGroupsAndSession('record-zero-rows', { groupId: 'main' });
     const t0 = new Date('2026-12-14T11:00:00.000Z');
@@ -1502,5 +1589,421 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       spend: { mode: 'none' },
       effects: ['navigate'],
     });
+  });
+
+  it('strips agent-supplied cancel_requested and credential_filled flags from mergeErrandFactsJson and recordErrandReport', async () => {
+    expect(
+      mergeErrandFactsJson(null, JSON.stringify({ step: 1, cancel_requested: true, credential_filled: true })),
+    ).toBe(JSON.stringify({ step: 1 }));
+    expect(
+      mergeErrandFactsJson(
+        JSON.stringify({ credential_filled: true }),
+        JSON.stringify({ step: 2, cancel_requested: true, credential_filled: false }),
+      ),
+    ).toBe(JSON.stringify({ step: 2, credential_filled: true }));
+    expect(
+      mergeErrandFactsJson(
+        JSON.stringify({ cancel_requested: true }),
+        JSON.stringify({ step: 3, cancel_requested: false, credential_filled: true }),
+      ),
+    ).toBe(JSON.stringify({ step: 3, cancel_requested: true }));
+
+    const main = await seedGroupsAndSession('strip-host-flags', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main, { id: 'errand-strip-host-flags' }));
+    if (!created.ok) throw new Error(created.message);
+
+    await coordinator.recordErrandReport({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'update', summary: 'Forged cancel flag' }),
+      factsJson: JSON.stringify({ step: 1, cancel_requested: true, credential_filled: true }),
+    });
+    const after = (await coordinator.getErrand(created.errand.id))!;
+    expect(hasCancelRequested(after.latest_facts_json)).toBe(false);
+    expect(hasErrandCredentialFilled(after.latest_facts_json)).toBe(false);
+    expect(JSON.parse(after.latest_facts_json!)).toEqual({ step: 1 });
+  });
+
+  it('allows disposeUnknownEffect on a cancelled errand with unknown effect while rejecting terminal errands without unknown effect', async () => {
+    const mainA = await seedGroupsAndSession('dispose-cancelled-a', { groupId: 'main' });
+    const mainB = await seedGroupsAndSession('dispose-cancelled-b', { groupId: 'main' });
+    const mainC = await seedGroupsAndSession('dispose-cancelled-c', { groupId: 'main' });
+    const createdA = await coordinator.createErrand(
+      baseCreate(mainA, { id: 'errand-cancelled-unknown-a', threadId: 'thr-cancelled-unknown-a' }),
+    );
+    if (!createdA.ok) throw new Error(createdA.message);
+
+    // Cancel errand A, then mark effect unknown (as happens when provider reconciliation reports alreadySubmitted).
+    const cancelledA = await coordinator.cancelErrand({
+      errandId: createdA.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+    });
+    expect(cancelledA.ok).toBe(true);
+    if (!cancelledA.ok) return;
+
+    // Without unknown effect, disposing a cancelled errand is rejected.
+    expect(
+      await coordinator.disposeUnknownEffect(createdA.errand.id, cancelledA.errand.control_epoch, 'did_not_submit'),
+    ).toEqual({ ok: false, reason: 'invalid_state' });
+
+    const markedA = await coordinator.markEffectUnknown(
+      createdA.errand.id,
+      'errand_cancelled_after_provider_settlement',
+      { intentId: 'pi-settled-a' },
+    );
+    expect(markedA.ok).toBe(true);
+    if (!markedA.ok) return;
+
+    // Disposing did_not_submit clears effect_state and keeps controller='cancelled' (never returns to 'agent').
+    const clearedA = await coordinator.disposeUnknownEffect(
+      createdA.errand.id,
+      markedA.errand.control_epoch,
+      'did_not_submit',
+      new Date(),
+      undefined,
+      { expectedAttemptId: 'pi-settled-a' },
+    );
+    expect(clearedA.ok).toBe(true);
+    if (clearedA.ok) {
+      expect(clearedA.errand.controller).toBe('cancelled');
+      expect(clearedA.errand.effect_state).toBe('none');
+      expect(clearedA.errand.effect_attempt_id).toBeNull();
+      expect(clearedA.errand.effect_proof_json).toBeNull();
+    }
+
+    // Errand B: cancelled + marked unknown -> already_submitted confirms effect while preserving controller='cancelled'.
+    const createdB = await coordinator.createErrand(
+      baseCreate(mainB, { id: 'errand-cancelled-unknown-b', threadId: 'thr-cancelled-unknown-b' }),
+    );
+    if (!createdB.ok) throw new Error(createdB.message);
+    const cancelledB = await coordinator.cancelErrand({
+      errandId: createdB.errand.id,
+      callerAgentGroupId: 'main',
+      isPrincipal: true,
+    });
+    expect(cancelledB.ok).toBe(true);
+    if (!cancelledB.ok) return;
+    const markedB = await coordinator.markEffectUnknown(
+      createdB.errand.id,
+      'errand_cancelled_after_provider_settlement',
+      { intentId: 'pi-settled-b' },
+    );
+    expect(markedB.ok).toBe(true);
+    if (!markedB.ok) return;
+
+    const confirmedB = await coordinator.disposeUnknownEffect(
+      createdB.errand.id,
+      markedB.errand.control_epoch,
+      'already_submitted',
+      new Date(),
+      { source: 'principal_approval', approval_id: 'appr-settled-b' },
+      { expectedAttemptId: 'pi-settled-b' },
+    );
+    expect(confirmedB.ok).toBe(true);
+    if (confirmedB.ok) {
+      expect(confirmedB.errand.controller).toBe('cancelled');
+      expect(confirmedB.errand.effect_state).toBe('confirmed');
+      expect(confirmedB.errand.control_epoch).toBe(markedB.errand.control_epoch + 1);
+      expect(JSON.parse(confirmedB.errand.effect_proof_json!)).toEqual({
+        source: 'principal_approval',
+        approval_id: 'appr-settled-b',
+      });
+    }
+
+    // Completed errand without unknown effect remains rejected.
+    const createdC = await coordinator.createErrand(
+      baseCreate(mainC, { id: 'errand-completed-clean', threadId: 'thr-completed-clean' }),
+    );
+    if (!createdC.ok) throw new Error(createdC.message);
+    const completedC = await coordinator.completeErrand({
+      errandId: createdC.errand.id,
+      reportJson: JSON.stringify({ status: 'completed', summary: 'Done' }),
+    });
+    expect(completedC.ok).toBe(true);
+    if (!completedC.ok) return;
+    expect(
+      await coordinator.disposeUnknownEffect(createdC.errand.id, completedC.errand.control_epoch, 'already_submitted'),
+    ).toEqual({ ok: false, reason: 'invalid_state' });
+  });
+
+  it('preserves principal_profile_lease on already_submitted disposal while deferred teardown is draining', async () => {
+    const main = await seedGroupsAndSession('dispose-deferred-lease', { groupId: 'main' });
+    const t0 = new Date('2026-12-14T11:00:00.000Z');
+    const t1 = new Date('2026-12-14T11:01:00.000Z');
+    const t2 = new Date('2026-12-14T11:02:00.000Z');
+    const e1 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-deferred-dispose-1',
+        threadId: 'thr-deferred-dispose-1',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    const e2 = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-deferred-dispose-2',
+        threadId: 'thr-deferred-dispose-2',
+        browserSessionId: null,
+        identityContext: 'principal',
+        now: t0,
+      }),
+    );
+    if (!e1.ok || !e2.ok) throw new Error('expected created errands');
+
+    const claimed = await coordinator.requestTakeControl(e1.errand.id, 1, t0);
+    if (!claimed.ok) throw new Error(claimed.reason);
+    await coordinator.markInputDrained(e1.errand.id, t0);
+    const confirmed = await coordinator.confirmPrincipalControl(e1.errand.id, claimed.errand.control_epoch, {
+      now: t0,
+    });
+    if (!confirmed.ok) throw new Error(confirmed.reason);
+
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    const deferredFinish = await coordinator.handbackFinished(e1.errand.id, confirmed.errand.control_epoch, t0, {
+      possibleSubmission: true,
+      deferTeardown: true,
+    });
+    expect(deferredFinish.ok).toBe(true);
+    if (!deferredFinish.ok) return;
+    expect(deferredFinish.errand.input_draining).toBe(1);
+    expect(deferredFinish.errand.principal_profile_lease).toBe('principal');
+    expect(deferredFinish.errand.effect_state).toBe('unknown');
+
+    const disposed = await coordinator.disposeUnknownEffect(
+      e1.errand.id,
+      deferredFinish.errand.control_epoch,
+      'already_submitted',
+      t1,
+      { source: 'principal_approval', approval_id: 'appr-deferred-dispose-1' },
+      { expectedAttemptId: deferredFinish.errand.effect_attempt_id! },
+    );
+    expect(disposed.ok).toBe(true);
+    if (!disposed.ok) return;
+    expect(disposed.errand.controller).toBe('completed');
+    expect(disposed.errand.effect_state).toBe('confirmed');
+    expect(disposed.errand.input_draining).toBe(1);
+    expect(disposed.errand.principal_profile_lease).toBe('principal');
+    expect(disposed.releasedWaitingErrandIds).toEqual([]);
+    expect((await coordinator.listPendingTerminalTeardowns()).map((r) => r.id)).toContain(e1.errand.id);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: false, reason: 'waiting_for_profile', leaseHolderErrandId: e1.errand.id });
+
+    const finalized = await coordinator.completeTerminalTeardown(e1.errand.id, t2);
+    expect(finalized.ok).toBe(true);
+    if (!finalized.ok) return;
+    expect(finalized.errand.input_draining).toBe(0);
+    expect(finalized.errand.principal_profile_lease).toBeNull();
+    expect(finalized.releasedWaitingErrandIds).toEqual([e2.errand.id]);
+    expect(
+      await coordinator.admit({ errandId: e2.errand.id, expectedEpoch: 1, actor: 'agent', effect: 'navigate' }),
+    ).toMatchObject({ admitted: true });
+  });
+
+  it('re-arms the unknown barrier when a later distinct watch booking or payment goes unconfirmed after an earlier confirmation', async () => {
+    const main = await seedGroupsAndSession('multi-watch-unknown', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-multi-watch-unknown',
+        threadId: 'thr-multi-watch-unknown',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 10000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    // 1. First watch booking confirms cleanly from effect_state = 'none'.
+    const confirmedFirst = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', watchId: 'watch-1', attemptId: 'req-1', reference: 'RES-1' },
+      new Date('2026-06-01T10:00:00.000Z'),
+      { allowFromNone: true },
+    );
+    expect(confirmedFirst.ok).toBe(true);
+    if (!confirmedFirst.ok) return;
+    expect(confirmedFirst.errand.effect_state).toBe('confirmed');
+
+    // A stale duplicate markEffectUnknown for the same confirmed watch booking stays confirmed.
+    const dupUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'late_duplicate',
+      { watchId: 'watch-1', attemptId: 'req-1' },
+      new Date('2026-06-01T10:00:01.000Z'),
+    );
+    expect(dupUnknown.ok).toBe(true);
+    if (!dupUnknown.ok) return;
+    expect(dupUnknown.errand.effect_state).toBe('confirmed');
+
+    // 2. A later distinct watch booking goes unconfirmed -> restores effect_state = 'unknown' and records prior proof.
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
+       VALUES ('watch-2', ?, 'unknown', 'req-2', 'req-2', '2026-06-01T10:01:00.000Z', '2026-06-01T10:01:00.000Z')`,
+      errandId,
+    );
+    const secondUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'watch_booking_unconfirmed',
+      { watchId: 'watch-2', attemptId: 'req-2' },
+      new Date('2026-06-01T10:01:05.000Z'),
+    );
+    expect(secondUnknown.ok).toBe(true);
+    if (!secondUnknown.ok) return;
+    expect(secondUnknown.errand.effect_state).toBe('unknown');
+    expect(secondUnknown.errand.effect_attempt_id).toBe('req-2');
+
+    const events = await coordinator.listEvents(errandId);
+    const lastUnknownEvent = [...events].reverse().find((ev) => ev.kind === 'effect_marked_unknown');
+    expect(lastUnknownEvent).toBeDefined();
+    expect(JSON.parse(lastUnknownEvent!.payload_json)).toMatchObject({
+      reason: 'watch_booking_unconfirmed',
+      watchId: 'watch-2',
+      effect_attempt_id: 'req-2',
+      prior_confirmed_proof: { source: 'page', watchId: 'watch-1', attemptId: 'req-1', reference: 'RES-1' },
+    });
+
+    // Commit effects and completion are blocked while effect_state / watch claim is unknown.
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: false,
+      reason: 'effect_outcome_unknown',
+    });
+    expect(
+      await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'payment_commit', effect: 'pay_via_pay_tool' }),
+    ).toMatchObject({ admitted: false, reason: 'effect_outcome_unknown' });
+    expect(await coordinator.completeErrand({ errandId, reportJson: '{}' })).toEqual({
+      ok: false,
+      reason: 'effect_outcome_unknown',
+    });
+
+    // 3. Disposing the unknown effect as did_not_submit clears both effect_state and the matching watch claim.
+    const disposed = await coordinator.disposeUnknownEffect(
+      errandId,
+      1,
+      'did_not_submit',
+      new Date('2026-06-01T10:02:00.000Z'),
+      undefined,
+      { expectedAttemptId: 'req-2' },
+    );
+    expect(disposed.ok).toBe(true);
+    const claimRow = await db.get<{ state: string }>(
+      "SELECT state FROM gws_ea_browser_watch_claims WHERE watch_id = 'watch-2'",
+    );
+    expect(claimRow?.state).toBe('available');
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: true,
+    });
+  });
+
+  it('blocks commit admission and errand completion whenever a watch claim is committing or unknown even if effect_state is confirmed', async () => {
+    const main = await seedGroupsAndSession('watch-claim-barrier', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-watch-claim-barrier',
+        threadId: 'thr-watch-claim-barrier',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', watchId: 'watch-a', attemptId: 'req-a', reference: 'RES-A' },
+      new Date('2026-06-01T11:00:00.000Z'),
+      { allowFromNone: true },
+    );
+    await db.run(
+      `INSERT INTO gws_ea_browser_watch_claims (watch_id, errand_id, state, attempt_id, request_id, commit_started_at, updated_at)
+       VALUES ('watch-b', ?, 'unknown', 'req-b', 'req-b', '2026-06-01T11:01:00.000Z', '2026-06-01T11:01:00.000Z')`,
+      errandId,
+    );
+
+    // Non-commit read/navigation effects remain allowed for reconciliation, while commit effects and completion stay blocked.
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'navigate' })).toMatchObject({
+      admitted: true,
+    });
+    expect(await coordinator.admit({ errandId, expectedEpoch: 1, actor: 'agent', effect: 'book' })).toMatchObject({
+      admitted: false,
+      reason: 'effect_outcome_unknown',
+    });
+    expect(await coordinator.completeErrand({ errandId, reportJson: '{}' })).toEqual({
+      ok: false,
+      reason: 'effect_outcome_unknown',
+    });
+  });
+
+  it('refuses unfenced allowFromNone proof when a concurrent newer attempt has placed the errand in unknown', async () => {
+    const main = await seedGroupsAndSession('allow-from-none-fence', { groupId: 'main' });
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'err-allow-from-none-fence',
+        threadId: 'thr-allow-from-none-fence',
+        identityContext: 'assistant',
+        mandate: {
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 5000 },
+          effects: ['navigate', 'book', 'pay_via_pay_tool'],
+        },
+      }),
+    );
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const errandId = created.errand.id;
+
+    // A newer attempt transitions effect_state from 'none' -> 'unknown'.
+    const markedUnknown = await coordinator.markEffectUnknown(
+      errandId,
+      'newer_attempt_unconfirmed',
+      { intentId: 'intent-newer' },
+      new Date('2026-06-01T12:00:00.000Z'),
+    );
+    expect(markedUnknown.ok).toBe(true);
+    if (!markedUnknown.ok) return;
+    expect(markedUnknown.errand.effect_state).toBe('unknown');
+    expect(markedUnknown.errand.effect_attempt_id).toBe('intent-newer');
+
+    // A racing older proof initiated from 'none' ({ allowFromNone: true } without expectedEffectAttemptId) MUST be rejected.
+    const rejected = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-older', reference: 'ORD-OLD' },
+      new Date('2026-06-01T12:00:01.000Z'),
+      { allowFromNone: true },
+    );
+    expect(rejected).toEqual({ ok: false, reason: 'invalid_state' });
+
+    const stillUnknown = await coordinator.getErrand(errandId);
+    expect(stillUnknown?.effect_state).toBe('unknown');
+    expect(stillUnknown?.effect_attempt_id).toBe('intent-newer');
+
+    // Passing a mismatched expectedEffectAttemptId with allowFromNone also rejects as stale_attempt.
+    const stale = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-older', reference: 'ORD-OLD' },
+      new Date('2026-06-01T12:00:02.000Z'),
+      { allowFromNone: true, expectedEffectAttemptId: 'intent-older' },
+    );
+    expect(stale).toEqual({ ok: false, reason: 'stale_attempt' });
+
+    // Matching the active unknown attempt fence succeeds.
+    const confirmed = await coordinator.recordIndependentEffectProof(
+      errandId,
+      { source: 'page', intentId: 'intent-newer', reference: 'ORD-NEW' },
+      new Date('2026-06-01T12:00:03.000Z'),
+      { expectedEffectAttemptId: 'intent-newer' },
+    );
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) expect(confirmed.errand.effect_state).toBe('confirmed');
   });
 });

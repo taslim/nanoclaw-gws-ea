@@ -1,168 +1,230 @@
-import { classifyControlFacts, classifyNavigationUrl, defaultStopCause, pressesControl } from './control-policy.js';
+/**
+ * Lean, site-agnostic browser execution engine built on Playwright 1.64 native AI refs,
+ * vendored OSS bounded settling (`waitForCompletion` + `waitForStableDom`), Playwright MCP
+ * `ModalState`, single-transaction `ErrandControlCoordinator.admit()`, primitive-based
+ * Haiku alignment verification (`judge.ts`), explicit `tabs` management, and selective vision.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { errors, type ElementHandle, type Page } from 'playwright-core';
+
+import { invalidArgs } from '../../cli/delivery-action.js';
+import { isRecord } from '../../gws-ea/validation.js';
+import { sessionDir } from '../../session-manager.js';
+import {
+  BrowserExecutionError,
+  browserActionRefs,
+  type BrowserAction,
+  type BrowserActionData,
+  type BrowserActionEffectDecl,
+  type BrowserActionResult,
+  type BrowserBatch,
+  type BrowserBatchOptions,
+  type BrowserBatchResult,
+  type BrowserExecutionContext,
+  type BrowserQueuedAction,
+  type LeanBrowserOutcome,
+} from './actions.js';
+import { entryRefusal } from './authentication-signatures.js';
+import { browserAvailability } from './availability.js';
 import {
   beginBrowserDiagnosticAction,
   BROWSER_DIAGNOSTIC_RULES,
   captureBrowserDiagnosticRefusal,
   type BrowserHostRefusal,
 } from './diagnostics.js';
-import type { BrowserStopCause } from './operational-codes.js';
-import path from 'node:path';
-import { errors, type ElementHandle, type Page } from 'playwright-core';
-
-import { invalidArgs } from '../../cli/delivery-action.js';
-import { sessionDir } from '../../session-manager.js';
-import { isRecord } from '../../gws-ea/validation.js';
-import { BrowserActivationError } from './activation.js';
-import { freePressScope } from './authority.js';
-import {
-  activateControl,
-  BrowserSiteBusyError,
-  ensureBrowserNavigationGuard,
-  framesUnreadyStop,
-  registrableSite,
-  withBrowserJobNavigation,
-  type ActivationIntent,
-  type ActivationResult,
-  type BrowserNavigationGuard,
-} from './commit-classifier.js';
-import { readConfirmations, showsCharge, type ConfirmationEvidence } from './confirmation.js';
-import { BrowserConsentStop, consentStopsForAgent, type ConsentStopView } from './consent.js';
-import { settleCookieBanners } from './cookie-banners.js';
 import { addressFields, personalDataStop } from './disclosures.js';
-import { captureBrowserDownload, stageBrowserUpload, retainBrowserUpload } from './files.js';
-import type { PurchaseFacts } from './fingerprint.js';
-import type { FreePressAnswer, FreePressFacts } from './free-press.js';
-import { stopForUnapprovedCommit, type UnapprovedCommit } from './incidents.js';
+import {
+  BROWSER_ACTION_EFFECTS,
+  ErrandControlCoordinator,
+  hasErrandCredentialFilled,
+  type AdmitDenialReason,
+  type BrowserActionEffect,
+  type BrowserDecisionRow,
+  type BrowserErrandRow,
+  type BrowserIdentityContext,
+} from './errands.js';
+import { captureBrowserDownload, retainBrowserUpload, stageBrowserUpload } from './files.js';
+import {
+  buildActionMaterialFacts,
+  buildOneUseDecisionBinding,
+  captureElementSnapshot,
+  computeActionMaterialFactsDigest,
+  ConsecutiveVetoTracker,
+  PRINCIPAL_COMMIT_DECLARED_EFFECTS,
+  verifyBrowserActionAlignment,
+  verifyPinnedHandleWitness,
+  type BrowserActionPrimitive,
+  type OneUseDecisionBinding,
+  type PinnedHandleWitness,
+} from './judge.js';
 import { SiteLeaseStore } from './leases.js';
-import { nativeClick, NativeClickActionabilityError } from './native-click.js';
-import type { CoverMark } from './hit-test.js';
+import { ErrandFramesUnreadyError, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
 import {
   BrowserRefError,
-  browserStructureFacts,
-  coverRef,
   disposeBrowserRefs,
-  observePage,
-  observePageChanges,
-  observedPageText,
+  observeErrandPage,
   pinBrowserRefs,
   readBrowserRef,
-  hasBrowserChallenge,
-  isInteractiveChallenge,
   type BrowserRef,
+  type ErrandPageObservation,
+  type ObservationScreenshotReason,
   type PinnedBrowserRef,
 } from './observe.js';
-import { mainDocumentLoader, pageMayShowSecret, redactPageText, sanitizeBrowserUrl } from './page-privacy.js';
-import {
-  clearChallengeSuppression,
-  getSuppressedChallengeOutcome,
-  recordChallengeStop,
-  supersedeOpenChallengeStops,
-} from './takeover-store.js';
-import { browserAvailability } from './availability.js';
-
-import { browserOperationId, type BrowserOperationContext, type BrowserQueuedAction } from './actions.js';
-import {
-  reserveBrowserActionTrace,
-  withinBrowserRecordingBudget,
-  type BrowserActionTrace,
-  type BrowserRecipeStep,
-} from './recording.js';
-import {
-  isReadOnlyBrowserAction,
-  browserKeyboardSubmitTarget,
-  captureBrowserCommitTarget,
-  resolveObservedCommitTarget,
-  prepareBrowserActionFacts,
-  enrichBrowserActionFacts,
-  type BrowserActionControl,
-  type CapturedBrowserCommitTarget,
-} from './action-targets.js';
-import {
-  BrowserExecutionError,
-  browserActionRefs,
-  type BrowserAction,
-  type BrowserActionData,
-  type BrowserStopReason,
-  type BrowserActionResult,
-  type BrowserBatchResult,
-  type BrowserBatchOptions,
-  type BrowserBatch,
-  type BrowserChallengeStopView,
-  type BrowserCommitmentContinuation,
-} from './actions.js';
-import {
-  ControlFactsUnavailableError,
-  readPageControlFacts,
-  withSuppressedFormSubmit,
-  type ControlFacts,
-} from './control-facts.js';
-import { entryRefusal } from './authentication-signatures.js';
+import type { BrowserStopCause } from './operational-codes.js';
+import { sanitizeBrowserUrl } from './page-privacy.js';
+import { openErrandDecision } from './takeover-approval.js';
+import { attachModalController, toPublicModalState, type ModalStateEntry } from './vendor/modal-state.js';
+import { abortableDelay, settleAfterAction } from './vendor/settling.js';
 import { givenAddressStop } from './web-address.js';
-import { BrowserLocatorError, resolveLocator } from './locators.js';
+
+const ACTIONABLE_WAIT_MS = 5_000;
+const VALID_EFFECTS = new Set<string>(BROWSER_ACTION_EFFECTS);
+const ENTER_KEY = /^(?:Shift\+)?Enter$/u;
+const SPACE_KEY = /^(?:Shift\+)?Space$/u;
+const SAFE_KEY_PATTERN =
+  /^(?:(?:Shift\+)?(?:Enter|Space|Tab|Escape|Backspace|Delete|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)|(?:Control|Meta)\+[aA])$/u;
+
+const sharedVetoTracker = new ConsecutiveVetoTracker();
 
 function record(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw invalidArgs('Each browser action must be an object.');
   return value;
 }
+
 function keys(value: Record<string, unknown>, allowed: readonly string[]): void {
   if (Object.keys(value).some((key) => !allowed.includes(key))) throw invalidArgs('Unknown browser action field.');
 }
+
 function text(value: unknown, name: string): string {
   if (typeof value !== 'string') throw invalidArgs(`${name} must be text.`);
   return value;
 }
+
 function ref(value: Record<string, unknown>): BrowserRef {
   return readBrowserRef(
     { ref: value.ref, generation: value.generation },
     'A browser ref needs ref and its snapshot generation.',
   );
 }
+
 function safeKey(value: unknown): string {
   const key = text(value, 'key');
-  if (
-    !/^(?:(?:Shift\+)?(?:Enter|Space|Tab|Escape|Backspace|Delete|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|PageDown)|(?:Control|Meta)\+[aA])$/u.test(
-      key,
-    )
-  )
+  if (!SAFE_KEY_PATTERN.test(key)) {
     throw invalidArgs('This keyboard action is not allowed; clipboard shortcuts are refused.');
+  }
   return key;
+}
+
+function parseOptionalEffect(value: unknown): BrowserActionEffectDecl | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !VALID_EFFECTS.has(value)) {
+    throw invalidArgs(`Invalid declared action effect: ${String(value)}.`);
+  }
+  return value as BrowserActionEffectDecl;
+}
+
+function parseCoordinate(value: unknown, axis: 'x' | 'y'): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 10_000) {
+    throw invalidArgs(`Coordinate ${axis} must be a finite non-negative pixel value.`);
+  }
+  return Math.round(value);
+}
+
+function parsePublicHttpUrl(raw: string): string {
+  if (!URL.canParse(raw)) throw invalidArgs('navigate url must be a valid public HTTP or HTTPS URL.');
+  const parsed = new URL(raw);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw invalidArgs('navigate url must use http: or https:.');
+  }
+  return parsed.href;
 }
 
 export function validateBrowserBatch(content: Record<string, unknown>): BrowserBatch & Record<string, unknown> {
   keys(content, ['action', 'requestId', 'actions', 'budget_ms']);
-  if (!Array.isArray(content.actions) || content.actions.length === 0)
+  if (!Array.isArray(content.actions) || content.actions.length === 0) {
     throw invalidArgs('actions must be a nonempty ordered list.');
+  }
+
   const actions = content.actions.map((raw): BrowserAction => {
     const value = record(raw);
     const kind = text(value.kind, 'kind');
     switch (kind) {
-      case 'navigate':
-        keys(value, ['kind', 'url']);
-        return { kind, url: text(value.url, 'url') };
-      case 'observe':
-        keys(value, ['kind', 'within']);
-        return value.within === undefined
-          ? { kind }
-          : { kind, within: readBrowserRef(value.within, 'within needs a ref and its snapshot generation.') };
-      case 'screenshot':
-        keys(value, ['kind']);
-        return { kind };
-      case 'click':
-      case 'download':
+      case 'navigate': {
+        keys(value, ['kind', 'url', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        return { kind, url: parsePublicHttpUrl(text(value.url, 'url')), ...(effect ? { effect } : {}) };
+      }
+      case 'observe': {
+        keys(value, ['kind', 'within', 'annotate']);
+        if (value.annotate !== undefined && typeof value.annotate !== 'boolean') {
+          throw invalidArgs('observe annotate must be a boolean.');
+        }
+        return {
+          kind,
+          ...(value.within !== undefined
+            ? { within: readBrowserRef(value.within, 'within needs a ref and its snapshot generation.') }
+            : {}),
+          ...(value.annotate === true ? { annotate: true } : {}),
+        };
+      }
+      case 'tabs': {
+        keys(value, ['kind', 'operation', 'tab_id']);
+        const op = value.operation;
+        if (op !== 'list' && op !== 'select' && op !== 'close') {
+          throw invalidArgs('tabs operation must be list, select, or close.');
+        }
+        if ((op === 'select' || op === 'close') && (typeof value.tab_id !== 'string' || !value.tab_id.trim())) {
+          throw invalidArgs(`tabs ${op} requires a non-empty tab_id.`);
+        }
+        if (op === 'list' && value.tab_id !== undefined) {
+          throw invalidArgs('tabs list does not accept tab_id.');
+        }
+        return {
+          kind,
+          operation: op,
+          ...(typeof value.tab_id === 'string' ? { tab_id: value.tab_id.trim() } : {}),
+        };
+      }
+      case 'click': {
+        const effect = parseOptionalEffect(value.effect);
+        if (value.x !== undefined || value.y !== undefined) {
+          keys(value, ['kind', 'x', 'y', 'effect']);
+          return {
+            kind,
+            x: parseCoordinate(value.x, 'x'),
+            y: parseCoordinate(value.y, 'y'),
+            ...(effect ? { effect } : {}),
+          };
+        }
+        keys(value, ['kind', 'ref', 'generation', 'effect']);
+        return { kind, ...ref(value), ...(effect ? { effect } : {}) };
+      }
+      case 'hover': {
         keys(value, ['kind', 'ref', 'generation']);
         return { kind, ...ref(value) };
-      case 'type':
-        keys(value, ['kind', 'ref', 'generation', 'text']);
-        return { kind, ...ref(value), text: text(value.text, 'text') };
-      case 'select':
-        keys(value, ['kind', 'ref', 'generation', 'value']);
-        return { kind, ...ref(value), value: text(value.value, 'value') };
-      case 'key':
-        keys(value, ['kind', 'ref', 'generation', 'key']);
-        return { kind, ...ref(value), key: safeKey(value.key) };
-      case 'upload':
-        keys(value, ['kind', 'ref', 'generation', 'path']);
-        return { kind, ...ref(value), path: text(value.path, 'path') };
+      }
+      case 'type': {
+        keys(value, ['kind', 'ref', 'generation', 'text', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        return { kind, ...ref(value), text: text(value.text, 'text'), ...(effect ? { effect } : {}) };
+      }
+      case 'select': {
+        keys(value, ['kind', 'ref', 'generation', 'value', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        return { kind, ...ref(value), value: text(value.value, 'value'), ...(effect ? { effect } : {}) };
+      }
+      case 'key': {
+        keys(value, ['kind', 'ref', 'generation', 'key', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        const targetRef = value.ref !== undefined || value.generation !== undefined ? ref(value) : undefined;
+        return {
+          kind,
+          ...(targetRef ?? {}),
+          key: safeKey(value.key),
+          ...(effect ? { effect } : {}),
+        };
+      }
       case 'scroll': {
         keys(value, ['kind', 'direction', 'amount']);
         if (
@@ -170,593 +232,1163 @@ export function validateBrowserBatch(content: Record<string, unknown>): BrowserB
           !['up', 'down', 'left', 'right'].includes(value.direction) ||
           (value.amount !== undefined &&
             (typeof value.amount !== 'number' || !Number.isFinite(value.amount) || value.amount <= 0))
-        )
+        ) {
           throw invalidArgs('scroll needs a direction and a positive amount.');
+        }
         return {
           kind,
           direction: value.direction as 'up' | 'down' | 'left' | 'right',
           ...(value.amount !== undefined ? { amount: Number(value.amount) } : {}),
         };
       }
-      case 'wait_for': {
-        keys(value, ['kind', 'text', 'timeout_ms']);
-        if (value.text !== undefined && typeof value.text !== 'string')
-          throw invalidArgs('wait_for text must be text.');
+      case 'wait': {
+        keys(value, ['kind', 'text', 'ms', 'timeout_ms']);
+        if (value.text !== undefined && typeof value.text !== 'string') {
+          throw invalidArgs('wait text must be text.');
+        }
+        if (
+          value.ms !== undefined &&
+          (typeof value.ms !== 'number' || !Number.isInteger(value.ms) || value.ms < 1 || value.ms > 30_000)
+        ) {
+          throw invalidArgs('wait ms must be an integer between 1 and 30000.');
+        }
         if (
           value.timeout_ms !== undefined &&
           (typeof value.timeout_ms !== 'number' || !Number.isInteger(value.timeout_ms) || value.timeout_ms < 1)
-        )
-          throw invalidArgs('wait_for timeout_ms must be positive.');
+        ) {
+          throw invalidArgs('wait timeout_ms must be positive.');
+        }
         return {
           kind,
-          ...(value.text !== undefined ? { text: String(value.text) } : {}),
-          ...(value.timeout_ms !== undefined ? { timeout_ms: Number(value.timeout_ms) } : {}),
+          ...(value.text !== undefined ? { text: value.text } : {}),
+          ...(value.ms !== undefined ? { ms: value.ms } : {}),
+          ...(value.timeout_ms !== undefined ? { timeout_ms: value.timeout_ms } : {}),
         };
       }
-      case 'form_input': {
-        keys(value, ['kind', 'fields', 'submit']);
-        if (!Array.isArray(value.fields) || !value.fields.length)
-          throw invalidArgs('form_input fields must be nonempty.');
-        const fields = value.fields.map((rawField) => {
-          const field = record(rawField);
-          keys(field, ['ref', 'generation', 'value']);
-          return { ...ref(field), value: text(field.value, 'value') };
-        });
-        let submit: BrowserRef | undefined;
-        if (value.submit !== undefined) {
-          const target = record(value.submit);
-          keys(target, ['ref', 'generation']);
-          submit = ref(target);
+      case 'upload': {
+        keys(value, ['kind', 'ref', 'generation', 'path', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        return { kind, ...ref(value), path: text(value.path, 'path'), ...(effect ? { effect } : {}) };
+      }
+      case 'download': {
+        keys(value, ['kind', 'ref', 'generation', 'effect']);
+        const effect = parseOptionalEffect(value.effect);
+        return { kind, ...ref(value), ...(effect ? { effect } : {}) };
+      }
+      case 'exit_reconciliation': {
+        keys(value, ['kind', 'summary', 'confirmation_found', 'proof']);
+        const summary = text(value.summary, 'summary').trim();
+        if (!summary) throw invalidArgs('exit_reconciliation requires a non-empty summary.');
+        if (value.confirmation_found !== undefined && typeof value.confirmation_found !== 'boolean') {
+          throw invalidArgs('exit_reconciliation confirmation_found must be a boolean.');
         }
-        return { kind, fields, ...(submit ? { submit } : {}) };
+        if (value.proof !== undefined && !isRecord(value.proof)) {
+          throw invalidArgs('exit_reconciliation proof must be an object.');
+        }
+        return {
+          kind,
+          summary,
+          ...(value.confirmation_found !== undefined ? { confirmation_found: value.confirmation_found } : {}),
+          ...(value.proof !== undefined ? { proof: value.proof } : {}),
+        };
       }
       default:
         throw invalidArgs('Unknown browser action kind. JavaScript and field reads are unavailable.');
     }
   });
-  if (actions.slice(0, -1).some((action) => action.kind === 'observe' && action.within))
+
+  if (actions.slice(0, -1).some((action) => action.kind === 'observe' && action.within)) {
     throw invalidArgs('An observation within a ref must be the last action.');
+  }
   return { actions };
 }
 
-/** The ordinary text an action gives a site: what it types or selects, and an address it opens, query decoded. */
 function givenText(action: BrowserAction): string[] {
   if (action.kind === 'type') return [action.text];
   if (action.kind === 'select') return [action.value];
   if (action.kind === 'navigate') return addressFields(action.url);
-  return action.kind === 'form_input' ? action.fields.map((field) => field.value) : [];
+  return [];
 }
 
-/** Payment details are never entered, and credentials only through the host's own fills; a code goes where a code fits. */
-async function refuseFieldEntry(
-  page: Page,
-  target: PinnedBrowserRef,
-  value: string | undefined,
-): Promise<ControlFacts> {
-  const facts = await readPageControlFacts(page, target.element);
-  const refusal = entryRefusal(
-    {
-      card: facts.cardEntry === true,
-      credential: facts.credentialEntry === true,
-      masked: facts.masked === true,
-      oneTimeCode: facts.oneTimeCode === true,
-      inputMode: facts.inputMode ?? '',
-      maxLength: facts.maxLength ?? -1,
-    },
-    value,
+function isPassiveAction(action: BrowserAction): boolean {
+  return (
+    action.kind === 'observe' ||
+    action.kind === 'scroll' ||
+    action.kind === 'wait' ||
+    action.kind === 'hover' ||
+    (action.kind === 'tabs' && action.operation === 'list')
   );
-  if (refusal) throw new BrowserBatchStop(refusal);
-  return facts;
 }
 
-/**
- * Page script may submit or post as a field changes, so the fills run inside one script-request window, as a press
- * does. Typing presses nothing: no confirmation check follows.
- */
-async function fieldInput(
-  context: BrowserOperationContext,
-  guard: BrowserNavigationGuard,
-  fields: ReadonlyArray<{ readonly target: PinnedBrowserRef; readonly value: string }>,
-): Promise<void> {
-  await context.assertActive();
-  await guard.duringAction(context.remaining(), async () => {
-    for (const { target, value } of fields) {
-      await context.assertActive();
-      await target.element.fill(value, { timeout: context.remaining() });
+function defaultEffectForAction(action: BrowserAction): BrowserActionEffect {
+  if ('effect' in action && action.effect !== undefined) return action.effect;
+  switch (action.kind) {
+    case 'type':
+    case 'select':
+    case 'upload':
+      return 'fill';
+    case 'navigate':
+    case 'click':
+    case 'key':
+    case 'download':
+    case 'tabs':
+    case 'observe':
+    case 'hover':
+    case 'scroll':
+    case 'wait':
+    case 'exit_reconciliation':
+      return 'navigate';
+  }
+}
+
+function primitiveForAction(action: BrowserAction): BrowserActionPrimitive {
+  switch (action.kind) {
+    case 'observe':
+    case 'exit_reconciliation':
+      return 'observe';
+    case 'scroll':
+      return 'scroll';
+    case 'wait':
+      return 'wait';
+    case 'hover':
+      return 'hover';
+    case 'tabs':
+      return 'tabs';
+    case 'navigate':
+      return 'navigate';
+    case 'type':
+      return 'type';
+    case 'select':
+      return 'select';
+    case 'key':
+      return 'key';
+    case 'upload':
+      return 'upload';
+    case 'download':
+      return 'download';
+    case 'click':
+      return 'ref' in action ? 'click' : 'coordinate_click';
+  }
+}
+
+interface RawFieldMeta {
+  readonly card: boolean;
+  readonly credential: boolean;
+  readonly masked: boolean;
+  readonly oneTimeCode: boolean;
+  readonly inputMode: string;
+  readonly maxLength: number;
+}
+
+const READ_FIELD_META_FN = new Function(
+  'el',
+  `if (!el) return { card: false, credential: false, masked: false, oneTimeCode: false, inputMode: '', maxLength: -1 };
+  const type = String(el.getAttribute('type') || '').toLowerCase();
+  const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+  const nameId = (String(el.getAttribute('name') || '') + ' ' + String(el.id || '')).toLowerCase();
+  const masked = type === 'password' || (typeof window.getComputedStyle === 'function' && String(window.getComputedStyle(el).webkitTextSecurity || '') !== 'none' && String(window.getComputedStyle(el).webkitTextSecurity || '') !== '');
+  const card = /cc-number|cc-csc|cc-exp|card.?number|cvv|cvc/u.test(ac + ' ' + nameId);
+  const oneTimeCode = ac.split(/\\s+/u).includes('one-time-code') || /otp|totp|2fa|verification.?code/u.test(nameId);
+  const credential = masked || ac.split(/\\s+/u).some((t) => t === 'current-password' || t === 'new-password');
+  const maxLength = typeof el.maxLength === 'number' ? el.maxLength : -1;
+  return { card, credential, masked, oneTimeCode, inputMode: String(el.getAttribute('inputmode') || ''), maxLength };`,
+) as (el: unknown) => RawFieldMeta;
+
+type HostSubmitClassification = 'none' | 'form_submit' | 'checkout_or_spend_commit';
+
+const CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY = `
+  if (!el || !el.isConnected || el === document.body || el === document.documentElement) return 'none';
+  const SPEND_CHECKOUT_LABEL_RE = /\\b(?:checkout|check\\s+out|place\\s+(?:your\\s+)?order|complete\\s+(?:order|purchase|booking|reservation|payment|enrollment)|confirm\\s+(?:and\\s+pay|order|purchase|booking|reservation|payment|transfer|wire)|pay\\s+(?:now|[$€£¥₦₹₩₺]|r\\$|nt\\$|\\d)|buy\\s+(?:now|[$€£¥₦₹₩₺]|\\d)|purchase(?:\\s+\\w+)?|authorize\\s+(?:\\S+\\s+)?payment|submit\\s+(?:order|payment|booking|buy\\s+order|wire)|send\\s+(?:wire|payment|money)|subscribe|donate)\\b|^(?:pay|purchase|book\\s+now|reserve(?:\\s+\\w+)?|subscribe|donate)$/iu;
+  const OTHER_COMMIT_LABEL_RE = /\\b(?:complete\\s+registration|confirm\\s+(?:cancellation|appointment)|submit\\s+application|delete\\s+account|cancel\\s+(?:subscription|booking|flight|order))\\b|^submit$/iu;
+  const labelFor = (node) => {
+    if (!node) return '';
+    const ariaLabel = String(typeof node.getAttribute === 'function' ? node.getAttribute('aria-label') || '' : '');
+    const nodeTag = String(node.tagName || '').toLowerCase();
+    const inputVal = nodeTag === 'input' ? String(node.value || (typeof node.getAttribute === 'function' ? node.getAttribute('value') || '' : '')) : '';
+    const text = String(node.textContent || '').replace(/\\s+/gu, ' ').trim();
+    return (ariaLabel || inputVal || text).trim();
+  };
+  const tag0 = String(el.tagName || '').toLowerCase();
+  const type0 = tag0 === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : '';
+  if (mode === 'enter' && tag0 === 'input' && type0 !== 'button' && type0 !== 'reset' && el.form) {
+    const defaultSubmitter =
+      typeof el.form.querySelector === 'function'
+        ? el.form.querySelector('button:not([type="button"]):not([type="reset"]), input[type="submit"], input[type="image"]')
+        : null;
+    const submitLabel = labelFor(defaultSubmitter);
+    if (submitLabel && submitLabel.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(submitLabel)) {
+      return 'checkout_or_spend_commit';
     }
-  });
-}
-
-/** The batch's reason already says the press's status. */
-function pressFacts({ status: _status, ...facts }: FreePressAnswer): FreePressFacts {
-  return facts;
-}
-
-class BrowserBatchStop extends Error {
-  constructor(
-    readonly reason: BrowserStopReason,
-    readonly cause?: BrowserStopCause,
-    readonly diagnosticRecorded?: boolean,
-    /** What covers a control that is not actionable for being covered. */
-    readonly cover?: CoverMark,
+    return 'form_submit';
+  }
+  const target =
+    typeof el.closest === 'function'
+      ? el.closest(
+          'button, input, a, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="combobox"], [role="listbox"]',
+        ) || el
+      : el;
+  const tag = String(target.tagName || '').toLowerCase();
+  const role = String(typeof target.getAttribute === 'function' ? target.getAttribute('role') || '' : '').toLowerCase();
+  if (
+    role === 'checkbox' ||
+    role === 'radio' ||
+    role === 'switch' ||
+    role === 'tab' ||
+    role === 'menuitem' ||
+    role === 'menuitemcheckbox' ||
+    role === 'menuitemradio' ||
+    role === 'option' ||
+    role === 'combobox' ||
+    role === 'listbox' ||
+    role === 'textbox' ||
+    role === 'searchbox' ||
+    role === 'spinbutton' ||
+    role === 'slider' ||
+    tag === 'select' ||
+    tag === 'textarea'
   ) {
-    super(reason);
+    return 'none';
   }
-}
-
-/** An ordinary press landed on a confirmation that shows a charge: it bought something nobody approved. */
-class UnapprovedCommitStop extends BrowserBatchStop {
-  constructor(readonly commit: UnapprovedCommit) {
-    super('unapproved_commit');
+  const label = labelFor(target);
+  const isCheckoutLabel = Boolean(label && label.length <= 80 && SPEND_CHECKOUT_LABEL_RE.test(label));
+  const isOtherCommitLabel = Boolean(label && label.length <= 80 && OTHER_COMMIT_LABEL_RE.test(label));
+  if (tag === 'input') {
+    const inputType = String(target.getAttribute('type') || 'text').toLowerCase();
+    if (inputType !== 'submit' && inputType !== 'image') return 'none';
+    return isCheckoutLabel ? 'checkout_or_spend_commit' : 'form_submit';
   }
-}
+  if (tag === 'button') {
+    const explicitType = String(target.getAttribute('type') || '').toLowerCase();
+    const isSubmitButton =
+      explicitType === 'submit' ||
+      target.hasAttribute('formaction') ||
+      Boolean(target.form && explicitType !== 'button' && explicitType !== 'reset');
+    if (isCheckoutLabel) return 'checkout_or_spend_commit';
+    if (isSubmitButton || isOtherCommitLabel) return 'form_submit';
+    return 'none';
+  }
+  if (tag !== 'a' && role !== 'button' && role !== 'link') {
+    return 'none';
+  }
+  if (isCheckoutLabel) return 'checkout_or_spend_commit';
+  if (isOtherCommitLabel) return 'form_submit';
+  return 'none';
+`;
 
-/** How long Playwright retries an action's checks, the hit-target check included, before the control is not actionable. */
-const ACTIONABLE_WAIT_MS = 5_000;
-/** How long a press's resulting document may take to parse before its confirmation check reads it. */
-const CONFIRMATION_LOAD_MS = 5_000;
+const CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function('el', 'mode', CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY) as (
+  el: unknown,
+  mode: 'click' | 'enter' | 'space',
+) => HostSubmitClassification;
 
-/**
- * A native action on its element: never forced or dispatched, so a control another element covers is not
- * pressed through its cover. It never waits on a navigation it starts; the action's window does.
- */
-async function nativeAction(
-  context: BrowserOperationContext,
-  act: (options: { timeout: number; noWaitAfter: true }) => Promise<void>,
-): Promise<void> {
-  await context.assertActive();
+const CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN = new Function(
+  'mode',
+  `const el = document.activeElement;\n${CHECK_FORM_SUBMIT_OR_CHECKOUT_BODY}`,
+) as (mode: 'click' | 'enter' | 'space') => HostSubmitClassification;
+
+async function detectHostFormSubmitOrCheckout(
+  page: Page,
+  action: BrowserAction,
+  target: PinnedBrowserRef | undefined,
+): Promise<HostSubmitClassification> {
+  let mode: 'click' | 'enter' | 'space' | undefined;
+  if (action.kind === 'click' && 'ref' in action) {
+    mode = 'click';
+  } else if (action.kind === 'key') {
+    if (ENTER_KEY.test(action.key)) mode = 'enter';
+    else if (SPACE_KEY.test(action.key)) mode = 'space';
+  }
+  if (!mode) return 'none';
+  /* eslint-disable no-catch-all/no-catch-all -- detached targets fail during action execution rather than triggering the judge */
   try {
-    await act({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()), noWaitAfter: true });
-  } catch (error) {
-    // Preserve a dispatched label's outcome until the free press has settled its claim.
-    if (error instanceof NativeClickActionabilityError && error.dispatch === 'dispatched') throw error;
-    if (error instanceof errors.TimeoutError && context.remaining() > 0 && !context.signal.aborted) {
-      if (error instanceof NativeClickActionabilityError)
-        throw new BrowserBatchStop('not_actionable', error.cause, undefined, error.cover);
-      throw new BrowserBatchStop('not_actionable', 'actionability_timeout');
+    if (target) {
+      return await target.element.evaluate(CHECK_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
     }
+    if (action.kind === 'key') {
+      return await page.evaluate(CHECK_ACTIVE_ELEMENT_SUBMIT_OR_CHECKOUT_FN, mode);
+    }
+    return 'none';
+  } catch {
+    return 'none';
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+async function refuseSensitiveFieldEntry(target: PinnedBrowserRef, value: string | undefined): Promise<void> {
+  let meta: RawFieldMeta;
+  try {
+    meta = (await target.element.evaluate(READ_FIELD_META_FN)) as RawFieldMeta;
+  } catch {
+    throw new LeanBatchStop('not_actionable', 'target_detached');
+  }
+  const refusal = entryRefusal(meta, value);
+  if (refusal === 'card_field' || refusal === 'secret_field') {
+    throw new LeanBatchStop('blocked_policy', 'effect_forbidden', `Refused raw entry into ${refusal}.`);
+  }
+}
+
+async function assertWitnessFresh(page: Page, witness: PinnedHandleWitness | undefined, detail: string): Promise<void> {
+  if (!witness) return;
+  const verified = await verifyPinnedHandleWitness(page, witness);
+  if (!verified.ok) {
+    throw new LeanBatchStop('stale_ref', 'toctou_target_drifted', detail);
+  }
+}
+
+class LeanBatchStop extends Error {
+  constructor(
+    readonly reason: Exclude<LeanBrowserOutcome, 'completed'>,
+    readonly cause?: BrowserStopCause,
+    readonly detail?: string,
+    readonly extra?: {
+      readonly modal?: Record<string, unknown>;
+      readonly decisionId?: string;
+      readonly browserUrl?: string;
+    },
+  ) {
+    super(detail ?? reason);
+  }
+}
+
+function mapAdmitDenial(reason: AdmitDenialReason, controller?: string): LeanBatchStop {
+  switch (reason) {
+    case 'waiting_for_profile':
+      return new LeanBatchStop('waiting_for_profile', undefined, 'Another errand currently holds this profile.');
+    case 'not_agent_controlled':
+    case 'not_principal_controlled':
+      return new LeanBatchStop(
+        'needs_principal',
+        'not_agent_controlled',
+        controller ? `Errand is currently controlled by ${controller}.` : 'Errand is not under agent control.',
+      );
+    case 'principal_confirmation_required':
+      return new LeanBatchStop(
+        'needs_principal',
+        'principal_confirmation_required',
+        'Principal confirmation is required before committing in principal context.',
+      );
+    case 'effect_outcome_unknown':
+      return new LeanBatchStop(
+        'needs_principal',
+        'effect_outcome_unknown',
+        'Previous submission outcome is unknown; settle or confirm before retrying.',
+      );
+    case 'reconciliation_required':
+      return new LeanBatchStop(
+        'blocked_policy',
+        'reconciliation_required',
+        'Observe the page after takeover and call exit_reconciliation before mutating.',
+      );
+    case 'spend_forbidden':
+      return new LeanBatchStop('blocked_policy', 'spend_forbidden', 'Errand mandate forbids spend or commit actions.');
+    case 'effect_forbidden':
+      return new LeanBatchStop('blocked_policy', 'effect_forbidden', 'Declared action effect is outside the mandate.');
+    case 'errand_terminal':
+      return new LeanBatchStop('blocked_policy', 'errand_terminal', 'Errand has already ended.');
+    case 'stale_epoch':
+      return new LeanBatchStop('transient_error', 'stale_epoch', 'Errand control epoch changed.');
+    case 'not_found':
+      return new LeanBatchStop('transient_error', undefined, 'Browser errand record was not found.');
+    default: {
+      const unreachable: never = reason;
+      return new LeanBatchStop('transient_error', undefined, String(unreachable));
+    }
+  }
+}
+
+function mapRuntimeError(error: unknown, context: BrowserExecutionContext, page: Page): LeanBatchStop {
+  if (error instanceof LeanBatchStop) return error;
+  if (error instanceof BrowserRefError) return new LeanBatchStop(error.reason, error.cause);
+  if (error instanceof ErrandSiteBusyError) return new LeanBatchStop('waiting_for_profile');
+  if (error instanceof errors.TimeoutError) {
+    if (context.remaining() > 0 && !context.signal.aborted) {
+      return new LeanBatchStop('not_actionable', 'actionability_timeout');
+    }
+    return new LeanBatchStop('transient_error');
+  }
+  if (context.signal.aborted || !context.remaining() || page.isClosed()) {
+    return new LeanBatchStop('transient_error');
+  }
+  if (error instanceof Error) {
+    if (
+      /(?:Execution context was destroyed|Cannot find context with specified id|Frame was detached)/u.test(
+        error.message,
+      )
+    ) {
+      return new LeanBatchStop('stale_ref', 'frame_changed');
+    }
+    if (/(?:element is not attached|element was detached)/iu.test(error.message)) {
+      return new LeanBatchStop('not_actionable', 'target_detached');
+    }
+    if (/element is disabled/iu.test(error.message)) {
+      return new LeanBatchStop('not_actionable', 'target_disabled');
+    }
+    if (/intercepts pointer events/iu.test(error.message)) {
+      return new LeanBatchStop('not_actionable', 'target_covered');
+    }
+    if (/element is not visible|outside of the viewport/iu.test(error.message)) {
+      return new LeanBatchStop('not_actionable', 'target_hidden');
+    }
+  }
+  throw new BrowserExecutionError();
+}
+
+function modalStopFromEntry(entry: ModalStateEntry): LeanBatchStop {
+  const pub = toPublicModalState(entry);
+  return new LeanBatchStop(
+    'needs_principal',
+    entry.kind === 'dialog' ? 'modal_dialog' : 'modal_filechooser',
+    entry.kind === 'dialog'
+      ? `A ${entry.dialogType} dialog is open on the page and needs principal input or takeover.`
+      : 'A native file chooser is open on the page.',
+    { modal: pub as unknown as Record<string, unknown> },
+  );
+}
+
+async function runModalRaced<T>(page: Page, action: () => Promise<T>, allowExistingFileChooser = false): Promise<T> {
+  const controller = attachModalController(page, { autoDismissDialogs: false });
+  const pending = controller.pending();
+  if (pending.length > 0) {
+    const first = pending[0]!;
+    if (!(allowExistingFileChooser && first.kind === 'filechooser')) {
+      throw modalStopFromEntry(first);
+    }
+  }
+  const raced = await controller.raceAgainstModalStates(action);
+  if (!raced.ok) {
+    throw modalStopFromEntry(raced.modal);
+  }
+  return raced.value;
+}
+
+async function fileChooserMatchesHandle(
+  chooser: Extract<ModalStateEntry, { readonly kind: 'filechooser' }>['chooser'],
+  targetHandle: ElementHandle,
+): Promise<boolean> {
+  if (typeof chooser.element !== 'function') return false;
+  /* eslint-disable no-catch-all/no-catch-all -- cross-frame or detached element checks fail closed rather than delivering to an unverified chooser */
+  try {
+    const chooserHandle = chooser.element();
+    const [targetFrame, chooserFrame] = await Promise.all([targetHandle.ownerFrame(), chooserHandle.ownerFrame()]);
+    if (!targetFrame || !chooserFrame || targetFrame !== chooserFrame) return false;
+    return await targetHandle.evaluate((el, other) => el === other, chooserHandle);
+  } catch {
+    return false;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+async function openEscalationDecision(
+  errand: BrowserErrandRow,
+  page: Page,
+  options: BrowserBatchOptions,
+  input: {
+    readonly title: string;
+    readonly summary: string;
+    readonly reason: string;
+    readonly binding?: OneUseDecisionBinding;
+  },
+): Promise<{ readonly decisionId?: string; readonly browserUrl?: string }> {
+  const url = sanitizeBrowserUrl(page, page.url()) ?? page.url();
+  if (options.openDecision) {
+    return options.openDecision({
+      errandId: errand.id,
+      expectedEpoch: errand.control_epoch,
+      title: input.title,
+      summary: input.summary,
+      reason: input.reason,
+      url,
+      binding: input.binding,
+    });
+  }
+  const opened = await openErrandDecision({
+    errandId: errand.id,
+    expectedEpoch: errand.control_epoch,
+    kind: 'judge_confirm',
+    prompt: {
+      title: input.title,
+      summary: input.summary,
+      reason: input.reason,
+      url,
+      options: ['Approve', 'Deny'],
+    },
+    ...(input.binding ? { binding: { ...input.binding } } : {}),
+  });
+  if (!opened.ok) return {};
+  return {
+    decisionId: opened.decision.id,
+    ...(opened.webUrl ? { browserUrl: opened.webUrl } : {}),
+  };
+}
+
+const APPROVED_DECISION_CHOICES = new Set([
+  'approve',
+  'approved',
+  'confirm',
+  'confirmed',
+  'allow',
+  'allowed',
+  'yes',
+  'accept',
+  'accepted',
+  'proceed',
+]);
+
+function sha256Hex(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function isApprovedDecisionChoice(answerJson: string | null): boolean {
+  if (!answerJson) return false;
+  try {
+    const parsed: unknown = JSON.parse(answerJson);
+    if (!isRecord(parsed) || typeof parsed.consumed_at === 'string') return false;
+    if (typeof parsed.customText === 'string' && parsed.customText.trim().length > 0) return false;
+    if (typeof parsed.choice !== 'string') return false;
+    return APPROVED_DECISION_CHOICES.has(parsed.choice.trim().toLowerCase());
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
     throw error;
   }
 }
 
-/** A field's Enter submits its form; Space presses the control it is on. */
-const ENTER_KEY = /^(?:Shift\+)?Enter$/u;
-const SPACE_KEY = /^(?:Shift\+)?Space$/u;
-
-/** The control an action clicks: nothing around it is ever named as what covers it. */
-function pressedRef(action: BrowserAction): string | undefined {
-  if (action.kind === 'form_input') return action.submit?.ref;
-  return 'ref' in action ? action.ref : undefined;
+function parseDecisionBinding(bindingJson: string | null): OneUseDecisionBinding | undefined {
+  if (!bindingJson) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(bindingJson);
+    if (
+      !isRecord(parsed) ||
+      typeof parsed.decision_id !== 'string' ||
+      (parsed.actor !== 'agent' && parsed.actor !== 'principal') ||
+      typeof parsed.mandate_revision !== 'number' ||
+      typeof parsed.origin !== 'string' ||
+      typeof parsed.tab_id !== 'string' ||
+      typeof parsed.document_url !== 'string' ||
+      typeof parsed.target_digest !== 'string' ||
+      typeof parsed.material_facts_digest !== 'string' ||
+      typeof parsed.expires_at !== 'string'
+    ) {
+      return undefined;
+    }
+    return parsed as unknown as OneUseDecisionBinding;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
 }
 
-/** Whether an action may run an ordinary press, whose result the confirmation check reads. */
-function mayPress(action: BrowserAction): boolean {
-  if (action.kind === 'click') return true;
-  if (action.kind === 'key') return ENTER_KEY.test(action.key) || SPACE_KEY.test(action.key);
-  return action.kind === 'form_input' && action.submit !== undefined;
-}
-
-/**
- * The same order confirmed for the same charge, whichever document or path shows it: an order's page and its
- * receipt or tracking page show one order.
- */
-function sameConfirmation(left: ConfirmationEvidence, right: ConfirmationEvidence): boolean {
-  return (
-    left.reference === right.reference &&
-    left.charged?.amountMinor === right.charged?.amountMinor &&
-    left.charged?.currency === right.charged?.currency
-  );
-}
-
-/**
- * Whether `evidence` is the merchant's record of a purchase this job placed under an approval, confirmed for no more
- * than the approved total: the same order number for more is something added to that order. A free press was approved
- * for nothing, so a charge it shows is never its own.
- */
-async function placedByJob(context: BrowserOperationContext, evidence: ConfirmationEvidence): Promise<boolean> {
-  const { charged } = evidence;
-  if (!charged) return false;
-  const approved = await context.store.db.all<{ facts_json: string }>(
-    `SELECT authority.facts_json FROM gws_ea_browser_purchase_attempts attempt
-     JOIN gws_ea_browser_authorities authority ON authority.id = attempt.authority_id
-     WHERE attempt.job_id = ? AND attempt.resolution = 'committed' AND attempt.merchant_record_id = ?`,
-    context.job.id,
-    evidence.reference,
-  );
-  return approved.some(({ facts_json }) => {
-    const facts = JSON.parse(facts_json) as Pick<PurchaseFacts, 'currency' | 'totalMinor'>;
-    return facts.currency === charged.currency && charged.amountMinor <= facts.totalMinor;
-  });
-}
-
-/**
- * After an ordinary press: a new confirmation showing a charge means it bought something nobody approved. `site` is the
- * merchant, the page's site when it was pressed. An order the page showed for the same charge before the press
- * (`before`) bought nothing, wherever the press shows it again: a press on a thank-you page, or its receipt or
- * tracking. Nor did the order this job's own approved purchase placed, for up to its approved total.
- */
-export async function unapprovedCommit(
-  context: BrowserOperationContext,
+async function computeLiveTargetDigest(
   page: Page,
-  site: string | undefined,
-  before: readonly ConfirmationEvidence[],
-): Promise<UnapprovedCommit | undefined> {
-  if (page.isClosed()) return undefined;
-  await page
-    .waitForLoadState('domcontentloaded', { timeout: Math.min(CONFIRMATION_LOAD_MS, context.remaining()) })
-    .catch(() => undefined);
-  // Every document counts, not only the first that shows a charge: a frame beside an old confirmation can show a
-  // new one.
-  for (const evidence of await readConfirmations(page)) {
-    if (!showsCharge(evidence) || before.some((shown) => sameConfirmation(shown, evidence))) continue;
-    if (await placedByJob(context, evidence)) continue;
-    return { site: site ?? registrableSite(evidence.source) ?? new URL(evidence.source).hostname, evidence };
+  action: BrowserAction,
+  primitive: BrowserActionPrimitive,
+  target: PinnedBrowserRef | undefined,
+  verifiedUrl: string,
+): Promise<string> {
+  if (target) {
+    const snap = await captureElementSnapshot(page, target.element).catch(() => undefined);
+    if (snap) return snap.digest;
+  }
+  if (action.kind === 'click' && 'x' in action) {
+    return sha256Hex(`coord:${action.x},${action.y}:${verifiedUrl}`);
+  }
+  const ref = 'ref' in action && typeof action.ref === 'string' ? action.ref : '';
+  return sha256Hex(`${primitive}:${ref}::${verifiedUrl}`);
+}
+
+async function findMatchingApprovedJudgeDecision(
+  coordinator: ErrandControlCoordinator,
+  errand: BrowserErrandRow,
+  live: {
+    readonly origin: string;
+    readonly tabId: string;
+    readonly documentUrl: string;
+    readonly targetDigest: string;
+    readonly materialFactsDigest: string;
+  },
+): Promise<BrowserDecisionRow | undefined> {
+  const candidates = await coordinator.listAnsweredJudgeConfirmDecisions(errand.id);
+  const nowMs = Date.now();
+  for (const row of candidates) {
+    if (!isApprovedDecisionChoice(row.answer_json)) continue;
+    const binding = parseDecisionBinding(row.binding_json);
+    if (!binding) continue;
+    const expiresMs = Date.parse(binding.expires_at);
+    if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) continue;
+    if (
+      binding.actor === 'agent' &&
+      binding.mandate_revision === errand.mandate_revision &&
+      binding.origin === live.origin &&
+      binding.tab_id === live.tabId &&
+      binding.document_url === live.documentUrl &&
+      binding.target_digest === live.targetDigest &&
+      binding.material_facts_digest === live.materialFactsDigest
+    ) {
+      return row;
+    }
   }
   return undefined;
 }
 
-function batchErrorStop(
-  error: unknown,
-  guard: BrowserNavigationGuard,
-  context: BrowserOperationContext,
+async function buildDeniedStop(
+  errand: BrowserErrandRow,
   page: Page,
-): { readonly reason: BrowserStopReason; readonly cause?: BrowserStopCause } {
-  if (error instanceof BrowserBatchStop || error instanceof BrowserActivationError || error instanceof BrowserRefError)
-    return { reason: error.reason, ...(error.cause ? { cause: error.cause } : {}) };
-  if (error instanceof BrowserConsentStop) return { reason: error.reason };
-  if (
-    error instanceof NativeClickActionabilityError &&
-    error.dispatch === 'dispatched' &&
-    context.remaining() > 0 &&
-    !context.signal.aborted
-  )
-    return { reason: error.reason, cause: error.cause };
-  const blocked = guard.reason();
-  if (blocked) {
-    const blockedCause = guard.cause();
-    return { reason: blocked, ...(blockedCause ? { cause: blockedCause } : {}) };
+  options: BrowserBatchOptions,
+  declaredEffect: BrowserActionEffect,
+  reason: AdmitDenialReason,
+  controller?: string,
+  binding?: OneUseDecisionBinding,
+): Promise<LeanBatchStop> {
+  const mapped = mapAdmitDenial(reason, controller);
+  if (reason === 'principal_confirmation_required') {
+    const card = await openEscalationDecision(errand, page, options, {
+      title: 'Confirm browser action',
+      summary: `Confirm ${declaredEffect} on ${sanitizeBrowserUrl(page, page.url()) ?? page.url()}.`,
+      reason: mapped.detail ?? 'principal_confirmation_required',
+      ...(binding ? { binding } : {}),
+    });
+    return new LeanBatchStop('needs_principal', 'principal_confirmation_required', mapped.detail, card);
   }
-  if (error instanceof BrowserLocatorError) return { reason: 'stale_ref', cause: 'ref_not_found' };
-  if (error instanceof ControlFactsUnavailableError) return { reason: 'not_actionable', cause: error.cause };
-  if (error instanceof errors.TimeoutError || context.signal.aborted || !context.remaining())
-    return { reason: 'timeout' };
-  if (page.isClosed()) return { reason: 'window_closed' };
-  if (
-    error instanceof Error &&
-    !(error instanceof TypeError) &&
-    /(?:Execution context was destroyed|Cannot find context with specified id|Frame was detached)/u.test(error.message)
-  )
-    return { reason: 'stale_ref', cause: 'frame_changed' };
-  if (error instanceof Error && /(?:element is not attached|element was detached)/iu.test(error.message))
-    return { reason: 'not_actionable', cause: 'target_detached' };
-  throw new BrowserExecutionError();
-}
-
-interface BatchStopState {
-  readonly reason: BrowserStopReason;
-  readonly cause?: BrowserStopCause;
-}
-
-function recordStopDiagnostic(
-  page: Page,
-  category: BrowserHostRefusal,
-  error: unknown,
-  guard: BrowserNavigationGuard,
-  stop: BatchStopState,
-): void {
-  if (!diagnosticAlreadyRecorded(error, guard, stop.reason) && BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
-    captureBrowserDiagnosticRefusal(page)(category, undefined, stop.reason, stop.cause);
-  }
-}
-
-function diagnosticAlreadyRecorded(
-  error: unknown,
-  guard: BrowserNavigationGuard,
-  stopReason: BrowserStopReason,
-): boolean {
-  if (error instanceof BrowserBatchStop || error instanceof BrowserActivationError) {
-    return error.diagnosticRecorded === true;
-  }
-  return guard.reason() === stopReason;
+  return mapped;
 }
 
 export async function executeBrowserBatch(
-  context: BrowserOperationContext,
+  context: BrowserExecutionContext,
   payload: Record<string, unknown>,
   options: BrowserBatchOptions = {},
 ): Promise<BrowserBatchResult> {
-  if (options.siteAccess && (!options.page || !options.readOnly))
-    throw new Error('Signed-out site access requires an explicit read-only page');
   const { actions } = validateBrowserBatch(payload);
-  // Before any action runs: an address the assistant converses from never goes onto a site.
+
+  // Never send the assistant's conversational email address onto any website.
   const addressStop = await givenAddressStop(actions.flatMap(givenText));
-  if (addressStop) return { status: 'stopped', reason: addressStop, repeat_safe: true };
-  const page = options.page ?? (await context.page());
-  let ran: { answer: BrowserBatchResult; unapproved?: UnapprovedCommit };
+  if (addressStop) {
+    return {
+      status: 'stopped',
+      reason: 'blocked_policy',
+      detail: 'Assistant conversational email addresses cannot be submitted to websites.',
+      repeat_safe: true,
+    };
+  }
+
+  const db = context.store.db;
+  const hasErrandsTable = typeof db.hasTable === 'function' && (await db.hasTable('gws_ea_browser_errands'));
+  const coordinator = hasErrandsTable ? new ErrandControlCoordinator(db) : undefined;
+  const errand: BrowserErrandRow | undefined = coordinator ? await coordinator.getErrand(context.job.id) : undefined;
+  const identityContext: BrowserIdentityContext = errand?.identity_context ?? 'assistant';
+
+  const page =
+    options.page ??
+    (context.runtime?.pageForErrand
+      ? await context.runtime.pageForErrand(context.job.id, identityContext)
+      : await context.page());
+
+  const tabManager = context.runtime.tabManagerForErrand?.(context.job.id);
+  const windowId = tabManager?.windowIdForErrand(context.job.id);
+
   try {
-    ran = await withBrowserJobNavigation(context, page, () => executeBatch(context, actions, page, options), {
-      ...(options.siteAccess ? { siteAccess: options.siteAccess } : {}),
-      ...(options.readOnly ? { readOnly: true } : {}),
-    });
+    return await withErrandNavigationGuard(
+      {
+        errandId: context.job.id,
+        identityContext,
+        leases: new SiteLeaseStore(db),
+        ...(windowId !== undefined ? { windowId } : {}),
+        onWakeWaiters: (ids) => context.wakeWaiters(ids, `${context.request.id}:nav`),
+      },
+      page,
+      () => executeLeanBatch(context, actions, page, options, coordinator, errand, identityContext),
+    );
   } catch (error) {
-    if (error instanceof BrowserSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
-    const refused = framesUnreadyStop(error);
-    if (refused) return refused;
+    if (error instanceof ErrandFramesUnreadyError) {
+      return { status: 'stopped', reason: 'blocked_address', cause: 'frames_unready', repeat_safe: true };
+    }
+    if (error instanceof ErrandSiteBusyError) {
+      return { status: 'stopped', reason: 'waiting_for_profile', repeat_safe: true };
+    }
     throw error;
   }
-  // Spending nobody approved stops the job, once its operation has ended.
-  return ran.unapproved
-    ? { ...ran.answer, incident: await stopForUnapprovedCommit(context, ran.unapproved) }
-    : ran.answer;
 }
 
-async function executeBatch(
-  context: BrowserOperationContext,
+async function executeLeanBatch(
+  context: BrowserExecutionContext,
   actions: readonly BrowserAction[],
-  page: Page,
+  initialPage: Page,
   options: BrowserBatchOptions,
-): Promise<{ answer: BrowserBatchResult; unapproved?: UnapprovedCommit }> {
+  coordinator: ErrandControlCoordinator | undefined,
+  initialErrand: BrowserErrandRow | undefined,
+  identityContext: BrowserIdentityContext,
+): Promise<BrowserBatchResult> {
   const results: BrowserActionResult[] = actions.map((_action, index) => ({ index, status: 'not_executed' }));
-  const images: Array<{ mime_type: 'image/png'; data: string }> = [];
-  // The guard starts each operation clean, before its readiness pass.
-  const guard = await ensureBrowserNavigationGuard(page);
-  let stop: BatchStopState | undefined;
-  /** The wordings a consent stop names, with the stop ids the job asks the principal with. */
-  let consent: readonly ConsentStopView[] | undefined;
-  let challenge: BrowserChallengeStopView | undefined;
-  let unapproved: UnapprovedCommit | undefined;
-  /** The covered control's action, and what covers it, named once the closing look gives it a ref. */
-  let covered: { readonly index: number; readonly cover: CoverMark; readonly aimed: string | undefined } | undefined;
-  let completedMutationOrNav = false;
-  let completedNavOrSubmit = false;
-  /** A free checkout's press, or the earlier one a repeat would have repeated: either ends the batch. */
-  let press: FreePressAnswer | undefined;
+  let page = initialPage;
+  let errand = initialErrand;
+  const tabManager = context.runtime.tabManagerForErrand?.(context.job.id);
+  const knownTabIds = new Set((tabManager?.tabsForErrand(context.job.id) ?? []).map((t) => t.tabId));
+
+  let stop: LeanBatchStop | undefined;
   let repeatSafe = true;
+  let navigatedCount = 0;
+  let tabChanged = false;
+  const postHandbackSnapshot = errand?.controller === 'reconciling';
+  const compositorProfile = identityContext === 'assistant' ? 'assistant' : 'principal';
+  let compositorPromise: Promise<Page | undefined> | undefined;
+  const getCompositorPage = (): Promise<Page | undefined> => {
+    if (options.compositorPage) return Promise.resolve(options.compositorPage);
+    compositorPromise ??= context.runtime.compositorPage
+      ? context.runtime.compositorPage(compositorProfile).catch(() => undefined)
+      : Promise.resolve(undefined);
+    return compositorPromise;
+  };
   let refs = new Map<string, PinnedBrowserRef>();
-  const recordings: Array<{
-    trace: BrowserActionTrace | undefined;
-    prepared: BrowserRecipeStep | undefined;
-    facts: BrowserRecipeStep | undefined;
-    index: number;
-  }> = [];
-  let navigation = 0;
-  const navigated = (frame: ReturnType<Page['mainFrame']>): void => {
-    if (frame === page.mainFrame()) ++navigation;
+
+  const onNavigated = (frame: ReturnType<Page['mainFrame']>): void => {
+    if (frame === page.mainFrame()) navigatedCount += 1;
   };
-  let controls = new Map<string, BrowserActionControl>();
-  const recordField = (
-    target: PinnedBrowserRef,
-    facts: ControlFacts,
-    kind: ActivationIntent['kind'] = 'click',
-  ): void => {
-    controls.set(target.ref, { facts, classification: classifyControlFacts(facts, kind) });
+  page.on('framenavigated', onNavigated);
+
+  const activeTabId = (): string => {
+    const active = tabManager?.tabsForErrand(context.job.id).find((t) => t.activeForAgent);
+    return active?.tabId ?? 'tab-main';
   };
-  // A host replay stops at a commit point for the agent's purchase, and a watch's check never commits: neither
-  // presses a free checkout itself.
-  const freePress =
-    options.readOnly || options.targets || context.kind === 'watch_check' ? undefined : freePressScope(context);
-  const intent = (kind: ActivationIntent['kind'], target?: PinnedBrowserRef): ActivationIntent => ({
-    ...(target ? { onFacts: (facts, classification) => controls.set(target.ref, { facts, classification }) } : {}),
-    kind,
-    scope: { jobId: context.job.id, db: context.store.db },
-    assertActive: context.assertActive,
-    remaining: context.remaining,
-    ...(freePress && (kind === 'click' || kind === 'submit' || kind === 'form_submit') ? { freePress } : {}),
-  });
-  /** Whether a press ran, keeping a free checkout's press for the answer. */
-  const pressedBy = (result: ActivationResult): boolean => {
-    press = result.freePress;
-    return result.ordinaryPress;
-  };
-  let commitAttempted = false;
-  let capturedCommit: CapturedBrowserCommitTarget | undefined;
-  const activatePress = async (
-    element: ElementHandle,
-    pressAction: () => Promise<void>,
-    activationIntent: ActivationIntent,
-    commitCandidate: ElementHandle | null | undefined = element,
-  ): Promise<boolean> => {
-    try {
-      return pressedBy(await activateControl(page, element, pressAction, undefined, activationIntent));
-    } catch (error) {
-      if (error instanceof BrowserActivationError && error.reason === 'purchase_control') {
-        commitAttempted = true;
-        await capturedCommit?.dispose();
-        capturedCommit = await captureBrowserCommitTarget(commitCandidate);
-      }
-      throw error;
-    }
-  };
-  page.on('framenavigated', navigated);
+
   try {
     beginBrowserDiagnosticAction(page, 0);
     const requestedRefs = actions.flatMap(browserActionRefs);
-    if (options.targets) {
-      if (options.targets.length !== requestedRefs.length) throw new BrowserRefError('stale_ref', 'ref_not_found');
-      for (const [index, ref] of requestedRefs.entries()) {
-        if (refs.has(ref.ref)) continue;
-        const element = await resolveLocator(page, options.targets[index]);
-        try {
-          const frame = await element.ownerFrame();
-          if (!frame) throw new BrowserRefError('stale_ref', 'frame_changed');
-          refs.set(ref.ref, { ...ref, element, frame });
-        } catch (error) {
-          await element.dispose();
-          throw error;
-        }
-      }
-    } else refs = await pinBrowserRefs(page, requestedRefs, { continuity: 'document' });
-    // Before any action runs, the principal's personal data goes onto no site but where the errand's delegator
-    // disclosed it: each field's value goes to the site of the frame the field is in.
+    refs = await pinBrowserRefs(page, requestedRefs, { continuity: 'document' });
+
+    // Enforce ALL stored private-value & principal-email disclosure rules before any action runs.
     const dataStop = await personalDataStop(context.store.db, context.job.id, actions, refs);
-    if (dataStop) return { answer: { status: 'stopped', reason: dataStop, repeat_safe: true } };
-    for (let index = 0; index < actions.length; index++) {
-      const action = actions[index];
-      controls = new Map();
+    if (dataStop) {
+      return {
+        status: 'stopped',
+        reason: 'blocked_policy',
+        cause: 'undisclosed_private_value',
+        repeat_safe: true,
+      };
+    }
+
+    const verifiedNavCount = navigatedCount;
+
+    for (let index = 0; index < actions.length; index += 1) {
+      if (index > 0 && navigatedCount !== verifiedNavCount) {
+        stop = new LeanBatchStop('navigated');
+        break;
+      }
+      const action = actions[index]!;
       beginBrowserDiagnosticAction(page, index);
-      const before = navigation;
-      // The merchant an ordinary press acts for: the page's site when it is pressed.
-      const site = registrableSite(page.url());
       let data: BrowserActionData = {};
-      let trace: BrowserActionTrace | undefined;
-      // Whether an ordinary press ran, whose result the confirmation check reads.
-      let pressed = false;
+      let witness: PinnedHandleWitness | undefined;
+
       try {
         await context.assertActive();
-        if (action.kind !== 'navigate' && options.siteAccess && /^https?:/u.test(page.url())) {
-          if ((await options.siteAccess(new URL(page.url()))) !== 'ordinary') throw new BrowserBatchStop('site_busy');
+
+        if (coordinator && errand) {
+          const refreshed = await coordinator.getErrand(errand.id);
+          if (!refreshed) throw mapAdmitDenial('not_found');
+          errand = refreshed;
         }
-        if (options.record !== false && context.kind !== 'watch_check') {
-          const { db } = context.store;
-          const jobId = context.job.id;
-          const requestId = context.request.id;
-          trace = await withinBrowserRecordingBudget(context.remaining(), () =>
-            reserveBrowserActionTrace(db, jobId, requestId),
-          );
-          let facts: BrowserRecipeStep | undefined;
-          if (trace && index === 0) {
-            try {
-              facts = prepareBrowserActionFacts(page, action, refs, options.targets);
-            } catch {
-              /* Optional projection cannot alter execution. */
+
+        if (action.kind === 'exit_reconciliation') {
+          if (!coordinator || !errand) {
+            data = { reconciled: true };
+          } else {
+            const outcome =
+              action.confirmation_found === true
+                ? {
+                    kind: 'confirmed' as const,
+                    proof: action.proof ?? { summary: action.summary, url: page.url() },
+                  }
+                : { kind: 'no_confirmation_visible' as const };
+            const exited = await coordinator.exitReconciliation(errand.id, errand.control_epoch, outcome);
+            if (!exited.ok) {
+              throw new LeanBatchStop(
+                'blocked_policy',
+                'reconciliation_required',
+                `Cannot exit reconciliation: ${exited.reason}.`,
+              );
+            }
+            errand = exited.errand;
+            data = { reconciled: true, effect_state: errand.effect_state };
+          }
+          results[index] = { index, status: 'completed', ...data };
+          continue;
+        }
+
+        // Single-transaction admission check + Layer 0/1/2 alignment verification.
+        const target = 'ref' in action && typeof action.ref === 'string' ? refs.get(action.ref) : undefined;
+        let matchedApprovedDecision: BrowserDecisionRow | undefined;
+        if (coordinator && errand) {
+          const declaredEffect = defaultEffectForAction(action);
+          const admitEffect = isPassiveAction(action) ? 'observe' : declaredEffect;
+          const verifiedUrl = sanitizeBrowserUrl(page, page.url()) ?? 'about:blank';
+          const origin = URL.canParse(verifiedUrl) ? new URL(verifiedUrl).origin : 'opaque';
+          const currentTabId = activeTabId();
+          const primitive = primitiveForAction(action);
+          const keyName = action.kind === 'key' ? action.key : undefined;
+          const targetUrl = action.kind === 'navigate' ? action.url : undefined;
+          const liveMaterialFacts = buildActionMaterialFacts({
+            declaredEffect,
+            primitive,
+            verifiedUrl,
+            ...(keyName ? { keyName } : {}),
+            ...(targetUrl ? { targetUrl } : {}),
+          });
+          const liveMaterialFactsDigest = computeActionMaterialFactsDigest({
+            declaredEffect,
+            primitive,
+            verifiedUrl,
+            ...(keyName ? { keyName } : {}),
+            ...(targetUrl ? { targetUrl } : {}),
+          });
+          const liveTargetDigest = !isPassiveAction(action)
+            ? await computeLiveTargetDigest(page, action, primitive, target, verifiedUrl)
+            : '';
+          if (!isPassiveAction(action)) {
+            matchedApprovedDecision = await findMatchingApprovedJudgeDecision(coordinator, errand, {
+              origin,
+              tabId: currentTabId,
+              documentUrl: verifiedUrl,
+              targetDigest: liveTargetDigest,
+              materialFactsDigest: liveMaterialFactsDigest,
+            });
+          }
+          const confirmedByPrincipal = matchedApprovedDecision !== undefined;
+          const admitted = await coordinator.admit({
+            errandId: errand.id,
+            expectedEpoch: errand.control_epoch,
+            actor: 'agent',
+            effect: admitEffect,
+            confirmedByPrincipal,
+          });
+          if (!admitted.admitted) {
+            const denyBinding =
+              admitted.reason === 'principal_confirmation_required'
+                ? buildOneUseDecisionBinding({
+                    decisionId: `dec-${randomUUID()}`,
+                    actor: 'agent',
+                    mandateRevision: errand.mandate_revision,
+                    origin,
+                    tabId: currentTabId,
+                    documentUrl: verifiedUrl,
+                    targetDigest: liveTargetDigest,
+                    materialFacts: liveMaterialFacts,
+                  })
+                : undefined;
+            throw await buildDeniedStop(
+              errand,
+              page,
+              options,
+              declaredEffect,
+              admitted.reason,
+              admitted.controller,
+              denyBinding,
+            );
+          }
+          errand = admitted.errand;
+
+          // Layer 1 deterministic secret-field refusal runs before Layer 2 judge or screenshots.
+          if (target) {
+            if (action.kind === 'type') {
+              await refuseSensitiveFieldEntry(target, action.text);
+            } else if (action.kind === 'select') {
+              await refuseSensitiveFieldEntry(target, action.value);
+            } else if (action.kind === 'key') {
+              await refuseSensitiveFieldEntry(target, SPACE_KEY.test(action.key) ? ' ' : undefined);
             }
           }
-          recordings.push({ trace, prepared: facts, facts: undefined, index });
-          if (trace) data.trace_index = trace.index;
+
+          // Primitive-based alignment verifier for mutating actions.
+          if (!isPassiveAction(action)) {
+            const targetRef = 'ref' in action && typeof action.ref === 'string' ? action.ref : undefined;
+            const targetCoordinates =
+              action.kind === 'click' && 'x' in action ? { x: action.x, y: action.y } : undefined;
+            const hostSubmitKind: HostSubmitClassification =
+              PRINCIPAL_COMMIT_DECLARED_EFFECTS.has(declaredEffect) && admitted.mandate.spend.mode !== 'none'
+                ? 'none'
+                : await detectHostFormSubmitOrCheckout(page, action, target);
+            if (admitted.mandate.spend.mode === 'none' && hostSubmitKind === 'checkout_or_spend_commit') {
+              throw mapAdmitDenial('spend_forbidden');
+            }
+            const isFormSubmitOrCheckout = hostSubmitKind !== 'none';
+            const errandHadFillCredentials = hasErrandCredentialFilled(errand.latest_facts_json);
+            const compositorPage = options.composeJudgeImage ? undefined : await getCompositorPage();
+            const alignment = await verifyBrowserActionAlignment({
+              coordinator,
+              errandId: errand.id,
+              expectedEpoch: errand.control_epoch,
+              actor: 'agent',
+              primitive,
+              declaredEffect,
+              page,
+              tabId: currentTabId,
+              confirmedByPrincipal,
+              errandHadFillCredentials,
+              ...(targetRef ? { targetRef } : {}),
+              ...(targetCoordinates ? { targetCoordinates } : {}),
+              ...(action.kind === 'key' ? { keyName: action.key } : {}),
+              ...(targetUrl ? { targetUrl } : {}),
+              ...(action.kind === 'navigate' && declaredEffect !== 'navigate' ? { isMutatingNavigate: true } : {}),
+              ...(isFormSubmitOrCheckout ? { isFormSubmitOrCheckout: true } : {}),
+              ...(hostSubmitKind === 'checkout_or_spend_commit' ? { isHostDetectedCheckout: true } : {}),
+              vetoTracker: sharedVetoTracker,
+              ...(compositorPage ? { compositorPage } : {}),
+              ...(options.composeJudgeImage ? { composeImage: options.composeJudgeImage } : {}),
+              ...(options.evaluateJudge ? { evaluateJudge: options.evaluateJudge } : {}),
+              signal: context.signal,
+              timeoutMs: Math.min(12_000, context.remaining()),
+              skipTrialClick: action.kind !== 'click' && action.kind !== 'download',
+            });
+
+            if (alignment.status === 'denied') {
+              throw await buildDeniedStop(errand, page, options, declaredEffect, alignment.reason);
+            }
+            if (alignment.status === 'not_actionable') {
+              throw new LeanBatchStop(
+                'not_actionable',
+                alignment.reason === 'target_detached' ? 'target_detached' : 'actionability_timeout',
+                alignment.detail,
+              );
+            }
+            if (alignment.status === 'cancelled_by_state_change') {
+              throw new LeanBatchStop(
+                'transient_error',
+                'stale_epoch',
+                `Alignment check cancelled: ${alignment.reason}.`,
+              );
+            }
+            if (
+              alignment.status === 'escalate' ||
+              alignment.status === 'veto' ||
+              alignment.status === 'halted_repeated_veto'
+            ) {
+              const cause: BrowserStopCause =
+                alignment.status === 'halted_repeated_veto'
+                  ? 'halted_repeated_veto'
+                  : alignment.status === 'veto'
+                    ? 'judge_veto'
+                    : 'judge_confirm';
+              const card = await openEscalationDecision(errand, page, options, {
+                title: alignment.status === 'escalate' ? 'Confirm browser action' : 'Blocked browser action',
+                summary: alignment.reason,
+                reason: cause,
+                binding: alignment.binding,
+              });
+              throw new LeanBatchStop('needs_principal', cause, alignment.reason, card);
+            }
+            if (alignment.status === 'allow') {
+              if (navigatedCount !== verifiedNavCount) {
+                await alignment.witness?.dispose();
+                throw new LeanBatchStop('navigated');
+              }
+              if (matchedApprovedDecision) {
+                const consumed = await coordinator.consumeAnsweredJudgeConfirmDecision(matchedApprovedDecision.id);
+                if (!consumed) {
+                  await alignment.witness?.dispose();
+                  throw new LeanBatchStop(
+                    'needs_principal',
+                    'judge_confirm',
+                    'Previously approved confirmation was already used or superseded; request fresh confirmation.',
+                  );
+                }
+              }
+              witness = alignment.witness;
+            }
+          }
         }
-        if (options.readOnly && !(await isReadOnlyBrowserAction(page, action, refs)))
-          throw new BrowserBatchStop('read_only');
-        await context.assertActive();
-        // What the page already confirmed: a press that leaves it in place bought nothing.
-        const confirmedBefore = mayPress(action) ? await readConfirmations(page) : [];
-        const target = 'ref' in action ? refs.get(action.ref) : undefined;
-        if (['click', 'type', 'select', 'key', 'form_input', 'upload', 'download'].includes(action.kind))
-          repeatSafe = false;
+
+        // The judge verdict covers the document at admission. Stop before a ref-free or mutating action runs on a newer document.
+        if (!isPassiveAction(action) && navigatedCount !== verifiedNavCount) {
+          throw new LeanBatchStop('navigated');
+        }
+
+        if (!isPassiveAction(action)) repeatSafe = false;
+
+        const settleBudget = {
+          settleMs: 500,
+          loadCapMs: Math.min(10_000, context.remaining()),
+          requestCapMs: Math.min(5_000, context.remaining()),
+          quietMs: 100,
+          capMs: Math.min(3_000, context.remaining()),
+          signal: context.signal,
+        };
+
         switch (action.kind) {
           case 'observe':
             break;
-          case 'navigate': {
-            const classification = classifyNavigationUrl(action.url, 'document');
-            if (classification !== 'ordinary') {
-              const navCause = defaultStopCause(classification, 'navigation');
-              captureBrowserDiagnosticRefusal(page)(
-                'address',
-                { url: action.url, method: 'GET', resource: 'document' },
-                classification,
-                navCause,
-              );
-              throw new BrowserBatchStop(classification, navCause, true);
-            }
-            const lease = options.siteAccess
-              ? { acquired: (await options.siteAccess(new URL(action.url))) === 'ordinary', waitingJobs: [] }
-              : await new SiteLeaseStore(context.store.db).acquire(context.job.id, action.url);
-            await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:navigate-release`);
-            if (!lease.acquired) throw new BrowserBatchStop('site_busy');
-            const documentWait = new AbortController();
-            const committed = page
-              .waitForEvent('framenavigated', {
-                predicate: (frame) => frame === page.mainFrame(),
-                timeout: context.remaining(),
-                signal: AbortSignal.any([context.signal, documentWait.signal]),
-              })
-              .catch(() => undefined);
-            try {
-              await guard.duringAction(context.remaining(), () =>
-                page.goto(action.url, { waitUntil: 'domcontentloaded', timeout: context.remaining() }),
-              );
-            } catch (error) {
-              if (
-                !guard.reason() &&
-                error instanceof Error &&
-                /^page.goto: net::ERR_[A-Z0-9_]+\b/u.test(error.message)
-              ) {
-                // Failed DNS/TLS/connection navigation can reject before Chrome commits its error document.
-                // That document belongs to this navigation; let it settle before another action can navigate.
-                if (!/^page.goto: net::ERR_ABORTED\b/u.test(error.message)) {
-                  const document = await committed;
-                  if (document && !page.isClosed())
-                    await page.waitForLoadState('domcontentloaded', { timeout: context.remaining() });
-                  await context.assertActive();
-                }
-                throw new BrowserBatchStop('navigation_failed');
+
+          case 'tabs': {
+            if (action.operation === 'list') {
+              const list = tabManager
+                ? tabManager.tabsForErrand(context.job.id).map((t) => ({
+                    tab_id: t.tabId,
+                    url: sanitizeBrowserUrl(page, t.url) ?? t.url,
+                    active: t.activeForAgent,
+                    opener_tab_id: t.openerTabId,
+                  }))
+                : [
+                    {
+                      tab_id: 'tab-main',
+                      url: sanitizeBrowserUrl(page, page.url()) ?? page.url(),
+                      active: true,
+                      opener_tab_id: null,
+                    },
+                  ];
+              data = { tabs: list };
+            } else if (action.operation === 'select') {
+              if (!tabManager || !action.tab_id) {
+                throw new LeanBatchStop('not_actionable', 'target_detached', 'Tab not found.');
               }
-              throw error;
-            } finally {
-              documentWait.abort();
+              const nextPage = tabManager.selectAgentTab(context.job.id, action.tab_id);
+              if (!nextPage || nextPage.isClosed()) {
+                throw new LeanBatchStop('not_actionable', 'target_detached', `Tab ${action.tab_id} is unavailable.`);
+              }
+              page.off('framenavigated', onNavigated);
+              page = nextPage;
+              page.on('framenavigated', onNavigated);
+              tabChanged = true;
+              data = { selected_tab_id: action.tab_id };
+            } else if (action.operation === 'close') {
+              if (!tabManager || !action.tab_id) {
+                throw new LeanBatchStop('not_actionable', 'target_detached', 'Tab not found.');
+              }
+              const allTabs = tabManager.tabsForErrand(context.job.id);
+              if (allTabs.length <= 1) {
+                throw new LeanBatchStop(
+                  'blocked_policy',
+                  'effect_forbidden',
+                  'Cannot close the last open tab in an errand.',
+                );
+              }
+              const closed = await tabManager.closeTab(context.job.id, action.tab_id);
+              if (!closed) {
+                throw new LeanBatchStop('not_actionable', 'target_detached', `Tab ${action.tab_id} was not found.`);
+              }
+              const nextActive = tabManager.activeTabForAgent(context.job.id);
+              if (nextActive && nextActive !== page && !nextActive.isClosed()) {
+                page.off('framenavigated', onNavigated);
+                page = nextActive;
+                page.on('framenavigated', onNavigated);
+              }
+              tabChanged = true;
+              data = { closed_tab_id: action.tab_id };
             }
             break;
           }
-          case 'click':
-            if (target)
-              pressed = await activatePress(
-                target.element,
-                () =>
-                  nativeAction(context, (options) =>
-                    nativeClick(target.element, { ...options, page, signal: context.signal }),
-                  ),
-                intent('click', target),
+
+          case 'navigate': {
+            if (identityContext !== 'guest') {
+              const lease = await new SiteLeaseStore(context.store.db).acquire(
+                context.job.id,
+                action.url,
+                identityContext,
               );
-            break;
-          case 'type':
-            if (target) {
-              recordField(target, await refuseFieldEntry(page, target, action.text));
-              await fieldInput(context, guard, [{ target, value: action.text }]);
+              await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:navigate`);
+              if (!lease.acquired) throw new LeanBatchStop('waiting_for_profile');
             }
-            break;
-          case 'select':
-            if (target) {
-              recordField(target, await refuseFieldEntry(page, target, action.value));
-              await activateControl(
-                page,
-                target.element,
-                () =>
-                  nativeAction(context, async (options) => {
-                    await target.element.selectOption(action.value, options);
-                  }),
-                undefined,
-                intent('select', target),
-              );
-            }
-            break;
-          case 'key':
-            if (target) {
-              // Space types a space; every other allowed key types no text.
-              const facts = await refuseFieldEntry(page, target, SPACE_KEY.test(action.key) ? ' ' : undefined);
-              recordField(target, facts, ENTER_KEY.test(action.key) ? 'submit' : 'click');
-              const keyPress = (): Promise<void> =>
-                nativeAction(context, (options) => target.element.press(action.key, options));
-              if (ENTER_KEY.test(action.key)) {
-                if (!pressesControl(facts, 'submit')) {
-                  // Picker Enter selects an option rather than submitting its form; cancel implicit HTML5 submission
-                  // in an isolated world whenever the control sits in a form while still checking unapproved commits.
-                  const guardedKeyPress =
-                    facts.inForm === true || facts.formAction !== undefined
-                      ? () => withSuppressedFormSubmit(page, target.element, keyPress)
-                      : keyPress;
-                  await activatePress(target.element, guardedKeyPress, intent('submit', target), null);
-                  pressed = true;
-                } else {
-                  const formSubmit = await browserKeyboardSubmitTarget(target.element);
-                  try {
-                    // A field's Enter submits its form through the form's own submit control; a formless field's
-                    // Enter is the field's own press.
-                    const submitElement = formSubmit.asElement();
-                    pressed = await activatePress(
-                      submitElement ?? target.element,
-                      keyPress,
-                      intent('submit', target),
-                      submitElement,
-                    );
-                  } finally {
-                    await formSubmit.dispose();
-                  }
+            await runModalRaced(page, async () => {
+              try {
+                await settleAfterAction(
+                  page,
+                  () => page.goto(action.url, { waitUntil: 'domcontentloaded', timeout: context.remaining() }),
+                  settleBudget,
+                );
+              } catch (error) {
+                if (error instanceof Error && /^page\.goto: net::ERR_[A-Z0-9_]+\b/u.test(error.message)) {
+                  throw new LeanBatchStop('transient_error', undefined, 'Navigation network error.');
                 }
-              } else if (SPACE_KEY.test(action.key))
-                pressed = await activatePress(target.element, keyPress, intent('click', target));
-              // Any other key edits or moves within the field: typing, inside the same window as a fill.
-              else await guard.duringAction(context.remaining(), keyPress);
+                throw error;
+              }
+            });
+            break;
+          }
+
+          case 'click': {
+            if ('x' in action) {
+              await runModalRaced(page, async () => {
+                if (witness) {
+                  await assertWitnessFresh(page, witness, 'Target changed before coordinate click.');
+                  await settleAfterAction(
+                    page,
+                    () => witness!.handle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                    settleBudget,
+                  );
+                } else {
+                  await settleAfterAction(page, () => page.mouse.click(action.x, action.y), settleBudget);
+                }
+              });
+            } else if (target) {
+              await runModalRaced(page, async () => {
+                const clickHandle: ElementHandle = witness ? witness.handle : target.element;
+                await assertWitnessFresh(page, witness, 'Target changed before click.');
+                await settleAfterAction(
+                  page,
+                  () => clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  settleBudget,
+                );
+              });
             }
             break;
+          }
+
+          case 'hover': {
+            if (target) {
+              await target.element.hover({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
+            }
+            break;
+          }
+
+          case 'type': {
+            if (target) {
+              await refuseSensitiveFieldEntry(target, action.text);
+              await runModalRaced(page, async () => {
+                await assertWitnessFresh(page, witness, 'Target changed before typing.');
+                const typeHandle: ElementHandle = witness ? witness.handle : target.element;
+                await settleAfterAction(
+                  page,
+                  () => typeHandle.fill(action.text, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) }),
+                  { ...settleBudget, settleMs: 150 },
+                );
+              });
+            }
+            break;
+          }
+
+          case 'select': {
+            if (target) {
+              await refuseSensitiveFieldEntry(target, action.value);
+              await runModalRaced(page, async () => {
+                await assertWitnessFresh(page, witness, 'Target changed before select.');
+                const selectHandle: ElementHandle = witness ? witness.handle : target.element;
+                await settleAfterAction(
+                  page,
+                  () =>
+                    selectHandle.selectOption(action.value, {
+                      timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()),
+                    }),
+                  { ...settleBudget, settleMs: 150 },
+                );
+              });
+            }
+            break;
+          }
+
+          case 'key': {
+            if (target) {
+              await refuseSensitiveFieldEntry(target, SPACE_KEY.test(action.key) ? ' ' : undefined);
+            }
+            const isActivating = ENTER_KEY.test(action.key) || SPACE_KEY.test(action.key);
+            await runModalRaced(page, async () => {
+              await assertWitnessFresh(page, witness, 'Target changed before key activation.');
+              const keyHandle: ElementHandle | undefined = witness ? witness.handle : target?.element;
+              const press = (): Promise<void> =>
+                keyHandle
+                  ? keyHandle.press(action.key, { timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) })
+                  : page.keyboard.press(action.key);
+              if (isActivating) {
+                await settleAfterAction(page, press, settleBudget);
+              } else {
+                await press();
+              }
+            });
+            break;
+          }
+
           case 'scroll': {
             const amount = action.amount ?? 600;
             await page.mouse.wheel(
@@ -765,55 +1397,24 @@ async function executeBatch(
             );
             break;
           }
-          case 'wait_for': {
-            const timeout = Math.min(context.remaining(), action.timeout_ms ?? context.remaining());
-            if (action.text)
+
+          case 'wait': {
+            if (action.ms !== undefined) {
+              await abortableDelay(Math.min(action.ms, context.remaining()), context.signal);
+            } else if (action.text) {
+              const timeout = Math.min(context.remaining(), action.timeout_ms ?? 10_000);
               await page.getByText(action.text, { exact: false }).first().waitFor({ state: 'visible', timeout });
-            else await page.waitForLoadState('domcontentloaded', { timeout });
-            break;
-          }
-          case 'form_input': {
-            for (const field of action.fields) {
-              const pinned = refs.get(field.ref);
-              if (!pinned) throw new BrowserBatchStop('stale_ref', 'ref_not_found');
-              recordField(pinned, await refuseFieldEntry(page, pinned, field.value));
-            }
-            await fieldInput(
-              context,
-              guard,
-              action.fields.map((field) => ({ target: refs.get(field.ref)!, value: field.value })),
-            );
-            if (action.submit) {
-              const submit = refs.get(action.submit.ref)!;
-              pressed = await activatePress(
-                submit.element,
-                () =>
-                  nativeAction(context, (options) =>
-                    nativeClick(submit.element, { ...options, page, signal: context.signal }),
-                  ),
-                intent('form_submit', submit),
-              );
+            } else {
+              const timeout = Math.min(context.remaining(), action.timeout_ms ?? 10_000);
+              await page.waitForLoadState('domcontentloaded', { timeout });
             }
             break;
           }
-          case 'screenshot':
-            // The same isolated-world scan as the card's picture, shadow roots included.
-            if (await pageMayShowSecret(page)) throw new BrowserBatchStop('secret_field');
-            else {
-              const image = {
-                mime_type: 'image/png',
-                data: (await page.screenshot({ type: 'png', timeout: Math.min(10_000, context.remaining()) })).toString(
-                  'base64',
-                ),
-              } as const;
-              data = { image_index: images.length };
-              images.push(image);
-            }
-            break;
-          case 'upload':
+
+          case 'upload': {
             if (target) {
               const policy = await browserAvailability();
-              if (!policy.available) throw new BrowserBatchStop('browser_unavailable');
+              if (!policy.available) throw new LeanBatchStop('transient_error', undefined, 'Browser is unavailable.');
               const staged = await stageBrowserUpload(
                 sessionDir(context.session.agent_group_id, context.session.id),
                 path.join(policy.paths.stagingDir, 'uploads'),
@@ -822,10 +1423,46 @@ async function executeBatch(
               let retained = false;
               try {
                 await context.assertActive();
-                // Choosing a file fills a field: page script reacting to it runs inside the same window as typing.
-                await guard.duringAction(context.remaining(), () =>
-                  target.element.setInputFiles(staged.path, { timeout: context.remaining() }),
+                await assertWitnessFresh(page, witness, 'Target changed before file upload.');
+                const uploadHandle: ElementHandle = witness ? witness.handle : target.element;
+                const modalCtrl = attachModalController(page, { autoDismissDialogs: false });
+                const pendingModals = modalCtrl.pending();
+                const openDialog = pendingModals.find((entry) => entry.kind === 'dialog');
+                if (openDialog) {
+                  throw modalStopFromEntry(openDialog);
+                }
+                const openChoosers = pendingModals.filter(
+                  (entry): entry is Extract<ModalStateEntry, { readonly kind: 'filechooser' }> =>
+                    entry.kind === 'filechooser',
                 );
+                if (openChoosers.length > 0) {
+                  let matchingChooser: Extract<ModalStateEntry, { readonly kind: 'filechooser' }> | undefined;
+                  for (const entry of openChoosers) {
+                    if (await fileChooserMatchesHandle(entry.chooser, uploadHandle)) {
+                      matchingChooser = entry;
+                      break;
+                    }
+                  }
+                  if (!matchingChooser) {
+                    throw modalStopFromEntry(openChoosers[0]!);
+                  }
+                  const resolved = await modalCtrl.resolveFileChooser(matchingChooser.id, [staged.path]);
+                  if (!resolved) {
+                    throw new LeanBatchStop(
+                      'not_actionable',
+                      'target_detached',
+                      'Pending file chooser is no longer active.',
+                    );
+                  }
+                } else {
+                  await runModalRaced(page, () =>
+                    settleAfterAction(
+                      page,
+                      () => uploadHandle.setInputFiles(staged.path, { timeout: context.remaining() }),
+                      { ...settleBudget, settleMs: 150 },
+                    ),
+                  );
+                }
                 retainBrowserUpload(page, staged);
                 retained = true;
               } finally {
@@ -833,282 +1470,163 @@ async function executeBatch(
               }
             }
             break;
-          case 'download':
-            if (context.kind === 'watch_check') throw new BrowserBatchStop('read_only');
+          }
+
+          case 'download': {
             if (target) {
               const policy = await browserAvailability();
-              if (!policy.available) throw new BrowserBatchStop('browser_unavailable');
+              if (!policy.available) throw new LeanBatchStop('transient_error', undefined, 'Browser is unavailable.');
               data = await captureBrowserDownload(
                 context,
                 page,
                 path.join(policy.paths.stagingDir, 'downloads'),
                 index,
                 async () => {
-                  await activateControl(
-                    page,
-                    target.element,
-                    () =>
-                      nativeAction(context, (options) =>
-                        nativeClick(target.element, { ...options, page, signal: context.signal }),
-                      ),
-                    undefined,
-                    intent('download', target),
-                  );
+                  const clickHandle = witness ? witness.handle : target.element;
+                  await assertWitnessFresh(page, witness, 'Target changed before download click.');
+                  await clickHandle.click({ timeout: Math.min(ACTIONABLE_WAIT_MS, context.remaining()) });
                 },
               );
             }
             break;
+          }
         }
-        const recording = recordings.at(-1);
-        if (recording?.index === index) recording.facts = enrichBrowserActionFacts(page, recording.prepared, controls);
-        const blocked = guard.reason();
-        if (blocked) throw new BrowserBatchStop(blocked, guard.cause(), true);
-        if (pressed) {
-          const commit = await unapprovedCommit(context, page, site, confirmedBefore);
-          if (commit) throw new UnapprovedCommitStop(commit);
-        }
-        results[index] = { index, status: 'completed', ...data, ...(trace ? { trace_index: trace.index } : {}) };
-        if (
-          navigation !== before ||
-          ['navigate', 'click', 'type', 'select', 'key', 'form_input', 'upload', 'download'].includes(action.kind)
-        ) {
-          completedMutationOrNav = true;
-        }
-        if (navigation !== before || action.kind === 'navigate' || pressed) {
-          completedNavOrSubmit = true;
-        }
-        // Later actions were aimed at the checkout as it stood before the press; the agent reads what it opened.
-        if (press) {
-          stop = { reason: press.status };
+
+        results[index] = { index, status: 'completed', ...data };
+
+        // Stop the batch if the active document or tab changed so subsequent refs are never clicked blindly.
+        const switchedTab = action.kind === 'tabs' && (action.operation === 'select' || action.operation === 'close');
+        if ((navigatedCount !== verifiedNavCount || switchedTab) && index < actions.length - 1) {
+          stop = new LeanBatchStop('navigated');
           break;
         }
-        if (navigation !== before) {
-          stop = { reason: 'navigated' };
-          break;
-        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- Action failures map into structured browser stop reasons.
       } catch (error) {
-        const recording = recordings.at(-1);
-        if (recording?.index === index) recording.facts = enrichBrowserActionFacts(page, recording.prepared, controls);
-        stop = batchErrorStop(error, guard, context, page);
-        recordStopDiagnostic(page, 'action', error, guard, stop);
-        if (error instanceof BrowserConsentStop) consent = consentStopsForAgent(error.stops);
-        if (error instanceof UnapprovedCommitStop) unapproved = error.commit;
-        if (error instanceof BrowserBatchStop && error.cover)
-          covered = { index, cover: error.cover, aimed: pressedRef(action) };
+        stop = mapRuntimeError(error, context, page);
+        if (BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
+          captureBrowserDiagnosticRefusal(page)('action' as BrowserHostRefusal, undefined, stop.reason, stop.cause);
+        }
         results[index] = {
           index,
           status: 'stopped',
           reason: stop.reason,
           ...(stop.cause ? { cause: stop.cause } : {}),
-          ...(consent ? { consent } : {}),
-          ...(trace ? { trace_index: trace.index } : {}),
         };
         break;
+      } finally {
+        await witness?.dispose();
       }
     }
+    // eslint-disable-next-line no-catch-all/no-catch-all -- Batch-level failures map into structured browser stop reasons.
   } catch (error) {
-    stop = batchErrorStop(error, guard, context, page);
-    recordStopDiagnostic(page, 'target', error, guard, stop);
+    stop = mapRuntimeError(error, context, page);
+    if (BROWSER_DIAGNOSTIC_RULES.has(stop.reason)) {
+      captureBrowserDiagnosticRefusal(page)('target' as BrowserHostRefusal, undefined, stop.reason, stop.cause);
+    }
     results[0] = { index: 0, status: 'stopped', reason: stop.reason, ...(stop.cause ? { cause: stop.cause } : {}) };
   } finally {
-    page.off('framenavigated', navigated);
+    page.off('framenavigated', onNavigated);
     await disposeBrowserRefs(refs);
   }
-  const applyPostBatchStop = (nextStop: BatchStopState, error: unknown, markClosingObserve: boolean): void => {
-    if (unapproved || (stop && stop.reason !== 'navigated')) return;
-    stop = nextStop;
-    recordStopDiagnostic(page, 'target', error, guard, nextStop);
-    if (markClosingObserve) {
-      const lastIndex = results.length - 1;
-      if (lastIndex >= 0) {
-        results[lastIndex] = {
-          ...results[lastIndex],
-          status: 'stopped',
-          reason: nextStop.reason,
-          ...(nextStop.cause ? { cause: nextStop.cause } : {}),
-        };
-      }
-    }
-  };
-  let observation;
-  let continuation: BrowserCommitmentContinuation | undefined;
-  try {
-    if (!page.isClosed()) {
-      try {
-        // Still inside the job's operation: the host settles a cookie banner before it observes.
-        const cookieBanner = await settleCookieBanners(page, {
-          scope: { jobId: context.job.id, db: context.store.db },
-          assertActive: context.assertActive,
-          remaining: context.remaining,
+
+  // Detect any newly opened tabs without silently switching the agent's active tab.
+  const openedByLastAction: Array<{ readonly tab_id: string; readonly url: string }> = [];
+  if (tabManager) {
+    for (const tab of tabManager.tabsForErrand(context.job.id)) {
+      if (!knownTabIds.has(tab.tabId)) {
+        openedByLastAction.push({
+          tab_id: tab.tabId,
+          url: sanitizeBrowserUrl(page, tab.url) ?? tab.url,
         });
-        const look = { cookieBanner, remaining: context.remaining, signal: context.signal };
-        const closing = actions.at(-1);
-        const scopedWithin =
-          closing?.kind === 'observe' && closing.within && results.at(-1)?.status === 'completed'
-            ? closing.within
-            : undefined;
-        const needsFullSnapshot = closing?.kind === 'observe' || Boolean(press) || stop?.reason === 'stale_ref';
-        try {
-          observation = needsFullSnapshot
-            ? await observePage(page, context.assertActive, {
-                ...look,
-                ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
-              })
-            : await observePageChanges(page, context.assertActive, look);
-        } catch (withinError) {
-          if (scopedWithin && withinError instanceof BrowserRefError) {
-            applyPostBatchStop(
-              { reason: withinError.reason, ...(withinError.cause ? { cause: withinError.cause } : {}) },
-              withinError,
-              true,
-            );
-            if (!page.isClosed()) {
-              observation = await observePage(page, context.assertActive, look).catch(() => undefined);
-            }
-          } else {
-            throw withinError;
-          }
-        }
-      } catch (error) {
-        if (!unapproved) {
-          const failure = batchErrorStop(error, guard, context, page);
-          const closingObserve = actions.at(-1)?.kind === 'observe' && results.at(-1)?.status === 'completed';
-          applyPostBatchStop(failure, error, closingObserve);
-        }
       }
     }
-    // Playwright waits only for main-frame navigations, so a refusal inside a frame can land after its action.
-    const blocked = guard.reason();
-    if ((!stop || stop.reason === 'navigated') && blocked) {
-      const blockedCause = guard.cause();
-      stop = { reason: blocked, ...(blockedCause ? { cause: blockedCause } : {}) };
-    }
-    // The whole page, not the agent's cut of it, decides what the page shows.
-    const pageText = observation ? observedPageText(page) : '';
-    const canTrackChallengeStops =
-      context.kind === 'request' &&
-      !options.readOnly &&
-      !options.siteAccess &&
-      typeof context.store.db.hasTable === 'function' &&
-      (await context.store.db.hasTable('gws_ea_browser_challenge_stops'));
-    if (canTrackChallengeStops && (completedMutationOrNav || completedNavOrSubmit)) {
-      await Promise.all([
-        completedMutationOrNav ? supersedeOpenChallengeStops(context.store.db, context.job.id) : undefined,
-        completedNavOrSubmit ? clearChallengeSuppression(context.store.db, context.job.id) : undefined,
-      ]);
-    }
-    const hasHardSignInWall = /(?:sign in to continue|log in to continue)/iu.test(pageText);
-    const hasPleaseSignIn = /\bplease sign in\b/iu.test(pageText);
-    const hasOptionalSignInPrompt =
-      /\bplease sign in\s+(?:to\s+(?:view|see|check|track|manage|save|access|leave|post|write|rate|review|favorite|bookmark)|for\s+)/iu.test(
-        pageText,
-      );
-    if (
-      observation &&
-      (!stop || stop.reason === 'navigated') &&
-      (hasHardSignInWall || (hasPleaseSignIn && !hasOptionalSignInPrompt))
-    ) {
-      stop = { reason: 'sign_in_wall' };
-    }
-    const interactiveChallenge =
-      observation && !page.isClosed() && (!stop || stop.reason === 'navigated')
-        ? await isInteractiveChallenge(page, pageText)
-        : false;
-    if (
-      observation &&
-      (!stop || stop.reason === 'navigated') &&
-      (hasBrowserChallenge(pageText) || interactiveChallenge)
-    ) {
-      const stopSite = !page.isClosed() ? registrableSite(page.url()) : undefined;
-      const stopUrl =
-        stopSite && !page.isClosed()
-          ? (sanitizeBrowserUrl(page, page.url()) ?? redactPageText(page, page.url()))
-          : undefined;
-      const documentLoader =
-        canTrackChallengeStops && stopSite && !page.isClosed()
-          ? ((await mainDocumentLoader(page).catch(() => undefined)) ?? null)
-          : null;
-      const suppressed =
-        canTrackChallengeStops && stopUrl
-          ? await getSuppressedChallengeOutcome(context.store.db, context.job.id, stopUrl, documentLoader)
-          : undefined;
-      const allowHandedBackContinue = suppressed?.status === 'handed_back' && !completedNavOrSubmit;
-      if (!allowHandedBackContinue) {
-        stop = { reason: 'challenge' };
-        if (canTrackChallengeStops && interactiveChallenge && stopSite && stopUrl && !suppressed && !page.isClosed()) {
-          const fallbackUrl = sanitizeBrowserUrl(page, page.url()) ?? '';
-          const recorded = await recordChallengeStop(context.store.db, {
-            jobId: context.job.id,
-            site: stopSite,
-            url: stopUrl,
-            fallbackUrl,
-            documentLoader,
-          });
-          challenge = { stop_id: recorded.id, site: recorded.site, url: recorded.url };
-        }
-      }
-    }
-    if (observation && (!stop || stop.reason === 'navigated') && hasPleaseSignIn) {
-      stop = { reason: 'sign_in_wall' };
-    }
-    continuation =
-      stop?.reason === 'purchase_control'
-        ? commitAttempted
-          ? await resolveObservedCommitTarget(page, capturedCommit, observation?.generation)
-          : { status: 'refused' }
-        : undefined;
-  } finally {
-    await capturedCommit?.dispose();
   }
-  const coveredBy =
-    covered && observation && stop?.reason === 'not_actionable' && stop.cause === 'target_covered'
-      ? coverRef(page, covered.cover, covered.aimed)
+
+  // Update persisted current_url on the errand record.
+  if (coordinator && errand && !page.isClosed()) {
+    const safeUrl = sanitizeBrowserUrl(page, page.url());
+    if (safeUrl) {
+      await context.store.db
+        .run(
+          'UPDATE gws_ea_browser_errands SET current_url = ?, updated_at = ? WHERE id = ?',
+          safeUrl,
+          new Date().toISOString(),
+          errand.id,
+        )
+        .catch(() => undefined);
+    }
+  }
+
+  // Selective vision + Playwright 1.64 native AI ref observation with *, aria-modal, hints, and nonce framing.
+  const closingAction = actions.at(-1);
+  const explicitAnnotate = closingAction?.kind === 'observe' && closingAction.annotate === true;
+  const scopedWithin =
+    closingAction?.kind === 'observe' && closingAction.within && results.at(-1)?.status === 'completed'
+      ? closingAction.within
       : undefined;
-  const coveredResult = covered && results[covered.index];
-  if (coveredBy && coveredResult?.status === 'stopped')
-    results[coveredResult.index] = { ...coveredResult, covered_by: coveredBy };
-  let recording: { status: 'complete' | 'unavailable'; trace_indices: number[] } | undefined;
-  if (options.record !== false && context.kind !== 'watch_check') {
-    let complete = true;
-    for (const [ordinal, entry] of recordings.entries()) {
-      const after = ordinal === recordings.length - 1 ? browserStructureFacts(page) : undefined;
-      const trace = entry.trace;
-      const facts = entry.facts;
-      const actionResult = results[entry.index];
-      const stopReason = actionResult.status === 'stopped' ? actionResult.reason : undefined;
-      if (
-        !trace ||
-        !(await withinBrowserRecordingBudget(context.remaining(), () => trace.finish(facts, after, stopReason)))
-      )
-        complete = false;
+
+  let screenshotReason: ObservationScreenshotReason | undefined;
+  if (explicitAnnotate) screenshotReason = 'explicit_annotate';
+  else if (postHandbackSnapshot) screenshotReason = 'post_handback';
+  else if (tabChanged || openedByLastAction.length > 0) screenshotReason = 'tab_change';
+  else if (stop?.reason === 'not_actionable') screenshotReason = 'not_actionable';
+  else if (navigatedCount > 0 || actions.some((a) => a.kind === 'navigate')) screenshotReason = 'navigation';
+
+  // Skip post-action observation if a blocking JS dialog pauses Chrome's renderer thread.
+  const hasBlockingDialog =
+    !page.isClosed() &&
+    attachModalController(page, { autoDismissDialogs: false })
+      .pending()
+      .some((entry) => entry.kind === 'dialog');
+
+  let observation: ErrandPageObservation | undefined;
+  if (!page.isClosed() && !hasBlockingDialog) {
+    /* eslint-disable no-catch-all/no-catch-all -- observation failure after action degrades cleanly without masking primary stop */
+    try {
+      const obsCompositorPage = explicitAnnotate && !options.composeAnnotated ? await getCompositorPage() : undefined;
+      observation = await observeErrandPage(page, context.assertActive, {
+        remaining: context.remaining,
+        signal: context.signal,
+        identityContext: errand?.identity_context,
+        ...(scopedWithin ? { within: scopedWithin, continuity: 'document' as const } : {}),
+        ...(screenshotReason ? { screenshotReason } : {}),
+        ...(explicitAnnotate ? { annotate: true } : {}),
+        ...(obsCompositorPage ? { compositorPage: obsCompositorPage } : {}),
+        ...(options.composeAnnotated ? { composeAnnotated: options.composeAnnotated } : {}),
+      });
+    } catch (obsError) {
+      if (!stop) {
+        stop = mapRuntimeError(obsError, context, page);
+      }
     }
-    recording = {
-      status: complete ? 'complete' : 'unavailable',
-      trace_indices: recordings.flatMap(({ trace }) => (trace ? [trace.index] : [])),
-    };
+    /* eslint-enable no-catch-all/no-catch-all */
   }
+
+  const images: Array<{ mime_type: 'image/jpeg'; data: string }> = observation?.screenshot_jpeg_base64
+    ? [{ mime_type: 'image/jpeg', data: observation.screenshot_jpeg_base64 }]
+    : [];
+
   return {
-    answer: {
-      ...(stop
-        ? {
-            status: 'stopped' as const,
-            reason: stop.reason,
-            ...(stop.cause ? { cause: stop.cause } : {}),
-            ...(coveredBy ? { covered_by: coveredBy } : {}),
-            ...(continuation ? { continuation } : {}),
-          }
-        : { status: 'completed' as const }),
-      ...(consent ? { consent } : {}),
-      ...(challenge ? { challenge } : {}),
-      ...(press ? { press: pressFacts(press) } : {}),
-      actions: results,
-      ...(recording ? { recording } : {}),
-      ...(images.length ? { images } : {}),
-      ...(observation ? { observation } : {}),
-      repeat_safe: repeatSafe,
-    },
-    ...(unapproved ? { unapproved } : {}),
+    ...(stop
+      ? {
+          status: 'stopped' as const,
+          reason: stop.reason,
+          ...(stop.cause ? { cause: stop.cause } : {}),
+          ...(stop.detail ? { detail: stop.detail } : {}),
+          ...(stop.extra?.modal ? { modal: stop.extra.modal } : {}),
+          ...(stop.extra?.decisionId ? { decision_id: stop.extra.decisionId } : {}),
+          ...(stop.extra?.browserUrl ? { browser_url: stop.extra.browserUrl } : {}),
+        }
+      : { status: 'completed' as const }),
+    actions: results,
+    ...(openedByLastAction.length > 0 ? { opened_by_last_action: openedByLastAction } : {}),
+    ...(images.length > 0 ? { images } : {}),
+    ...(observation ? { observation } : {}),
+    repeat_safe: repeatSafe,
   };
 }
 
-export const browserAction: BrowserQueuedAction = { validate: validateBrowserBatch, execute: executeBrowserBatch };
+export const browserAction: BrowserQueuedAction = {
+  validate: validateBrowserBatch,
+  execute: executeBrowserBatch,
+};

@@ -18,6 +18,7 @@ import '../gws-ea-privacy/index.js';
 import '../gws-ea-whereabouts/index.js';
 import { createBrowserQueue, getBrowserRuntime, recoverAndStartBrowserQueue } from '../gws-ea-browser/index.js';
 import { BrowserStore, browserRequestId } from '../gws-ea-browser/db.js';
+import { ErrandControlCoordinator } from '../gws-ea-browser/errands.js';
 import { readBrowserJob } from '../gws-ea-browser/cancel.js';
 import { cancelClosedMatterJobs, closeMatter, getMatter, openMatter, placeInMatter } from './db.js';
 import './index.js';
@@ -36,6 +37,17 @@ beforeEach(async () => {
     'browser',
   );
   browserSession = (await resolveSystemSession('browser', THREAD)).session.id;
+  await new ErrandControlCoordinator(getDb()).createErrand({
+    id: THREAD,
+    threadId: THREAD,
+    browserSessionId: browserSession,
+    sourceAgentGroupId: 'main',
+    isMainDelegator: true,
+    title: 'Matter browser errand',
+    goal: 'Handle browser task',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
+  });
 });
 afterEach(async () => {
   vi.mocked(loginStoreModule.getLoginStore).mockRestore();
@@ -130,36 +142,34 @@ it("shows main a job's unconfirmed purchase with the attempt id it records the o
   await readBrowserJob(THREAD);
   const at = new Date().toISOString();
   const facts = {
-    flowId: 'generic-checkout-v1',
     site: 'pottery.example',
+    origin: 'https://pottery.example',
+    merchant: 'Pottery Shop',
     totalMinor: 4200,
     dueNowMinor: 4200,
     currency: 'USD',
-    generic: { guest: true, contactEmail: 'aya.web@example.test', items: ['Celadon mug × 2'], payment: 'Visa' },
+    items: ['Celadon mug × 2'],
   };
   await getDb().run(
-    `INSERT INTO gws_ea_browser_authorities (id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at)
-     VALUES('authority-mugs',?,'checkout','unknown',?,'{}','[]','attempt-mugs',?,?)`,
+    `INSERT INTO gws_ea_browser_payment_intents (
+       id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+       state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, expires_at, created_at, updated_at
+     ) VALUES (
+       'attempt-mugs', ?, 'req-mugs', 1, 'pottery.example', 'link', 'external', 'card',
+       'unconfirmed', 0, 'idem-mugs', ?, '{}', '{}', ?, ?, ?
+     )`,
     THREAD,
     JSON.stringify(facts),
     at,
-    at,
-  );
-  await getDb().run(
-    `INSERT INTO gws_ea_browser_purchase_attempts(id,authority_id,job_id,site,facts_json,attempted_at,unconfirmed_at)
-     VALUES('attempt-mugs','authority-mugs',?,'pottery.example',?,?,?)`,
-    THREAD,
-    JSON.stringify(facts),
     at,
     at,
   );
   expect(await renderMatter(matter)).toMatch(
-    /unconfirmed purchase on pottery\.example for \$42\.00, pressed .+ \(attempt attempt-mugs\)/u,
+    /unconfirmed Pottery Shop \(pottery\.example\) for \$42\.00, pressed .+ \(attempt attempt-mugs\)/u,
   );
 });
 
 it('renders active browser takeover state on linked browser jobs', async () => {
-  const { recordChallengeStop, claimTakeover } = await import('../gws-ea-browser/takeover-store.js');
   const matter = (
     await openMatter({
       title: 'Buy concert tickets',
@@ -167,15 +177,12 @@ it('renders active browser takeover state on linked browser jobs', async () => {
       links: [{ kind: 'job', reference: THREAD }],
     })
   ).matter;
-  const stop = await recordChallengeStop(getDb(), {
-    jobId: THREAD,
-    site: 'tickets.example',
-    url: 'https://tickets.example/check',
-    fallbackUrl: 'https://tickets.example/check',
-    documentLoader: 'loader-matter',
-  });
-  const claimed = await claimTakeover(getDb(), { stopId: stop.id, jobId: THREAD });
-  expect(claimed.ok).toBe(true);
+  const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+  await getDb().run(
+    "UPDATE gws_ea_browser_errands SET controller = 'principal', current_url = 'https://tickets.example/check', hold_expires_at = ? WHERE id = ?",
+    expiresAt,
+    THREAD,
+  );
   expect(await renderMatter(matter)).toMatch(/security check awaiting the principal: tickets\.example, until .+/u);
 });
 

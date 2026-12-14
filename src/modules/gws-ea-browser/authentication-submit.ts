@@ -65,11 +65,6 @@ export async function prepareAuthenticationIsolation(
   await registered;
 }
 
-/** The exact-node handoff selector; undefined until `prepareAuthenticationIsolation` ran for the context. */
-export function isolationSelector(context: BrowserContext): Promise<string> | undefined {
-  return contextSelectors.get(context);
-}
-
 export interface NativeFieldFacts {
   name: string;
   type: string;
@@ -88,6 +83,10 @@ export interface NativeCredentialFacts {
   autocomplete: string;
   /** `required` or `aria-required`. */
   required: boolean;
+  /** Accessible or visible control label (excludes editable input values so fill validation stays stable). */
+  label: string;
+  /** Anchor destination when the bound node is an `<a>` link. */
+  href: string;
   /** Whether a fill could change this node now; excluded from a binding's identity, like `required`. */
   readonly: boolean;
   disabled: boolean;
@@ -124,6 +123,13 @@ const readControlSource = `
       tag: node.tagName, id: node.id || '', name: typeof node.name === 'string' ? node.name : '',
       type: typeof node.type === 'string' ? node.type : '', autocomplete: node.getAttribute('autocomplete') || '',
       required: node.required === true || node.getAttribute('aria-required') === 'true',
+      label: (
+        node.getAttribute('aria-label') ||
+        (node instanceof HTMLInputElement
+          ? (node.type === 'submit' || node.type === 'button' || node.type === 'reset' ? node.value : '')
+          : (node.innerText || node.textContent || ''))
+      ).trim(),
+      href: node instanceof HTMLAnchorElement ? node.href : '',
       readonly: node.readOnly === true, disabled: node.matches(':disabled'),
       override: overridden ? { action: node.formAction, method: node.formMethod, target: node.formTarget } : null,
       form: form ? {

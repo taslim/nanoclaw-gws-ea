@@ -1,5 +1,3 @@
-import { classifyNavigationUrl } from './control-policy.js';
-import { BrowserConsentStop, consentStopsForAgent } from './consent.js';
 import type { Frame, Page } from 'playwright-core';
 import { getDomain } from 'tldts';
 import { ActionRefusal, answeredGuard, answeringAction, forbidden, invalidArgs } from '../../cli/delivery-action.js';
@@ -19,16 +17,18 @@ import {
   type SignInClaim,
 } from '../gws-ea-inbox/claims.js';
 import { activeInbox, assistantAddresses } from '../gws-ea-inbox/runtime.js';
-import { ensureBrowserNavigationGuard, framesUnreadyStop, withBrowserJobNavigation } from './commit-classifier.js';
+import { httpsOrigin } from './authentication-signatures.js';
 import {
   assertBrowserSecretDiagnosticsSafe,
   bindBrowserSecretFields,
   fillBoundBrowserSecrets,
+  resolveErrandIdentityContext,
+  withCredentialPageGuard,
   BrowserOriginMismatchError,
   type BrowserSecretFillResult,
 } from './fill.js';
-import { httpsOrigin } from './authentication-signatures.js';
 import { registrableDomain } from './login-store.js';
+import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import {
   disposeBrowserRefs,
   pinBrowserRefs,
@@ -37,7 +37,7 @@ import {
   type PinnedBrowserRef,
 } from './observe.js';
 import { bindPageSecretDocuments, registerPageSecret, releasePageSecret } from './page-privacy.js';
-import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
+import type { BrowserExecutionContext } from './actions.js';
 import { signInAddress } from './web-address.js';
 
 /** Starts a sign-in by filling the alias into `email_field`, or finishes it with the emailed answer. */
@@ -49,7 +49,7 @@ function browserRef(raw: unknown): BrowserRef {
 export function validateSignInCode(content: Record<string, unknown>): SignInPayload {
   if (
     Object.keys(content).some(
-      (key) => !['action', 'requestId', 'budget_ms', 'email_field', 'code_field', 'submit'].includes(key),
+      (key) => !['action', 'requestId', 'budget_ms', 'mode', 'email_field', 'code_field', 'submit'].includes(key),
     )
   )
     throw invalidArgs('Choose current field and control references.');
@@ -283,6 +283,24 @@ const signInReplyGuard = defineGuardedAction({
   },
 });
 
+/** Refuses destructive account-security bearer link routes (with percent-decoding) before opening emailed links. */
+function isUnsafeBearerLinkPath(url: URL): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(url.pathname).toLowerCase();
+  } catch (error) {
+    if (error instanceof URIError) return true;
+    throw error;
+  }
+  const normalized = decoded.replace(/[^a-z0-9/]+/gu, ' ').trim();
+  return (
+    /(?:^|\/)(?:security\/lock|reset\s+password|password\/reset|auth\/revoke|revoke|delete\s+account|close\s+account|deactivate)(?:\/|$)/u.test(
+      normalized,
+    ) ||
+    (/(?:^|\/)security(?:\/|$)/u.test(normalized) && /\b(?:lock|revoke|disable|reset)\b/u.test(normalized))
+  );
+}
+
 /**
  * Opens an emailed sign-in or verification link on its claim's site, from the job's main document there, reading
  * the landing page through `landing` before the bearer document is cleared. Bearer navigation has no observation
@@ -298,11 +316,7 @@ export async function openVerificationLink<T>(
   landing: () => Promise<T>,
 ): Promise<T | { readonly status: 'origin_mismatch' | 'refused' }> {
   const url = httpsOrigin(link);
-  if (
-    !url ||
-    getDomain(url.hostname, { allowPrivateDomains: true }) !== claim.domain ||
-    classifyNavigationUrl(url.href, 'document') === 'account_security'
-  )
+  if (!url || getDomain(url.hostname, { allowPrivateDomains: true }) !== claim.domain || isUnsafeBearerLinkPath(url))
     return { status: 'refused' };
   const origin = httpsOrigin(page.mainFrame().url());
   if (!origin || getDomain(origin.hostname, { allowPrivateDomains: true }) !== claim.domain)
@@ -345,13 +359,12 @@ async function openBearerLink<T>(
         registerPageSecret(page, value);
       }
   };
-  // Chrome answers no frame-tree read while a document request waits in the guard, so documents are
-  // bound only between navigations: before the first, and as each one commits.
   const bindSecrets = async (): Promise<void> => {
     for (const value of secrets) await bindPageSecretDocuments(page, value);
   };
   let sanitized = false;
   let sanitizing = false;
+  let blockedOffSite = false;
   const documents = new Set<Promise<void>>();
   const navigation = (): void => {
     if (sanitizing) return;
@@ -361,22 +374,24 @@ async function openBearerLink<T>(
   };
   page.on('framenavigated', navigation);
   try {
-    const guard = await ensureBrowserNavigationGuard(page);
-    guard.clearReason();
+    const guard = await ensureLeanNavigationGuard(page);
     taint(link);
     await bindSecrets();
     const landed = await guard.runWithPolicy(
       {
         stripReferrer: true,
-        classify(url, document) {
-          if (!httpsOrigin(url.href) || getDomain(url.hostname, { allowPrivateDomains: true }) !== claim.domain)
-            return 'blocked_address';
-          return classifyNavigationUrl(url.href, document?.method?.toUpperCase() === 'GET' ? 'document' : 'submission');
-        },
         async beforeNavigate(url) {
           await context.assertActive();
+          if (
+            !httpsOrigin(url.href) ||
+            getDomain(url.hostname, { allowPrivateDomains: true }) !== claim.domain ||
+            isUnsafeBearerLinkPath(url)
+          ) {
+            blockedOffSite = true;
+            return 'deny';
+          }
           if (!sanitizing) taint(url.href);
-          return 'ordinary';
+          return 'allow';
         },
       },
       async () => {
@@ -385,14 +400,14 @@ async function openBearerLink<T>(
         await page.goto(link, { waitUntil: 'domcontentloaded', referer: '' });
         await Promise.all(documents);
         await bindSecrets();
-        if (guard.reason()) throw forbidden('The sign-in link left its permitted site.');
+        if (blockedOffSite) throw forbidden('The sign-in link left its permitted site.');
         await context.assertActive();
         const read = await landing();
         await context.assertActive();
         sanitizing = true;
         await page.goto(`${claim.origin}/`, { waitUntil: 'domcontentloaded', referer: '' });
         await context.assertActive();
-        if (guard.reason() || page.url() !== `${claim.origin}/`)
+        if (blockedOffSite || page.url() !== `${claim.origin}/`)
           throw forbidden('The sign-in link could not be cleared safely.');
         const session = await page.context().newCDPSession(page);
         try {
@@ -509,8 +524,7 @@ async function finishSignIn(
     try {
       filled = await fillBoundBrowserSecrets(context, binding, async () => [reply.value]);
     } catch (error) {
-      // A consent stop submitted nothing; any other failure may have left the code with the site.
-      if (!(error instanceof BrowserConsentStop)) await finishMailWait(key);
+      await finishMailWait(key);
       throw error;
     }
     if (filled.status === 'submitted' || filled.status === 'cleared_after_submit') {
@@ -528,28 +542,43 @@ export async function executeSignInCode(
   content: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const payload = validateSignInCode(content);
+  const identityContext = await resolveErrandIdentityContext(context);
+  if (identityContext === undefined) {
+    throw forbidden('Could not verify the errand account context; credential action refused.');
+  }
+  if (identityContext === 'guest' || identityContext === 'principal') {
+    return {
+      status: 'wrong_identity',
+      reason: `Email-code sign-in uses the assistant web address and is unavailable in ${identityContext} context.`,
+    };
+  }
   const starting = 'email_field' in payload;
   if (starting && !activeInbox()) throw forbidden('The assistant inbox is unavailable.');
   assertBrowserSecretDiagnosticsSafe();
   const page = await context.page();
-  return withBrowserJobNavigation(context, page, async () => {
-    try {
-      await context.assertActive();
-      return 'email_field' in payload
-        ? await startSignIn(context, page, payload.email_field)
-        : await finishSignIn(context, page, payload);
-    } catch (error) {
-      if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
-      if (error instanceof BrowserConsentStop)
-        return { status: 'stopped', reason: error.reason, consent: consentStopsForAgent(error.stops) };
-      if (error instanceof ActionRefusal) throw error;
-      throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
-    }
-  }).catch((error: unknown) => {
-    const refused = framesUnreadyStop(error);
-    if (refused) return refused;
+  try {
+    return await withCredentialPageGuard(
+      context,
+      page,
+      async () => {
+        try {
+          await context.assertActive();
+          return 'email_field' in payload
+            ? await startSignIn(context, page, payload.email_field)
+            : await finishSignIn(context, page, payload);
+        } catch (error) {
+          if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+          if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+          if (error instanceof ActionRefusal) throw error;
+          throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
+        }
+      },
+      identityContext,
+    );
+  } catch (error) {
+    if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
     throw error;
-  });
+  }
 }
 
 export function registerSignInMailDelivery(): void {
@@ -574,5 +603,3 @@ export async function cleanupBrowserSignInMail(jobId?: string): Promise<void> {
   }
   await cleanupSignInClaims();
 }
-
-export const signInCodeAction: BrowserQueuedAction = { validate: validateSignInCode, execute: executeSignInCode };

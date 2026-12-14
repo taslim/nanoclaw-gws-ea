@@ -6,7 +6,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 
 import { prepareChromeRetirement, stopChrome, type OwnedChrome } from './chrome.js';
-import { prepareMerchantPage } from './merchant-read.js';
 import { prepareAuthenticationIsolation } from './authentication-submit.js';
 import { documentGate } from './document-gate.js';
 import { coverPageTargets } from './page-targets.js';
@@ -390,19 +389,8 @@ export async function verifyChromePolicy(page: Page): Promise<void> {
   if (!blocked) throw new Error('Chrome external-protocol policy unavailable');
 }
 
-/**
- * Applies the fixed 1280x800 CSS viewport (deviceScaleFactor: 1) used by errand perception,
- * coordinate fallback, and phone takeover pinch/pan without resizing mid-errand.
- */
-export async function applyFixedErrandViewport(page: Page): Promise<void> {
-  if (typeof page.setViewportSize === 'function') {
-    await page.setViewportSize({ width: ERRAND_VIEWPORT.width, height: ERRAND_VIEWPORT.height });
-  }
-}
-
 /** Install before exposing a job page. Native dialogs/choosers are captured by ModalState and never reach the operator. */
 export async function secureJobPage(page: Page, options: { readonly captureModals?: boolean } = {}): Promise<void> {
-  await prepareMerchantPage(page);
   page.setDefaultTimeout(10_000);
   page.setDefaultNavigationTimeout(30_000);
   attachModalController(page, { autoDismissDialogs: options.captureModals !== true });

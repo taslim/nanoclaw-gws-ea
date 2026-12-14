@@ -259,12 +259,12 @@ registerResource({
   table: 'gws_ea_private_values',
   idColumn: 'id',
   description:
-    "The principal's private values: details such as a home address or a personal phone number that nothing sent to anyone but the principal may contain, except to a site the principal's own request names, recorded for one browser errand with record_disclosure. Only main may use them.",
+    "The principal's private values: details such as a home address or a personal phone number that nothing sent to anyone but the principal may contain, except to a site the principal's own request names, disclosed when calling start_browser_errand. Only main may use them.",
   columns: [
     {
       name: 'id',
       type: 'string',
-      description: "The value's id, from `list`: what remove and record_disclosure take.",
+      description: "The value's id, from `list`: what remove and start_browser_errand take.",
       generated: true,
     },
     { name: 'label', type: 'string', description: 'What the principal calls it, such as Home.' },
@@ -286,7 +286,7 @@ registerResource({
     add: {
       access: 'open',
       description:
-        "Protect a value the principal calls private: from then on nothing sent to anyone but the principal may contain it, however it is written, except to a site the principal's own request names, recorded for one browser errand with record_disclosure.\n\n" +
+        "Protect a value the principal calls private: from then on nothing sent to anyone but the principal may contain it, however it is written, except to a site the principal's own request names, disclosed when calling start_browser_errand.\n\n" +
         'Adding a value already held, in any spelling, changes nothing. A phone value needs 7 to 15 digits; any other needs at least 4 letters or digits.',
       args: [
         { name: 'label', type: 'string', description: 'What the principal calls it, in a few words.', required: true },

@@ -73,7 +73,16 @@ import './index.js';
 const MODULES = path.resolve(import.meta.dirname);
 const ROOT = path.resolve(MODULES, '../..');
 
-const READERS = ['main', 'external-email', 'external-chat', 'job', 'browser', 'delegator', 'principal'] as const;
+const READERS = [
+  'main',
+  'external-email',
+  'external-chat',
+  'job',
+  'browser',
+  'browser-judge',
+  'delegator',
+  'principal',
+] as const;
 type Reader = (typeof READERS)[number];
 
 function isReader(name: string): name is Reader {
@@ -100,6 +109,7 @@ const HOLDINGS: Readonly<Record<Reader, Holdings>> = {
   'external-chat': { keys: new Set(EXTERNAL_CHAT_CAPABILITIES), ncl: 'none' },
   job: { keys: new Set(JOB_CHAT_CAPABILITIES), ncl: 'none' },
   browser: { keys: new Set(BROWSER_CAPABILITIES), ncl: 'none' },
+  'browser-judge': { keys: new Set(['browser-judge']), ncl: 'none' },
   // Another group the browser setting lists, as the operator creates one: every default key, what the
   // setting grants, and `cli_scope: group`.
   delegator: { keys: new Set([...resolveCapabilities('all', 'delegator'), ...DELEGATE_KEYS]), ncl: 'group' },
@@ -158,12 +168,16 @@ const POLICY: Policy = {
     'gws-ea-browser/authentication-submit.ts': {
       not_inserted: 'a status in the script the host runs in the page, which only the host reads',
     },
+    'gws-ea-browser/delegate.ts': {
+      effect_state: 'an errand effect-state field name in host-side settlement/refusal text',
+    },
     'gws-ea-browser/errand-cockpit-client.ts': {
       principal_frozen: 'a client WebSocket controller state in the principal cockpit page script',
       principal_paused: 'a client WebSocket controller state in the principal cockpit page script',
       principal_claiming: 'a client WebSocket controller state in the principal cockpit page script',
       awaiting_decision: 'a client WebSocket controller state in the principal cockpit page script',
       frame_ack: 'a WebSocket frame-acknowledgment message type in the principal cockpit page script',
+      watch_alert: 'a WebSocket availability-watch alert event type in the principal cockpit page script',
       switch_tab: 'a WebSocket tab-switch message type in the principal cockpit page script',
       frame_meta: 'a WebSocket frame-metadata message type in the principal cockpit page script',
       errand_state: 'a WebSocket errand-state message type in the principal cockpit page script',
@@ -179,8 +193,6 @@ const POLICY: Policy = {
       dialog_record_failed: 'a WebSocket toast error code in the principal cockpit page script',
     },
     'gws-ea-browser/errands.ts': {
-      up_to: 'a mandate spend-mode value named in a host-side errand validation message',
-      identity_context: 'a browser errand field named in a host-side immutable-field refusal message',
       updated_at: 'a SQL column fragment in a host-only UPDATE statement',
       current_url: 'a SQL column fragment in a host-only UPDATE statement',
       open_tabs_json: 'a SQL column fragment in a host-only UPDATE statement',
@@ -189,13 +201,24 @@ const POLICY: Policy = {
       effect_attempt_id: 'a SQL column fragment in a host-only conditional UPDATE clause',
       hold_expires_at: 'a SQL column fragment in a host-only conditional UPDATE clause',
     },
+    'gws-ea-browser/executor.ts': {
+      checkout_or_spend_commit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
+      form_submit: 'an internal host-only DOM classification return tag inside a page-evaluated script',
+    },
+    'gws-ea-browser/judge.ts': {
+      judge_verdict: 'a host-internal system delivery action name in a guard denial message',
+    },
+    'gws-ea-browser/migration.ts': {
+      cancel_requested: 'a SQL column fragment in a host-only migration statement',
+      account_key: 'a SQL column fragment in a host-only migration statement',
+      unconfirmed_at: 'a SQL column fragment in a host-only migration statement',
+      gws_ea_browser_purchase_attempts: 'a SQL table name in a host-only migration error',
+      gws_ea_browser_errands: 'a SQL table name in a host-only migration error',
+    },
     'gws-ea-browser/payment-submit.ts': {
       link_pay_token: 'the Stripe steering input name queried and cleared inside host-only page scripts',
       exp_month: 'an expiry select role checked inside the host-only page script',
       exp_year: 'an expiry select role checked inside the host-only page script',
-    },
-    'gws-ea-browser/purchase-wording.ts': {
-      authority_id: "a field of the commit the host queues itself; its refusal reaches the host's queue",
     },
     'gws-ea-chats/context.ts': {
       sender_id: 'an attribute of each message tag the chat agent reads, written by the runner formatter',
@@ -216,11 +239,7 @@ const POLICY: Policy = {
       session_mode: 'a wiring field, as `ncl wirings` names it, in the refusal of a wrong main wiring',
     },
   },
-  attributed: {
-    'gws-ea-browser/disclosures.ts': {
-      'ncl private-values list': 'it says main reads the ids there, and that another agent asks main',
-    },
-  },
+  attributed: {},
 };
 
 /** One prose literal, with the readers its tag names, if any. */
@@ -508,11 +527,8 @@ describe('the names in GWS-EA host text', () => {
       'gws-ea-privacy/index.ts',
       'gws-ea-profile/index.ts',
       'gws-ea-browser/watches.ts',
-      'gws-ea-browser/consent-approval.ts',
-      'gws-ea-browser/takeover-approval.ts',
       'gws-ea-browser/purchase.ts',
       'gws-ea-browser/credential-operations.ts',
-      'gws-ea-browser/reservation-guarantee.ts',
     ]) {
       expect(sources.get(file), file).toContain('DENY(noVerifiedPrincipalMessage())');
     }
@@ -528,6 +544,7 @@ const GUIDANCE_READERS: Readonly<Record<string, readonly Reader[]>> = {
   'src/modules/gws-ea-chat-agents/job.guidance.md': ['job'],
   'src/modules/gws-ea-browser/main-guidance.md': ['main', 'delegator', 'job'],
   'templates/gws-ea/browser/instructions.md': ['browser'],
+  'templates/gws-ea/browser-judge/instructions.md': ['browser-judge'],
   'container/agent-runner/src/mcp-tools/gws-ea-artifacts.instructions.md': ['main', 'delegator', 'job'],
   'container/agent-runner/src/mcp-tools/gws-ea-browser.instructions.md': ['browser'],
   'container/agent-runner/src/mcp-tools/gws-ea-chat-documents.instructions.md': ['job'],
@@ -642,7 +659,7 @@ describe('the host-text names check', () => {
     readers: { 'gws-ea-fixture/main-notes.ts': 'main', 'gws-ea-fixture/browser-notes.ts': 'browser' },
     words: { 'gws-ea-fixture/render.ts': { gmail_quote: 'an HTML class in the reply markup' } },
     attributed: {
-      'gws-ea-fixture/browser-notes.ts': { record_purchase_outcome: 'it says main records the outcome' },
+      'gws-ea-fixture/browser-notes.ts': { settle_browser_hold: 'it says main settles the hold' },
     },
   };
   const problems = (file: string, source: string): string[] => check(file, source, FIXTURES).problems;
@@ -692,7 +709,7 @@ describe('the host-text names check', () => {
   it('holds a delegator other than main to group-scope ncl and the delegate tools', () => {
     const source = [
       '/** to: delegator */',
-      `const NOTE = 'Settle it with record_purchase_outcome, see your tasks with ncl tasks list, and find them with ncl people list.';`,
+      `const NOTE = 'Settle it with settle_browser_hold, see your tasks with ncl tasks list, and find them with ncl people list.';`,
     ].join('\n');
     expect(problems('gws-ea-fixture/mixed.ts', source)).toEqual([
       'gws-ea-fixture/mixed.ts:2 ncl people list: delegator does not hold it',
@@ -725,10 +742,10 @@ describe('the host-text names check', () => {
   });
 
   it('passes a mention attributed to another agent through its listed entry', () => {
-    const source = `const NOTE = 'The order is unconfirmed: main records it with \`record_purchase_outcome\`.';`;
+    const source = `const NOTE = 'The order is unconfirmed: main settles it with \`settle_browser_hold\`.';`;
     expect(problems('gws-ea-fixture/browser-notes.ts', source)).toEqual([]);
     expect(check('gws-ea-fixture/browser-notes.ts', source, { ...FIXTURES, attributed: {} }).problems).toEqual([
-      'gws-ea-fixture/browser-notes.ts:1 record_purchase_outcome: browser does not hold it',
+      'gws-ea-fixture/browser-notes.ts:1 settle_browser_hold: browser does not hold it',
     ]);
   });
 
@@ -751,11 +768,9 @@ describe('the host-text names check', () => {
   });
 
   it('names a one-word tool only when it is backticked', () => {
-    expect(problems('gws-ea-fixture/main-notes.ts', `const NOTE = 'Make the purchase, then watch the page.';`)).toEqual(
-      [],
-    );
-    expect(problems('gws-ea-fixture/main-notes.ts', 'const NOTE = `Call \\`purchase\\` with that control.`;')).toEqual([
-      'gws-ea-fixture/main-notes.ts:1 purchase: main does not hold it',
+    expect(problems('gws-ea-fixture/main-notes.ts', `const NOTE = 'Do not pay until approved.';`)).toEqual([]);
+    expect(problems('gws-ea-fixture/main-notes.ts', 'const NOTE = `Call \\`pay\\` with that control.`;')).toEqual([
+      'gws-ea-fixture/main-notes.ts:1 pay: main does not hold it',
     ]);
   });
 });

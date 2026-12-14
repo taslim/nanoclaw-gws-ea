@@ -2,12 +2,9 @@
 export type BrowserSecretField = 'username' | 'password' | 'code';
 
 export function httpsOrigin(raw: string): URL | undefined {
-  try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' && !url.username && !url.password ? url : undefined;
-  } catch (_error) {
-    return undefined;
-  }
+  if (!URL.canParse(raw)) return undefined;
+  const url = new URL(raw);
+  return url.protocol === 'https:' && !url.username && !url.password ? url : undefined;
 }
 
 /** Playwright protocol logging can contain cookies, field reads and native keyboard payloads. */
@@ -33,7 +30,6 @@ export const CODE_SHAPED = new RegExp(`^[a-z\\d]{0,${CODE_MAX_LENGTH}}$`, 'iu');
 /** A code of digits alone, which no model-chosen password is. */
 export const DIGIT_CODE = new RegExp(`^\\d{4,${CODE_MAX_LENGTH}}$`, 'u');
 /** A site's own marking of a one-time code field. */
-export const ONE_TIME_CODE_AUTOCOMPLETE = /(?:^|\s)one-time-code(?:\s|$)/iu;
 /** The numeric keypad a code or PIN field asks for. */
 export const NUMERIC_INPUT_MODE = /^numeric$/iu;
 

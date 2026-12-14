@@ -13,23 +13,23 @@ async function delegates(agentGroupId: string): Promise<boolean> {
 }
 
 /**
- * The delegate tools reach exactly the groups the browser access setting grants, so enabling or disabling the
- * browser needs no container restart; the host still checks every request.
+ * The typed delegation tools (`start_browser_errand`, `manage_browser_errand`) reach exactly the groups
+ * granted browser access, so enabling or disabling browser access needs no container restart.
  */
 export const BROWSER_DELEGATE_CAPABILITY = 'browser-delegate';
 registerCapability(BROWSER_DELEGATE_CAPABILITY, {
-  description: 'Delegate browser errands and cancel jobs through the host',
+  description: 'start_browser_errand, manage_browser_errand: delegate and steer browser errands',
   default: 'off',
   grantedTo: delegates,
 });
 
 /**
- * Main records the purchases of a group whose browser access was removed (purchase-outcome.ts), so the tool
- * reaches every delegator and main, whatever the setting lists; the host checks each recording's errand.
+ * Main settles unresolved holds of any group (including one that lost browser access), so
+ * `settle_browser_hold` reaches every delegator and main; the host checks caller ownership.
  */
 export const PURCHASE_OUTCOME_CAPABILITY = 'browser-purchase-outcome';
 registerCapability(PURCHASE_OUTCOME_CAPABILITY, {
-  description: 'record_purchase_outcome: settle a browser purchase the page left unconfirmed',
+  description: 'settle_browser_hold: settle an unknown browser outcome or answer an open errand decision',
   default: 'off',
   grantedTo: async (agentGroupId) =>
     (await getDb().hasTable('gws_ea_profile')) &&

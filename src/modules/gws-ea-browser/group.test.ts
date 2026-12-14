@@ -224,9 +224,9 @@ describe('sealed browser group, access, and destination policy', () => {
     expect((await getGroupCapabilities('research')).has('browser-purchase-outcome')).toBe(true);
     expect((await materializeContainerJson('research')).capabilities).toEqual([
       'reply',
+      'gws-ea-principal-pages',
       'browser-delegate',
       'browser-purchase-outcome',
-      'gws-ea-principal-pages',
     ]);
     expect((await materializeContainerJson('main')).capabilities).toEqual(
       expect.arrayContaining(['browser-delegate', 'browser-purchase-outcome']),
@@ -280,7 +280,7 @@ describe('sealed browser group, access, and destination policy', () => {
     );
   });
 
-  it('admits sealed per-thread untrusted A2A edges only for authorized delegators and blocks direct channel wiring', async () => {
+  it('refuses raw A2A destinations to or from browser and blocks direct channel wiring', async () => {
     for (const id of ['main', 'browser', 'external'])
       await createAgentGroup({ id, name: id, folder: id, agent_provider: null, created_at: new Date().toISOString() });
     await getDb().run(
@@ -297,42 +297,18 @@ describe('sealed browser group, access, and destination policy', () => {
       session_mode: 'per-thread' as const,
       inbound_untrusted: 1 as const,
     };
-    await createDestination(out);
-    await createDestination({
-      ...out,
-      agent_group_id: 'browser',
-      local_name: 'main',
-      target_id: 'main',
-      session_mode: 'agent-shared',
-      inbound_untrusted: 0,
-    });
-    await expect(createDestination({ ...out, agent_group_id: 'external' })).rejects.toThrow(
-      'only an agent with browser access may address browser',
-    );
+    await expect(createDestination(out)).rejects.toThrow('start_browser_errand');
     await expect(
-      createDestination({ ...out, agent_group_id: 'browser', local_name: 'external', target_id: 'external' }),
-    ).rejects.toThrow('browser may address only the agents with browser access');
-    await expect(createDestination({ ...out, local_name: 'unsafe', session_mode: 'agent-shared' })).rejects.toThrow(
-      'per-thread',
-    );
-    await expect(createDestination({ ...out, local_name: 'trusted', inbound_untrusted: 0 })).rejects.toThrow(
-      'untrusted',
-    );
-
-    await ensureContainerConfig('external');
-    await updateContainerConfigJson('external', 'capabilities', ['browser-delegate']);
-    await createDestination({ ...out, agent_group_id: 'external' });
-    await createDestination({
-      ...out,
-      agent_group_id: 'browser',
-      local_name: 'external',
-      target_id: 'external',
-      session_mode: 'agent-shared',
-      inbound_untrusted: 0,
-    });
-    await expect(
-      createDestination({ ...out, agent_group_id: 'external', local_name: 'trusted-browser', inbound_untrusted: 0 }),
-    ).rejects.toThrow('untrusted');
+      createDestination({
+        ...out,
+        agent_group_id: 'browser',
+        local_name: 'main',
+        target_id: 'main',
+        session_mode: 'agent-shared',
+        inbound_untrusted: 0,
+      }),
+    ).rejects.toThrow('start_browser_errand');
+    await expect(createDestination({ ...out, agent_group_id: 'external' })).rejects.toThrow('start_browser_errand');
 
     await expect(
       assertWiringAdmitted({

@@ -5,9 +5,9 @@ import type { CredentialAttempt } from './credential-types.js';
 /** to: main, delegator */
 const credentialAuthorityMessages = {
   accessRequired: 'Only an agent with browser access may delegate an account signup or password change.',
-  unknownField: 'Unknown credential_authority field.',
+  unknownField: 'Unknown credential authority field.',
   authorityRequired:
-    'credential_authority needs the job thread, signup or change_password, the HTTPS site and the exact account username.',
+    'This credential request needs the job thread, signup or password rotation, the HTTPS site and the exact account username.',
   publicSite: 'The site must be a public HTTPS address.',
   liveJob: 'No live browser job of yours exists for that thread.',
   releaseAccess: 'Only an agent with browser access may ask the principal to release a credential attempt.',
@@ -37,6 +37,8 @@ const credentialFormMessages = {
   passwordFields: 'A password change fills the current and new password fields, never a username.',
   cannotBind: 'The host could not safely bind this form. Take a fresh observation.',
   verificationLink: 'The host refused an insecure or off-site verification link.',
+  unresolvedIdentity: 'Could not verify the errand account context; credential action refused.',
+  wrongIdentity: 'Account signup and password rotation apply only to assistant errands.',
 } as const;
 
 export function credentialFormMessage(kind: keyof typeof credentialFormMessages): string {
@@ -88,8 +90,8 @@ export function orphanCredentialNotice(attempt: CredentialAttempt): string {
   return (
     `The browser errand for ${attempt.site}, account ${JSON.stringify(attempt.username)}, is unavailable. ` +
     `Its ${attempt.kind === 'signup' ? 'signup' : 'password change'} may have reached the site and still holds it. ` +
-    `Ask the principal whether to keep waiting or release it. To request their release card, use credential_authority ` +
-    `with operation "release", authority ${attempt.id}, and thread ${attempt.job_id}. ` +
+    `Ask the principal whether to keep waiting or release it. To release this hold, use settle_browser_hold ` +
+    `with errand_id ${attempt.job_id}, disposition "release_credential_hold", and hold_id ${attempt.id}. ` +
     `Releasing discards the generated password; it does not undo a change the site may have accepted.`
   );
 }

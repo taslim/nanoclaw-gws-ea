@@ -48,8 +48,8 @@ describe("the runner's tools, read from their sources", () => {
       free_time: keys.get('free_time'),
       tell_main: keys.get('tell_main'),
       check: keys.get('check'),
-      purchase: keys.get('purchase'),
-      record_purchase_outcome: keys.get('record_purchase_outcome'),
+      pay: keys.get('pay'),
+      settle_browser_hold: keys.get('settle_browser_hold'),
     }).toEqual({
       send_message: new Set(['reply']),
       add_reaction: new Set(['files-send']),
@@ -59,14 +59,15 @@ describe("the runner's tools, read from their sources", () => {
       free_time: new Set(['gws-ea-chat-external', 'gws-ea-email-external']),
       tell_main: new Set(['gws-ea-chat-external', 'gws-ea-email-external']),
       check: new Set(['google-calendar']),
-      purchase: new Set(['browser']),
-      record_purchase_outcome: new Set(['browser-purchase-outcome']),
+      pay: new Set(['browser']),
+      settle_browser_hold: new Set(['browser-purchase-outcome']),
     });
   });
 
   it("give the words their definitions use: fields, an action's kind, and an enum value", () => {
     const words = runnerToolVocabulary();
-    for (const word of ['thread_key', 'stop_id', 'form_input', 'change_password']) expect(words, word).toContain(word);
+    for (const word of ['thread_key', 'errand_id', 'exit_reconciliation', 'wake_to_book'])
+      expect(words, word).toContain(word);
     expect(words).not.toContain('gmail_quote');
   });
 });

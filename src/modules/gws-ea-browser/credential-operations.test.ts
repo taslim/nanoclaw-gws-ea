@@ -33,7 +33,7 @@ import { getRequiredProjectDocSections } from '../../project-doc-sections.js';
 import { inboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { resolveSystemSession } from '../../session-manager.js';
 import type { PendingApproval, Session } from '../../types.js';
-import { requestApproval, sweepExpiredApprovals } from '../approvals/index.js';
+import * as approvalsLifecycle from '../approvals/lifecycle.js';
 import { handleApprovalsResponse, resumeApprovedApprovals } from '../approvals/response-handler.js';
 import { resolveMainConversation } from '../gws-ea-profile/main-note.js';
 import * as availability from './availability.js';
@@ -44,12 +44,16 @@ import { recordWebAlias } from '../gws-ea-profile/testing/web-alias.js';
 import { upsertUserDm } from '../permissions/db/user-dms.js';
 import { upsertUser } from '../permissions/db/users.js';
 import './index.js';
-import { CONSENT_APPROVAL } from './consent-approval.js';
-import { recordConsentStops } from './consent.js';
 import { CredentialAttempts } from './credential-attempts.js';
+import * as authSubmitModule from './authentication-submit.js';
 import {
   credentialAuthorityRequest,
+  credentialDestinationRefusal,
   executeCredentialForm,
+  executeFillCredentials,
+  hasCredentialTransactionCue,
+  readBoundTransactionTextInPage,
+  readOnlyRequest,
   recoverCredentialAttempts,
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
@@ -57,6 +61,10 @@ import {
   verificationResult,
   websiteResult,
 } from './credential-operations.js';
+import { orphanCredentialNotice } from './credential-wording.js';
+import * as fillModule from './fill.js';
+import * as observeModule from './observe.js';
+import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import { BrowserStore } from './db.js';
 import { testLoginStore } from './testing/login-store.js';
 import type { SavedLogin } from './login-store.js';
@@ -92,6 +100,16 @@ beforeEach(async () => {
   await recordWebAlias(USERNAME);
   main = (await resolveSystemSession('main', 'system:task:principal')).session;
   job = (await resolveSystemSession('browser', 'system:a2a:main:credentials')).session;
+  const errandAt = new Date().toISOString();
+  await getDb().run(
+    `INSERT OR REPLACE INTO gws_ea_browser_errands
+     (id, thread_id, source_agent_group_id, title, goal, identity_context, mandate_json, created_at, updated_at)
+     VALUES (?, ?, 'main', 'Credential errand', 'Manage assistant credential', 'assistant', '{"spend":{"mode":"none"},"effects":["navigate","fill"]}', ?, ?)`,
+    job.thread_id!,
+    job.thread_id!,
+    errandAt,
+    errandAt,
+  );
 });
 
 afterEach(async () => {
@@ -133,6 +151,7 @@ function context(): { context: BrowserExecutionContext; page: ReturnType<typeof 
     page,
     context: {
       job: { id: job.thread_id },
+      store: { db: getDb() },
       page,
       assertActive: async () => undefined,
       remaining: () => 60_000,
@@ -312,7 +331,11 @@ describe("main's credential authority", () => {
       await expect(ask(fields)).rejects.toMatchObject({ code: 'invalid-args' });
     // A job whose cancellation is waiting for an unresolved change accepts no new authority.
     await ask({ operation: 'signup', site: ORIGIN, username: USERNAME });
-    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 1 WHERE id = ?', job.thread_id);
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true }),
+      job.thread_id,
+    );
     await expect(ask({ operation: 'signup', site: ORIGIN, username: 'juno_eats' })).rejects.toMatchObject({
       code: 'forbidden',
     });
@@ -485,6 +508,39 @@ describe('the browser credential request', () => {
       expect(unknown.page).not.toHaveBeenCalled();
       expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
     });
+
+    it('treats hover and scroll as non-read-only so hovered UI or lazy-loaded content cannot confirm a watched rotation', () => {
+      const authority = '11111111-1111-4111-8111-111111111111';
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
+            payload_json: JSON.stringify({ actions: [{ kind: 'hover', ref: 'e1', generation: 1 }] }),
+          },
+          authority,
+        ),
+      ).toBe(false);
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
+            payload_json: JSON.stringify({ actions: [{ kind: 'scroll', direction: 'down' }] }),
+          },
+          authority,
+        ),
+      ).toBe(false);
+      expect(
+        readOnlyRequest(
+          {
+            action: 'browser',
+            payload_json: JSON.stringify({
+              actions: [{ kind: 'observe' }, { kind: 'wait', ms: 500 }],
+            }),
+          },
+          authority,
+        ),
+      ).toBe(true);
+    });
   });
 
   describe('website and verification response classification', () => {
@@ -536,6 +592,459 @@ describe('the browser credential request', () => {
       expect(
         verificationResult(state(['your email has been verified.']), state(['your email has been verified.']), true),
       ).toBe('none');
+    });
+
+    it('ignores return/redirect query params when classifying form destinations while still refusing checkout and security routes', () => {
+      for (const url of [
+        `${ORIGIN}/account/change-password?return_to=/orders`,
+        `${ORIGIN}/account/change-password?next=/checkout&redirect=/billing`,
+        `${ORIGIN}/account/change-password?redirect_uri=${encodeURIComponent(`${ORIGIN}/payments`)}&continue=/cart`,
+        `${ORIGIN}/account/change-password?callback=/subscribe&from=/pricing&ref=/plans&back=/account/change-email`,
+        `${ORIGIN}/account?action=change_password&return_to=/orders`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBeUndefined();
+      }
+
+      for (const url of [
+        `${ORIGIN}/checkout`,
+        `${ORIGIN}/account/orders`,
+        `${ORIGIN}/account/change-password?action=checkout`,
+        `${ORIGIN}/account/change-password?return_to=/orders&action=checkout`,
+        `${ORIGIN}/account/change-password?cmd=subscribe`,
+        `${ORIGIN}/account/change-password?op=billing`,
+        `${ORIGIN}/account/change-password?mode=upgrade`,
+        `${ORIGIN}/account/change-password?step=payment`,
+        `${ORIGIN}/account/change-password?intent=purchase`,
+        `${ORIGIN}/account/change-password?do=donate`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBe('purchase_control');
+      }
+
+      for (const url of [
+        `${ORIGIN}/account/change-email`,
+        `${ORIGIN}/account/settings?action=change_email`,
+        `${ORIGIN}/account/settings?op=update_phone`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBe('account_security');
+      }
+    });
+
+    it('binds a password-change form when unrelated page footer/help text mentions order total, while still blocking checkout forms', async () => {
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Current password New password Change password',
+          adjacentText: 'Help: Where can I find my order total?',
+        }),
+      ).toBe(false);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Current password New password Order total: $10.00 Change password',
+          adjacentText: '',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Order total: $10.00',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Total due: USD 1,249.99',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Change password',
+          adjacentText: 'Due today - €9.50',
+        }),
+      ).toBe(true);
+      expect(
+        hasCredentialTransactionCue({
+          formText: 'Email Password Create account',
+          adjacentText: 'Order total $10.00 due today, charged to your Visa card ending 4242.',
+        }),
+      ).toBe(true);
+
+      await assistantLogin();
+      const prepared = await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME });
+      expect(prepared.status).toBe('recorded');
+      const authority = String(prepared.authority);
+
+      const makeFacts = (
+        overrides: Partial<authSubmitModule.NativeCredentialFacts>,
+        action = `${ORIGIN}/account/change-password`,
+      ): authSubmitModule.NativeCredentialFacts => ({
+        origin: ORIGIN,
+        tag: 'INPUT',
+        id: '',
+        name: 'password',
+        type: 'password',
+        autocomplete: 'new-password',
+        required: true,
+        label: '',
+        href: '',
+        readonly: false,
+        disabled: false,
+        override: null,
+        form: {
+          action,
+          method: 'post',
+          target: '',
+          fields: [
+            {
+              name: 'current_password',
+              type: 'password',
+              autocomplete: 'current-password',
+              readonly: false,
+              disabled: false,
+            },
+            { name: 'new_password', type: 'password', autocomplete: 'new-password', readonly: false, disabled: false },
+          ],
+        },
+        ...overrides,
+      });
+
+      const bodyInnerText = vi
+        .fn()
+        .mockResolvedValue(
+          'Security\nCurrent password\nNew password\nChange password\nFooter: Where can I find my order total?',
+        );
+      const frameEvaluate = vi.fn();
+      const frame = {
+        url: () => `${ORIGIN}/account/security`,
+        isDetached: () => false,
+        locator: () => ({
+          innerText: bodyInnerText,
+          count: vi.fn().mockResolvedValue(1),
+        }),
+        evaluate: frameEvaluate,
+      };
+      const makeElement = (role: string) => ({
+        role,
+        ownerFrame: async () => frame,
+        dispose: async () => undefined,
+      });
+      const currentEl = makeElement('current_password');
+      const newEl = makeElement('new_password');
+      const activateEl = makeElement('activate');
+      const page = {
+        mainFrame: () => frame,
+        on: vi.fn(),
+        off: vi.fn(),
+      };
+      const context: BrowserExecutionContext = {
+        job: { id: job.thread_id! },
+        request: { id: 'req-bind-tx' },
+        store: new BrowserStore(getDb()),
+        page: async () => page,
+        assertActive: async () => undefined,
+        wakeWaiters: async () => undefined,
+        remaining: () => 60_000,
+      } as unknown as BrowserExecutionContext;
+
+      const pinRefs = () =>
+        new Map([
+          ['e1', { frame, element: currentEl }],
+          ['e2', { frame, element: newEl }],
+          ['e3', { frame, element: activateEl }],
+        ]) as unknown as Map<string, observeModule.PinnedBrowserRef>;
+      vi.spyOn(observeModule, 'pinBrowserRefs').mockImplementation(async () => pinRefs());
+      vi.spyOn(observeModule, 'disposeBrowserRefs').mockResolvedValue(undefined);
+      vi.spyOn(fillModule, 'withCredentialPageGuard').mockImplementation(async (_ctx, _page, run) => run());
+
+      const formPayload = {
+        authority,
+        current_password: ref(1),
+        new_password: ref(2),
+        activate: ref(3),
+      };
+
+      const inspectSpy = vi.spyOn(authSubmitModule, 'inspectNativeCredentialControl');
+      const mockBindings = (action: string, buttonLabel = 'Change password') => {
+        inspectSpy.mockImplementation(async (el) => {
+          const tagged = el as unknown as { role: string };
+          if (tagged.role === 'activate') {
+            return {
+              frameId: 'frame-1',
+              loaderId: 'loader-1',
+              controlBackendNodeId: 3,
+              formBackendNodeId: 10,
+              facts: makeFacts(
+                { tag: 'BUTTON', type: 'submit', name: '', autocomplete: '', label: buttonLabel },
+                action,
+              ),
+            };
+          }
+          return {
+            frameId: 'frame-1',
+            loaderId: 'loader-1',
+            controlBackendNodeId: tagged.role === 'current_password' ? 1 : 2,
+            formBackendNodeId: 10,
+            facts: makeFacts(
+              {
+                name: tagged.role,
+                autocomplete: tagged.role === 'current_password' ? 'current-password' : 'new-password',
+              },
+              action,
+            ),
+          };
+        });
+      };
+
+      // 1. Password-change form with unrelated footer/help text mentioning "order total" binds normally and reaches disclosure.
+      mockBindings(`${ORIGIN}/account/change-password`);
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Change password',
+        adjacentText: 'Where can I find my order total?',
+      });
+      const discloseSpy = vi.spyOn(attempts, 'disclose').mockResolvedValue({ status: 'refused', reason: 'not_saved' });
+      const boundOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(boundOutcome).toEqual({ status: 'refused', reason: 'no_authority' });
+      expect(discloseSpy).toHaveBeenCalledTimes(1);
+
+      // 2. A form whose own text contains an order total cue is still refused with unsupported_control before disclosure.
+      discloseSpy.mockClear();
+      bodyInnerText.mockClear();
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Order total $29.00 Change password',
+        adjacentText: '',
+      });
+      const txFormOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(txFormOutcome).toEqual({ status: 'refused', reason: 'unsupported_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
+      expect(bodyInnerText).not.toHaveBeenCalled();
+
+      // 3. If transaction inspection fails (e.g. frame.evaluate rejects on navigation), bindGroup fails closed before disclosure.
+      discloseSpy.mockClear();
+      bodyInnerText.mockClear();
+      frameEvaluate.mockRejectedValueOnce(new Error('Execution context was destroyed'));
+      const evalFailedOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(evalFailedOutcome).toEqual({ status: 'refused', reason: 'unsupported_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
+      expect(bodyInnerText).not.toHaveBeenCalled();
+
+      // 4. An inspected form without transaction cues proceeds to disclosure.
+      frameEvaluate.mockResolvedValue({
+        formText: 'Change password',
+        adjacentText: '',
+      });
+      const cleanFormOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(cleanFormOutcome).toEqual({ status: 'refused', reason: 'no_authority' });
+      expect(discloseSpy).toHaveBeenCalledTimes(1);
+
+      // 5. An actual checkout destination URL is still refused with purchase_control before disclosure.
+      discloseSpy.mockClear();
+      mockBindings(`${ORIGIN}/checkout/password`);
+      frameEvaluate.mockResolvedValue({
+        formText: 'Current password New password Change password',
+        adjacentText: '',
+      });
+      const checkoutOutcome = await executeCredentialForm(context, formPayload, { attempts });
+      expect(checkoutOutcome).toEqual({ status: 'refused', reason: 'purchase_control' });
+      expect(discloseSpy).not.toHaveBeenCalled();
+    });
+
+    it('includes header and footer text inside a bound form while still ignoring unrelated page chrome', () => {
+      interface FakeNode {
+        nodeType: number;
+        nodeValue?: string;
+        tagName?: string;
+        childNodes: FakeNode[];
+        children: FakeNode[];
+        parentElement: FakeNode | null;
+        form: FakeNode | null;
+        textContent: string;
+        innerText: string;
+        matches(selector: string): boolean;
+        querySelector(selector: string): FakeNode | null;
+        closest(selector: string): FakeNode | null;
+        contains(other: FakeNode): boolean;
+      }
+
+      const matchesSelector = (node: FakeNode, selector: string): boolean => {
+        if (node.nodeType !== 1 || !node.tagName) return false;
+        const tag = node.tagName.toLowerCase();
+        return selector
+          .split(',')
+          .map((part) => part.trim().toLowerCase())
+          .some((part) => part === tag);
+      };
+
+      const makeText = (value: string): FakeNode => ({
+        nodeType: 3,
+        nodeValue: value,
+        childNodes: [],
+        children: [],
+        parentElement: null,
+        form: null,
+        textContent: value,
+        innerText: value,
+        matches: () => false,
+        querySelector: () => null,
+        closest: () => null,
+        contains: () => false,
+      });
+
+      const makeEl = (tag: string, children: FakeNode[] = []): FakeNode => {
+        const el: FakeNode = {
+          nodeType: 1,
+          tagName: tag.toUpperCase(),
+          childNodes: children,
+          children: children.filter((child) => child.nodeType === 1),
+          parentElement: null,
+          form: null,
+          get textContent() {
+            return el.childNodes.map((child) => child.textContent).join(' ');
+          },
+          get innerText() {
+            return el.childNodes
+              .filter((child) => child.tagName !== 'SCRIPT' && child.tagName !== 'STYLE')
+              .map((child) => child.innerText)
+              .join(' ');
+          },
+          matches: (selector: string) => matchesSelector(el, selector),
+          querySelector: (selector: string): FakeNode | null => {
+            for (const child of el.children) {
+              if (child.matches(selector)) return child;
+              const nested = child.querySelector(selector);
+              if (nested) return nested;
+            }
+            return null;
+          },
+          closest: (selector: string): FakeNode | null => {
+            let current: FakeNode | null = el;
+            while (current) {
+              if (current.matches(selector)) return current;
+              current = current.parentElement;
+            }
+            return null;
+          },
+          contains: (other: FakeNode): boolean => {
+            if (el === other) return true;
+            return el.childNodes.some((child) => child.contains(other));
+          },
+        };
+        for (const child of children) {
+          child.parentElement = el;
+        }
+        return el;
+      };
+
+      const attachForm = (form: FakeNode, nodes: FakeNode[]): void => {
+        for (const node of nodes) node.form = form;
+      };
+
+      // Form with a <header> containing a transaction cue + a <script> tag, alongside an unrelated page <footer>.
+      const inputInTxForm = makeEl('input');
+      const buttonInTxForm = makeEl('button', [makeText('Change password')]);
+      const txForm = makeEl('form', [
+        makeEl('header', [makeText('Order total: $10.00')]),
+        makeEl('script', [makeText('window.__ignored = true;')]),
+        inputInTxForm,
+        buttonInTxForm,
+      ]);
+      attachForm(txForm, [inputInTxForm, buttonInTxForm]);
+      const pageFooter = makeEl('footer', [makeText('Where can I find my order total?')]);
+      makeEl('main', [txForm, pageFooter]);
+
+      const txScope = readBoundTransactionTextInPage([buttonInTxForm, inputInTxForm]);
+      expect(txScope.formText).toContain('Order total: $10.00');
+      expect(txScope.formText).not.toContain('__ignored');
+      expect(txScope.adjacentText).toBe('');
+      expect(hasCredentialTransactionCue(txScope)).toBe(true);
+
+      // Clean form with its own <header>, alongside unrelated page <footer> and nested sibling <footer> chrome.
+      const inputInCleanForm = makeEl('input');
+      const buttonInCleanForm = makeEl('button', [makeText('Change password')]);
+      const cleanForm = makeEl('form', [
+        makeEl('header', [makeText('Security settings')]),
+        inputInCleanForm,
+        buttonInCleanForm,
+      ]);
+      attachForm(cleanForm, [inputInCleanForm, buttonInCleanForm]);
+      const directFooter = makeEl('footer', [makeText('Order total: $10.00')]);
+      const nestedFooterContainer = makeEl('div', [
+        makeEl('footer', [makeText('Where can I find my order total?')]),
+        makeEl('p', [makeText('Need help?')]),
+      ]);
+      makeEl('main', [cleanForm, directFooter, nestedFooterContainer]);
+
+      const cleanScope = readBoundTransactionTextInPage([buttonInCleanForm, inputInCleanForm]);
+      expect(cleanScope.formText).toContain('Security settings');
+      expect(cleanScope.adjacentText).toBe('Need help?');
+      expect(hasCredentialTransactionCue(cleanScope)).toBe(false);
+    });
+  });
+
+  describe('executeFillCredentials bookkeeping', () => {
+    it('marks credential_filled on site-rejected credential outcomes and does not fail when hasTable throws', async () => {
+      const store = new BrowserStore(getDb());
+      const now = new Date().toISOString();
+      const seedErrand = async (errandId: string) => {
+        const threadId = `system:browser:${errandId}`;
+        const errandSession = (await resolveSystemSession('browser', threadId)).session;
+        await getDb().run(
+          `INSERT INTO gws_ea_browser_errands (
+             id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+             title, goal, identity_context, mandate_json, mandate_revision,
+             controller, control_epoch, created_at, updated_at
+           ) VALUES (?, ?, ?, 'main', NULL, 'Sign in', 'Sign in', 'assistant', '{}', 1, 'agent', 1, ?, ?)`,
+          errandId,
+          threadId,
+          errandSession.id,
+          now,
+          now,
+        );
+      };
+
+      const makeContext = (errandId: string, db = getDb()): BrowserExecutionContext =>
+        ({
+          job: { id: errandId },
+          store: { db },
+          page: vi.fn(),
+          assertActive: async () => undefined,
+          remaining: () => 60_000,
+        }) as unknown as BrowserExecutionContext;
+
+      const fillSpy = vi.spyOn(fillModule, 'executeFillSecret');
+      for (const status of ['password_rejected', 'account_exists', 'current_password_rejected'] as const) {
+        const errandId = `errand-${status}`;
+        await seedErrand(errandId);
+        fillSpy.mockResolvedValueOnce({ status });
+        const result = await executeFillCredentials(makeContext(errandId), { mode: 'saved_login' }, { attempts });
+        expect(result).toEqual({ status });
+        const row = await getDb().get<{ latest_facts_json: string | null }>(
+          'SELECT latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
+          errandId,
+        );
+        expect(JSON.parse(row?.latest_facts_json ?? '{}')).toMatchObject({ credential_filled: true });
+      }
+
+      // A refusal that never touched the site must not set credential_filled.
+      const refusedErrandId = 'errand-refused';
+      await seedErrand(refusedErrandId);
+      fillSpy.mockResolvedValueOnce({ status: 'refused', reason: 'origin_mismatch' });
+      await executeFillCredentials(makeContext(refusedErrandId), { mode: 'saved_login' }, { attempts });
+      const refusedRow = await getDb().get<{ latest_facts_json: string | null }>(
+        'SELECT latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
+        refusedErrandId,
+      );
+      expect(refusedRow?.latest_facts_json).toBeNull();
+
+      // A DB error in hasTable during bookkeeping must never mask the already-completed fill result.
+      fillSpy.mockResolvedValueOnce({ status: 'password_rejected' });
+      const failingDb = {
+        ...store.db,
+        hasTable: vi.fn().mockRejectedValue(new Error('SQLITE_BUSY')),
+      };
+      const outcome = await executeFillCredentials(
+        makeContext('errand-db-error', failingDb as unknown as ReturnType<typeof getDb>),
+        { mode: 'saved_login' },
+        { attempts },
+      );
+      expect(outcome).toEqual({ status: 'password_rejected' });
     });
   });
 });
@@ -668,11 +1177,11 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     await attempts.markUnknown(jobOnly);
     const jobAndSession = await disclosedSignup('soren_session');
     await attempts.markUnknown(jobAndSession);
-    await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', job.thread_id);
     fixture.setUnavailable(true);
     const reads = fixture.keyReads();
     expect(await release(jobOnly)).toEqual({ status: 'awaiting_principal' });
-    expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+    expect(await getDb().all('SELECT id FROM gws_ea_browser_errands')).toEqual([]);
     await click('approve');
     expect(await attempts.get(jobOnly)).toMatchObject({ phase: 'rejected' });
     expect(fixture.hasPending(jobOnly)).toBe(false);
@@ -683,7 +1192,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await attempts.get(jobAndSession)).toMatchObject({ phase: 'rejected' });
     expect(fixture.hasPending(jobAndSession)).toBe(false);
     expect(fixture.keyReads()).toBe(reads);
-    expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+    expect(await getDb().all('SELECT id FROM gws_ea_browser_errands')).toEqual([]);
   });
 
   it('asks for release through native delivery while Chrome is unavailable', async () => {
@@ -702,7 +1211,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
 
   it('waits until an orphan is releasable, restores a lost main notice without reading keys, and releases it', async () => {
     const id = await disclosedSignup('soren_orphan');
-    await getDb().run('DELETE FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', job.thread_id);
     await getDb().run('DELETE FROM sessions WHERE id = ?', job.id);
     const conversation = await resolveMainConversation();
     if (typeof conversation === 'string') throw new Error(conversation);
@@ -728,7 +1237,7 @@ describe("the principal's release of an attempt the host cannot settle", () => {
       await notifyOrphanCredentialAttempts(attempts);
       expect(note()).toHaveLength(1);
       expect(fixture.keyReads()).toBe(reads);
-      expect(await getDb().all('SELECT id FROM gws_ea_browser_jobs')).toEqual([]);
+      expect(await getDb().all('SELECT id FROM gws_ea_browser_errands')).toEqual([]);
       expect(await release(id)).toEqual({ status: 'awaiting_principal' });
       await click('approve');
       expect(await attempts.get(id)).toMatchObject({ phase: 'rejected' });
@@ -819,110 +1328,6 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(await ask({ operation: 'change_password', site: ORIGIN, username: USERNAME })).toEqual({ status: 'busy' });
   });
 
-  const WAIVER = 'I have read and accept the liability waiver';
-  /** A stop of this job's consent pass for one wording, recorded under the page's site, its card out to the principal. */
-  async function consentCard(
-    site: string,
-    wording: string,
-    fingerprint: string,
-  ): Promise<{ stopId: string; approvalId: string }> {
-    const [stop] = await recordConsentStops(
-      { jobId: job.thread_id!, db: getDb() },
-      { site, origin: ORIGIN, fingerprint, items: [{ id: 0, wording, kind: 'agreement' }] },
-    );
-    await getDb().run("UPDATE gws_ea_browser_consent_stops SET status = 'requested' WHERE id = ?", stop.stop_id);
-    const approvalId = await requestApproval({
-      session: job,
-      agentName: 'browser',
-      action: CONSENT_APPROVAL,
-      payload: { stopId: stop.stop_id, jobId: job.thread_id },
-      title: `Agree to this on ${site}?`,
-      question: `${site} asks me to agree to this: "${wording}"`,
-      approverUserId: PRINCIPAL,
-      expiresAt: new Date(Date.now() + 60_000).toISOString(),
-    });
-    if (!approvalId || !stop.stop_id) throw new Error('No consent card');
-    return { stopId: stop.stop_id, approvalId };
-  }
-  /** A disclosed signup stays uncertain while the principal decides a wording on the page's site. */
-  async function uncertainAfterConsent(site = 'shop.example'): Promise<{ id: string; approvalId: string }> {
-    const id = await disclosedSignup();
-    await holdSite();
-    const { stopId, approvalId } = await consentCard(site, WAIVER, 'join-form');
-    expect(await attempts.markUnknown(id, { signal: 'consent', stops: stopId, held: true })).toMatchObject({
-      phase: 'unknown',
-    });
-    return { id, approvalId };
-  }
-  const decline = (approvalId: string) =>
-    handleApprovalsResponse({
-      questionId: approvalId,
-      value: 'reject',
-      userId: PRINCIPAL,
-      channelType: DM.channelType,
-      platformId: DM.platformId,
-      threadId: null,
-    });
-
-  it('keeps a signup uncertain when its consent card is declined, framed, or lapses, and warns truthfully on release', async () => {
-    // 1. Direct decline + job cancel keep unknown + lease until principal release.
-    const direct = await uncertainAfterConsent();
-    await decline(direct.approvalId);
-    const { cancelBrowserJob } = await import('./cancel.js');
-    expect(await cancelBrowserJob(job.thread_id!)).toMatchObject({ status: 'in_progress' });
-    expect(await attempts.get(direct.id)).toMatchObject({ phase: 'unknown' });
-    expect(await lease()).toEqual({ job_id: job.thread_id });
-    expect(await release(direct.id)).toEqual({ status: 'awaiting_principal' });
-    // Even an old held marker cannot prove that an input callback never submitted.
-    const question = (JSON.parse(cards.at(-1) ?? '{}') as { question?: string }).question ?? '';
-    expect(question).toContain(`I can’t tell whether shop.example created the account "${USERNAME}".`);
-    expect(question).toContain('discard the new password');
-    expect(question).not.toContain('never submitted');
-    await click('approve');
-    expect(await attempts.get(direct.id)).toMatchObject({ phase: 'rejected' });
-    expect(await lease()).toBeUndefined();
-
-    // Reset cancel flag on the fixture job to verify expiry and parent-site framed consent stops.
-    await getDb().run('UPDATE gws_ea_browser_jobs SET cancel_requested = 0, cancelled = 0 WHERE id = ?', job.thread_id);
-
-    // 2. Expiry keeps unknown + lease until principal release.
-    const lapsed = await uncertainAfterConsent();
-    await getDb().run("UPDATE pending_approvals SET expires_at = '2026-01-01T00:00:00.000Z'");
-    await sweepExpiredApprovals();
-    expect(await attempts.get(lapsed.id)).toMatchObject({ phase: 'unknown' });
-    expect(await lease()).toEqual({ job_id: job.thread_id });
-    expect(await release(lapsed.id)).toEqual({ status: 'awaiting_principal' });
-    await click('approve');
-    expect(await attempts.get(lapsed.id)).toMatchObject({ phase: 'rejected' });
-    expect(await lease()).toBeUndefined();
-
-    // 3. Framed signup whose consent card names the parent site stays uncertain when declined.
-    const framed = await uncertainAfterConsent('parent.example');
-    await decline(framed.approvalId);
-    expect(await attempts.get(framed.id)).toMatchObject({ phase: 'unknown' });
-    expect(await release(framed.id)).toEqual({ status: 'awaiting_principal' });
-  });
-
-  it('keeps an exposed signup uncertain across decisions on its own and other consent stops', async () => {
-    const id = await disclosedSignup();
-    await holdSite();
-    const [own] = await recordConsentStops(
-      { jobId: job.thread_id!, db: getDb() },
-      {
-        site: 'shop.example',
-        origin: ORIGIN,
-        fingerprint: 'join-form',
-        items: [{ id: 0, wording: WAIVER, kind: 'agreement' }],
-      },
-    );
-    await getDb().run("UPDATE gws_ea_browser_consent_stops SET status = 'approved' WHERE id = ?", own.stop_id);
-    await attempts.markUnknown(id, { signal: 'consent', stops: own.stop_id! });
-    const other = await consentCard('shop.example', 'I agree to share my details with travel partners', 'offers-form');
-    await decline(other.approvalId);
-    expect(await attempts.get(id)).toMatchObject({ phase: 'unknown' });
-    expect(await release(id)).toEqual({ status: 'awaiting_principal' });
-  });
-
   it('finishes an already committed change on approval without reporting a discarded password or holding its site', async () => {
     const { id, itemId } = await disclosedChange();
     const password = fixture.attemptPassword(id);
@@ -961,8 +1366,8 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     expect(released).toMatchObject({ phase: 'rejected', owned_login_id: null, finalized_at: null });
     expect(JSON.parse(released!.evidence_json!)).toMatchObject({ release: 'principal' });
     expect(await lease()).toBeUndefined();
-    expect(await getDb().get('SELECT cancelled FROM gws_ea_browser_jobs WHERE id = ?', job.thread_id)).toEqual({
-      cancelled: 1,
+    expect(await getDb().get('SELECT controller FROM gws_ea_browser_errands WHERE id = ?', job.thread_id)).toEqual({
+      controller: 'cancelled',
     });
     expect(closed).toContain(job.thread_id);
     expect(fixture.hasPending(id)).toBe(false);
@@ -996,6 +1401,289 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     const secondCard = JSON.parse(cards.at(-1)!) as { question: string };
     expect(secondCard.question).toContain('I can’t tell whether shop.example created the account');
     expect(secondCard.question).not.toContain('Email verification');
+  });
+
+  it('resolves releases by errand ID or thread ID and lets main release orphaned holds while rejecting non-main callers', async () => {
+    const now = new Date().toISOString();
+    const errandId = 'errand-v2-cred-1';
+    const threadId = `system:browser:${errandId}`;
+    const otherErrandId = 'errand-v2-other-2';
+    const otherThreadId = `system:browser:${otherErrandId}`;
+    const v2Session = (await resolveSystemSession('browser', threadId)).session;
+    const otherSession = (await resolveSystemSession('browser', otherThreadId)).session;
+    for (const [id, thread, sessionId] of [
+      [errandId, threadId, v2Session.id],
+      [otherErrandId, otherThreadId, otherSession.id],
+    ] as const) {
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_errands (
+           id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+           title, goal, identity_context, mandate_json, mandate_revision,
+           controller, control_epoch, created_at, updated_at
+         ) VALUES (?, ?, ?, 'main', NULL, 'Sign up', 'Sign up', 'assistant', '{}', 1, 'agent', 1, ?, ?)`,
+        id,
+        thread,
+        sessionId,
+        now,
+        now,
+      );
+    }
+
+    const prepared = await attempts.prepareSignup({ jobId: errandId, origin: ORIGIN, username: 'v2_signup' });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    const holdId = prepared.attempt.id;
+    await attempts.disclose(holdId, { jobId: errandId, origin: ORIGIN });
+    await attempts.markUnknown(holdId, { signal: 'interrupted' });
+
+    // Non-orphaned hold rejects wrong existing errand and empty thread, but matches by errand ID or thread ID.
+    expect(
+      await credentialAuthorityRequest({ thread: otherErrandId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'not_releasable' });
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: holdId }, main, { attempts }),
+    ).toEqual({ status: 'not_releasable' });
+    expect(
+      await credentialAuthorityRequest({ thread: errandId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+    expect(
+      await credentialAuthorityRequest({ thread: threadId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+
+    // Delete the errand row to create an orphaned hold, and prepare a fresh orphaned attempt.
+    const orphanPrepared = await attempts.prepareSignup({
+      jobId: 'errand-deleted-orphan',
+      origin: ORIGIN,
+      username: 'v2_orphan',
+    });
+    if (orphanPrepared.status !== 'prepared') throw new Error(orphanPrepared.status);
+    const orphanId = orphanPrepared.attempt.id;
+    await attempts.disclose(orphanId, { jobId: 'errand-deleted-orphan', origin: ORIGIN });
+    await attempts.markUnknown(orphanId, { signal: 'interrupted' });
+    const orphanAttempt = (await attempts.get(orphanId))!;
+
+    // Orphan notice names the exact settle_browser_hold call with disposition and hold_id.
+    const notice = orphanCredentialNotice(orphanAttempt);
+    expect(notice).toContain('settle_browser_hold');
+    expect(notice).toContain('disposition "release_credential_hold"');
+    expect(notice).toContain(`hold_id ${orphanId}`);
+    expect(notice).toContain(`errand_id ${orphanAttempt.job_id}`);
+
+    // A non-main delegator with browser-delegate access cannot release an orphaned hold.
+    await createAgentGroup({ id: 'helper', name: 'Helper', folder: 'helper', agent_provider: null, created_at: now });
+    await ensureContainerConfig('helper');
+    await updateContainerConfigJson('helper', 'capabilities', ['browser-delegate']);
+    const helper = (await resolveSystemSession('helper', 'system:task:helper')).session;
+    await expect(
+      credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, helper, { attempts }),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    // Main can release the orphaned hold even with an empty thread, and approving releases it cleanly.
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const orphanApproval = (await pending()).find((row) => row.payload.includes(orphanId));
+    expect(orphanApproval).toBeDefined();
+    await handleApprovalsResponse({
+      questionId: orphanApproval!.approval_id,
+      value: 'approve',
+      userId: PRINCIPAL,
+      channelType: DM.channelType,
+      platformId: DM.platformId,
+      threadId: null,
+    });
+    expect(await attempts.get(orphanId)).toMatchObject({ phase: 'rejected' });
+  });
+
+  it('revokes former principal authority and withdraws superseded release cards when the principal changes', async () => {
+    const orphanPrepared = await attempts.prepareSignup({
+      jobId: 'errand-orphan-principal-switch',
+      origin: ORIGIN,
+      username: 'v2_orphan_switch',
+    });
+    if (orphanPrepared.status !== 'prepared') throw new Error(orphanPrepared.status);
+    const orphanId = orphanPrepared.attempt.id;
+    await attempts.disclose(orphanId, { jobId: 'errand-orphan-principal-switch', origin: ORIGIN });
+    await attempts.markUnknown(orphanId, { signal: 'interrupted' });
+
+    // First request creates a pending release card for PRINCIPAL; repeating reuses it.
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const firstCards = (await pending()).filter((row) => row.payload.includes(orphanId));
+    expect(firstCards).toHaveLength(1);
+    expect(firstCards[0]).toMatchObject({ approver_user_id: PRINCIPAL, status: 'pending' });
+
+    // Changing the selected principal revokes the former principal's release authority on existing pending cards.
+    const secondPrincipal = 'gchat:principal-2';
+    const at = new Date(Date.now() + 1_000).toISOString();
+    await createMessagingGroup({
+      id: 'mg-principal-2-dm',
+      channel_type: 'gchat',
+      platform_id: 'spaces/dm-principal-2',
+      name: 'Taylor',
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: at,
+    });
+    await upsertUser({ id: secondPrincipal, kind: 'gchat', display_name: 'Taylor', created_at: at });
+    await bindVerifiedPrincipalUser(secondPrincipal, at);
+    await upsertUserDm({
+      user_id: secondPrincipal,
+      channel_type: 'gchat',
+      messaging_group_id: 'mg-principal-2-dm',
+      resolved_at: at,
+    });
+
+    // Even before a fresh release card is requested, the former principal approving their old card must be refused.
+    await handleApprovalsResponse({
+      questionId: firstCards[0]!.approval_id,
+      value: 'approve',
+      userId: PRINCIPAL,
+      channelType: DM.channelType,
+      platformId: DM.platformId,
+      threadId: null,
+    });
+    expect(await attempts.get(orphanId)).toMatchObject({ phase: 'unknown' });
+    expect(notes().at(-1)).toContain('only the principal can decide that');
+
+    // A second attempt whose old card is still pending has that old card withdrawn when a fresh card is issued for the new principal.
+    const supersededPrepared = await attempts.prepareSignup({
+      jobId: 'errand-orphan-principal-withdraw',
+      origin: ORIGIN,
+      username: 'v2_orphan_withdraw',
+    });
+    if (supersededPrepared.status !== 'prepared') throw new Error(supersededPrepared.status);
+    const supersededId = supersededPrepared.attempt.id;
+    await attempts.disclose(supersededId, { jobId: 'errand-orphan-principal-withdraw', origin: ORIGIN });
+    await attempts.markUnknown(supersededId, { signal: 'interrupted' });
+    // Seed a pending card held by the former principal for this attempt.
+    await createPendingApproval({
+      ...firstCards[0]!,
+      approval_id: 'appr-former-principal-stale',
+      payload: JSON.stringify({ attemptId: supersededId, jobId: 'errand-orphan-principal-withdraw' }),
+      approver_user_id: PRINCIPAL,
+      status: 'pending',
+    });
+
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: supersededId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const afterSwitchCards = (await pending()).filter((row) => row.payload.includes(supersededId));
+    expect(afterSwitchCards).toHaveLength(1);
+    const secondCard = afterSwitchCards[0];
+    expect(secondCard).toMatchObject({ approver_user_id: secondPrincipal, status: 'pending' });
+    expect(secondCard!.approval_id).not.toBe('appr-former-principal-stale');
+
+    // A non-pending row for the current principal must not suppress creating a fresh pending card.
+    await getDb().run(
+      "UPDATE pending_approvals SET status = 'rejected' WHERE approval_id = ?",
+      secondCard!.approval_id,
+    );
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: supersededId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const pendingForSecond = (await pending()).filter(
+      (row) =>
+        row.payload.includes(supersededId) && row.approver_user_id === secondPrincipal && row.status === 'pending',
+    );
+    expect(pendingForSecond).toHaveLength(1);
+    expect(pendingForSecond[0]!.approval_id).not.toBe(secondCard!.approval_id);
+
+    // The current principal approving their fresh card releases the attempt cleanly.
+    await handleApprovalsResponse({
+      questionId: pendingForSecond[0]!.approval_id,
+      value: 'approve',
+      userId: secondPrincipal,
+      channelType: 'gchat',
+      platformId: 'spaces/dm-principal-2',
+      threadId: null,
+    });
+    expect(await attempts.get(supersededId)).toMatchObject({ phase: 'rejected' });
+  });
+
+  it('does not withdraw pending release approvals belonging to the same approver during concurrent release requests', async () => {
+    const prepared = await attempts.prepareSignup({
+      jobId: 'errand-concurrent-release',
+      origin: ORIGIN,
+      username: 'v2_concurrent_release',
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    const attemptId = prepared.attempt.id;
+    await attempts.disclose(attemptId, { jobId: 'errand-concurrent-release', origin: ORIGIN });
+    await attempts.markUnknown(attemptId, { signal: 'interrupted' });
+
+    // Simulate two concurrent release requests both passing the open-approval check before either inserts.
+    const realDb = getDb();
+    const origGet = realDb.get.bind(realDb);
+    let releaseOpenChecks = 0;
+    const withdrawSpy = vi.spyOn(approvalsLifecycle, 'withdrawApproval');
+    const getSpy = vi.spyOn(realDb, 'get').mockImplementation(async (sql, ...params) => {
+      if (sql.includes('FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ?')) {
+        releaseOpenChecks += 1;
+        if (releaseOpenChecks <= 2) return undefined;
+      }
+      return origGet(sql, ...params);
+    });
+    try {
+      const [first, second] = await Promise.all([
+        credentialAuthorityRequest({ thread: '', operation: 'release', authority: attemptId }, main, { attempts }),
+        credentialAuthorityRequest({ thread: '', operation: 'release', authority: attemptId }, main, { attempts }),
+      ]);
+      expect(first).toEqual({ status: 'awaiting_principal' });
+      expect(second).toEqual({ status: 'awaiting_principal' });
+      expect(releaseOpenChecks).toBe(2);
+      expect(withdrawSpy).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      withdrawSpy.mockRestore();
+    }
+
+    const surviving = (await pending()).filter(
+      (row) => row.payload.includes(attemptId) && row.approver_user_id === PRINCIPAL && row.status === 'pending',
+    );
+    expect(surviving.length).toBeGreaterThanOrEqual(1);
+    expect(notes()).toEqual([]);
+  });
+
+  it('refuses executeCredentialForm with forbidden when errand identity cannot be resolved', async () => {
+    const jobId = job.thread_id!;
+    const prepared = await attempts.prepareSignup({
+      jobId,
+      origin: ORIGIN,
+      username: 'v2_unresolved_identity',
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    await getDb().run('DELETE FROM gws_ea_browser_errands WHERE id = ?', jobId);
+    const execution = {
+      job: { id: jobId },
+      request: { id: 'req-unresolved' },
+      store: new BrowserStore(getDb()),
+      runtime: {},
+      page: vi.fn(),
+      signal: new AbortController().signal,
+      remaining: () => 10_000,
+      assertActive: async () => undefined,
+      wakeWaiters: vi.fn(async () => undefined),
+    } as unknown as BrowserExecutionContext;
+    await expect(
+      executeCredentialForm(execution, { authority: prepared.attempt.id, operation: 'reconcile' }, { attempts }),
+    ).rejects.toMatchObject({
+      code: 'forbidden',
+      message: 'Could not verify the errand account context; credential action refused.',
+    });
   });
 });
 

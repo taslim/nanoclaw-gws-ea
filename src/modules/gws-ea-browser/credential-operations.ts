@@ -1,10 +1,4 @@
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
-import {
-  classifyCredentialControlFacts,
-  classifyCredentialNavigation,
-  type CredentialActivationClass,
-} from './control-policy.js';
-import { readPageControlFacts } from './control-facts.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import type { ElementHandle, Frame, Page } from 'playwright-core';
@@ -16,7 +10,7 @@ import { registerDeliveryAction } from '../../delivery.js';
 import { isRecord } from '../../gws-ea/validation.js';
 import type { Session } from '../../types.js';
 import { DENY, HOLD, defineGuardedAction, guard, type GuardActor } from '../../guard/index.js';
-import { registerApprovalHandler, requestApproval } from '../approvals/index.js';
+import { registerApprovalHandler, requestApproval, withdrawApproval } from '../approvals/index.js';
 import type { ApprovalHandlerContext } from '../approvals/primitive.js';
 import { isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess, isMainAgentGroup } from './access.js';
@@ -46,8 +40,9 @@ import {
   finishRequestedCancellation,
   resolveBrowserJob,
 } from './cancel.js';
-import { BrowserSiteBusyError, ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
-import { consentStopsForAgent, runConsentPass } from './consent.js';
+import { errandCockpit } from './errand-cockpit-session.js';
+import { ErrandControlCoordinator } from './errands.js';
+import { ensureLeanNavigationGuard, ErrandSiteBusyError } from './navigation-guard.js';
 import type { BrowserStopCause } from './operational-codes.js';
 import { BrowserStore, type BrowserRequest } from './db.js';
 import {
@@ -66,8 +61,17 @@ import {
   type CredentialAttemptPhase,
   type CredentialEvidence,
 } from './credential-types.js';
-import { assertBrowserSecretDiagnosticsSafe, settleFilledSecrets } from './fill.js';
+import {
+  assertBrowserSecretDiagnosticsSafe,
+  executeFillSecret,
+  resolveErrandIdentityContext,
+  sameNativeCredentialBinding,
+  settleFilledSecrets,
+  validateFillSecret,
+  withCredentialPageGuard,
+} from './fill.js';
 import { resolveJobIdentityContext, SiteLeaseStore } from './leases.js';
+import { isJobLive } from './payment-intent-store.js';
 import {
   BrowserRefError,
   disposeBrowserRefs,
@@ -82,10 +86,12 @@ import { registrableDomain } from './login-store.js';
 import { type BrowserQueue } from './queue.js';
 import type { BrowserExecutionContext, BrowserQueuedAction } from './actions.js';
 import {
+  executeSignInCode,
   finishSignupVerification,
   openSignupVerification,
   openVerificationLink,
   takeSignupVerification,
+  validateSignInCode,
 } from './sign-in-mail.js';
 import { signupAccountStop } from './web-address.js';
 import {
@@ -118,7 +124,7 @@ const refused = (reason: string, cause?: BrowserStopCause): Outcome => ({
 const credentialHeldPages = new Map<string, Page>();
 
 async function holdCredentialSubmissions(page: Page, authority: string): Promise<void> {
-  (await ensureBrowserNavigationGuard(page)).holdSubmissions(authority);
+  (await ensureLeanNavigationGuard(page)).holdSubmissions(authority);
   credentialHeldPages.set(authority, page);
   page.once('close', () => {
     if (credentialHeldPages.get(authority) === page) credentialHeldPages.delete(authority);
@@ -129,7 +135,7 @@ async function holdCredentialSubmissions(page: Page, authority: string): Promise
 async function releaseCredentialSubmissions(authority: string): Promise<void> {
   const page = credentialHeldPages.get(authority);
   if (!page) return;
-  if (!page.isClosed()) (await ensureBrowserNavigationGuard(page)).allowSubmissions(authority);
+  if (!page.isClosed()) (await ensureLeanNavigationGuard(page)).allowSubmissions(authority);
   credentialHeldPages.delete(authority);
 }
 
@@ -187,13 +193,8 @@ export async function credentialAuthorityRequest(
   const domain = origin && registrableDomain(origin);
   if (!origin || !domain) throw invalidArgs(credentialAuthorityMessage('publicSite'));
   const job = await resolveBrowserJob(thread, undefined, session.agent_group_id);
-  const cancelling =
-    job &&
-    (await getDb().get<{ cancel_requested: number }>(
-      'SELECT cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-      job.id,
-    ));
-  if (!job || job.cancelled || cancelling?.cancel_requested) throw forbidden(credentialAuthorityMessage('liveJob'));
+  const live = job ? await isJobLive(getDb(), job.id) : false;
+  if (!job || job.cancelled || !live) throw forbidden(credentialAuthorityMessage('liveJob'));
   const kind: CredentialKind = operation === 'signup' ? 'signup' : 'rotation';
   const { attempts } = dependencies;
   const unresolved = await attempts.unresolved();
@@ -249,21 +250,23 @@ const agentActor = (session: Session): GuardActor => ({
  * principal confirms on their own card, knowing what may have happened.
  */
 async function credentialJobAvailable(attempt: CredentialAttempt): Promise<boolean> {
-  const job = await new BrowserStore().getJob(attempt.job_id);
+  const job = await new BrowserStore(getDb()).getJob(attempt.job_id);
   const session = job && (await getSession(job.browser_session_id));
-  const source = errandSource(attempt.job_id);
+  const source = job?.source_agent_group_id ?? errandSource(attempt.job_id);
   return Boolean(
     job &&
     !job.cancelled &&
     session?.status === 'active' &&
-    session.thread_id === attempt.job_id &&
+    (session.thread_id === job.thread_id || session.thread_id === attempt.job_id) &&
     source &&
     (await hasBrowserAccess(source)),
   );
 }
 
 async function mayReleaseCredential(caller: string, attempt: CredentialAttempt): Promise<boolean> {
-  if (errandSource(attempt.job_id) === caller) return true;
+  const job = await new BrowserStore(getDb()).getJob(attempt.job_id);
+  if (!job) return isMainAgentGroup(caller);
+  if (job.source_agent_group_id === caller) return true;
   return (await isMainAgentGroup(caller)) && !(await credentialJobAvailable(attempt));
 }
 
@@ -271,7 +274,7 @@ export const credentialReleaseGuard = defineGuardedAction({
   action: 'gws_ea_browser.credential_release',
   grantActionName: CREDENTIAL_RELEASE_APPROVAL,
   grantCoversRequest: (grant, input) => grant.payload === JSON.stringify(input.payload),
-  async decide({ actor, payload }) {
+  async decide({ actor, payload, grant }) {
     if (actor.kind !== 'agent' || !(await hasBrowserAccess(actor.agentGroupId)))
       return DENY(credentialAuthorityMessage('releaseAccess'));
     const attempt = typeof payload.attemptId === 'string' ? await credentialAttempts.get(payload.attemptId) : undefined;
@@ -280,9 +283,9 @@ export const credentialReleaseGuard = defineGuardedAction({
     if (!(await mayReleaseCredential(actor.agentGroupId, attempt)))
       return DENY(credentialAuthorityMessage('jobRequired'));
     const principal = await principalApproverUserId();
-    return principal
-      ? HOLD(credentialAuthorityMessage('principalDecision'), principal)
-      : DENY(noVerifiedPrincipalMessage());
+    if (!principal) return DENY(noVerifiedPrincipalMessage());
+    if (grant && grant.approver_user_id !== principal) return DENY(credentialAuthorityMessage('principalOnly'));
+    return HOLD(credentialAuthorityMessage('principalDecision'), principal);
   },
 });
 
@@ -294,7 +297,7 @@ async function credentialReleaseRequest(
 ): Promise<Outcome> {
   const { thread, authority } = content;
   if (
-    typeof thread !== 'string' ||
+    (thread !== undefined && typeof thread !== 'string') ||
     typeof authority !== 'string' ||
     !AUTHORITY_ID.test(authority) ||
     content.site !== undefined ||
@@ -302,15 +305,42 @@ async function credentialReleaseRequest(
   )
     throw invalidArgs(credentialAuthorityMessage('releaseFields'));
   const attempt = await attempts.get(authority);
-  if (!attempt || attempt.job_id !== thread || !RELEASABLE_PHASES.includes(attempt.phase))
-    return { status: 'not_releasable' };
+  if (!attempt || !RELEASABLE_PHASES.includes(attempt.phase)) return { status: 'not_releasable' };
+  const trimmedThread = typeof thread === 'string' ? thread.trim() : '';
+  const db = getDb();
+  const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
+  const resolved =
+    trimmedThread && hasErrandsTable
+      ? ((await new BrowserStore(db).getJob(trimmedThread)) ??
+        (await db.get<{ id: string }>(
+          'SELECT id FROM gws_ea_browser_errands WHERE thread_id = ? LIMIT 1',
+          trimmedThread,
+        )))
+      : undefined;
+  const matchesThread =
+    trimmedThread.length > 0 &&
+    (attempt.job_id === trimmedThread || (resolved !== undefined && attempt.job_id === resolved.id));
+  const orphanedHold =
+    resolved === undefined &&
+    !(
+      hasErrandsTable &&
+      Boolean(
+        await db.get<{ present: number }>(
+          'SELECT 1 AS present FROM gws_ea_browser_errands WHERE id = ? LIMIT 1',
+          attempt.job_id,
+        ),
+      )
+    );
+  if (!matchesThread && !orphanedHold) return { status: 'not_releasable' };
   const payload = { attemptId: attempt.id, jobId: attempt.job_id };
+  const serializedPayload = JSON.stringify(payload);
   const decision = await guard(credentialReleaseGuard, { actor: agentActor(session), payload });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
-  const open = await getDb().get<{ present: number }>(
-    'SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? LIMIT 1',
+  const open = await db.get<{ present: number }>(
+    "SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? AND approver_user_id = ? AND status = 'pending' LIMIT 1",
     CREDENTIAL_RELEASE_APPROVAL,
-    JSON.stringify(payload),
+    serializedPayload,
+    decision.approverUserId,
   );
   if (open) return { status: 'awaiting_principal' };
   const approvalId = await requestApproval({
@@ -324,6 +354,16 @@ async function credentialReleaseRequest(
     details: { facts: { site: attempt.site, account: attempt.username } },
   });
   if (approvalId === null) throw forbidden(credentialAuthorityMessage('cannotAsk'));
+  const superseded = await db.all<{ approval_id: string }>(
+    "SELECT approval_id FROM pending_approvals WHERE action = ? AND payload = ? AND status = 'pending' AND approver_user_id <> ? AND approval_id <> ?",
+    CREDENTIAL_RELEASE_APPROVAL,
+    serializedPayload,
+    decision.approverUserId,
+    approvalId,
+  );
+  for (const stale of superseded) {
+    await withdrawApproval(stale.approval_id, credentialAuthorityMessage('principalOnly'));
+  }
   return { status: 'awaiting_principal' };
 }
 
@@ -361,7 +401,8 @@ async function applyCredentialRelease(
   queue: BrowserQueue,
   attempts: CredentialAttempts,
 ): Promise<void> {
-  if (!(await isVerifiedPrincipalUser(userId)) || approval.approver_user_id !== userId) {
+  const currentPrincipal = await principalApproverUserId();
+  if (!(await isVerifiedPrincipalUser(userId)) || approval.approver_user_id !== userId || currentPrincipal !== userId) {
     await notify(credentialAuthorityMessage('principalOnly'));
     return;
   }
@@ -429,7 +470,7 @@ export function registerCredentialAuthorityDelivery(
 // ---------------------------------------------------------------- the browser's request
 
 const ROLES: readonly CredentialFormField[] = ['username', 'current_password', 'new_password', 'confirmation'];
-const REQUEST_FIELDS = ['action', 'requestId', 'budget_ms', 'authority', 'operation'];
+const REQUEST_FIELDS = ['action', 'requestId', 'budget_ms', 'mode', 'authority', 'operation'];
 const FORM_FIELDS: ReadonlySet<string> = new Set([...REQUEST_FIELDS, 'activate', ...ROLES]);
 const VERIFY_FIELDS: ReadonlySet<string> = new Set([...REQUEST_FIELDS, 'code_field', 'activate']);
 const RECONCILE_FIELDS: ReadonlySet<string> = new Set(REQUEST_FIELDS);
@@ -538,13 +579,23 @@ export async function executeCredentialForm(
   dependencies: CredentialOperationDependencies = DEFAULT_DEPENDENCIES,
 ): Promise<Outcome> {
   const payload = validateCredentialForm(content);
+  const identityContext = await resolveErrandIdentityContext(context);
+  if (identityContext === undefined) {
+    throw forbidden(credentialFormMessage('unresolvedIdentity'));
+  }
+  if (identityContext !== 'assistant') {
+    return {
+      status: 'wrong_identity',
+      reason: credentialFormMessage('wrongIdentity'),
+    };
+  }
   const { attempts } = dependencies;
   const attempt = await attempts.get(payload.authority);
   if (!attempt || attempt.job_id !== context.job.id) return refused('no_authority');
-  if (payload.operation === 'reconcile') return reconcile(context, attempt, attempts);
+  if (payload.operation === 'reconcile') return reconcile(context, attempt, attempts, identityContext);
   if (payload.operation === 'verify') {
     if (attempt.kind !== 'signup') throw invalidArgs(credentialFormMessage('newAccountOnly'));
-    return verify(context, attempt, payload, attempts);
+    return verify(context, attempt, payload, attempts, identityContext);
   }
   if (attempt.kind === 'signup' && payload.current_password)
     throw invalidArgs(credentialFormMessage('noCurrentPassword'));
@@ -552,16 +603,20 @@ export async function executeCredentialForm(
     throw invalidArgs(credentialFormMessage('passwordFields'));
   const settled = await settledOutcome(attempt);
   if (settled) return settled;
-  return onSitePage(context, (page) => runStep(context, page, attempt, payload, attempts));
+  return onSitePage(context, (page) => runStep(context, page, attempt, payload, attempts), identityContext);
 }
 
-/** Every page step runs in the job's navigation scope; another job's site is a stop, safe to repeat. */
-async function onSitePage(context: BrowserExecutionContext, step: (page: Page) => Promise<Outcome>): Promise<Outcome> {
+/** Every page step runs in the job's structural navigation scope; another job's site is a stop, safe to repeat. */
+async function onSitePage(
+  context: BrowserExecutionContext,
+  step: (page: Page) => Promise<Outcome>,
+  identityContext: 'assistant',
+): Promise<Outcome> {
   const page = await context.page();
   try {
-    return await withBrowserJobNavigation(context, page, () => step(page));
+    return await withCredentialPageGuard(context, page, () => step(page), identityContext);
   } catch (error) {
-    if (error instanceof BrowserSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
+    if (error instanceof ErrandSiteBusyError) return { status: 'stopped', reason: 'site_busy', repeat_safe: true };
     throw error;
   }
 }
@@ -573,15 +628,16 @@ type StepRefusal =
   | 'not_actionable'
   | 'origin_mismatch'
   | 'unsupported_form'
+  | 'unsupported_control'
   | 'form_changed'
-  | Exclude<CredentialActivationClass, 'ordinary'>;
+  | 'purchase_control'
+  | 'account_security'
+  | 'blocked_address';
 class StepStop extends Error {
   constructor(readonly reason: StepRefusal) {
     super(reason);
   }
 }
-const stopFor = (classification: Exclude<CredentialActivationClass, 'ordinary'>): StepStop =>
-  new StepStop(classification);
 
 /** A field the host fills: one of the account's, or the code a signup's verification email carried. */
 type FieldRole = CredentialFormField | 'code';
@@ -615,12 +671,276 @@ interface CredentialGroup {
 const FINANCIAL_FIELD = /(?:cc-|credit.?card|card.?number|cvc|cvv|iban|routing)/iu;
 const SECURITY_FIELD =
   /(?:e-?mail|phone|mobile|(?:^|[^a-z])tel(?:[^a-z]|$)|2fa|two.?factor|totp|mfa|otp|one-time-code)/iu;
+const PASSWORD_CHANGE_PHRASE = /\b(?:change|update|set|save)\s+(?:(?:your|my)\s+)?(?:new\s+)?password\b/giu;
+const CREDENTIAL_SECURITY_PHRASE =
+  /\b(?:change|update|add|remove|manage|edit|replace|reset|delete)\s+(?:(?:your|my|sign.?in|login)\s+)?(?:e-?mail(?:\s+address)?|phone(?:\s+number)?|mobile|two.?factor|2fa|mfa|totp|authenticator|passkeys?|security\s+(?:keys?|questions?)|payment(?:\s+methods?)?|billing|cards?)\b/iu;
+const CREDENTIAL_FINANCIAL_ROUTE =
+  /\b(?:checkout|cart|basket|billing|payments?|orders?|subscriptions?|subscribe|trials?|donate|donations?|purchase|upgrade|plans?|pricing)\b/iu;
+const CREDENTIAL_PURCHASE_LABEL =
+  /\b(?:trial|subscribe|subscription|checkout|buy|pay|purchase|donate|upgrade|place\s+order)\b/iu;
+const CREDENTIAL_TRANSACTION_CUE = /\b(?:order\s+total|total\s+due|due\s+today|charged\s+to\s+your)\b/iu;
+const CREDENTIAL_ADJACENT_TRANSACTION_CUE =
+  /\b(?:(?:order\s+total|total\s+due|due\s+today)\s*[:-]?\s*(?:[$€£¥₹]\s*|(?:USD|EUR|GBP|CAD|AUD)\s*)\d+(?:[.,]\d+)*|charged\s+to\s+your)\b/iu;
 
-/** A destination this operation may submit to: its own site over HTTPS, outside every financial and other security route. */
+export interface BoundTransactionText {
+  readonly formText: string;
+  readonly adjacentText?: string;
+}
+
+/** Exported for testing: detects transaction cues associated with a bound credential form or adjacent checkout summary. */
+export function hasCredentialTransactionCue(scope: BoundTransactionText): boolean {
+  if (CREDENTIAL_TRANSACTION_CUE.test(scope.formText)) return true;
+  return Boolean(scope.adjacentText && CREDENTIAL_ADJACENT_TRANSACTION_CUE.test(scope.adjacentText));
+}
+
+interface PageDomNode {
+  readonly nodeType: number;
+  readonly nodeValue?: string | null;
+  readonly tagName?: string;
+  readonly innerText?: string;
+  readonly textContent?: string | null;
+  readonly childNodes: Iterable<PageDomNode>;
+  readonly children?: Iterable<PageDomNode>;
+  readonly parentElement?: PageDomNode | null;
+  readonly form?: PageDomNode | null;
+  readonly labels?: Iterable<PageDomNode> | null;
+  readonly type?: string;
+  readonly value?: string;
+  matches?(selector: string): boolean;
+  querySelector?(selector: string): PageDomNode | null;
+  getRootNode?(): { getElementById?(id: string): PageDomNode | null } | null;
+  getAttribute?(name: string): string | null;
+  closest?(selector: string): PageDomNode | null;
+  contains?(other: PageDomNode): boolean;
+}
+
+interface PageDocumentLike {
+  readonly body?: PageDomNode | null;
+  readonly documentElement?: PageDomNode | null;
+  getElementById?(id: string): PageDomNode | null;
+}
+
+/** Exported for testing: extracts text from the bound credential form and adjacent non-chrome siblings. */
+export function readBoundTransactionTextInPage(nodes: readonly unknown[]): BoundTransactionText {
+  const doc = (globalThis as { readonly document?: PageDocumentLike }).document;
+  const isElement = (node: unknown): node is PageDomNode =>
+    typeof node === 'object' && node !== null && (node as { nodeType?: unknown }).nodeType === 1;
+  const elements = Array.isArray(nodes) ? nodes.filter(isElement) : [];
+  if (elements.length === 0) return { formText: '', adjacentText: '' };
+  const [control, ...fields] = elements;
+  const chromeSelector =
+    'header, footer, nav, aside, [role="banner"], [role="contentinfo"], [role="navigation"], [role="complementary"]';
+  const skipTagSelector = 'script, style, noscript, template';
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const isChrome = (el: PageDomNode | null | undefined): boolean =>
+    Boolean(el && typeof el.matches === 'function' && el.matches(chromeSelector));
+  const collectText = (root: PageDomNode | null | undefined, excludeChrome: boolean): string => {
+    if (!root || (root.tagName && skipTags.has(root.tagName)) || (excludeChrome && isChrome(root))) return '';
+    const excludedSelector = excludeChrome ? `${chromeSelector}, ${skipTagSelector}` : skipTagSelector;
+    if (!root.querySelector?.(excludedSelector)) {
+      return String(root.innerText || root.textContent || '').trim();
+    }
+    const parts: string[] = [];
+    const walk = (node: PageDomNode): void => {
+      if (node.nodeType === 3) {
+        const text = String(node.nodeValue || '').trim();
+        if (text) parts.push(text);
+        return;
+      }
+      if (node.nodeType !== 1 || (node.tagName && skipTags.has(node.tagName)) || (excludeChrome && isChrome(node))) {
+        return;
+      }
+      for (const child of node.childNodes) walk(child);
+    };
+    walk(root);
+    return parts.join(' ');
+  };
+  const ariaRefText = (el: PageDomNode): string => {
+    const parts: string[] = [];
+    const rootNode = typeof el.getRootNode === 'function' ? el.getRootNode() : doc;
+    for (const attr of ['aria-labelledby', 'aria-describedby']) {
+      const ids = String(el.getAttribute?.(attr) || '')
+        .trim()
+        .split(/\s+/u)
+        .filter(Boolean);
+      for (const id of ids) {
+        const ref =
+          (rootNode && typeof rootNode.getElementById === 'function' ? rootNode.getElementById(id) : null) ||
+          doc?.getElementById?.(id) ||
+          null;
+        if (ref) {
+          const text = collectText(ref, false);
+          if (text) parts.push(text);
+        }
+      }
+    }
+    const ariaLabel = String(el.getAttribute?.('aria-label') || '').trim();
+    if (ariaLabel) parts.push(ariaLabel);
+    return parts.join(' ');
+  };
+  const labelText = (el: PageDomNode): string => {
+    const parts = [ariaRefText(el)];
+    if (el.labels) {
+      for (const label of el.labels) {
+        const text = collectText(label, false);
+        if (text) parts.push(text);
+      }
+    }
+    const own =
+      el.tagName === 'INPUT'
+        ? el.type === 'submit' || el.type === 'button' || el.type === 'reset'
+          ? String(el.value || '').trim()
+          : ''
+        : String(el.innerText || el.textContent || '').trim();
+    if (own) parts.push(own);
+    return parts.filter(Boolean).join(' ');
+  };
+  const formFor = (el: PageDomNode | undefined): PageDomNode | null =>
+    el ? (el.form ?? el.closest?.('form') ?? null) : null;
+  const formEl = formFor(fields[0] ?? control) ?? formFor(control);
+  const formParts: string[] = [];
+  const adjacentParts: string[] = [];
+  const collectAdjacent = (container: PageDomNode): void => {
+    const parent = container.parentElement;
+    if (!parent?.children) return;
+    for (const sibling of parent.children) {
+      if (
+        sibling === container ||
+        sibling.tagName === 'FORM' ||
+        (sibling.tagName && skipTags.has(sibling.tagName)) ||
+        isChrome(sibling)
+      ) {
+        continue;
+      }
+      const text = collectText(sibling, true);
+      if (text) adjacentParts.push(text);
+    }
+  };
+  if (formEl) {
+    const text = collectText(formEl, false);
+    if (text) formParts.push(text);
+    const formAria = ariaRefText(formEl);
+    if (formAria) formParts.push(formAria);
+    for (const el of elements) {
+      const textPart = labelText(el);
+      if (textPart) formParts.push(textPart);
+    }
+    collectAdjacent(formEl);
+  } else {
+    let lca: PageDomNode | null | undefined = elements[0];
+    while (lca && elements.some((el) => !lca?.contains?.(el))) lca = lca.parentElement;
+    if (lca && lca !== doc?.body && lca !== doc?.documentElement) {
+      const text = collectText(lca, false);
+      if (text) formParts.push(text);
+      collectAdjacent(lca);
+    } else {
+      for (const el of elements) {
+        const textPart = labelText(el);
+        if (textPart) formParts.push(textPart);
+      }
+      if (doc?.body?.children) {
+        for (const child of doc.body.children) {
+          if (child.tagName === 'FORM' || (child.tagName && skipTags.has(child.tagName)) || isChrome(child)) continue;
+          const text = collectText(child, true);
+          if (text) adjacentParts.push(text);
+        }
+      }
+    }
+  }
+  return {
+    formText: formParts.join(' '),
+    adjacentText: adjacentParts.join(' '),
+  };
+}
+
+async function readBoundTransactionText(
+  frame: Frame,
+  control: ElementHandle,
+  fields: readonly ElementHandle[],
+): Promise<BoundTransactionText | undefined> {
+  return frame.evaluate(readBoundTransactionTextInPage, [control, ...fields]).catch(() => undefined);
+}
+
+const ACTION_SELECTING_QUERY_PARAMS: ReadonlySet<string> = new Set([
+  'action',
+  'cmd',
+  'op',
+  'mode',
+  'step',
+  'intent',
+  'do',
+]);
+
+function decodeQueryComponent(raw: string): string | undefined {
+  try {
+    return decodeURIComponent(raw.replace(/\+/gu, ' '));
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+}
+
+function decodeRouteEvidence(url: URL): string | undefined {
+  let pathEvidence: string;
+  try {
+    pathEvidence = decodeURIComponent(url.pathname).replace(/[-_/+=&?]/gu, ' ');
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+  const parts = [pathEvidence];
+  const rawQuery = url.search.startsWith('?') ? url.search.slice(1) : url.search;
+  if (rawQuery) {
+    for (const pair of rawQuery.split('&')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+      const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+      const decodedKey = decodeQueryComponent(rawKey);
+      if (decodedKey === undefined) return undefined;
+      if (!ACTION_SELECTING_QUERY_PARAMS.has(decodedKey.trim().toLowerCase())) continue;
+      const decodedValue = decodeQueryComponent(rawValue);
+      if (decodedValue === undefined) return undefined;
+      const normalizedValue = decodedValue.replace(/[-_/+=&?]/gu, ' ');
+      if (normalizedValue.trim()) parts.push(normalizedValue);
+    }
+  }
+  return parts.join(' ');
+}
+
+/** A destination this operation may submit to: HTTPS on its own site, outside financial and unrelated security routes. */
 function destination(action: string, kind: CredentialKind, site: string): void {
-  const classification = classifyCredentialNavigation(action, kind, site);
-  if (classification === undefined) throw new StepStop('unsupported_form');
-  if (classification !== 'ordinary') throw stopFor(classification);
+  const parsed = httpsOrigin(action);
+  if (!parsed) throw new StepStop('blocked_address');
+  if (registrableDomain(parsed.origin) !== site) throw new StepStop('unsupported_form');
+  const routeEvidence = decodeRouteEvidence(parsed);
+  if (routeEvidence === undefined) throw new StepStop('blocked_address');
+  const securityEvidence = kind === 'rotation' ? routeEvidence.replace(PASSWORD_CHANGE_PHRASE, ' ') : routeEvidence;
+  if (CREDENTIAL_SECURITY_PHRASE.test(securityEvidence)) throw new StepStop('account_security');
+  if (CREDENTIAL_FINANCIAL_ROUTE.test(routeEvidence)) throw new StepStop('purchase_control');
+}
+
+/** Exported for testing: returns the refusal reason if a credential form destination is disallowed. */
+export function credentialDestinationRefusal(
+  action: string,
+  kind: CredentialKind,
+  site: string,
+): StepRefusal | undefined {
+  try {
+    destination(action, kind, site);
+    return undefined;
+  } catch (error) {
+    if (error instanceof StepStop) return error.reason;
+    throw error;
+  }
+}
+
+function checkCredentialControl(facts: NativeCredentialFacts, kind: CredentialKind): void {
+  const label = facts.label;
+  const securityEvidence = kind === 'rotation' ? label.replace(PASSWORD_CHANGE_PHRASE, ' ') : label;
+  if (CREDENTIAL_SECURITY_PHRASE.test(securityEvidence)) throw new StepStop('account_security');
+  if (CREDENTIAL_PURCHASE_LABEL.test(label)) throw new StepStop('purchase_control');
+  if (facts.tag === 'A' || Boolean(facts.href)) throw new StepStop('unsupported_control');
 }
 
 /** A field the site marks as an account's name: an email input, or one whose autocomplete names the account. */
@@ -685,7 +1005,7 @@ async function checkDocument(
 }
 
 async function bindGroup(
-  page: Page,
+  _page: Page,
   attempt: CredentialAttempt,
   chosenFields: readonly ChosenField[],
   activate: BrowserRef,
@@ -731,8 +1051,20 @@ async function bindGroup(
   if (controlBinding.formBackendNodeId !== null && controlBinding.formBackendNodeId !== form)
     throw new StepStop('unsupported_form');
   const group = { kind: attempt.kind, site: attempt.site, frame, fields };
+  if (scope.step === 'credentials') {
+    checkCredentialControl(controlBinding.facts, attempt.kind);
+  }
   checkForm(fields[0].binding.facts, group);
   checkForm(controlBinding.facts, group);
+  if (scope.step === 'credentials') {
+    const transactionScope = await readBoundTransactionText(
+      frame,
+      control.element,
+      fields.map((field) => field.pinned.element),
+    );
+    if (transactionScope === undefined || hasCredentialTransactionCue(transactionScope))
+      throw new StepStop('unsupported_control');
+  }
   const others =
     form === null
       ? await checkDocument(
@@ -751,12 +1083,6 @@ async function bindGroup(
     if (attempt.kind === 'signup' && others?.some((field) => namesAccount(field) && field.holds === 'other'))
       throw new StepStop('unsupported_form');
   }
-  const activation = classifyCredentialControlFacts(
-    await readPageControlFacts(page, control.element),
-    attempt.kind,
-    attempt.site,
-  );
-  if (activation !== 'ordinary') throw stopFor(activation);
   return {
     ...group,
     native: { fields: fields.map((field) => field.binding), control: controlBinding },
@@ -764,42 +1090,9 @@ async function bindGroup(
   };
 }
 
-interface ConsentStopped {
-  readonly outcome: Outcome;
-}
-
-/** The consent engine's choices before a credential submission; a stop only when the submission must not go ahead. */
-async function consentStop(
-  context: BrowserExecutionContext,
-  page: Page,
-  group: CredentialGroup,
-): Promise<ConsentStopped | undefined> {
-  const consent = await runConsentPass(page, group.element, {
-    scope: { jobId: context.job.id, db: context.store.db },
-    assertActive: context.assertActive,
-  });
-  switch (consent.status) {
-    case 'ready':
-      return undefined;
-    case 'consent_required':
-      return {
-        outcome: { ...refused('consent_required'), consent: consentStopsForAgent(consent.stops) },
-      };
-    case 'add_on':
-      return { outcome: refused('purchase_control') };
-    case 'unsettled':
-      return { outcome: refused('not_actionable', consent.cause) };
-  }
-}
-
 /** Nothing the browser chose may move between the binding and the disclosure; enabling a control is not a move. */
-const sameBinding = (left: CredentialGroup, right: CredentialGroup): boolean => {
-  const shape = (group: CredentialGroup): string =>
-    JSON.stringify(group.native, (key: string, value: unknown) =>
-      key === 'readonly' || key === 'disabled' || key === 'required' ? undefined : value,
-    );
-  return shape(left) === shape(right);
-};
+const sameBinding = (left: CredentialGroup, right: CredentialGroup): boolean =>
+  sameNativeCredentialBinding(left.native, right.native);
 
 // ---------------------------------------------------------------- the website's response
 
@@ -932,7 +1225,7 @@ async function boundStep(
   } catch (error) {
     if (error instanceof StepStop) return refused(error.reason);
     if (error instanceof BrowserRefError) return refused(error.reason, error.cause);
-    if (error instanceof BrowserSiteBusyError || error instanceof ActionRefusal) throw error;
+    if (error instanceof ErrandSiteBusyError || error instanceof ActionRefusal) throw error;
     // Playwright and protocol errors may carry page prose; only constant host prose crosses this boundary.
     throw forbidden(credentialFormMessage('cannotBind'));
   } finally {
@@ -945,7 +1238,7 @@ async function leaseSite(context: BrowserExecutionContext, group: CredentialGrou
   const identityContext = await resolveJobIdentityContext(context.store.db, context.job.id);
   const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, group.frame.url(), identityContext);
   await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:credential-lease`);
-  if (!lease.acquired) throw new BrowserSiteBusyError();
+  if (!lease.acquired) throw new ErrandSiteBusyError();
 }
 
 async function runStep(
@@ -964,9 +1257,6 @@ async function runStep(
       bindGroup(page, current, fields, payload.activate, refs, scope);
     const group = await bind(attempt);
     await leaseSite(context, group);
-    // The form's choices are made, or stopped for, before anything is saved or disclosed.
-    const stopped = await consentStop(context, page, group);
-    if (stopped) return stopped.outcome;
     // Only a new password is a disclosure; a username-only step of a multi-step signup reveals nothing.
     return payload.new_password
       ? await disclosingStep(context, page, attempt, bind, group, attempts)
@@ -991,23 +1281,23 @@ async function activateWithin(
   secrets: readonly string[],
   run: (activation: CredentialActivationResult) => Promise<Outcome>,
 ): Promise<Outcome> {
-  const guard = await ensureBrowserNavigationGuard(page);
-  guard.clearReason();
+  const guard = await ensureLeanNavigationGuard(page);
   return guard.runWithPolicy(
     {
-      decide: (url) =>
-        carriesSecret(url, secrets)
-          ? 'blocked_address'
-          : classifyCredentialNavigation(url.href, group.kind, group.site),
-      // A filled password stays on its site: no non-GET document may carry the form elsewhere.
-      beforeNavigate: async (url, document) =>
-        document.method === 'GET' || registrableDomain(url.origin) === group.site ? 'ordinary' : 'blocked_address',
+      // A filled password stays on its site: no secret in URL and no non-GET document may leave the site.
+      beforeNavigate: async (url, document) => {
+        if (!httpsOrigin(url.href) || carriesSecret(url, secrets)) return 'deny';
+        return document.method.toUpperCase() === 'GET' || registrableDomain(url.origin) === group.site
+          ? 'allow'
+          : 'deny';
+      },
     },
     async () => {
       let activation: CredentialActivationResult = 'disabled';
       // A controlled form commonly enables its submit control only after its own state has the values.
       const until = Date.now() + Math.min(3_000, Math.max(0, context.remaining() - 2_000));
       for (;;) {
+        if (secrets.length > 0) assertBrowserSecretDiagnosticsSafe();
         activation = await activateNativeCredentialControl(group.frame, group.native, values, context.assertActive);
         if (activation !== 'disabled' || Date.now() >= until) break;
         await sleep(100);
@@ -1029,9 +1319,6 @@ async function usernameStep(
   await context.assertActive();
   const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
   if (filled === 'not_inserted') return refused('form_changed');
-  // The check again just before the press: a controlled form may have reset a choice as it took the values.
-  const stopped = await consentStop(context, page, group);
-  if (stopped) return stopped.outcome;
   return activateWithin(context, page, group, values, [], async (activation) => {
     if (activation === 'uncertain') return { status: 'outcome_unknown' };
     if (activation !== 'activated') return refused('form_changed');
@@ -1167,7 +1454,7 @@ async function disclosingStep(
   let releaseOnSite: (() => void) | undefined;
   page.on('framenavigated', navigation);
   try {
-    releaseOnSite = holdOnSite(await ensureBrowserNavigationGuard(page), group.site, secrets);
+    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, secrets);
     for (const secret of secrets) {
       registerPageSecret(page, secret);
       await bindPageSecretDocuments(page, secret);
@@ -1175,7 +1462,7 @@ async function disclosingStep(
     assertBrowserSecretDiagnosticsSafe();
     const values = valuesFor(group, credential);
     // A page's input/change handlers can submit without navigating. Install this before any value reaches
-    // them, and retain it through a consent hold (and secret cleanup), not just this call's stack.
+    // them, and retain it through secret cleanup.
     await holdCredentialSubmissions(page, saved.id);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, values, context.assertActive);
     if (filled === 'not_inserted') {
@@ -1183,14 +1470,6 @@ async function disclosingStep(
       // Proven: nothing reached the page, so no website could have acted on it.
       await rejectExposed(attempts, saved.id, evidence('none', filled, 'none'));
       return refused('form_changed');
-    }
-    // HTTP holds limit callbacks, but an existing socket may already have submitted. A consent stop
-    // after disclosure is uncertain too: keep the pending password and watch the response without refilling.
-    const stopped = await consentStop(context, page, group);
-    if (stopped) {
-      await settle(() => attempts.markUnknown(saved.id, evidence('consent', filled, 'none')));
-      watchResponse(saved.id, context, page, group, { step: 'credentials', before });
-      return { ...stopped.outcome, status: 'outcome_unknown' };
     }
     await releaseCredentialSubmissions(saved.id);
     return await activateWithin(context, page, group, values, secrets, async (activation) => {
@@ -1276,17 +1555,20 @@ function watchResponse(
 }
 
 /** Browser actions that cannot change what a site shows: anything else since the activation makes its response unattributable. */
-const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'screenshot', 'wait_for']);
-function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
+const READ_ONLY_ACTIONS: ReadonlySet<unknown> = new Set(['observe', 'wait']);
+export function readOnlyRequest(request: Pick<BrowserRequest, 'action' | 'payload_json'>, authority: string): boolean {
   const payload: unknown = JSON.parse(request.payload_json);
   if (!isRecord(payload)) return false;
-  if (request.action === 'request_consent') return true;
-  if (request.action === 'credential_form')
+  if (request.action === 'fill_credentials')
     return payload.operation === 'reconcile' || (payload.authority === authority && payload.operation === undefined);
   return (
     request.action === 'browser' &&
     Array.isArray(payload.actions) &&
-    payload.actions.every((action: unknown) => isRecord(action) && READ_ONLY_ACTIONS.has(action.kind))
+    payload.actions.every(
+      (action: unknown) =>
+        isRecord(action) &&
+        (READ_ONLY_ACTIONS.has(action.kind) || (action.kind === 'tabs' && action.operation === 'list')),
+    )
   );
 }
 
@@ -1319,6 +1601,7 @@ async function reconcile(
   context: BrowserExecutionContext,
   attempt: CredentialAttempt,
   attempts: CredentialAttempts,
+  identityContext: 'assistant',
 ): Promise<Outcome> {
   switch (attempt.phase) {
     case 'saved':
@@ -1326,7 +1609,7 @@ async function reconcile(
     case 'unknown': {
       const watched = watchedResponses.get(attempt.id);
       if (!watched || !(await attributable(context, watched, attempt.id))) return { status: 'inconclusive' };
-      return onSitePage(context, (page) => reconcileResponse(page, attempt, watched, attempts));
+      return onSitePage(context, (page) => reconcileResponse(page, attempt, watched, attempts), identityContext);
     }
     default:
       return (await settledOutcome(attempt)) ?? refused('not_disclosed');
@@ -1393,6 +1676,7 @@ async function verify(
   attempt: CredentialAttempt,
   payload: CredentialVerifyPayload,
   attempts: CredentialAttempts,
+  identityContext: 'assistant',
 ): Promise<Outcome> {
   if (attempt.phase !== 'awaiting_verification') return (await settledOutcome(attempt)) ?? refused('not_disclosed');
   const arrived = await takeSignupVerification(context, attempt.id, context.remaining() - VERIFY_MARGIN_MS);
@@ -1403,47 +1687,50 @@ async function verify(
   }
   const { reply, claim } = arrived;
   if (reply.kind === 'link')
-    return onSitePage(context, async (page) => {
-      const scope = { frame: page.mainFrame(), site: attempt.site };
-      const before = await readSite(page, scope);
-      let opened: Awaited<ReturnType<typeof openVerificationLink<'verified' | 'none'>>>;
-      try {
-        opened = await openVerificationLink(context, page, claim, reply.value, async () =>
-          verificationResult(before, await readSite(page, scope), false),
-        );
-      } catch (error) {
+    return onSitePage(
+      context,
+      async (page) => {
+        const scope = { frame: page.mainFrame(), site: attempt.site };
+        const before = await readSite(page, scope);
+        let opened: Awaited<ReturnType<typeof openVerificationLink<'verified' | 'none'>>>;
+        try {
+          opened = await openVerificationLink(context, page, claim, reply.value, async () =>
+            verificationResult(before, await readSite(page, scope), false),
+          );
+        } catch (error) {
+          await finishSignupVerification(attempt.id);
+          if (!(error instanceof ActionRefusal)) throw error;
+          // Opening began, so the site may have taken the link; its window is closed, leaving nothing to watch.
+          return interruptedOutcome(attempts, attempt, { signal: 'interrupted', via: 'link' });
+        }
+        if (typeof opened !== 'string') {
+          // Off the site, the link waits for a step on it.
+          if (opened.status === 'origin_mismatch') return refused('origin_mismatch');
+          await finishSignupVerification(attempt.id);
+          throw forbidden(credentialFormMessage('verificationLink'));
+        }
         await finishSignupVerification(attempt.id);
-        if (!(error instanceof ActionRefusal)) throw error;
-        // Opening began, so the site may have taken the link; its window is closed, leaving nothing to watch.
-        return interruptedOutcome(attempts, attempt, { signal: 'interrupted', via: 'link' });
-      }
-      if (typeof opened !== 'string') {
-        // Off the site, the link waits for a step on it.
-        if (opened.status === 'origin_mismatch') return refused('origin_mismatch');
-        await finishSignupVerification(attempt.id);
-        throw forbidden(credentialFormMessage('verificationLink'));
-      }
-      await finishSignupVerification(attempt.id);
-      // The link is spent: a landing without the site's confirmation leaves the signup unknown, the bearer page cleared.
-      return opened === 'verified'
-        ? confirmVerified(attempt, attempts, 'link')
-        : interruptedOutcome(attempts, attempt, { signal: 'none', via: 'link' });
-    });
+        // The link is spent: a landing without the site's confirmation leaves the signup unknown, the bearer page cleared.
+        return opened === 'verified'
+          ? confirmVerified(attempt, attempts, 'link')
+          : interruptedOutcome(attempts, attempt, { signal: 'none', via: 'link' });
+      },
+      identityContext,
+    );
   const { code_field: codeField, activate } = payload;
   // The code waits for a step that names its field.
   if (!codeField || !activate) return refused('code_field_needed');
-  return onSitePage(context, (page) =>
-    boundStep(page, [codeField, activate], async (refs) => {
-      const group = await bindGroup(page, attempt, [{ role: 'code', ref: codeField }], activate, refs, {
-        step: 'verification',
-      });
-      await leaseSite(context, group);
-      // The answer stays for the next verify when the form's choices stop the code's submission.
-      return (
-        (await consentStop(context, page, group))?.outcome ??
-        enterCode(context, page, attempt, group, reply.value, attempts)
-      );
-    }),
+  return onSitePage(
+    context,
+    (page) =>
+      boundStep(page, [codeField, activate], async (refs) => {
+        const group = await bindGroup(page, attempt, [{ role: 'code', ref: codeField }], activate, refs, {
+          step: 'verification',
+        });
+        await leaseSite(context, group);
+        return enterCode(context, page, attempt, group, reply.value, attempts);
+      }),
+    identityContext,
   );
 }
 
@@ -1467,7 +1754,7 @@ async function enterCode(
   let inserted = false;
   let releaseOnSite: (() => void) | undefined;
   try {
-    releaseOnSite = holdOnSite(await ensureBrowserNavigationGuard(page), group.site, [code]);
+    releaseOnSite = holdOnSite(await ensureLeanNavigationGuard(page), group.site, [code]);
     await bindPageSecretDocuments(page, code);
     const filled = await fillNativeCredentialGroup(group.frame, group.native, [code], context.assertActive);
     // Nothing reached the page: the answer stays for the next verify.
@@ -1557,8 +1844,87 @@ export async function notifyOrphanCredentialAttempts(attempts: CredentialAttempt
   }
 }
 
-export const credentialFormAction: BrowserQueuedAction = {
-  validate: validateCredentialForm,
-  execute: (context, payload) => executeCredentialForm(context, payload),
-  recover: (request) => recoverCredentialRequest(request),
+export type FillCredentialsMode = 'saved_login' | 'email_code_or_link' | 'create_or_rotate';
+
+/**
+ * Unified validator for the lean `fill_credentials` browser tool.
+ * to: browser
+ */
+export function validateFillCredentials(content: Record<string, unknown>): Record<string, unknown> {
+  const mode = content.mode;
+  if (mode === 'saved_login') {
+    return { mode, ...validateFillSecret(content) };
+  }
+  if (mode === 'email_code_or_link') {
+    return { mode, ...validateSignInCode(content) };
+  }
+  if (mode === 'create_or_rotate') {
+    return { mode, ...validateCredentialForm(content) };
+  }
+  throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
+}
+
+/**
+ * Unified executor for `fill_credentials`, enforcing strict identity-context login isolation across all modes.
+ * to: browser
+ */
+export async function executeFillCredentials(
+  context: BrowserExecutionContext,
+  content: Record<string, unknown>,
+  dependencies: CredentialOperationDependencies = DEFAULT_DEPENDENCIES,
+): Promise<Record<string, unknown>> {
+  const mode = content.mode;
+  errandCockpit.setSecretFillMask(context.job.id, true);
+  try {
+    let result: Record<string, unknown>;
+    if (mode === 'saved_login') {
+      result = await executeFillSecret(context, content);
+    } else if (mode === 'email_code_or_link') {
+      result = await executeSignInCode(context, content);
+    } else if (mode === 'create_or_rotate') {
+      result = await executeCredentialForm(context, content, dependencies);
+    } else {
+      throw invalidArgs('fill_credentials requires mode: saved_login, email_code_or_link, or create_or_rotate.');
+    }
+    const status = typeof result.status === 'string' ? result.status : '';
+    const DID_TOUCH_SITE = new Set([
+      'filled',
+      'submitted',
+      'cleared_after_submit',
+      'code_filled',
+      'link_opened',
+      'continued',
+      'account_created',
+      'password_changed',
+      'password_rejected',
+      'account_exists',
+      'current_password_rejected',
+      'verification_requested',
+      'outcome_unknown',
+      'inconclusive',
+    ]);
+    if (DID_TOUCH_SITE.has(status)) {
+      try {
+        if (await context.store.db.hasTable('gws_ea_browser_errands')) {
+          await new ErrandControlCoordinator(context.store.db).markCredentialFilled(context.job.id);
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- best-effort bookkeeping must never mask an already-completed credential fill result
+      } catch {
+        // Best-effort bookkeeping: ignore DB errors after the fill already completed.
+      }
+    }
+    return result;
+  } finally {
+    errandCockpit.setSecretFillMask(context.job.id, false);
+  }
+}
+
+export const fillCredentialsAction: BrowserQueuedAction = {
+  validate: validateFillCredentials,
+  execute: (context, payload) => executeFillCredentials(context, payload),
+  recover: (request) => {
+    const payload: unknown = JSON.parse(request.payload_json);
+    if (isRecord(payload) && payload.mode === 'create_or_rotate') return recoverCredentialRequest(request);
+    return Promise.resolve(undefined);
+  },
 };

@@ -1,58 +1,61 @@
-import { runBrowserWatchCheck } from './watch-runtime.js';
-import {
-  type WatchBounds,
-  type WatchRow,
-  watchSlotKey,
-  watchReleases,
-  emitWatchNotice,
-  regionWatchSlowdown,
-  type RegionCheckRead,
-  recordRegionCheck,
-  deliverWatchNotices,
-  expireBrowserWatches,
-} from './watch-state.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+
 import type { DbDriver } from '../../db/driver.js';
-import { findPrincipalCalendarConflicts, type CalendarConflictResult } from '../gws-ea-meetings/calendar-facts.js';
 import { dkimAlignedToSite } from '../gws-ea-inbox/authentication.js';
 import type { ParsedMail } from '../gws-ea-inbox/mime.js';
 import { registerInboxObserver } from '../gws-ea-inbox/observers.js';
-import { cancelBrowserJob } from './cancel.js';
-import type { ReservationAvailability } from './merchant-contract.js';
+import { findPrincipalCalendarConflicts, type CalendarConflictResult } from '../gws-ea-meetings/calendar-facts.js';
 import { browserAvailability, browserConfigured } from './availability.js';
-
+import { cancelBrowserJob } from './cancel.js';
 import type { BrowserQueue } from './queue.js';
-import type { StructuredBrowserLocator } from './locators.js';
-
 import {
-  nextWatchCheck,
   loadPrincipalClock,
+  nextWatchCheck,
   watchSitePolicy,
   watchStartAt,
   type WatchSitePolicy,
 } from './watch-policy.js';
+import { runBrowserWatchCheck } from './watch-runtime.js';
+import {
+  boundsOf,
+  deliverWatchNotices,
+  emitWatchNotice,
+  expireBrowserWatches,
+  recordGenericWatchCheck,
+  recoverBrowserWatchState,
+  watchConsentCookies,
+  watchIgnoreText,
+  watchRegionLocator,
+  watchReleases,
+  watchSubtractiveSelectors,
+  watchTriggerSlowdown,
+  type GenericWatchCheckRead,
+  type WatchConsentCookie,
+  type WatchRegionLocator,
+  type WatchRow,
+} from './watch-state.js';
 
 export interface BrowserWatchCheckInput {
-  id: string;
-  jobId: string;
-  site: string;
-  /** The page address the check loads signed out and reads. */
-  address: string;
-  venueId: string;
-  partySize: number;
-  /** Set for a region watch: the check reads this region's text instead of a reader's availability. */
-  region?: StructuredBrowserLocator;
+  readonly id: string;
+  readonly jobId: string;
+  readonly site: string;
+  readonly address: string;
+  readonly region?: WatchRegionLocator;
+  readonly ignoreText: readonly string[];
+  readonly subtractiveSelectors: readonly string[];
+  readonly consentCookies: readonly WatchConsentCookie[];
 }
-export type BrowserWatchCheckResult =
-  | { status: 'ready'; availability: Extract<ReservationAvailability, { status: 'ready' }> }
-  | RegionCheckRead
-  | { status: 'blocked' | 'failed' | 'site_busy' };
-interface WatchSchedulerDeps {
+
+export type BrowserWatchCheckResult = GenericWatchCheckRead;
+
+export interface WatchSchedulerDeps {
   check(queue: BrowserQueue, input: BrowserWatchCheckInput, signal: AbortSignal): Promise<BrowserWatchCheckResult>;
   calendar(start: string, end: string): Promise<CalendarConflictResult>;
   policy(site: string): WatchSitePolicy;
   random(): number;
+  notifyPrincipal?: (text: string, eventId: string) => Promise<void>;
 }
+
 interface SiteState {
   site: string;
   last_check_at: string | null;
@@ -62,20 +65,19 @@ interface SiteState {
   consecutive_blocks: number;
   budget_scale: number;
 }
+
 const MAX_CONCURRENT_SITES = 4;
-const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
-const watchBounds = (watch: WatchRow): WatchBounds => JSON.parse(watch.bounds_json) as WatchBounds;
+
 function groupKey(watch: WatchRow): string {
-  const bounds = watchBounds(watch);
   return JSON.stringify([
     watch.address,
-    bounds.venue.id,
-    bounds.partySize,
-    bounds.windows.map((window) => [window.start.slice(0, 10), window.end.slice(0, 10)]),
-    // Region watches share a check only when they read the same marked region.
     watch.region_json,
+    watch.ignore_text_json,
+    watch.subtractive_selectors_json,
+    watch.consent_cookies_json,
   ]);
 }
+
 export class BrowserWatchScheduler {
   private timer: NodeJS.Timeout | undefined;
   private active: Promise<void> | undefined;
@@ -83,6 +85,7 @@ export class BrowserWatchScheduler {
   private unobserve: (() => void) | undefined;
   private unsubscribeAbort: (() => void) | undefined;
   private readonly deps: WatchSchedulerDeps;
+
   constructor(
     private readonly queue: BrowserQueue,
     deps: Partial<WatchSchedulerDeps> = {},
@@ -95,6 +98,7 @@ export class BrowserWatchScheduler {
       ...deps,
     };
   }
+
   start(signal?: AbortSignal): void {
     if (this.timer || signal?.aborted) return;
     this.controller = new AbortController();
@@ -112,6 +116,7 @@ export class BrowserWatchScheduler {
     this.timer.unref();
     void this.tick().catch(() => undefined);
   }
+
   async stop(): Promise<void> {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
@@ -122,6 +127,7 @@ export class BrowserWatchScheduler {
     this.unobserve = undefined;
     await this.active;
   }
+
   tick(): Promise<void> {
     if (this.active) return this.active;
     const running = this.runTick();
@@ -133,6 +139,7 @@ export class BrowserWatchScheduler {
       .catch(() => undefined);
     return running;
   }
+
   /** Only marks the site for an early check: it never claims, fetches or reroutes the mail. */
   async notify(mail: ParsedMail): Promise<void> {
     if (!mail.from) return;
@@ -141,7 +148,7 @@ export class BrowserWatchScheduler {
     const sites = await db.all<{ site: string }>(
       "SELECT DISTINCT site FROM gws_ea_browser_watches WHERE status = 'armed'",
     );
-    for (const { site } of sites)
+    for (const { site } of sites) {
       if (
         this.deps.policy(site).notifySenders.includes(mail.from.address.toLowerCase()) &&
         dkimAlignedToSite(mail.headers, site)
@@ -153,13 +160,25 @@ export class BrowserWatchScheduler {
           new Date().toISOString(),
         );
       }
+    }
   }
+
+  private async loadArmedWatches(db: DbDriver): Promise<WatchRow[]> {
+    if (!(await db.hasTable('gws_ea_browser_errands'))) return [];
+    return db.all<WatchRow>(
+      `SELECT w.* FROM gws_ea_browser_watches w
+       JOIN gws_ea_browser_errands e ON e.id = w.job_id
+       WHERE w.status = 'armed' AND e.controller NOT IN ('completed','cancelled')
+       ORDER BY w.next_check_at, w.created_at, w.id`,
+    );
+  }
+
   private async runTick(): Promise<void> {
     const db = this.queue.store.db;
     if (!(await db.hasTable('gws_ea_browser_watches')) || this.controller.signal.aborted) return;
     if (!browserConfigured()) {
       const jobs = await db.all<{ job_id: string }>(
-        "SELECT DISTINCT job_id FROM gws_ea_browser_watches WHERE status IN ('awaiting_principal','armed','checking','preparing','booking')",
+        "SELECT DISTINCT job_id FROM gws_ea_browser_watches WHERE status IN ('awaiting_principal','armed','checking','triggered','preparing','booking')",
       );
       for (const job of jobs) await cancelBrowserJob(job.job_id, this.queue.store);
       return;
@@ -167,9 +186,7 @@ export class BrowserWatchScheduler {
     await expireBrowserWatches(db);
     await deliverWatchNotices(db);
     if (!(await browserAvailability()).available) return;
-    const rows = await db.all<WatchRow>(
-      "SELECT w.* FROM gws_ea_browser_watches w JOIN gws_ea_browser_jobs j ON j.id=w.job_id WHERE w.status='armed' AND j.cancelled=0 AND j.cancel_requested=0 ORDER BY w.next_check_at,w.created_at,w.id",
-    );
+    const rows = await this.loadArmedWatches(db);
     const sites = new Map<string, Map<string, WatchRow[]>>();
     for (const row of rows) {
       let groups = sites.get(row.site);
@@ -181,35 +198,52 @@ export class BrowserWatchScheduler {
       groups.set(key, [...(groups.get(key) ?? []), row]);
     }
     const pending = sites.values();
+    const notifyRows = await db.all<{ site: string }>(
+      'SELECT DISTINCT site FROM gws_ea_browser_watch_notify WHERE consumed_at IS NULL',
+    );
+    const notifiedSites = new Set(notifyRows.map((row) => row.site));
+    let clockPromise: ReturnType<typeof loadPrincipalClock> | undefined;
+    const getPrincipalClock = (): ReturnType<typeof loadPrincipalClock> => {
+      clockPromise ??= loadPrincipalClock();
+      return clockPromise;
+    };
     const outcomes = await Promise.allSettled(
       Array.from({ length: Math.min(MAX_CONCURRENT_SITES, sites.size) }, async () => {
-        for (const groups of pending) await this.runSite(groups);
+        for (const groups of pending) await this.runSite(groups, notifiedSites, getPrincipalClock);
       }),
     );
     for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
   }
-  private async runSite(groups: Map<string, WatchRow[]>): Promise<void> {
+
+  private async runSite(
+    groups: Map<string, WatchRow[]>,
+    notifiedSites: ReadonlySet<string>,
+    getPrincipalClock: () => ReturnType<typeof loadPrincipalClock>,
+  ): Promise<void> {
     const db = this.queue.store.db;
     for (const watches of groups.values()) {
       if (this.controller.signal.aborted) return;
       const first = watches[0];
       const now = Date.now();
-      const notify = await db.get(
-        'SELECT message_id FROM gws_ea_browser_watch_notify WHERE site=? AND consumed_at IS NULL LIMIT 1',
-        first.site,
-      );
+      const hasNotify = notifiedSites.has(first.site);
+      if (Date.parse(first.next_check_at) > now && !hasNotify) continue;
+      const notify = hasNotify
+        ? await db.get(
+            'SELECT message_id FROM gws_ea_browser_watch_notify WHERE site = ? AND consumed_at IS NULL LIMIT 1',
+            first.site,
+          )
+        : undefined;
       if (Date.parse(first.next_check_at) > now && !notify) continue;
       const policy = this.deps.policy(first.site);
-      // A shared check serves every member's venue release.
       const releases = watches.flatMap(watchReleases);
-      // A due check waits out the principal's night on their clock as it is now, so a timezone change holds at
-      // once; a release burst does not wait.
-      if (watchStartAt(policy, now, releases, await loadPrincipalClock()) > now) continue;
+      if (watchStartAt(policy, now, releases, await getPrincipalClock()) > now) continue;
       const state = await this.reserveCheck(db, watches, policy, Boolean(notify));
       if (!state) continue;
+
       const id = `watch-check-${randomUUID()}`;
-      const bounds = watchBounds(first);
+      const bounds = boundsOf(first);
       const at = new Date().toISOString();
+      const claimedWatchIds: string[] = [];
       await db.transaction(async () => {
         await db.run(
           'INSERT INTO gws_ea_browser_watch_checks(id,site,trigger,scheduled_at,started_at) VALUES(?,?,?,?,?)',
@@ -221,91 +255,161 @@ export class BrowserWatchScheduler {
         );
         for (const watch of watches) {
           const changed = await db.run(
-            "UPDATE gws_ea_browser_watches SET status='checking',pending_request_id=? WHERE id=? AND status='armed'",
+            "UPDATE gws_ea_browser_watches SET status = 'checking', pending_request_id = ? WHERE id = ? AND status = 'armed'",
             id,
             watch.id,
           );
-          if (changed.changes)
+          if (changed.changes) {
+            claimedWatchIds.push(watch.id);
             await db.run('INSERT INTO gws_ea_browser_watch_check_members(check_id,watch_id) VALUES(?,?)', id, watch.id);
+          }
         }
-        if (notify)
+        if (notify) {
           await db.run(
-            'UPDATE gws_ea_browser_watch_notify SET consumed_at=? WHERE site=? AND consumed_at IS NULL',
+            'UPDATE gws_ea_browser_watch_notify SET consumed_at = ? WHERE site = ? AND consumed_at IS NULL',
             at,
             first.site,
           );
+        }
       });
-      let result: BrowserWatchCheckResult;
+      if (claimedWatchIds.length === 0) continue;
+
+      const claimedSet = new Set(claimedWatchIds);
+      const activeWatches = watches.filter((w) => claimedSet.has(w.id));
+      const region = watchRegionLocator(first);
+
+      let recordedCheck = false;
+      let interrupted = false;
       try {
-        result = await this.deps.check(
-          this.queue,
-          {
-            id,
-            jobId: first.job_id,
-            site: first.site,
-            address: first.address,
-            venueId: bounds.venue.id,
-            partySize: bounds.partySize,
-            ...(first.region_json ? { region: JSON.parse(first.region_json) as StructuredBrowserLocator } : {}),
-          },
-          this.controller.signal,
-        );
-        // eslint-disable-next-line no-catch-all/no-catch-all -- Every native browser check failure is recorded as failed, never empty availability.
-      } catch (_error) {
-        result = { status: 'failed' };
-      }
-      // A region's read decides its wakes before the next check is planned, so a change that matched nothing slows it now.
-      if (result.status === 'region_read' || result.status === 'region_missing')
-        for (const watch of watches) await recordRegionCheck(db, watch, id, result);
-      const blocks = result.status === 'blocked' ? state.consecutive_blocks + 1 : 0;
-      const backoff =
-        result.status === 'blocked'
-          ? Date.now() + Math.min(24 * 60 * 60_000, policy.floorMs * 2 ** Math.min(blocks, 20))
-          : 0;
-      const arrival = Math.min(...bounds.windows.map((window) => Date.parse(window.start)));
-      const plan = nextWatchCheck(policy, {
-        now: Date.now(),
-        arrival,
-        releases,
-        previous: state.last_interval_ms,
-        random: this.deps.random,
-        slowdown: await regionWatchSlowdown(db, watches),
-      });
-      const next = new Date(Math.max(plan.at, backoff)).toISOString();
-      await db.transaction(async () => {
-        await db.run(
-          'UPDATE gws_ea_browser_watch_checks SET finished_at=?,outcome=?,next_check_at=?,backoff_until=? WHERE id=?',
-          new Date().toISOString(),
-          result.status,
-          next,
-          backoff ? new Date(backoff).toISOString() : null,
-          id,
-        );
-        await db.run(
-          'UPDATE gws_ea_browser_watch_site_state SET consecutive_blocks=?,budget_scale=?,backoff_until=?,last_interval_ms=?,next_allowed_at=? WHERE site=?',
-          blocks,
-          result.status === 'blocked' ? Math.max(1 / policy.dailyCap, state.budget_scale / 2) : state.budget_scale,
-          backoff ? new Date(backoff).toISOString() : null,
-          plan.interval,
-          new Date(Math.max(Date.now() + policy.floorMs, backoff)).toISOString(),
-          first.site,
-        );
-        for (const watch of watches)
-          await db.run(
-            "UPDATE gws_ea_browser_watches SET status=?,pending_request_id=NULL,next_check_at=?,updated_at=? WHERE id=? AND status='checking'",
-            blocks >= 3 ? 'blocked' : 'armed',
-            next,
-            new Date().toISOString(),
-            watch.id,
+        let result: BrowserWatchCheckResult;
+        try {
+          result = await this.deps.check(
+            this.queue,
+            {
+              id,
+              jobId: first.job_id,
+              site: first.site,
+              address: first.address,
+              ...(region ? { region } : {}),
+              ignoreText: watchIgnoreText(first),
+              subtractiveSelectors: watchSubtractiveSelectors(first),
+              consentCookies: watchConsentCookies(first),
+            },
+            this.controller.signal,
           );
-      });
-      if (blocks >= 3) for (const watch of watches) await emitWatchNotice(watch, 'blocked', 'blocked');
-      if (result.status === 'ready' && !this.controller.signal.aborted)
-        await this.processHits(watches, result.availability);
-      // A region watch never books by itself: its change wakes the agent, who decides.
-      if (result.status === 'region_read' || result.status === 'region_missing') await deliverWatchNotices(db);
+          // eslint-disable-next-line no-catch-all/no-catch-all -- every native browser check failure is recorded as failed
+        } catch {
+          result = { status: 'failed' };
+        }
+
+        if (this.controller.signal.aborted) {
+          interrupted = true;
+          return;
+        }
+
+        if (result.status === 'checked') {
+          for (const watch of activeWatches) {
+            if (this.controller.signal.aborted) {
+              interrupted = true;
+              return;
+            }
+            await recordGenericWatchCheck(db, watch, id, result, {
+              calendar: this.deps.calendar,
+              ...(this.deps.notifyPrincipal ? { notifyPrincipal: this.deps.notifyPrincipal } : {}),
+            });
+          }
+        }
+
+        if (this.controller.signal.aborted) {
+          interrupted = true;
+          return;
+        }
+
+        const blocks = result.status === 'blocked' ? state.consecutive_blocks + 1 : 0;
+        const backoff =
+          result.status === 'blocked'
+            ? Date.now() + Math.min(24 * 60 * 60_000, policy.floorMs * 2 ** Math.min(blocks, 20))
+            : 0;
+        const arrival =
+          bounds.windows.length > 0
+            ? Math.min(...bounds.windows.map((window) => Date.parse(window.start)))
+            : Date.parse(bounds.until);
+        const plan = nextWatchCheck(policy, {
+          now: Date.now(),
+          arrival,
+          releases,
+          previous: state.last_interval_ms,
+          random: this.deps.random,
+          slowdown: await watchTriggerSlowdown(db, activeWatches),
+        });
+        const next = new Date(Math.max(plan.at, backoff)).toISOString();
+
+        await db.transaction(async () => {
+          await db.run(
+            'UPDATE gws_ea_browser_watch_checks SET finished_at = ?, outcome = ?, next_check_at = ?, backoff_until = ? WHERE id = ?',
+            new Date().toISOString(),
+            result.status,
+            next,
+            backoff ? new Date(backoff).toISOString() : null,
+            id,
+          );
+          await db.run(
+            'UPDATE gws_ea_browser_watch_site_state SET consecutive_blocks = ?, budget_scale = ?, backoff_until = ?, last_interval_ms = ?, next_allowed_at = ? WHERE site = ?',
+            blocks,
+            result.status === 'blocked' ? Math.max(1 / policy.dailyCap, state.budget_scale / 2) : state.budget_scale,
+            backoff ? new Date(backoff).toISOString() : null,
+            plan.interval,
+            new Date(Math.max(Date.now() + policy.floorMs, backoff)).toISOString(),
+            first.site,
+          );
+          for (const watch of activeWatches) {
+            await db.run(
+              "UPDATE gws_ea_browser_watches SET status = ?, pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE id = ? AND status = 'checking'",
+              blocks >= 3 ? 'blocked' : 'armed',
+              next,
+              new Date().toISOString(),
+              watch.id,
+            );
+          }
+        });
+        recordedCheck = true;
+
+        if (blocks >= 3) {
+          for (const watch of activeWatches) {
+            await emitWatchNotice(watch, 'blocked', 'blocked', {
+              ...(result.status === 'blocked' && result.reason ? { reason: result.reason } : {}),
+            });
+          }
+        }
+        if (result.status === 'checked') {
+          await deliverWatchNotices(db);
+        }
+      } finally {
+        if (!recordedCheck) {
+          const fallbackAt = new Date().toISOString();
+          const retryAt = new Date(Date.now() + policy.floorMs).toISOString();
+          const fallbackOutcome = interrupted ? 'interrupted' : 'failed';
+          await db
+            .transaction(async () => {
+              await db.run(
+                'UPDATE gws_ea_browser_watch_checks SET finished_at = COALESCE(finished_at, ?), outcome = COALESCE(outcome, ?) WHERE id = ?',
+                fallbackAt,
+                fallbackOutcome,
+                id,
+              );
+              await db.run(
+                "UPDATE gws_ea_browser_watches SET status = 'armed', pending_request_id = NULL, next_check_at = ?, updated_at = ? WHERE status = 'checking' AND pending_request_id = ?",
+                retryAt,
+                fallbackAt,
+                id,
+              );
+            })
+            .catch(() => undefined);
+        }
+      }
     }
   }
+
   private async reserveCheck(
     db: DbDriver,
     watches: WatchRow[],
@@ -316,14 +420,14 @@ export class BrowserWatchScheduler {
       const site = watches[0].site;
       const now = Date.now();
       await db.run('INSERT INTO gws_ea_browser_watch_site_state(site) VALUES(?) ON CONFLICT DO NOTHING', site);
-      const state = (await db.get<SiteState>('SELECT * FROM gws_ea_browser_watch_site_state WHERE site=?', site))!;
+      const state = (await db.get<SiteState>('SELECT * FROM gws_ea_browser_watch_site_state WHERE site = ?', site))!;
       let next = Math.max(
         Date.parse(state.next_allowed_at ?? '') || 0,
         Date.parse(state.backoff_until ?? '') || 0,
         (Date.parse(state.last_check_at ?? '') || 0) + policy.floorMs,
       );
       const checks = await db.all<{ started_at: string }>(
-        'SELECT started_at FROM gws_ea_browser_watch_checks WHERE site=? AND started_at>? ORDER BY started_at',
+        'SELECT started_at FROM gws_ea_browser_watch_checks WHERE site = ? AND started_at > ? ORDER BY started_at',
         site,
         new Date(now - 86_400_000).toISOString(),
       );
@@ -336,18 +440,19 @@ export class BrowserWatchScheduler {
         if (times.length >= limit) next = Math.max(next, times[times.length - limit] + window + 1);
       }
       if (next > now) {
-        for (const watch of watches)
-          if (!notify || Date.parse(watch.next_check_at) < next)
+        for (const watch of watches) {
+          if (!notify || Date.parse(watch.next_check_at) < next) {
             await db.run(
-              'UPDATE gws_ea_browser_watches SET next_check_at=? WHERE id=? AND status=?',
+              "UPDATE gws_ea_browser_watches SET next_check_at = ? WHERE id = ? AND status = 'armed'",
               new Date(next).toISOString(),
               watch.id,
-              'armed',
             );
+          }
+        }
         return undefined;
       }
       await db.run(
-        'UPDATE gws_ea_browser_watch_site_state SET last_check_at=?,next_allowed_at=? WHERE site=?',
+        'UPDATE gws_ea_browser_watch_site_state SET last_check_at = ?, next_allowed_at = ? WHERE site = ?',
         new Date(now).toISOString(),
         new Date(now + policy.floorMs).toISOString(),
         site,
@@ -355,96 +460,8 @@ export class BrowserWatchScheduler {
       return state;
     });
   }
-  private async processHits(
-    watches: WatchRow[],
-    availability: Extract<ReservationAvailability, { status: 'ready' }>,
-  ): Promise<void> {
-    const queuedSlots = new Set<string>();
-    const calendarResults = new Map<string, 'free' | 'calendar_conflict' | 'calendar_unavailable'>();
-    for (const watch of watches) {
-      const current = await this.queue.store.db.get<WatchRow>(
-        'SELECT * FROM gws_ea_browser_watches WHERE id=?',
-        watch.id,
-      );
-      if (current?.status !== 'armed') continue;
-      const bounds = watchBounds(current);
-      for (const slot of availability.slots) {
-        const key = watchSlotKey(slot.reservation);
-        const reservation = slot.reservation;
-        if (
-          availability.site !== bounds.site ||
-          availability.venue.id !== bounds.venue.id ||
-          availability.venue.name !== bounds.venue.name ||
-          availability.partySize !== bounds.partySize ||
-          reservation.venueId !== bounds.venue.id ||
-          reservation.venueName !== bounds.venue.name ||
-          reservation.partySize !== bounds.partySize ||
-          !bounds.windows.some(
-            (window) =>
-              Date.parse(reservation.at) >= Date.parse(window.start) &&
-              Date.parse(reservation.at) <= Date.parse(window.end),
-          )
-        ) {
-          await emitWatchNotice(watch, 'outside_bounds', `outside:${key}`, { slot: reservation });
-          continue;
-        }
-        const calendarKey = JSON.stringify([reservation.at, reservation.endAt]);
-        let calendarStatus = calendarResults.get(calendarKey);
-        if (!calendarStatus) {
-          try {
-            const calendar = await this.deps.calendar(reservation.at, reservation.endAt);
-            calendarStatus = calendar.conflicts.length || calendar.conflicts_not_listed ? 'calendar_conflict' : 'free';
-            // eslint-disable-next-line no-catch-all/no-catch-all -- Unavailable calendar data never counts as a free slot.
-          } catch (_error) {
-            calendarStatus = 'calendar_unavailable';
-          }
-          calendarResults.set(calendarKey, calendarStatus);
-        }
-        if (calendarStatus !== 'free') {
-          await emitWatchNotice(watch, calendarStatus, `${calendarStatus}:${key}`, { slot: reservation });
-          continue;
-        }
-        const lease = await this.queue.store.db.get<{ job_id: string }>(
-          'SELECT job_id FROM gws_ea_browser_site_leases WHERE site=?',
-          watch.site,
-        );
-        if (!watch.booking_recipe_id || (lease && lease.job_id !== watch.job_id)) {
-          await emitWatchNotice(watch, 'available', `available:${key}`, {
-            reason: watch.booking_recipe_id ? 'site_busy' : 'booking_recipe_required',
-            slot: reservation,
-          });
-          continue;
-        }
-        if (queuedSlots.has(key)) continue;
-        const slotClaim = await this.queue.store.db.get(
-          'SELECT watch_id FROM gws_ea_browser_watch_slot_claims WHERE site=? AND slot_key=?',
-          watch.site,
-          key,
-        );
-        if (slotClaim) continue;
-        const requestId = `watch-book-${watch.id}-${hash(`${key}:${new Date().toISOString()}`)}`;
-        const preparing = await this.queue.store.db.run(
-          "UPDATE gws_ea_browser_watches SET status='preparing',pending_request_id=? WHERE id=? AND status='armed'",
-          requestId,
-          watch.id,
-        );
-        if (!preparing.changes) continue;
-        try {
-          await this.queue.enqueueInternal(watch.job_id, 'browser_watch_book', { watch_id: watch.id }, requestId);
-        } catch (error) {
-          await this.queue.store.db.run(
-            "UPDATE gws_ea_browser_watches SET status='armed',pending_request_id=NULL WHERE id=? AND status='preparing' AND pending_request_id=?",
-            watch.id,
-            requestId,
-          );
-          throw error;
-        }
-        queuedSlots.add(key);
-        break;
-      }
-    }
-  }
 }
+
 export function createBrowserWatchScheduler(
   queue: BrowserQueue,
   deps: Partial<WatchSchedulerDeps> = {},
@@ -457,9 +474,10 @@ export async function repairBrowserWatchChecks(queue: BrowserQueue): Promise<voi
   const db = queue.store.db;
   if (!(await db.hasTable('gws_ea_browser_watches'))) return;
   await db.run(
-    "UPDATE gws_ea_browser_watch_checks SET finished_at = ?,outcome = 'interrupted' WHERE finished_at IS NULL",
+    "UPDATE gws_ea_browser_watch_checks SET finished_at = ?, outcome = 'interrupted' WHERE finished_at IS NULL",
     new Date().toISOString(),
   );
+  await recoverBrowserWatchState(queue);
   await expireBrowserWatches(db);
   await deliverWatchNotices(db);
 }

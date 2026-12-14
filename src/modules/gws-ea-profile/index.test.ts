@@ -86,6 +86,7 @@ describe('GWS-EA profile module', () => {
       external_email_agent_group_id: null,
       external_chat_agent_group_id: null,
       browser_agent_group_id: null,
+      browser_judge_agent_group_id: null,
       updated_at: null,
       principal_emails: [],
     });
@@ -1294,6 +1295,7 @@ describe("the principal's name and timezone", () => {
         'assistant_last_name',
         'assistant_workspace_email',
         'browser_agent_group_id',
+        'browser_judge_agent_group_id',
         'external_email_agent_group_id',
         'external_chat_agent_group_id',
         'main_agent_group_id',

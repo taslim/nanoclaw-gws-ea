@@ -24,17 +24,16 @@ import {
 } from './actions.js';
 import { BrowserOperation } from './operation.js';
 import { BrowserStore, markBrowserRequestCommitStarted, type BrowserRequest } from './db.js';
-import type { PersistentIdentityContext } from './errands.js';
-import { SiteLeaseStore, isTakeoverSettlingForJob } from './leases.js';
+import { ErrandControlCoordinator, type PersistentIdentityContext } from './errands.js';
+import { SiteLeaseStore } from './leases.js';
 import { browserAvailability } from './availability.js';
 
 import { reconcileBrowserRoutes } from './reconcile.js';
 import { writeBrowserNotice } from './notices.js';
 import { browserAdmissionReady } from './group.js';
 import { BrowserDiagnosticAttempt } from './diagnostics.js';
-import { clearTakeoverGrace, hasActiveTakeover } from './takeover-store.js';
 
-const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['request_takeover', 'list_watches', 'cancel_watch']);
+const TAKEOVER_ALLOWED_ACTIONS: ReadonlySet<string> = new Set(['watch_page']);
 
 export const BROWSER_REQUEST_BUDGET_MS = 90_000;
 export const BROWSER_REQUEST_MAX_BUDGET_MS = 100_000;
@@ -83,6 +82,7 @@ export class BrowserQueue {
   private readonly drains = new Map<string, Promise<void>>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly running = new Map<string, BrowserOperation>();
+  private readonly runningByJob = new Map<string, Set<BrowserOperation>>();
   private readonly diagnosticAttempts = new Map<string, BrowserDiagnosticAttempt>();
   private disconnect: (() => void) | undefined;
   readonly leases: SiteLeaseStore;
@@ -101,16 +101,18 @@ export class BrowserQueue {
   }
 
   async accept(name: string, content: Record<string, unknown>, session: Session, requestId: string): Promise<void> {
-    const job = await this.store.jobForSession(session);
-    if (!job) throw forbidden('Only a live browser job may use the host browser.');
     const existing = await this.store.db.get<BrowserRequest>(
       'SELECT * FROM gws_ea_browser_requests WHERE session_id = ? AND request_id = ?',
       session.id,
       requestId,
     );
     if (existing) {
-      this.wake(job.id);
+      this.wake(existing.job_id);
       return;
+    }
+    const job = await this.store.jobForSession(session);
+    if (!job || job.cancelled || job.cancel_requested) {
+      throw forbidden('Only a live browser job may use the host browser.');
     }
     const action = this.action(name);
     if (!action) throw invalidArgs('Unknown browser action.');
@@ -126,7 +128,10 @@ export class BrowserQueue {
     }
     try {
       if (await this.store.accept(job, session, requestId, name, payload, budget)) this.wake(job.id);
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Browser job is cancelled') {
+        throw forbidden('Only a live browser job may use the host browser.');
+      }
       // Filesystem/DB error messages may contain host paths or request material.
       throw invalidArgs('The host could not durably accept this browser request; it is safe to retry.');
     }
@@ -254,7 +259,14 @@ export class BrowserQueue {
       runtime: this.runtime,
       page: async () => {
         await assertActive();
-        const page = await this.runtime.pageForJob(job.id);
+        const errand =
+          typeof this.store.db.hasTable === 'function' && (await this.store.db.hasTable('gws_ea_browser_errands'))
+            ? await new ErrandControlCoordinator(this.store.db).getErrand(job.id)
+            : undefined;
+        const page =
+          errand && this.runtime.pageForErrand
+            ? await this.runtime.pageForErrand(job.id, errand.identity_context)
+            : await this.runtime.pageForJob(job.id);
         operation.ownPage(page);
         await assertActive();
         this.diagnosticAttempts.get(id)?.observe(page);
@@ -316,15 +328,77 @@ export class BrowserQueue {
         await this.finish(started, stopped('timeout', true));
         return;
       }
+      this.running.set(request.id, operation);
+      const jobOps = this.runningByJob.get(request.job_id) ?? new Set<BrowserOperation>();
+      jobOps.add(operation);
+      this.runningByJob.set(request.job_id, jobOps);
       if (
         !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
-        (isTakeoverSettlingForJob(request.job_id) || (await hasActiveTakeover(this.store.db, request.job_id)))
+        typeof this.store.db.hasTable === 'function' &&
+        (await this.store.db.hasTable('gws_ea_browser_errands'))
       ) {
+        const errand = await new ErrandControlCoordinator(this.store.db).getErrand(request.job_id);
+        if (errand) {
+          if (errand.waiting_for_profile === 1) {
+            await operation.finish();
+            await this.finish(started, stopped('waiting_for_profile', true));
+            return;
+          }
+          if (errand.controller === 'completed' || errand.controller === 'cancelled') {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'blocked_policy',
+              cause: 'errand_terminal',
+              repeat_safe: false,
+            });
+            return;
+          }
+          if (errand.controller === 'reconciling' && request.action !== 'browser') {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'blocked_policy',
+              cause: 'reconciliation_required',
+              repeat_safe: true,
+            });
+            return;
+          }
+          if (
+            errand.controller === 'principal' ||
+            errand.controller === 'principal_claiming' ||
+            errand.controller === 'principal_frozen' ||
+            errand.controller === 'principal_paused' ||
+            errand.controller === 'principal_interrupted' ||
+            errand.controller === 'awaiting_decision'
+          ) {
+            await operation.finish();
+            await this.finish(started, {
+              status: 'stopped',
+              reason: 'needs_principal',
+              cause: 'not_agent_controlled',
+              repeat_safe: true,
+            });
+            return;
+          }
+        }
+      }
+      if (operation.signal.aborted) {
+        const reason = operation.signal.reason;
         await operation.finish();
-        await this.finish(started, stopped('takeover_active', true));
+        await this.finish(
+          started,
+          reason === 'takeover_yield'
+            ? {
+                status: 'stopped',
+                reason: 'needs_principal',
+                cause: 'not_agent_controlled',
+                repeat_safe: true,
+              }
+            : stopped(typeof reason === 'string' ? reason : 'interrupted', true),
+        );
         return;
       }
-      this.running.set(request.id, operation);
       diagnostics = new BrowserDiagnosticAttempt({
         jobId: request.job_id,
         requestId: request.id,
@@ -350,6 +424,7 @@ export class BrowserQueue {
               ? outcome.value
               : ((await action.recover?.(started)) ?? stopped(outcome.stopped, false)),
         );
+        // eslint-disable-next-line no-catch-all/no-catch-all -- top-level browser action fault boundary records diagnostics and answers safely
       } catch (error) {
         if (!(error instanceof ActionRefusal))
           diagnostics.record({
@@ -377,14 +452,12 @@ export class BrowserQueue {
       diagnostics?.finish();
       this.diagnosticAttempts.delete(request.id);
       this.running.delete(request.id);
+      const jobOps = this.runningByJob.get(request.job_id);
+      if (jobOps) {
+        jobOps.delete(operation);
+        if (jobOps.size === 0) this.runningByJob.delete(request.job_id);
+      }
       if (diagnostics) {
-        if (
-          !TAKEOVER_ALLOWED_ACTIONS.has(request.action) &&
-          !isTakeoverSettlingForJob(request.job_id) &&
-          !(await hasActiveTakeover(this.store.db, request.job_id))
-        ) {
-          await clearTakeoverGrace(this.store.db, request.job_id);
-        }
         await this.releaseJobLeases(request.job_id, request.id);
       }
     }
@@ -487,6 +560,7 @@ export class BrowserQueue {
       const frame = JSON.parse(request.answer_json) as ResponseFrame;
       await writeActionResponse(session, request.request_id, frame);
       await this.action(request.action)?.deliverAnswer?.(request, frame);
+      // eslint-disable-next-line no-catch-all/no-catch-all -- persisted answer stays queued for next mailbox delivery retry
     } catch (_error) {
       return;
     } // Persisted answer remains eligible for the next mailbox retry.
@@ -497,6 +571,14 @@ export class BrowserQueue {
   async retryAnswers(): Promise<void> {
     for (const request of await this.store.undelivered()) await this.deliver(request);
     for (const request of await this.store.pending()) this.wake(request.job_id);
+  }
+
+  /** Soft-yields any in-flight agent operation on `jobId` for principal takeover without closing its live tab. */
+  yieldJobForTakeover(jobId: string): boolean {
+    const ops = this.runningByJob.get(jobId);
+    if (!ops || ops.size === 0) return false;
+    for (const op of ops) op.yieldForTakeover();
+    return true;
   }
 
   /** Call after the cancellation transaction, outside every DB lock. `running` answers for itself. */

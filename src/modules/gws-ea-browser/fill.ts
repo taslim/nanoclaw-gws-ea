@@ -8,9 +8,6 @@ import {
   httpsOrigin,
   type BrowserSecretField,
 } from './authentication-signatures.js';
-import { classifyActivation, ensureBrowserNavigationGuard, withBrowserJobNavigation } from './commit-classifier.js';
-import { classifyNavigationUrl } from './control-policy.js';
-import { BrowserConsentStop, consentStopsForAgent, runConsentPass } from './consent.js';
 import {
   activateNativeCredentialControl,
   fillNativeCredentialGroup,
@@ -19,9 +16,11 @@ import {
   type NativeCredentialFacts,
   type NativeCredentialGroup,
 } from './authentication-submit.js';
+import { ErrandControlCoordinator, type BrowserIdentityContext } from './errands.js';
 import { getLoginStore, LoginStoreError, registrableDomain } from './login-store.js';
 import { credentialAttempts } from './credential-attempts.js';
-import { resolveJobIdentityContext, SiteLeaseStore } from './leases.js';
+import { SiteLeaseStore } from './leases.js';
+import { ensureLeanNavigationGuard, ErrandSiteBusyError, withErrandNavigationGuard } from './navigation-guard.js';
 import {
   disposeBrowserRefs,
   pinBrowserRefs,
@@ -38,7 +37,8 @@ import {
   releasePageSecret,
 } from './page-privacy.js';
 import { carriesSecret, holdOnSite } from './submission-hold.js';
-import { browserOperationId, type BrowserExecutionContext, type BrowserQueuedAction } from './actions.js';
+import { settleAfterAction } from './vendor/settling.js';
+import type { BrowserExecutionContext } from './actions.js';
 
 export interface BrowserSignInField {
   readonly field: BrowserSecretField;
@@ -61,9 +61,11 @@ export type BrowserSecretFillResult = {
     | 'submitted'
     | 'cleared_after_submit'
     | 'origin_mismatch'
+    | 'wrong_identity'
     | 'no_item_for_site'
     | 'vault_unavailable'
     | 'site_busy';
+  reason?: string;
 };
 
 export class BrowserOriginMismatchError extends Error {
@@ -96,11 +98,8 @@ function siteMismatchReason(loginSite: string, pageSite: string | undefined): st
   return `This saved login is for ${loginSite}, but this sign-in page is on ${pageSite ?? 'no public HTTPS site'}. The host fills a login only on its own site.`;
 }
 
-async function checkSignInControl(page: Page, submit: PinnedBrowserRef): Promise<void> {
-  if ((await classifyActivation(page, submit.element)) !== 'ordinary') throw unsupported();
-}
-
-const sameSignInBinding = (left: NativeCredentialGroup, right: NativeCredentialGroup): boolean => {
+/** Nothing the browser chose may move between binding and disclosure; enabling a control is not a move. */
+export const sameNativeCredentialBinding = (left: NativeCredentialGroup, right: NativeCredentialGroup): boolean => {
   const shape = (group: NativeCredentialGroup): string =>
     JSON.stringify(group, (key: string, value: unknown) =>
       key === 'readonly' || key === 'disabled' || key === 'required' ? undefined : value,
@@ -108,13 +107,37 @@ const sameSignInBinding = (left: NativeCredentialGroup, right: NativeCredentialG
   return shape(left) === shape(right);
 };
 
-async function signInConsent(context: BrowserExecutionContext, page: Page, submit: PinnedBrowserRef): Promise<void> {
-  const consent = await runConsentPass(page, submit.element, {
-    scope: { jobId: context.job.id, db: context.store.db },
-    assertActive: context.assertActive,
-  });
-  if (consent.status === 'consent_required') throw new BrowserConsentStop(consent.stops);
-  if (consent.status !== 'ready') throw unsupported();
+export async function resolveErrandIdentityContext(
+  context: Pick<BrowserExecutionContext, 'store' | 'job'>,
+): Promise<BrowserIdentityContext | undefined> {
+  if (!context.store?.db || !(await context.store.db.hasTable('gws_ea_browser_errands'))) return undefined;
+  const errand = await new ErrandControlCoordinator(context.store.db).getErrand(context.job.id);
+  return errand?.identity_context;
+}
+
+/** Runs a credential page step under the structural navigation guard and profile-scoped site lease. */
+export async function withCredentialPageGuard<T>(
+  context: BrowserExecutionContext,
+  page: Page,
+  step: () => Promise<T>,
+  resolvedIdentity?: BrowserIdentityContext,
+): Promise<T> {
+  const identityContext = resolvedIdentity ?? (await resolveErrandIdentityContext(context));
+  if (identityContext === undefined) {
+    throw forbidden('Could not verify the errand account context; credential action refused.');
+  }
+  const windowId = context.runtime.tabManagerForErrand?.(context.job.id)?.windowIdForErrand(context.job.id);
+  return withErrandNavigationGuard(
+    {
+      errandId: context.job.id,
+      identityContext,
+      leases: new SiteLeaseStore(context.store.db),
+      ...(windowId !== undefined ? { windowId } : {}),
+      onWakeWaiters: (ids) => context.wakeWaiters(ids, `${context.request.id}:credential-nav`),
+    },
+    page,
+    step,
+  );
 }
 
 /**
@@ -165,7 +188,6 @@ export async function bindBrowserSecretFields(
     (control.formBackendNodeId !== null && control.formBackendNodeId !== bound[0].formBackendNodeId)
   )
     throw unsupported();
-  if (submit) await checkSignInControl(page, submit);
   return {
     page,
     frame,
@@ -204,6 +226,7 @@ async function clearValueEverywhere(page: Page, value: string): Promise<boolean>
         });
         if ((await element.inputValue()) === value) complete = false;
       }
+      // eslint-disable-next-line no-catch-all/no-catch-all -- unreadable frame leaves clear incomplete so caller closes page fail-closed
     } catch (_error) {
       complete = false;
     } finally {
@@ -229,17 +252,14 @@ export async function settleFilledSecrets(
   if (cleared || page.isClosed()) for (const value of values) releasePageSecret(page, value);
 }
 
-/** Activate only within the caller's guarded action window, with current policy and consent. */
+/** Activate only within the caller's guarded action window. */
 async function activateBoundBrowserSignIn(
   context: BrowserExecutionContext,
   binding: BoundBrowserSecretFields,
-  submit: PinnedBrowserRef,
   values: readonly string[],
 ): Promise<void> {
   const until = Date.now() + Math.min(3000, Math.max(0, context.remaining() - 2000));
   for (;;) {
-    await signInConsent(context, binding.page, submit);
-    await checkSignInControl(binding.page, submit);
     assertBrowserSecretDiagnosticsSafe();
     const activated = await activateNativeCredentialControl(
       binding.frame,
@@ -254,12 +274,11 @@ async function activateBoundBrowserSignIn(
 }
 
 /**
- * Resolve only after the destination, current controls, consent and site lease are checked. A password or code
- * is filled, submitted and cleared in this one call; while it is on the page, no document request may carry it in
- * its address, no document but a GET may leave its site, which answers `origin_mismatch`, and no other request may
- * carry it to another site. That refusal is only recorded: the page's captcha and telemetry go to other sites as it
- * submits, and its sign-in still succeeds. An account name the agent submits itself stays in its field, redacted, for
- * the agent's own press.
+ * Resolve only after the destination, current controls and profile-scoped site lease are checked.
+ * A password or code is filled, submitted and cleared in this one call; while it is on the page,
+ * no document request may carry it in its address, no document but a GET may leave its site
+ * (which answers `origin_mismatch`), and no other request may carry it to another site.
+ * An account name the agent submits itself stays in its field, redacted, for the agent's own press.
  */
 export async function fillBoundBrowserSecrets(
   context: BrowserExecutionContext,
@@ -285,12 +304,12 @@ export async function fillBoundBrowserSecrets(
     await context.assertActive();
     if (!(await originMatches(binding))) return { status: 'origin_mismatch' };
     const rebound = await bindBrowserSecretFields(page, fields, submit, binding.site);
-    if (!sameSignInBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
-    const identityContext = await resolveJobIdentityContext(context.store.db, context.job.id);
-    const lease = await new SiteLeaseStore(context.store.db).acquire(context.job.id, binding.origin, identityContext);
-    await context.wakeWaiters(lease.waitingJobs, `${browserOperationId(context)}:sign-in-lease`);
+    if (!sameNativeCredentialBinding(rebound.native, binding.native)) return { status: 'origin_mismatch' };
+    const identityContext = await resolveErrandIdentityContext(context);
+    const leases = new SiteLeaseStore(context.store.db);
+    const lease = await leases.acquire(context.job.id, binding.origin, identityContext);
+    await context.wakeWaiters(lease.waitingJobs, `${context.request.id}:sign-in-lease`);
     if (!lease.acquired) return { status: 'site_busy' };
-    if (submit) await signInConsent(context, page, submit);
     assertBrowserSecretDiagnosticsSafe();
     values = await resolve();
     await context.assertActive();
@@ -303,7 +322,7 @@ export async function fillBoundBrowserSecrets(
     } catch {
       return { status: 'origin_mismatch' };
     }
-    if (!sameSignInBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
+    if (!sameNativeCredentialBinding(current.native, rebound.native)) return { status: 'origin_mismatch' };
     for (const [index, value] of values.entries()) {
       // An account name is no secret the page must hide: only redacted, it leaves the agent's own presses free.
       if (fields[index].field === 'username') {
@@ -314,7 +333,8 @@ export async function fillBoundBrowserSecrets(
         await bindPageSecretDocuments(page, value);
       }
     }
-    const guard = await ensureBrowserNavigationGuard(page);
+    const guard = await ensureLeanNavigationGuard(page);
+    guard.setLeaseContext({ errandId: context.job.id, identityContext: identityContext ?? 'principal', leases });
     const fill = async (): Promise<void> => {
       assertBrowserSecretDiagnosticsSafe();
       const filled = await fillNativeCredentialGroup(binding.frame, current.native, values, context.assertActive);
@@ -323,7 +343,12 @@ export async function fillBoundBrowserSecrets(
       fillCompleted = true;
     };
     if (!submit) {
-      await guard.duringAction(context.remaining(), fill);
+      await settleAfterAction(page, fill, {
+        settleMs: 100,
+        requestCapMs: Math.min(3_000, context.remaining()),
+        capMs: Math.min(1_500, context.remaining()),
+        signal: context.signal,
+      });
       return { status: 'filled' };
     }
     const secrets = values.filter((_value, index) => fields[index].field !== 'username');
@@ -333,32 +358,37 @@ export async function fillBoundBrowserSecrets(
     });
     await guard.runWithPolicy(
       {
-        classify(url, document) {
+        ...(binding.frame === page.mainFrame() ? { leasedSite: binding.site } : {}),
+        async beforeNavigate(url, document) {
           if (!httpsOrigin(url.href) || carriesSecret(url, secrets)) {
             departed = true;
-            return 'blocked_address';
+            return 'deny';
           }
-          return classifyNavigationUrl(url.href, document?.method?.toUpperCase() === 'GET' ? 'document' : 'submission');
+          if (document.method.toUpperCase() !== 'GET' && registrableDomain(url.origin) !== binding.site) {
+            departed = true;
+            return 'deny';
+          }
+          return 'allow';
         },
       },
-      () =>
-        guard.duringAction(
-          context.remaining(),
-          async () => {
-            await fill();
-            await activateBoundBrowserSignIn(context, current, submit, values);
-            activationCompleted = true;
-          },
-          { waitForRequests: true },
-        ),
+      async () => {
+        await fill();
+        await settleAfterAction(page, () => activateBoundBrowserSignIn(context, current, values), {
+          settleMs: 250,
+          requestCapMs: Math.min(5_000, context.remaining()),
+          capMs: Math.min(2_500, context.remaining()),
+          signal: context.signal,
+        });
+        activationCompleted = true;
+      },
     );
     await context.assertActive();
     if (departed) return { status: 'origin_mismatch' };
     return { status: navigated ? 'submitted' : 'cleared_after_submit' };
   } catch (error) {
     if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+    if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
     if (error instanceof LoginStoreError) return { status: error.reason };
-    if (error instanceof BrowserConsentStop) throw error;
     if (error instanceof ActionRefusal && !nativeFilled) throw error;
     throw forbidden('The host could not safely complete this sign-in. Take a fresh observation.');
   } finally {
@@ -382,7 +412,8 @@ export function validateFillSecret(content: Record<string, unknown>): FillSecret
   const handle = content.item_handle;
   if (
     Object.keys(content).some(
-      (key) => !['action', 'requestId', 'budget_ms', 'item_handle', 'username', 'password', 'submit'].includes(key),
+      (key) =>
+        !['action', 'requestId', 'budget_ms', 'mode', 'item_handle', 'username', 'password', 'submit'].includes(key),
     ) ||
     typeof handle !== 'string' ||
     !/^vault_[a-z\d_-]{1,100}$/iu.test(handle) ||
@@ -405,77 +436,122 @@ export async function executeFillSecret(
   content: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const payload = validateFillSecret(content);
+  const identityContext = await resolveErrandIdentityContext(context);
+  if (identityContext === undefined) {
+    return {
+      status: 'wrong_identity',
+      reason: 'Could not verify the errand account context; saved logins cannot be filled.',
+    };
+  }
+  if (identityContext === 'guest') {
+    return {
+      status: 'wrong_identity',
+      reason: 'Guest errands cannot fill saved logins. Start an assistant or principal errand instead.',
+    };
+  }
   const page = await context.page();
-  return withBrowserJobNavigation(context, page, async () => {
-    let refs = new Map<string, PinnedBrowserRef>();
-    try {
-      await context.assertActive();
-      const chosen = (['username', 'password'] as const).flatMap((field) =>
-        payload[field] ? [{ field, ref: payload[field] }] : [],
-      );
-      refs = await pinBrowserRefs(page, [...chosen.map(({ ref }) => ref), ...(payload.submit ? [payload.submit] : [])]);
-      const store = await getLoginStore();
-      const login = await store.get(payload.item_handle);
-      const pageSite = registrableDomain(refs.get(chosen[0].ref.ref)!.frame.url());
-      if (pageSite !== login.domain)
-        return { status: 'origin_mismatch', reason: siteMismatchReason(login.domain, pageSite) };
-      const binding = await bindBrowserSecretFields(
-        page,
-        chosen.map(({ field, ref }) => ({ field, target: refs.get(ref.ref)! })),
-        payload.submit && refs.get(payload.submit.ref),
-        login.domain,
-      );
-      const label = savedUsernameLabel(login.id, await credentialAttempts.accountForLogin(login));
-      return await fillBoundBrowserSecrets(
-        context,
-        binding,
-        async () => {
-          const values: string[] = [];
-          for (const { field } of chosen) {
-            await context.assertActive();
-            values.push(await store.secret(payload.item_handle, field, binding.origin));
+  try {
+    return await withCredentialPageGuard(
+      context,
+      page,
+      async () => {
+        let refs = new Map<string, PinnedBrowserRef>();
+        try {
+          await context.assertActive();
+          const chosen = (['username', 'password'] as const).flatMap((field) =>
+            payload[field] ? [{ field, ref: payload[field] }] : [],
+          );
+          refs = await pinBrowserRefs(page, [
+            ...chosen.map(({ ref }) => ref),
+            ...(payload.submit ? [payload.submit] : []),
+          ]);
+          const store = await getLoginStore();
+          const login = await store.get(payload.item_handle);
+          const loginAccount = await credentialAttempts.accountForLogin(login);
+          if (identityContext !== loginAccount) {
+            return {
+              status: 'wrong_identity',
+              reason: `This saved login belongs to ${loginAccount}, but this errand runs in ${identityContext} context.`,
+            };
           }
-          if ((await store.get(payload.item_handle)).version !== login.version)
-            throw new LoginStoreError('origin_mismatch');
-          return values;
-        },
-        label,
-      );
-    } catch (error) {
-      if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
-      if (error instanceof LoginStoreError) return { status: error.reason };
-      if (error instanceof BrowserConsentStop)
-        return { status: 'stopped', reason: error.reason, consent: consentStopsForAgent(error.stops) };
-      if (error instanceof ActionRefusal) throw error;
-      throw forbidden('Choose current sign-in fields and their submit control from a fresh observation.');
-    } finally {
-      await disposeBrowserRefs(refs);
-    }
-  });
+          const pageSite = registrableDomain(refs.get(chosen[0].ref.ref)!.frame.url());
+          if (pageSite !== login.domain)
+            return { status: 'origin_mismatch', reason: siteMismatchReason(login.domain, pageSite) };
+          const binding = await bindBrowserSecretFields(
+            page,
+            chosen.map(({ field, ref }) => ({ field, target: refs.get(ref.ref)! })),
+            payload.submit && refs.get(payload.submit.ref),
+            login.domain,
+          );
+          const label = savedUsernameLabel(login.id, loginAccount);
+          return await fillBoundBrowserSecrets(
+            context,
+            binding,
+            async () => {
+              const values: string[] = [];
+              for (const { field } of chosen) {
+                await context.assertActive();
+                values.push(await store.secret(payload.item_handle, field, binding.origin));
+              }
+              if ((await store.get(payload.item_handle)).version !== login.version)
+                throw new LoginStoreError('origin_mismatch');
+              return values;
+            },
+            label,
+          );
+        } catch (error) {
+          if (error instanceof BrowserOriginMismatchError) return { status: 'origin_mismatch' };
+          if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+          if (error instanceof LoginStoreError) return { status: error.reason };
+          if (error instanceof ActionRefusal) throw error;
+          throw forbidden('Choose current sign-in fields and their submit control from a fresh observation.');
+        } finally {
+          await disposeBrowserRefs(refs);
+        }
+      },
+      identityContext,
+    );
+  } catch (error) {
+    if (error instanceof ErrandSiteBusyError) return { status: 'site_busy' };
+    throw error;
+  }
 }
-export const fillSecretAction: BrowserQueuedAction = { validate: validateFillSecret, execute: executeFillSecret };
 
 function savedUsernameLabel(handle: string, account: 'assistant' | 'principal'): string {
   return `[the ${account}'s saved username (${handle})]`;
 }
 
+const OTHER_ACCOUNT_USERNAME_LABEL = '[saved account username]';
+
 export async function readVaultSiteInfo(
   origins: readonly string[],
   assertActive: () => Promise<void>,
+  identityContext?: BrowserIdentityContext,
 ): Promise<VaultSiteInfo> {
+  if (identityContext === undefined || identityContext === 'guest') {
+    return { info: { vault_items: [] }, accounts: [] };
+  }
   try {
     const items = new Map<string, { item_handle: string; title: string; account: 'assistant' | 'principal' }>();
+    const seenAccountIds = new Set<string>();
     const accounts: { name: string; label: string }[] = [];
     const store = await getLoginStore();
     for (const frameOrigin of origins) {
       await assertActive();
       const choices = await store.forOrigin(frameOrigin);
       for (const item of choices) {
-        if (items.has(item.id)) continue;
+        if (seenAccountIds.has(item.id)) continue;
+        seenAccountIds.add(item.id);
         await assertActive();
         const account = await credentialAttempts.accountForLogin(item);
-        items.set(item.id, { item_handle: item.id, title: item.title, account });
+        // Always collect username redactions for both account types so mixed-account pages cannot leak raw usernames,
+        // without disclosing another profile's vault handle in observation text.
+        if (account !== identityContext) {
+          accounts.push({ name: item.username, label: OTHER_ACCOUNT_USERNAME_LABEL });
+          continue;
+        }
         accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
+        items.set(item.id, { item_handle: item.id, title: item.title, account });
       }
     }
     return { info: { vault_items: [...items.values()] }, accounts };

@@ -459,9 +459,6 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
         const view = await readBrowserJob(link.reference);
         if (!view) return { line: 'no such browser job' };
         const held = view.held_sites.length === 0 ? '' : `; sites: ${view.held_sites.join(', ')}`;
-        const card = view.open_card
-          ? `; card awaiting the principal: ${view.open_card.site}${view.open_card.total ? `, ${view.open_card.total}` : ''}${view.open_card.due_now ? `, ${view.open_card.due_now} due now` : ''}, until ${view.open_card.expires}`
-          : '';
         const payment = view.open_payment
           ? `; ${view.open_payment.state === 'requires_action' ? 'payment step-up' : 'payment'} awaiting the principal via ${view.open_payment.provider}: ${view.open_payment.site}${view.open_payment.total ? `, ${view.open_payment.total}` : ''}${view.open_payment.due_now ? `, ${view.open_payment.due_now} due now` : ''}${view.open_payment.expires ? `, until ${view.open_payment.expires}` : ''}`
           : '';
@@ -475,7 +472,7 @@ async function linkState(link: MatterLink, sources: LiveSources, lens: Lens): Pr
           )
           .join('');
         return {
-          line: `${view.state}${held}${card}${payment}${takeover}${unconfirmed}`,
+          line: `${view.state}${held}${payment}${takeover}${unconfirmed}`,
           ...(view.last_report
             ? {
                 framed: `  Last report ${formatLocalTime(view.last_report.at, lensZoneAt(lens, view.last_report.at))}:\n${untrusted(view.last_report.text, FRAME_LIMIT, 'browser')}`,

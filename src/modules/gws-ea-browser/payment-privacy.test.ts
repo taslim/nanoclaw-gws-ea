@@ -2,22 +2,22 @@ import vm from 'node:vm';
 import type { Page } from 'playwright-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import * as controlFacts from './control-facts.js';
 import {
-  ControlFactsUnavailableError,
   hasProcessorHint,
   hostedCheckoutHost,
   isPaymentFrameUrl,
   isStripePaymentFrameUrl,
-  PAGE_VOCABULARY,
   paymentDestinationSitesForCardFrames,
-} from './control-facts.js';
+} from './payment-destinations.js';
 import type { HeldRequest } from './document-gate.js';
 import {
+  ControlFactsUnavailableError,
   formatPanVariants,
   pageHostnameIsPrivate,
   pageMayShowSecret,
+  pageSecretHooks,
   pageTextHoldsPaymentSecret,
+  readPageSecretValues,
   redactPageData,
   redactPageText,
   registerPageAccount,
@@ -25,8 +25,10 @@ import {
   registerPageRedaction,
   releasePagePaymentSecrets,
   sanitizeBrowserUrl,
+  scrubPageSecretFields,
   scrubTakeoverSecretInputs,
   scrubTakeoverSecretInputsAcrossPages,
+  TAKEOVER_SECRET_HINT,
 } from './page-privacy.js';
 import {
   createPlacedHold,
@@ -659,7 +661,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
 
   it('matches sensitive takeover field tokens without matching shipping_address via pin substring', () => {
     for (const safe of ['shipping_address', 'shipping', 'shopping_cart', 'pinning_note', 'opinion']) {
-      expect(PAGE_VOCABULARY.takeoverSecretHint.test(safe), safe).toBe(false);
+      expect(TAKEOVER_SECRET_HINT.test(safe), safe).toBe(false);
     }
     for (const sensitive of [
       'pin',
@@ -679,13 +681,91 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
       'account_num',
       'security_code',
     ]) {
-      expect(PAGE_VOCABULARY.takeoverSecretHint.test(sensitive), sensitive).toBe(true);
+      expect(TAKEOVER_SECRET_HINT.test(sensitive), sensitive).toBe(true);
     }
+  });
+
+  it('pierces closed shadow roots and selects in scrubPageSecretFields and fails closed on unreadable Page.getFrameTree', async () => {
+    const resolvedIds: number[] = [];
+    const callPayloads: unknown[] = [];
+    const session = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main-frame', url: 'https://checkout.stripe.com/c/pay/cs_123' } } };
+        }
+        if (method === 'DOM.getDocument') {
+          expect(params).toEqual({ depth: -1, pierce: true });
+          return {
+            root: {
+              backendNodeId: 1,
+              localName: 'html',
+              children: [
+                {
+                  backendNodeId: 2,
+                  localName: 'div',
+                  shadowRoots: [
+                    {
+                      backendNodeId: 3,
+                      children: [
+                        { backendNodeId: 10, localName: 'input' },
+                        { backendNodeId: 11, localName: 'select' },
+                        { backendNodeId: 12, localName: 'textarea' },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          };
+        }
+        if (method === 'Page.createIsolatedWorld') return { executionContextId: 42 };
+        if (method === 'DOM.resolveNode') {
+          const backendNodeId = Number(params?.backendNodeId);
+          resolvedIds.push(backendNodeId);
+          return { object: { objectId: `obj-${backendNodeId}` } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          callPayloads.push(params);
+          return {
+            result: { value: { values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true } },
+          };
+        }
+        return {};
+      }),
+      detach: vi.fn(async () => undefined),
+    };
+    const piercedPage = {
+      frames: () => [{}],
+      context: () => ({ newCDPSession: async () => session }),
+    } as unknown as Page;
+
+    const scrubbed = await scrubPageSecretFields(piercedPage);
+    expect(resolvedIds).toEqual([10, 11, 12]);
+    expect(callPayloads).toHaveLength(1);
+    expect(callPayloads[0]).toMatchObject({
+      executionContextId: 42,
+      arguments: [{ value: true }, { objectId: 'obj-10' }, { objectId: 'obj-11' }, { objectId: 'obj-12' }],
+    });
+    expect(scrubbed).toEqual({ values: ['closed-shadow-secret', '12/28'], clearedCount: 2, allCleared: true });
+
+    const brokenFrameTreePage = {
+      frames: () => [{}],
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (method: string) => {
+            if (method === 'Page.getFrameTree') throw new Error('Protocol error (Page.getFrameTree): Target closed');
+            return {};
+          },
+          detach: async () => undefined,
+        }),
+      }),
+    } as unknown as Page;
+    await expect(scrubPageSecretFields(brokenFrameTreePage)).rejects.toBeInstanceOf(ControlFactsUnavailableError);
   });
 
   it('uses isolated scrub results, marks unreadableFrame when clearing fails or loader read fails, and rethrows programming errors', async () => {
     const page1 = fakePage('loader-clear');
-    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['s3cr3t-shadow'],
       clearedCount: 1,
       allCleared: true,
@@ -697,7 +777,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
 
     // When a detected field stays non-empty after clear attempt, unreadableFrame is true so caller closes the page.
     const page2 = fakePage('loader-stuck');
-    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['stuck-secret'],
       clearedCount: 0,
       allCleared: false,
@@ -721,7 +801,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
       frames: () => [],
       url: () => 'https://merchant.example/login',
     } as unknown as Page;
-    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: ['cdp-secret'],
       clearedCount: 1,
       allCleared: true,
@@ -743,7 +823,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
       frames: () => [],
       url: () => 'https://merchant.example/login',
     } as unknown as Page;
-    vi.spyOn(controlFacts, 'scrubPageSecretFields').mockResolvedValueOnce({
+    vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockResolvedValueOnce({
       values: [],
       clearedCount: 0,
       allCleared: true,
@@ -757,7 +837,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
     const brokenTab = Object.assign(fakePage('loader-tab-3'), { isClosed: () => false });
     const closedTab = Object.assign(fakePage('loader-tab-4'), { isClosed: () => true });
 
-    const spy = vi.spyOn(controlFacts, 'scrubPageSecretFields').mockImplementation(async (page) => {
+    const spy = vi.spyOn(pageSecretHooks, 'scrubPageSecretFields').mockImplementation(async (page) => {
       if (page === tab1) return { values: [], clearedCount: 0, allCleared: true };
       if (page === tab2) return { values: ['secondary-tab-pw'], clearedCount: 1, allCleared: true };
       throw new ControlFactsUnavailableError();
@@ -1021,7 +1101,10 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
       ],
     );
 
-    const scrubbed = await controlFacts.scrubPageSecretFields(page);
+    const detected = await readPageSecretValues(page, { takeover: true });
+    expect(detected).toEqual(['09-secret', '12-secret', '8842']);
+
+    const scrubbed = await scrubPageSecretFields(page);
     expect(scrubbed).toEqual({
       values: ['09-secret', '12-secret', '8842'],
       clearedCount: 2,
@@ -1045,7 +1128,7 @@ describe('takeover secret scrub coverage, token boundaries, and multi-tab scrubb
         ],
       },
     ]);
-    const stickyResult = await controlFacts.scrubPageSecretFields(stickyHarness.page);
+    const stickyResult = await scrubPageSecretFields(stickyHarness.page);
     expect(stickyResult).toEqual({
       values: ['sticky-9999'],
       clearedCount: 0,

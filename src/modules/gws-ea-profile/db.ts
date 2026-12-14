@@ -37,12 +37,14 @@ export interface GwsEaProfile {
   readonly external_email_agent_group_id: string | null;
   readonly external_chat_agent_group_id: string | null;
   readonly browser_agent_group_id: string | null;
+  readonly browser_judge_agent_group_id: string | null;
   readonly updated_at: string | null;
   /** The principal's email addresses, sorted. */
   readonly principal_emails: readonly string[];
 }
 
-export type ProjectDocAudience = 'main' | 'external-email' | 'external-chat' | 'job' | 'browser' | 'other';
+export type ProjectDocAudience =
+  'main' | 'external-email' | 'external-chat' | 'job' | 'browser' | 'browser-judge' | 'other';
 
 export interface ReconcileGwsEaProfileInput {
   readonly assistantName: PersonName;
@@ -301,6 +303,26 @@ export async function setBrowserAgentGroupId(agentGroupId: string): Promise<void
   });
 }
 
+/** The host-stamped, sealed multimodal browser alignment verifier group. */
+export async function getBrowserJudgeAgentGroupId(): Promise<string | null> {
+  if (!(await getDb().hasTable('gws_ea_profile'))) return null;
+  const row = await getDb().get<{ browser_judge_agent_group_id: string | null }>(
+    'SELECT browser_judge_agent_group_id FROM gws_ea_profile WHERE singleton = 1',
+  );
+  return row?.browser_judge_agent_group_id ?? null;
+}
+
+export async function setBrowserJudgeAgentGroupId(agentGroupId: string): Promise<void> {
+  identifier(agentGroupId, 'browser-judge agent group ID');
+  const db = getDb();
+  await db.transaction(async () => {
+    const current = await getBrowserJudgeAgentGroupId();
+    if (current === agentGroupId) return;
+    if (current !== null) throw new Error('browser-judge is already bound to an agent group');
+    await db.run('UPDATE gws_ea_profile SET browser_judge_agent_group_id = ? WHERE singleton = 1', agentGroupId);
+  });
+}
+
 export async function recordExternalEmailAgentGroupId(agentGroupId: string): Promise<void> {
   identifier(agentGroupId, 'external-email agent group ID');
   const db = getDb();
@@ -321,9 +343,10 @@ export async function projectDocAudience(agentGroupId: string): Promise<ProjectD
       | 'external_email_agent_group_id'
       | 'external_chat_agent_group_id'
       | 'browser_agent_group_id'
+      | 'browser_judge_agent_group_id'
     >
   >(
-    'SELECT main_agent_group_id, external_email_agent_group_id, external_chat_agent_group_id, browser_agent_group_id FROM gws_ea_profile WHERE singleton = 1',
+    'SELECT main_agent_group_id, external_email_agent_group_id, external_chat_agent_group_id, browser_agent_group_id, browser_judge_agent_group_id FROM gws_ea_profile WHERE singleton = 1',
   );
   if (row?.main_agent_group_id === agentGroupId) return 'main';
   if (row?.external_email_agent_group_id === agentGroupId) return 'external-email';
@@ -334,6 +357,7 @@ export async function projectDocAudience(agentGroupId: string): Promise<ProjectD
   )
     return 'job';
   if (row?.browser_agent_group_id === agentGroupId) return 'browser';
+  if (row?.browser_judge_agent_group_id === agentGroupId) return 'browser-judge';
   return 'other';
 }
 
@@ -342,7 +366,8 @@ export async function getGwsEaProfile(): Promise<GwsEaProfile> {
     Omit<GwsEaProfile, 'principal_emails' | 'assistant_display_name' | 'principal_display_name'>
   >(
     `SELECT assistant_first_name, assistant_last_name, assistant_workspace_email, assistant_alias, principal_first_name, principal_last_name,
-            principal_pronouns, principal_timezone, main_agent_group_id, external_email_agent_group_id, external_chat_agent_group_id, browser_agent_group_id, updated_at
+            principal_pronouns, principal_timezone, main_agent_group_id, external_email_agent_group_id, external_chat_agent_group_id,
+            browser_agent_group_id, browser_judge_agent_group_id, updated_at
        FROM gws_ea_profile
       WHERE singleton = 1`,
   );

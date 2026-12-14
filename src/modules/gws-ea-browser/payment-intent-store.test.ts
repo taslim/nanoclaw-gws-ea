@@ -2,13 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { closeDb, createAgentGroup, createSession, initTestDb, runMigrations } from '../../db/index.js';
 import type { DbDriver } from '../../db/driver.js';
-import {
-  browserPaymentIntentsMigration,
-  browserPurchaseMigration,
-  browserQueueMigration,
-  browserSiteLeasesMigration,
-  browserSiteLeasesProfileMigration,
-} from './migration.js';
+import '../gws-ea-profile/index.js';
+import './index.js';
+import { BrowserStore } from './db.js';
+import { ErrandControlCoordinator } from './errands.js';
 import { OPERATIONAL_CODES } from './operational-codes.js';
 import { derivePaymentIdempotencyKey, PaymentIntentStore, type ClaimCreatingInput } from './payment-intent-store.js';
 import {
@@ -64,16 +61,18 @@ async function seedJob(idSuffix: string): Promise<string> {
     last_active: now,
     created_at: now,
   });
-  await db.run(
-    `INSERT INTO gws_ea_browser_jobs (id, thread_id, browser_session_id, source_agent_group_id, cancelled, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 0, ?, ?)`,
-    jobId,
-    `thread-${idSuffix}`,
-    sessionId,
-    groupId,
-    now,
-    now,
-  );
+  const created = await new ErrandControlCoordinator(db).createErrand({
+    id: jobId,
+    threadId: `thread-${idSuffix}`,
+    browserSessionId: sessionId,
+    sourceAgentGroupId: groupId,
+    isMainDelegator: true,
+    title: `Payment ${idSuffix}`,
+    goal: 'Complete checkout',
+    identityContext: 'assistant',
+    mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'pay_via_pay_tool'] },
+  });
+  if (!created.ok) throw new Error(created.message);
   return jobId;
 }
 
@@ -96,13 +95,6 @@ function baseClaim(jobId: string, overrides: Partial<ClaimCreatingInput> = {}): 
 beforeEach(async () => {
   db = await initTestDb();
   await runMigrations(db);
-  if (!(await db.hasTable('gws_ea_browser_site_leases'))) {
-    await browserSiteLeasesMigration.up(db);
-    await browserSiteLeasesProfileMigration.up(db);
-  }
-  if (!(await db.hasTable('gws_ea_browser_jobs'))) await browserQueueMigration.up(db);
-  if (!(await db.hasTable('gws_ea_browser_authorities'))) await browserPurchaseMigration.up(db);
-  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) await browserPaymentIntentsMigration.up(db);
   intentStore = new PaymentIntentStore(db);
 });
 
@@ -319,11 +311,11 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
     expect(await intentStore.promoteApproved('pi-race', { authorityId: 'auth-late' })).toBeUndefined();
 
     // Job itself stays live for intent-only cancel.
-    const job = await db.get<{ cancelled: number; cancel_requested: number }>(
-      'SELECT cancelled, cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
-      jobId,
-    );
-    expect(job).toEqual({ cancelled: 0, cancel_requested: 0 });
+    const job = await new BrowserStore(db).getJob(jobId);
+    expect({ cancelled: job?.cancelled, cancel_requested: job?.cancel_requested }).toEqual({
+      cancelled: 0,
+      cancel_requested: 0,
+    });
 
     // Sweeper confirms revocation -> aborted.
     const aborted = await intentStore.completeRevocation('pi-race');
@@ -402,46 +394,19 @@ describe('PaymentIntentStore lifecycle & CAS transitions', () => {
 
     const revoking = await intentStore.reconcileUnconfirmed('pi-unc-b', 'not_placed');
     expect(revoking?.state).toBe('revoking');
-  });
+    expect(revoking?.abort_reason).toBe('reconciled_not_placed');
 
-  it('atomically revokes linked live SpendingAuthority and deletes pending commits when aborting approved_ready', async () => {
-    const jobId = await seedJob('revoke-authority');
-    await intentStore.claimCreating(baseClaim(jobId, { id: 'pi-auth' }));
-    await intentStore.finishCreate('pi-auth', { outcome: 'created', externalRequestId: 'sr_auth', status: 'approved' });
+    // Principal-settled not_placed revoking rows must never revert back to unconfirmed.
+    expect(await intentStore.markUnconfirmed('pi-unc-b')).toBeUndefined();
+    expect((await intentStore.get('pi-unc-b'))?.state).toBe('revoking');
 
-    const now = new Date().toISOString();
-    await db.run(
-      `INSERT INTO gws_ea_browser_authorities(
-         id,job_id,kind,state,facts_json,bounds_json,exception_ids_json,attempt_id,expires_at,created_at,payment_intent_id
-       ) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-      'auth-linked',
-      jobId,
-      'checkout',
-      'live',
-      '{}',
-      '{}',
-      '[]',
-      'att-linked',
-      new Date(Date.now() + 60_000).toISOString(),
-      now,
-      'pi-auth',
-    );
-    await db.run('UPDATE gws_ea_browser_payment_intents SET authority_id = ? WHERE id = ?', 'auth-linked', 'pi-auth');
-    await db.run('INSERT INTO gws_ea_browser_pending_commits(authority_id,generation) VALUES(?,0)', 'auth-linked');
-
-    const cancelled = await intentStore.requestIntentCancel('pi-auth', 'provider_disconnected');
-    expect(cancelled?.state).toBe('revoking');
-
-    const authRow = await db.get<{ state: string }>(
-      'SELECT state FROM gws_ea_browser_authorities WHERE id = ?',
-      'auth-linked',
-    );
-    const pendingRow = await db.get<{ authority_id: string }>(
-      'SELECT authority_id FROM gws_ea_browser_pending_commits WHERE authority_id = ?',
-      'auth-linked',
-    );
-    expect(authRow?.state).toBe('revoked');
-    expect(pendingRow).toBeUndefined();
+    // First-discovery revoking rows (not principal-settled) still allow moving to unconfirmed.
+    const jobC = await seedJob('first-discovery-revoking');
+    await intentStore.claimCreating(baseClaim(jobC, { id: 'pi-rev-c' }));
+    await intentStore.abortToRevokingOrAborted('pi-rev-c', ['creating'], 'principal_takeover_or_narrowed', {
+      forceRevoking: true,
+    });
+    expect((await intentStore.markUnconfirmed('pi-rev-c'))?.state).toBe('unconfirmed');
   });
 
   it('rechecks expires_at in expiry aborts, guards attachStatusCard on active waiting states, and lists unpromoted approved_ready rows', async () => {

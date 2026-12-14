@@ -38,3 +38,16 @@ Third-Party Notices for src/modules/gws-ea-browser/vendor/
    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
    POSSIBILITY OF SUCH DAMAGE.
+
+3. settling.ts (waitForCompletion)
+   Adapted from Microsoft Playwright MCP (https://github.com/microsoft/playwright-mcp)
+   Copyright (c) Microsoft Corporation.
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+   See LICENSE-APACHE-2.0 in this directory for the full license text.
+
+4. settling.ts (waitForStableDom)
+   Adapted from Chrome DevTools MCP WaitForHelper.ts
+   (https://github.com/ChromeDevTools/chrome-devtools-mcp)
+   Copyright (c) Google LLC / The Chromium Authors.
+   Licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+   See LICENSE-APACHE-2.0 in this directory for the full license text.

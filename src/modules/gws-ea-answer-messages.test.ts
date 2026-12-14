@@ -197,10 +197,6 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'a persisted logout error for the operator, not an agent answer',
   },
-  'gws-ea-browser/authority.ts notifyPurchaseWaiters: job, site, type': {
-    kind: 'read-whole',
-    reason: 'a browser notice: its JSON is the chat text the browser reads',
-  },
   'gws-ea-browser/errand-cockpit-session.ts evictPriorController: type': {
     kind: 'host-only',
     reason: 'a WebSocket eviction frame for the principal browser cockpit UI, not a tool answer',
@@ -241,31 +237,6 @@ const REVIEWED: Readonly<Record<string, Review>> = {
     kind: 'host-only',
     reason: 'internal modal-state record where message is the browser dialog prompt text, not a tool answer',
   },
-  'gws-ea-browser/consent-approval.ts notifyConsentOutcome: job, site, status, stop_id, type, wording': {
-    kind: 'read-whole',
-    reason: 'a browser notice: its JSON is the chat text the browser reads',
-  },
-  'gws-ea-browser/takeover-approval.ts notifyTakeoverOutcome: job, site, status, stop_id, type': {
-    kind: 'read-whole',
-    reason: 'a browser notice: its JSON is the chat text the browser reads',
-  },
-  'gws-ea-browser/takeover-session.ts sendToast: code, type': {
-    kind: 'host-only',
-    reason: 'a WebSocket UI toast frame for the principal page; never a tool answer, and the principal reads message',
-  },
-  'gws-ea-browser/incidents.ts notifyIncident: kind': {
-    kind: 'host-only',
-    reason: 'the log line written while nobody can be told yet',
-  },
-  'gws-ea-browser/purchase-outcome.ts recordPurchaseOutcome: recorded, status, thread': {
-    kind: 'rendered',
-    reason:
-      "the possible duplicate's alarm says what was recorded first and what to do; the thread is the recorder's own input",
-  },
-  'gws-ea-browser/notices.ts notifyUnconfirmedPurchase: kind': {
-    kind: 'host-only',
-    reason: 'the log line written while nobody can be told yet',
-  },
   'gws-ea-browser/payment-orchestrator.ts startPaymentIntent: repeat_safe, status': {
     kind: 'rendered',
     reason: 'the repeated checkout change is written into the message returned to the browser',
@@ -275,14 +246,6 @@ const REVIEWED: Readonly<Record<string, Review>> = {
       kind: 'read-whole',
       reason: 'a browser payment notice: its JSON is the chat text the browser reads',
     },
-  'gws-ea-browser/purchase-wording.ts checkoutChanging: reason, repeat_safe, status': {
-    kind: 'rendered',
-    reason: 'the change the host read is written into the sentence',
-  },
-  'gws-ea-browser/purchase-wording.ts told: repeat_safe, safe_to_rebuild': {
-    kind: 'read-whole',
-    reason: 'spread into the purchase-outcome notice, whose JSON is the chat text the browser reads',
-  },
   'gws-ea-browser/queue.ts wakeWaiters: job, type': {
     kind: 'read-whole',
     reason: 'a browser notice: its JSON is the chat text the browser reads',
@@ -293,9 +256,45 @@ const REVIEWED: Readonly<Record<string, Review>> = {
       reason:
         'the runner appends the code and safe diagnostics as JSON to the refusal text when metadata exists; otherwise the code serves the host',
     },
-  'gws-ea-browser/watch-wording.ts termsOverBounds: exposure, max_total, reason, status': {
+  'gws-ea-browser/delegate.ts spawnPrincipalErrandWithSession: browserSession, callerAgentGroupId, coordinator, errandId, threadId':
+    {
+      kind: 'host-only',
+      reason:
+        'host-internal options object passed to sendInitialBriefOrCancel where message is the inbound brief payload',
+    },
+  'gws-ea-browser/delegate.ts handleStartBrowserErrand: browserSession, callerAgentGroupId, coordinator, errandId, matterId, threadId':
+    {
+      kind: 'host-only',
+      reason:
+        'host-internal options object passed to sendInitialBriefOrCancel where message is the inbound brief payload',
+    },
+  'gws-ea-browser/watch-runtime.ts watchAddressPolicyStop: reason, status': {
     kind: 'rendered',
-    reason: 'the exposure, the maximum and the terms as the host read them are written into the sentence',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watch-runtime.ts readSignedOutWatchBaseline: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watch-runtime.ts prepareGenericWatchSetup: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watch-runtime.ts refreshWatchBaseline: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watch-wording.ts watchTermsOverMandate: reason, status': {
+    kind: 'rendered',
+    reason: 'the discovered total, ceiling and terms are written directly into the sentence returned to the browser',
+  },
+  'gws-ea-browser/watches.ts createBrowserWatch: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watches.ts rearmBrowserWatch: reason, status, watch_id': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser alongside the watch id',
   },
   'gws-ea-chat/adapter.ts notification: eventTime, eventType, space, subscription, targetResource': {
     kind: 'host-only',

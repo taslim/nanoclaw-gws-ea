@@ -4,6 +4,21 @@ import { getDb } from '../../db/connection.js';
 import type { DbDriver } from '../../db/driver.js';
 import { isUniqueViolation } from '../../db/errors.js';
 import {
+  hasCancelRequested,
+  PRE_PRESS_PAYMENT_INTENT_STATES,
+  PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET,
+} from './errands.js';
+export {
+  PRE_PRESS_PAYMENT_INTENT_STATES,
+  PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATES_SQL,
+  REVOCABLE_PRE_PRESS_PAYMENT_INTENT_STATE_SET,
+};
+import {
   needsNewAuthorization,
   normalizePaymentIsoTimestamp,
   type PaymentApprovalMode,
@@ -161,36 +176,14 @@ export function derivePaymentIdempotencyKey(jobId: string, requestId: string, at
   return `pay-${digest}`;
 }
 
-async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
-  const job = await db.get<{ cancelled: number; cancel_requested: number }>(
-    'SELECT cancelled,cancel_requested FROM gws_ea_browser_jobs WHERE id = ?',
+export async function isJobLive(db: DbDriver, jobId: string): Promise<boolean> {
+  if (!(await db.hasTable('gws_ea_browser_errands'))) return false;
+  const errand = await db.get<{ controller: string; latest_facts_json: string | null }>(
+    'SELECT controller, latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
     jobId,
   );
-  return job !== undefined && job.cancelled === 0 && job.cancel_requested === 0;
-}
-
-async function revokeLinkedAuthorityInTx(
-  db: DbDriver,
-  intent: Pick<PaymentIntentRow, 'id' | 'authority_id'>,
-): Promise<void> {
-  await db.run(
-    `DELETE FROM gws_ea_browser_pending_commits
-     WHERE authority_id IN (
-       SELECT id FROM gws_ea_browser_authorities
-       WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))
-     )`,
-    intent.id,
-    intent.authority_id,
-    intent.authority_id,
-  );
-  await db.run(
-    `UPDATE gws_ea_browser_authorities
-     SET state = 'revoked'
-     WHERE state = 'live' AND (payment_intent_id = ? OR (? IS NOT NULL AND id = ?))`,
-    intent.id,
-    intent.authority_id,
-    intent.authority_id,
-  );
+  if (!errand || errand.controller === 'completed' || errand.controller === 'cancelled') return false;
+  return !hasCancelRequested(errand.latest_facts_json);
 }
 
 export class PaymentIntentStore {
@@ -205,6 +198,31 @@ export class PaymentIntentStore {
       `SELECT * FROM ${TABLE} WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL}) ORDER BY created_at DESC LIMIT 1`,
       jobId,
     );
+  }
+
+  listActiveForJob(jobId: string): Promise<PaymentIntentRow[]> {
+    return this.db.all<PaymentIntentRow>(
+      `SELECT * FROM ${TABLE} WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL}) ORDER BY created_at DESC`,
+      jobId,
+    );
+  }
+
+  listUnconfirmedForJob(jobId: string): Promise<PaymentIntentRow[]> {
+    return this.db.all<PaymentIntentRow>(
+      `SELECT * FROM ${TABLE} WHERE job_id = ? AND state = 'unconfirmed' ORDER BY created_at DESC`,
+      jobId,
+    );
+  }
+
+  hasUnconfirmedOnSite(site: string, excludeJobId?: string): Promise<boolean> {
+    const query = excludeJobId
+      ? this.db.get(
+          `SELECT 1 FROM ${TABLE} WHERE site = ? AND state = 'unconfirmed' AND job_id <> ? LIMIT 1`,
+          site,
+          excludeJobId,
+        )
+      : this.db.get(`SELECT 1 FROM ${TABLE} WHERE site = ? AND state = 'unconfirmed' LIMIT 1`, site);
+    return query.then(Boolean);
   }
 
   listPollableExternalIntents(): Promise<PaymentIntentRow[]> {
@@ -235,6 +253,15 @@ export class PaymentIntentStore {
        WHERE approval_mode = 'external'
          AND state = 'approved_ready'
          AND authority_id IS NULL
+         AND cancel_requested = 0
+       ORDER BY created_at ASC, id ASC`,
+    );
+  }
+
+  listApprovedReady(): Promise<PaymentIntentRow[]> {
+    return this.db.all<PaymentIntentRow>(
+      `SELECT * FROM ${TABLE}
+       WHERE state = 'approved_ready'
          AND cancel_requested = 0
        ORDER BY created_at ASC, id ASC`,
     );
@@ -475,17 +502,9 @@ export class PaymentIntentStore {
       ) {
         return undefined;
       }
-      const authority = current.authority_id
-        ? await this.db.get<{ expires_at: string }>(
-            `SELECT expires_at FROM gws_ea_browser_authorities WHERE id = ? AND payment_intent_id = ? AND state = 'live'`,
-            current.authority_id,
-            current.id,
-          )
-        : undefined;
-      if (current.authority_id && !authority) return undefined;
       const now = response.now ?? new Date();
       const timestamp = now.toISOString();
-      const deadline = verificationDeadline(current, { ...response, now }, authority?.expires_at);
+      const deadline = verificationDeadline(current, { ...response, now }, undefined);
       if (deadline <= timestamp) {
         // Issuance aborts immediately. A poll leaves the expired row for its end-of-pass sweep.
         await this.shortenExpiry(current, deadline);
@@ -499,14 +518,6 @@ export class PaymentIntentStore {
           { now },
         );
         return moved ? { kind: 'restart', intent: moved, action: response.action } : undefined;
-      }
-      if (authority && deadline < authority.expires_at) {
-        await this.db.run(
-          `UPDATE gws_ea_browser_authorities SET expires_at = ? WHERE id = ? AND state = 'live' AND expires_at > ?`,
-          deadline,
-          current.authority_id,
-          deadline,
-        );
       }
       if (current.state === 'requires_action' && current.expires_at === deadline) {
         return { kind: 'waiting', intent: current };
@@ -579,7 +590,6 @@ export class PaymentIntentStore {
       if (!current || (current.state !== 'awaiting_approval' && current.state !== 'requires_action')) {
         return undefined;
       }
-      await revokeLinkedAuthorityInTx(this.db, current);
       const result = await this.db.run(
         `UPDATE ${TABLE}
          SET state = 'aborted', abort_reason = ?, updated_at = ?
@@ -694,7 +704,13 @@ export class PaymentIntentStore {
     timestamp: string = new Date().toISOString(),
   ): Promise<PaymentIntentRow | undefined> {
     const result = await this.db.run(
-      `UPDATE ${TABLE} SET state = 'unconfirmed', updated_at = ? WHERE id = ? AND state = 'committing'`,
+      `UPDATE ${TABLE}
+       SET state = 'unconfirmed', updated_at = ?
+       WHERE id = ?
+         AND (
+           state = 'committing'
+           OR (state = 'revoking' AND COALESCE(abort_reason, '') <> 'reconciled_not_placed')
+         )`,
       timestamp,
       intentId,
     );
@@ -755,7 +771,6 @@ export class PaymentIntentStore {
       }
       const externalId = options.externalRequestId ?? current.external_request_id;
       const nextState: PaymentIntentState = options.forceRevoking || externalId !== null ? 'revoking' : 'aborted';
-      await revokeLinkedAuthorityInTx(this.db, current);
       const placeholders = expectedStates.map(() => '?').join(',');
       const expiryClause =
         options.requireExpiredBefore !== undefined ? ' AND expires_at IS NOT NULL AND expires_at <= ?' : '';
@@ -811,7 +826,6 @@ export class PaymentIntentStore {
       current.state === 'requires_action' ||
       current.state === 'approved_ready'
     ) {
-      await revokeLinkedAuthorityInTx(this.db, current);
       const nextState: PaymentIntentState = current.external_request_id !== null ? 'revoking' : 'aborted';
       await this.db.run(
         `UPDATE ${TABLE}
@@ -890,14 +904,5 @@ export class PaymentIntentStore {
       intentId,
     );
     return result.changes ? this.get(intentId) : undefined;
-  }
-
-  async markNotified(intentId: string, now: Date = new Date()): Promise<boolean> {
-    const result = await this.db.run(
-      `UPDATE ${TABLE} SET notified_at = ? WHERE id = ? AND notified_at IS NULL`,
-      now.toISOString(),
-      intentId,
-    );
-    return result.changes > 0;
   }
 }

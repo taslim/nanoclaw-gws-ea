@@ -113,7 +113,8 @@ export function summarizeSchedulingPreferences(values: SchedulingPreferenceValue
 async function preferencesSection(group: AgentGroup): Promise<RequiredProjectDocSection | undefined> {
   if (!(await getDb().hasTable('gws_ea_pref_working_hours'))) return undefined;
   const audience = await projectDocAudience(group.id);
-  if (audience === 'main' || audience === 'external-email' || audience === 'browser') return undefined;
+  if (audience === 'main' || audience === 'external-email' || audience === 'browser' || audience === 'browser-judge')
+    return undefined;
   const body = summarizeSchedulingPreferences(await getSchedulingPreferenceValues());
   return body === undefined ? undefined : { name: 'Scheduling Preferences', body };
 }

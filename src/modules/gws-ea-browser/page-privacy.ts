@@ -1,5 +1,598 @@
+import { randomUUID } from 'node:crypto';
 import type { CDPSession, ElementHandle, Page } from 'playwright-core';
-import { ControlFactsUnavailableError, readPageSecretValues, scrubPageSecretFields } from './control-facts.js';
+
+import { sharesTargetSession } from './page-targets.js';
+import { isPaymentFrameUrl } from './payment-destinations.js';
+
+/** The page could not be read in an isolated world, so nothing about its secret fields is known. */
+export class ControlFactsUnavailableError extends Error {
+  readonly cause = 'unreadable_control' as const;
+  constructor() {
+    super('The control could not be read in an isolated world');
+  }
+}
+
+/** Token-bounded sensitive field hints shared by takeover reads and post-takeover scrubbing (avoids substring matches like shipping -> pin). */
+export const TAKEOVER_SECRET_HINT =
+  /(?:pass(?:word|wd|code|phrase)|account.?num(?:ber)?|security.?code|verification.?code|(?:^|[^a-z])(?:pwd|otp|totp|one.?time|2fa|mfa|pin|ssn|routing|secret)(?:[^a-z]|$))/iu;
+
+interface PiercedDomNode {
+  backendNodeId: number;
+  localName?: string;
+  nodeName?: string;
+  frameId?: string;
+  children?: PiercedDomNode[];
+  shadowRoots?: PiercedDomNode[];
+  contentDocument?: PiercedDomNode;
+}
+
+interface PiercedFrameTree {
+  frame: { id: string; parentId?: string; loaderId?: string; url: string };
+  childFrames?: PiercedFrameTree[];
+}
+
+export interface SecretScrubResult {
+  readonly values: readonly string[];
+  readonly clearedCount: number;
+  readonly allCleared: boolean;
+}
+
+const SECRET_SCAN_TIMEOUT_MS = 4_000;
+
+const SHARED_FIELD_HELPERS_SOURCE = `
+  const NO_TEXT_ENTRY = /^(?:hidden|submit|button|reset|image|checkbox|radio|file|range|color)$/u;
+  const CREDENTIAL_AC = /(?:^|\\s)(?:current-password|new-password)(?:\\s|$)/iu;
+  const ONE_TIME_CODE_AC = /(?:^|\\s)one-time-code(?:\\s|$)/iu;
+  const CARD_ENTRY = /(?:^|[^a-z])(?:cc-[a-z-]+|card.?(?:number|num|no|holder|cvc|cvv|csc|code|security|expir\\w*|exp)|cardnumber|(?:credit|debit).?card|cvc|cvv2?|csc|exp-?date|mm\\s*\\/\\s*yy)(?:[^a-z]|$)/iu;
+  const GIFT_CARD = /gift|voucher/iu;
+  const TAKEOVER_SECRET_HINT = new RegExp(${JSON.stringify(TAKEOVER_SECRET_HINT.source)}, 'iu');
+  const isField = (element) =>
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLTextAreaElement ||
+    element instanceof HTMLSelectElement;
+  const textEntry = (element) =>
+    (element instanceof HTMLInputElement && !NO_TEXT_ENTRY.test(element.type)) ||
+    element instanceof HTMLSelectElement ||
+    element instanceof HTMLTextAreaElement;
+  const describe = (element) =>
+    [
+      element.name,
+      element.id,
+      element.getAttribute ? element.getAttribute('autocomplete') : '',
+      element.getAttribute ? element.getAttribute('aria-label') : '',
+      element.placeholder,
+    ]
+      .filter(Boolean)
+      .join(' ');
+  const squash = (text) => (text || '').replace(/\\s+/gu, ' ').trim();
+  const labelsOf = (element) =>
+    element.labels ? squash(Array.from(element.labels, (label) => label.textContent || '').join(' ')) : '';
+  const labelledByOf = (element) => {
+    const root = typeof element.getRootNode === 'function' ? element.getRootNode() : null;
+    if (!root || typeof root.getElementById !== 'function') return '';
+    return squash(
+      (element.getAttribute ? element.getAttribute('aria-labelledby') || '' : '')
+        .split(/\\s+/u)
+        .filter(Boolean)
+        .map((id) => root.getElementById(id))
+        .filter(Boolean)
+        .map((node) => squash(node.textContent))
+        .join(' '),
+    );
+  };
+  const nativeValueDescriptor = (element) => {
+    if (element instanceof HTMLInputElement) return Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    if (element instanceof HTMLTextAreaElement)
+      return Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (element instanceof HTMLSelectElement)
+      return Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+    return undefined;
+  };
+  const readNativeFieldValue = (element) => {
+    const desc = nativeValueDescriptor(element);
+    if (!desc || typeof desc.get !== 'function') return '';
+    const value = desc.get.call(element);
+    return typeof value === 'string' ? value : '';
+  };
+  const readNativeFieldValues = (element) => {
+    if (element instanceof HTMLSelectElement) {
+      const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
+      const selectedDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')
+          : undefined;
+      const optionValueDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'value')
+          : undefined;
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        !optionValueDesc ||
+        typeof optionValueDesc.get !== 'function'
+      ) {
+        return [];
+      }
+      const collected = [];
+      for (const option of Array.from(optionsDesc.get.call(element))) {
+        if (!selectedDesc.get.call(option)) continue;
+        const value = optionValueDesc.get.call(option);
+        if (typeof value === 'string' && value !== '') collected.push(value);
+      }
+      return collected;
+    }
+    const value = readNativeFieldValue(element);
+    return value ? [value] : [];
+  };
+  const clearNativeFieldValue = (element) => {
+    if (element instanceof HTMLSelectElement) {
+      const optionsDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'options');
+      const selectedDesc =
+        typeof HTMLOptionElement !== 'undefined'
+          ? Object.getOwnPropertyDescriptor(HTMLOptionElement.prototype, 'selected')
+          : undefined;
+      const selectedIndexDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'selectedIndex');
+      if (
+        !optionsDesc ||
+        typeof optionsDesc.get !== 'function' ||
+        !selectedDesc ||
+        typeof selectedDesc.get !== 'function' ||
+        typeof selectedDesc.set !== 'function' ||
+        !selectedIndexDesc ||
+        typeof selectedIndexDesc.get !== 'function' ||
+        typeof selectedIndexDesc.set !== 'function'
+      ) {
+        return false;
+      }
+      const options = Array.from(optionsDesc.get.call(element));
+      for (const option of options) {
+        selectedDesc.set.call(option, false);
+      }
+      selectedIndexDesc.set.call(element, -1);
+      const remainingSelected = Array.from(optionsDesc.get.call(element)).some((option) =>
+        Boolean(selectedDesc.get.call(option)),
+      );
+      return !remainingSelected && selectedIndexDesc.get.call(element) === -1 && readNativeFieldValue(element) === '';
+    }
+    const desc = nativeValueDescriptor(element);
+    if (!desc || typeof desc.set !== 'function') return false;
+    desc.set.call(element, '');
+    return readNativeFieldValue(element) === '';
+  };
+  const isCardEntry = (element, said) => textEntry(element) && CARD_ENTRY.test(said) && !GIFT_CARD.test(said);
+  const isCredential = (element) =>
+    element instanceof HTMLInputElement &&
+    CREDENTIAL_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
+  const isMasked = (element) => element instanceof HTMLInputElement && element.type === 'password';
+  const isOneTimeCode = (element) =>
+    ONE_TIME_CODE_AC.test(element.getAttribute ? element.getAttribute('autocomplete') || '' : '');
+  const isTakeoverSecretField = (element, said, paymentFrame) =>
+    isMasked(element) ||
+    isCredential(element) ||
+    isCardEntry(element, said) ||
+    (paymentFrame && textEntry(element)) ||
+    (textEntry(element) && (isOneTimeCode(element) || TAKEOVER_SECRET_HINT.test(said)));
+`;
+
+const READ_SECRET_FIELD_VALUES_FN = `function (isTakeover, paymentFrame, ...fields) {
+  ${SHARED_FIELD_HELPERS_SOURCE}
+  const out = [];
+  for (const field of fields) {
+    if (!isField(field)) continue;
+    const fieldValues = readNativeFieldValues(field);
+    if (fieldValues.length === 0) continue;
+    const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
+    if (isTakeoverSecretField(field, said, isTakeover && paymentFrame)) {
+      for (const value of fieldValues) out.push(value);
+    }
+  }
+  return out;
+}`;
+
+const SCRUB_SECRET_FIELDS_FN = `function (paymentFrame, ...fields) {
+  ${SHARED_FIELD_HELPERS_SOURCE}
+  const values = [];
+  let clearedCount = 0;
+  let allCleared = true;
+  for (const field of fields) {
+    if (!isField(field)) continue;
+    const fieldValues = readNativeFieldValues(field);
+    if (fieldValues.length === 0) continue;
+    const said = [describe(field), labelsOf(field), labelledByOf(field)].filter(Boolean).join(' ');
+    if (!isTakeoverSecretField(field, said, paymentFrame)) continue;
+    for (const value of fieldValues) values.push(value);
+    if (clearNativeFieldValue(field)) {
+      clearedCount += 1;
+    } else {
+      allCleared = false;
+    }
+  }
+  return { values, clearedCount, allCleared };
+}`;
+
+function boundedSecretScan<T>(promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new ControlFactsUnavailableError()), SECRET_SCAN_TIMEOUT_MS);
+      timer.unref();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function openPiercedSessions(page: Page): Promise<CDPSession[]> {
+  const context = typeof page.context === 'function' ? page.context() : undefined;
+  if (!context || typeof context.newCDPSession !== 'function') {
+    throw new ControlFactsUnavailableError();
+  }
+  const sessions: CDPSession[] = [];
+  try {
+    const pageSession = await boundedSecretScan(context.newCDPSession(page));
+    sessions.push(pageSession);
+    if (typeof page.mainFrame === 'function') {
+      const mainFrame = page.mainFrame();
+      for (const frame of page.frames()) {
+        if (frame === mainFrame) continue;
+        if (typeof frame.isDetached === 'function' && frame.isDetached()) continue;
+        try {
+          const frameSession = await boundedSecretScan(context.newCDPSession(frame));
+          sessions.push(frameSession);
+        } catch (error) {
+          if (sharesTargetSession(error) || (typeof frame.isDetached === 'function' && frame.isDetached())) {
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
+    return sessions;
+  } catch {
+    await Promise.all(sessions.map((session) => session.detach().catch(() => undefined)));
+    throw new ControlFactsUnavailableError();
+  }
+}
+
+interface FrameInfo {
+  readonly url: string;
+  readonly parentId?: string;
+  readonly loaderId?: string;
+}
+
+function collectFrameMap(tree: PiercedFrameTree, out = new Map<string, FrameInfo>()): Map<string, FrameInfo> {
+  out.set(tree.frame.id, { url: tree.frame.url, parentId: tree.frame.parentId, loaderId: tree.frame.loaderId });
+  for (const child of tree.childFrames ?? []) collectFrameMap(child, out);
+  return out;
+}
+
+function collectFieldsByFrame(
+  root: PiercedDomNode,
+  rootFrameId: string,
+  includeSelect: boolean,
+): Map<string, number[]> {
+  const fieldsByFrame = new Map<string, number[]>();
+  const visit = (node: PiercedDomNode, frameId: string): void => {
+    const tag = (node.localName ?? node.nodeName ?? '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || (includeSelect && tag === 'select')) {
+      const list = fieldsByFrame.get(frameId) ?? [];
+      list.push(node.backendNodeId);
+      fieldsByFrame.set(frameId, list);
+    }
+    for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) visit(child, frameId);
+    if (node.contentDocument && node.frameId) visit(node.contentDocument, node.frameId);
+  };
+  visit(root, rootFrameId);
+  return fieldsByFrame;
+}
+
+function mayContainFieldNode(
+  node:
+    | {
+        readonly nodeType?: number;
+        readonly localName?: string;
+        readonly nodeName?: string;
+        readonly childNodeCount?: number;
+        readonly children?: readonly unknown[];
+        readonly shadowRoots?: readonly unknown[];
+      }
+    | undefined,
+): boolean {
+  if (!node) return true;
+  if (node.nodeType !== undefined && node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) {
+    return false;
+  }
+  const tag = (node.localName ?? node.nodeName ?? '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'iframe' || tag === 'frame') return true;
+  return (node.childNodeCount ?? 0) > 0 || (node.children?.length ?? 0) > 0 || (node.shadowRoots?.length ?? 0) > 0;
+}
+
+async function visitPiercedFields(
+  page: Page,
+  includeSelect: boolean,
+  objectGroupPrefix: string,
+  onFrame: (input: {
+    readonly session: CDPSession;
+    readonly executionContextId: number;
+    readonly inPaymentFrame: boolean;
+    readonly handed: readonly { readonly objectId: string }[];
+  }) => Promise<void>,
+  options?: { readonly verifyUnchanged?: boolean },
+): Promise<{ readonly unchanged: boolean }> {
+  const verifyUnchanged = options?.verifyUnchanged === true;
+  const objectGroup = `${objectGroupPrefix}-${randomUUID()}`;
+  const docIdentityBefore =
+    verifyUnchanged && typeof page.on === 'function' ? browserDocumentIdentity(page) : undefined;
+  const initialFrames = page.frames();
+  const initialFrameSet = verifyUnchanged && typeof page.mainFrame === 'function' ? new Set(initialFrames) : undefined;
+  const initialFrameCount = initialFrames.length;
+  const sessions = await openPiercedSessions(page);
+  let mutated = false;
+  const unsubscribers: Array<() => void> = [];
+  try {
+    if (verifyUnchanged) {
+      await Promise.all(
+        sessions.map(async (session) => {
+          if (typeof session.on !== 'function') return;
+          const onDocumentUpdated = (): void => {
+            mutated = true;
+          };
+          const onShadowRootPushed = (): void => {
+            mutated = true;
+          };
+          const onFrameAttached = (): void => {
+            mutated = true;
+          };
+          const onFrameNavigated = (): void => {
+            mutated = true;
+          };
+          const onChildNodeInserted = (event: {
+            readonly node?: {
+              readonly nodeType?: number;
+              readonly localName?: string;
+              readonly nodeName?: string;
+              readonly childNodeCount?: number;
+              readonly children?: readonly unknown[];
+              readonly shadowRoots?: readonly unknown[];
+            };
+          }): void => {
+            if (mayContainFieldNode(event.node)) mutated = true;
+          };
+          session.on('DOM.documentUpdated', onDocumentUpdated);
+          session.on('DOM.shadowRootPushed', onShadowRootPushed);
+          session.on('DOM.childNodeInserted', onChildNodeInserted);
+          session.on('Page.frameAttached', onFrameAttached);
+          session.on('Page.frameNavigated', onFrameNavigated);
+          unsubscribers.push(() => {
+            if (typeof session.off !== 'function') return;
+            session.off('DOM.documentUpdated', onDocumentUpdated);
+            session.off('DOM.shadowRootPushed', onShadowRootPushed);
+            session.off('DOM.childNodeInserted', onChildNodeInserted);
+            session.off('Page.frameAttached', onFrameAttached);
+            session.off('Page.frameNavigated', onFrameNavigated);
+          });
+          await Promise.all([
+            boundedSecretScan(session.send('DOM.enable')),
+            boundedSecretScan(session.send('Page.enable')),
+          ]);
+        }),
+      );
+    }
+
+    const snapshots = await Promise.all(
+      sessions.map(async (session) => {
+        const [{ frameTree }, { root }] = await Promise.all([
+          boundedSecretScan(session.send('Page.getFrameTree')),
+          boundedSecretScan(session.send('DOM.getDocument', { depth: -1, pierce: true })),
+        ]);
+        const typedTree = frameTree as unknown as PiercedFrameTree;
+        const typedRoot = root as unknown as PiercedDomNode;
+        const frames = collectFrameMap(typedTree);
+        const fieldsByFrame = collectFieldsByFrame(typedRoot, typedTree.frame.id, includeSelect);
+        return {
+          session,
+          frameTree: typedTree,
+          root: typedRoot,
+          frames,
+          fieldsByFrame,
+          fieldSets: new Map([...fieldsByFrame].map(([frameId, ids]) => [frameId, new Set(ids)])),
+        };
+      }),
+    );
+
+    const frameInfos = new Map<string, FrameInfo>();
+    for (const snapshot of snapshots) {
+      for (const [frameId, info] of snapshot.frames) frameInfos.set(frameId, info);
+    }
+
+    const isPaymentFrameChain = (frameId: string): boolean => {
+      const seen = new Set<string>();
+      let currentId: string | undefined = frameId;
+      while (currentId && !seen.has(currentId)) {
+        seen.add(currentId);
+        const info = frameInfos.get(currentId);
+        if (!info) break;
+        if (isPaymentFrameUrl(info.url)) return true;
+        currentId = info.parentId;
+      }
+      return false;
+    };
+
+    for (const { session, fieldsByFrame } of snapshots) {
+      for (const [frameId, backendNodeIds] of fieldsByFrame) {
+        if (backendNodeIds.length === 0) continue;
+        const world = await boundedSecretScan(
+          session.send('Page.createIsolatedWorld', { frameId, worldName: objectGroupPrefix }),
+        );
+        const handed: Array<{ objectId: string }> = [];
+        for (const backendNodeId of backendNodeIds) {
+          const { object } = await boundedSecretScan(
+            session.send('DOM.resolveNode', {
+              backendNodeId,
+              executionContextId: world.executionContextId,
+              objectGroup,
+            }),
+          );
+          if (!object.objectId) throw new ControlFactsUnavailableError();
+          handed.push({ objectId: object.objectId });
+        }
+        await onFrame({
+          session,
+          executionContextId: world.executionContextId,
+          inPaymentFrame: isPaymentFrameChain(frameId),
+          handed,
+        });
+      }
+    }
+
+    if (!verifyUnchanged) return { unchanged: true };
+
+    let unchanged = !mutated;
+    if (unchanged && docIdentityBefore !== undefined && browserDocumentIdentity(page) !== docIdentityBefore) {
+      unchanged = false;
+    }
+    if (unchanged) {
+      const currentFrames = page.frames();
+      if (initialFrameSet !== undefined) {
+        if (currentFrames.some((frame) => !initialFrameSet.has(frame))) unchanged = false;
+      } else if (currentFrames.length > initialFrameCount) {
+        unchanged = false;
+      }
+    }
+    if (unchanged) {
+      const postSnapshots = await Promise.all(
+        sessions.map(async (session) => {
+          const [{ frameTree }, { root }] = await Promise.all([
+            boundedSecretScan(session.send('Page.getFrameTree')),
+            boundedSecretScan(session.send('DOM.getDocument', { depth: -1, pierce: true })),
+          ]);
+          const typedTree = frameTree as unknown as PiercedFrameTree;
+          const typedRoot = root as unknown as PiercedDomNode;
+          return {
+            frames: collectFrameMap(typedTree),
+            fieldsByFrame: collectFieldsByFrame(typedRoot, typedTree.frame.id, includeSelect),
+          };
+        }),
+      );
+      if (mutated) unchanged = false;
+      for (let i = 0; unchanged && i < snapshots.length; i += 1) {
+        const before = snapshots[i]!;
+        const after = postSnapshots[i]!;
+        for (const [frameId, info] of after.frames) {
+          const beforeInfo = before.frames.get(frameId);
+          if (!beforeInfo || (beforeInfo.loaderId !== undefined && info.loaderId !== beforeInfo.loaderId)) {
+            unchanged = false;
+            break;
+          }
+        }
+        if (!unchanged) break;
+        for (const [frameId, backendNodeIds] of after.fieldsByFrame) {
+          const beforeSet = before.fieldSets.get(frameId);
+          if (!beforeSet || backendNodeIds.some((id) => !beforeSet.has(id))) {
+            unchanged = false;
+            break;
+          }
+        }
+      }
+    }
+    return { unchanged };
+  } catch {
+    throw new ControlFactsUnavailableError();
+  } finally {
+    for (const unsubscribe of unsubscribers) unsubscribe();
+    await Promise.all(
+      sessions.map(async (session) => {
+        await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => undefined);
+        await session.detach().catch(() => undefined);
+      }),
+    );
+  }
+}
+
+export async function readPageSecretValues(
+  page: Page,
+  options?: { readonly takeover?: boolean },
+): Promise<readonly string[]> {
+  const takeover = options?.takeover === true;
+  const context = typeof page.context === 'function' ? page.context() : undefined;
+  if (!context || typeof context.newCDPSession !== 'function') return [];
+  const values = new Set<string>();
+  await visitPiercedFields(
+    page,
+    takeover,
+    'gws-ea-secret-scan',
+    async ({ session, executionContextId, inPaymentFrame, handed }) => {
+      const result = await boundedSecretScan(
+        session.send('Runtime.callFunctionOn', {
+          executionContextId,
+          functionDeclaration: READ_SECRET_FIELD_VALUES_FN,
+          arguments: [{ value: takeover }, { value: takeover && inPaymentFrame }, ...handed],
+          returnByValue: true,
+        }),
+      );
+      const read: unknown = result.result.value;
+      if (result.exceptionDetails || !Array.isArray(read) || read.some((v) => typeof v !== 'string')) {
+        throw new ControlFactsUnavailableError();
+      }
+      for (const v of read as string[]) if (v) values.add(v);
+    },
+  );
+  return [...values];
+}
+
+/**
+ * Post-takeover isolated-world secret scrub: walks the pierced DOM (including closed shadow roots and selects)
+ * in every frame, reads non-empty sensitive fields via native getters, clears them via native setters, and
+ * verifies read-back emptiness. `allCleared` is true only when every targeted field is empty and no new fields,
+ * shadow roots, frames, or navigations occurred after the snapshot before scrubbing completed. Throws
+ * ControlFactsUnavailableError when any target or frame cannot be read.
+ */
+export async function scrubPageSecretFields(page: Page): Promise<SecretScrubResult> {
+  if (!page.frames().length) return { values: [], clearedCount: 0, allCleared: true };
+  const values = new Set<string>();
+  let clearedCount = 0;
+  let allCleared = true;
+  const { unchanged } = await visitPiercedFields(
+    page,
+    true,
+    'gws-ea-secret-scrub',
+    async ({ session, executionContextId, inPaymentFrame, handed }) => {
+      const result = await boundedSecretScan(
+        session.send('Runtime.callFunctionOn', {
+          executionContextId,
+          functionDeclaration: SCRUB_SECRET_FIELDS_FN,
+          arguments: [{ value: inPaymentFrame }, ...handed],
+          returnByValue: true,
+        }),
+      );
+      const raw: unknown = result.exceptionDetails ? undefined : result.result.value;
+      const parsed =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+      if (
+        !parsed ||
+        !Array.isArray(parsed.values) ||
+        parsed.values.some((v: unknown) => typeof v !== 'string') ||
+        typeof parsed.clearedCount !== 'number' ||
+        !Number.isInteger(parsed.clearedCount) ||
+        parsed.clearedCount < 0 ||
+        typeof parsed.allCleared !== 'boolean'
+      ) {
+        throw new ControlFactsUnavailableError();
+      }
+      for (const v of parsed.values as string[]) {
+        if (v) values.add(v);
+      }
+      clearedCount += parsed.clearedCount;
+      if (!parsed.allCleared) allCleared = false;
+    },
+    { verifyUnchanged: true },
+  );
+  if (!unchanged) allCleared = false;
+  return { values: [...values], clearedCount, allCleared };
+}
 
 interface SavedAccountName {
   /** Every spelling registered for the name; each matches in any case. */
@@ -326,7 +919,7 @@ export async function scrubTakeoverSecretInputs(page: Page): Promise<{
   let foundValues: readonly string[] = [];
 
   try {
-    const scrub = await scrubPageSecretFields(page);
+    const scrub = await pageSecretHooks.scrubPageSecretFields(page);
     foundValues = scrub.values;
     scrubbedCount = scrub.clearedCount;
     if (!scrub.allCleared) unreadableFrame = true;
@@ -554,10 +1147,12 @@ export function browserPageReplayUrl(page: Page): BrowserReplayUrl | undefined {
   return new URL(raw).href as BrowserReplayUrl;
 }
 
+export const pageSecretHooks = { readPageSecretValues, scrubPageSecretFields };
+
 /** Registers each secret field's value for redaction and taints the current documents; true when it found one. */
 export async function collectSecretFields(page: Page, options?: { readonly takeover?: boolean }): Promise<boolean> {
   if (!page.frames().length) return false;
-  const values = await readPageSecretValues(page, options);
+  const values = await pageSecretHooks.readPageSecretValues(page, options);
   if (values.length === 0) return false;
   const state = stateFor(page);
   for (const value of values) {

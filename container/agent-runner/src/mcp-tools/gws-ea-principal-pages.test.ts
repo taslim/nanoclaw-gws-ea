@@ -57,7 +57,7 @@ it("says what each of the host's answers means and that the link goes only to th
     'unavailable',
     'try again later',
     'send that exact link to the principal',
-    'Only main gets home and connections',
+    'Only main gets home, connections, and browser',
     'Never ask for passwords, tokens or client secrets in chat',
   ])
     expect(principalPage.tool.description).toContain(meaning);

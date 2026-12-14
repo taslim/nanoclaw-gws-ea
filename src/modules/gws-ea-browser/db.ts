@@ -6,7 +6,7 @@ import type { DbDriver } from '../../db/driver.js';
 import type { Session } from '../../types.js';
 import { getBrowserAgentGroupId } from '../gws-ea-profile/db.js';
 import { errandSource, hasBrowserAccess } from './access.js';
-import type { PurchaseBounds } from './fingerprint.js';
+import { hasCancelRequested } from './errands.js';
 import { ACTIVE_PAYMENT_INTENT_STATES_SQL } from './payment-intent-store.js';
 
 export interface BrowserJob {
@@ -15,6 +15,7 @@ export interface BrowserJob {
   browser_session_id: string;
   source_agent_group_id: string;
   cancelled: number;
+  cancel_requested?: number;
   created_at: string;
   updated_at: string;
 }
@@ -36,11 +37,34 @@ export interface BrowserRequest {
   delivered_at: string | null;
 }
 
+interface ErrandSummaryRow {
+  id: string;
+  thread_id: string;
+  browser_session_id: string | null;
+  source_agent_group_id: string;
+  controller: string;
+  latest_facts_json: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toBrowserJob(row: ErrandSummaryRow): BrowserJob {
+  return {
+    id: row.id,
+    thread_id: row.thread_id,
+    browser_session_id: row.browser_session_id ?? '',
+    source_agent_group_id: row.source_agent_group_id,
+    cancelled: row.controller === 'cancelled' ? 1 : 0,
+    cancel_requested: hasCancelRequested(row.latest_facts_json) ? 1 : 0,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 export function browserRequestId(sessionId: string, requestId: string): string {
   return `browser-${createHash('sha256').update(`${sessionId}\0${requestId}`).digest('hex')}`;
 }
 
-/** May join the purchase authority transaction. The caller commits before pressing. */
 export async function markBrowserRequestCommitStarted(
   db: DbDriver,
   id: string,
@@ -57,108 +81,104 @@ export async function markBrowserRequestCommitStarted(
 export class BrowserStore {
   constructor(readonly db: DbDriver = getDb()) {}
 
-  getJob(id: string): Promise<BrowserJob | undefined> {
-    return this.db.get<BrowserJob>('SELECT * FROM gws_ea_browser_jobs WHERE id = ?', id);
+  async getJob(id: string): Promise<BrowserJob | undefined> {
+    if (!(await this.db.hasTable('gws_ea_browser_errands'))) return undefined;
+    const row = await this.db.get<ErrandSummaryRow>(
+      'SELECT id, thread_id, browser_session_id, source_agent_group_id, controller, latest_facts_json, created_at, updated_at FROM gws_ea_browser_errands WHERE id = ?',
+      id,
+    );
+    return row ? toBrowserJob(row) : undefined;
   }
 
   async hasCheckoutPageHold(jobId: string): Promise<boolean> {
-    if (
-      await this.db.get<{ present: number }>(
-        `SELECT 1 AS present FROM gws_ea_browser_purchase_cards WHERE job_id = ? AND status = 'open'
-       UNION ALL SELECT 1 AS present FROM gws_ea_browser_authorities
-       WHERE job_id = ? AND kind = 'checkout' AND state IN ('live','committing') LIMIT 1`,
-        jobId,
-        jobId,
-      )
-    )
-      return true;
-    if (await this.db.hasTable('gws_ea_browser_payment_intents')) {
-      return Boolean(
-        await this.db.get<{ present: number }>(
-          `SELECT 1 AS present FROM gws_ea_browser_payment_intents
-           WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
-           LIMIT 1`,
-          jobId,
-        ),
-      );
-    }
-    return false;
-  }
-
-  /** Keeps a job's page alive during an active takeover and its post-handback or post-expiry wake grace. */
-  async hasTakeoverPageHold(jobId: string, now = new Date()): Promise<boolean> {
-    if (!(await this.db.hasTable('gws_ea_browser_challenge_stops'))) return false;
+    if (!(await this.db.hasTable('gws_ea_browser_payment_intents'))) return false;
     return Boolean(
       await this.db.get<{ present: number }>(
-        `SELECT 1 AS present
-         FROM gws_ea_browser_challenge_stops s
-         JOIN gws_ea_browser_jobs j ON j.id = s.job_id
-         WHERE s.job_id = ?
-           AND j.cancelled = 0
-           AND (
-             s.status = 'active'
-             OR (s.status IN ('handed_back', 'expired') AND s.grace_until IS NOT NULL AND s.grace_until > ?)
-           )
+        `SELECT 1 AS present FROM gws_ea_browser_payment_intents
+         WHERE job_id = ? AND state IN (${ACTIVE_PAYMENT_INTENT_STATES_SQL})
          LIMIT 1`,
         jobId,
-        now.toISOString(),
       ),
     );
   }
 
-  /** The delegator's recorded reservation scope; it grants no financial authority. */
-  async reservationBounds(jobId: string): Promise<PurchaseBounds['reservation']> {
-    const row = await this.db.get<{ bounds_json: string }>(
-      'SELECT bounds_json FROM gws_ea_browser_reservation_bounds WHERE job_id = ?',
-      jobId,
-    );
-    return row ? (JSON.parse(row.bounds_json) as NonNullable<PurchaseBounds['reservation']>) : undefined;
-  }
-
-  /** The live job of an errand from a group that may use the browser; its row is created on first use. */
-  async jobForSession(session: Session, create = true): Promise<BrowserJob | undefined> {
-    return (await hasBrowserAccess(errandSource(session.thread_id))) ? this.errandJob(session, create) : undefined;
-  }
-
-  /**
-   * The live job of a browser errand, whichever group opened it: the host
-   * cancels the errands of a group whose access ended through this.
-   */
-  async errandJob(session: Session, create = true): Promise<BrowserJob | undefined> {
-    const thread = session.thread_id;
-    const source = errandSource(thread);
+  private async isEligibleBrowserSession(session: Session): Promise<boolean> {
     if (
-      thread === null ||
-      source === undefined ||
+      session.thread_id === null ||
       session.agent_group_id !== (await getBrowserAgentGroupId()) ||
       session.status !== 'active' ||
       session.messaging_group_id !== null
-    )
-      return undefined;
+    ) {
+      return false;
+    }
     const current = await this.db.get<Session>('SELECT * FROM sessions WHERE id = ?', session.id);
-    if (
-      !current ||
-      current.status !== 'active' ||
-      current.agent_group_id !== session.agent_group_id ||
-      current.thread_id !== thread ||
-      current.messaging_group_id !== null
-    )
-      return undefined;
-    if (create) {
+    return Boolean(
+      current &&
+      current.status === 'active' &&
+      current.agent_group_id === session.agent_group_id &&
+      current.thread_id === session.thread_id &&
+      current.messaging_group_id === null,
+    );
+  }
+
+  /** The live job of an errand from a group that may use the browser. */
+  async jobForSession(session: Session, create = true): Promise<BrowserJob | undefined> {
+    if (!(await this.isEligibleBrowserSession(session))) return undefined;
+    if (session.thread_id && (await this.db.hasTable('gws_ea_browser_errands'))) {
+      const errand = await this.db.get<ErrandSummaryRow>(
+        'SELECT id, thread_id, browser_session_id, source_agent_group_id, controller, latest_facts_json, created_at, updated_at FROM gws_ea_browser_errands WHERE thread_id = ?',
+        session.thread_id,
+      );
+      if (errand) {
+        if (!(await hasBrowserAccess(errand.source_agent_group_id))) return undefined;
+        if (errand.controller === 'cancelled' || errand.controller === 'completed') return undefined;
+        if (errand.browser_session_id !== null && errand.browser_session_id !== session.id) return undefined;
+        return { ...toBrowserJob(errand), browser_session_id: session.id };
+      }
+    }
+    return (await hasBrowserAccess(errandSource(session.thread_id)))
+      ? this.errandJobForEligibleSession(session, create)
+      : undefined;
+  }
+
+  async errandJob(session: Session, create = true): Promise<BrowserJob | undefined> {
+    if (!(await this.isEligibleBrowserSession(session))) return undefined;
+    return this.errandJobForEligibleSession(session, create);
+  }
+
+  private async errandJobForEligibleSession(session: Session, create: boolean): Promise<BrowserJob | undefined> {
+    const thread = session.thread_id;
+    const source = errandSource(thread);
+    if (thread === null || source === undefined) return undefined;
+    if (create && (await this.db.hasTable('gws_ea_browser_errands'))) {
       const now = new Date().toISOString();
       await this.db.run(
-        `INSERT INTO gws_ea_browser_jobs(id,thread_id,browser_session_id,source_agent_group_id,created_at,updated_at)
-         VALUES(?,?,?,?,?,?) ON CONFLICT(thread_id) DO NOTHING`,
+        `INSERT INTO gws_ea_browser_errands (
+           id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+           title, goal, identity_context, mandate_json, mandate_revision,
+           controller, control_epoch, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, NULL, ?, ?, 'assistant', ?, 1, 'agent', 1, ?, ?)
+         ON CONFLICT(thread_id) DO NOTHING`,
         thread,
         thread,
         session.id,
         source,
+        'Browser errand',
+        'Complete browser errand',
+        JSON.stringify({ spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] }),
         now,
         now,
       );
     }
-    const job = await this.getJob(thread);
-    return job?.browser_session_id === session.id && job.cancelled === 0 ? job : undefined;
+    const row = (await this.db.hasTable('gws_ea_browser_errands'))
+      ? await this.db.get<ErrandSummaryRow>(
+          'SELECT id, thread_id, browser_session_id, source_agent_group_id, controller, latest_facts_json, created_at, updated_at FROM gws_ea_browser_errands WHERE thread_id = ?',
+          thread,
+        )
+      : undefined;
+    if (!row || row.controller === 'cancelled' || row.controller === 'completed') return undefined;
+    if (row.browser_session_id !== null && row.browser_session_id !== session.id) return undefined;
+    return { ...toBrowserJob(row), browser_session_id: session.id };
   }
 
   async accept(
@@ -172,7 +192,7 @@ export class BrowserStore {
   ): Promise<boolean> {
     return this.db.transaction(async () => {
       const current = await this.getJob(job.id);
-      if (!current || current.cancelled) throw new Error('Browser job is cancelled');
+      if (!current || current.cancelled || current.cancel_requested) throw new Error('Browser job is cancelled');
       const at = new Date().toISOString();
       const result =
         controlEpoch === undefined
@@ -201,7 +221,9 @@ export class BrowserStore {
               controlEpoch,
               at,
             );
-      if (result.changes) await this.db.run('UPDATE gws_ea_browser_jobs SET updated_at = ? WHERE id = ?', at, job.id);
+      if (result.changes) {
+        await this.db.run('UPDATE gws_ea_browser_errands SET updated_at = ? WHERE id = ?', at, job.id);
+      }
       return result.changes > 0;
     });
   }
