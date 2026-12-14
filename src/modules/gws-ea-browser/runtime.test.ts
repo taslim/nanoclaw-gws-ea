@@ -398,4 +398,91 @@ describe('BrowserRuntime page lookup and stop disconnect notifications', () => {
     releaseOtherActivity();
     await otherActivity;
   });
+
+  it('bounds applyChromeContextPolicy commands and completes shutdown when Chrome hangs on a guest policy call', async () => {
+    // Direct unit check: applyChromeContextPolicy enforces timeoutMs on hung CDP commands.
+    const hungSession = {
+      send: vi.fn(() => new Promise<never>(() => undefined)),
+    } as unknown as connection.ChromeConnection['session'];
+    await expect(connection.applyChromeContextPolicy(hungSession, 'ctx-hung', { timeoutMs: 25 })).rejects.toThrow(
+      'Chrome context policy command timed out',
+    );
+
+    // End-to-end runtime check: shutdown() aborts a hung guest policy command and reaches Chrome + proxy cleanup.
+    let markPolicySent!: () => void;
+    const policySent = new Promise<void>((resolve) => {
+      markPolicySent = resolve;
+    });
+    const connectionClose = vi.fn(async () => undefined);
+    const contextClose = vi.fn(async () => undefined);
+
+    vi.spyOn(chrome, 'prepareChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'retireChromeProfile').mockResolvedValue();
+    vi.spyOn(chrome, 'spawnChrome').mockImplementation(async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        exitCode: null,
+        signalCode: null,
+      });
+      return { child, debuggerPort: 45679 } as unknown as chrome.OwnedChrome;
+    });
+    vi.spyOn(chrome, 'stopChrome').mockResolvedValue();
+    vi.spyOn(connection, 'verifyChromePolicy').mockResolvedValue();
+    vi.spyOn(connection, 'connectChrome').mockImplementation(async (owned) => {
+      const events = new EventEmitter();
+      let connected = true;
+      const contextIds = ['default'];
+      return {
+        child: owned.child,
+        debuggerPort: owned.debuggerPort,
+        session: {
+          send: (method: string) => {
+            if (method === 'Target.getBrowserContexts') {
+              return Promise.resolve({ browserContextIds: [...contextIds] });
+            }
+            if (method === 'Browser.setPermission') {
+              markPolicySent();
+              return new Promise<never>(() => undefined);
+            }
+            return Promise.resolve({});
+          },
+        },
+        browser: Object.assign(events, {
+          isConnected: () => connected,
+          version: () => 'fixture',
+          newContext: async () => {
+            contextIds.push('guest-ctx-hung');
+            return { close: contextClose, addInitScript: async () => undefined };
+          },
+        }),
+        close: async () => {
+          await connectionClose();
+          connected = false;
+          events.emit('disconnected');
+        },
+      } as unknown as connection.ChromeConnection;
+    });
+    vi.spyOn(connection, 'createBackgroundPage').mockImplementation(async () => {
+      const pageEvents = new EventEmitter();
+      let closed = false;
+      return Object.assign(pageEvents, {
+        isClosed: () => closed,
+        async close() {
+          closed = true;
+          pageEvents.emit('close');
+        },
+      }) as unknown as Page;
+    });
+
+    const creating = runtime.pageForErrand('errand-hung-policy', 'guest');
+    const creatingRejection = expect(creating).rejects.toThrow();
+    await policySent;
+
+    await runtime.shutdown();
+    await creatingRejection;
+
+    expect(contextClose).toHaveBeenCalledOnce();
+    expect(connectionClose).toHaveBeenCalledOnce();
+    expect(runtime.state().proxy.state).toBe('stopped');
+  });
 });
