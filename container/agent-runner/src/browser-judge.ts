@@ -394,9 +394,27 @@ export class WarmJudgePool {
   }> {
     if (this.closed) throw new Error('WarmJudgePool closed');
     if (options.signal?.aborted) throw new Error('expired');
+    const deadline =
+      typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+        ? Date.now() + options.timeoutMs
+        : undefined;
     const raceWithBudget = async <T>(work: Promise<T>, onLate?: (value: T) => void): Promise<T> => {
-      const hasTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs);
-      if (!hasTimeout && !options.signal) return work;
+      if (options.signal?.aborted) {
+        void work.then(
+          (value) => onLate?.(value),
+          () => undefined,
+        );
+        throw new Error('expired');
+      }
+      const remainingMs = deadline === undefined ? undefined : deadline - Date.now();
+      if (remainingMs !== undefined && remainingMs <= 0) {
+        void work.then(
+          (value) => onLate?.(value),
+          () => undefined,
+        );
+        throw new Error('expired');
+      }
+      if (remainingMs === undefined && !options.signal) return work;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       const lateWork = work.then(
@@ -420,8 +438,8 @@ export class WarmJudgePool {
           };
           const onAbort = (): void => finish(() => reject(new Error('expired')));
           options.signal?.addEventListener('abort', onAbort, { once: true });
-          if (hasTimeout) {
-            timer = setTimeout(() => finish(() => reject(new Error('expired'))), Math.max(1, options.timeoutMs!));
+          if (remainingMs !== undefined) {
+            timer = setTimeout(() => finish(() => reject(new Error('expired'))), Math.max(1, remainingMs));
           }
           void lateWork.then(
             (value) => finish(() => resolve(value)),
@@ -452,6 +470,7 @@ export class WarmJudgePool {
     }
     if (this.closed) throw new Error('WarmJudgePool closed');
     if (options.signal?.aborted) throw new Error('expired');
+    if (deadline !== undefined && deadline - Date.now() <= 0) throw new Error('expired');
     const query = await raceWithBudget(this.createWarm(), (lateQuery) => lateQuery.close());
     if (this.closed) {
       query.close();

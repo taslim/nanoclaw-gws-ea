@@ -281,7 +281,7 @@ export async function readBrowserJob(thread: string, store = new BrowserStore())
 }
 
 export interface BrowserJobCancellation {
-  readonly status: 'cancelled' | 'already_cancelled' | 'in_progress';
+  readonly status: 'cancelled' | 'already_cancelled' | 'already_completed' | 'in_progress';
   readonly thread: string;
   readonly job: BrowserJob;
   readonly waitingJobs: readonly string[];
@@ -314,6 +314,12 @@ export async function cancelBrowserJobInTransaction(
   const job = await resolveBrowserJob(thread, store, owner);
   if (!job) throw invalidArgs('No delegated browser job exists for that thread.');
   if (job.cancelled) return { status: 'already_cancelled', thread, job, waitingJobs: [] };
+  if (await store.db.hasTable('gws_ea_browser_errands')) {
+    const existingErrand = await new ErrandControlCoordinator(store.db).getErrand(job.id);
+    if (existingErrand?.controller === 'completed') {
+      return { status: 'already_completed', thread, job, waitingJobs: [] };
+    }
+  }
   const revokingPaymentIntents: PaymentIntentRow[] = [];
   const withdrawnCards: PendingApproval[] = [];
   if (await store.db.hasTable('gws_ea_browser_payment_intents')) {
@@ -378,6 +384,7 @@ export async function cancelBrowserJobInTransaction(
     });
     if (cancelledErrand.ok) {
       releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
+      withdrawnCards.push(...cancelledErrand.withdrawnSettleApprovals);
     }
   }
   const leaseWaitingJobs = await new SiteLeaseStore(store.db).release(job.id);
@@ -458,14 +465,21 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
   const result = await db.transaction(async (): Promise<BrowserJobCancellation | undefined> => {
     if (!(await db.hasTable('gws_ea_browser_errands'))) return undefined;
     const errand = await new ErrandControlCoordinator(db).getErrand(jobId);
-    if (!errand || errand.controller === 'cancelled' || (await unresolvedWork(db, jobId))) return undefined;
+    if (
+      !errand ||
+      errand.controller === 'cancelled' ||
+      errand.controller === 'completed' ||
+      (await unresolvedWork(db, jobId))
+    )
+      return undefined;
     if (!hasCancelRequested(errand.latest_facts_json)) return undefined;
     const cancelledErrand = await new ErrandControlCoordinator(db).cancelErrand({
       errandId: jobId,
       callerAgentGroupId: errand.source_agent_group_id,
       isPrincipal: true,
     });
-    const releasedErrandWaiters = cancelledErrand.ok ? cancelledErrand.releasedWaitingErrandIds : [];
+    if (!cancelledErrand.ok || cancelledErrand.errand.controller !== 'cancelled') return undefined;
+    const releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
     const releasedLeases = await new SiteLeaseStore(db).release(jobId);
     const job = errandAsBrowserJob(errand);
     return {
@@ -473,6 +487,9 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
       thread: job.thread_id,
       job: { ...job, cancelled: 1 },
       waitingJobs: [...new Set([...releasedLeases, ...releasedErrandWaiters])],
+      ...(cancelledErrand.withdrawnSettleApprovals.length > 0
+        ? { withdrawnCards: cancelledErrand.withdrawnSettleApprovals }
+        : {}),
     };
   });
   if (result) await finishBrowserJobCancellation(result, queue);

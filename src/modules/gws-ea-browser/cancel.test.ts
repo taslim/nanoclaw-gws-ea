@@ -13,12 +13,39 @@ const root = await vi.hoisted(async () => {
 vi.mock('../../config.js', async (original) => ({
   ...(await original<typeof import('../../config.js')>()),
   DATA_DIR: root,
+  GROUPS_DIR: `${root}/groups`,
 }));
-import { closeDb, createAgentGroup, createPendingApproval, getDb, initTestDb, runMigrations } from '../../db/index.js';
-import { resolveSystemSession } from '../../session-manager.js';
-import type { Session } from '../../types.js';
+import {
+  closeDb,
+  createAgentGroup,
+  createMessagingGroup,
+  createPendingApproval,
+  getDb,
+  initTestDb,
+  runMigrations,
+} from '../../db/index.js';
+import { getDeliveryAdapter, setDeliveryAdapter } from '../../delivery.js';
+import { resolveSystemSession, sessionDir } from '../../session-manager.js';
+import type { PendingApproval, Session } from '../../types.js';
+import { getApprovalHandler } from '../approvals/primitive.js';
 import '../gws-ea-profile/index.js';
+import { bindVerifiedPrincipalUser } from '../gws-ea-profile/db.js';
+import { upsertUser } from '../permissions/db/users.js';
+import { upsertUserDm } from '../permissions/db/user-dms.js';
 import './index.js';
+import * as credentialOps from './credential-operations.js';
+import {
+  SETTLE_HOLD_APPROVAL_ACTION,
+  applyPrincipalHoldSettlement,
+  configureBrowserDelegateHooks,
+  handleErrandReport,
+  handleManageBrowserErrand,
+  handleRequestPrincipal,
+  handleSettleBrowserHold,
+  handleStartBrowserErrand,
+} from './delegate.js';
+import { ErrandControlCoordinator, hasCancelRequested } from './errands.js';
+import { PaymentIntentStore } from './payment-intent-store.js';
 import { BrowserStore } from './db.js';
 import {
   browserDelegateGuard,
@@ -325,21 +352,23 @@ describe('an explicitly granted second agent group', () => {
   });
 
   it('isolates main and granted group jobs, manages its own jobs, and grants logins page access', async () => {
-    expect((await readBrowserJob(mainThread))?.job.source_agent_group_id).toBe('main');
-    expect((await readBrowserJob(researchThread))?.job.source_agent_group_id).toBe('research');
-    for (const [from, thread] of [
-      [main, researchThread],
-      [research, mainThread],
+    const mainJob = (await readBrowserJob(mainThread))!.job;
+    const researchJob = (await readBrowserJob(researchThread))!.job;
+    expect(mainJob.source_agent_group_id).toBe('main');
+    expect(researchJob.source_agent_group_id).toBe('research');
+    for (const [from, errandId] of [
+      [main, researchJob.id],
+      [research, mainJob.id],
     ] as const) {
-      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: thread, operation: 'cancel' }))).toBe(
+      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: errandId, operation: 'cancel' }))).toBe(
         'You can manage only browser errands started by your own agent group.',
       );
-      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: thread, operation: 'read' }))).toBe(
+      expect(refusal(await send(from, 'manage_browser_errand', { errand_id: errandId, operation: 'read' }))).toBe(
         'You can manage only browser errands started by your own agent group.',
       );
     }
     expect(
-      await send(research, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' }),
+      await send(research, 'manage_browser_errand', { errand_id: researchJob.id, operation: 'cancel' }),
     ).toMatchObject({
       ok: true,
       data: { status: 'cancelled' },
@@ -377,22 +406,22 @@ describe('an explicitly granted second agent group', () => {
     });
     vi.mocked(browserAvailability).mockResolvedValue({ available: false, reason: 'chrome-missing' });
 
-    expect(refusal(await send(main, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' }))).toBe(
+    expect(refusal(await send(main, 'manage_browser_errand', { errand_id: job.id, operation: 'cancel' }))).toBe(
       'You can manage only browser errands started by your own agent group.',
     );
-    expect(
-      refusal(await send(other, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
-    ).toMatch(/browser access|errands/u);
-    expect(
-      refusal(await send(session, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
-    ).toMatch(/browser access|errands/u);
+    expect(refusal(await send(other, 'manage_browser_errand', { errand_id: job.id, operation: 'cancel' }))).toMatch(
+      /browser access|errands/u,
+    );
+    expect(refusal(await send(session, 'manage_browser_errand', { errand_id: job.id, operation: 'cancel' }))).toMatch(
+      /browser access|errands/u,
+    );
     await configureBrowserAccess(`${root}/browser`, []);
-    expect(
-      refusal(await send(research, 'manage_browser_errand', { errand_id: researchThread, operation: 'cancel' })),
-    ).toMatch(/browser access|errands/u);
+    expect(refusal(await send(research, 'manage_browser_errand', { errand_id: job.id, operation: 'cancel' }))).toMatch(
+      /browser access|errands/u,
+    );
     await configureBrowserAccess(`${root}/browser`, ['research']);
     const cancelled = await send(research, 'manage_browser_errand', {
-      errand_id: researchThread,
+      errand_id: job.id,
       operation: 'cancel',
     });
     expect(refusal(cancelled)).toBeUndefined();
@@ -414,5 +443,420 @@ describe('an explicitly granted second agent group', () => {
         payload: {},
       }),
     ).toMatchObject({ effect: 'deny' });
+  });
+});
+
+describe('errand delegation, cancellation, and hold settlement invariants', () => {
+  let mainSession: Session;
+  let researchSession: Session;
+  const prevAdapter = { current: getDeliveryAdapter() };
+
+  async function seedPrincipal(userId: string, platformId: string): Promise<void> {
+    const now = new Date().toISOString();
+    await upsertUser({ id: userId, kind: 'human', display_name: userId, created_at: now });
+    await createMessagingGroup({
+      id: `dm-${platformId}`,
+      channel_type: 'slack',
+      platform_id: platformId,
+      name: `DM ${platformId}`,
+      is_group: 0,
+      unknown_sender_policy: 'strict',
+      created_at: now,
+    });
+    await upsertUserDm({
+      user_id: userId,
+      channel_type: 'slack',
+      messaging_group_id: `dm-${platformId}`,
+      resolved_at: now,
+    });
+    await bindVerifiedPrincipalUser(userId, now);
+  }
+
+  beforeEach(async () => {
+    const file = `${root}/browser`;
+    fs.mkdirSync(file, { recursive: true, mode: 0o700 });
+    await createAgentGroup({
+      id: 'research',
+      name: 'research',
+      folder: 'research',
+      agent_provider: null,
+      created_at: new Date().toISOString(),
+    });
+    await configureBrowserAccess(file, ['research']);
+    mainSession = (await resolveSystemSession('main', 'system:test:delegate-main')).session;
+    researchSession = (await resolveSystemSession('research', 'system:test:delegate-research')).session;
+    await seedPrincipal('slack:U_PRINCIPAL_1', 'D_PRINCIPAL_1');
+    prevAdapter.current = getDeliveryAdapter();
+    let msgCount = 0;
+    setDeliveryAdapter({ deliver: vi.fn(async () => `card-msg-${++msgCount}`) });
+    configureBrowserDelegateHooks({ wakeSession: async () => true });
+  });
+
+  afterEach(() => {
+    configureBrowserDelegateHooks({});
+    if (prevAdapter.current) setDeliveryAdapter(prevAdapter.current);
+  });
+
+  it('preserves cancel_requested across agent reports and never cancels a completed errand', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Deferred cancel check',
+        goal: 'Check hotel availability',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const errand = (await coordinator.getErrand(errandId))!;
+    const browserSession = (await getSession(errand.browser_session_id!))!;
+
+    const prepared = await credentialAttempts.prepareSignup({
+      jobId: errandId,
+      origin: 'https://accounts.hotel.example',
+      username: 'juno@hotel.example',
+    });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    await credentialAttempts.disclose(prepared.attempt.id, {
+      jobId: errandId,
+      origin: 'https://accounts.hotel.example',
+    });
+
+    expect(await cancelBrowserJob(errand.thread_id)).toMatchObject({ status: 'in_progress' });
+    expect(hasCancelRequested((await coordinator.getErrand(errandId))!.latest_facts_json)).toBe(true);
+
+    // Subsequent agent report (even trying to clear cancel_requested) preserves cancel_requested: true.
+    await handleErrandReport(
+      {
+        status: 'update',
+        summary: 'Still processing verification.',
+        facts: { step: 2, cancel_requested: false },
+      },
+      browserSession,
+    );
+    const afterUpdate = (await coordinator.getErrand(errandId))!;
+    expect(hasCancelRequested(afterUpdate.latest_facts_json)).toBe(true);
+    expect(JSON.parse(afterUpdate.latest_facts_json!)).toMatchObject({ step: 2, cancel_requested: true });
+
+    // Completing the errand preserves cancel_requested, blocks finishRequestedCancellation, and refuses manage cancel.
+    await handleErrandReport(
+      { status: 'completed', summary: 'Finished.', facts: { confirmation: 'CONF-1' } },
+      browserSession,
+    );
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('completed');
+    expect(hasCancelRequested((await coordinator.getErrand(errandId))!.latest_facts_json)).toBe(true);
+
+    await credentialAttempts.markUnknown(prepared.attempt.id);
+    await credentialAttempts.markRejected(prepared.attempt.id);
+    const closedJobs: string[] = [];
+    const queue = createBrowserQueue(new BrowserStore(), {
+      pageForJob: async () => {
+        throw new Error('unused');
+      },
+      connection: async () => {
+        throw new Error('unused');
+      },
+      closeJob: async (id) => {
+        closedJobs.push(id);
+      },
+      withActivity: <T>(op: () => Promise<T>): Promise<T> => op(),
+      onDisconnected: () => () => undefined,
+    });
+    await finishRequestedCancellation(errandId, queue);
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('completed');
+    expect(closedJobs).toEqual([]);
+
+    expect(await cancelBrowserJob(errand.thread_id)).toMatchObject({ status: 'already_completed' });
+    await expect(handleManageBrowserErrand({ errand_id: errandId, operation: 'cancel' }, mainSession)).rejects.toThrow(
+      /completed/iu,
+    );
+  });
+
+  it('passes errand.id for release_credential_hold and allows main to release orphaned holds without an errand row', async () => {
+    const spy = vi
+      .spyOn(credentialOps, 'credentialAuthorityRequest')
+      .mockResolvedValue({ status: 'awaiting_principal' });
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Credential release test',
+        goal: 'Sign up',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      researchSession,
+    );
+    const errandId = String(started.errand_id);
+
+    // Existing errand: passes errand.id (NOT thread_id).
+    await handleSettleBrowserHold(
+      { errand_id: errandId, disposition: 'release_credential_hold', hold_id: 'ca-live-1' },
+      researchSession,
+    );
+    expect(spy).toHaveBeenLastCalledWith(
+      { thread: errandId, operation: 'release', authority: 'ca-live-1' },
+      researchSession,
+    );
+
+    // Missing/deleted errand (orphaned hold): non-main is forbidden; main passes through even with omitted errand_id.
+    await expect(
+      handleSettleBrowserHold(
+        { errand_id: 'errand-deleted-1', disposition: 'release_credential_hold', hold_id: 'ca-orphan-1' },
+        researchSession,
+      ),
+    ).rejects.toThrow(/owner or main/iu);
+    await handleSettleBrowserHold({ disposition: 'release_credential_hold', hold_id: 'ca-orphan-1' }, mainSession);
+    expect(spy).toHaveBeenLastCalledWith({ thread: '', operation: 'release', authority: 'ca-orphan-1' }, mainSession);
+  });
+
+  it('rejects prototype property names in request_principal and reports missing_files from errand_report', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'File and kind validation',
+        goal: 'Validate attachments and decision kinds',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const errand = (await new ErrandControlCoordinator(getDb()).getErrand(errandId))!;
+    const browserSession = (await getSession(errand.browser_session_id!))!;
+
+    await expect(
+      handleRequestPrincipal({ kind: 'toString', title: 'Bad kind', summary: 'Prototype key' }, browserSession),
+    ).rejects.toThrow(/kind must be/iu);
+    await expect(
+      handleRequestPrincipal({ kind: 'constructor', title: 'Bad kind', summary: 'Prototype key' }, browserSession),
+    ).rejects.toThrow(/kind must be/iu);
+
+    const reqId = 'report-req-1';
+    const outboxDir = `${sessionDir(browserSession.agent_group_id, browserSession.id)}/outbox/${reqId}`;
+    fs.mkdirSync(outboxDir, { recursive: true });
+    fs.writeFileSync(`${outboxDir}/ok.txt`, 'verified-attachment');
+
+    const reported = await handleErrandReport(
+      {
+        status: 'update',
+        summary: 'Attached one good file and one missing file.',
+        files: ['ok.txt', 'missing.txt'],
+      },
+      browserSession,
+      reqId,
+    );
+    expect(reported).toMatchObject({
+      status: 'recorded',
+      errand_id: errandId,
+      report_status: 'update',
+      missing_files: ['missing.txt'],
+    });
+  });
+
+  it('rejects stale receipts from earlier attempts during email-backed hold settlement', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Receipt attempt binding',
+        goal: 'Verify receipt proof binding',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'book'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const firstUnknown = await coordinator.markEffectUnknown(errandId, 'first_attempt');
+    if (!firstUnknown.ok) throw new Error('expected first unknown');
+    const firstAttemptId = firstUnknown.errand.effect_attempt_id!;
+
+    const now = new Date().toISOString();
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, proof_attempt_id, created_at
+       ) VALUES
+         ('rcpt-old', ?, 'matched', 'gm-old', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Old order', ?, 'Old', ?, ?),
+         ('rcpt-unproven', ?, 'matched', 'gm-unproven', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Declined', ?, 'Declined', NULL, ?)`,
+      errandId,
+      now,
+      firstAttemptId,
+      now,
+      errandId,
+      now,
+      now,
+    );
+
+    // Clear first attempt and enter a second unknown attempt.
+    await coordinator.disposeUnknownEffect(errandId, firstUnknown.errand.control_epoch, 'did_not_submit');
+    const secondUnknown = await coordinator.markEffectUnknown(errandId, 'second_attempt');
+    if (!secondUnknown.ok) throw new Error('expected second unknown');
+    const secondAttemptId = secondUnknown.errand.effect_attempt_id!;
+    expect(secondAttemptId).not.toBe(firstAttemptId);
+
+    await expect(
+      handleSettleBrowserHold(
+        { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-old' },
+        mainSession,
+      ),
+    ).rejects.toThrow(/current unknown attempt/iu);
+    await expect(
+      handleSettleBrowserHold(
+        { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-unproven' },
+        mainSession,
+      ),
+    ).rejects.toThrow(/current unknown attempt/iu);
+
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_receipts (
+         id, errand_id, matched_status, gmail_message_id, merchant_domain, sender_address,
+         recipient_address, subject, received_at, scrubbed_text, proof_attempt_id, created_at
+       ) VALUES ('rcpt-cur', ?, 'matched', 'gm-cur', 'shop.example', 'orders@shop.example', 'juno@example.com', 'Order #2', ?, 'Confirmed', ?, ?)`,
+      errandId,
+      now,
+      secondAttemptId,
+      now,
+    );
+    const settled = await handleSettleBrowserHold(
+      { errand_id: errandId, disposition: 'confirm_placed', source: 'email', receipt_id: 'rcpt-cur' },
+      mainSession,
+    );
+    expect(settled).toMatchObject({
+      status: 'settled',
+      errand_id: errandId,
+      effect_state: 'confirmed',
+      receipt_id: 'rcpt-cur',
+    });
+  });
+
+  it('binds settle_browser_hold approvals to effectAttemptId, withdraws stale cards, isolates principal changes, and resumes payment reconciliation on replay', async () => {
+    const started = await handleStartBrowserErrand(
+      {
+        title: 'Attempt-bound hold settlement',
+        goal: 'Complete payment safely',
+        identity_context: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'pay_via_pay_tool'] },
+      },
+      mainSession,
+    );
+    const errandId = String(started.errand_id);
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const firstUnknown = await coordinator.markEffectUnknown(errandId, 'payment_attempt_1');
+    if (!firstUnknown.ok) throw new Error('expected first unknown');
+    const firstAttemptId = firstUnknown.errand.effect_attempt_id!;
+
+    // Principal 1 opens a hold settlement card bound to firstAttemptId.
+    const card1 = await handleSettleBrowserHold(
+      { errand_id: errandId, disposition: 'confirm_not_placed', note: 'Checking bank' },
+      mainSession,
+    );
+    expect(card1).toMatchObject({ status: 'awaiting_principal', errand_id: errandId });
+    const approval1 = (await getDb().get<PendingApproval>(
+      'SELECT * FROM pending_approvals WHERE approval_id = ?',
+      String(card1.approval_id),
+    ))!;
+    expect(JSON.parse(approval1.payload)).toMatchObject({
+      errandId,
+      disposition: 'confirm_not_placed',
+      effectAttemptId: firstAttemptId,
+    });
+
+    // Principal changes -> settlement card reuse must NOT return Principal 1's card!
+    await seedPrincipal('slack:U_PRINCIPAL_2', 'D_PRINCIPAL_2');
+    const card2 = await handleSettleBrowserHold(
+      { errand_id: errandId, disposition: 'confirm_not_placed', note: 'Checking bank' },
+      mainSession,
+    );
+    expect(card2).toMatchObject({ status: 'awaiting_principal', errand_id: errandId });
+    expect(card2.approval_id).not.toBe(card1.approval_id);
+    const approval2 = (await getDb().get<PendingApproval>(
+      'SELECT * FROM pending_approvals WHERE approval_id = ?',
+      String(card2.approval_id),
+    ))!;
+    expect(approval2.approver_user_id).toBe('slack:U_PRINCIPAL_2');
+
+    // Disposing Attempt 1 withdraws open browser_settle_hold cards for this errand.
+    const disposed1 = await applyPrincipalHoldSettlement({
+      errandId,
+      disposition: 'confirm_not_placed',
+      expectedEpoch: firstUnknown.errand.control_epoch,
+      expectedAttemptId: firstAttemptId,
+    });
+    expect(disposed1.ok).toBe(true);
+    expect(
+      await getDb().all('SELECT approval_id FROM pending_approvals WHERE action = ?', SETTLE_HOLD_APPROVAL_ACTION),
+    ).toEqual([]);
+
+    // Attempt 2 starts at the SAME control_epoch!
+    const secondUnknown = await coordinator.markEffectUnknown(errandId, 'payment_attempt_2');
+    if (!secondUnknown.ok) throw new Error('expected second unknown');
+    const secondAttemptId = secondUnknown.errand.effect_attempt_id!;
+    expect(secondAttemptId).not.toBe(firstAttemptId);
+    expect(secondUnknown.errand.control_epoch).toBe(firstUnknown.errand.control_epoch);
+
+    // Replaying a stale approval (even if already flipped to 'approved') bound to firstAttemptId MUST NOT settle Attempt 2!
+    await getDb().run(
+      `INSERT INTO pending_approvals (
+         approval_id, request_id, action, payload, created_at, status, title, options_json, approver_user_id
+       ) VALUES (?, ?, ?, ?, ?, 'approved', ?, '[]', ?)`,
+      approval2.approval_id,
+      approval2.request_id,
+      approval2.action,
+      approval2.payload,
+      approval2.created_at,
+      approval2.title,
+      approval2.approver_user_id,
+    );
+    const handler = getApprovalHandler(SETTLE_HOLD_APPROVAL_ACTION)!;
+    await handler({
+      session: mainSession,
+      payload: JSON.parse(approval2.payload) as Record<string, unknown>,
+      approval: { ...approval2, status: 'approved' },
+      userId: 'slack:U_PRINCIPAL_2',
+      notify: async () => undefined,
+    });
+    expect((await coordinator.getErrand(errandId))?.effect_state).toBe('unknown');
+    expect((await coordinator.getErrand(errandId))?.effect_attempt_id).toBe(secondAttemptId);
+
+    // Interrupted approval replay: mark approval3 'approved' (as the approval framework does before invoking a restartSafe handler),
+    // commit disposeUnknownEffect while payment intent stays 'unconfirmed', then replay the approval handler and verify reconciliation finishes!
+    const now = new Date().toISOString();
+    await getDb().run(
+      `INSERT INTO gws_ea_browser_payment_intents (
+         id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind,
+         state, cancel_requested, idempotency_key, facts_json, bounds_json, surface_json, created_at, updated_at
+       ) VALUES ('pi-crash-1', ?, 'req-pi-1', 1, 'shop.example', 'link', 'host_card', 'card', 'unconfirmed', 0, 'idem-crash-1', '{}', '{}', '{}', ?, ?)`,
+      errandId,
+      now,
+      now,
+    );
+    const card3 = await handleSettleBrowserHold({ errand_id: errandId, disposition: 'confirm_placed' }, mainSession);
+    await getDb().run(
+      "UPDATE pending_approvals SET status = 'approved' WHERE approval_id = ?",
+      String(card3.approval_id),
+    );
+    const approval3 = (await getDb().get<PendingApproval>(
+      'SELECT * FROM pending_approvals WHERE approval_id = ?',
+      String(card3.approval_id),
+    ))!;
+    // Simulate host crash right after disposeUnknownEffect committed, before payment reconciliation ran.
+    const preCrash = await coordinator.disposeUnknownEffect(
+      errandId,
+      secondUnknown.errand.control_epoch,
+      'already_submitted',
+      new Date(),
+      { source: 'principal_approval', approval_id: approval3.approval_id },
+      { expectedAttemptId: secondAttemptId },
+    );
+    expect(preCrash.ok).toBe(true);
+    expect((await new PaymentIntentStore(getDb()).get('pi-crash-1'))?.state).toBe('unconfirmed');
+
+    // Replay approval handler after restart -> reconciles pi-crash-1 to 'committed'.
+    await handler({
+      session: mainSession,
+      payload: JSON.parse(approval3.payload) as Record<string, unknown>,
+      approval: approval3,
+      userId: 'slack:U_PRINCIPAL_2',
+      notify: async () => undefined,
+    });
+    expect((await new PaymentIntentStore(getDb()).get('pi-crash-1'))?.state).toBe('committed');
   });
 });

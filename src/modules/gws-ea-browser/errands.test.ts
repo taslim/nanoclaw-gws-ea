@@ -1400,4 +1400,86 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
     await coordinator.acknowledgeProfileWaitersWoken([e2.errand.id], t0);
     expect((await coordinator.getErrand(e2.errand.id))?.waiting_for_profile).toBe(1);
   });
+
+  it('fences disposeUnknownEffect by expectedAttemptId, withdraws open settle-hold approvals, and preserves host flags in latest_facts_json', async () => {
+    const main = await seedGroupsAndSession('attempt-fence', { groupId: 'main' });
+    const created = await coordinator.createErrand(baseCreate(main, { id: 'errand-attempt-fence' }));
+    if (!created.ok) throw new Error(created.message);
+
+    // Preserve cancel_requested and credential_filled across recordErrandReport and completeErrand.
+    await coordinator.markCredentialFilled(created.errand.id);
+    await db.run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true, credential_filled: true }),
+      created.errand.id,
+    );
+    await coordinator.recordErrandReport({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'update', summary: 'Working' }),
+      factsJson: JSON.stringify({ step: 1, cancel_requested: false, credential_filled: false }),
+    });
+    expect(JSON.parse((await coordinator.getErrand(created.errand.id))!.latest_facts_json!)).toEqual({
+      step: 1,
+      cancel_requested: true,
+      credential_filled: true,
+    });
+
+    // markEffectUnknown assigns a distinct effect_attempt_id; disposeUnknownEffect enforces expectedAttemptId and detaches open cards.
+    const u1 = await coordinator.markEffectUnknown(created.errand.id, 'commit_timeout_1');
+    if (!u1.ok) throw new Error(u1.reason);
+    const attempt1 = u1.errand.effect_attempt_id!;
+    expect(attempt1).toMatch(/^eff-/u);
+
+    const now = new Date().toISOString();
+    await db.run(
+      `INSERT INTO pending_approvals (approval_id, request_id, action, payload, created_at, status, title, options_json)
+       VALUES ('appr-stale-1', 'req-stale-1', 'browser_settle_hold', ?, ?, 'pending', 'Confirm?', '[]')`,
+      JSON.stringify({
+        errandId: created.errand.id,
+        disposition: 'confirm_not_placed',
+        expectedEpoch: u1.errand.control_epoch,
+        effectAttemptId: attempt1,
+      }),
+      now,
+    );
+
+    expect(
+      await coordinator.disposeUnknownEffect(
+        created.errand.id,
+        u1.errand.control_epoch,
+        'did_not_submit',
+        new Date(),
+        undefined,
+        { expectedAttemptId: 'eff-wrong' },
+      ),
+    ).toEqual({ ok: false, reason: 'stale_attempt' });
+
+    const disposed = await coordinator.disposeUnknownEffect(
+      created.errand.id,
+      u1.errand.control_epoch,
+      'did_not_submit',
+      new Date(),
+      { approval_id: 'appr-live-1' },
+      { expectedAttemptId: attempt1 },
+    );
+    expect(disposed.ok).toBe(true);
+    if (disposed.ok) {
+      expect(disposed.withdrawnSettleApprovals?.map((row) => row.approval_id)).toEqual(['appr-stale-1']);
+    }
+    expect(
+      await db.get('SELECT approval_id FROM pending_approvals WHERE approval_id = ?', 'appr-stale-1'),
+    ).toBeUndefined();
+
+    const completed = await coordinator.completeErrand({
+      errandId: created.errand.id,
+      reportJson: JSON.stringify({ status: 'completed', summary: 'Done' }),
+      factsJson: JSON.stringify({ confirmation: 'OK-1', cancel_requested: false }),
+    });
+    expect(completed.ok).toBe(true);
+    expect(JSON.parse((await coordinator.getErrand(created.errand.id))!.latest_facts_json!)).toEqual({
+      confirmation: 'OK-1',
+      cancel_requested: true,
+      credential_filled: true,
+    });
+  });
 });

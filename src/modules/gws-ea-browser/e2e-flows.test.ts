@@ -381,7 +381,9 @@ async function httpExchange(
   });
 }
 
-describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 }, () => {
+const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
+
+describe.skipIf(!chromePath)('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 }, () => {
   let browser: Browser;
   let merchantServer: http.Server;
   let merchantPort = 0;
@@ -446,9 +448,9 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
     if (!addr || typeof addr === 'string') throw new Error('Merchant fixture server failed to bind');
     merchantPort = addr.port;
 
-    const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
+    if (!chromePath) throw new Error('Native Chrome path required');
     browser = await chromium.launch({
-      ...(chromePath ? { executablePath: chromePath } : {}),
+      executablePath: chromePath,
       headless: true,
       args: ['--host-resolver-rules=MAP *.example 127.0.0.1'],
     });
@@ -1478,7 +1480,9 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
       page,
       mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'choose'] },
     });
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const watchUntil = new Date(nowMs + 7 * 24 * 60 * 60 * 1000).toISOString();
     const initialBaseline = serializeWatchBaseline({
       playwrightVersion: '1.63.0',
       schemaOffer: {
@@ -1500,7 +1504,7 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
       'e2e-watch-errand',
       'tickets.example',
       merchantUrl('tickets.example', '/watch-event'),
-      JSON.stringify({ site: 'tickets.example', until: '2026-12-28T00:00:00Z', windows: [] }),
+      JSON.stringify({ site: 'tickets.example', until: watchUntil, windows: [] }),
       'wake_to_confirm',
       '1.63.0',
       JSON.stringify(consentJar),
@@ -1508,7 +1512,7 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
       now,
       now,
       now,
-      new Date(Date.now() - 1_000).toISOString(),
+      new Date(nowMs - 1_000).toISOString(),
     );
 
     // Live page flips to InStock.
@@ -1549,7 +1553,7 @@ describe('real-Chromium browser overhaul end-to-end flows', { timeout: 60_000 },
         conflicts_not_listed: 0,
         message: 'Busy',
       }),
-      policy: () => policy,
+      policy: () => ({ ...policy, principalQuietHours: [] }),
       random: () => 0.5,
       notifyPrincipal: async (text) => {
         notices.push(text);

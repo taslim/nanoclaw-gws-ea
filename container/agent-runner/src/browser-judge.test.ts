@@ -6,6 +6,7 @@ import {
   DEFAULT_BROWSER_JUDGE_MODEL,
   JUDGE_VERDICT_DELIVERY_ACTION,
   runBrowserJudgeLoop,
+  WarmJudgePool,
   type BrowserJudgeReplyPayload,
   type BrowserJudgeRequest,
 } from './browser-judge.js';
@@ -455,5 +456,98 @@ describe('browser-judge warm Haiku runner', () => {
     expect(replies[0]?.verdict.verdict).toBe('confirm');
     expect(replies[1]).toMatchObject({ requestId: 'req-after-slow', ok: true, verdict: { verdict: 'allow' } });
     expect(lateQueryClosed).toBe(true);
+  });
+
+  it('shares one acquisition deadline across prewarm failure and fresh-startup fallback', async () => {
+    let calls = 0;
+    let resolveFallback: ((wq: WarmQuery) => void) | undefined;
+    let fallbackClosed = false;
+    const pool = new WarmJudgePool(1, () => {
+      calls += 1;
+      const call = calls;
+      if (call === 1) {
+        // Prewarmed slot fails after 60ms, consuming half of the 120ms budget.
+        return new Promise<WarmQuery>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('prewarm_died')), 60);
+        });
+      }
+      if (call === 2) {
+        // Background replenishment triggered when acquire() popped slot 1.
+        return Promise.resolve(makeWarmStub(async function* () {}));
+      }
+      // Fresh-startup fallback stalls past the remaining ~60ms budget.
+      return new Promise<WarmQuery>((resolve) => {
+        resolveFallback = resolve;
+      });
+    });
+
+    try {
+      pool.fill();
+      const startedAt = Date.now();
+      await expect(pool.acquire({ timeoutMs: 120 })).rejects.toThrow('expired');
+      const elapsedMs = Date.now() - startedAt;
+      // Fallback must share the original 120ms deadline rather than getting a fresh 120ms budget.
+      expect(elapsedMs).toBeLessThan(200);
+      expect(calls).toBe(3);
+
+      // Late fallback resolution must still be closed automatically.
+      resolveFallback?.(
+        makeWarmStub(
+          async function* () {},
+          () => {
+            fallbackClosed = true;
+          },
+        ),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(fallbackClosed).toBe(true);
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  it('skips fresh-startup fallback when acquisition deadline is already exhausted', async () => {
+    let calls = 0;
+    const pool = new WarmJudgePool(1, () => {
+      calls += 1;
+      return Promise.resolve(makeWarmStub(async function* () {}));
+    });
+
+    try {
+      pool.fill();
+      await expect(pool.acquire({ timeoutMs: 0 })).rejects.toThrow('expired');
+      // Only initial prewarm (1) + replenishment (2); never spawns a fresh fallback (3).
+      expect(calls).toBe(2);
+    } finally {
+      await pool.closeAll();
+    }
+  });
+
+  it('keeps fresh-startup fallback working when budget remains after prewarm failure', async () => {
+    let calls = 0;
+    const pool = new WarmJudgePool(1, () => {
+      calls += 1;
+      const call = calls;
+      if (call === 1) {
+        return new Promise<WarmQuery>((_resolve, reject) => {
+          setTimeout(() => reject(new Error('prewarm_died')), 20);
+        });
+      }
+      if (call === 2) {
+        return Promise.resolve(makeWarmStub(async function* () {}));
+      }
+      return new Promise<WarmQuery>((resolve) => {
+        setTimeout(() => resolve(makeWarmStub(async function* () {})), 20);
+      });
+    });
+
+    try {
+      pool.fill();
+      const acquired = await pool.acquire({ timeoutMs: 300 });
+      expect(acquired.warm).toBe(false);
+      acquired.query.close();
+    } finally {
+      await pool.closeAll();
+    }
   });
 });

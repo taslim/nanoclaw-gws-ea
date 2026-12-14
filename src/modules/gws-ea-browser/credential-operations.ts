@@ -265,8 +265,8 @@ async function credentialJobAvailable(attempt: CredentialAttempt): Promise<boole
 
 async function mayReleaseCredential(caller: string, attempt: CredentialAttempt): Promise<boolean> {
   const job = await new BrowserStore(getDb()).getJob(attempt.job_id);
-  const owner = job?.source_agent_group_id ?? errandSource(attempt.job_id);
-  if (owner === caller) return true;
+  if (!job) return isMainAgentGroup(caller);
+  if (job.source_agent_group_id === caller) return true;
   return (await isMainAgentGroup(caller)) && !(await credentialJobAvailable(attempt));
 }
 
@@ -297,7 +297,7 @@ async function credentialReleaseRequest(
 ): Promise<Outcome> {
   const { thread, authority } = content;
   if (
-    typeof thread !== 'string' ||
+    (thread !== undefined && typeof thread !== 'string') ||
     typeof authority !== 'string' ||
     !AUTHORITY_ID.test(authority) ||
     content.site !== undefined ||
@@ -305,14 +305,37 @@ async function credentialReleaseRequest(
   )
     throw invalidArgs(credentialAuthorityMessage('releaseFields'));
   const attempt = await attempts.get(authority);
-  const resolved = await new BrowserStore(getDb()).getJob(thread);
+  if (!attempt || !RELEASABLE_PHASES.includes(attempt.phase)) return { status: 'not_releasable' };
+  const trimmedThread = typeof thread === 'string' ? thread.trim() : '';
+  const db = getDb();
+  const hasErrandsTable = await db.hasTable('gws_ea_browser_errands');
+  const resolved =
+    trimmedThread && hasErrandsTable
+      ? ((await new BrowserStore(db).getJob(trimmedThread)) ??
+        (await db.get<{ id: string }>(
+          'SELECT id FROM gws_ea_browser_errands WHERE thread_id = ? LIMIT 1',
+          trimmedThread,
+        )))
+      : undefined;
   const matchesThread =
-    attempt !== undefined && (attempt.job_id === thread || (resolved !== undefined && attempt.job_id === resolved.id));
-  if (!attempt || !matchesThread || !RELEASABLE_PHASES.includes(attempt.phase)) return { status: 'not_releasable' };
+    trimmedThread.length > 0 &&
+    (attempt.job_id === trimmedThread || (resolved !== undefined && attempt.job_id === resolved.id));
+  const orphanedHold =
+    resolved === undefined &&
+    !(
+      hasErrandsTable &&
+      Boolean(
+        await db.get<{ present: number }>(
+          'SELECT 1 AS present FROM gws_ea_browser_errands WHERE id = ? LIMIT 1',
+          attempt.job_id,
+        ),
+      )
+    );
+  if (!matchesThread && !orphanedHold) return { status: 'not_releasable' };
   const payload = { attemptId: attempt.id, jobId: attempt.job_id };
   const decision = await guard(credentialReleaseGuard, { actor: agentActor(session), payload });
   if (decision.effect !== 'hold') throw forbidden(decision.reason);
-  const open = await getDb().get<{ present: number }>(
+  const open = await db.get<{ present: number }>(
     'SELECT 1 AS present FROM pending_approvals WHERE action = ? AND payload = ? LIMIT 1',
     CREDENTIAL_RELEASE_APPROVAL,
     JSON.stringify(payload),
@@ -637,13 +660,51 @@ const CREDENTIAL_PURCHASE_LABEL =
   /\b(?:trial|subscribe|subscription|checkout|buy|pay|purchase|donate|upgrade|place\s+order)\b/iu;
 const CREDENTIAL_TRANSACTION_CUE = /\b(?:order\s+total|total\s+due|due\s+today|charged\s+to\s+your)\b/iu;
 
-function decodeRouteEvidence(url: URL): string | undefined {
+const ACTION_SELECTING_QUERY_PARAMS: ReadonlySet<string> = new Set([
+  'action',
+  'cmd',
+  'op',
+  'mode',
+  'step',
+  'intent',
+  'do',
+]);
+
+function decodeQueryComponent(raw: string): string | undefined {
   try {
-    return decodeURIComponent(`${url.pathname} ${url.search}`).replace(/[-_/+=&?]/gu, ' ');
+    return decodeURIComponent(raw.replace(/\+/gu, ' '));
   } catch (error) {
     if (error instanceof URIError) return undefined;
     throw error;
   }
+}
+
+function decodeRouteEvidence(url: URL): string | undefined {
+  let pathEvidence: string;
+  try {
+    pathEvidence = decodeURIComponent(url.pathname).replace(/[-_/+=&?]/gu, ' ');
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+  const parts = [pathEvidence];
+  const rawQuery = url.search.startsWith('?') ? url.search.slice(1) : url.search;
+  if (rawQuery) {
+    for (const pair of rawQuery.split('&')) {
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      const rawKey = eq === -1 ? pair : pair.slice(0, eq);
+      const rawValue = eq === -1 ? '' : pair.slice(eq + 1);
+      const decodedKey = decodeQueryComponent(rawKey);
+      if (decodedKey === undefined) return undefined;
+      if (!ACTION_SELECTING_QUERY_PARAMS.has(decodedKey.trim().toLowerCase())) continue;
+      const decodedValue = decodeQueryComponent(rawValue);
+      if (decodedValue === undefined) return undefined;
+      const normalizedValue = decodedValue.replace(/[-_/+=&?]/gu, ' ');
+      if (normalizedValue.trim()) parts.push(normalizedValue);
+    }
+  }
+  return parts.join(' ');
 }
 
 /** A destination this operation may submit to: HTTPS on its own site, outside financial and unrelated security routes. */
@@ -656,6 +717,21 @@ function destination(action: string, kind: CredentialKind, site: string): void {
   const securityEvidence = kind === 'rotation' ? routeEvidence.replace(PASSWORD_CHANGE_PHRASE, ' ') : routeEvidence;
   if (CREDENTIAL_SECURITY_PHRASE.test(securityEvidence)) throw new StepStop('account_security');
   if (CREDENTIAL_FINANCIAL_ROUTE.test(routeEvidence)) throw new StepStop('purchase_control');
+}
+
+/** Exported for testing: returns the refusal reason if a credential form destination is disallowed. */
+export function credentialDestinationRefusal(
+  action: string,
+  kind: CredentialKind,
+  site: string,
+): StepRefusal | undefined {
+  try {
+    destination(action, kind, site);
+    return undefined;
+  } catch (error) {
+    if (error instanceof StepStop) return error.reason;
+    throw error;
+  }
 }
 
 function checkCredentialControl(facts: NativeCredentialFacts, kind: CredentialKind): void {
@@ -1608,12 +1684,22 @@ export async function executeFillCredentials(
       'continued',
       'account_created',
       'password_changed',
+      'password_rejected',
+      'account_exists',
+      'current_password_rejected',
       'verification_requested',
       'outcome_unknown',
       'inconclusive',
     ]);
-    if (DID_TOUCH_SITE.has(status) && (await context.store.db.hasTable('gws_ea_browser_errands'))) {
-      await new ErrandControlCoordinator(context.store.db).markCredentialFilled(context.job.id).catch(() => undefined);
+    if (DID_TOUCH_SITE.has(status)) {
+      try {
+        if (await context.store.db.hasTable('gws_ea_browser_errands')) {
+          await new ErrandControlCoordinator(context.store.db).markCredentialFilled(context.job.id);
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- best-effort bookkeeping must never mask an already-completed credential fill result
+      } catch {
+        // Best-effort bookkeeping: ignore DB errors after the fill already completed.
+      }
     }
     return result;
   } finally {

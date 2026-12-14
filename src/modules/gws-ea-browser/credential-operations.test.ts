@@ -46,7 +46,9 @@ import './index.js';
 import { CredentialAttempts } from './credential-attempts.js';
 import {
   credentialAuthorityRequest,
+  credentialDestinationRefusal,
   executeCredentialForm,
+  executeFillCredentials,
   recoverCredentialAttempts,
   notifyOrphanCredentialAttempts,
   registerCredentialAuthorityDelivery,
@@ -54,6 +56,9 @@ import {
   verificationResult,
   websiteResult,
 } from './credential-operations.js';
+import { orphanCredentialNotice } from './credential-wording.js';
+import * as fillModule from './fill.js';
+import { ensureContainerConfig, updateContainerConfigJson } from '../../db/container-configs.js';
 import { BrowserStore } from './db.js';
 import { testLoginStore } from './testing/login-store.js';
 import type { SavedLogin } from './login-store.js';
@@ -538,6 +543,111 @@ describe('the browser credential request', () => {
         verificationResult(state(['your email has been verified.']), state(['your email has been verified.']), true),
       ).toBe('none');
     });
+
+    it('ignores return/redirect query params when classifying form destinations while still refusing checkout and security routes', () => {
+      for (const url of [
+        `${ORIGIN}/account/change-password?return_to=/orders`,
+        `${ORIGIN}/account/change-password?next=/checkout&redirect=/billing`,
+        `${ORIGIN}/account/change-password?redirect_uri=${encodeURIComponent(`${ORIGIN}/payments`)}&continue=/cart`,
+        `${ORIGIN}/account/change-password?callback=/subscribe&from=/pricing&ref=/plans&back=/account/change-email`,
+        `${ORIGIN}/account?action=change_password&return_to=/orders`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBeUndefined();
+      }
+
+      for (const url of [
+        `${ORIGIN}/checkout`,
+        `${ORIGIN}/account/orders`,
+        `${ORIGIN}/account/change-password?action=checkout`,
+        `${ORIGIN}/account/change-password?return_to=/orders&action=checkout`,
+        `${ORIGIN}/account/change-password?cmd=subscribe`,
+        `${ORIGIN}/account/change-password?op=billing`,
+        `${ORIGIN}/account/change-password?mode=upgrade`,
+        `${ORIGIN}/account/change-password?step=payment`,
+        `${ORIGIN}/account/change-password?intent=purchase`,
+        `${ORIGIN}/account/change-password?do=donate`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBe('purchase_control');
+      }
+
+      for (const url of [
+        `${ORIGIN}/account/change-email`,
+        `${ORIGIN}/account/settings?action=change_email`,
+        `${ORIGIN}/account/settings?op=update_phone`,
+      ]) {
+        expect(credentialDestinationRefusal(url, 'rotation', 'shop.example'), url).toBe('account_security');
+      }
+    });
+  });
+
+  describe('executeFillCredentials bookkeeping', () => {
+    it('marks credential_filled on site-rejected credential outcomes and does not fail when hasTable throws', async () => {
+      const store = new BrowserStore(getDb());
+      const now = new Date().toISOString();
+      const seedErrand = async (errandId: string) => {
+        const threadId = `system:browser:${errandId}`;
+        const errandSession = (await resolveSystemSession('browser', threadId)).session;
+        await getDb().run(
+          `INSERT INTO gws_ea_browser_errands (
+             id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+             title, goal, identity_context, mandate_json, mandate_revision,
+             controller, control_epoch, created_at, updated_at
+           ) VALUES (?, ?, ?, 'main', NULL, 'Sign in', 'Sign in', 'assistant', '{}', 1, 'agent', 1, ?, ?)`,
+          errandId,
+          threadId,
+          errandSession.id,
+          now,
+          now,
+        );
+      };
+
+      const makeContext = (errandId: string, db = getDb()): BrowserExecutionContext =>
+        ({
+          job: { id: errandId },
+          store: { db },
+          page: vi.fn(),
+          assertActive: async () => undefined,
+          remaining: () => 60_000,
+        }) as unknown as BrowserExecutionContext;
+
+      const fillSpy = vi.spyOn(fillModule, 'executeFillSecret');
+      for (const status of ['password_rejected', 'account_exists', 'current_password_rejected'] as const) {
+        const errandId = `errand-${status}`;
+        await seedErrand(errandId);
+        fillSpy.mockResolvedValueOnce({ status });
+        const result = await executeFillCredentials(makeContext(errandId), { mode: 'saved_login' }, { attempts });
+        expect(result).toEqual({ status });
+        const row = await getDb().get<{ latest_facts_json: string | null }>(
+          'SELECT latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
+          errandId,
+        );
+        expect(JSON.parse(row?.latest_facts_json ?? '{}')).toMatchObject({ credential_filled: true });
+      }
+
+      // A refusal that never touched the site must not set credential_filled.
+      const refusedErrandId = 'errand-refused';
+      await seedErrand(refusedErrandId);
+      fillSpy.mockResolvedValueOnce({ status: 'refused', reason: 'origin_mismatch' });
+      await executeFillCredentials(makeContext(refusedErrandId), { mode: 'saved_login' }, { attempts });
+      const refusedRow = await getDb().get<{ latest_facts_json: string | null }>(
+        'SELECT latest_facts_json FROM gws_ea_browser_errands WHERE id = ?',
+        refusedErrandId,
+      );
+      expect(refusedRow?.latest_facts_json).toBeNull();
+
+      // A DB error in hasTable during bookkeeping must never mask the already-completed fill result.
+      fillSpy.mockResolvedValueOnce({ status: 'password_rejected' });
+      const failingDb = {
+        ...store.db,
+        hasTable: vi.fn().mockRejectedValue(new Error('SQLITE_BUSY')),
+      };
+      const outcome = await executeFillCredentials(
+        makeContext('errand-db-error', failingDb as unknown as ReturnType<typeof getDb>),
+        { mode: 'saved_login' },
+        { attempts },
+      );
+      expect(outcome).toEqual({ status: 'password_rejected' });
+    });
   });
 });
 
@@ -893,6 +1003,103 @@ describe("the principal's release of an attempt the host cannot settle", () => {
     const secondCard = JSON.parse(cards.at(-1)!) as { question: string };
     expect(secondCard.question).toContain('I can’t tell whether shop.example created the account');
     expect(secondCard.question).not.toContain('Email verification');
+  });
+
+  it('resolves releases by errand ID or thread ID and lets main release orphaned holds while rejecting non-main callers', async () => {
+    const now = new Date().toISOString();
+    const errandId = 'errand-v2-cred-1';
+    const threadId = `system:browser:${errandId}`;
+    const otherErrandId = 'errand-v2-other-2';
+    const otherThreadId = `system:browser:${otherErrandId}`;
+    const v2Session = (await resolveSystemSession('browser', threadId)).session;
+    const otherSession = (await resolveSystemSession('browser', otherThreadId)).session;
+    for (const [id, thread, sessionId] of [
+      [errandId, threadId, v2Session.id],
+      [otherErrandId, otherThreadId, otherSession.id],
+    ] as const) {
+      await getDb().run(
+        `INSERT INTO gws_ea_browser_errands (
+           id, thread_id, browser_session_id, source_agent_group_id, matter_id,
+           title, goal, identity_context, mandate_json, mandate_revision,
+           controller, control_epoch, created_at, updated_at
+         ) VALUES (?, ?, ?, 'main', NULL, 'Sign up', 'Sign up', 'assistant', '{}', 1, 'agent', 1, ?, ?)`,
+        id,
+        thread,
+        sessionId,
+        now,
+        now,
+      );
+    }
+
+    const prepared = await attempts.prepareSignup({ jobId: errandId, origin: ORIGIN, username: 'v2_signup' });
+    if (prepared.status !== 'prepared') throw new Error(prepared.status);
+    const holdId = prepared.attempt.id;
+    await attempts.disclose(holdId, { jobId: errandId, origin: ORIGIN });
+    await attempts.markUnknown(holdId, { signal: 'interrupted' });
+
+    // Non-orphaned hold rejects wrong existing errand and empty thread, but matches by errand ID or thread ID.
+    expect(
+      await credentialAuthorityRequest({ thread: otherErrandId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'not_releasable' });
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: holdId }, main, { attempts }),
+    ).toEqual({ status: 'not_releasable' });
+    expect(
+      await credentialAuthorityRequest({ thread: errandId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+    expect(
+      await credentialAuthorityRequest({ thread: threadId, operation: 'release', authority: holdId }, main, {
+        attempts,
+      }),
+    ).toEqual({ status: 'awaiting_principal' });
+
+    // Delete the errand row to create an orphaned hold, and prepare a fresh orphaned attempt.
+    const orphanPrepared = await attempts.prepareSignup({
+      jobId: 'errand-deleted-orphan',
+      origin: ORIGIN,
+      username: 'v2_orphan',
+    });
+    if (orphanPrepared.status !== 'prepared') throw new Error(orphanPrepared.status);
+    const orphanId = orphanPrepared.attempt.id;
+    await attempts.disclose(orphanId, { jobId: 'errand-deleted-orphan', origin: ORIGIN });
+    await attempts.markUnknown(orphanId, { signal: 'interrupted' });
+    const orphanAttempt = (await attempts.get(orphanId))!;
+
+    // Orphan notice names the exact settle_browser_hold call with disposition and hold_id.
+    const notice = orphanCredentialNotice(orphanAttempt);
+    expect(notice).toContain('settle_browser_hold');
+    expect(notice).toContain('disposition "release_credential_hold"');
+    expect(notice).toContain(`hold_id ${orphanId}`);
+    expect(notice).toContain(`errand_id ${orphanAttempt.job_id}`);
+
+    // A non-main delegator with browser-delegate access cannot release an orphaned hold.
+    await createAgentGroup({ id: 'helper', name: 'Helper', folder: 'helper', agent_provider: null, created_at: now });
+    await ensureContainerConfig('helper');
+    await updateContainerConfigJson('helper', 'capabilities', ['browser-delegate']);
+    const helper = (await resolveSystemSession('helper', 'system:task:helper')).session;
+    await expect(
+      credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, helper, { attempts }),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+
+    // Main can release the orphaned hold even with an empty thread, and approving releases it cleanly.
+    expect(
+      await credentialAuthorityRequest({ thread: '', operation: 'release', authority: orphanId }, main, { attempts }),
+    ).toEqual({ status: 'awaiting_principal' });
+    const orphanApproval = (await pending()).find((row) => row.payload.includes(orphanId));
+    expect(orphanApproval).toBeDefined();
+    await handleApprovalsResponse({
+      questionId: orphanApproval!.approval_id,
+      value: 'approve',
+      userId: PRINCIPAL,
+      channelType: DM.channelType,
+      platformId: DM.platformId,
+      threadId: null,
+    });
+    expect(await attempts.get(orphanId)).toMatchObject({ phase: 'rejected' });
   });
 });
 
