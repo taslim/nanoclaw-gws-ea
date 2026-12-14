@@ -30,6 +30,7 @@ import { ErrandTabManager } from './windows.js';
 
 const CHROME_IDLE_GRACE_MS = 30_000;
 const GUEST_SHUTDOWN_WAIT_MS = 2_500;
+const GUEST_CONTEXT_LIST_TIMEOUT_MS = 10_000;
 const PERSISTENT_PROFILES: readonly PersistentIdentityContext[] = ['principal', 'assistant'];
 
 async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
@@ -45,6 +46,33 @@ async function waitBestEffort(promise: Promise<unknown>, timeoutMs: number): Pro
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+function closeContextBounded(
+  context: BrowserContext,
+  timeoutMs: number,
+): { readonly closed: Promise<boolean>; readonly settled: Promise<boolean> } {
+  const settled = Promise.resolve()
+    .then(() => context.close())
+    .then(
+      () => true,
+      () => false,
+    );
+  const closed = (async () => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        settled,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })();
+  return { closed, settled };
 }
 
 async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -63,6 +91,30 @@ async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promi
     void promise.catch(() => undefined);
     throw error;
   } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function listBrowserContextIds(
+  connection: ChromeConnection,
+  signal: AbortSignal,
+  timeoutMs = GUEST_CONTEXT_LIST_TIMEOUT_MS,
+): Promise<readonly string[]> {
+  if (signal.aborted) throw new GuestContextLostError();
+  const promise = connection.session.send('Target.getBrowserContexts');
+  void promise.catch(() => undefined);
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort!: () => void;
+  const bounded = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Target.getBrowserContexts timed out')), timeoutMs);
+    timer.unref();
+    onAbort = () => reject(new GuestContextLostError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return (await Promise.race([promise, bounded])).browserContextIds;
+  } finally {
+    if (timer) clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
   }
 }
@@ -126,6 +178,14 @@ interface ActiveGuestCreation {
   slotCreation?: Promise<void>;
 }
 
+interface OrphanedGuestContext {
+  readonly errandId: string;
+  readonly connection: ChromeConnection;
+  readonly context: BrowserContext;
+  deferActivityVersion: number | undefined;
+  inFlightClose: Promise<boolean> | undefined;
+}
+
 type GuestContextSlot = LiveGuestContextSlot | LostGuestContextSlot;
 
 function createProfileSlot(profile: PersistentIdentityContext): ProfileSlot {
@@ -181,6 +241,7 @@ export class BrowserRuntime {
   };
   private readonly guestContexts = new Map<string, GuestContextSlot>();
   private readonly guestDisposals = new Map<string, Promise<void>>();
+  private readonly orphanedGuestContexts = new Map<string, Set<OrphanedGuestContext>>();
   private readonly activeGuestCreations = new Map<string, Set<ActiveGuestCreation>>();
   private readonly guestCreationTails = new WeakMap<ChromeConnection, Promise<void>>();
   private readonly retiredGuestConnections = new WeakSet<ChromeConnection>();
@@ -374,6 +435,7 @@ export class BrowserRuntime {
         slot.windows = undefined;
         if (slot.profile === 'assistant') {
           this.retireGuestConnection(attached);
+          this.pruneOrphanedGuestContexts(attached);
           for (const [errandId, guest] of this.guestContexts.entries()) {
             if (guest.status === 'live') {
               this.guestContexts.set(errandId, {
@@ -422,6 +484,118 @@ export class BrowserRuntime {
     if (!callbacks) return;
     this.guestTailRetireCallbacks.delete(connection);
     for (const cb of callbacks) cb();
+  }
+
+  private isGuestConnectionActive(connection: ChromeConnection): boolean {
+    return (
+      !this.retiredGuestConnections.has(connection) &&
+      this.slots.assistant.attached === connection &&
+      connection.browser.isConnected()
+    );
+  }
+
+  private removeOrphanedGuestContext(entry: OrphanedGuestContext): void {
+    const entries = this.orphanedGuestContexts.get(entry.errandId);
+    if (!entries) return;
+    entries.delete(entry);
+    if (entries.size === 0) this.orphanedGuestContexts.delete(entry.errandId);
+  }
+
+  private pruneOrphanedGuestContexts(connection: ChromeConnection): void {
+    for (const [errandId, entries] of [...this.orphanedGuestContexts.entries()]) {
+      for (const entry of [...entries]) {
+        if (entry.connection === connection) entries.delete(entry);
+      }
+      if (entries.size === 0) this.orphanedGuestContexts.delete(errandId);
+    }
+  }
+
+  private async closeOrTrackOrphanedGuestContext(
+    errandId: string,
+    connection: ChromeConnection,
+    context: BrowserContext,
+  ): Promise<void> {
+    const { closed, settled } = closeContextBounded(context, GUEST_SHUTDOWN_WAIT_MS);
+    if (await closed) return;
+    if (!this.isGuestConnectionActive(connection)) return;
+    let entries = this.orphanedGuestContexts.get(errandId);
+    if (!entries) {
+      entries = new Set();
+      this.orphanedGuestContexts.set(errandId, entries);
+    }
+    const entry: OrphanedGuestContext = {
+      errandId,
+      connection,
+      context,
+      deferActivityVersion: this.activities === 1 ? this.activityVersion : undefined,
+      inFlightClose: undefined,
+    };
+    entries.add(entry);
+    void settled.then((resolved) => {
+      if (resolved) this.removeOrphanedGuestContext(entry);
+    });
+  }
+
+  private async retryOrphanedGuestContext(entry: OrphanedGuestContext, allowRetired = false): Promise<void> {
+    if (!allowRetired && !this.isGuestConnectionActive(entry.connection)) {
+      this.removeOrphanedGuestContext(entry);
+      return;
+    }
+    if (!entry.connection.browser.isConnected()) {
+      this.removeOrphanedGuestContext(entry);
+      return;
+    }
+    if (entry.inFlightClose) {
+      await entry.inFlightClose;
+      return;
+    }
+    const { closed, settled } = closeContextBounded(entry.context, GUEST_SHUTDOWN_WAIT_MS);
+    void settled.then((resolved) => {
+      if (resolved) this.removeOrphanedGuestContext(entry);
+    });
+    const attempt = closed.then((didClose) => {
+      if (didClose || (!allowRetired && !this.isGuestConnectionActive(entry.connection))) {
+        this.removeOrphanedGuestContext(entry);
+      }
+      return didClose;
+    });
+    entry.inFlightClose = attempt;
+    try {
+      await attempt;
+    } finally {
+      if (entry.inFlightClose === attempt) entry.inFlightClose = undefined;
+    }
+  }
+
+  private async disposeOrphanedGuestContextsForErrand(errandId: string, sweepVersion?: number): Promise<boolean> {
+    const entries = this.orphanedGuestContexts.get(errandId);
+    if (!entries || entries.size === 0) return false;
+    let hadEntries = false;
+    for (const entry of [...entries]) {
+      if (sweepVersion !== undefined && entry.deferActivityVersion === sweepVersion) {
+        entry.deferActivityVersion = undefined;
+        continue;
+      }
+      entry.deferActivityVersion = undefined;
+      hadEntries = true;
+      await this.retryOrphanedGuestContext(entry);
+    }
+    return hadEntries;
+  }
+
+  private drainOrphanedGuestContexts(connection?: ChromeConnection): Promise<void>[] {
+    const disposals: Promise<void>[] = [];
+    for (const [errandId, entries] of [...this.orphanedGuestContexts.entries()]) {
+      for (const entry of [...entries]) {
+        if (connection && entry.connection !== connection) continue;
+        entries.delete(entry);
+        if (entry.connection.browser.isConnected()) {
+          disposals.push(this.retryOrphanedGuestContext(entry, true));
+        }
+      }
+      if (entries.size === 0) this.orphanedGuestContexts.delete(errandId);
+    }
+    return disposals;
   }
 
   private holdGuestTailUntilSettled(
@@ -479,10 +653,7 @@ export class BrowserRuntime {
         if (existing.status === 'lost') throw new GuestContextLostError();
         return existing;
       }
-      const beforePromise = connection.session.send('Target.getBrowserContexts');
-      pendingTailWait = beforePromise;
-      const before = new Set((await raceWithAbort(beforePromise, creation.abort.signal)).browserContextIds);
-      pendingTailWait = undefined;
+      const before = new Set(await listBrowserContextIds(connection, creation.abort.signal));
 
       let captureState: 'pending' | 'captured' | 'aborted' = 'pending';
       let lateContextToClose: BrowserContext | undefined;
@@ -490,7 +661,7 @@ export class BrowserRuntime {
       const newContextSettled = newContextPromise.then(
         async (lateContext) => {
           if (captureState === 'aborted') {
-            await waitBestEffort(lateContext.close(), GUEST_SHUTDOWN_WAIT_MS);
+            await this.closeOrTrackOrphanedGuestContext(errandId, connection, lateContext);
           } else if (captureState === 'pending') {
             lateContextToClose = lateContext;
           }
@@ -512,10 +683,7 @@ export class BrowserRuntime {
       }
       pendingTailWait = undefined;
 
-      const afterPromise = connection.session.send('Target.getBrowserContexts');
-      pendingTailWait = afterPromise;
-      const after = (await raceWithAbort(afterPromise, creation.abort.signal)).browserContextIds;
-      pendingTailWait = undefined;
+      const after = await listBrowserContextIds(connection, creation.abort.signal);
 
       const created = after.filter((id) => !before.has(id));
       if (created.length !== 1 || !created[0]) throw new Error('Guest browser context identity is ambiguous');
@@ -528,7 +696,7 @@ export class BrowserRuntime {
       this.guestContexts.set(errandId, slot);
       return slot;
     } catch (error) {
-      if (context) await waitBestEffort(context.close(), GUEST_SHUTDOWN_WAIT_MS);
+      if (context) await this.closeOrTrackOrphanedGuestContext(errandId, connection, context);
       throw error;
     } finally {
       finishSlotCreation?.();
@@ -696,10 +864,17 @@ export class BrowserRuntime {
       await existingDisposal;
     }
     await Promise.resolve(this.errandPageHooks.onDetach?.(jobId)).catch(() => undefined);
+    let closedGuest = false;
     const guest = this.guestContexts.get(jobId);
     if (guest) {
       this.guestContexts.delete(jobId);
       await this.trackGuestDisposal(jobId, guest);
+      closedGuest = true;
+    }
+    if (await this.disposeOrphanedGuestContextsForErrand(jobId)) {
+      closedGuest = true;
+    }
+    if (closedGuest) {
       this.scheduleIdleStop(this.slots.assistant);
       return;
     }
@@ -753,6 +928,10 @@ export class BrowserRuntime {
       if (await this.keepJobPage(errandId)) continue;
       if (this.activities || this.stopped || this.activityVersion !== version) return;
       await this.closeJob(errandId);
+    }
+    for (const errandId of [...this.orphanedGuestContexts.keys()]) {
+      await this.disposeOrphanedGuestContextsForErrand(errandId, version);
+      if (this.activities || this.stopped || this.activityVersion !== version) return;
     }
     for (const profile of PERSISTENT_PROFILES) {
       const slot = this.slots[profile];
@@ -858,6 +1037,7 @@ export class BrowserRuntime {
       for (const [errandId, guest] of guestEntries) {
         disposals.push(this.trackGuestDisposal(errandId, guest));
       }
+      disposals.push(...this.drainOrphanedGuestContexts());
       await waitBestEffort(Promise.allSettled(disposals), GUEST_SHUTDOWN_WAIT_MS);
       await Promise.allSettled(PERSISTENT_PROFILES.map((profile) => this.stopSlotChrome(this.slots[profile])));
     } finally {
@@ -867,14 +1047,21 @@ export class BrowserRuntime {
   }
 
   private async stopSlotChrome(slot: ProfileSlot): Promise<void> {
-    const hadAttached = slot.attached !== undefined;
-    if (slot.profile === 'assistant') this.retireGuestConnection(slot.attached);
+    const attached = slot.attached;
+    const hadAttached = attached !== undefined;
+    if (slot.profile === 'assistant') this.retireGuestConnection(attached);
     slot.closing = true;
     ++slot.generation;
     this.cancelIdleStop(slot);
     try {
       try {
-        await slot.attached?.close();
+        if (slot.profile === 'assistant' && attached) {
+          const orphanDisposals = this.drainOrphanedGuestContexts(attached);
+          if (orphanDisposals.length > 0) {
+            await waitBestEffort(Promise.allSettled(orphanDisposals), GUEST_SHUTDOWN_WAIT_MS);
+          }
+        }
+        await attached?.close();
       } finally {
         try {
           await slot.retiring;
@@ -888,6 +1075,9 @@ export class BrowserRuntime {
         }
       }
     } finally {
+      if (slot.profile === 'assistant' && attached) {
+        this.pruneOrphanedGuestContexts(attached);
+      }
       slot.attached = undefined;
       slot.windows = undefined;
       slot.closing = false;

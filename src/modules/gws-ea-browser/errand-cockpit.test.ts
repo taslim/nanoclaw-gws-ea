@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import type { CDPSession, FileChooser, Page } from 'playwright-core';
+import type { CDPSession, Dialog, FileChooser, Page } from 'playwright-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -2486,11 +2486,11 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     makeEl(FakeHTMLElement, 'takeover-status-banner', { hidden: true });
     makeEl(FakeHTMLElement, 'takeover-status-banner-text');
     makeEl(FakeHTMLElement, 'takeover-connecting-label');
-    makeEl(FakeHTMLElement, 'takeover-toast', { hidden: true });
-    makeEl(FakeHTMLElement, 'takeover-overlay', { hidden: true });
-    makeEl(FakeHTMLElement, 'takeover-overlay-title');
-    makeEl(FakeHTMLElement, 'takeover-overlay-message');
-    makeEl(FakeHTMLButtonElement, 'takeover-overlay-action');
+    const toastEl = makeEl(FakeHTMLElement, 'takeover-toast', { hidden: true });
+    const overlay = makeEl(FakeHTMLElement, 'takeover-overlay', { hidden: true });
+    const overlayTitle = makeEl(FakeHTMLElement, 'takeover-overlay-title', { parent: overlay });
+    const overlayMessage = makeEl(FakeHTMLElement, 'takeover-overlay-message', { parent: overlay });
+    const overlayAction = makeEl(FakeHTMLButtonElement, 'takeover-overlay-action', { parent: overlay });
     const desktopBackBtn = makeEl(FakeHTMLButtonElement, 'takeover-back', { disabled: true });
     const desktopReloadBtn = makeEl(FakeHTMLButtonElement, 'takeover-reload');
     const zoomFitBtn = makeEl(FakeHTMLButtonElement, '', { attrs: { 'data-zoom': 'fit' } });
@@ -2517,6 +2517,18 @@ describe('ErrandCockpitClient behavioral regressions', () => {
     makeEl(FakeHTMLElement, 'cockpit-payment-message', { parent: paymentModal });
     makeEl(FakeHTMLButtonElement, 'cockpit-payment-keep', { parent: paymentModal });
     makeEl(FakeHTMLButtonElement, 'cockpit-payment-cancel-confirm', { parent: paymentModal });
+    const dialogModal = makeEl(FakeHTMLElement, 'cockpit-dialog-modal', { hidden: true });
+    const dialogTitle = makeEl(FakeHTMLElement, 'cockpit-dialog-title', { parent: dialogModal });
+    const dialogMessage = makeEl(FakeHTMLElement, 'cockpit-dialog-message', { parent: dialogModal });
+    const dialogPromptWrap = makeEl(FakeHTMLElement, 'cockpit-dialog-prompt-wrap', {
+      hidden: true,
+      parent: dialogModal,
+    });
+    const dialogPromptInput = makeEl(FakeHTMLInputElement, 'cockpit-dialog-prompt-input', {
+      parent: dialogPromptWrap,
+    });
+    const dialogAcceptBtn = makeEl(FakeHTMLButtonElement, 'cockpit-dialog-accept', { parent: dialogModal });
+    const dialogDismissBtn = makeEl(FakeHTMLButtonElement, 'cockpit-dialog-dismiss', { parent: dialogModal });
     const fileModal = makeEl(FakeHTMLElement, 'cockpit-file-modal', { hidden: true });
     const fileForm = makeEl(FakeHTMLElement, 'cockpit-file-form', { parent: fileModal });
     const fileInput = makeEl(FakeHTMLInputElement, 'cockpit-file-input', { parent: fileForm });
@@ -2671,6 +2683,18 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       actionsSheet,
       actionsCloseBtn,
       paymentModal,
+      toastEl,
+      overlay,
+      overlayTitle,
+      overlayMessage,
+      overlayAction,
+      dialogModal,
+      dialogTitle,
+      dialogMessage,
+      dialogPromptWrap,
+      dialogPromptInput,
+      dialogAcceptBtn,
+      dialogDismissBtn,
       fileModal,
       fileForm,
       fileInput,
@@ -3083,6 +3107,196 @@ describe('ErrandCockpitClient behavioral regressions', () => {
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('stops 4410 polling when a subsequent /status poll returns 403 and keeps recovery alive when a 4410 /status read is superseded', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Initial 4410 /status returns 503 (starts polling); subsequent poll returns 403 -> stops polling.
+      const deniedClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        deniedClient.fetchMock
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 503,
+            text: async () => '',
+            json: async () => ({}),
+          })
+          .mockResolvedValueOnce({
+            ok: false,
+            status: 403,
+            text: async () => '',
+            json: async () => ({}),
+          });
+        deniedClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+        expect(deniedClient.overlay.hidden).toBe(false);
+        expect(deniedClient.overlayMessage.textContent).toContain('Waiting for the browser to open…');
+        expect(deniedClient.overlayAction.textContent).toBe('Check now');
+
+        // Next scheduled poll gets 403 and stops recovery permanently, replacing "Waiting for the browser to open…".
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+        expect(deniedClient.overlay.hidden).toBe(false);
+        expect(deniedClient.overlayTitle.textContent).toBe('Access expired');
+        expect(deniedClient.overlayMessage.textContent).not.toContain('Waiting for the browser to open…');
+        expect(deniedClient.overlayAction.textContent).toBe('Reload page');
+
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(deniedClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(2);
+        expect(deniedClient.sockets).toHaveLength(1);
+      } finally {
+        deniedClient.dispose();
+      }
+
+      // 1b. Initial 4410 /status returning 404 after noLiveTab was already shown updates the overlay to unavailable.
+      const missingClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        missingClient.sockets[0].emitMessage(
+          JSON.stringify({ type: 'errand_state', controller: 'agent', controlEpoch: 5, role: 'watch', live: false }),
+        );
+        expect(missingClient.overlayMessage.textContent).toContain('Waiting for the browser to open…');
+        missingClient.fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          text: async () => '',
+          json: async () => ({}),
+        });
+        missingClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(missingClient.overlay.hidden).toBe(false);
+        expect(missingClient.overlayTitle.textContent).toBe('Session unavailable');
+        expect(missingClient.overlayMessage.textContent).not.toContain('Waiting for the browser to open…');
+        expect(missingClient.overlayAction.textContent).toBe('Reload page');
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(missingClient.fetchMock.mock.calls.filter(([u]) => u.endsWith('/status'))).toHaveLength(1);
+      } finally {
+        missingClient.dispose();
+      }
+
+      // 2. Superseded (stale) 4410 /status read schedules recovery poll when recovery is still unowned.
+      const staleClient = mountCockpitClient({ controller: 'agent', controlEpoch: '5', initialRole: 'watch' });
+      try {
+        let resolveFirstStatus!: (value: {
+          ok: boolean;
+          status: number;
+          text: () => Promise<string>;
+          json: () => Promise<unknown>;
+        }) => void;
+        const firstStatusPromise = new Promise<{
+          ok: boolean;
+          status: number;
+          text: () => Promise<string>;
+          json: () => Promise<unknown>;
+        }>((resolve) => {
+          resolveFirstStatus = resolve;
+        });
+
+        let statusCallIndex = 0;
+        staleClient.fetchMock.mockImplementation(async (url: string) => {
+          if (url.endsWith('/claim')) {
+            throw new Error('network error');
+          }
+          if (url.endsWith('/status')) {
+            statusCallIndex += 1;
+            if (statusCallIndex === 1) return firstStatusPromise;
+            if (statusCallIndex === 2) {
+              // Claim network-error refresh supersedes gen 1 and fails with 503 without scheduling a poll.
+              return { ok: false, status: 503, text: async () => '', json: async () => ({}) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () => '',
+              json: async () => ({ controller: 'agent', controlEpoch: 5, live: true }),
+            };
+          }
+          return { ok: true, status: 200, text: async () => '{}', json: async () => ({}) };
+        });
+
+        staleClient.sockets[0].emitClose(4410);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(statusCallIndex).toBe(1);
+
+        // Claim POST fails with network error, firing a superseding /status read that returns 503.
+        staleClient.primaryActionBtn.dispatchEvent('click');
+        await vi.advanceTimersByTimeAsync(10);
+        expect(statusCallIndex).toBe(2);
+
+        // Now the first 4410 /status resolves as stale while recovery is unowned -> must schedule a poll.
+        resolveFirstStatus({
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () => ({ controller: 'agent', controlEpoch: 5, live: false }),
+        });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(staleClient.sockets).toHaveLength(1);
+
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(statusCallIndex).toBe(3);
+        expect(staleClient.sockets).toHaveLength(2);
+      } finally {
+        staleClient.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps website dialog modal open and retryable until the host confirms modal resolution', () => {
+    const client = mountCockpitClient({ controller: 'principal', controlEpoch: '5', initialRole: 'control' });
+    try {
+      const dialogPayload = {
+        kind: 'dialog',
+        id: 'dlg-retry-1',
+        dialogType: 'prompt',
+        message: 'Enter verification code',
+        defaultValue: '',
+      };
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: dialogPayload }));
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+
+      // Submitting OK sends modal_dialog_reply and disables buttons without clearing/hiding the modal prematurely.
+      client.dialogPromptInput.value = '123456';
+      client.dialogAcceptBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent).toEqual([
+        { type: 'modal_dialog_reply', id: 'dlg-retry-1', accept: true, promptText: '123456' },
+      ]);
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogAcceptBtn.disabled).toBe(true);
+      expect(client.dialogDismissBtn.disabled).toBe(true);
+
+      // Host reports recording failure and re-broadcasts the still-pending dialog -> buttons re-enable and input stays intact.
+      client.sockets[0].emitMessage(
+        JSON.stringify({
+          type: 'toast',
+          code: 'dialog_record_failed',
+          message: 'Could not record dialog response — please try again.',
+        }),
+      );
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: dialogPayload }));
+      expect(client.toastEl.textContent).toBe('Could not record dialog response — please try again.');
+      expect(client.dialogModal.hidden).toBe(false);
+      expect(client.dialogModal.dataset.modalId).toBe('dlg-retry-1');
+      expect(client.dialogPromptInput.value).toBe('123456');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+      expect(client.dialogDismissBtn.disabled).toBe(false);
+
+      // Retrying sends another reply; host confirming modal: null closes and clears the dialog.
+      client.dialogAcceptBtn.dispatchEvent('click');
+      expect(client.sockets[0].sent).toHaveLength(2);
+      client.sockets[0].emitMessage(JSON.stringify({ type: 'modal', modal: null }));
+      expect(client.dialogModal.hidden).toBe(true);
+      expect(client.dialogModal.dataset.modalId).toBe('');
+      expect(client.dialogAcceptBtn.disabled).toBe(false);
+    } finally {
+      client.dispose();
     }
   });
 });
@@ -4375,6 +4589,662 @@ describe('ErrandCockpitManager standalone unit behavior', () => {
       expect(persisted?.effect_state).toBe('unknown');
 
       ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores stale or duplicate modal_dialog_reply without calling onPrincipalInteracted, and awaits interaction recording before accepting', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-stale-dialog-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-stale-dialog',
+      threadId: 'thread-stale-dialog',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Stale dialog reply guard',
+      goal: 'Ignore stale dialog replies',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-stale-dialog',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const order: string[] = [];
+    const interactions: Array<{ errandId: string; epoch: number; possibleSubmission: boolean }> = [];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async (errandId, epoch, possibleSubmission) => {
+        order.push('interacted');
+        interactions.push({ errandId, epoch, possibleSubmission });
+        return true;
+      },
+    });
+    const fake = makeFakePage('https://shop.example/confirm');
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    mgr.attachErrand('errand-stale-dialog', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-stale-dialog',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-stale-dialog/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      // Stale/unknown dialog id must not invoke onPrincipalInteracted.
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: 'dlg-nonexistent', accept: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(interactions).toEqual([]);
+
+      // Real pending dialog records interaction BEFORE dialog.accept() and ignores a duplicate reply.
+      const acceptSpy = vi.fn(async () => {
+        order.push('accept');
+      });
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Proceed with order?',
+        defaultValue: () => '',
+        accept: acceptSpy,
+        dismiss: vi.fn(async () => undefined),
+      } as unknown as Dialog;
+      fake.emitter.emit('dialog', fakeDialog);
+      const pending = modalController.publicStates()[0];
+      expect(pending?.kind).toBe('dialog');
+      const dialogId = pending!.id;
+
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+
+      const deadline = Date.now() + 1_000;
+      while (Date.now() < deadline && acceptSpy.mock.calls.length === 0) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(interactions).toHaveLength(1);
+      expect(interactions[0]).toEqual({
+        errandId: 'errand-stale-dialog',
+        epoch: claimed.errand.control_epoch,
+        possibleSubmission: true,
+      });
+      expect(order).toEqual(['interacted', 'accept']);
+
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('awaits onPrincipalInteracted before dispatching Enter, aborts when it returns false, and fences default recording against handbackErrand', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-enter-fence-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+
+    // Part 1: Custom async onPrincipalInteracted controls dispatch ordering and aborts on false.
+    const created1 = await coordinator.createErrand({
+      id: 'errand-enter-await',
+      threadId: 'thread-enter-await',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Await Enter recording',
+      goal: 'Block CDP dispatch until interaction is recorded',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created1.ok) throw new Error(created1.message);
+    const claimed1 = await beginErrandTakeoverClaim({
+      errandId: 'errand-enter-await',
+      expectedEpoch: created1.errand.control_epoch,
+    });
+    if (claimed1.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed1.status}`);
+
+    const pendingRecorders: Array<(ok: boolean) => void> = [];
+    const events: string[] = [];
+    const mgr1 = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async (_errandId, _epoch, possibleSubmission) => {
+        events.push(`record:start:${String(possibleSubmission)}`);
+        const result = await new Promise<boolean>((resolve) => {
+          pendingRecorders.push(resolve);
+        });
+        events.push(`record:done:${String(result)}`);
+        return result;
+      },
+    });
+    const fake1 = makeFakePage('https://shop.example/form');
+    const origSend1 = fake1.cdp.send.bind(fake1.cdp);
+    fake1.cdp.send = async (method: string, params?: unknown) => {
+      if (method === 'Input.dispatchKeyEvent') {
+        events.push(`cdp:${(params as { type?: string })?.type ?? 'unknown'}`);
+      }
+      return origSend1(method, params);
+    };
+    mgr1.attachErrand('errand-enter-await', fake1.page);
+
+    const wss1 = new WebSocketServer({ noServer: true });
+    const srv1 = createServer();
+    srv1.on('upgrade', (req, socket, head) => {
+      void mgr1.handleErrandUpgrade(
+        wss1,
+        'errand-enter-await',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', resolve));
+    const addr1 = srv1.address();
+    if (!addr1 || typeof addr1 === 'string') throw new Error('Expected TCP port');
+
+    // Part 2: Default onPrincipalInteracted aborts Enter after handbackErrand finishes AND serializes cleanly with continue handback.
+    const created2 = await coordinator.createErrand({
+      id: 'errand-enter-handback-abort',
+      threadId: 'thread-enter-handback-abort',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Abort Enter after handback',
+      goal: 'Prevent unrecorded submission after handback',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created2.ok) throw new Error(created2.message);
+
+    const created3 = await coordinator.createErrand({
+      id: 'errand-enter-handback-continue',
+      threadId: 'thread-enter-handback-continue',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Drain Enter before continue handback',
+      goal: 'Keep Option 1 smooth Continue handback working without deadlock',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created3.ok) throw new Error(created3.message);
+
+    const mgr2 = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+    });
+    const fake2 = makeFakePage('https://shop.example/checkout');
+    const fake3 = makeFakePage('https://shop.example/cart');
+    mgr2.attachErrand('errand-enter-handback-abort', fake2.page);
+    mgr2.attachErrand('errand-enter-handback-continue', fake3.page);
+
+    const wss2 = new WebSocketServer({ noServer: true });
+    const srv2 = createServer();
+    srv2.on('upgrade', (req, socket, head) => {
+      const id = req.url?.includes('errand-enter-handback-continue')
+        ? 'errand-enter-handback-continue'
+        : 'errand-enter-handback-abort';
+      void mgr2.handleErrandUpgrade(
+        wss2,
+        id,
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', resolve));
+    const addr2 = srv2.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('Expected TCP port');
+
+    try {
+      // --- Part 1 assertions ---
+      const ws1 = new WebSocket(`ws://127.0.0.1:${addr1.port}/browser/errand-enter-await/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws1.once('open', () => resolve());
+        ws1.once('error', reject);
+      });
+
+      // Send Enter while onPrincipalInteracted is blocked: CDP must NOT receive key event yet.
+      ws1.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      const wait1 = Date.now() + 1_000;
+      while (Date.now() < wait1 && pendingRecorders.length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(pendingRecorders).toHaveLength(1);
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+      // Returning false aborts CDP dispatch completely.
+      pendingRecorders.shift()!(false);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+      // Next Enter returns true -> CDP receives key event strictly AFTER recording resolves.
+      ws1.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      const wait2 = Date.now() + 1_000;
+      while (Date.now() < wait2 && pendingRecorders.length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      pendingRecorders.shift()!(true);
+      const wait3 = Date.now() + 1_000;
+      while (Date.now() < wait3 && !fake1.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(events).toEqual([
+        'record:start:true',
+        'record:done:false',
+        'record:start:true',
+        'record:done:true',
+        'cdp:rawKeyDown',
+        'cdp:char',
+        'cdp:keyUp',
+      ]);
+      ws1.close();
+      // Release errand 1's assistant profile lease before claiming errand 2.
+      const done1 = await handbackErrand({
+        errandId: 'errand-enter-await',
+        expectedEpoch: claimed1.errand.control_epoch,
+        mode: 'finished',
+      });
+      expect(done1.ok).toBe(true);
+
+      // --- Part 2a: handbackErrand(finished) commits before Enter -> default recorder returns false & aborts CDP ---
+      const claimed2 = await beginErrandTakeoverClaim({
+        errandId: 'errand-enter-handback-abort',
+        expectedEpoch: created2.errand.control_epoch,
+      });
+      if (claimed2.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed2.status}`);
+      const ws2 = new WebSocket(`ws://127.0.0.1:${addr2.port}/browser/errand-enter-handback-abort/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws2.once('open', () => resolve());
+        ws2.once('error', reject);
+      });
+      // Do NOT broadcast state change to mgr2 yet so the socket still believes it owns control;
+      // the DB-backed default onPrincipalInteracted must still reject the stale epoch and abort dispatch.
+      const finished = await handbackErrand({
+        errandId: 'errand-enter-handback-abort',
+        expectedEpoch: claimed2.errand.control_epoch,
+        mode: 'finished',
+      });
+      expect(finished.ok).toBe(true);
+
+      ws2.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(fake2.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+      ws2.close();
+
+      // --- Part 2b: Enter in flight + handbackErrand(continue) with onDrainInput wired overlaps DB write without deadlock ---
+      const claimed3 = await beginErrandTakeoverClaim({
+        errandId: 'errand-enter-handback-continue',
+        expectedEpoch: created3.errand.control_epoch,
+      });
+      if (claimed3.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed3.status}`);
+
+      const origRecordPrincipalInteraction = ErrandControlCoordinator.prototype.recordPrincipalInteraction;
+      let recorderEntered!: () => void;
+      const recorderEnteredPromise = new Promise<void>((resolve) => {
+        recorderEntered = resolve;
+      });
+      let releaseRecorder!: () => void;
+      const recorderGate = new Promise<void>((resolve) => {
+        releaseRecorder = resolve;
+      });
+      const recordSpy = vi
+        .spyOn(ErrandControlCoordinator.prototype, 'recordPrincipalInteraction')
+        .mockImplementation(async function (this: ErrandControlCoordinator, ...args) {
+          recorderEntered();
+          await recorderGate;
+          return origRecordPrincipalInteraction.apply(this, args);
+        });
+
+      let drainStarted!: () => void;
+      const drainStartedPromise = new Promise<void>((resolve) => {
+        drainStarted = resolve;
+      });
+      let drainCompleted = false;
+      configureErrandControlHooks({
+        onDrainInput: async (id) => {
+          drainStarted();
+          await mgr2.drainInput(id);
+          drainCompleted = true;
+        },
+        onStateChange: (errand) => mgr2.broadcastErrandState(errand),
+      });
+      const ws3 = new WebSocket(`ws://127.0.0.1:${addr2.port}/browser/errand-enter-handback-continue/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws3.once('open', () => resolve());
+        ws3.once('error', reject);
+      });
+
+      try {
+        ws3.send(JSON.stringify({ type: 'key', key: 'Enter', action: 'press', modifiers: 0 }));
+        await recorderEnteredPromise;
+        // Recorder is paused before its DB write, so Enter has not reached CDP yet.
+        expect(fake3.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(false);
+
+        const startedAt = Date.now();
+        const continuePromise = handbackErrand({
+          errandId: 'errand-enter-handback-continue',
+          expectedEpoch: claimed3.errand.control_epoch,
+          mode: 'continue',
+        });
+        await drainStartedPromise;
+        // onDrainInput has started and is waiting for the in-flight Enter recorder to finish.
+        expect(drainCompleted).toBe(false);
+
+        releaseRecorder();
+        const continued = await continuePromise;
+        expect(drainCompleted).toBe(true);
+        expect(Date.now() - startedAt).toBeLessThan(800);
+        expect(fake3.cdp.calls.some((c) => c.method === 'Input.dispatchKeyEvent')).toBe(true);
+        expect(continued.ok).toBe(true);
+        if (continued.ok) {
+          expect(continued.errand.controller).toBe('reconciling');
+          expect(continued.errand.principal_touched).toBe(1);
+          // Option 1 smooth Continue handback still clears click/key eff-* marker when possibleSubmission !== true.
+          expect(continued.errand.effect_state).toBe('none');
+        }
+      } finally {
+        releaseRecorder();
+        recordSpy.mockRestore();
+        ws3.close();
+      }
+    } finally {
+      resetErrandControlHooks();
+      await mgr1.closeAll();
+      await mgr2.closeAll();
+      wss1.close();
+      wss2.close();
+      srv1.closeAllConnections();
+      srv2.closeAllConnections();
+      await new Promise<void>((resolve) => srv1.close(() => resolve()));
+      await new Promise<void>((resolve) => srv2.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps website dialog retryable on host when onPrincipalInteracted returns false', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-dialog-retry-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-dialog-retry',
+      threadId: 'thread-dialog-retry',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Retryable website dialog',
+      goal: 'Keep dialog open when recording fails',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-dialog-retry',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    let allowRecord = false;
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async () => allowRecord,
+    });
+    const fake = makeFakePage('https://shop.example/confirm');
+    const modalController = attachModalController(fake.page, { autoDismissDialogs: false });
+    mgr.attachErrand('errand-dialog-retry', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-dialog-retry',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const received: Array<Record<string, unknown>> = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-dialog-retry/ws?mode=control`);
+      ws.on('message', (data, isBinary) => {
+        if (!isBinary) received.push(JSON.parse(data.toString('utf8')) as Record<string, unknown>);
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const acceptSpy = vi.fn(async () => undefined);
+      const fakeDialog = {
+        type: () => 'confirm',
+        message: () => 'Confirm purchase?',
+        defaultValue: () => '',
+        accept: acceptSpy,
+        dismiss: vi.fn(async () => undefined),
+      } as unknown as Dialog;
+      fake.emitter.emit('dialog', fakeDialog);
+      const dialogId = modalController.publicStates()[0]!.id;
+      received.length = 0;
+
+      // Recording returns false -> host does NOT resolve dialog, sends failure toast, and re-broadcasts same dialog.
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      const waitFail = Date.now() + 1_000;
+      while (
+        Date.now() < waitFail &&
+        !received.some((m) => m.type === 'modal' && (m.modal as { id?: string } | null)?.id === dialogId)
+      ) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(acceptSpy).not.toHaveBeenCalled();
+      expect(modalController.publicStates()[0]?.id).toBe(dialogId);
+      expect(received.some((m) => m.type === 'toast' && m.code === 'dialog_record_failed')).toBe(true);
+      expect(received.some((m) => m.type === 'modal' && (m.modal as { id?: string } | null)?.id === dialogId)).toBe(
+        true,
+      );
+
+      // Retry once recording succeeds -> dialog resolves and host broadcasts modal: null.
+      received.length = 0;
+      allowRecord = true;
+      ws.send(JSON.stringify({ type: 'modal_dialog_reply', id: dialogId, accept: true }));
+      const waitSuccess = Date.now() + 1_000;
+      while (Date.now() < waitSuccess && !received.some((m) => m.type === 'modal' && m.modal === null)) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(acceptSpy).toHaveBeenCalledTimes(1);
+      expect(modalController.publicStates()).toEqual([]);
+      expect(received.some((m) => m.type === 'modal' && m.modal === null)).toBe(true);
+      ws.close();
+    } finally {
+      await mgr.closeAll();
+      wss.close();
+      srv.closeAllConnections();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await closeDb();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('retains dispatchedKeys record when Space keyUp recording is refused so retry or disconnect still releases it', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'gws-ea-space-keyup-'));
+    const db = await initTestDb();
+    await runMigrations(db);
+    const now = '2026-12-13T10:00:00.000Z';
+    await createAgentGroup({ id: 'main', name: 'main', folder: 'main', agent_provider: null, created_at: now });
+    await createAgentGroup({
+      id: 'browser',
+      name: 'browser',
+      folder: 'browser',
+      agent_provider: null,
+      created_at: now,
+    });
+    const coordinator = new ErrandControlCoordinator(db);
+    const created = await coordinator.createErrand({
+      id: 'errand-space-keyup',
+      threadId: 'thread-space-keyup',
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Space keyUp retention',
+      goal: 'Keep Space release record when keyUp recording is refused',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+    });
+    if (!created.ok) throw new Error(created.message);
+    const claimed = await beginErrandTakeoverClaim({
+      errandId: 'errand-space-keyup',
+      expectedEpoch: created.errand.control_epoch,
+    });
+    if (claimed.status !== 'claimed') throw new Error(`Expected claimed, got ${claimed.status}`);
+
+    const recordResults = [true, false, true, true, false];
+    const mgr = new ErrandCockpitManager({
+      readPolicy: async () => ({ status: 'disabled', enabled: false }),
+      isPrincipal: async () => true,
+      onControlDisconnect: () => undefined,
+      onPrincipalInteracted: async () => recordResults.shift() ?? true,
+    });
+    const fake = makeFakePage('https://shop.example/form');
+    mgr.attachErrand('errand-space-keyup', fake.page);
+
+    const wss = new WebSocketServer({ noServer: true });
+    const srv = createServer();
+    srv.on('upgrade', (req, socket, head) => {
+      void mgr.handleErrandUpgrade(
+        wss,
+        'errand-space-keyup',
+        req,
+        socket,
+        head,
+        { email: PRINCIPAL, expiresAtMs: Date.now() + 60_000 },
+        'policy-digest',
+      );
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP port');
+
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/browser/errand-space-keyup/ws?mode=control`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+
+      const spaceKeyUps = () =>
+        fake.cdp.calls.filter(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; code?: string })?.type === 'keyUp' &&
+            (c.params as { code?: string })?.code === 'Space',
+        );
+
+      // 1. Space keyDown succeeds; Space keyUp recording returns false -> no keyUp dispatched yet, record retained.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'down', modifiers: 0 }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(
+        fake.cdp.calls.filter(
+          (c) =>
+            c.method === 'Input.dispatchKeyEvent' &&
+            (c.params as { type?: string; code?: string })?.type === 'rawKeyDown' &&
+            (c.params as { code?: string })?.code === 'Space',
+        ),
+      ).toHaveLength(1);
+      expect(spaceKeyUps()).toHaveLength(0);
+
+      // Retrying Space keyUp when recording returns true still finds the retained record and dispatches keyUp.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      const waitRetry = Date.now() + 1_000;
+      while (Date.now() < waitRetry && spaceKeyUps().length < 1) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(spaceKeyUps()).toHaveLength(1);
+
+      // 2. Space keyDown succeeds; Space keyUp recording returns false -> disconnect still synthetically releases Space.
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'down', modifiers: 0 }));
+      ws.send(JSON.stringify({ type: 'key', key: ' ', code: 'Space', action: 'up', modifiers: 0 }));
+      await new Promise((r) => setTimeout(r, 60));
+      expect(spaceKeyUps()).toHaveLength(1);
+
+      ws.close();
+      const waitCleanup = Date.now() + 1_000;
+      while (Date.now() < waitCleanup && spaceKeyUps().length < 2) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(spaceKeyUps()).toHaveLength(2);
     } finally {
       await mgr.closeAll();
       wss.close();

@@ -132,7 +132,18 @@ export class ErrandTabManager {
   }
 
   jobs(): readonly string[] {
-    return [...this.errands.keys()];
+    const jobIds = new Set(this.errands.keys());
+    for (const [jobId, pages] of [...this.refusedOpenPages.entries()]) {
+      for (const page of [...pages]) {
+        if (page.isClosed()) pages.delete(page);
+      }
+      if (pages.size === 0) {
+        this.refusedOpenPages.delete(jobId);
+      } else {
+        jobIds.add(jobId);
+      }
+    }
+    return [...jobIds];
   }
 
   onTabChange(listener: TabChangeListener): () => void {
@@ -325,6 +336,13 @@ export class ErrandTabManager {
     }
   }
 
+  private untrackRefusedOpenPage(errandId: string, page: Page): void {
+    const current = this.refusedOpenPages.get(errandId);
+    if (!current) return;
+    current.delete(page);
+    if (current.size === 0) this.refusedOpenPages.delete(errandId);
+  }
+
   private trackRefusedOpenPage(errandId: string, page: Page): void {
     if (this.detached || page.isClosed()) return;
     let set = this.refusedOpenPages.get(errandId);
@@ -336,17 +354,17 @@ export class ErrandTabManager {
     set.add(page);
     if (typeof page.once === 'function') {
       page.once('close', () => {
-        const current = this.refusedOpenPages.get(errandId);
-        if (!current) return;
-        current.delete(page);
-        if (current.size === 0) this.refusedOpenPages.delete(errandId);
+        this.untrackRefusedOpenPage(errandId, page);
       });
     }
   }
 
   private async closeRefusedPopup(errandId: string, popup: Page): Promise<void> {
+    this.trackRefusedOpenPage(errandId, popup);
     await closePageBounded(popup);
-    if (!popup.isClosed()) {
+    if (popup.isClosed()) {
+      this.untrackRefusedOpenPage(errandId, popup);
+    } else {
       this.trackRefusedOpenPage(errandId, popup);
     }
   }
@@ -534,19 +552,21 @@ export class ErrandTabManager {
     const set = this.errands.get(jobId);
     this.errands.delete(jobId);
     const refused = this.refusedOpenPages.get(jobId);
-    this.refusedOpenPages.delete(jobId);
+    const refusedSnapshot = refused ? [...refused] : [];
     const pages: Page[] = [];
     if (set) {
       pages.push(...set.tabs.map((tab) => tab.page));
       set.tabs.length = 0;
     }
-    if (refused) {
-      for (const page of refused) {
-        if (!page.isClosed()) pages.push(page);
-      }
+    for (const page of refusedSnapshot) {
+      if (!page.isClosed()) pages.push(page);
     }
-    if (pages.length === 0) return;
-    await Promise.all(pages.map((page) => closePageBounded(page)));
+    if (pages.length > 0) {
+      await Promise.all(pages.map((page) => closePageBounded(page)));
+    }
+    for (const page of refusedSnapshot) {
+      if (page.isClosed()) this.untrackRefusedOpenPage(jobId, page);
+    }
   }
 
   async close(): Promise<void> {

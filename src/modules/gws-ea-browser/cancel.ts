@@ -385,6 +385,8 @@ export async function cancelBrowserJobInTransaction(
     if (cancelledErrand.ok) {
       releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
       withdrawnCards.push(...cancelledErrand.withdrawnSettleApprovals);
+    } else if (cancelledErrand.code !== 'not_found') {
+      throw new Error(`Failed to cancel browser errand ${job.id}: ${cancelledErrand.code}`);
     }
   }
   const leaseWaitingJobs = await new SiteLeaseStore(store.db).release(job.id);
@@ -478,7 +480,13 @@ export async function finishRequestedCancellation(jobId: string, queue: BrowserQ
       callerAgentGroupId: errand.source_agent_group_id,
       isPrincipal: true,
     });
-    if (!cancelledErrand.ok || cancelledErrand.errand.controller !== 'cancelled') return undefined;
+    if (!cancelledErrand.ok) {
+      if (cancelledErrand.code !== 'not_found') {
+        throw new Error(`Failed to cancel browser errand ${jobId}: ${cancelledErrand.code}`);
+      }
+      return undefined;
+    }
+    if (cancelledErrand.errand.controller !== 'cancelled') return undefined;
     const releasedErrandWaiters = cancelledErrand.releasedWaitingErrandIds;
     const releasedLeases = await new SiteLeaseStore(db).release(jobId);
     const job = errandAsBrowserJob(errand);

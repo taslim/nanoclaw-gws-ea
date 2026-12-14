@@ -985,6 +985,114 @@ describe('quiet job windows', () => {
     await windows.close();
   });
 
+  it('retains an unclosed refused popup when closeJob cannot close it so a later closeJob retries it', async () => {
+    const { windows } = fixture();
+    const mainPage = await windows.pageForJob('errand-refused-retry');
+    const pe = new EventEmitter();
+    let closed = false;
+    let allowClose = false;
+    const closeSpy = vi.fn(async () => {
+      if (!allowClose) throw new Error('Target.close failed');
+      closed = true;
+      pe.emit('close');
+    });
+    const stubborn = {
+      url: () => 'file:///etc/passwd',
+      isClosed: () => closed,
+      on: pe.on.bind(pe),
+      once: pe.once.bind(pe),
+      off: pe.off.bind(pe),
+      close: closeSpy,
+    } as unknown as Page;
+
+    expect(await windows.attachPopup('errand-refused-retry', stubborn)).toEqual({
+      attached: false,
+      reason: 'disallowed_scheme',
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(windows.allPagesForErrand('errand-refused-retry')).toEqual([mainPage, stubborn]);
+
+    // First closeJob closes mainPage but fails to close the refused popup; popup must stay registered.
+    await windows.closeJob('errand-refused-retry');
+    expect(mainPage.isClosed()).toBe(true);
+    expect(stubborn.isClosed()).toBe(false);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    expect(windows.allPagesForErrand('errand-refused-retry')).toEqual([stubborn]);
+    expect(windows.jobs()).toEqual(['errand-refused-retry']);
+
+    // Subsequent closeJob finds the retained refused popup and closes it cleanly.
+    allowClose = true;
+    await windows.closeJob('errand-refused-retry');
+    expect(stubborn.isClosed()).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(3);
+    expect(windows.allPagesForErrand('errand-refused-retry')).toEqual([]);
+    expect(windows.jobs()).toEqual([]);
+    await windows.close();
+  });
+
+  it('tracks a refused popup before its close starts so a concurrent closeJob finds and handles it', async () => {
+    const { windows } = fixture();
+    const mainPage = await windows.pageForJob('errand-refused-concurrent');
+
+    let markFirstCloseStarted!: () => void;
+    const firstCloseStarted = new Promise<void>((resolve) => {
+      markFirstCloseStarted = resolve;
+    });
+    let releaseFirstClose!: () => void;
+    const firstCloseGate = new Promise<void>((resolve) => {
+      releaseFirstClose = resolve;
+    });
+
+    const pe = new EventEmitter();
+    let closed = false;
+    let closeAttempts = 0;
+    const closeSpy = vi.fn(async () => {
+      closeAttempts += 1;
+      if (closeAttempts === 1) {
+        markFirstCloseStarted();
+        await firstCloseGate;
+        throw new Error('Initial Target.close failed');
+      }
+      if (closeAttempts === 2) {
+        throw new Error('Concurrent closeJob retry failed');
+      }
+      closed = true;
+      pe.emit('close');
+    });
+    const popup = {
+      url: () => 'file:///etc/passwd',
+      isClosed: () => closed,
+      on: pe.on.bind(pe),
+      once: pe.once.bind(pe),
+      off: pe.off.bind(pe),
+      close: closeSpy,
+    } as unknown as Page;
+
+    const attaching = windows.attachPopup('errand-refused-concurrent', popup);
+    await firstCloseStarted;
+
+    // Popup is already tracked before closeRefusedPopup finishes.
+    expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([mainPage, popup]);
+
+    // Concurrent closeJob finds the popup while the initial close is still pending.
+    await windows.closeJob('errand-refused-concurrent');
+    expect(mainPage.isClosed()).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(2);
+    expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([popup]);
+
+    // Initial close now fails; popup remains tracked and is closed by a follow-up closeJob.
+    releaseFirstClose();
+    expect(await attaching).toEqual({ attached: false, reason: 'disallowed_scheme' });
+    expect(popup.isClosed()).toBe(false);
+    expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([popup]);
+
+    await windows.closeJob('errand-refused-concurrent');
+    expect(popup.isClosed()).toBe(true);
+    expect(closeSpy).toHaveBeenCalledTimes(3);
+    expect(windows.allPagesForErrand('errand-refused-concurrent')).toEqual([]);
+    await windows.close();
+  });
+
   it('treats pending navigation guard installation conservatively in synchronous final submission-hold recheck', async () => {
     const events = new EventEmitter();
     const pages: Page[] = [];

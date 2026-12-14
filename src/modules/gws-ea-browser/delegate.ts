@@ -13,6 +13,7 @@ import type { PendingApproval, Session } from '../../types.js';
 import { finishApprovalWithdrawal, registerApprovalHandler, requestApproval } from '../approvals/index.js';
 import { forwardAttachedFiles, type ForwardedAttachment } from '../agent-to-agent/agent-route.js';
 import { untrusted } from '../gws-ea-inbox/untrusted.js';
+import { getMatter, placeInMatter } from '../gws-ea-matters/db.js';
 import { privateValueReference } from '../gws-ea-privacy/index.js';
 import { noVerifiedPrincipalMessage } from '../gws-ea-profile/approval-wording.js';
 import { getBrowserAgentGroupId, isVerifiedPrincipalUser, principalApproverUserId } from '../gws-ea-profile/db.js';
@@ -364,6 +365,21 @@ export async function handleStartBrowserErrand(
       throw forbidden('Principal email addresses cannot be disclosed to websites via browser errands.');
   }
   const matterId = typeof content.matter_id === 'string' && content.matter_id.trim() ? content.matter_id.trim() : null;
+  if (matterId !== null && !isMain) {
+    throw forbidden('Only main may link browser errands to matters.');
+  }
+  const db = getDb();
+  const canLinkMatter =
+    matterId !== null && (await db.hasTable('gws_ea_matters')) && (await db.hasTable('gws_ea_matter_links'));
+  if (canLinkMatter) {
+    const matter = await getMatter(matterId);
+    if (!matter) {
+      throw invalidArgs(`No matter ${JSON.stringify(matterId)} exists.`);
+    }
+    if (matter.closed_at !== null) {
+      throw invalidArgs(`Matter ${matterId} is closed and cannot be linked to a new browser errand.`);
+    }
+  }
   const files = Array.isArray(content.files)
     ? content.files.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
     : [];
@@ -372,10 +388,10 @@ export async function handleStartBrowserErrand(
   const errandId = `errand-${randomUUID().slice(0, 12)}`;
   const threadId = errandThreadId(errandId);
   const { session: browserSession } = await resolveSystemSession(browserGroupId, threadId);
-  const db = getDb();
+  const coordinator = new ErrandControlCoordinator(db);
   const now = new Date();
   const at = now.toISOString();
-  const created = await new ErrandControlCoordinator(db).createErrand({
+  const created = await coordinator.createErrand({
     id: errandId,
     threadId,
     browserSessionId: browserSession.id,
@@ -410,15 +426,10 @@ export async function handleStartBrowserErrand(
         );
       }
     }
-    if (matterId && (await db.hasTable('gws_ea_matters_browser_jobs'))) {
-      await db.run(
-        'INSERT INTO gws_ea_matters_browser_jobs (matter_id, thread_id, created_at) VALUES (?, ?, ?) ON CONFLICT(matter_id, thread_id) DO NOTHING',
-        matterId,
-        threadId,
-        at,
-      );
-    }
   });
+  if (canLinkMatter) {
+    await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
+  }
 
   const briefMessageId = `errand-brief-${errandId}`;
   const forwardedAttachments =
@@ -557,25 +568,29 @@ export async function handleManageBrowserErrand(
     if (requestedCtx !== undefined && requestedCtx !== errand.identity_context) {
       throw forbidden('Errand identity_context is immutable; start a new errand to use a different browser profile.');
     }
-    const nextMandate =
-      content.mandate !== undefined ? parseMandate(content.mandate) : parseErrandMandate(errand.mandate_json);
-    const privilege = validateDelegatorPrivilege({
-      isMainDelegator: isMain,
-      identityContext: errand.identity_context,
-      spend: nextMandate.spend,
-    });
-    if (!privilege.ok) throw forbidden(privilege.message);
+    const requestedMandate = content.mandate !== undefined ? parseMandate(content.mandate) : undefined;
+    if (requestedMandate !== undefined) {
+      const privilege = validateDelegatorPrivilege({
+        isMainDelegator: isMain,
+        identityContext: errand.identity_context,
+        spend: requestedMandate.spend,
+      });
+      if (!privilege.ok) throw forbidden(privilege.message);
+    }
+
     const amended = await coordinator.amendMandate({
       errandId: errand.id,
       callerAgentGroupId: session.agent_group_id,
       isMainDelegator: isMain,
       requestedIdentityContext: requestedCtx,
-      mandate: nextMandate,
+      ...(requestedMandate !== undefined ? { mandate: requestedMandate } : {}),
       ...(typeof content.goal === 'string' ? { goal: content.goal } : {}),
       ...(typeof content.title === 'string' ? { title: content.title } : {}),
     });
     if (!amended.ok)
       throw amended.code === 'invalid_mandate' ? invalidArgs(amended.message) : forbidden(amended.message);
+    const effectiveMandate = parseErrandMandate(amended.errand.mandate_json);
+
     const alreadySubmitted = await reconcileRevokedErrandIntents(
       db,
       coordinator,
@@ -591,7 +606,7 @@ export async function handleManageBrowserErrand(
           timestamp: new Date().toISOString(),
           platformId: session.agent_group_id,
           threadId: errand.thread_id,
-          text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${JSON.stringify(nextMandate)}${typeof content.goal === 'string' ? `\nGoal: ${content.goal}` : ''}`,
+          text: `Errand mandate updated (revision ${amended.errand.mandate_revision}): ${JSON.stringify(effectiveMandate)}${typeof content.goal === 'string' ? `\nGoal: ${content.goal}` : ''}`,
           sender: session.agent_group_id,
         });
       }
@@ -600,7 +615,7 @@ export async function handleManageBrowserErrand(
       status: 'amended',
       errand_id: amended.errand.id,
       mandate_revision: amended.errand.mandate_revision,
-      mandate: nextMandate,
+      mandate: effectiveMandate,
       revoked_intent_ids: amended.revokedIntentIds,
       ...(alreadySubmitted.length > 0 ? { already_submitted_intent_ids: alreadySubmitted } : {}),
       superseded_decision_ids: amended.supersededDecisionIds,
@@ -1030,23 +1045,30 @@ export async function handleErrandReport(
   const summary = typeof content.summary === 'string' ? content.summary.trim() : '';
   if (!summary) throw invalidArgs('errand_report requires a non-empty summary.');
   const facts = isRecord(content.facts) ? content.facts : undefined;
-  const files = Array.isArray(content.files)
-    ? [
-        ...new Set(
-          content.files
-            .filter((file): file is string => typeof file === 'string' && file.trim().length > 0)
-            .map((file) => file.trim()),
-        ),
-      ]
-    : [];
+  let files: string[] = [];
+  if (content.files !== undefined) {
+    if (!Array.isArray(content.files)) {
+      throw invalidArgs('errand_report files must be an array of file paths.');
+    }
+    files = [
+      ...new Set(
+        content.files
+          .filter((entry): entry is string => typeof entry === 'string')
+          .map((entry) => entry.trim())
+          .filter((entry) => entry.length > 0),
+      ),
+    ];
+  }
   const now = new Date();
   const at = now.toISOString();
-  const reportJson = JSON.stringify({
+  const reportRecord = {
     status: reportStatus,
     summary,
     ...(facts ? { facts } : {}),
+    ...(files.length > 0 ? { files } : {}),
     reported_at: at,
-  });
+  };
+  const reportJson = JSON.stringify(reportRecord);
   const factsJson = facts ? JSON.stringify(facts) : null;
   const db = getDb();
   const coordinator = new ErrandControlCoordinator(db);
@@ -1077,11 +1099,16 @@ export async function handleErrandReport(
             { agentGroupId: targetSession.agent_group_id, sessionId: targetSession.id, messageId: reportMessageId },
           )
         : [];
-    const framed = untrusted(
-      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:\n${summary}${facts ? `\nFacts: ${JSON.stringify(facts)}` : ''}${forwardedAttachments.length > 0 ? `\nAttached files: ${forwardedAttachments.map((a) => a.localPath).join(', ')}` : ''}`,
-      24_000,
-      'browser',
-    );
+    const reportLines = [
+      `Browser errand "${errand.title}" (${errand.id}) reported [${reportStatus}]:`,
+      summary,
+      ...(facts ? [`Facts: ${JSON.stringify(facts)}`] : []),
+      ...(files.length > 0 ? [`Files: ${files.join(', ')}`] : []),
+      ...(forwardedAttachments.length > 0
+        ? [`Attached files: ${forwardedAttachments.map((a) => a.localPath).join(', ')}`]
+        : []),
+    ];
+    const framed = untrusted(reportLines.join('\n'), 24_000, 'browser');
     await sendAndWake(targetSession, {
       id: reportMessageId,
       timestamp: at,

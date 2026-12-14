@@ -6,6 +6,7 @@ import '../gws-ea-profile/index.js';
 import { BrowserStore } from './db.js';
 import {
   ErrandControlCoordinator,
+  parseErrandMandate,
   validateBrowserErrandMandate,
   type BrowserErrandMandate,
   type CreateErrandInput,
@@ -1480,6 +1481,110 @@ describe('ErrandControlCoordinator takeover, CAS admission, and unknown-effect r
       confirmation: 'OK-1',
       cancel_requested: true,
       credential_filled: true,
+    });
+  });
+
+  it('returns stale_epoch without appending events when recordPrincipalInteraction matches zero rows', async () => {
+    const main = await seedGroupsAndSession('record-zero-rows', { groupId: 'main' });
+    const t0 = new Date('2026-12-14T11:00:00.000Z');
+    const created = await coordinator.createErrand(
+      baseCreate(main, { id: 'errand-zero-rows', threadId: 'thr-zero-rows', now: t0 }),
+    );
+    if (!created.ok) throw new Error(created.message);
+
+    const claim = await coordinator.requestTakeControl(created.errand.id, 1, t0);
+    if (!claim.ok) throw new Error(claim.reason);
+    await coordinator.markInputDrained(created.errand.id, t0, claim.errand.control_epoch);
+    const confirmed = await coordinator.confirmPrincipalControl(created.errand.id, claim.errand.control_epoch, {
+      now: t0,
+    });
+    if (!confirmed.ok) throw new Error(confirmed.reason);
+
+    const zeroUpdateDb: DbDriver = {
+      ...db,
+      transaction: (fn) => db.transaction(fn),
+      get: (sql, ...params) => db.get(sql, ...params),
+      all: (sql, ...params) => db.all(sql, ...params),
+      exec: (sql) => db.exec(sql),
+      hasTable: (table) => db.hasTable(table),
+      close: () => db.close(),
+      run: async (sql, ...params) => {
+        if (sql.includes('UPDATE gws_ea_browser_errands')) {
+          return { changes: 0 };
+        }
+        return db.run(sql, ...params);
+      },
+    };
+    const zeroCoordinator = new ErrandControlCoordinator(zeroUpdateDb);
+
+    const possibleResult = await zeroCoordinator.recordPrincipalInteraction(
+      created.errand.id,
+      confirmed.errand.control_epoch,
+      { possibleSubmission: true, now: t0 },
+    );
+    expect(possibleResult).toEqual({ ok: false, reason: 'stale_epoch' });
+
+    const touchOnlyResult = await zeroCoordinator.recordPrincipalInteraction(
+      created.errand.id,
+      confirmed.errand.control_epoch,
+      { possibleSubmission: false, now: t0 },
+    );
+    expect(touchOnlyResult).toEqual({ ok: false, reason: 'stale_epoch' });
+
+    const events = await db.all<{ kind: string }>(
+      `SELECT kind FROM gws_ea_browser_errand_events
+       WHERE errand_id = ? AND kind = 'principal_possible_submission'`,
+      created.errand.id,
+    );
+    expect(events).toEqual([]);
+  });
+
+  it('preserves the latest persisted mandate when amendMandate omits mandate for a title/goal-only edit', async () => {
+    const main = await seedGroupsAndSession('amend-title-only', { groupId: 'main' });
+    const t0 = new Date('2026-12-14T11:10:00.000Z');
+    const created = await coordinator.createErrand(
+      baseCreate(main, {
+        id: 'errand-title-only',
+        threadId: 'thr-title-only',
+        title: 'Initial title',
+        goal: 'Initial goal',
+        mandate: baseMandate({
+          spend: { mode: 'up_to', currency: 'USD', maxMinor: 10000 },
+          effects: ['navigate', 'fill', 'pay_via_pay_tool'],
+        }),
+        now: t0,
+      }),
+    );
+    if (!created.ok) throw new Error(created.message);
+
+    // Simulate a concurrent mandate narrowing committed before the title/goal-only edit.
+    const narrowed = await coordinator.amendMandate({
+      errandId: created.errand.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      mandate: baseMandate({ spend: { mode: 'none' }, effects: ['navigate'] }),
+      now: t0,
+    });
+    expect(narrowed.ok).toBe(true);
+    if (!narrowed.ok) return;
+
+    const titleGoalEdit = await coordinator.amendMandate({
+      errandId: created.errand.id,
+      callerAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Refined title',
+      goal: 'Refined goal',
+      now: t0,
+    });
+    expect(titleGoalEdit.ok).toBe(true);
+    if (!titleGoalEdit.ok) return;
+
+    expect(titleGoalEdit.errand.title).toBe('Refined title');
+    expect(titleGoalEdit.errand.goal).toBe('Refined goal');
+    expect(titleGoalEdit.errand.mandate_revision).toBe(narrowed.errand.mandate_revision + 1);
+    expect(parseErrandMandate(titleGoalEdit.errand.mandate_json)).toEqual({
+      spend: { mode: 'none' },
+      effects: ['navigate'],
     });
   });
 });

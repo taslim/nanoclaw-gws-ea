@@ -444,6 +444,70 @@ describe('an explicitly granted second agent group', () => {
       }),
     ).toMatchObject({ effect: 'deny' });
   });
+
+  it('rolls back cancelBrowserJob and finishRequestedCancellation when cancelErrand fails with a non-not_found error', async () => {
+    const errandId = 'errand-cancel-rollback';
+    const thread = `system:browser:${errandId}`;
+    const errandSession = (await resolveSystemSession('browser', thread)).session;
+    const coordinator = new ErrandControlCoordinator(getDb());
+    const created = await coordinator.createErrand({
+      id: errandId,
+      threadId: thread,
+      browserSessionId: errandSession.id,
+      sourceAgentGroupId: 'main',
+      isMainDelegator: true,
+      title: 'Concurrent cancel test',
+      goal: 'Verify rollback on stale_epoch',
+      identityContext: 'assistant',
+      mandate: { spend: { mode: 'none' }, effects: ['navigate'] },
+    });
+    expect(created.ok).toBe(true);
+    const now = new Date().toISOString();
+    await getDb().run(
+      "INSERT INTO gws_ea_browser_site_leases (site, job_id, state, updated_at) VALUES (?, ?, 'active', ?)",
+      'merchant.example',
+      errandId,
+      now,
+    );
+
+    const cancelSpy = vi.spyOn(ErrandControlCoordinator.prototype, 'cancelErrand').mockResolvedValue({
+      ok: false,
+      code: 'stale_epoch',
+      message: 'Browser errand state changed concurrently',
+    });
+
+    await expect(cancelBrowserJob(thread)).rejects.toThrow(`Failed to cancel browser errand ${errandId}: stale_epoch`);
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    expect(await getDb().all('SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ?', errandId)).toEqual([
+      { site: 'merchant.example' },
+    ]);
+
+    await getDb().run(
+      'UPDATE gws_ea_browser_errands SET latest_facts_json = ? WHERE id = ?',
+      JSON.stringify({ cancel_requested: true }),
+      errandId,
+    );
+    const queue = createBrowserQueue(new BrowserStore(), {
+      pageForJob: async () => {
+        throw new Error('Cancellation must not open a page');
+      },
+      connection: async () => {
+        throw new Error('Cancellation must not launch Chrome');
+      },
+      closeJob: async () => undefined,
+      withActivity: <T>(operation: () => Promise<T>): Promise<T> => operation(),
+      onDisconnected: () => () => undefined,
+    });
+    await expect(finishRequestedCancellation(errandId, queue)).rejects.toThrow(
+      `Failed to cancel browser errand ${errandId}: stale_epoch`,
+    );
+    expect((await coordinator.getErrand(errandId))?.controller).toBe('agent');
+    expect(await getDb().all('SELECT site FROM gws_ea_browser_site_leases WHERE job_id = ?', errandId)).toEqual([
+      { site: 'merchant.example' },
+    ]);
+
+    cancelSpy.mockRestore();
+  });
 });
 
 describe('errand delegation, cancellation, and hold settlement invariants', () => {

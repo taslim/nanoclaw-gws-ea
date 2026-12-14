@@ -51,16 +51,22 @@ const CONFIRMATION_SIGNAL_PATTERN =
 function isRelevantCheckoutFrame(
   url: string,
   checkout: CheckoutScope,
-): { readonly relevant: boolean; readonly merchant: boolean } {
-  if (!url.startsWith('https://') || !URL.canParse(url)) return { relevant: false, merchant: false };
+): { readonly relevant: boolean; readonly merchant: boolean; readonly confirmationAllowed: boolean } {
+  if (!url.startsWith('https://') || !URL.canParse(url)) {
+    return { relevant: false, merchant: false, confirmationAllowed: false };
+  }
   const parsed = new URL(url);
   const site = registrableSite(url);
   const merchant = site !== undefined && site === checkout.site.toLowerCase();
-  if (merchant) return { relevant: true, merchant: true };
-  if (parsed.origin === checkout.origin) return { relevant: true, merchant: true };
-  if (checkout.platform && site === checkout.platform.toLowerCase()) return { relevant: true, merchant: false };
-  if (isPaymentFrameUrl(url) || hostedCheckoutHost(parsed.hostname)) return { relevant: true, merchant: false };
-  return { relevant: false, merchant: false };
+  if (merchant) return { relevant: true, merchant: true, confirmationAllowed: true };
+  if (parsed.origin === checkout.origin) return { relevant: true, merchant: true, confirmationAllowed: true };
+  if (checkout.platform && site === checkout.platform.toLowerCase()) {
+    return { relevant: true, merchant: false, confirmationAllowed: true };
+  }
+  if (isPaymentFrameUrl(url) || hostedCheckoutHost(parsed.hostname)) {
+    return { relevant: true, merchant: false, confirmationAllowed: false };
+  }
+  return { relevant: false, merchant: false, confirmationAllowed: false };
 }
 
 async function readFrameDocument(frame: Frame): Promise<FrameDocumentRead | undefined> {
@@ -156,7 +162,7 @@ async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<Fram
     throw error;
   });
   if (frame.url() !== url || frame.isDetached()) return { progress: { kind: 'unreadable' }, confirmations: [] };
-  return { progress, confirmations: scope.merchant ? extractConfirmations(url, doc) : [] };
+  return { progress, confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc) : [] };
 }
 
 function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {

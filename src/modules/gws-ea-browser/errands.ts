@@ -168,7 +168,7 @@ export interface AmendMandateInput {
   readonly isMainDelegator: boolean;
   readonly isPrincipal?: boolean;
   readonly requestedIdentityContext?: BrowserIdentityContext;
-  readonly mandate: BrowserErrandMandate;
+  readonly mandate?: BrowserErrandMandate;
   readonly goal?: string;
   readonly title?: string;
   readonly now?: Date;
@@ -1473,7 +1473,7 @@ export class ErrandControlCoordinator {
       if (errand.controller !== 'principal') return { ok: false, reason: 'invalid_state' };
       if (options.possibleSubmission) {
         const nextAttemptId = `eff-${randomUUID()}`;
-        await this.db.run(
+        const update = await this.db.run(
           `UPDATE gws_ea_browser_errands
            SET principal_touched = 1,
                effect_state = 'unknown',
@@ -1486,6 +1486,7 @@ export class ErrandControlCoordinator {
           errand.id,
           expectedEpoch,
         );
+        if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
         await detachSettleHoldApprovalsInTx(this.db, errand.id, { excludeAttemptId: nextAttemptId });
         await appendEvent(
           this.db,
@@ -1497,7 +1498,7 @@ export class ErrandControlCoordinator {
           at,
         );
       } else {
-        await this.db.run(
+        const update = await this.db.run(
           `UPDATE gws_ea_browser_errands
            SET principal_touched = 1, updated_at = ?
            WHERE id = ? AND control_epoch = ? AND controller = 'principal'`,
@@ -1505,6 +1506,7 @@ export class ErrandControlCoordinator {
           errand.id,
           expectedEpoch,
         );
+        if (update.changes === 0) return { ok: false, reason: 'stale_epoch' };
       }
       return { ok: true, errand: await this.mustGetErrand(errand.id, 'recordPrincipalInteraction') };
     });
@@ -2139,8 +2141,12 @@ export class ErrandControlCoordinator {
   }
 
   async amendMandate(input: AmendMandateInput): Promise<AmendMandateResult> {
-    const validated = validateBrowserErrandMandate(input.mandate);
-    if (!validated.ok) return { ok: false, code: 'invalid_mandate', message: validated.message };
+    let validatedMandate: BrowserErrandMandate | undefined;
+    if (input.mandate !== undefined) {
+      const validated = validateBrowserErrandMandate(input.mandate);
+      if (!validated.ok) return { ok: false, code: 'invalid_mandate', message: validated.message };
+      validatedMandate = validated.normalized;
+    }
     const at = (input.now ?? new Date()).toISOString();
     return this.db.transaction(async () => {
       const errand = await this.getErrand(input.errandId);
@@ -2158,23 +2164,31 @@ export class ErrandControlCoordinator {
           message: 'Errand identity_context is immutable; start a new errand for a different browser context',
         };
       }
+
+      const previousMandate = parseErrandMandate(errand.mandate_json);
+      const effectiveMandate = validatedMandate ?? previousMandate;
       const privilege = validateDelegatorPrivilege({
         isMainDelegator: input.isMainDelegator || input.isPrincipal === true,
         identityContext: errand.identity_context,
-        spend: validated.normalized.spend,
+        spend: effectiveMandate.spend,
       });
       if (!privilege.ok) return privilege;
 
-      const previousMandate = parseErrandMandate(errand.mandate_json);
-      const spendTightened = isSpendTightened(previousMandate.spend, validated.normalized.spend);
-      const payToolDisallowed = !validated.normalized.effects.includes('pay_via_pay_tool');
-      const effectsNarrowed = previousMandate.effects.some((effect) => !validated.normalized.effects.includes(effect));
-      const timeBoundsNarrowed = isTimeBoundsNarrowed(previousMandate.timeBounds, validated.normalized.timeBounds);
+      const spendTightened = isSpendTightened(previousMandate.spend, effectiveMandate.spend);
+      const payToolDisallowed = !effectiveMandate.effects.includes('pay_via_pay_tool');
+      const effectsNarrowed = previousMandate.effects.some((effect) => !effectiveMandate.effects.includes(effect));
+      const timeBoundsNarrowed = isTimeBoundsNarrowed(previousMandate.timeBounds, effectiveMandate.timeBounds);
       const tightened = spendTightened || effectsNarrowed || timeBoundsNarrowed;
       const nextRevision = errand.mandate_revision + 1;
       await this.db.run(
-        'UPDATE gws_ea_browser_errands SET mandate_json = ?, mandate_revision = ?, title = COALESCE(?, title), goal = COALESCE(?, goal), updated_at = ? WHERE id = ?',
-        JSON.stringify(validated.normalized),
+        `UPDATE gws_ea_browser_errands
+         SET mandate_json = ?,
+             mandate_revision = ?,
+             title = COALESCE(?, title),
+             goal = COALESCE(?, goal),
+             updated_at = ?
+         WHERE id = ?`,
+        JSON.stringify(effectiveMandate),
         nextRevision,
         input.title?.trim() || null,
         input.goal?.trim() || null,
@@ -2215,7 +2229,7 @@ export class ErrandControlCoordinator {
             ...jobIds,
           );
           for (const row of activeWatches) {
-            if (!shouldCancelWatchForMandate(row, validated.normalized)) continue;
+            if (!shouldCancelWatchForMandate(row, effectiveMandate)) continue;
             cancelledWatchIds.push(row.id);
             await this.db.run(
               "UPDATE gws_ea_browser_watches SET status = 'cancelled', pending_request_id = NULL, updated_at = ? WHERE id = ?",
