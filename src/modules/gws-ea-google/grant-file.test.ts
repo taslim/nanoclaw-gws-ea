@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { readGoogleGrantFile } from './grant-file.js';
 
@@ -26,6 +26,65 @@ afterEach(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 describe("the host's reading of the grant file", () => {
   it('reads an owner-only grant', async () => {
     fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
+    await expect(readGoogleGrantFile(FILE)).resolves.toEqual(GRANT);
+  });
+
+  it('reuses a read-only snapshot for exactly one unchanged file', async () => {
+    fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
+    const first = await readGoogleGrantFile(FILE);
+    expect(await readGoogleGrantFile(FILE)).toBe(first);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first?.consents)).toBe(true);
+    expect(Object.isFrozen(first?.consents[0])).toBe(true);
+    expect(Object.isFrozen(first?.consents[0].scopes)).toBe(true);
+    const next = { ...GRANT, account: 'nova@example.test' };
+    fs.writeFileSync(FILE, JSON.stringify(next));
+    await expect(readGoogleGrantFile(FILE)).resolves.toEqual(next);
+    fs.writeFileSync(FILE + '.next', JSON.stringify(GRANT), { mode: 0o600 });
+    fs.renameSync(FILE + '.next', FILE);
+    await expect(readGoogleGrantFile(FILE)).resolves.toEqual(GRANT);
+    fs.unlinkSync(FILE);
+    await expect(readGoogleGrantFile(FILE)).resolves.toBeUndefined();
+  });
+
+  it.each(['group read', 'read only', 'symlink', 'hardlink', 'directory', 'owner'])(
+    'invalidates a warm grant on %s drift and refuses it repeatedly',
+    async (change) => {
+      fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
+      await readGoogleGrantFile(FILE);
+      if (change === 'group read') fs.chmodSync(FILE, 0o644);
+      if (change === 'read only') fs.chmodSync(FILE, 0o400);
+      if (change === 'hardlink') fs.linkSync(FILE, FILE + '.old');
+      if (change === 'symlink' || change === 'directory') {
+        fs.renameSync(FILE, FILE + '.old');
+        if (change === 'symlink') fs.symlinkSync(FILE + '.old', FILE);
+        else fs.mkdirSync(FILE);
+      }
+      if (change === 'owner' && process.getuid) vi.spyOn(process, 'getuid').mockReturnValue(process.getuid() + 1);
+      try {
+        for (let attempt = 0; attempt < 2; attempt++)
+          await expect(readGoogleGrantFile(FILE)).rejects.toMatchObject({
+            code:
+              change === 'owner'
+                ? 'unsafe_owner'
+                : ['read only', 'group read'].includes(change)
+                  ? 'unsafe_mode'
+                  : 'unsafe_secret',
+          });
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
+
+  it('does not publish an in-flight read after replacement or reuse a malformed grant', async () => {
+    fs.writeFileSync(FILE, JSON.stringify(GRANT), { mode: 0o600 });
+    const old = readGoogleGrantFile(FILE);
+    fs.writeFileSync(FILE + '.next', '{', { mode: 0o600 });
+    fs.renameSync(FILE + '.next', FILE);
+    await expect(old).rejects.toBeInstanceOf(Error);
+    await expect(readGoogleGrantFile(FILE)).rejects.toMatchObject({ code: 'invalid_google_grant' });
+    fs.writeFileSync(FILE, JSON.stringify(GRANT));
     await expect(readGoogleGrantFile(FILE)).resolves.toEqual(GRANT);
   });
 
