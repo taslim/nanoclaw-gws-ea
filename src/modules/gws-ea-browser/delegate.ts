@@ -447,9 +447,32 @@ export async function handleStartBrowserErrand(
     try {
       await placeInMatter(matterId, [{ kind: 'job', reference: threadId }]);
     } catch (error) {
-      await coordinator
-        .cancelErrand({ errandId, callerAgentGroupId: session.agent_group_id, isPrincipal: true })
-        .catch(() => undefined);
+      const cleanupFailures: string[] = [];
+      try {
+        const cancelled = await coordinator.cancelErrand({
+          errandId,
+          callerAgentGroupId: session.agent_group_id,
+          isPrincipal: true,
+        });
+        if (!cancelled.ok) {
+          cleanupFailures.push(`cancelErrand returned ${cancelled.code}: ${cancelled.message}`);
+        }
+        // eslint-disable-next-line no-catch-all/no-catch-all -- preserve placement error while surfacing cleanup failure
+      } catch (cleanupError) {
+        cleanupFailures.push(`cancelErrand threw: ${String(cleanupError)}`);
+      }
+      if (cleanupFailures.length > 0) {
+        log.error('Failed to clean up browser errand after matter placement failed', {
+          errandId,
+          matterId,
+          cleanupFailures,
+        });
+        const placementMessage = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `${placementMessage} (cleanup of errand ${errandId} also failed: ${cleanupFailures.join('; ')})`,
+          { cause: error },
+        );
+      }
       throw error;
     }
   }
