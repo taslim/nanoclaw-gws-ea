@@ -15,7 +15,10 @@ export interface PaymentConfirmationEvidence {
   readonly source: string;
   readonly reference: string;
   readonly summary: string;
+  readonly recordText?: string;
   readonly documentText?: string;
+  readonly frame?: Frame;
+  readonly isMainFrame?: boolean;
 }
 
 export interface PaymentBaseline {
@@ -23,6 +26,7 @@ export interface PaymentBaseline {
   readonly progress: PaymentProgress;
   readonly complete: boolean;
   readonly coveredSources: ReadonlySet<string>;
+  readonly coveredFrames: ReadonlySet<Frame>;
 }
 
 type CheckoutScope = Pick<PaymentFacts, 'site' | 'origin' | 'platform'>;
@@ -42,6 +46,7 @@ interface FrameObservation {
   readonly confirmations: readonly PaymentConfirmationEvidence[];
   readonly confirmationReadable: boolean;
   readonly coveredSource?: string;
+  readonly coveredFrame?: Frame;
 }
 
 const DECLINE_PATTERNS: readonly RegExp[] = [
@@ -196,7 +201,13 @@ function findDeclineLine(lines: readonly string[]): string | undefined {
   return undefined;
 }
 
-function extractConfirmations(url: string, doc: FrameDocumentRead): PaymentConfirmationEvidence[] {
+function extractRecordSnippet(lines: readonly string[], reference: string): string | undefined {
+  const idx = lines.findIndex((line) => line.includes(reference));
+  if (idx < 0) return undefined;
+  return lines.slice(Math.max(0, idx - 1), Math.min(lines.length, idx + 2)).join('\n');
+}
+
+function extractConfirmations(url: string, doc: FrameDocumentRead, frame?: Frame): PaymentConfirmationEvidence[] {
   const refs = new Set<string>(doc.references);
   const hasConfirmationText = CONFIRMATION_SIGNAL_PATTERN.test(doc.text) || doc.references.length > 0;
   if (hasConfirmationText) {
@@ -205,14 +216,24 @@ function extractConfirmations(url: string, doc: FrameDocumentRead): PaymentConfi
       if (candidate && /\d/u.test(candidate)) refs.add(candidate);
     }
   }
-  const summary = doc.text
+  const nonEmptyLines = doc.text
     .split('\n')
     .map((line) => line.trim())
-    .filter(Boolean)
-    .slice(0, 6)
-    .join(' · ')
-    .slice(0, 300);
-  return [...refs].map((reference) => ({ source: url, reference, summary, documentText: doc.text }));
+    .filter(Boolean);
+  const summary = nonEmptyLines.slice(0, 6).join(' · ').slice(0, 300);
+  const isMainFrame = frame && typeof frame.parentFrame === 'function' ? frame.parentFrame() === null : undefined;
+  return [...refs].map((reference) => {
+    const recordText = extractRecordSnippet(nonEmptyLines, reference);
+    return {
+      source: url,
+      reference,
+      summary,
+      ...(recordText !== undefined ? { recordText } : {}),
+      documentText: doc.text,
+      ...(frame ? { frame } : {}),
+      ...(isMainFrame !== undefined ? { isMainFrame } : {}),
+    };
+  });
 }
 
 async function readProgress(frame: Frame, merchant: boolean, doc: FrameDocumentRead): Promise<PaymentProgress> {
@@ -266,9 +287,9 @@ async function observeFrame(frame: Frame, checkout: CheckoutScope): Promise<Fram
   }
   return {
     progress,
-    confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc) : [],
+    confirmations: scope.confirmationAllowed ? extractConfirmations(url, doc, frame) : [],
     confirmationReadable: true,
-    ...(scope.confirmationAllowed ? { coveredSource: url } : {}),
+    ...(scope.confirmationAllowed ? { coveredSource: url, coveredFrame: frame } : {}),
   };
 }
 
@@ -286,30 +307,37 @@ function combineProgress(signals: readonly PaymentProgress[]): PaymentProgress {
 async function observePayment(page: Page, checkout: CheckoutScope) {
   const observations = await Promise.all(page.frames().map((frame) => observeFrame(frame, checkout)));
   const coveredSources = new Set<string>();
+  const coveredFrames = new Set<Frame>();
   for (const observation of observations) {
     if (observation.coveredSource) coveredSources.add(observation.coveredSource);
+    if (observation.coveredFrame) coveredFrames.add(observation.coveredFrame);
   }
   return {
     progress: combineProgress(observations.map((observation) => observation.progress)),
     confirmations: observations.flatMap((observation) => observation.confirmations),
     complete: observations.every((observation) => observation.confirmationReadable),
     coveredSources,
+    coveredFrames,
   };
 }
 
 export async function readPaymentBaseline(page: Page, checkout: CheckoutScope): Promise<PaymentBaseline> {
-  let observed = await observePayment(page, checkout);
-  if (!observed.complete && !page.isClosed()) {
+  const first = await observePayment(page, checkout);
+  const confirmations = new Set(first.confirmations.map((entry) => entry.reference));
+  let latest = first;
+  if (!first.complete && !page.isClosed()) {
     await delay(50);
     if (!page.isClosed()) {
-      observed = await observePayment(page, checkout);
+      latest = await observePayment(page, checkout);
+      for (const entry of latest.confirmations) confirmations.add(entry.reference);
     }
   }
   return {
-    confirmations: new Set(observed.confirmations.map((entry) => entry.reference)),
-    progress: observed.progress,
-    complete: observed.complete,
-    coveredSources: observed.coveredSources,
+    confirmations,
+    progress: latest.progress,
+    complete: latest.complete,
+    coveredSources: latest.coveredSources,
+    coveredFrames: latest.coveredFrames,
   };
 }
 

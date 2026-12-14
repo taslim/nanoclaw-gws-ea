@@ -194,14 +194,16 @@ describe('browser errand delegation regressions', () => {
     const readReport = readBack.latest_report as {
       status: string;
       summary: string;
-      facts: Record<string, string>;
+      facts: string;
       files: string[];
     };
     expect(readReport.status).toBe('completed');
     expect(readReport.summary).toContain('EXTERNAL_UNTRUSTED_CONTENT');
     expect(readReport.summary).toContain('Saved April invoice.');
-    expect(readReport.facts.invoice_number).toContain('EXTERNAL_UNTRUSTED_CONTENT');
-    expect(readReport.facts.invoice_number).toContain('INV-42');
+    expect(typeof readReport.facts).toBe('string');
+    expect(readReport.facts).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readReport.facts).toContain('invoice_number');
+    expect(readReport.facts).toContain('INV-42');
     expect(readReport.files).toHaveLength(2);
     expect(readReport.files[0]).toContain('EXTERNAL_UNTRUSTED_CONTENT');
     expect(readReport.files[0]).toContain('/workspace/receipts/april.pdf');

@@ -532,6 +532,22 @@ async function hasUnresolvedWatchClaim(
   return row !== undefined;
 }
 
+async function hasUnknownOutcomePaymentIntent(
+  db: DbDriver,
+  errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
+): Promise<boolean> {
+  if (!(await db.hasTable('gws_ea_browser_payment_intents'))) return false;
+  const jobIds = await resolveErrandJobIds(db, errand);
+  const placeholders = jobIds.map(() => '?').join(', ');
+  const row = await db.get<{ id: string }>(
+    `SELECT id FROM gws_ea_browser_payment_intents
+     WHERE job_id IN (${placeholders}) AND state IN ('committing', 'unconfirmed')
+     LIMIT 1`,
+    ...jobIds,
+  );
+  return row !== undefined;
+}
+
 async function hasUnresolvedPaymentIntent(
   db: DbDriver,
   errand: Pick<BrowserErrandRow, 'id' | 'thread_id'>,
@@ -1146,7 +1162,9 @@ export class ErrandControlCoordinator {
       }
       if (
         (request.actor === 'payment_commit' || UNKNOWN_BLOCKED_EFFECTS.has(request.effect)) &&
-        (errand.effect_state === 'unknown' || (await hasUnresolvedWatchClaim(this.db, errand)))
+        (errand.effect_state === 'unknown' ||
+          (await hasUnresolvedWatchClaim(this.db, errand)) ||
+          (await hasUnknownOutcomePaymentIntent(this.db, errand)))
       ) {
         return { admitted: false, reason: 'effect_outcome_unknown' };
       }

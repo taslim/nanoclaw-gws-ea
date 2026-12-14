@@ -234,27 +234,20 @@ async function sendAndWake(
 const BROWSER_REPORT_UNTRUSTED_LIMIT = 24_000;
 const BROWSER_REPORT_STATUSES = new Set(['completed', 'blocked', 'update']);
 
-function frameBrowserUntrustedValue(value: unknown, depth = 0): unknown {
-  if (typeof value === 'string') return untrusted(value, BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
-  if (depth >= 12) return untrusted(JSON.stringify(value), BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
-  if (Array.isArray(value)) return value.map((item) => frameBrowserUntrustedValue(item, depth + 1));
-  if (isRecord(value)) {
-    const framed: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      framed[key] = frameBrowserUntrustedValue(entry, depth + 1);
-    }
-    return framed;
-  }
-  return value;
-}
-
 function frameStoredBrowserReport(rawJson: string): unknown {
   const parsed: unknown = JSON.parse(rawJson);
-  if (!isRecord(parsed)) return frameBrowserUntrustedValue(parsed);
+  if (!isRecord(parsed)) {
+    return untrusted(
+      typeof parsed === 'string' ? parsed : JSON.stringify(parsed),
+      BROWSER_REPORT_UNTRUSTED_LIMIT,
+      'browser',
+    );
+  }
   const framed: Record<string, unknown> = {};
+  const extra: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(parsed)) {
     if (key === 'status' && typeof entry === 'string' && BROWSER_REPORT_STATUSES.has(entry)) {
-      framed[key] = entry;
+      framed.status = entry;
       continue;
     }
     if (
@@ -263,17 +256,39 @@ function frameStoredBrowserReport(rawJson: string): unknown {
       /^\d{4}-\d{2}-\d{2}T/u.test(entry) &&
       !Number.isNaN(Date.parse(entry))
     ) {
-      framed[key] = entry;
+      framed.reported_at = entry;
       continue;
     }
-    framed[key] = frameBrowserUntrustedValue(entry);
+    if (key === 'summary' && typeof entry === 'string') {
+      framed.summary = untrusted(entry, BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
+      continue;
+    }
+    if (key === 'files' && Array.isArray(entry)) {
+      framed.files = entry.map((item) =>
+        untrusted(typeof item === 'string' ? item : JSON.stringify(item), BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser'),
+      );
+      continue;
+    }
+    if (key === 'facts') {
+      // Wrap the entire facts JSON payload so browser-supplied object keys and values stay inside the untrusted boundary.
+      framed.facts = untrusted(
+        typeof entry === 'string' ? entry : JSON.stringify(entry),
+        BROWSER_REPORT_UNTRUSTED_LIMIT,
+        'browser',
+      );
+      continue;
+    }
+    extra[key] = entry;
+  }
+  if (Object.keys(extra).length > 0) {
+    framed.extra = untrusted(JSON.stringify(extra), BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
   }
   return framed;
 }
 
-function frameStoredBrowserFacts(rawJson: string): unknown {
-  const parsed: unknown = JSON.parse(rawJson);
-  return frameBrowserUntrustedValue(parsed);
+function frameStoredBrowserFacts(rawJson: string): string {
+  // Wrap the serialized facts payload whole so neither browser-supplied keys nor values reach the delegator unmarked.
+  return untrusted(rawJson, BROWSER_REPORT_UNTRUSTED_LIMIT, 'browser');
 }
 
 async function sendInitialBriefOrCancel(input: {

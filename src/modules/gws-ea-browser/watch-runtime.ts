@@ -195,9 +195,9 @@ export async function extractStructuredAvailability(page: Page): Promise<Structu
             for (const entry of nested) collectOffer(entry, mergedParent, depth + 1);
             if (offers.length > before) return;
           }
-          const availability = normalizeAvailability(offer.availability);
+          const availability = normalizeAvailability(offer.availability ?? parent?.availability);
           const price = asText(offer.price ?? offer.lowPrice ?? offer.highPrice);
-          const currency = asText(offer.priceCurrency);
+          const currency = asText(offer.priceCurrency ?? parent?.priceCurrency);
           const url = asText(offer.url);
           if (availability || price) {
             const itemOffered =

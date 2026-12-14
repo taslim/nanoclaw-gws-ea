@@ -4,6 +4,7 @@ import type { Page } from 'playwright-core';
 import { forbidden, invalidArgs } from '../../cli/delivery-action.js';
 import type { ResponseFrame } from '../../cli/frame.js';
 import { getDb } from '../../db/connection.js';
+import type { DbDriver } from '../../db/driver.js';
 import { getPendingApproval, getSession } from '../../db/sessions.js';
 import { DENY, HOLD, defineGuardedAction, guard } from '../../guard/index.js';
 import { isRecord } from '../../gws-ea/validation.js';
@@ -460,7 +461,23 @@ async function executeWatchBoundBookingCommit(
     );
     const result = await waitForPaymentResult(context, page, facts, beforePayment, async (confirmations) => {
       if (!baseline.complete) return undefined;
-      const fresh = confirmations.find((entry) => !beforeConfirmations.has(entry.reference));
+      const fresh = confirmations.find((entry) => {
+        if (beforeConfirmations.has(entry.reference)) return false;
+        const fromCoveredFrame =
+          (entry.frame !== undefined && baseline.coveredFrames.has(entry.frame)) ||
+          entry.isMainFrame === true ||
+          baseline.coveredSources.has(entry.source);
+        if (fromCoveredFrame) return true;
+        // A late-loading iframe not present in the pre-click baseline must explicitly bind to this submission.
+        const recordScope = entry.recordText ?? entry.summary;
+        return (
+          textContainsAttemptToken(entry.reference, context.request.id) ||
+          textContainsAttemptToken(entry.source, context.request.id) ||
+          textContainsAttemptToken(recordScope, context.request.id) ||
+          textContainsAttemptToken(entry.source, watchId) ||
+          textContainsAttemptToken(recordScope, watchId)
+        );
+      });
       if (!fresh) return undefined;
       return {
         reference: fresh.reference,
@@ -547,18 +564,67 @@ function textContainsAttemptToken(text: string | undefined, token: string): bool
   return new RegExp(`(?:^|[^A-Za-z0-9_-])${escapeRegExp(token)}(?:$|[^A-Za-z0-9_-])`, 'u').test(text);
 }
 
-function confirmationMatchesAttempt(entry: PaymentConfirmationEvidence, intent: PaymentIntentRow): boolean {
-  const tokens = [intent.id, intent.idempotency_key, intent.external_request_id]
+function attemptTokensForIntent(intent: PaymentIntentRow): readonly string[] {
+  return [intent.id, intent.idempotency_key, intent.external_request_id]
     .filter((token): token is string => typeof token === 'string' && token.trim().length > 0)
     .map((token) => token.trim());
-  if (tokens.length === 0) return false;
+}
+
+function confirmationRecordMatchesTokens(entry: PaymentConfirmationEvidence, tokens: readonly string[]): boolean {
   return tokens.some(
     (token) =>
       textContainsAttemptToken(entry.reference, token) ||
       textContainsAttemptToken(entry.source, token) ||
-      textContainsAttemptToken(entry.summary, token) ||
-      textContainsAttemptToken(entry.documentText, token),
+      textContainsAttemptToken(entry.recordText, token),
   );
+}
+
+function selectReconciledConfirmation(
+  confirmations: readonly PaymentConfirmationEvidence[],
+  intent: PaymentIntentRow,
+): PaymentConfirmationEvidence | undefined {
+  const tokens = attemptTokensForIntent(intent);
+  if (tokens.length === 0 || confirmations.length === 0) return undefined;
+  const recordMatches = confirmations.filter((entry) => confirmationRecordMatchesTokens(entry, tokens));
+  if (recordMatches.length > 0) {
+    const distinctRefs = new Set(recordMatches.map((entry) => entry.reference));
+    return distinctRefs.size === 1 ? recordMatches[0] : undefined;
+  }
+  const allDistinctRefs = new Set(confirmations.map((entry) => entry.reference));
+  if (allDistinctRefs.size !== 1) return undefined;
+  return confirmations.find((entry) =>
+    tokens.some(
+      (token) => textContainsAttemptToken(entry.summary, token) || textContainsAttemptToken(entry.documentText, token),
+    ),
+  );
+}
+
+async function finalizeReconciledPlacedPayment(
+  db: DbDriver,
+  errandId: string,
+  intent: PaymentIntentRow,
+  facts: PaymentFacts | undefined,
+  reference?: string,
+): Promise<void> {
+  if (facts?.watchId) {
+    await settleWatchClaim(db, facts.watchId, intent.id, 'booked');
+  }
+  if (await db.hasTable('gws_ea_browser_errands')) {
+    const coordinator = new ErrandControlCoordinator(db);
+    const errand = await coordinator.getErrand(errandId);
+    if (errand && errand.effect_state !== 'confirmed') {
+      await coordinator.recordIndependentEffectProof(
+        errandId,
+        {
+          source: 'page',
+          intentId: intent.id,
+          ...(reference ? { reference } : {}),
+        },
+        new Date(),
+        { allowFromNone: true },
+      );
+    }
+  }
 }
 
 async function reconcilePaymentAttempt(
@@ -572,19 +638,20 @@ async function reconcilePaymentAttempt(
   if (!intent || intent.job_id !== context.job.id) {
     return { status: 'inconclusive', attempt_id: attemptId, repeat_safe: true };
   }
+  const facts = parseStoredPaymentFacts(intent.facts_json);
   if (intent.state === 'committed') {
+    await finalizeReconciledPlacedPayment(db, context.job.id, intent, facts);
     return { status: 'confirmed_placed', attempt_id: intent.id, repeat_safe: true };
   }
   if (intent.state === 'aborted') {
     return { status: 'confirmed_not_placed', attempt_id: intent.id, repeat_safe: true };
   }
   if (intent.state !== 'unconfirmed') {
-    return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
+    return { status: 'inconclusive', attempt_id: attemptId, repeat_safe: true };
   }
-  const facts = parseStoredPaymentFacts(intent.facts_json);
   if (!facts) return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
   const confirmations = await readPaymentConfirmations(page, facts);
-  const matched = confirmations.find((entry) => confirmationMatchesAttempt(entry, intent));
+  const matched = selectReconciledConfirmation(confirmations, intent);
   if (!matched) {
     return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
   }
@@ -592,6 +659,7 @@ async function reconcilePaymentAttempt(
   if (!reconciled) {
     const latest = await intentStore.get(intent.id);
     if (latest?.state === 'committed') {
+      await finalizeReconciledPlacedPayment(db, context.job.id, latest, facts, matched.reference);
       return { status: 'confirmed_placed', attempt_id: intent.id, repeat_safe: true };
     }
     if (latest?.state === 'aborted') {
@@ -599,18 +667,7 @@ async function reconcilePaymentAttempt(
     }
     return { status: 'inconclusive', attempt_id: intent.id, repeat_safe: true };
   }
-  if (facts.watchId) {
-    await settleWatchClaim(db, facts.watchId, intent.id, 'booked');
-  }
-  if (await db.hasTable('gws_ea_browser_errands')) {
-    await new ErrandControlCoordinator(db)
-      .recordIndependentEffectProof(context.job.id, {
-        source: 'page',
-        intentId: intent.id,
-        reference: matched.reference,
-      })
-      .catch(() => undefined);
-  }
+  await finalizeReconciledPlacedPayment(db, context.job.id, reconciled, facts, matched.reference);
   return {
     status: 'confirmed_placed',
     attempt_id: intent.id,

@@ -599,6 +599,7 @@ describe('lean pay tool validation and Layer 0/1 mandate enforcement', () => {
         progress: { kind: 'unreadable' },
         complete: false,
         coveredSources: new Set(),
+        coveredFrames: new Set(),
       });
       const incompleteOutcome = await executeBrowserPurchase(
         makeWatchCtx('req-watch-incomplete-base'),

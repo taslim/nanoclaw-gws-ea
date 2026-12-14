@@ -921,11 +921,11 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
       status: 'ok',
       errand_id: errandId,
     });
-    const readFacts = readBack.latest_facts as { bank: string; account: string };
-    expect(readFacts.bank).toContain('EXTERNAL_UNTRUSTED_CONTENT');
-    expect(readFacts.bank).toContain('Providus');
-    expect(readFacts.account).toContain('EXTERNAL_UNTRUSTED_CONTENT');
-    expect(readFacts.account).toContain('0123456789');
+    const readFacts = readBack.latest_facts as string;
+    expect(typeof readFacts).toBe('string');
+    expect(readFacts).toContain('EXTERNAL_UNTRUSTED_CONTENT');
+    expect(readFacts).toContain('Providus');
+    expect(readFacts).toContain('0123456789');
 
     // Request principal decision and settle via settle_browser_hold.
     const reqDec = await handleRequestPrincipal(

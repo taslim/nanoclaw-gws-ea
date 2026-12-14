@@ -626,6 +626,7 @@ export class BrowserRuntime {
     connection: ChromeConnection,
     pending: Promise<unknown>,
     release: () => void,
+    maxWaitMs?: number,
   ): void {
     if (this.retiredGuestConnections.has(connection) || !connection.browser.isConnected()) {
       release();
@@ -637,15 +638,24 @@ export class BrowserRuntime {
       callbacks = new Set();
       this.guestTailRetireCallbacks.set(connection, callbacks);
     }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (): void => {
       if (released) return;
       released = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
       connection.browser.off('disconnected', finish);
       callbacks.delete(finish);
       release();
     };
     callbacks.add(finish);
     connection.browser.once('disconnected', finish);
+    if (maxWaitMs !== undefined) {
+      timer = setTimeout(finish, Math.max(1, maxWaitMs));
+      timer.unref?.();
+    }
     void pending.then(finish, finish);
   }
 
@@ -1043,6 +1053,9 @@ export class BrowserRuntime {
     this.compositorPendingConnection = attached;
     const onDisconnect = (): void => abort.abort();
     attached.browser.once('disconnected', onDisconnect);
+    // Bound shared compositor creation so a stalled newContext on a live Chrome connection cannot wedge guest setup.
+    const createTimeout = setTimeout(() => abort.abort(), 10_000);
+    createTimeout.unref?.();
 
     let context: BrowserContext | undefined;
     let pendingTailWait: Promise<unknown> | undefined;
@@ -1120,6 +1133,7 @@ export class BrowserRuntime {
       if (context) await waitBestEffort(context.close(), GUEST_SHUTDOWN_WAIT_MS);
       return undefined;
     } finally {
+      clearTimeout(createTimeout);
       attached.browser.off('disconnected', onDisconnect);
       if (this.compositorAbort === abort) {
         this.compositorAbort = undefined;
@@ -1128,7 +1142,7 @@ export class BrowserRuntime {
       if (!pendingTailWait) {
         releaseOwn();
       } else {
-        this.holdGuestTailUntilSettled(attached, pendingTailWait, releaseOwn);
+        this.holdGuestTailUntilSettled(attached, pendingTailWait, releaseOwn, GUEST_SHUTDOWN_WAIT_MS);
       }
     }
     /* eslint-enable no-catch-all/no-catch-all */

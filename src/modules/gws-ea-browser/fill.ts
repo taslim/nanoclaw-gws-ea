@@ -514,18 +514,21 @@ export async function readVaultSiteInfo(
   }
   try {
     const items = new Map<string, { item_handle: string; title: string; account: 'assistant' | 'principal' }>();
+    const seenAccountIds = new Set<string>();
     const accounts: { name: string; label: string }[] = [];
     const store = await getLoginStore();
     for (const frameOrigin of origins) {
       await assertActive();
       const choices = await store.forOrigin(frameOrigin);
       for (const item of choices) {
-        if (items.has(item.id)) continue;
+        if (seenAccountIds.has(item.id)) continue;
+        seenAccountIds.add(item.id);
         await assertActive();
         const account = await credentialAttempts.accountForLogin(item);
+        // Always collect username redactions for both account types so mixed-account pages cannot leak raw usernames.
+        accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
         if (account !== identityContext) continue;
         items.set(item.id, { item_handle: item.id, title: item.title, account });
-        accounts.push({ name: item.username, label: savedUsernameLabel(item.id, account) });
       }
     }
     return { info: { vault_items: [...items.values()] }, accounts };

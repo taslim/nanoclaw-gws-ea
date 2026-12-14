@@ -703,10 +703,15 @@ interface PendingScrubEntry {
 }
 
 const pendingScrubRetries = new Map<string, PendingScrubEntry>();
+const activeJudgeMessageIds = new Set<string>();
 let scrubRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let startupJudgeImageScrubComplete = false;
+let startupScrubCutoffIso: string | undefined;
 let startupScrubRetryTimer: ReturnType<typeof setTimeout> | undefined;
 let startupScrubRetryAttempts = 0;
+let periodicScrubSweepNeeded = false;
+let periodicScrubSweepTimer: ReturnType<typeof setTimeout> | undefined;
+const PERIODIC_SCRUB_SWEEP_MS = 60_000;
 
 function scrubRetryKey(agentGroupId: string, sessionId: string, messageId: string): string {
   return `${agentGroupId}\0${sessionId}\0${messageId}`;
@@ -730,13 +735,29 @@ function schedulePendingScrubRetry(): void {
   scrubRetryTimer.unref?.();
 }
 
+function schedulePeriodicScrubSweep(): void {
+  periodicScrubSweepNeeded = true;
+  if (periodicScrubSweepTimer !== undefined) return;
+  periodicScrubSweepTimer = setTimeout(() => {
+    periodicScrubSweepTimer = undefined;
+    if (!periodicScrubSweepNeeded) return;
+    void scrubAbandonedJudgeInboundImages().catch(() => undefined);
+  }, PERIODIC_SCRUB_SWEEP_MS);
+  periodicScrubSweepTimer.unref?.();
+}
+
 function enqueueFailedScrub(agentGroupId: string, sessionId: string, messageId: string): void {
   const key = scrubRetryKey(agentGroupId, sessionId, messageId);
   const existing = pendingScrubRetries.get(key);
   const attempts = (existing?.attempts ?? 0) + 1;
   if (attempts >= SCRUB_MAX_ATTEMPTS) {
     pendingScrubRetries.delete(key);
-    log.warn('Dropping browser-judge screenshot scrub after max retries', { sessionId, messageId, attempts });
+    log.warn('Dropping browser-judge screenshot scrub after max retries; scheduling fallback sweep', {
+      sessionId,
+      messageId,
+      attempts,
+    });
+    schedulePeriodicScrubSweep();
     return;
   }
   pendingScrubRetries.delete(key);
@@ -751,6 +772,7 @@ function enqueueFailedScrub(agentGroupId: string, sessionId: string, messageId: 
     const oldest = pendingScrubRetries.keys().next().value;
     if (oldest === undefined) break;
     pendingScrubRetries.delete(oldest);
+    schedulePeriodicScrubSweep();
   }
   schedulePendingScrubRetry();
 }
@@ -860,9 +882,16 @@ export function isStartupJudgeImageScrubComplete(): boolean {
   return startupJudgeImageScrubComplete;
 }
 
+export function hasPendingAbandonedJudgeScrub(): boolean {
+  return periodicScrubSweepNeeded;
+}
+
 function scheduleStartupScrubRetry(): void {
   if (startupScrubRetryTimer !== undefined || startupJudgeImageScrubComplete) return;
-  if (startupScrubRetryAttempts >= SCRUB_MAX_ATTEMPTS) return;
+  if (startupScrubRetryAttempts >= SCRUB_MAX_ATTEMPTS) {
+    schedulePeriodicScrubSweep();
+    return;
+  }
   startupScrubRetryAttempts += 1;
   const delayMs = scrubBackoffMs(startupScrubRetryAttempts);
   startupScrubRetryTimer = setTimeout(() => {
@@ -872,20 +901,16 @@ function scheduleStartupScrubRetry(): void {
   startupScrubRetryTimer.unref?.();
 }
 
-/**
- * Startup crash-recovery scrubber: removes any leftover `image_jpeg_base64`
- * payloads persisted in `browser-judge` session inbound mailboxes if the host
- * crashed between writing the judge request and executing its `finally` block.
- */
-export async function scrubStaleJudgeInboundImages(): Promise<number> {
+async function runJudgeInboundImageSweep(options: {
+  readonly cutoffIso?: string;
+  readonly allowPurge: boolean;
+}): Promise<{ readonly scrubbed: number; readonly failedCount: number }> {
   if (!(await getDb().hasTable('gws_ea_profile'))) {
-    startupJudgeImageScrubComplete = true;
-    return 0;
+    return { scrubbed: 0, failedCount: 0 };
   }
   const judgeId = await getBrowserJudgeAgentGroupId();
   if (!judgeId) {
-    startupJudgeImageScrubComplete = true;
-    return 0;
+    return { scrubbed: 0, failedCount: 0 };
   }
   const sessions = await getSessionsByAgentGroup(judgeId);
   let scrubbed = 0;
@@ -898,10 +923,15 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
     try {
       db = new Database(dbPath);
       const rows = db
-        .prepare("SELECT id, content FROM messages_in WHERE kind = 'system' AND content LIKE '%image_jpeg_base64%'")
-        .all() as Array<{ id: string; content: string }>;
+        .prepare(
+          "SELECT id, timestamp, content FROM messages_in WHERE kind = 'system' AND content LIKE '%image_jpeg_base64%'",
+        )
+        .all() as Array<{ id: string; timestamp: string; content: string }>;
       const update = db.prepare('UPDATE messages_in SET content = ? WHERE id = ?');
+      const remove = db.prepare('DELETE FROM messages_in WHERE id = ?');
       for (const row of rows) {
+        if (activeJudgeMessageIds.has(row.id)) continue;
+        if (options.cutoffIso !== undefined && row.timestamp > options.cutoffIso) continue;
         let parsed: unknown;
         try {
           parsed = JSON.parse(row.content);
@@ -917,8 +947,22 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
           pendingScrubRetries.delete(scrubRetryKey(judgeId, session.id, row.id));
           scrubbed += 1;
         } catch (updateError) {
+          if (options.allowPurge) {
+            try {
+              remove.run(row.id);
+              pendingScrubRetries.delete(scrubRetryKey(judgeId, session.id, row.id));
+              scrubbed += 1;
+              continue;
+            } catch (deleteError) {
+              log.warn('Could not purge abandoned browser-judge inbound screenshot row during sweep', {
+                sessionId: session.id,
+                messageId: row.id,
+                error: String(deleteError),
+              });
+            }
+          }
           failedCount += 1;
-          log.warn('Could not scrub stale browser-judge inbound screenshot row on startup', {
+          log.warn('Could not scrub stale browser-judge inbound screenshot row', {
             sessionId: session.id,
             messageId: row.id,
             error: String(updateError),
@@ -928,7 +972,7 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
       }
     } catch (error) {
       failedCount += 1;
-      log.warn('Could not scrub stale browser-judge inbound screenshots on startup', {
+      log.warn('Could not scrub stale browser-judge inbound screenshots', {
         sessionId: session.id,
         error: String(error),
       });
@@ -937,14 +981,58 @@ export async function scrubStaleJudgeInboundImages(): Promise<number> {
     }
     /* eslint-enable no-catch-all/no-catch-all */
   }
-  if (failedCount > 0) {
+  return { scrubbed, failedCount };
+}
+
+/**
+ * Fallback sweep for screenshots whose live per-row scrub retries were exhausted or evicted.
+ * Skips any in-flight RPCs and runs periodically until all abandoned JPEGs are cleared.
+ */
+export async function scrubAbandonedJudgeInboundImages(): Promise<number> {
+  const cutoffIso = new Date().toISOString();
+  /* eslint-disable no-catch-all/no-catch-all -- fallback sweep reschedules on transient DB errors */
+  try {
+    const { scrubbed, failedCount } = await runJudgeInboundImageSweep({ cutoffIso, allowPurge: true });
+    if (failedCount > 0) {
+      schedulePeriodicScrubSweep();
+      return scrubbed;
+    }
+    periodicScrubSweepNeeded = false;
+    return scrubbed;
+  } catch (error) {
+    log.warn('Fallback browser-judge screenshot sweep failed; rescheduling', { error: String(error) });
+    schedulePeriodicScrubSweep();
+    return 0;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+/**
+ * Startup crash-recovery scrubber: removes any leftover `image_jpeg_base64`
+ * payloads persisted in `browser-judge` session inbound mailboxes if the host
+ * crashed between writing the judge request and executing its `finally` block.
+ */
+export async function scrubStaleJudgeInboundImages(): Promise<number> {
+  startupScrubCutoffIso ??= new Date().toISOString();
+  try {
+    const { scrubbed, failedCount } = await runJudgeInboundImageSweep({
+      cutoffIso: startupScrubCutoffIso,
+      allowPurge: false,
+    });
+    if (failedCount > 0) {
+      startupJudgeImageScrubComplete = false;
+      scheduleStartupScrubRetry();
+      throw new Error(`Failed to scrub ${failedCount} stale browser-judge inbound screenshot(s).`);
+    }
+    startupJudgeImageScrubComplete = true;
+    startupScrubRetryAttempts = 0;
+    startupScrubCutoffIso = undefined;
+    return scrubbed;
+  } catch (error) {
     startupJudgeImageScrubComplete = false;
     scheduleStartupScrubRetry();
-    throw new Error(`Failed to scrub ${failedCount} stale browser-judge inbound screenshot(s).`);
+    throw error;
   }
-  startupJudgeImageScrubComplete = true;
-  startupScrubRetryAttempts = 0;
-  return scrubbed;
 }
 
 export async function prewarmBrowserJudge(): Promise<boolean> {
@@ -1021,7 +1109,7 @@ export async function invokeBrowserJudgeRpc(
 
   const pump = options.pumpDelivery ?? deliverSessionMessages;
   const wake = options.wakeSession ?? ((s: Session) => requestWake(s, 'inbound-message'));
-  let writeCompleted = false;
+  activeJudgeMessageIds.add(messageId);
   void (async (): Promise<void> => {
     /* eslint-disable no-catch-all/no-catch-all -- dispatch errors propagate to rejectRpc before settlement and scrub cleanly after settlement */
     try {
@@ -1032,8 +1120,8 @@ export async function invokeBrowserJudgeRpc(
         content: JSON.stringify(request),
         trigger: true,
       });
-      writeCompleted = true;
       if (settled) {
+        activeJudgeMessageIds.delete(messageId);
         scrubJudgeInboundImage(judgeId, session.id, messageId);
         return;
       }
@@ -1050,7 +1138,9 @@ export async function invokeBrowserJudgeRpc(
       void pump(session).catch(() => undefined);
     } catch (error) {
       if (settled) {
-        if (writeCompleted) scrubJudgeInboundImage(judgeId, session.id, messageId);
+        // writeSessionMessage inserts the row before updating last_active; always attempt a no-op-safe scrub on late rejection.
+        activeJudgeMessageIds.delete(messageId);
+        scrubJudgeInboundImage(judgeId, session.id, messageId);
         return;
       }
       settled = true;
@@ -1067,6 +1157,7 @@ export async function invokeBrowserJudgeRpc(
       settled = true;
       cleanup();
     }
+    activeJudgeMessageIds.delete(messageId);
     scrubJudgeInboundImage(judgeId, session.id, messageId);
   }
 }
@@ -1638,6 +1729,7 @@ export async function verifyBrowserActionAlignment(
 export function _resetBrowserJudgeWaitersForTesting(): void {
   pendingJudgeWaiters.clear();
   pendingScrubRetries.clear();
+  activeJudgeMessageIds.clear();
   if (scrubRetryTimer !== undefined) {
     clearTimeout(scrubRetryTimer);
     scrubRetryTimer = undefined;
@@ -1646,6 +1738,12 @@ export function _resetBrowserJudgeWaitersForTesting(): void {
     clearTimeout(startupScrubRetryTimer);
     startupScrubRetryTimer = undefined;
   }
+  if (periodicScrubSweepTimer !== undefined) {
+    clearTimeout(periodicScrubSweepTimer);
+    periodicScrubSweepTimer = undefined;
+  }
   startupJudgeImageScrubComplete = false;
+  startupScrubCutoffIso = undefined;
   startupScrubRetryAttempts = 0;
+  periodicScrubSweepNeeded = false;
 }

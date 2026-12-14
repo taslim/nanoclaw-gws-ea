@@ -256,6 +256,26 @@ const REVIEWED: Readonly<Record<string, Review>> = {
       reason:
         'the runner appends the code and safe diagnostics as JSON to the refusal text when metadata exists; otherwise the code serves the host',
     },
+  'gws-ea-browser/delegate.ts spawnPrincipalErrandWithSession: browserSession, callerAgentGroupId, coordinator, errandId, threadId':
+    {
+      kind: 'host-only',
+      reason:
+        'host-internal options object passed to sendInitialBriefOrCancel where message is the inbound brief payload',
+    },
+  'gws-ea-browser/delegate.ts handleStartBrowserErrand: browserSession, callerAgentGroupId, coordinator, errandId, matterId, threadId':
+    {
+      kind: 'host-only',
+      reason:
+        'host-internal options object passed to sendInitialBriefOrCancel where message is the inbound brief payload',
+    },
+  'gws-ea-browser/watch-runtime.ts watchAddressPolicyStop: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watch-runtime.ts prepareGenericWatchSetup: reason, status': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
   'gws-ea-browser/watch-wording.ts watchTermsOverMandate: reason, status': {
     kind: 'rendered',
     reason: 'the discovered total, ceiling and terms are written directly into the sentence returned to the browser',
@@ -263,6 +283,10 @@ const REVIEWED: Readonly<Record<string, Review>> = {
   'gws-ea-browser/watches.ts createBrowserWatch: reason, status': {
     kind: 'rendered',
     reason: 'the refusal reason is stated plainly in the message returned to the browser',
+  },
+  'gws-ea-browser/watches.ts rearmBrowserWatch: reason, status, watch_id': {
+    kind: 'rendered',
+    reason: 'the refusal reason is stated plainly in the message returned to the browser alongside the watch id',
   },
   'gws-ea-chat/adapter.ts notification: eventTime, eventType, space, subscription, targetResource': {
     kind: 'host-only',

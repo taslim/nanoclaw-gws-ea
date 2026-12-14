@@ -700,6 +700,24 @@ export const browserLegacyCleanupMigration: BrowserMigration = {
                 attempt.authority_id,
               )
             : undefined;
+          // Preserve every unresolved legacy attempt durably in gws_ea_browser_payment_intents so resolving only
+          // the newest attempt cannot clear the errand's reconciliation barrier while older attempts remain unknown.
+          if (hasPaymentIntents && !matchingIntent) {
+            await db.run(
+              `INSERT OR IGNORE INTO gws_ea_browser_payment_intents
+               (id, job_id, request_id, attempt_seq, site, provider_id, approval_mode, instrument_kind, state, cancel_requested, idempotency_key, authority_id, facts_json, bounds_json, surface_json, created_at, updated_at)
+               VALUES (?, ?, ?, 1, ?, 'legacy', 'host_card', 'card', 'unconfirmed', 0, ?, ?, ?, '{}', '{}', ?, ?)`,
+              attempt.id,
+              errand.id,
+              `legacy-attempt-${attempt.id}`,
+              attempt.site,
+              `legacy-attempt-${attempt.id}`,
+              attempt.authority_id,
+              attempt.facts_json,
+              attempt.attempted_at,
+              attempt.unconfirmed_at ?? at,
+            );
+          }
           if (hasErrandEvents) {
             await db.run(
               `INSERT OR IGNORE INTO gws_ea_browser_errand_events

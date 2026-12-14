@@ -43,7 +43,12 @@ import {
 import { BrowserStore } from './db.js';
 import { ErrandControlCoordinator } from './errands.js';
 import { errandCockpit } from './errand-cockpit-session.js';
-import { registerBrowserJudgeDelivery, scrubStaleJudgeInboundImages } from './judge.js';
+import {
+  hasPendingAbandonedJudgeScrub,
+  registerBrowserJudgeDelivery,
+  scrubAbandonedJudgeInboundImages,
+  scrubStaleJudgeInboundImages,
+} from './judge.js';
 import { SiteLeaseStore } from './leases.js';
 import { BrowserQueue, registerBrowserActionDelivery } from './queue.js';
 import { browserAction } from './executor.js';
@@ -167,17 +172,49 @@ runtime.setErrandPageHooks({
 
 async function releaseErrandSiteLeases(errandId: string): Promise<void> {
   const db = getDb();
-  if (await db.hasTable('gws_ea_browser_site_leases')) {
-    const waiting = await new SiteLeaseStore(db).release(errandId);
-    if (waiting.length > 0) {
-      await queue?.wakeWaiters(waiting, `errand-close:${errandId}`).catch((error: unknown) => {
-        log.warn('Failed to wake site waiters after errand tab close', {
-          errandId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
+  if (!(await db.hasTable('gws_ea_browser_site_leases'))) return;
+  const leases = new SiteLeaseStore(db);
+  // Preserve purchase leases while an active payment intent exists for that site, matching releaseUnheldPurchases.
+  const waiting = new Set<string>(await leases.releaseUnheldPurchases(errandId));
+  const nonPurchase = await db.all<{ identity_context: 'assistant' | 'principal'; site: string }>(
+    "SELECT identity_context, site FROM gws_ea_browser_site_leases WHERE job_id = ? AND state <> 'purchase'",
+    errandId,
+  );
+  for (const lease of nonPurchase) {
+    for (const waiter of await leases.release(errandId, lease.site, undefined, lease.identity_context)) {
+      waiting.add(waiter);
     }
   }
+  if (waiting.size > 0) {
+    await queue?.wakeWaiters([...waiting], `errand-close:${errandId}`).catch((error: unknown) => {
+      log.warn('Failed to wake site waiters after errand tab close', {
+        errandId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+}
+
+async function closeErrandTabsAndReleaseLeasesIfClosed(errandId: string): Promise<void> {
+  let closedCleanly = false;
+  /* eslint-disable no-catch-all/no-catch-all -- failed close must retain site leases rather than throwing past cleanup */
+  try {
+    await runtime.closeJob(errandId);
+    closedCleanly = true;
+  } catch (error) {
+    log.warn('Failed to close errand browser tabs; retaining site leases', {
+      errandId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+  if (!closedCleanly) return;
+  const stillOpen = runtime.existingPagesForErrand(errandId).some((page) => !page.isClosed());
+  if (stillOpen) {
+    log.warn('Errand browser tab remained open after closeJob; retaining site leases', { errandId });
+    return;
+  }
+  await releaseErrandSiteLeases(errandId);
 }
 
 /** Withdraws any delivered legacy `browser_takeover` approval cards left over from pre-overhaul upgrades. */
@@ -213,11 +250,7 @@ configureErrandControlHooks({
   },
   onCloseErrandTabs: async (errandId) => {
     await errandCockpit.detachErrand(errandId, 'Errand closed');
-    try {
-      await runtime.closeJob(errandId);
-    } finally {
-      await releaseErrandSiteLeases(errandId);
-    }
+    await closeErrandTabsAndReleaseLeasesIfClosed(errandId);
   },
   onScrubErrandTabs: async (errandId) => {
     const pages = runtime.existingPagesForErrand(errandId);
@@ -233,11 +266,7 @@ configureErrandControlHooks({
     }
     if (unreadableFrame) {
       await errandCockpit.detachErrand(errandId, 'Tab closed after unreadable frame');
-      try {
-        await runtime.closeJob(errandId).catch(() => undefined);
-      } finally {
-        await releaseErrandSiteLeases(errandId);
-      }
+      await closeErrandTabsAndReleaseLeasesIfClosed(errandId);
     }
     return { scrubbedCount, unreadableFrame, permanentlyTainted };
   },
@@ -297,6 +326,9 @@ onHostStart(async ({ signal }) => {
         await recoverAndStartBrowserQueue(activeQueue);
         startPaymentPoller(activeQueue, enqueuePurchaseCommit);
         recovered = true;
+      }
+      if (hasPendingAbandonedJudgeScrub()) {
+        await scrubAbandonedJudgeInboundImages().catch(() => undefined);
       }
       await reconcileBrowserGroup();
       await runtime.reconcile();
