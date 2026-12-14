@@ -100,7 +100,6 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
       await spawnChrome({ chromePath, paths, proxyUrl: `http://127.0.0.1:${address.port}` }),
       paths,
     );
-    windows = new JobWindows(connection);
   }, 30_000);
 
   beforeEach(async () => {
@@ -124,6 +123,7 @@ describe.skipIf(!chromePath)('native Chrome file transfers', { timeout: 30_000 }
     const request = await store.start(id);
     if (!request) throw new Error('Native browser request did not start');
     const deadline = Date.now() + 15_000;
+    windows = new JobWindows(connection);
     page = await windows.pageForJob(job.id);
     await page.goto('http://fixture.example/docs/archive');
     context = {
