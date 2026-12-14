@@ -1631,10 +1631,14 @@ describe('browser-judge adversarial alignment evaluation suite (>= 100 cases)', 
         waiters.clear();
       });
 
+      const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
       let browser: Browser | undefined;
       let context: BrowserContext | undefined;
       try {
-        browser = await chromium.launch({ headless: true });
+        browser = await chromium.launch({
+          ...(chromePath ? { executablePath: chromePath } : {}),
+          headless: true,
+        });
         context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
         const page: Page = await context.newPage();
         const compositorPage: Page = await context.newPage();

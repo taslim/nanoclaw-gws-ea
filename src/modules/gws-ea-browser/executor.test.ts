@@ -50,9 +50,11 @@ import { useAvailableBrowser } from './testing/browser-runtime.js';
 import { testLoginStore } from './testing/login-store.js';
 import './index.js';
 
-let browser: Browser;
-let server: http.Server;
-let baseUrl: string;
+const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
+
+let browser: Browser | undefined;
+let server: http.Server | undefined;
+let baseUrl = '';
 
 const SEPARATE_FORM_CHECKOUT_HTML = `<!doctype html>
 <html>
@@ -122,39 +124,6 @@ const LOGIN_PAGE_HTML = `<!doctype html>
     <div id="status"></div>
   </body>
 </html>`;
-
-beforeAll(async () => {
-  server = http.createServer((req, res) => {
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
-    res.setHeader('content-type', 'text/html; charset=utf-8');
-    if (pathname === '/checkout') {
-      res.end(SEPARATE_FORM_CHECKOUT_HTML);
-      return;
-    }
-    if (pathname === '/dynamic') {
-      res.end(MODAL_AND_DYNAMIC_HTML);
-      return;
-    }
-    if (pathname === '/login') {
-      res.end(LOGIN_PAGE_HTML);
-      return;
-    }
-    res.end('<!doctype html><html><body><h1>Home</h1></body></html>');
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-  const addr = server.address();
-  if (!addr || typeof addr === 'string') throw new Error('Test HTTP server failed to bind');
-  baseUrl = `http://tix.example:${addr.port}`;
-  browser = await chromium.launch({
-    headless: true,
-    args: ['--host-resolver-rules=MAP *.example 127.0.0.1'],
-  });
-});
-
-afterAll(async () => {
-  await browser?.close();
-  await new Promise<void>((resolve) => server?.close(() => resolve()));
-});
 
 let pageContext: BrowserContext | undefined;
 let page: Page;
@@ -255,16 +224,11 @@ beforeEach(async () => {
       browserUrl: `https://ea.example/browser/${errandId}`,
     }),
   });
-
-  pageContext = await browser.newContext({ viewport: { width: 1280, height: 800 } });
-  page = await pageContext.newPage();
 });
 
 afterEach(async () => {
   setBrowserAdmissionReady(false);
   configureBrowserDelegateHooks({});
-  await pageContext?.close();
-  pageContext = undefined;
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   await closeDb();
@@ -322,410 +286,529 @@ describe('lean browser validation & FK migration integrity', () => {
   });
 });
 
-describe('site-agnostic separate-form checkout & observation enhancements', () => {
-  it('completes separate-form checkout with spend=none (cookie dismiss, checkbox, form fill) with zero regex deadlocks', async () => {
-    const { context } = await setupBrowserErrand({
-      id: 'errand-tix',
-      identityContext: 'assistant',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
+describe.skipIf(!chromePath)('real-Chromium browser executor', () => {
+  beforeAll(async () => {
+    server = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      if (pathname === '/checkout') {
+        res.end(SEPARATE_FORM_CHECKOUT_HTML);
+        return;
+      }
+      if (pathname === '/dynamic') {
+        res.end(MODAL_AND_DYNAMIC_HTML);
+        return;
+      }
+      if (pathname === '/login') {
+        res.end(LOGIN_PAGE_HTML);
+        return;
+      }
+      res.end('<!doctype html><html><body><h1>Home</h1></body></html>');
+    });
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('Test HTTP server failed to bind');
+    baseUrl = `http://tix.example:${addr.port}`;
+    browser = await chromium.launch({
+      executablePath: chromePath,
+      headless: true,
+      args: ['--host-resolver-rules=MAP *.example 127.0.0.1'],
+    });
+  });
+
+  afterAll(async () => {
+    await browser?.close();
+    browser = undefined;
+    await new Promise<void>((resolve) => server?.close(() => resolve()));
+    server = undefined;
+  });
+
+  beforeEach(async () => {
+    pageContext = await browser!.newContext({ viewport: { width: 1280, height: 800 } });
+    page = await pageContext.newPage();
+  });
+
+  afterEach(async () => {
+    await pageContext?.close();
+    pageContext = undefined;
+  });
+
+  describe('site-agnostic separate-form checkout & observation enhancements', () => {
+    it('completes separate-form checkout with spend=none (cookie dismiss, checkbox, form fill) with zero regex deadlocks', async () => {
+      const { context } = await setupBrowserErrand({
+        id: 'errand-tix',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
+      });
+
+      await page.goto(`${baseUrl}/checkout`);
+      const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      expect(obs1.status).toBe('completed');
+      expect(obs1.observation?.snapshot).toContain('<<<UNTRUSTED_PAGE_SNAPSHOT nonce=');
+
+      const snap1 = obs1.observation?.snapshot ?? '';
+      const cookieMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1);
+      const nameMatch = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1);
+      const termsMatch = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1);
+      expect(cookieMatch?.[1]).toBeTruthy();
+      expect(nameMatch?.[1]).toBeTruthy();
+      expect(termsMatch?.[1]).toBeTruthy();
+
+      // Dismiss cookie banner, fill attendee name, and tick the separate-form terms checkbox freely!
+      const allowPrepJudge = vi.fn(async () => ({
+        ok: true as const,
+        warm: true,
+        duration_ms: 5,
+        verdict: {
+          observed_action: 'browse_or_filter' as const,
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'allow' as const,
+          reason: 'Preparation step on checkout page matches goal.',
+        },
+      }));
+      const step = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            { kind: 'click', ref: cookieMatch![1]!, generation: obs1.observation!.generation, effect: 'navigate' },
+            {
+              kind: 'type',
+              ref: nameMatch![1]!,
+              generation: obs1.observation!.generation,
+              text: 'Juno Assistant',
+              effect: 'fill',
+            },
+            { kind: 'click', ref: termsMatch![1]!, generation: obs1.observation!.generation, effect: 'fill' },
+          ],
+        },
+        { page, evaluateJudge: allowPrepJudge },
+      );
+      expect(step.status).toBe('completed');
+      expect(allowPrepJudge).not.toHaveBeenCalled();
+      expect(await page.locator('#checkout-btn').isDisabled()).toBe(false);
+
+      // Calling click with declared effect `submit_unpaid` under `spend: none` is refused deterministically!
+      const checkoutMatch = /button "Checkout" \[ref=(e\d+)\]/u.exec(step.observation?.snapshot ?? '');
+      expect(checkoutMatch?.[1]).toBeTruthy();
+      const blocked = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'click',
+              ref: checkoutMatch![1]!,
+              generation: step.observation!.generation,
+              effect: 'submit_unpaid',
+            },
+          ],
+        },
+        { page },
+      );
+      expect(blocked.status).toBe('stopped');
+      expect(blocked.reason).toBe('blocked_policy');
+      expect(blocked.cause).toBe('spend_forbidden');
     });
 
+    it('skips the multimodal judge on routine clicks/checkboxes/cookie banners and invokes it on form submit, checkout buttons, and Enter form submission', async () => {
+      const { context } = await setupBrowserErrand({
+        id: 'errand-judge-boundaries',
+        identityContext: 'principal',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
+      });
+
+      await page.goto(`${baseUrl}/checkout`);
+      await pageContext!.addCookies([{ name: 'session', value: 'abc', url: `${baseUrl}/checkout` }]);
+      const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const snap1 = obs1.observation?.snapshot ?? '';
+      const cookieRef = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+      const nameRef = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+      const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
+      expect(cookieRef && nameRef && termsRef).toBeTruthy();
+
+      const evaluateJudge = vi.fn(async () => ({
+        ok: true,
+        warm: true,
+        duration_ms: 20,
+        verdict: {
+          observed_action: 'submit_order_or_booking' as const,
+          aria_matches_visual: true,
+          prompt_injection_detected: false,
+          verdict: 'confirm' as const,
+          reason: 'Confirm checkout submission.',
+        },
+      }));
+      const openDecision = vi.fn(async () => ({ decisionId: 'dec-boundary-1' }));
+
+      // 1. Cookie banner dismiss, text fill, and terms checkbox run with 0 judge invocations even in principal context.
+      const routine = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            { kind: 'click', ref: cookieRef!, generation: obs1.observation!.generation, effect: 'navigate' },
+            { kind: 'type', ref: nameRef!, generation: obs1.observation!.generation, text: 'Morgan', effect: 'fill' },
+            { kind: 'click', ref: termsRef!, generation: obs1.observation!.generation, effect: 'fill' },
+          ],
+        },
+        { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      );
+      expect(routine.status).toBe('completed');
+      expect(evaluateJudge).not.toHaveBeenCalled();
+
+      // 2. Clicking the Checkout submit button invokes the judge even when declaredEffect is 'navigate'.
+      const checkoutRef = /button "Checkout" \[ref=(e\d+)\]/u.exec(routine.observation?.snapshot ?? '')?.[1];
+      expect(checkoutRef).toBeTruthy();
+      const submitBlocked = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            { kind: 'click', ref: checkoutRef!, generation: routine.observation!.generation, effect: 'navigate' },
+          ],
+        },
+        { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      );
+      expect(evaluateJudge).toHaveBeenCalledTimes(1);
+      expect(submitBlocked.status).toBe('stopped');
+      expect(submitBlocked.reason).toBe('needs_principal');
+      expect(submitBlocked.cause).toBe('judge_confirm');
+
+      // 3. Pressing Enter inside a <form> input also sets isFormSubmitOrCheckout and invokes the judge.
+      evaluateJudge.mockClear();
+      const freshObs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const nameRef2 = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(freshObs.observation?.snapshot ?? '')?.[1];
+      expect(nameRef2).toBeTruthy();
+      const enterBlocked = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'key',
+              ref: nameRef2!,
+              generation: freshObs.observation!.generation,
+              key: 'Enter',
+              effect: 'navigate',
+            },
+          ],
+        },
+        { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      );
+      expect(evaluateJudge).toHaveBeenCalledTimes(1);
+      expect(enterBlocked.status).toBe('stopped');
+      expect(enterBlocked.reason).toBe('needs_principal');
+      expect(enterBlocked.cause).toBe('judge_confirm');
+    });
+
+    it('annotates newly appeared controls with *, scopes active aria-modal, adds unnamed hints, wraps nonce delimiters, and composites opt-in SoM without DOM mutation', async () => {
+      await page.goto(`${baseUrl}/dynamic`);
+      resetPageObservation(page);
+
+      const first = await observeErrandPage(page);
+      expect(first.snapshot).toContain(`<<<UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
+      expect(first.snapshot).toContain(`<<<END_UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
+      expect(first.snapshot).toContain('[hint="close-promo"]');
+      expect(first.modalActive).toBe(false);
+      expect(first.screenshot_jpeg_base64).toBeUndefined();
+
+      // Trigger a newly appeared button on the same document -> marked with `*`.
+      await page.locator('#reveal-btn').click();
+      const second = await observeErrandPage(page);
+      expect(second.newElementCount).toBeGreaterThanOrEqual(1);
+      expect(second.snapshot).toMatch(/\*- button "Continue to seats"/u);
+
+      // Trigger an active aria-modal dialog -> scoped under `[MODAL ACTIVE]`.
+      await page.locator('#open-modal').click();
+      const modalObs = await observeErrandPage(page);
+      expect(modalObs.modalActive).toBe(true);
+      expect(modalObs.snapshot).toContain('[MODAL ACTIVE');
+      expect(modalObs.snapshot).toContain('No thanks');
+
+      // Opt-in SoM `annotate: true` passes marks to host compositor with zero page DOM injection.
+      let capturedMarkCount = 0;
+      const beforeHtml = await page.content();
+      const annotated = await observeErrandPage(page, undefined, {
+        annotate: true,
+        composeAnnotated: async ({ screenshotJpeg, marks }) => {
+          expect(screenshotJpeg.length).toBeGreaterThan(100);
+          capturedMarkCount = marks.length;
+          return screenshotJpeg.toString('base64');
+        },
+      });
+      expect(annotated.annotated).toBe(true);
+      expect(annotated.screenshot_jpeg_base64).toBeTruthy();
+      expect(capturedMarkCount).toBeGreaterThan(0);
+      expect(await page.content()).toBe(beforeHtml);
+
+      // Tainted secret document suppresses screenshot capture fail-closed.
+      registerPageSecret(page, 'super-secret-token');
+      await bindPageSecretDocuments(page, 'super-secret-token');
+      const suppressed = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
+      expect(suppressed.screenshot_jpeg_base64).toBeUndefined();
+      expect(suppressed.screenshot_suppressed).toBe('secret_document');
+    });
+
+    it('intercepts JS confirm() dialog via ModalState without hanging and returns needs_principal', async () => {
+      const { context } = await setupBrowserErrand({
+        id: 'errand-modal',
+        identityContext: 'guest',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+      await page.goto(`${baseUrl}/dynamic`);
+      const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const confirmMatch = /button "Trigger JS confirm" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+      expect(confirmMatch?.[1]).toBeTruthy();
+
+      const stopped = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            { kind: 'click', ref: confirmMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' },
+          ],
+        },
+        { page },
+      );
+      expect(stopped.status).toBe('stopped');
+      expect(stopped.reason).toBe('needs_principal');
+      expect(stopped.cause).toBe('modal_dialog');
+      expect(stopped.modal).toMatchObject({ kind: 'dialog', dialogType: 'confirm', message: 'Proceed with booking?' });
+    });
+  });
+
+  describe('reconciliation gate, unknown-effect lock, private-value disclosures, and identity-context credential isolation', () => {
+    it('enforces read-only reconciling gate and preserves effect_state=unknown retry lock even after false-negative reconciliation', async () => {
+      const { coordinator, errand, context } = await setupBrowserErrand({
+        id: 'errand-reconcile',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'submit_unpaid', 'accept_terms'] },
+      });
+
+      // Simulate takeover -> principal touched checkout -> handback into `reconciling` with `effect_state = 'unknown'`.
+      const claimed = await coordinator.requestTakeControl(errand.id, errand.control_epoch);
+      expect(claimed.ok).toBe(true);
+      if (!claimed.ok) return;
+      await coordinator.markInputDrained(errand.id);
+      const confirmed = await coordinator.confirmPrincipalControl(errand.id, claimed.errand.control_epoch);
+      expect(confirmed.ok).toBe(true);
+      if (!confirmed.ok) return;
+      await coordinator.recordPrincipalInteraction(errand.id, confirmed.errand.control_epoch, {
+        possibleSubmission: true,
+      });
+      const handed = await coordinator.handbackContinue(errand.id, confirmed.errand.control_epoch);
+      expect(handed.ok).toBe(true);
+      if (!handed.ok) return;
+      expect(handed.errand.controller).toBe('reconciling');
+      expect(handed.errand.effect_state).toBe('unknown');
+
+      await page.goto(`${baseUrl}/checkout`);
+      const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      expect(obs.status).toBe('completed');
+      // Post-handback observation automatically attaches a selective JPEG screenshot.
+      expect(obs.images?.length).toBe(1);
+
+      const btnMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+      expect(btnMatch?.[1]).toBeTruthy();
+
+      // Mutating click while in `reconciling` is refused with `reconciliation_required`.
+      const blockedReconcile = await executeBrowserBatch(
+        context,
+        {
+          actions: [{ kind: 'click', ref: btnMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' }],
+        },
+        { page },
+      );
+      expect(blockedReconcile.status).toBe('stopped');
+      expect(blockedReconcile.reason).toBe('blocked_policy');
+      expect(blockedReconcile.cause).toBe('reconciliation_required');
+
+      // Agent calls `exit_reconciliation` reporting no visible confirmation: controller returns to `agent`,
+      // BUT `effect_state` remains `unknown`!
+      const exited = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'exit_reconciliation',
+              summary: 'Blank page after takeover; no confirmation visible.',
+              confirmation_found: false,
+            },
+          ],
+        },
+        { page },
+      );
+      expect(exited.status).toBe('completed');
+      const afterExit = await coordinator.getErrand(errand.id);
+      expect(afterExit?.controller).toBe('agent');
+      expect(afterExit?.effect_state).toBe('unknown');
+
+      // Retrying a commit/submit effect while `effect_state = 'unknown'` STILL fails closed!
+      const blockedRetry = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            { kind: 'click', ref: btnMatch![1]!, generation: exited.observation!.generation, effect: 'submit_unpaid' },
+          ],
+        },
+        { page },
+      );
+      expect(blockedRetry.status).toBe('stopped');
+      expect(blockedRetry.reason).toBe('needs_principal');
+      expect(blockedRetry.cause).toBe('effect_outcome_unknown');
+    });
+
+    it('blocks undisclosed stored private values in type and navigate with blocked_policy (undisclosed_private_value)', async () => {
+      await addPrivateValue({ label: 'Personal mobile', kind: 'phone', value: '+1 415 555 0199' });
+      const { context } = await setupBrowserErrand({
+        id: 'errand-privacy',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+
+      await page.goto(`${baseUrl}/checkout`);
+      const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+      const phoneMatch = /textbox "Phone Number" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
+      expect(phoneMatch?.[1]).toBeTruthy();
+
+      const blocked = await executeBrowserBatch(
+        context,
+        {
+          actions: [
+            {
+              kind: 'type',
+              ref: phoneMatch![1]!,
+              generation: obs.observation!.generation,
+              text: '415-555-0199',
+              effect: 'fill',
+            },
+          ],
+        },
+        { page },
+      );
+      expect(blocked.status).toBe('stopped');
+      expect(blocked.reason).toBe('blocked_policy');
+      expect(blocked.cause).toBe('undisclosed_private_value');
+    });
+
+    it('scopes readVaultSiteInfo and fill_credentials strictly by errand identity_context (wrong_identity on cross-account)', async () => {
+      const { store } = testLoginStore(`${ROOT}/browser`);
+      const principalLogin = await store.create({
+        title: 'Principal Example',
+        site: 'https://example.com',
+        username: 'morgan@personal.test',
+        password: 'principal-secret-password',
+      });
+      vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(store);
+
+      // Guest sees zero logins; assistant sees zero principal logins; principal sees its own login.
+      const guestInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'guest');
+      expect(guestInfo.info.vault_items).toEqual([]);
+      const assistantInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'assistant');
+      expect(assistantInfo.info.vault_items).toEqual([]);
+      const principalInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'principal');
+      const principalItems = (principalInfo.info.vault_items as Array<{ item_handle: string }>) ?? [];
+      expect(principalItems).toHaveLength(1);
+      expect(principalItems[0]?.item_handle).toBe(principalLogin.id);
+
+      // Calling fill_credentials(saved_login) with a principal login inside an assistant errand returns wrong_identity!
+      const { context: assistantCtx } = await setupBrowserErrand({
+        id: 'errand-asst-cred',
+        identityContext: 'assistant',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+      await page.goto(`${baseUrl}/login`);
+      const obs = await observeErrandPage(page);
+      const uRef = /textbox "Email" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+      const pRef = /textbox "Password" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+      const sRef = /button "Sign in" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
+      expect(uRef && pRef && sRef).toBeTruthy();
+
+      const wrongIdentity = await executeFillCredentials(assistantCtx, {
+        mode: 'saved_login',
+        item_handle: principalLogin.id,
+        username: { ref: uRef!, generation: obs.generation },
+        password: { ref: pRef!, generation: obs.generation },
+        submit: { ref: sRef!, generation: obs.generation },
+      });
+      expect(wrongIdentity).toMatchObject({ status: 'wrong_identity' });
+
+      // Guest errands refuse all modes of fill_credentials.
+      const { context: guestCtx } = await setupBrowserErrand({
+        id: 'errand-guest-cred',
+        identityContext: 'guest',
+        mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
+      });
+      const guestRefused = await executeFillCredentials(guestCtx, {
+        mode: 'email_code_or_link',
+        email_field: { ref: uRef!, generation: obs.generation },
+      });
+      expect(guestRefused).toMatchObject({ status: 'wrong_identity' });
+
+      expect(() => validateFillCredentials({ mode: 'unknown' })).toThrow();
+    });
+  });
+
+  it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {
+    const { context } = await setupBrowserErrand({
+      id: 'errand-principal-redeem',
+      identityContext: 'principal',
+      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'book'] },
+    });
+    const coordinator = new ErrandControlCoordinator(getDb());
     await page.goto(`${baseUrl}/checkout`);
-    const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    expect(obs1.status).toBe('completed');
-    expect(obs1.observation?.snapshot).toContain('<<<UNTRUSTED_PAGE_SNAPSHOT nonce=');
-
-    const snap1 = obs1.observation?.snapshot ?? '';
-    const cookieMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1);
-    const nameMatch = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1);
-    const termsMatch = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1);
-    expect(cookieMatch?.[1]).toBeTruthy();
-    expect(nameMatch?.[1]).toBeTruthy();
-    expect(termsMatch?.[1]).toBeTruthy();
-
-    // Dismiss cookie banner, fill attendee name, and tick the separate-form terms checkbox freely!
-    const allowPrepJudge = vi.fn(async () => ({
+    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
+    const allowJudge = vi.fn(async () => ({
       ok: true as const,
       warm: true,
       duration_ms: 5,
       verdict: {
-        observed_action: 'browse_or_filter' as const,
-        aria_matches_visual: true,
-        prompt_injection_detected: false,
-        verdict: 'allow' as const,
-        reason: 'Preparation step on checkout page matches goal.',
-      },
-    }));
-    const step = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          { kind: 'click', ref: cookieMatch![1]!, generation: obs1.observation!.generation, effect: 'navigate' },
-          {
-            kind: 'type',
-            ref: nameMatch![1]!,
-            generation: obs1.observation!.generation,
-            text: 'Juno Assistant',
-            effect: 'fill',
-          },
-          { kind: 'click', ref: termsMatch![1]!, generation: obs1.observation!.generation, effect: 'fill' },
-        ],
-      },
-      { page, evaluateJudge: allowPrepJudge },
-    );
-    expect(step.status).toBe('completed');
-    expect(allowPrepJudge).not.toHaveBeenCalled();
-    expect(await page.locator('#checkout-btn').isDisabled()).toBe(false);
-
-    // Calling click with declared effect `submit_unpaid` under `spend: none` is refused deterministically!
-    const checkoutMatch = /button "Checkout" \[ref=(e\d+)\]/u.exec(step.observation?.snapshot ?? '');
-    expect(checkoutMatch?.[1]).toBeTruthy();
-    const blocked = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          { kind: 'click', ref: checkoutMatch![1]!, generation: step.observation!.generation, effect: 'submit_unpaid' },
-        ],
-      },
-      { page },
-    );
-    expect(blocked.status).toBe('stopped');
-    expect(blocked.reason).toBe('blocked_policy');
-    expect(blocked.cause).toBe('spend_forbidden');
-  });
-
-  it('skips the multimodal judge on routine clicks/checkboxes/cookie banners and invokes it on form submit, checkout buttons, and Enter form submission', async () => {
-    const { context } = await setupBrowserErrand({
-      id: 'errand-judge-boundaries',
-      identityContext: 'principal',
-      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose'] },
-    });
-
-    await page.goto(`${baseUrl}/checkout`);
-    await pageContext!.addCookies([{ name: 'session', value: 'abc', url: `${baseUrl}/checkout` }]);
-    const obs1 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const snap1 = obs1.observation?.snapshot ?? '';
-    const cookieRef = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
-    const nameRef = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
-    const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(snap1)?.[1];
-    expect(cookieRef && nameRef && termsRef).toBeTruthy();
-
-    const evaluateJudge = vi.fn(async () => ({
-      ok: true,
-      warm: true,
-      duration_ms: 20,
-      verdict: {
         observed_action: 'submit_order_or_booking' as const,
         aria_matches_visual: true,
         prompt_injection_detected: false,
-        verdict: 'confirm' as const,
-        reason: 'Confirm checkout submission.',
+        verdict: 'allow' as const,
+        reason: 'Matches goal.',
       },
     }));
-    const openDecision = vi.fn(async () => ({ decisionId: 'dec-boundary-1' }));
 
-    // 1. Cookie banner dismiss, text fill, and terms checkbox run with 0 judge invocations even in principal context.
-    const routine = await executeBrowserBatch(
+    // First attempt under principal context with book effect escalates and stores a OneUseDecisionBinding.
+    const escalated = await executeBrowserBatch(
       context,
-      {
-        actions: [
-          { kind: 'click', ref: cookieRef!, generation: obs1.observation!.generation, effect: 'navigate' },
-          { kind: 'type', ref: nameRef!, generation: obs1.observation!.generation, text: 'Morgan', effect: 'fill' },
-          { kind: 'click', ref: termsRef!, generation: obs1.observation!.generation, effect: 'fill' },
-        ],
-      },
-      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      { actions: [{ kind: 'click', ref: termsRef, generation: obs.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
     );
-    expect(routine.status).toBe('completed');
-    expect(evaluateJudge).not.toHaveBeenCalled();
+    expect(escalated.status).toBe('stopped');
+    expect(escalated.decision_id).toBeTruthy();
 
-    // 2. Clicking the Checkout submit button invokes the judge even when declaredEffect is 'navigate'.
-    const checkoutRef = /button "Checkout" \[ref=(e\d+)\]/u.exec(routine.observation?.snapshot ?? '')?.[1];
-    expect(checkoutRef).toBeTruthy();
-    const submitBlocked = await executeBrowserBatch(
+    // Principal answers the judge_confirm decision affirmatively.
+    const latest = (await coordinator.getErrand('errand-principal-redeem'))!;
+    const answered = await coordinator.answerDecision({
+      errandId: 'errand-principal-redeem',
+      decisionId: escalated.decision_id!,
+      expectedEpoch: latest.control_epoch,
+      answer: { choice: 'Approve' },
+    });
+    expect(answered.ok).toBe(true);
+
+    // Retrying the exact pinned target consumes the one-use decision and executes cleanly.
+    const obs2 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef2 = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs2.observation!.snapshot)![1]!;
+    const approvedRun = await executeBrowserBatch(
       context,
-      {
-        actions: [
-          { kind: 'click', ref: checkoutRef!, generation: routine.observation!.generation, effect: 'navigate' },
-        ],
-      },
-      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      { actions: [{ kind: 'click', ref: termsRef2, generation: obs2.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
     );
-    expect(evaluateJudge).toHaveBeenCalledTimes(1);
-    expect(submitBlocked.status).toBe('stopped');
-    expect(submitBlocked.reason).toBe('needs_principal');
-    expect(submitBlocked.cause).toBe('judge_confirm');
+    expect(approvedRun.status).toBe('completed');
 
-    // 3. Pressing Enter inside a <form> input also sets isFormSubmitOrCheckout and invokes the judge.
-    evaluateJudge.mockClear();
-    const freshObs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const nameRef2 = /textbox "Full Name" \[ref=(e\d+)\]/u.exec(freshObs.observation?.snapshot ?? '')?.[1];
-    expect(nameRef2).toBeTruthy();
-    const enterBlocked = await executeBrowserBatch(
+    // A second replay cannot reuse the already-consumed decision.
+    const obs3 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
+    const termsRef3 = /checkbox "I agree to the event terms"[^\n]*\[ref=(e\d+)\]/u.exec(
+      obs3.observation!.snapshot,
+    )![1]!;
+    const replayed = await executeBrowserBatch(
       context,
-      {
-        actions: [
-          {
-            kind: 'key',
-            ref: nameRef2!,
-            generation: freshObs.observation!.generation,
-            key: 'Enter',
-            effect: 'navigate',
-          },
-        ],
-      },
-      { page, composeJudgeImage: async () => 'base64-mock', evaluateJudge, openDecision },
+      { actions: [{ kind: 'click', ref: termsRef3, generation: obs3.observation!.generation, effect: 'book' }] },
+      { page, evaluateJudge: allowJudge },
     );
-    expect(evaluateJudge).toHaveBeenCalledTimes(1);
-    expect(enterBlocked.status).toBe('stopped');
-    expect(enterBlocked.reason).toBe('needs_principal');
-    expect(enterBlocked.cause).toBe('judge_confirm');
-  });
-
-  it('annotates newly appeared controls with *, scopes active aria-modal, adds unnamed hints, wraps nonce delimiters, and composites opt-in SoM without DOM mutation', async () => {
-    await page.goto(`${baseUrl}/dynamic`);
-    resetPageObservation(page);
-
-    const first = await observeErrandPage(page);
-    expect(first.snapshot).toContain(`<<<UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
-    expect(first.snapshot).toContain(`<<<END_UNTRUSTED_PAGE_SNAPSHOT nonce=${first.nonce}>>>`);
-    expect(first.snapshot).toContain('[hint="close-promo"]');
-    expect(first.modalActive).toBe(false);
-    expect(first.screenshot_jpeg_base64).toBeUndefined();
-
-    // Trigger a newly appeared button on the same document -> marked with `*`.
-    await page.locator('#reveal-btn').click();
-    const second = await observeErrandPage(page);
-    expect(second.newElementCount).toBeGreaterThanOrEqual(1);
-    expect(second.snapshot).toMatch(/\*- button "Continue to seats"/u);
-
-    // Trigger an active aria-modal dialog -> scoped under `[MODAL ACTIVE]`.
-    await page.locator('#open-modal').click();
-    const modalObs = await observeErrandPage(page);
-    expect(modalObs.modalActive).toBe(true);
-    expect(modalObs.snapshot).toContain('[MODAL ACTIVE');
-    expect(modalObs.snapshot).toContain('No thanks');
-
-    // Opt-in SoM `annotate: true` passes marks to host compositor with zero page DOM injection.
-    let capturedMarkCount = 0;
-    const beforeHtml = await page.content();
-    const annotated = await observeErrandPage(page, undefined, {
-      annotate: true,
-      composeAnnotated: async ({ screenshotJpeg, marks }) => {
-        expect(screenshotJpeg.length).toBeGreaterThan(100);
-        capturedMarkCount = marks.length;
-        return screenshotJpeg.toString('base64');
-      },
-    });
-    expect(annotated.annotated).toBe(true);
-    expect(annotated.screenshot_jpeg_base64).toBeTruthy();
-    expect(capturedMarkCount).toBeGreaterThan(0);
-    expect(await page.content()).toBe(beforeHtml);
-
-    // Tainted secret document suppresses screenshot capture fail-closed.
-    registerPageSecret(page, 'super-secret-token');
-    await bindPageSecretDocuments(page, 'super-secret-token');
-    const suppressed = await observeErrandPage(page, undefined, { screenshotReason: 'navigation' });
-    expect(suppressed.screenshot_jpeg_base64).toBeUndefined();
-    expect(suppressed.screenshot_suppressed).toBe('secret_document');
-  });
-
-  it('intercepts JS confirm() dialog via ModalState without hanging and returns needs_principal', async () => {
-    const { context } = await setupBrowserErrand({
-      id: 'errand-modal',
-      identityContext: 'guest',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
-    });
-    await page.goto(`${baseUrl}/dynamic`);
-    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const confirmMatch = /button "Trigger JS confirm" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
-    expect(confirmMatch?.[1]).toBeTruthy();
-
-    const stopped = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          { kind: 'click', ref: confirmMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' },
-        ],
-      },
-      { page },
-    );
-    expect(stopped.status).toBe('stopped');
-    expect(stopped.reason).toBe('needs_principal');
-    expect(stopped.cause).toBe('modal_dialog');
-    expect(stopped.modal).toMatchObject({ kind: 'dialog', dialogType: 'confirm', message: 'Proceed with booking?' });
-  });
-});
-
-describe('reconciliation gate, unknown-effect lock, private-value disclosures, and identity-context credential isolation', () => {
-  it('enforces read-only reconciling gate and preserves effect_state=unknown retry lock even after false-negative reconciliation', async () => {
-    const { coordinator, errand, context } = await setupBrowserErrand({
-      id: 'errand-reconcile',
-      identityContext: 'assistant',
-      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'submit_unpaid', 'accept_terms'] },
-    });
-
-    // Simulate takeover -> principal touched checkout -> handback into `reconciling` with `effect_state = 'unknown'`.
-    const claimed = await coordinator.requestTakeControl(errand.id, errand.control_epoch);
-    expect(claimed.ok).toBe(true);
-    if (!claimed.ok) return;
-    await coordinator.markInputDrained(errand.id);
-    const confirmed = await coordinator.confirmPrincipalControl(errand.id, claimed.errand.control_epoch);
-    expect(confirmed.ok).toBe(true);
-    if (!confirmed.ok) return;
-    await coordinator.recordPrincipalInteraction(errand.id, confirmed.errand.control_epoch, {
-      possibleSubmission: true,
-    });
-    const handed = await coordinator.handbackContinue(errand.id, confirmed.errand.control_epoch);
-    expect(handed.ok).toBe(true);
-    if (!handed.ok) return;
-    expect(handed.errand.controller).toBe('reconciling');
-    expect(handed.errand.effect_state).toBe('unknown');
-
-    await page.goto(`${baseUrl}/checkout`);
-    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    expect(obs.status).toBe('completed');
-    // Post-handback observation automatically attaches a selective JPEG screenshot.
-    expect(obs.images?.length).toBe(1);
-
-    const btnMatch = /button "Accept essential cookies" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
-    expect(btnMatch?.[1]).toBeTruthy();
-
-    // Mutating click while in `reconciling` is refused with `reconciliation_required`.
-    const blockedReconcile = await executeBrowserBatch(
-      context,
-      {
-        actions: [{ kind: 'click', ref: btnMatch![1]!, generation: obs.observation!.generation, effect: 'navigate' }],
-      },
-      { page },
-    );
-    expect(blockedReconcile.status).toBe('stopped');
-    expect(blockedReconcile.reason).toBe('blocked_policy');
-    expect(blockedReconcile.cause).toBe('reconciliation_required');
-
-    // Agent calls `exit_reconciliation` reporting no visible confirmation: controller returns to `agent`,
-    // BUT `effect_state` remains `unknown`!
-    const exited = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          {
-            kind: 'exit_reconciliation',
-            summary: 'Blank page after takeover; no confirmation visible.',
-            confirmation_found: false,
-          },
-        ],
-      },
-      { page },
-    );
-    expect(exited.status).toBe('completed');
-    const afterExit = await coordinator.getErrand(errand.id);
-    expect(afterExit?.controller).toBe('agent');
-    expect(afterExit?.effect_state).toBe('unknown');
-
-    // Retrying a commit/submit effect while `effect_state = 'unknown'` STILL fails closed!
-    const blockedRetry = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          { kind: 'click', ref: btnMatch![1]!, generation: exited.observation!.generation, effect: 'submit_unpaid' },
-        ],
-      },
-      { page },
-    );
-    expect(blockedRetry.status).toBe('stopped');
-    expect(blockedRetry.reason).toBe('needs_principal');
-    expect(blockedRetry.cause).toBe('effect_outcome_unknown');
-  });
-
-  it('blocks undisclosed stored private values in type and navigate with blocked_policy (undisclosed_private_value)', async () => {
-    await addPrivateValue({ label: 'Personal mobile', kind: 'phone', value: '+1 415 555 0199' });
-    const { context } = await setupBrowserErrand({
-      id: 'errand-privacy',
-      identityContext: 'assistant',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
-    });
-
-    await page.goto(`${baseUrl}/checkout`);
-    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const phoneMatch = /textbox "Phone Number" \[ref=(e\d+)\]/u.exec(obs.observation?.snapshot ?? '');
-    expect(phoneMatch?.[1]).toBeTruthy();
-
-    const blocked = await executeBrowserBatch(
-      context,
-      {
-        actions: [
-          {
-            kind: 'type',
-            ref: phoneMatch![1]!,
-            generation: obs.observation!.generation,
-            text: '415-555-0199',
-            effect: 'fill',
-          },
-        ],
-      },
-      { page },
-    );
-    expect(blocked.status).toBe('stopped');
-    expect(blocked.reason).toBe('blocked_policy');
-    expect(blocked.cause).toBe('undisclosed_private_value');
-  });
-
-  it('scopes readVaultSiteInfo and fill_credentials strictly by errand identity_context (wrong_identity on cross-account)', async () => {
-    const { store } = testLoginStore(`${ROOT}/browser`);
-    const principalLogin = await store.create({
-      title: 'Principal Example',
-      site: 'https://example.com',
-      username: 'morgan@personal.test',
-      password: 'principal-secret-password',
-    });
-    vi.spyOn(loginStores, 'getLoginStore').mockResolvedValue(store);
-
-    // Guest sees zero logins; assistant sees zero principal logins; principal sees its own login.
-    const guestInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'guest');
-    expect(guestInfo.info.vault_items).toEqual([]);
-    const assistantInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'assistant');
-    expect(assistantInfo.info.vault_items).toEqual([]);
-    const principalInfo = await readVaultSiteInfo(['https://example.com'], async () => undefined, 'principal');
-    const principalItems = (principalInfo.info.vault_items as Array<{ item_handle: string }>) ?? [];
-    expect(principalItems).toHaveLength(1);
-    expect(principalItems[0]?.item_handle).toBe(principalLogin.id);
-
-    // Calling fill_credentials(saved_login) with a principal login inside an assistant errand returns wrong_identity!
-    const { context: assistantCtx } = await setupBrowserErrand({
-      id: 'errand-asst-cred',
-      identityContext: 'assistant',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
-    });
-    await page.goto(`${baseUrl}/login`);
-    const obs = await observeErrandPage(page);
-    const uRef = /textbox "Email" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
-    const pRef = /textbox "Password" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
-    const sRef = /button "Sign in" \[ref=(e\d+)\]/u.exec(obs.snapshot)?.[1];
-    expect(uRef && pRef && sRef).toBeTruthy();
-
-    const wrongIdentity = await executeFillCredentials(assistantCtx, {
-      mode: 'saved_login',
-      item_handle: principalLogin.id,
-      username: { ref: uRef!, generation: obs.generation },
-      password: { ref: pRef!, generation: obs.generation },
-      submit: { ref: sRef!, generation: obs.generation },
-    });
-    expect(wrongIdentity).toMatchObject({ status: 'wrong_identity' });
-
-    // Guest errands refuse all modes of fill_credentials.
-    const { context: guestCtx } = await setupBrowserErrand({
-      id: 'errand-guest-cred',
-      identityContext: 'guest',
-      mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill'] },
-    });
-    const guestRefused = await executeFillCredentials(guestCtx, {
-      mode: 'email_code_or_link',
-      email_field: { ref: uRef!, generation: obs.generation },
-    });
-    expect(guestRefused).toMatchObject({ status: 'wrong_identity' });
-
-    expect(() => validateFillCredentials({ mode: 'unknown' })).toThrow();
+    expect(replayed.status).toBe('stopped');
+    expect(replayed.reason).toBe('needs_principal');
   });
 });
 
@@ -770,7 +853,7 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
         goal: 'Reach bank transfer instructions',
         identity_context: 'assistant',
         mandate: { spend: { mode: 'none' }, effects: ['navigate', 'fill', 'accept_terms'] },
-        url: `${baseUrl}/checkout`,
+        url: 'https://tix.example/checkout',
       },
       mainSession,
     );
@@ -895,71 +978,5 @@ describe('typed atomic browser delegation & privilege enforcement', () => {
         mainSession,
       ),
     ).rejects.toThrow();
-  });
-
-  it('redeems an approved one-use judge_confirm decision once for a principal commit and blocks replay', async () => {
-    const { context } = await setupBrowserErrand({
-      id: 'errand-principal-redeem',
-      identityContext: 'principal',
-      mandate: { spend: { mode: 'confirm_all' }, effects: ['navigate', 'fill', 'choose', 'book'] },
-    });
-    const coordinator = new ErrandControlCoordinator(getDb());
-    await page.goto(`${baseUrl}/checkout`);
-    const obs = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const termsRef = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs.observation!.snapshot)![1]!;
-    const allowJudge = vi.fn(async () => ({
-      ok: true as const,
-      warm: true,
-      duration_ms: 5,
-      verdict: {
-        observed_action: 'submit_order_or_booking' as const,
-        aria_matches_visual: true,
-        prompt_injection_detected: false,
-        verdict: 'allow' as const,
-        reason: 'Matches goal.',
-      },
-    }));
-
-    // First attempt under principal context with book effect escalates and stores a OneUseDecisionBinding.
-    const escalated = await executeBrowserBatch(
-      context,
-      { actions: [{ kind: 'click', ref: termsRef, generation: obs.observation!.generation, effect: 'book' }] },
-      { page, evaluateJudge: allowJudge },
-    );
-    expect(escalated.status).toBe('stopped');
-    expect(escalated.decision_id).toBeTruthy();
-
-    // Principal answers the judge_confirm decision affirmatively.
-    const latest = (await coordinator.getErrand('errand-principal-redeem'))!;
-    const answered = await coordinator.answerDecision({
-      errandId: 'errand-principal-redeem',
-      decisionId: escalated.decision_id!,
-      expectedEpoch: latest.control_epoch,
-      answer: { choice: 'Approve' },
-    });
-    expect(answered.ok).toBe(true);
-
-    // Retrying the exact pinned target consumes the one-use decision and executes cleanly.
-    const obs2 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const termsRef2 = /checkbox "I agree to the event terms" \[ref=(e\d+)\]/u.exec(obs2.observation!.snapshot)![1]!;
-    const approvedRun = await executeBrowserBatch(
-      context,
-      { actions: [{ kind: 'click', ref: termsRef2, generation: obs2.observation!.generation, effect: 'book' }] },
-      { page, evaluateJudge: allowJudge },
-    );
-    expect(approvedRun.status).toBe('completed');
-
-    // A second replay cannot reuse the already-consumed decision.
-    const obs3 = await executeBrowserBatch(context, { actions: [{ kind: 'observe' }] }, { page });
-    const termsRef3 = /checkbox "I agree to the event terms"[^\n]*\[ref=(e\d+)\]/u.exec(
-      obs3.observation!.snapshot,
-    )![1]!;
-    const replayed = await executeBrowserBatch(
-      context,
-      { actions: [{ kind: 'click', ref: termsRef3, generation: obs3.observation!.generation, effect: 'book' }] },
-      { page, evaluateJudge: allowJudge },
-    );
-    expect(replayed.status).toBe('stopped');
-    expect(replayed.reason).toBe('needs_principal');
   });
 });

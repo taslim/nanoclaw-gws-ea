@@ -361,11 +361,11 @@ describe('a sealed browser errand failure', () => {
 
   it('tells main of a report that cannot be delivered', async () => {
     const session = await browserJob();
-    // Addressed to main, which opened the errand, over a route the host never granted: delivery fails.
+    // Missing target agent group id fails delivery across retries instead of permanent policy refusal.
     queue(session, {
       id: 'browser-report-failed',
       content: { text: 'Private report words.' },
-      route: { channelType: 'agent', platformId: 'ag-main', threadId: session.thread_id },
+      route: { channelType: 'agent', platformId: '', threadId: session.thread_id },
     });
     await drain(session, 3);
     expect(facts()).toHaveLength(1);

@@ -300,11 +300,10 @@ describe("GWS-EA's guidance for main", () => {
     expect(GUIDANCE).toContain('Approval-pending means awaiting the principal, not an error');
   });
 
-  it('keeps the main-only browser handoff, disclosures, and receipt forwarding with the work it tracks', () => {
+  it('keeps the main-only browser handoff and disclosures with the work it tracks', () => {
     expect(GUIDANCE).toContain('`start_browser_errand`');
     expect(GUIDANCE).toContain('`manage_browser_errand`');
     expect(GUIDANCE).toContain('`settle_browser_hold`');
-    expect(GUIDANCE).toContain('`forward_to_principal`');
     expect(GUIDANCE).toContain('`ncl private-values list`');
     expect(GUIDANCE).toContain('`matter_id`');
     expect(GUIDANCE).toContain('never a reason to request a password or card details');

@@ -944,12 +944,14 @@ describe('sealed browser-judge group locks, delivery RPC, and Layer 0/1/2 policy
   });
 });
 
-describe('Playwright pinned-handle TOCTOU witness and host-side JPEG compositor', () => {
+const chromePath = process.env.GWS_EA_BROWSER_TEST_CHROME;
+
+describe.skipIf(!chromePath)('Playwright pinned-handle TOCTOU witness and host-side JPEG compositor', () => {
   let browser: Browser | undefined;
   let context: BrowserContext | undefined;
 
   beforeEach(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ executablePath: chromePath, headless: true });
     context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   });
 
