@@ -2516,12 +2516,43 @@ describe('days single-calendar filtering', () => {
       expect(result.message).toContain('Team sync');
       expect(result.message).toContain('Copy: event family-copy on calendar ' + READ_ONLY);
       expect(result.message).not.toMatch(/another|not-principals/u);
-      expect(listed.mock.calls).toEqual([[READ_ONLY, '2026-10-09T16:00:00.000Z', '2026-10-09T16:30:00.000Z']]);
+      expect(listed.mock.calls).toEqual([[READ_ONLY, '2026-10-08T16:00:00.000Z', '2026-10-10T16:30:00.000Z']]);
       expect(queries.mock.calls.map(([sql]) => sql).join(' ')).not.toMatch(
         /gws_ea_(?:matters|people|private_values|pref_working_hours)/u,
       );
     },
   );
+
+  it('includes a moved non-overlapping sibling copy of the same occurrence while excluding other occurrences', async () => {
+    const detail = {
+      ...teamSync([PRINCIPAL_GUEST]),
+      id: 'sync-1600',
+      iCalUID: 'shared-series-uid',
+      recurringEventId: 'series',
+      originalStartTime: { dateTime: '2026-10-09T16:00:00Z' },
+      start: { dateTime: '2026-10-09T16:00:00Z' },
+      end: { dateTime: '2026-10-09T16:30:00Z' },
+    };
+    calendar.put(detail);
+    calendar.put({
+      ...detail,
+      id: 'moved-copy',
+      calendarId: READ_ONLY,
+      start: { dateTime: '2026-10-09T17:00:00Z' },
+      end: { dateTime: '2026-10-09T17:30:00Z' },
+    });
+    calendar.put({
+      ...detail,
+      id: 'different-occurrence',
+      calendarId: READ_ONLY,
+      originalStartTime: { dateTime: '2026-10-09T18:00:00Z' },
+      start: { dateTime: '2026-10-09T18:00:00Z' },
+      end: { dateTime: '2026-10-09T18:30:00Z' },
+    });
+    const result = data(await send(main, 'days', { event: detail.id, calendar: PRINCIPAL }));
+    expect(result.message).toContain('Copy: event moved-copy on calendar ' + READ_ONLY);
+    expect(result.message).not.toContain('different-occurrence');
+  });
 
   it('applies ignored-event prefixes to the event and its copies on a detail read', async () => {
     const event = { ...teamSync([PRINCIPAL_GUEST]), iCalUID: 'same-uid' };

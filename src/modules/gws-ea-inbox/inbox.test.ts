@@ -3463,7 +3463,33 @@ describe('polling', () => {
     });
     await inbox.tick();
     expect(peak).toBeGreaterThan(1);
-    expect(peak).toBeLessThanOrEqual(6);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(principalMail()[0]?.attachments?.map((file) => file.name)).toEqual(files.map((file) => file.filename));
+  });
+
+  it('stops starting further Gmail attachment waves after a retryable 429 and retries cleanly', async () => {
+    const files = Array.from({ length: 9 }, (_, n) => ({
+      filename: `wave-${n}.txt`,
+      mimeType: 'text/plain',
+      content: Buffer.from(String(n)),
+    }));
+    gmail.receive({ from: PRINCIPAL, auth: 'principal', body: 'Wave attachments.', files });
+    const get = gmail.getAttachment.bind(gmail);
+    let started = 0;
+    let failFirst = true;
+    const spy = vi.spyOn(gmail, 'getAttachment').mockImplementation(async (id, part) => {
+      started++;
+      if (failFirst && part.endsWith('-a0')) {
+        failFirst = false;
+        throw new GoogleApiError(429, 'Rate limit exceeded');
+      }
+      return get(id, part);
+    });
+    await inbox.tick();
+    expect(started).toBe(3);
+    expect(principalMail()).toHaveLength(0);
+    spy.mockRestore();
+    await inbox.tick();
     expect(principalMail()[0]?.attachments?.map((file) => file.name)).toEqual(files.map((file) => file.filename));
   });
 

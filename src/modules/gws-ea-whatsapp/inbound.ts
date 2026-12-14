@@ -95,13 +95,14 @@ export class WhatsAppRoutes {
 }
 
 export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
-  async function schedule(raw: WAMessage): Promise<void> {
+  async function schedule(raw: WAMessage, fromReplay: boolean): Promise<void> {
     const rawChat = raw.key.remoteJid;
     const id = raw.key.id;
     if (!id || !rawChat || rawChat === 'status@broadcast' || rawChat.endsWith('@broadcast') || raw.key.fromMe) return;
+    if (!raw.message) return;
     const message = normalizeMessageContent(raw.message);
     if (!message) {
-      options.index.finishIntake(rawChat, id);
+      if (fromReplay) options.index.finishIntake(rawChat, id);
       return;
     }
     if (rawChat.endsWith('@g.us')) {
@@ -298,13 +299,13 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
     }
     options.index.routed(platformId, id, rawChat);
   }
-  const routeBatch = async (messages: readonly WAMessage[]): Promise<void> => {
+  const routeBatch = async (messages: readonly WAMessage[], fromReplay: boolean): Promise<void> => {
     options.index.prune(options.now());
     await Promise.all(
       messages.map(async (message) => {
         /* eslint-disable no-catch-all/no-catch-all -- leave every failed route durably queued for replay */
         try {
-          await schedule(message);
+          await schedule(message, fromReplay);
         } catch (error) {
           log.error('WhatsApp message remains unrouted for replay', { messageId: message.key.id, err: error });
         }
@@ -314,10 +315,12 @@ export function createWhatsAppInbound(options: WhatsAppInboundOptions) {
   };
   return {
     async receive(messages: readonly WAMessage[]) {
-      for (const message of messages) options.index.intake(message);
-      await routeBatch(messages);
+      for (const message of messages) {
+        if (message.message && normalizeMessageContent(message.message)) options.index.intake(message);
+      }
+      await routeBatch(messages, false);
     },
-    replay: () => routeBatch(options.index.unrouted()),
+    replay: () => routeBatch(options.index.unrouted(), true),
     settled: () => options.routes.settled(),
   };
 }

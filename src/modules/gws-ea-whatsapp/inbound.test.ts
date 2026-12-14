@@ -68,6 +68,77 @@ describe('durable WhatsApp inbound and trusted context', () => {
     expect(h.messages().map((m) => m.id)).toEqual(['dm', 'audio', 'same-group']);
   });
 
+  it('preserves a pending intake receipt when a bodyless duplicate arrives while media is blocked', async () => {
+    await h.start();
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.download.mockImplementationOnce(async () => {
+      await blocked;
+      return Buffer.from('voice');
+    });
+    const audio = incoming('audio-stub-race', '', {
+      message: { audioMessage: { ptt: true, mimetype: 'audio/ogg', fileLength: 5 } },
+    });
+    const bodylessDuplicate = incoming('audio-stub-race', '', { message: undefined });
+    const first = h.socket().emit('messages.upsert', { type: 'notify', messages: [audio] });
+    try {
+      await vi.waitFor(() => expect(h.download).toHaveBeenCalledOnce(), { interval: 5, timeout: 500 });
+      await h.socket().emit('messages.upsert', { type: 'append', messages: [bodylessDuplicate] });
+      const checkIndex = new WhatsAppIndex(h.directory, () => '15550000000@s.whatsapp.net');
+      try {
+        expect(checkIndex.unrouted().map((m) => m.key.id)).toEqual(['audio-stub-race']);
+      } finally {
+        checkIndex.close();
+      }
+    } finally {
+      release();
+      await first;
+    }
+    expect(h.messages().map((m) => m.id)).toEqual(['audio-stub-race']);
+  });
+
+  it('keeps at most one replay in flight while a blocked group waits and independent DMs complete', async () => {
+    vi.useFakeTimers();
+    try {
+      await h.start();
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      h.download.mockImplementationOnce(async () => {
+        await blocked;
+        return Buffer.from('voice');
+      });
+      const groupMessages = [
+        incoming('grp-0', '', {
+          message: { audioMessage: { ptt: true, mimetype: 'audio/ogg', fileLength: 5 } },
+        }),
+        incoming('grp-1', 'follow-up-1'),
+        incoming('grp-2', 'follow-up-2'),
+      ];
+      const pendingGroup = h.socket().emit('messages.upsert', { type: 'notify', messages: groupMessages });
+      await vi.waitFor(() => expect(h.download).toHaveBeenCalledOnce(), { interval: 5, timeout: 500 });
+      const lookupSpy = vi.spyOn(h.socket().signalRepository.lidMapping, 'getLIDForPN');
+      for (let i = 0; i < 4; i++) {
+        await h.socket().emit('messages.upsert', {
+          type: 'notify',
+          messages: [incoming(`dm-${i}`, `Hi ${i}`, { key: { id: `dm-${i}`, remoteJid: '18000@lid' } })],
+        });
+        await vi.advanceTimersByTimeAsync(1100);
+      }
+      release();
+      await pendingGroup;
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(h.messages().map((m) => m.id)).toEqual(['dm-0', 'dm-1', 'dm-2', 'dm-3', 'grp-0', 'grp-1', 'grp-2']);
+      // Single-flight replay prevents re-queuing blocked group messages on every DM tick.
+      expect(lookupSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('serializes aliases by resolved LID while unrelated DMs proceed', async () => {
     await h.start();
     let resume!: () => void;

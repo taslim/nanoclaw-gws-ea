@@ -378,8 +378,8 @@ export function createDaysTools(deps: { readonly calendar: () => MeetingsCalenda
             deps.calendar(),
             sibling,
             'principal',
-            new Date(detailStart).toISOString(),
-            new Date(Math.max(detailStart + 1, detailEnd)).toISOString(),
+            new Date(detailStart - DAY).toISOString(),
+            new Date(Math.max(detailStart + 1, detailEnd) + DAY).toISOString(),
           );
           return (candidates ?? []).filter(
             (copy) =>
